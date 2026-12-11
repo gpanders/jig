@@ -40,6 +40,8 @@ interrupted: bool = false,
 waiting_for_user: bool = false,
 /// The agent is stopping. No new run starts until it becomes quiescent.
 stopping: bool = false,
+/// Waiting to emit `stop_jobs` after `.stop_requested`.
+stop_pending: bool = false,
 /// A restart is latched. No new turn or run starts until restart clears or execs.
 pausing: bool = false,
 /// The current run paused mid-flight for a restart and should resume after exec.
@@ -158,7 +160,7 @@ pub fn busy(self: *const Agent) bool {
 
 /// Whether the agent is quiescent, as the module comment defines it.
 pub fn quiescent(self: *const Agent) bool {
-    if (self.busy() or self.compacting or self.has_jobs) return false;
+    if (self.busy() or self.compacting or self.has_jobs or self.stop_pending) return false;
     if (self.paused_for_restart or self.resume_pending) return false;
     if (self.queued > 0) return false;
     return self.events == 0 or self.waiting_for_user or self.out_of_memory;
@@ -265,6 +267,7 @@ fn apply(self: *Agent, event: Event, out: *Commands) void {
 
 fn requestStop(self: *Agent) void {
     self.stopping = true;
+    self.stop_pending = true;
     self.out_of_memory = false;
     self.queued = 0;
     self.events = 0;
@@ -394,6 +397,10 @@ fn settle(self: *Agent, out: *Commands) void {
 
 fn stopJobs(self: *Agent, out: *Commands) void {
     assert(self.stopping);
+    assert(self.stop_pending);
+    self.stop_pending = false;
+    self.paused_for_restart = false;
+    self.resume_pending = false;
     self.queued = 0;
     self.events = 0;
     out.appendAssumeCapacity(.stop_jobs);
@@ -416,7 +423,7 @@ fn compactionEnded(self: *Agent, end: CompactionEnd, out: *Commands) void {
 fn interrupt(self: *Agent, kind: Run.Interrupt, out: *Commands) void {
     switch (kind) {
         .stop => switch (self.state) {
-            .idle => if (self.stopping and !self.compacting) self.stopJobs(out),
+            .idle => if (self.stop_pending and !self.compacting) self.stopJobs(out),
             .running => self.forward(.{ .interrupt = .stop }, out),
             .starting, .before_end, .ending => self.interrupted = true,
         },
@@ -813,4 +820,42 @@ test "running out of memory after the run ended leaves the agent waiting for the
         .{ .{ .hooks_ran = .end }, &quiesced },
     });
     try testing.expect(agent.waiting_for_user);
+}
+
+test "stopping an idle agent with held or pausing input waits for interrupt to emit stop_jobs and quiesced" {
+    var held_prompt: Agent = .{};
+    try expectSteps(&held_prompt, &.{
+        .{ .{ .hold = true }, &.{} },
+        .{ .{ .prompted = 1 }, &.{} },
+        .{ .stop_requested, &.{} },
+    });
+    try testing.expect(held_prompt.stopping);
+    try testing.expect(!held_prompt.quiescent());
+    try expectSteps(&held_prompt, &.{.{ .{ .interrupt = .stop }, &.{ .stop_jobs, .quiesced } }});
+    try testing.expect(!held_prompt.stopping);
+    try testing.expect(held_prompt.quiescent());
+
+    var held_event: Agent = .{};
+    try expectSteps(&held_event, &.{
+        .{ .{ .hold = true }, &.{} },
+        .{ .event_added, &.{} },
+        .{ .stop_requested, &.{} },
+    });
+    try testing.expect(held_event.stopping);
+    try testing.expect(!held_event.quiescent());
+    try expectSteps(&held_event, &.{.{ .{ .interrupt = .stop }, &.{ .stop_jobs, .quiesced } }});
+    try testing.expect(!held_event.stopping);
+    try testing.expect(held_event.quiescent());
+
+    var paused_prompt: Agent = .{};
+    try expectSteps(&paused_prompt, &.{
+        .{ .pause_for_restart, &.{} },
+        .{ .{ .prompted = 1 }, &.{} },
+        .{ .stop_requested, &.{} },
+    });
+    try testing.expect(paused_prompt.stopping);
+    try testing.expect(!paused_prompt.quiescent());
+    try expectSteps(&paused_prompt, &.{.{ .{ .interrupt = .stop }, &.{ .stop_jobs, .quiesced } }});
+    try testing.expect(!paused_prompt.stopping);
+    try testing.expect(paused_prompt.quiescent());
 }

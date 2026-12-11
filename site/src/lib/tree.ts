@@ -13,7 +13,7 @@ export type Agent = {
 /** What the tree returned for a call. */
 export type Result =
   | null
-  | { spawned: "started" | "agent_limit" | "depth_limit" }
+  | { spawned: "started" | "stopping" | "agent_limit" | "depth_limit" }
   | { refused: "itself" | "not_below" | "stopping" | "agent_limit" }
   | { stopped: number[] };
 

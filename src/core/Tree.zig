@@ -19,6 +19,8 @@ pub const Limits = struct {
 
 pub const Spawned = enum {
     started,
+    /// The tree is shutting down, or the parent is stopping.
+    stopping,
     /// As many children as `Limits.agents` allows are busy.
     agent_limit,
     /// The new agent would be deeper than `Limits.depth` allows.
@@ -93,9 +95,11 @@ pub fn Tree(comptime Node: type) type {
         }
 
         /// Adds agent `number`, which holds `held`, below agent `above`, unless
-        /// `limits` refuse it. The agent retries a request at most
-        /// `max_retries` times. Needs the room that `reserve` makes.
+        /// the tree or `above` is stopping or `limits` refuse it. The agent
+        /// retries a request at most `max_retries` times. Needs the room that
+        /// `reserve` makes.
         pub fn spawn(self: *Self, number: u32, above: u32, held: Node, limits: Limits, max_retries: u8) Spawned {
+            if (self.stopping or self.agent(above).stopping) return .stopping;
             if (limits.depth) |limit| if (self.depth(above) >= limit) return .depth_limit;
             if (self.atAgentLimit(limits)) return .agent_limit;
             self.add(number, above, held, max_retries);
@@ -129,6 +133,13 @@ pub fn Tree(comptime Node: type) type {
         /// The node of agent `number`.
         pub fn node(self: *const Self, number: u32) Node {
             return self.entry(number).node;
+        }
+
+        /// The node of agent `number`, or null when no agent has that number.
+        pub fn get(self: *const Self, number: u32) ?Node {
+            if (number == 0) return self.root.node;
+            const at = self.find(number) orelse return null;
+            return self.children.items[at].node;
         }
 
         /// The state machine of agent `number`.
@@ -323,6 +334,9 @@ test "agents are found by number whatever order they were added in" {
     try testing.expectEqual(0, tree.parent(2));
     try testing.expectEqual(2, tree.parent(3));
     try testing.expectEqual(3, tree.node(3));
+    try testing.expectEqual(0, tree.get(0));
+    try testing.expectEqual(3, tree.get(3));
+    try testing.expectEqual(null, tree.get(99));
     var each = tree.iterate();
     for ([_]u8{ 0, 1, 2, 3 }) |expected| try testing.expectEqual(expected, each.next().?);
     try testing.expectEqual(null, each.next());
@@ -466,4 +480,46 @@ test "a stopping agent refuses messages, and after shutdown every agent does" {
     tree.shutdown();
     try testing.expect(tree.stopping);
     try testing.expectEqual(.stopping, tree.refusal(null, 0, .{}, .{}));
+}
+
+test "stopping an idle agent with held or pausing input succeeds and leaves stop_jobs for interrupt" {
+    var tree: Test = .init(0, 3);
+    defer tree.deinit(testing.allocator);
+    try tree.reserve(testing.allocator);
+    try testing.expectEqual(.started, tree.spawn(1, 0, 1, .{}, 3));
+    try tree.reserve(testing.allocator);
+    try testing.expectEqual(.started, tree.spawn(2, 0, 2, .{}, 3));
+    try tree.reserve(testing.allocator);
+    try testing.expectEqual(.started, tree.spawn(3, 0, 3, .{}, 3));
+
+    var buffer: [Agent.max_commands]Agent.Command = undefined;
+    var out: Agent.Commands = .initBuffer(&buffer);
+    tree.handle(1, .{ .hold = true }, &out);
+    tree.handle(1, .{ .prompted = 1 }, &out);
+    tree.handle(2, .{ .hold = true }, &out);
+    tree.handle(2, .event_added, &out);
+    tree.handle(3, .pause_for_restart, &out);
+    tree.handle(3, .{ .prompted = 1 }, &out);
+    try testing.expectEqual(@as(usize, 0), out.items.len);
+
+    try expectStopped(tree.stop(null), &.{ 1, 2, 3 });
+    for ([_]u32{ 1, 2, 3 }) |number| {
+        out.clearRetainingCapacity();
+        tree.handle(number, .{ .interrupt = .stop }, &out);
+        try testing.expectEqualDeep(&[_]Agent.Command{ .stop_jobs, .quiesced }, out.items);
+        try testing.expect(tree.agent(number).quiescent());
+    }
+}
+
+test "a spawn below a stopping parent or after shutdown is refused" {
+    var tree: Test = .init(0, 3);
+    defer tree.deinit(testing.allocator);
+    _ = try spawnBusy(&tree, 1, 0, .{});
+    try expectStopped(tree.stop(1), &.{1});
+    try testing.expectEqual(.stopping, try spawnBusy(&tree, 2, 1, .{}));
+    try testing.expectEqual(@as(u32, 1), tree.count());
+
+    tree.shutdown();
+    try testing.expectEqual(.stopping, try spawnBusy(&tree, 2, 0, .{}));
+    try testing.expectEqual(@as(u32, 1), tree.count());
 }

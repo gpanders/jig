@@ -2886,11 +2886,6 @@ fn rootAgent(self: *const Loop) *Node {
     return self.tree.node(0);
 }
 
-/// Whether non-quiescent child agents have reached `jig.limits.agents`.
-fn atAgentLimit(self: *Loop) bool {
-    return self.tree.atAgentLimit(self.limits());
-}
-
 /// Whether `agent` runs, runs hooks or compacts.
 fn isBusy(agent: *const Node) bool {
     return agent.isActive() or agent.session.isBorrowed();
@@ -4565,11 +4560,7 @@ fn numberOf(_: *const Loop, agent: *const Node) u32 {
 }
 
 fn agentNumbered(self: *Loop, number: u32) ?*Node {
-    var all = self.tree.iterate();
-    while (all.next()) |agent| {
-        if (agent.number == number) return agent;
-    }
-    return null;
+    return self.tree.get(number);
 }
 
 /// Whether `agent` is below `above` in the tree.
@@ -4938,9 +4929,9 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     const session = spawn.session;
     if (self.agentWith(session.id) != null) return answerSpawn(core, spawn, .already_running);
     const parent = self.agentWith(session.caller.?).?;
+    if (parent.machine().stopping) return answerSpawn(core, spawn, .stopping);
     const child = self.createChild(session) catch return answerSpawn(core, spawn, .out_of_memory);
     child.active_ms = std.Io.Clock.real.now(core.io).toMilliseconds();
-    session.out = child.directSink();
     _ = ensureFreshPlace(child);
     self.tree.reserve(core.gpa) catch return self.refuseSpawn(spawn, child, .out_of_memory);
     const added = wire.own(protocol.AgentSnapshot, core.gpa, snapshotBelow(child, parent)) catch
@@ -4950,10 +4941,12 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
         added.deinit(core.gpa);
         return self.refuseSpawn(spawn, child, switch (spawned) {
             .started => unreachable,
+            .stopping => .stopping,
             .agent_limit => .agent_limit,
             .depth_limit => .depth_limit,
         });
     }
+    session.out = child.directSink();
     assert(session.depth == self.tree.depth(child.number));
     if (self.restart_pending) setFact(child, .pause_for_restart);
     self.send(.{ .agent_start = added });
@@ -5777,17 +5770,17 @@ fn startCompactWith(self: *Loop, agent: *Node, instructions_in: []const u8) bool
 }
 
 fn submit(self: *Loop, reply: Reply, agent: *Node, prompt: provider.Prompt, interrupt_now: bool) void {
-    if (self.tree.stopping or agent.machine().stopping) {
+    if (self.tree.refusal(null, agent.number, .{ .wakes = true }, self.limits())) |refused| {
         prompt.deinit(self.core.gpa);
-        return self.fail(reply, .refused);
+        return switch (refused) {
+            .stopping => self.fail(reply, .refused),
+            .agent_limit => self.failMessage(reply, .refused, "maximum active agents reached"),
+            .itself, .not_below => unreachable,
+        };
     }
     if (self.selectionOf(agent).isNone()) {
         prompt.deinit(self.core.gpa);
         return self.fail(reply, .no_model);
-    }
-    if (agent.parent() != null and agent.machine().quiescent() and self.atAgentLimit()) {
-        prompt.deinit(self.core.gpa);
-        return self.failMessage(reply, .refused, "maximum active agents reached");
     }
     if (!self.enqueue(agent, prompt)) {
         prompt.deinit(self.core.gpa);
