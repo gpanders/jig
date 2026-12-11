@@ -60,7 +60,7 @@
             .{ .word = "remember", .use = "store or keep" },
             .{ .word = "remembers", .use = "stores or keeps" },
         },
-        .phrases = .{"fire-and-forget"},
+        .phrases = .{ "fire-and-forget", "fire and forget" },
         .allowed = .{
             .{ .path = "docs/changing-jig.md", .word = "tell" },
         },
