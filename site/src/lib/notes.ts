@@ -58,8 +58,7 @@ export const events: Record<string, string> = {
   "run.interrupt": "The interrupt as it reaches the run. stop ends the run. steer continues it with a new prompt.",
   "run.out_of_memory": "A command of the run failed for lack of memory. The run ends.",
   interrupt: "The user interrupted the agent. stop ends the run. steer redirects it to a prompt that the user just sent.",
-  stop: "jig stops the agent. Its queued prompts are dropped, and no new run starts.",
-  stop_requested: "As stop, while a tool call holds the agent's session. The run ends at the next interrupt.",
+  stop_requested: "jig stops the agent. Its queued prompts are dropped, and no new run starts. A run ends at the next interrupt with stop.",
   jobs_running: "Whether background jobs that the agent started still run. An agent with running jobs is not quiescent.",
   hold: "Whether input waits without starting a run.",
   unqueued: "jig removed this many queued prompts.",
@@ -121,5 +120,5 @@ export const faults: Record<string, string> = {
   "run.model.unavailable": "The selected model does not exist",
   "run.compacted failed": "The summary fails",
   "interrupt stop": "The user interrupts",
-  stop: "jig stops the agent",
+  stop_requested: "jig stops the agent",
 };

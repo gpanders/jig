@@ -7,7 +7,7 @@ Three state machines are nested inside each other. The Loop owns every agent. Ea
 `core/Loop.zig` runs as a single task and manages:
 
 - Clients: open connections, attached UIs, pending attaches, and per-agent subscriptions.
-- Agents: the `Tree` in `core/Tree.zig`. It holds each agent's number, parent, `Agent` state machine, and `Loop.Node`, and it finds an agent by its number. The root is agent 0, and the user is above the root. The tree computes an agent's depth from its parents and refuses a spawn past `jig.limits.depth` or `jig.limits.agents`. Each `Loop.Node` holds the agent's `Session` (null while handed off to a worker), waiting events, queued prompts, title, activity, failure state, and abort latch.
+- Agents: the `Tree` in `core/Tree.zig`. It holds each agent's number, parent, `Agent` state machine, and `Loop.Node`, and it finds an agent by its number. The root is agent 0, and the user is above the root. The tree computes an agent's depth from its parents and refuses a spawn past `jig.limits.depth` or `jig.limits.agents`. It decides which messages an agent may send, and a stop reaches the agent and every busy agent below it. The Loop then interrupts each stopped agent, at once or when a worker returns its session. Each `Loop.Node` holds the agent's `Session` (null while handed off to a worker), waiting events, queued prompts, title, activity, failure state, and abort latch.
 - Workers: tasks running blocking operations for one agent.
 - Dialogs: pending user prompts, such as sandbox and directory-change approvals.
 - Calls: active tool calls.
@@ -32,7 +32,7 @@ Its events report:
 
 - input: `prompted`, `event_added`, `unqueued`, and `input_dropped`
 - hooks and the nested `Run`: `hooks_ran` and `run`
-- interrupts and stops: `interrupt`, `stop`, and `stop_requested`
+- interrupts and stops: `interrupt` and `stop_requested`
 - restarts: `pause_for_restart`, `unpause`, `restored`, and `resume_run`
 - conditions that the Loop observes: `jobs_running`, `hold`, `compaction_started`, `compaction_ended`, `out_of_memory`, and `run_ended_out_of_memory`
 

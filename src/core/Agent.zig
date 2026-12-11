@@ -87,10 +87,8 @@ pub const Event = union(enum) {
     run: Run.Event,
     /// The loop interrupted the agent (`.stop` to end, `.steer` to redirect).
     interrupt: Run.Interrupt,
-    /// The loop set the agent's latch and dropped its queued prompts.
-    stop,
-    /// As `stop`, while a worker holds the agent's session. The run ends at
-    /// the next `interrupt`.
+    /// The agent is stopping. It drops its waiting input. A run ends at the
+    /// next `interrupt` with `.stop`.
     stop_requested,
     /// Whether background jobs started by the agent still run.
     jobs_running: bool,
@@ -211,10 +209,6 @@ fn apply(self: *Agent, event: Event, out: *Commands) void {
         },
         .run => |run_event| self.forward(run_event, out),
         .interrupt => |kind| self.interrupt(kind, out),
-        .stop => {
-            self.requestStop();
-            self.interrupt(.stop, out);
-        },
         .stop_requested => self.requestStop(),
         .run_ended_out_of_memory => self.out_of_memory = true,
         .jobs_running => |running| self.has_jobs = running,
@@ -647,8 +641,9 @@ test "stop ends the run, stops the jobs, and the agent becomes quiescent without
         .{ .{ .prompted = 1 }, &started },
         .{ .{ .hooks_ran = .start }, &begun_first },
         .{ .{ .prompted = 1 }, &.{} },
+        .{ .stop_requested, &.{} },
         .{
-            .stop,
+            .{ .interrupt = .stop },
             &.{
                 .{ .run = .record_interrupted },
                 .{ .run = .{ .notice = .interrupted } },
@@ -695,8 +690,9 @@ test "a stopping agent stops its jobs, then becomes quiescent when they end" {
         .{ .{ .jobs_running = true }, &.{} },
         .{ .{ .prompted = 1 }, &started },
         .{ .{ .hooks_ran = .start }, &begun_first },
+        .{ .stop_requested, &.{} },
         .{
-            .stop,
+            .{ .interrupt = .stop },
             &.{
                 .{ .run = .record_interrupted },
                 .{ .run = .{ .notice = .interrupted } },

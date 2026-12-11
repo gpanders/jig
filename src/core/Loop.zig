@@ -63,7 +63,6 @@ restart_reason_buf: [128]u8 = undefined,
 restart_reason_len: usize = 0,
 /// Every agent: its node, parent and state machine.
 tree: Tree = undefined,
-stopping: bool = false,
 /// The core stops. The loop ends once its work ended.
 ending: bool = false,
 /// A child agent became quiescent since the loop last unloaded agents.
@@ -1680,7 +1679,7 @@ pub fn main(core: *Core, root: *Session) void {
                 self.workers.ended();
                 const member = ending.agent;
                 assert(member.hook_prompts.len == 0);
-                if (!member.machine().interrupted and !self.stopping and member.pending_interrupt != .stop) {
+                if (!member.machine().interrupted and !self.tree.stopping and member.pending_interrupt != .stop) {
                     member.abort.reset();
                 }
                 member.hook_prompts = ending.prompts;
@@ -1762,7 +1761,7 @@ pub fn main(core: *Core, root: *Session) void {
                 if (vars.changes(core.gpa) catch null) |text| self.send(.{ .vars = .{ .text = text } });
             },
             .resume_run => |resume_root| {
-                if (!self.stopping) {
+                if (!self.tree.stopping) {
                     if (resume_root and shouldResumeAgent(self.rootAgent())) {
                         self.advanceAgent(self.rootAgent(), .{ .resume_run = true });
                     }
@@ -1841,7 +1840,7 @@ pub fn main(core: *Core, root: *Session) void {
                 defer core.gpa.free(asked.agent);
                 defer core.gpa.free(asked.instructions);
                 const target = self.agentWith(asked.agent) orelse continue;
-                if (target.isActive() or target.session.isBorrowed() or self.stopping) continue;
+                if (target.isActive() or target.session.isBorrowed() or self.tree.stopping) continue;
                 if (self.selectionOf(target).isNone()) continue;
                 _ = self.startCompactWith(target, asked.instructions);
             },
@@ -2617,7 +2616,7 @@ fn keep(self: *Loop, agent: *Node, message: protocol.Message) void {
 fn openDialog(self: *Loop, dialog: dialogs.Dialog, handler: Core.DialogHandler) void {
     const gpa = self.core.gpa;
     show: {
-        if (self.stopping) break :show;
+        if (self.tree.stopping) break :show;
         self.open_dialogs.add(gpa, dialog, handler) catch break :show;
         self.send(.{ .dialog_open = dialog });
         return;
@@ -2692,7 +2691,8 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
             buffer[count] = actions.recall;
             count += 1;
         }
-        if (agent.isActive() and !self.stopping and !agent.machine().interrupted and agent.pending_interrupt != .stop) {
+        const steerable = !agent.machine().interrupted and agent.pending_interrupt != .stop;
+        if (agent.isActive() and !self.tree.stopping and steerable) {
             buffer[count] = actions.send_now;
             count += 1;
         }
@@ -2842,7 +2842,7 @@ fn runAction(
         return self.steer(agent);
     }
     if (std.mem.eql(u8, name, actions.compact.name)) {
-        if (agent.isActive() or agent.session.isBorrowed() or self.stopping) return false;
+        if (agent.isActive() or agent.session.isBorrowed() or self.tree.stopping) return false;
         if (self.selectionOf(agent).isNone()) return false;
         return self.startCompact(agent, args_json);
     }
@@ -2938,21 +2938,33 @@ fn interrupt(self: *Loop, agent: *Node) bool {
     return true;
 }
 
-/// Ends `agent`'s run and stops its jobs. The agent becomes quiescent and
-/// runs again only for a new prompt.
+/// Stops `agent` and every busy agent below it. Each ends its run and stops
+/// its jobs, then becomes quiescent and runs again only for a new prompt.
 fn stopAgent(self: *Loop, agent: *Node) void {
-    if (agent.machine().stopping or agent.machine().quiescent()) return;
-    agent.abort.set(self.core.io);
-    if (agent.session.isOwned()) return self.advanceAgent(agent, .stop);
-    setFact(agent, .stop_requested);
-    agent.pending_interrupt = .stop;
+    self.interruptStopped(self.tree.stop(agent.number));
+}
+
+/// Ends the run of each agent in `stopped`. An agent whose session a worker
+/// holds ends its run when the worker returns.
+fn interruptStopped(self: *Loop, stopped: Tree.Stopped) void {
+    self.tree.lockPointers();
+    defer self.tree.unlockPointers();
+    var each = stopped;
+    while (each.next()) |agent| {
+        agent.abort.set(self.core.io);
+        if (agent.session.isOwned()) {
+            self.advanceAgent(agent, .{ .interrupt = .stop });
+        } else {
+            agent.pending_interrupt = .stop;
+        }
+    }
 }
 
 /// Interrupts `agent`'s active turn without a notice so newly queued input runs
 /// immediately in the same run. False when `agent` is idle or already stopping.
 fn steer(self: *Loop, agent: *Node) bool {
     const machine = agent.machine();
-    if (!isBusy(agent) or self.stopping or machine.interrupted or agent.pending_interrupt == .stop) return false;
+    if (!isBusy(agent) or self.tree.stopping or machine.interrupted or agent.pending_interrupt == .stop) return false;
     const steerable = machine.compacting or machine.state == .running or machine.state == .before_end;
     if (!steerable) return false;
     agent.abort.set(self.core.io);
@@ -3022,7 +3034,7 @@ fn dispatchUiAction(
     if (!std.mem.eql(u8, ui.name, ui_name) or !ui.hasAction(action_name)) {
         return self.deliverUiResult(handler, detached);
     }
-    if (self.stopping) return self.deliverUiResult(handler, withError(detached, "the core stopped"));
+    if (self.tree.stopping) return self.deliverUiResult(handler, withError(detached, "the core stopped"));
     if (self.open_actions.items.len >= max_open_actions) {
         return self.deliverUiResult(handler, withError(detached, "busy"));
     }
@@ -3410,13 +3422,13 @@ fn finishReload(self: *Loop, event: Core.ReloadReady) void {
     };
     const ready = switch (event.outcome) {
         .needs_exec => {
-            if (self.stopping) return self.fail(event.reply, .busy);
+            if (self.tree.stopping) return self.fail(event.reply, .busy);
             self.handleRestartExec(event.reply, false);
             return;
         },
         .ready => |value| value,
     };
-    if (self.stopping) {
+    if (self.tree.stopping) {
         reload.discard(reload.ctx, ready.token);
         return self.fail(event.reply, .busy);
     }
@@ -3592,14 +3604,14 @@ fn forceForRestart(self: *Loop) void {
 }
 
 fn maybeSignalRestartYield(self: *Loop) void {
-    if (!self.restart_pending or self.restart_forced or self.isRestarting() or self.stopping) return;
+    if (!self.restart_pending or self.restart_forced or self.isRestarting() or self.tree.stopping) return;
     if (self.anyRuns() or self.anyCompacting()) return;
     if (self.core.jobs.runningNonYieldable() > 0) return;
     self.core.jobs.setRestartYield(true);
 }
 
 fn tryPendingRestart(self: *Loop) void {
-    if (!self.restart_pending or self.isRestarting() or self.stopping) return;
+    if (!self.restart_pending or self.isRestarting() or self.tree.stopping) return;
     if (!self.atSafePoint()) {
         self.maybeSignalRestartYield();
         var reason_buf: [128]u8 = undefined;
@@ -4425,7 +4437,7 @@ fn detach(self: *Loop, reply: Reply) void {
 /// Ends a core that ends alone once no client is connected. Its runs stop,
 /// and the journal keeps the session.
 fn endIfAlone(self: *Loop) void {
-    if (!self.core.ends_alone or self.clients.connections.items.len > 0 or self.stopping) return;
+    if (!self.core.ends_alone or self.clients.connections.items.len > 0 or self.tree.stopping) return;
     self.stop();
     self.core.end();
 }
@@ -4457,7 +4469,7 @@ fn hasRunningJobs(self: *const Loop, agent: *const Node) bool {
 /// is unknown, stopping, or at the pending-event limit.
 fn sendEvent(self: *Loop, reply: Reply, sent: @FieldType(Request.Method, "send_event")) void {
     if (sent.agents.len == 0 or sent.source.len == 0 or sent.text.len == 0) return self.fail(reply, .invalid);
-    if (self.stopping) return self.fail(reply, .busy);
+    if (self.tree.stopping) return self.fail(reply, .busy);
     const gpa = self.core.gpa;
     const targets = gpa.alloc(*Node, sent.agents.len) catch return self.fail(reply, .busy);
     defer gpa.free(targets);
@@ -4514,7 +4526,7 @@ fn wakingEvents(agent: *const Node) u32 {
 fn deliverEvent(self: *Loop, agent: *Node, pending: PendingEvent) void {
     const gpa = self.core.gpa;
     self.showEvent(agent, pending);
-    if (self.stopping) return pending.deinit(gpa);
+    if (self.tree.stopping) return pending.deinit(gpa);
     agent.events.append(gpa, pending) catch {
         pending.deinit(gpa);
         return self.sendNoticeTo(agent, .err, "out of memory; an event was lost");
@@ -4526,7 +4538,7 @@ fn deliverEvent(self: *Loop, agent: *Node, pending: PendingEvent) void {
 
 /// Writes queued non-waking events to `agent`'s session when idle and unheld.
 fn flushQuietEvents(self: *Loop, agent: *Node) void {
-    if (self.stopping or isBusy(agent) or self.holdsInput(agent)) return;
+    if (self.tree.stopping or isBusy(agent) or self.holdsInput(agent)) return;
     if (agent.events.items.len == 0 or wakingEvents(agent) > 0) return;
     if (!self.load(agent)) return;
     self.addEvents(agent) catch {
@@ -4563,11 +4575,6 @@ fn isBelow(agent: *const Node, above: *const Node) bool {
     return agent.loop.tree.isBelow(agent.number, above.number);
 }
 
-/// Whether `caller` may interrupt or stop `target`: itself or an agent below it.
-fn mayActOn(caller: *const Node, target: *const Node) bool {
-    return caller == target or isBelow(target, caller);
-}
-
 /// The active work of `owner` on `agent`.
 fn workOf(self: *Loop, owner: *const Node, agent: *const Node) ?*Core.Work {
     for (self.works.items) |owned| {
@@ -4581,7 +4588,7 @@ fn deliverMessage(self: *Loop, sending: *Core.Sending) void {
     defer sending.answered.set(self.core.io);
     const arena = sending.arena;
     const out_of_memory = "not sent: out of memory";
-    if (self.stopping) {
+    if (self.tree.stopping) {
         sending.failure = "not sent: jig is stopping";
         return;
     }
@@ -4611,26 +4618,24 @@ fn deliverMessage(self: *Loop, sending: *Core.Sending) void {
 fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sending) Core.Sending.Outcome {
     const gpa = self.core.gpa;
     const arena = sending.arena;
-    if (sender) |by| {
-        if (number == self.numberOf(by) and !sending.allow_self) {
-            return failed("agent {d} is this agent", arena, .{number});
-        }
-    }
     const target = self.agentNumbered(number) orelse return failed("there is no agent {d}", arena, .{number});
-    if (sender) |by| {
-        if (sending.interrupt and !mayActOn(by, target)) {
-            return failed("not allowed: agent {d} is not below agent {d}", arena, .{ number, self.numberOf(by) });
-        }
-    }
-    if (self.stopping or target.machine().stopping) return failed("agent {d} is stopping", arena, .{number});
     const wakes_target = switch (sending.payload) {
         .text => true,
         .event => |raw| raw.run_if_idle,
     };
+    const sender_number: ?u32 = if (sender) |by| by.number else null;
+    const how: agent_tree.Send = .{
+        .wakes = wakes_target,
+        .interrupt = sending.interrupt,
+        .allow_self = sending.allow_self,
+    };
+    if (self.tree.refusal(sender_number, number, how, self.limits())) |refused| return switch (refused) {
+        .itself => failed("agent {d} is this agent", arena, .{number}),
+        .not_below => failed("not allowed: agent {d} is not below agent {d}", arena, .{ number, sender_number.? }),
+        .stopping => failed("agent {d} is stopping", arena, .{number}),
+        .agent_limit => .{ .failed = "maximum active agents reached" },
+    };
     const was_quiescent = target.machine().quiescent();
-    if (wakes_target and target.parent() != null and was_quiescent and self.atAgentLimit()) {
-        return .{ .failed = "maximum active agents reached" };
-    }
     if (sending.payload == .text and self.selectionOf(target).isNone()) {
         return failed("no model is selected", arena, .{});
     }
@@ -4745,7 +4750,7 @@ fn operate(self: *Loop, operation: *Core.Operation) void {
     defer operation.answered.set(self.core.io);
     const arena = operation.arena;
     const number = operation.number;
-    if (self.stopping) return refuse(operation, "jig is stopping");
+    if (self.tree.stopping) return refuse(operation, "jig is stopping");
     const caller: ?*Node = if (operation.caller) |id|
         self.agentWith(id) orelse return refuse(operation, "the agent does not run any more")
     else
@@ -4859,7 +4864,7 @@ fn lastText(session: *const Session) []const u8 {
 
 /// Whether input for `agent` waits without starting a run.
 fn holdsInput(self: *Loop, agent: *const Node) bool {
-    if (self.stopping or self.isRestarting() or self.selectionOf(agent).isNone()) return true;
+    if (self.tree.stopping or self.isRestarting() or self.selectionOf(agent).isNone()) return true;
     return self.moving == agent or self.restart_pending;
 }
 
@@ -4926,7 +4931,7 @@ fn addEvents(self: *Loop, agent: *Node) !void {
 /// `jig.limits.agents`.
 fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     const core = self.core;
-    if (self.stopping) return answerSpawn(core, spawn, .stopping);
+    if (self.tree.stopping) return answerSpawn(core, spawn, .stopping);
     const session = spawn.session;
     if (self.agentWith(session.id) != null) return answerSpawn(core, spawn, .already_running);
     const parent = self.agentWith(session.caller.?).?;
@@ -5143,7 +5148,7 @@ fn load(self: *Loop, agent: *Node) bool {
 fn unloadQuiescent(self: *Loop) void {
     if (!self.unload_pending) return;
     self.unload_pending = false;
-    if (self.core.unload_quiescent == .never or self.stopping) return;
+    if (self.core.unload_quiescent == .never or self.tree.stopping) return;
     var all = self.tree.iterateChildren();
     while (all.next()) |agent| {
         const session = switch (agent.session.state) {
@@ -5673,11 +5678,11 @@ fn stepEnded(agent: *Node) Run.Event {
 fn workerAnswered(self: *Loop, agent: *Node, event: Run.Event) void {
     defer if (event == .streamed) agent.streaming.clear(self.core.gpa);
     if (agent.machine().compacting) return self.compacted(agent, event);
-    if (self.stopping and !agent.machine().stopping) {
+    if (self.tree.stopping and !agent.machine().stopping) {
         if (event == .out_of_memory) {
             setFact(agent, .stop_requested);
         } else {
-            self.advanceAgent(agent, .stop);
+            self.stopAgent(agent);
             if (agent.machine().state != .running) return;
         }
     } else if (agent.pending_interrupt) |kind| {
@@ -5712,7 +5717,7 @@ fn compacted(self: *Loop, agent: *Node, event: Run.Event) void {
     const aborted = agent.session.require().abort.isSet();
     const kind = agent.pending_interrupt;
     agent.pending_interrupt = null;
-    const steered = aborted and kind == .steer and !self.stopping;
+    const steered = aborted and kind == .steer and !self.tree.stopping;
     const reason = agent.stop_reason;
     agent.stop_reason = null;
     defer if (reason) |text| self.core.gpa.free(text);
@@ -5784,7 +5789,7 @@ fn startCompactWith(self: *Loop, agent: *Node, instructions_in: []const u8) bool
 }
 
 fn submit(self: *Loop, reply: Reply, agent: *Node, prompt: provider.Prompt, interrupt_now: bool) void {
-    if (self.stopping or agent.machine().stopping) {
+    if (self.tree.stopping or agent.machine().stopping) {
         prompt.deinit(self.core.gpa);
         return self.fail(reply, .refused);
     }
@@ -5860,7 +5865,7 @@ fn takeQueued(self: *Loop, agent: *Node) Core.Prompts {
 /// until its workers are done, because they can still send to it.
 fn stop(self: *Loop) void {
     const core = self.core;
-    self.stopping = true;
+    self.tree.shutdown();
     var all = self.tree.iterate();
     while (all.next()) |agent| {
         for (agent.queued.items) |queued| queued.prompt.deinit(core.gpa);
@@ -5873,15 +5878,7 @@ fn stop(self: *Loop) void {
     self.change_dir_abort.set(core.io);
     self.abortAll();
     if (core.caller) |caller| caller.stop(caller.ctx);
-    {
-        self.tree.lockPointers();
-        defer self.tree.unlockPointers();
-        all = self.tree.iterate();
-        while (all.next()) |agent| {
-            if (agent.session.isBorrowed()) continue;
-            self.advanceAgent(agent, .stop);
-        }
-    }
+    self.interruptStopped(self.tree.stop(null));
 }
 
 /// Clears the queue of `agent` and sends the text of the user's prompts in

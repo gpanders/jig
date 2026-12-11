@@ -137,8 +137,6 @@ const flags: (keyof Agent)[] = [
   "held",
   "compacting",
   "resume_pending",
-  "interrupted",
-  "waiting_for_user",
   "stopping",
   "pausing",
   "paused_for_restart",

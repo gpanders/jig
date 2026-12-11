@@ -16646,7 +16646,7 @@ fn grandchildMessage(io: std.Io, unload: Core.Unload) !void {
     try testing.expectEqual(@as(usize, 8), harness.script.count());
 }
 
-test "stop on an agent stops the agents whose work it owns, and interrupt leaves them running" {
+test "stop on an agent stops every busy agent below it, and interrupt leaves them running" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -16736,11 +16736,7 @@ fn stopReach(io: std.Io, unload: Core.Unload, first: enum { stop, interrupt }) !
     }
     const stopped = harness.core.stopFrom(arena, null, 0);
     try testing.expectEqualStrings("stopped agent 0", stopped.text);
-    for ([_][]const u8{ s3, s1, s0 }) |id| try harness.waitQuiescent(id);
-    try testing.expect(harness.inspect(s2).running);
-
-    _ = harness.core.stopFrom(arena, null, 2);
-    try harness.waitQuiescent(s2);
+    for ([_][]const u8{ s3, s2, s1, s0 }) |id| try harness.waitQuiescent(id);
     try testing.expectEqual(9, harness.script.count());
 }
 

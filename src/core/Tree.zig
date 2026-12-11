@@ -25,6 +25,29 @@ pub const Spawned = enum {
     depth_limit,
 };
 
+/// Why an agent may not send a message to another.
+pub const Refusal = enum {
+    /// The message goes to the agent that sends it.
+    itself,
+    /// An interrupt goes to an agent that is not below the sender.
+    not_below,
+    /// The recipient is stopping, or the tree is shutting down.
+    stopping,
+    /// The message wakes a quiescent child while as many children as
+    /// `Limits.agents` allows are busy.
+    agent_limit,
+};
+
+/// How a message affects its recipient.
+pub const Send = struct {
+    /// The message starts a run when the recipient is idle.
+    wakes: bool = false,
+    /// The message ends the recipient's current turn.
+    interrupt: bool = false,
+    /// The sender may send the message to itself.
+    allow_self: bool = false,
+};
+
 /// A tree of agents. Each agent holds a `Node`, which the tree stores and
 /// returns but never reads.
 pub fn Tree(comptime Node: type) type {
@@ -32,6 +55,10 @@ pub fn Tree(comptime Node: type) type {
         root: Entry,
         /// Every agent but the root, sorted by number.
         children: std.ArrayList(Entry) = .empty,
+        /// Whether the tree is shutting down.
+        stopping: bool = false,
+        /// Counts the calls to `stop`.
+        stops: u32 = 0,
 
         const Self = @This();
 
@@ -40,6 +67,8 @@ pub fn Tree(comptime Node: type) type {
             parent: ?u32,
             machine: Agent,
             node: Node,
+            /// The value of `stops` at the call to `stop` that stopped it.
+            stopped_by: u32 = 0,
         };
 
         /// A tree with only the root, which holds `root`. The root retries a
@@ -138,6 +167,36 @@ pub fn Tree(comptime Node: type) type {
             self.entryMut(number).machine.handle(event, out);
         }
 
+        /// Why agent `from` may not send a message to agent `to`, or null when
+        /// it may. A null `from` is the user.
+        pub fn refusal(self: *const Self, from: ?u32, to: u32, send: Send, limits: Limits) ?Refusal {
+            if (from == to and !send.allow_self) return .itself;
+            if (send.interrupt and from != to and !self.isBelow(to, from)) return .not_below;
+            const recipient = self.agent(to);
+            if (self.stopping or recipient.stopping) return .stopping;
+            if (send.wakes and to != 0 and recipient.quiescent() and self.atAgentLimit(limits)) return .agent_limit;
+            return null;
+        }
+
+        /// Stops agent `number` and every busy agent below it. A null
+        /// `number` is the user, so the stop reaches every busy agent. Passes
+        /// over agents that are quiescent or already stopping. Returns the
+        /// agents that it stopped. Each must still be interrupted.
+        pub fn stop(self: *Self, number: ?u32) Stopped {
+            self.stops += 1;
+            var buffer: [Agent.max_commands]Agent.Command = undefined;
+            var out: Agent.Commands = .initBuffer(&buffer);
+            self.stopEntry(&self.root, number, &out);
+            for (self.children.items) |*child| self.stopEntry(child, number, &out);
+            assert(out.items.len == 0);
+            return .{ .tree = self, .stops = self.stops, .index = 0 };
+        }
+
+        /// Refuses every later message. Stopping the agents is up to `stop`.
+        pub fn shutdown(self: *Self) void {
+            self.stopping = true;
+        }
+
         /// The nodes of every agent, the root first, then by number.
         pub fn iterate(self: *const Self) Iterator {
             return .{ .tree = self, .index = 0 };
@@ -157,6 +216,25 @@ pub fn Tree(comptime Node: type) type {
             self.children.unlockPointers();
         }
 
+        /// The agents that one call to `stop` stopped, by number.
+        pub const Stopped = struct {
+            tree: *const Self,
+            stops: u32,
+            index: usize,
+
+            pub fn next(self: *Stopped) ?Node {
+                assert(self.stops == self.tree.stops);
+                const children = self.tree.children.items;
+                while (self.index <= children.len) {
+                    const at = self.index;
+                    self.index += 1;
+                    const each = if (at == 0) &self.tree.root else &children[at - 1];
+                    if (each.stopped_by == self.stops) return each.node;
+                }
+                return null;
+            }
+        };
+
         pub const Iterator = struct {
             tree: *const Self,
             index: usize,
@@ -172,6 +250,13 @@ pub fn Tree(comptime Node: type) type {
                 return self.tree.children.items[at - 1].node;
             }
         };
+
+        fn stopEntry(self: *Self, each: *Entry, number: ?u32, out: *Agent.Commands) void {
+            const below = number == each.number or self.isBelow(each.number, number);
+            if (!below or each.machine.stopping or each.machine.quiescent()) return;
+            each.machine.handle(.stop_requested, out);
+            each.stopped_by = self.stops;
+        }
 
         fn add(self: *Self, number: u32, above: u32, held: Node, max_retries: u8) void {
             assert(number != 0);
@@ -304,4 +389,81 @@ test "a restored agent is added without checking limits" {
     tree.restore(2, 1, 2, 3);
     try testing.expectEqual(2, tree.depth(2));
     try testing.expectEqual(2, tree.count());
+}
+
+fn expectStopped(stopped: Test.Stopped, expected: []const u8) !void {
+    var each = stopped;
+    for (expected) |number| try testing.expectEqual(number, each.next().?);
+    try testing.expectEqual(null, each.next());
+}
+
+test "stopping an agent stops it and every busy agent below it" {
+    var tree: Test = .init(0, 3);
+    defer tree.deinit(testing.allocator);
+    _ = try spawnBusy(&tree, 1, 0, .{});
+    _ = try spawnBusy(&tree, 2, 1, .{});
+    _ = try spawnBusy(&tree, 3, 2, .{});
+    _ = try spawnBusy(&tree, 4, 0, .{});
+    try expectStopped(tree.stop(1), &.{ 1, 2, 3 });
+    for ([_]u32{ 1, 2, 3 }) |number| try testing.expect(tree.agent(number).stopping);
+    try testing.expect(!tree.agent(4).stopping);
+}
+
+test "a stop passes over quiescent agents and agents that are already stopping" {
+    var tree: Test = .init(0, 3);
+    defer tree.deinit(testing.allocator);
+    _ = try spawnBusy(&tree, 1, 0, .{});
+    _ = try spawnBusy(&tree, 2, 1, .{});
+    try tree.reserve(testing.allocator);
+    try testing.expectEqual(.started, tree.spawn(3, 1, 3, .{}, 3));
+    try expectStopped(tree.stop(2), &.{2});
+    try expectStopped(tree.stop(1), &.{1});
+    try expectStopped(tree.stop(1), &.{});
+}
+
+test "the user's stop reaches every busy agent" {
+    var tree: Test = .init(0, 3);
+    defer tree.deinit(testing.allocator);
+    _ = try spawnBusy(&tree, 1, 0, .{});
+    _ = try spawnBusy(&tree, 2, 1, .{});
+    try expectStopped(tree.stop(null), &.{ 1, 2 });
+}
+
+test "a message may go to any other agent, and an interrupt only to an agent below" {
+    var tree: Test = .init(0, 3);
+    defer tree.deinit(testing.allocator);
+    _ = try spawnBusy(&tree, 1, 0, .{});
+    _ = try spawnBusy(&tree, 2, 0, .{});
+    try testing.expectEqual(null, tree.refusal(1, 2, .{}, .{}));
+    try testing.expectEqual(null, tree.refusal(2, 0, .{}, .{}));
+    try testing.expectEqual(.itself, tree.refusal(1, 1, .{}, .{}));
+    try testing.expectEqual(null, tree.refusal(1, 1, .{ .allow_self = true }, .{}));
+    try testing.expectEqual(.not_below, tree.refusal(1, 2, .{ .interrupt = true }, .{}));
+    try testing.expectEqual(null, tree.refusal(0, 2, .{ .interrupt = true }, .{}));
+    try testing.expectEqual(null, tree.refusal(null, 2, .{ .interrupt = true }, .{}));
+}
+
+test "a message that wakes a quiescent child is refused at the agent limit" {
+    var tree: Test = .init(0, 3);
+    defer tree.deinit(testing.allocator);
+    _ = try spawnBusy(&tree, 1, 0, .{});
+    try tree.reserve(testing.allocator);
+    try testing.expectEqual(.started, tree.spawn(2, 0, 2, .{}, 3));
+    try testing.expectEqual(.agent_limit, tree.refusal(0, 2, .{ .wakes = true }, .{ .agents = 1 }));
+    try testing.expectEqual(null, tree.refusal(0, 2, .{}, .{ .agents = 1 }));
+    try testing.expectEqual(null, tree.refusal(0, 1, .{ .wakes = true }, .{ .agents = 1 }));
+    try testing.expectEqual(null, tree.refusal(1, 0, .{ .wakes = true }, .{ .agents = 1 }));
+}
+
+test "a stopping agent refuses messages, and after shutdown every agent does" {
+    var tree: Test = .init(0, 3);
+    defer tree.deinit(testing.allocator);
+    _ = try spawnBusy(&tree, 1, 0, .{});
+    _ = try spawnBusy(&tree, 2, 0, .{});
+    try expectStopped(tree.stop(1), &.{1});
+    try testing.expectEqual(.stopping, tree.refusal(0, 1, .{}, .{}));
+    try testing.expectEqual(null, tree.refusal(0, 2, .{}, .{}));
+    tree.shutdown();
+    try testing.expect(tree.stopping);
+    try testing.expectEqual(.stopping, tree.refusal(null, 0, .{}, .{}));
 }
