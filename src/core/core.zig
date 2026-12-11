@@ -49,6 +49,7 @@ pub const DeliverySink = @import("Outbox.zig").ClientSink;
 const Message = provider.Message;
 const ToolCall = provider.ToolCall;
 const Loop = @import("Loop.zig");
+const RuntimeGate = @import("RuntimeGate.zig");
 const connection = @import("connection.zig");
 const Session = @import("Session.zig");
 const Run = @import("Run.zig");
@@ -149,6 +150,7 @@ pub const Core = struct {
     next_ui_call: std.atomic.Value(u32) = .init(1),
     /// Pending `confirm` dialogs keyed by id.
     confirms: Pending(u32, ?u32) = .{},
+    runtime_gate: ?*RuntimeGate = null,
     loop_task: ?std.Io.Future(void) = null,
     loop_running: std.atomic.Value(bool) = .init(false),
     pub const AttachedUi = struct {
@@ -791,6 +793,11 @@ pub const Core = struct {
             1;
         var store = try Store.init(gpa, io, options.lua.store_bytes, options.session_dir, sid);
         errdefer store.deinit();
+        const runtime_gate = try RuntimeGate.init(gpa, io, self);
+        errdefer {
+            runtime_gate.close();
+            runtime_gate.release();
+        }
         self.* = .{
             .gpa = gpa,
             .io = io,
@@ -836,6 +843,7 @@ pub const Core = struct {
             .vars = .init(options.vars),
             .owned_vars = .init(gpa, io),
             .caller = options.caller,
+            .runtime_gate = runtime_gate,
         };
         errdefer self.owned_vars.deinit();
         if (self.vars.load(io) == null) _ = self.vars.swap(io, &self.owned_vars);
@@ -902,7 +910,6 @@ pub const Core = struct {
                 .on_start = jobNestedStart,
                 .on_result = jobNestedResult,
             },
-            .on_display = jobDisplay,
         });
         self.loop_running.store(true, .release);
         errdefer self.loop_running.store(false, .release);
@@ -1830,17 +1837,6 @@ pub const Core = struct {
         self.postAgentMessage(agent_id, message);
     }
 
-    fn jobDisplay(
-        ctx: *anyopaque,
-        agent_id: []const u8,
-        metadata: tools.Context.Metadata,
-        abort: *const Latch,
-        item: tools.Display.Item,
-    ) anyerror!void {
-        const self: *Core = @ptrCast(@alignCast(ctx));
-        return Session.emitDisplayFor(self, agent_id, metadata, abort, item);
-    }
-
     fn jobEnded(
         ctx: *anyopaque,
         agent_id: []const u8,
@@ -2005,9 +2001,9 @@ pub const Core = struct {
     }
 
     pub fn stop(self: *Core) void {
-        // While the loop runs, so that a report on its way can still reach it.
+        if (self.runtime_gate) |gate| gate.beginClose();
+        self.jobs.stopAll();
         if (self.loop_task != null) self.jobs.listen(null);
-        // The loop takes the queued requests before `stop`.
         self.inbox.close(self.io);
         if (self.loop_task) |*task| {
             self.loop_running.store(false, .release);
@@ -2018,6 +2014,11 @@ pub const Core = struct {
         self.events.close(self.io);
         self.drainEvents();
         self.jobs.shutdown();
+        if (self.runtime_gate) |gate| {
+            gate.waitIdle();
+            self.runtime_gate = null;
+            gate.release();
+        }
     }
 
     pub fn setSocketPath(self: *Core, path: []const u8) std.mem.Allocator.Error!void {
@@ -2778,7 +2779,7 @@ pub const Core = struct {
     fn postTo(self: *Core, agent: []const u8, message: protocol.Message) void {
         const owner = self.gpa.dupe(u8, agent) catch return message.deinit(self.gpa);
         const posted: JobOutput = .{ .agent = owner, .message = message };
-        self.events.putUncancelable(self.io, .{ .posted = posted }) catch unreachable;
+        _ = self.postEvent(.{ .posted = posted });
     }
 
     pub fn postNotice(self: *Core, agent: []const u8, kind: Notice.Kind, text: []const u8) void {
@@ -2839,6 +2840,13 @@ pub const Core = struct {
     pub fn setCompacting(self: *Core, agent: []const u8, now: bool) void {
         const id = self.gpa.dupe(u8, agent) catch return;
         self.events.put(self.io, .{ .compacting = .{ .agent = id, .now = now } }) catch self.gpa.free(id);
+    }
+
+    /// Returns an agent-scoped `tools.Runtime` backed by this core's shutdown
+    /// gate, or null after `stop`.
+    pub fn runtime(self: *Core, agent_id: []const u8) ?tools.Runtime {
+        const gate = self.runtime_gate orelse return null;
+        return gate.runtime(agent_id);
     }
 
     /// Takes a line for the user about the whole session, such as from
@@ -6675,7 +6683,7 @@ test "a client that only subscribes gets dialogs but cannot answer them" {
 }
 
 fn noteTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
-    if (ctx.notify) |notify| notify.send(notify.ctx, .warning, "careful");
+    if (ctx.runtime) |rt| rt.notify(.warning, "careful");
     if (ctx.output) |output| output.send(output.ctx, ctx.call_id, "partial");
     return tools.plainResult(arena, "noted", false);
 }
@@ -23634,6 +23642,83 @@ test "background lua script can call jig.tools.display for inline and surface up
             try testing.expect(job_ok);
         }
     }
+}
+
+test "retained tools.Runtime safely rejects display and ignores notify after core.deinit" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var retained: tools.Runtime = undefined;
+    var abort: Latch = .{};
+    {
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, testOptions(&.{}));
+        defer harness.deinit();
+        const core = harness.core;
+        retained = try core.runtime(core.id).?.retain(arena);
+
+        try retained.display(.{ .agent_id = core.id }, &abort, .{
+            .title = "Before",
+            .mime = tools.content.mime_plain,
+            .data = "live",
+        });
+        retained.notify(.info, "live notice");
+        try harness.log.waitFor(.display, 1);
+        try harness.log.waitFor(.notice, 1);
+    }
+    defer retained.release();
+
+    try testing.expectError(error.Unavailable, retained.display(.{}, &abort, .{
+        .title = "After",
+        .mime = tools.content.mime_plain,
+        .data = "closed",
+    }));
+    retained.notify(.warning, "ignored after close");
+    retained.notifyBundle(.info, .{
+        .entries = &.{.{ .mime = tools.content.mime_plain, .value = .{ .text = "x" } }},
+    }, null);
+}
+
+test "concurrent tools.Runtime display and notify drain safely across core.stop" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{}, testOptions(&.{}));
+    const core = harness.core;
+    const retained = try core.runtime(core.id).?.retain(arena);
+    defer retained.release();
+
+    const Worker = struct {
+        fn run(rt: tools.Runtime, id: []const u8, started: *std.Io.Event, run_io: std.Io) void {
+            var local_abort: Latch = .{};
+            started.set(run_io);
+            for (0..32) |_| {
+                rt.display(.{ .agent_id = id }, &local_abort, .{
+                    .title = "Race",
+                    .mime = tools.content.mime_plain,
+                    .data = "payload",
+                }) catch |err| switch (err) {
+                    error.Unavailable => {},
+                    else => std.debug.panic("unexpected display error: {s}", .{@errorName(err)}),
+                };
+                rt.notify(.info, "race notice");
+            }
+        }
+    };
+
+    var started: [2]std.Io.Event = .{ .unset, .unset };
+    var workers: [2]std.Io.Future(void) = undefined;
+    for (&workers, &started) |*worker, *flag| {
+        worker.* = try io.concurrent(Worker.run, .{ retained, retained.agent_id, flag, io });
+    }
+    for (&started) |*flag| flag.waitUncancelable(io);
+    harness.deinit();
+    for (&workers) |*worker| worker.await(io);
 }
 
 test "Session.create, Session.sendStart, and Core job callbacks clean up on tripwire errors" {

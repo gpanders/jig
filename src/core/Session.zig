@@ -1400,13 +1400,12 @@ fn callContext(
         .gpa = core.gpa,
         .environ = core.environ,
         .abort = &self.abort,
-        .notify = self.notifier(),
+        .runtime = core.runtime(self.id),
         .activity = .{ .ctx = self, .set = setActivity },
         .sandbox = self.place.sandbox,
         .actions = queue,
         .jobs = core.jobs,
         .cd = .{ .ctx = self, .change = changeDir },
-        .display = .{ .ctx = self, .emit = emitDisplay },
         .call_id = scoped_id,
         .call_summary = callSummary(batch.stream, call.id),
         .hidden = hidden,
@@ -1425,26 +1424,21 @@ fn callContext(
     };
 }
 
-fn emitDisplay(ctx: *anyopaque, item: tools.Display.Item) anyerror!void {
-    const self: *Session = @ptrCast(@alignCast(ctx));
-    return emitDisplayImpl(self.core, self, self.id, self.metadata(), &self.abort, self.notifier(), item);
-}
-
-/// Emits a display or surface update on behalf of `agent_id` from a background job.
+/// Emits a display or surface update on behalf of `agent_id`.
 pub fn emitDisplayFor(
     core: *Core,
     agent_id: []const u8,
     about: tools.Context.Metadata,
     abort: *const Latch,
+    notifier_cb: ?tools.Notify,
     item: tools.Display.Item,
 ) anyerror!void {
     if (!core.loop_running.load(.acquire)) return error.Unavailable;
-    return emitDisplayImpl(core, null, agent_id, about, abort, null, item);
+    return emitDisplayImpl(core, agent_id, about, abort, notifier_cb, item);
 }
 
 fn emitDisplayImpl(
     core: *Core,
-    session: ?*Session,
     agent_id: []const u8,
     about: tools.Context.Metadata,
     abort: *const Latch,
@@ -1494,7 +1488,7 @@ fn emitDisplayImpl(
             notifier_cb,
         )) |res| {
             if (tools.display.isValidMime(res.mime)) {
-                const cwd = if (session) |s| s.place.cwd else about.cwd orelse ".";
+                const cwd = about.cwd orelse ".";
                 const deriv_data: ?[]const u8 = if (res.path) |raw_path|
                     readRenderOutput(arena, core.io, cwd, raw_path)
                 else
@@ -1629,49 +1623,28 @@ fn emitDisplayImpl(
     var msg_owned = true;
     errdefer if (msg_owned) msg.deinit(gpa);
 
-    if (core.loop_running.load(.acquire)) {
-        const owned_agent = try gpa.dupe(u8, agent_id);
-        var agent_owned = true;
-        errdefer if (agent_owned) gpa.free(owned_agent);
-        const owned_jparts = try Journal.dupeDisplayParts(gpa, &jparts);
-        var jparts_owned = true;
-        errdefer if (jparts_owned) Journal.freeDisplayParts(gpa, owned_jparts);
-        const owned_data_file: []const u8 = if (data_file.len > 0) try gpa.dupe(u8, data_file) else "";
-        var data_file_owned = true;
-        errdefer if (data_file_owned and owned_data_file.len > 0) gpa.free(owned_data_file);
-        msg_owned = false;
-        agent_owned = false;
-        jparts_owned = false;
-        data_file_owned = false;
-        if (!core.postDisplay(.{
-            .agent = owned_agent,
-            .parts = owned_jparts,
-            .data_file = owned_data_file,
-            .message = msg,
-        })) {
-            return error.Unavailable;
-        }
-        return;
-    }
-
-    const s = session orelse return error.Unavailable;
-    if (item.surface) |surface_id| {
-        const inline_data = if (data_file.len == 0) json_data else "";
-        s.recordSurface(
-            surface_id,
-            agent_id,
-            item.title orelse "",
-            &jparts,
-            inline_data,
-            data_file,
-            item.actions,
-            time,
-        );
-    } else {
-        s.recordDisplay(&jparts, time);
-    }
+    if (!core.loop_running.load(.acquire)) return error.Unavailable;
+    const owned_agent = try gpa.dupe(u8, agent_id);
+    var agent_owned = true;
+    errdefer if (agent_owned) gpa.free(owned_agent);
+    const owned_jparts = try Journal.dupeDisplayParts(gpa, &jparts);
+    var jparts_owned = true;
+    errdefer if (jparts_owned) Journal.freeDisplayParts(gpa, owned_jparts);
+    const owned_data_file: []const u8 = if (data_file.len > 0) try gpa.dupe(u8, data_file) else "";
+    var data_file_owned = true;
+    errdefer if (data_file_owned and owned_data_file.len > 0) gpa.free(owned_data_file);
     msg_owned = false;
-    s.send(msg);
+    agent_owned = false;
+    jparts_owned = false;
+    data_file_owned = false;
+    if (!core.postDisplay(.{
+        .agent = owned_agent,
+        .parts = owned_jparts,
+        .data_file = owned_data_file,
+        .message = msg,
+    })) {
+        return error.Unavailable;
+    }
 }
 
 fn readRenderOutput(arena: std.mem.Allocator, io: std.Io, cwd: []const u8, raw_path: []const u8) ?[]const u8 {
@@ -2080,7 +2053,8 @@ fn checkCall(self: *Session, batch: *const Batch, arena: std.mem.Allocator, call
         .run = ctx.metadata,
         .abort = ctx.abort,
     };
-    if (self.core.currentRegistry().checkCall(ctx.notify, arena, made)) |blocked| return .{ .done = blocked };
+    const notice_sink: ?tools.Notify = if (ctx.runtime) |*rt| rt.asNotify() else null;
+    if (self.core.currentRegistry().checkCall(notice_sink, arena, made)) |blocked| return .{ .done = blocked };
     return .allowed;
 }
 
@@ -2227,7 +2201,8 @@ fn changeResult(
         .run = ctx.metadata,
         .abort = ctx.abort,
     };
-    return .{ .ran = self.core.currentRegistry().changeResult(ctx.notify, arena, made, result) };
+    const notice_sink: ?tools.Notify = if (ctx.runtime) |*rt| rt.asNotify() else null;
+    return .{ .ran = self.core.currentRegistry().changeResult(notice_sink, arena, made, result) };
 }
 
 /// `result` with a note at the end of its text, for the model, when files

@@ -127,7 +127,7 @@ const ResolvedPayload = struct {
 };
 
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
-    const sink = ctx.display orelse return fail("display is not available here", ctx, arena, .{});
+    const rt = ctx.runtime orelse return fail("display is not available here", ctx, arena, .{});
     const surface = try parseSurfaceId(ctx, arena, args.surface);
     const has_path = args.path != null and args.path.?.value.len > 0;
     const has_content = args.content != null and args.content.?.value.len > 0;
@@ -154,7 +154,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     else
         default_caption;
 
-    sink.emit(sink.ctx, .{
+    rt.display(ctx.metadata, ctx.abort, .{
         .surface = surface,
         .title = title,
         .mime = payload.mime,
@@ -611,7 +611,17 @@ const Recorder = struct {
         self.* = undefined;
     }
 
-    fn emit(raw: *anyopaque, item: tools.Display.Item) anyerror!void {
+    fn runtime(self: *Recorder) tools.Runtime {
+        return .{ .ptr = self, .vtable = &.{ .display = Recorder.emit } };
+    }
+
+    fn emit(
+        raw: *anyopaque,
+        _: []const u8,
+        _: tools.Context.Metadata,
+        _: *const Latch,
+        item: tools.Display.Item,
+    ) anyerror!void {
         const self: *Recorder = @ptrCast(@alignCast(raw));
         self.reset();
         self.surface = if (item.surface) |v| try self.gpa.dupe(u8, v) else null;
@@ -647,7 +657,7 @@ test "display emits inline HTML and detects PNG from disk" {
         .io = io,
         .environ = .empty,
         .abort = &latch,
-        .display = .{ .ctx = &rec, .emit = Recorder.emit },
+        .runtime = rec.runtime(),
         .metadata = .{ .cwd = root },
     };
 
@@ -688,7 +698,7 @@ test "display rejects missing or conflicting inputs" {
         .environ = .empty,
         .abort = &latch,
         .detail = &detail,
-        .display = .{ .ctx = &rec, .emit = Recorder.emit },
+        .runtime = rec.runtime(),
     };
 
     try testing.expectError(error.InvalidDisplay, execute(ctx, arena, .{}));
@@ -751,7 +761,7 @@ test "display emits code slices with annotations on a named surface" {
         .io = io,
         .environ = .empty,
         .abort = &latch,
-        .display = .{ .ctx = &rec, .emit = Recorder.emit },
+        .runtime = rec.runtime(),
         .metadata = .{ .cwd = root },
     };
 
@@ -801,7 +811,7 @@ test "display emits json data and deduplicated actions allowlist on a named surf
         .environ = .empty,
         .abort = &latch,
         .detail = &detail,
-        .display = .{ .ctx = &rec, .emit = Recorder.emit },
+        .runtime = rec.runtime(),
     };
 
     const raw_actions = [_]ActionArg{

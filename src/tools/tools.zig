@@ -23,6 +23,7 @@ const sandbox = @import("../sandbox/sandbox.zig");
 const agents = @import("../prompt/agents.zig");
 const FileCache = @import("../prompt/FileCache.zig");
 pub const Jobs = job.Jobs;
+pub const Runtime = @import("Runtime.zig");
 pub const Seen = @import("seen.zig").Seen;
 
 /// The most lines and bytes of text that one call returns by default.
@@ -58,7 +59,8 @@ pub const Context = struct {
     restart: ?*RestartPoint = null,
     /// Receives the detail of a failed call; the shared layer prefers it over the error name.
     detail: ?*?[]const u8 = null,
-    notify: ?Notify = null,
+    /// Agent-scoped core runtime capabilities (`display`, `notify`). Null when unavailable.
+    runtime: ?Runtime = null,
     /// Sets the text of the activity that a UI shows while the run goes on.
     /// Null when the call cannot.
     activity: ?Activity = null,
@@ -81,9 +83,6 @@ pub const Context = struct {
     /// Changes the working directory of the agent that made the call. Null
     /// when the call cannot.
     cd: ?Cd = null,
-    /// Displays user-facing visual or rich content inline in the calling agent's
-    /// transcript. Null when unavailable.
-    display: ?Display = null,
     /// The id of the call. Empty when the caller is not a model.
     call_id: []const u8 = "",
     /// Rendered one-line summary of the call, for background job labels. Empty when none.
@@ -278,21 +277,22 @@ pub const Context = struct {
     };
 
     /// Copies `self` into `arena` for background execution, clearing
-    /// turn-/session-scoped callbacks and deep-copying borrowed data.
+    /// turn-/session-scoped callbacks, retaining `runtime`, and deep-copying
+    /// borrowed data. Pair a successful snapshot with `release`.
     pub fn snapshot(self: Context, arena: Allocator) Allocator.Error!Context {
         var out: Context = undefined;
+        var retained_runtime: ?Runtime = null;
+        errdefer if (retained_runtime) |rt| rt.release();
         inline for (comptime std.meta.tags(std.meta.FieldEnum(Context))) |tag| {
             const name = @tagName(tag);
             @field(out, name) = switch (tag) {
                 .detail,
-                .notify,
                 .activity,
                 .actions,
                 .stopped,
                 .detach,
                 .restart,
                 .cd,
-                .display,
                 .seen,
                 .nested,
                 .output,
@@ -300,6 +300,11 @@ pub const Context = struct {
                 .job,
                 => null,
                 .io, .gpa, .environ, .abort, .jobs, .hidden, .depth, .lua, .lua_runtime, .tools => @field(self, name),
+                .runtime => blk: {
+                    const rt = if (self.runtime) |r| try r.retain(arena) else null;
+                    retained_runtime = rt;
+                    break :blk rt;
+                },
                 .background => true,
                 .background_mode => .tool_default,
                 .call_id => try arena.dupe(u8, self.call_id),
@@ -324,6 +329,14 @@ pub const Context = struct {
             };
         }
         return out;
+    }
+
+    /// Releases retained runtime resources owned by a snapshot context.
+    pub fn release(self: *Context) void {
+        if (self.runtime) |rt| {
+            self.runtime = null;
+            rt.release();
+        }
     }
 
     /// Shows `text` after the output that the call showed before. It ends
@@ -386,11 +399,8 @@ pub const Cd = struct {
     change: *const fn (ctx: *anyopaque, cwd: []const u8) anyerror!void,
 };
 
-/// Emits a user-facing `display` item on the calling agent's transcript.
+/// Payload types for user-facing `display` items emitted through `Runtime`.
 pub const Display = struct {
-    ctx: *anyopaque,
-    emit: *const fn (ctx: *anyopaque, item: Item) anyerror!void,
-
     pub const Item = struct {
         surface: ?[]const u8 = null,
         title: ?[]const u8 = null,
@@ -1412,14 +1422,26 @@ test "the definitions name the tools in order" {
     }
 }
 
-test "Context.snapshot clears turn-scoped callbacks and survives freeing caller-owned buffers" {
+test "Context.snapshot clears turn-scoped callbacks, retains runtime, and survives freeing caller-owned buffers" {
     var snap_arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer snap_arena.deinit();
 
     var abort: Latch = .{};
     var detail_slot: ?[]const u8 = null;
+    const RuntimeSpy = struct {
+        const Self = @This();
+        refs: usize = 0,
+        fn retain(raw: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.refs += 1;
+        }
+        fn release(raw: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.refs -= 1;
+        }
+    };
+    var rt_spy: RuntimeSpy = .{};
     const Stubs = struct {
-        fn notify(_: *anyopaque, _: Notify.Level, _: []const u8) void {}
         fn activity(_: *anyopaque, _: []const u8) void {}
         fn cd(_: *anyopaque, _: []const u8) anyerror!void {}
         fn output(_: *anyopaque, _: []const u8, _: []const u8) void {}
@@ -1456,7 +1478,11 @@ test "Context.snapshot clears turn-scoped callbacks and survives freeing caller-
             .environ = .empty,
             .abort = &abort,
             .detail = &detail_slot,
-            .notify = .{ .ctx = @ptrFromInt(8), .send = Stubs.notify },
+            .runtime = .{
+                .ptr = &rt_spy,
+                .agent_id = try caller.dupe(u8, "s1/1"),
+                .vtable = &.{ .retain = RuntimeSpy.retain, .release = RuntimeSpy.release },
+            },
             .activity = .{ .ctx = @ptrFromInt(8), .set = Stubs.activity },
             .sandbox = sb,
             .actions = &actions,
@@ -1489,10 +1515,12 @@ test "Context.snapshot clears turn-scoped callbacks and survives freeing caller-
         };
         snap = try ctx.snapshot(snap_arena.allocator());
     }
+    defer snap.release();
 
     try testing.expect(snap.background);
+    try testing.expectEqual(@as(usize, 1), rt_spy.refs);
+    try testing.expectEqualStrings("s1/1", snap.runtime.?.agent_id);
     try testing.expectEqual(null, snap.detail);
-    try testing.expectEqual(null, snap.notify);
     try testing.expectEqual(null, snap.activity);
     try testing.expectEqual(null, snap.actions);
     try testing.expectEqual(null, snap.cd);
@@ -1514,6 +1542,10 @@ test "Context.snapshot clears turn-scoped callbacks and survives freeing caller-
     try testing.expectEqualStrings("s1/1", snap.metadata.agent_id.?);
     try testing.expectEqualStrings("/work", snap.metadata.cwd.?);
     try testing.expectEqualStrings("s1", snap.metadata.parent.?);
+
+    snap.release();
+    try testing.expectEqual(@as(usize, 0), rt_spy.refs);
+    try testing.expectEqual(null, snap.runtime);
 }
 
 test "bad calls are error results" {

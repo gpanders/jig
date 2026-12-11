@@ -8753,8 +8753,9 @@ test "failing Lua hook reports its location and failed tool_result withholds res
             \\jig.tool { name = "say", execute = function() return "said sk-1" end }
         );
         const made = t.builder.registry();
+        const notify_sink = notices.sink();
         var ctx = t.dir.context();
-        ctx.notify = notices.sink();
+        ctx.runtime = tools.Runtime.fromNotify(&notify_sink);
 
         const withheld = made.call(ctx, t.dir.arena(), "say", "{}");
         try testing.expect(withheld.is_error);
@@ -9102,8 +9103,9 @@ test "a Lua tool_call hook that fails keeps the call from running" {
             \\jig.on("tool_call", function(_, call) error(call.args.key) end)
             \\jig.tool { name = "act", execute = function() ran = true return "acted" end }
         );
+        const notify_sink = notices.sink();
         var ctx = t.dir.context();
-        ctx.notify = notices.sink();
+        ctx.runtime = tools.Runtime.fromNotify(&notify_sink);
         const blocked = t.builder.registry().call(ctx, t.dir.arena(), "act", "{\"key\":\"sk-1\"}");
         try testing.expect(blocked.is_error);
         try testing.expectEqualStrings("not run: the hook init.lua:2 failed in tool_call", blocked.text);

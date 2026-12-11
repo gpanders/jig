@@ -283,11 +283,11 @@ pub const Registry = struct {
         args_json: []const u8,
     ) tools.Result {
         const made: Call = .{ .name = name, .args_json = args_json, .run = ctx.metadata, .abort = ctx.abort };
-        if (self.checkCall(ctx.notify, arena, made)) |blocked| return blocked;
-        // The user can interrupt while a hook waits for an answer.
+        const notify: ?tools.Notify = if (ctx.runtime) |*rt| rt.asNotify() else null;
+        if (self.checkCall(notify, arena, made)) |blocked| return blocked;
         if (ctx.abort.isSet()) return tools.plainResult(arena, "not run: aborted by user", true);
         const result = execute(ctx, arena, name, found, args_json);
-        return self.changeResult(ctx.notify, arena, made, result);
+        return self.changeResult(notify, arena, made, result);
     }
 
     /// Runs the `tool_call` hooks. Returns the result of a blocked call, or
@@ -1139,8 +1139,9 @@ test "hooks run in registration order while failing request/end hooks emit notic
     try builder.hook(BrokenHook.hook);
     try builder.hook(last.hook());
     const registry = builder.registry();
+    const notify_sink = notices.notify();
     var ctx = dir.context();
-    ctx.notify = notices.notify();
+    ctx.runtime = tools.Runtime.fromNotify(&notify_sink);
 
     const prompt = registry.turnStart(
         dir.arena(),
@@ -1183,8 +1184,9 @@ test "failing tool_call hook blocks call while failing tool_result withholds res
     defer notices.deinit();
     var counted: BrokenHook = .{};
     var later: TestHook = .{};
+    const notify_sink = notices.notify();
     var ctx = dir.context();
-    ctx.notify = notices.notify();
+    ctx.runtime = tools.Runtime.fromNotify(&notify_sink);
 
     var guarded: Registry.Builder = try .init(dir.arena());
     try guarded.register(counted.tool());
