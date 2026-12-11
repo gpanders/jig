@@ -4595,7 +4595,12 @@ fn track(
     number: u32,
     sending: *const Core.Sending,
 ) Allocator.Error!Core.Sending.Outcome {
+    const fresh = agent.reply == null;
     const reply = try self.replyOf(agent);
+    errdefer if (fresh) {
+        agent.reply = null;
+        reply.release();
+    };
     if (reply.trackerOf(owner.id)) |tracker| {
         reply.retain();
         return .{ .joined = tracker };
@@ -4721,8 +4726,9 @@ fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sendin
 }
 
 fn cancelSendOutcome(self: *Loop, target: *Node, outcome: Core.Sending.Outcome) void {
-    if (outcome == .created) target.reply.?.dropLastTracker(outcome.created);
+    const created = if (outcome == .created) outcome.created else null;
     outcome.release();
+    if (created) |tracker| target.reply.?.dropLastTracker(tracker);
     if (target.machine().quiescent()) self.finishWork(target);
 }
 
@@ -4994,9 +5000,16 @@ fn restoreTrackers(self: *Loop, child: *Node, trackers: []const Journal.Restart.
         if (reply.trackerOf(owner.id) != null) continue;
         const label = if (tracker.label.len > 0) tracker.label else child.title;
         const restored = reply.addTracker(owner.id, label, tracker.call_id) catch continue;
-        _ = restored.start(self.core, tracker.job_id) catch continue;
+        _ = restored.start(self.core, tracker.job_id) catch {
+            reply.dropLastTracker(restored);
+            continue;
+        };
         if (!owner.machine().has_jobs) setFact(owner, .{ .jobs_running = true });
     }
+    if (child.reply) |reply| if (child.machine().quiescent() and reply.trackers.items.len == 0) {
+        child.reply = null;
+        reply.release();
+    };
 }
 
 fn addRestored(self: *Loop, session: *Session) !*Node {

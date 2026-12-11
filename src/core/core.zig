@@ -17,6 +17,7 @@ const system_prompt = @import("../prompt/prompt.zig");
 const Latch = @import("../base/Latch.zig");
 const Locked = @import("../base/Locked.zig").Locked;
 const Pending = @import("../base/pending.zig").Pending;
+const RefCounted = @import("../base/RefCounted.zig").RefCounted;
 const sandbox = @import("../sandbox/sandbox.zig");
 const Sandbox = sandbox.Sandbox;
 const http = @import("../providers/http.zig");
@@ -3040,8 +3041,7 @@ pub const Core = struct {
         gpa: std.mem.Allocator,
         io: std.Io,
         agent_id: []const u8,
-        lock: std.Io.Mutex = .init,
-        refs: u32 = 1,
+        rc: RefCounted = .init(1),
         done: Latch = .{},
         status: Jobs.Status = .completed,
         header: []const u8 = "",
@@ -3058,26 +3058,19 @@ pub const Core = struct {
         }
 
         pub fn retain(self: *Reply) void {
-            self.lock.lockUncancelable(self.io);
-            defer self.lock.unlock(self.io);
-            std.debug.assert(self.refs > 0);
-            self.refs += 1;
+            self.rc.retain();
         }
 
         /// Frees the reply and its trackers when this was the last reference.
         pub fn release(self: *Reply) void {
-            self.lock.lockUncancelable(self.io);
-            std.debug.assert(self.refs > 0);
-            self.refs -= 1;
-            const last = self.refs == 0;
-            self.lock.unlock(self.io);
-            if (!last) return;
+            if (!self.rc.release()) return;
             const gpa = self.gpa;
             for (self.trackers.items) |tracker| tracker.destroy(gpa);
             self.trackers.deinit(gpa);
             gpa.free(self.agent_id);
             if (self.header.len > 0) gpa.free(self.header);
             if (self.text.len > 0) gpa.free(self.text);
+            self.* = undefined;
             gpa.destroy(self);
         }
 
@@ -3115,13 +3108,13 @@ pub const Core = struct {
         /// Removes `tracker`, the last one added. Its job never started.
         pub fn dropLastTracker(self: *Reply, tracker: *Tracker) void {
             std.debug.assert(self.trackers.pop().? == tracker);
-            std.debug.assert(!tracker.job_known.isSet());
+            std.debug.assert(tracker.job_id.load(.acquire) == 0);
             tracker.destroy(self.gpa);
         }
 
         /// Blocks until the reply is resolved or `abort` or `cancel` is set.
         /// Returns true when it was resolved.
-        pub fn waitDone(self: *Reply, abort: *const Latch, cancel: ?*const Latch) bool {
+        pub fn waitDone(self: *Reply, abort: ?*const Latch, cancel: ?*const Latch) bool {
             const io = self.io;
             var wake: std.Io.Event = .unset;
             var on_done: Latch.Listener = .{ .event = &wake };
@@ -3129,11 +3122,14 @@ pub const Core = struct {
             var on_cancel: Latch.Listener = .{ .event = &wake };
             self.done.listen(io, &on_done);
             defer self.done.unlisten(io, &on_done);
-            abort.listen(io, &on_abort);
-            defer abort.unlisten(io, &on_abort);
+            if (abort) |a_latch| a_latch.listen(io, &on_abort);
+            defer if (abort) |a_latch| a_latch.unlisten(io, &on_abort);
             if (cancel) |c_latch| c_latch.listen(io, &on_cancel);
             defer if (cancel) |c_latch| c_latch.unlisten(io, &on_cancel);
-            while (!self.done.isSet() and !abort.isSet() and !(if (cancel) |c_latch| c_latch.isSet() else false)) {
+            while (!self.done.isSet() and
+                !(if (abort) |a_latch| a_latch.isSet() else false) and
+                !(if (cancel) |c_latch| c_latch.isSet() else false))
+            {
                 wake.waitUncancelable(io);
                 wake.reset();
             }
@@ -3180,6 +3176,7 @@ pub const Core = struct {
             gpa.free(self.label);
             gpa.free(self.call_id);
             tools.content.deinitBody(gpa, self.body);
+            self.* = undefined;
             gpa.destroy(self);
         }
 
@@ -3200,8 +3197,8 @@ pub const Core = struct {
         pub fn start(self: *Tracker, core: *Core, id: ?u32) Jobs.Error!u32 {
             self.reply.retain();
             const state = core.gpa.create(Job) catch {
-                self.reply.release();
                 self.setJob(0);
+                self.reply.release();
                 return error.OutOfMemory;
             };
             state.* = .{ .core = core, .tracker = self };
@@ -3217,8 +3214,8 @@ pub const Core = struct {
                 .deinit = Job.deinit,
             }) catch |err| {
                 core.gpa.destroy(state);
-                self.reply.release();
                 self.setJob(0);
+                self.reply.release();
                 return err;
             };
             self.setJob(job_id);
@@ -3233,10 +3230,9 @@ pub const Core = struct {
                 const self: *Job = @ptrCast(@alignCast(raw));
                 const tracker = self.tracker;
                 const reply = tracker.reply;
-                var never: Latch = .{};
                 if (!reply.waitDone(handle.abort(), null)) {
                     self.core.stopAgent(reply.agent_id);
-                    _ = reply.waitDone(&never, null);
+                    _ = reply.waitDone(null, null);
                 }
                 if (reply.status == .completed and reply.text.len > 0) {
                     var body_arena: std.heap.ArenaAllocator = .init(self.core.gpa);
@@ -24344,14 +24340,13 @@ test "random requests and model replies get one response each and leave no run r
     } });
 }
 
-test "a reply gives every waiter the same result" {
+test "a reply returns the same result to every waiter" {
     const reply = try Core.Reply.create(testing.allocator, testing.io, "agent");
     reply.retain();
     reply.retain();
     reply.resolve(.completed, try testing.allocator.dupe(u8, "header"), try testing.allocator.dupe(u8, "text"));
-    var never: Latch = .{};
     for (0..2) |_| {
-        try testing.expect(reply.waitDone(&never, null));
+        try testing.expect(reply.waitDone(null, null));
         try testing.expectEqual(Jobs.Status.completed, reply.status);
         try testing.expectEqualStrings("header", reply.header);
         try testing.expectEqualStrings("text", reply.text);
@@ -24378,4 +24373,71 @@ test "a reply frees its trackers with its last reference" {
     reply.resolve(.stopped, "", "");
     reply.release();
     reply.release();
+}
+
+test "a full-queue send failure from an ancestor without a tracker cleans up safely" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var tmp = try helpers.TempDir.init(io);
+        defer tmp.cleanup();
+        var jobs: Jobs = .init(testing.allocator, io);
+        defer jobs.deinit();
+        var kinds: tools.agent.Agents = .{};
+        const registry = try agentRegistry(arena, &kinds);
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        options.session_id = "20260102T030405-0123abcd";
+        options.session_dir = tmp.dir;
+        options.jobs = &jobs;
+
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{
+                .calls = &.{toolCall("a1", "agent__spawn", "{\"title\":\"worker\",\"prompt\":\"first\"}")},
+                .finish = .tool_calls,
+                .prompt = "start",
+            },
+            .{ .text = &.{"first done"}, .prompt = "first" },
+            .{ .text = &.{"spawned"}, .prompt = "start" },
+            .{ .text = &.{"noted"}, .prompt = "start" },
+            .{ .text = &.{"user holding"}, .hold = true, .prompt = "first" },
+            .{ .text = &.{"drained"}, .prompt = "first" },
+        }, options);
+        defer harness.deinit();
+        kinds.spawner = harness.core.spawner();
+
+        const child_id = "20260102T030405-0123abcd/1";
+        try harness.submit("start");
+        try harness.waitQuiescent(child_id);
+        try harness.waitQuiescent(harness.core.id);
+
+        const hold_res = harness.core.sendPayloadFrom(arena, null, &.{1}, .{ .text = "hold" }, false, true);
+        try testing.expect(!hold_res.is_error);
+        try harness.script.waitForCount(5);
+
+        for (0..Core.max_queued) |_| {
+            const q = harness.core.sendPayloadFrom(arena, null, &.{1}, .{ .text = "fill" }, false, true);
+            try testing.expect(!q.is_error);
+        }
+
+        const refused = harness.core.sendPayloadFrom(
+            arena,
+            harness.core.id,
+            &.{1},
+            .{ .text = "overflow" },
+            false,
+            true,
+        );
+        try testing.expect(refused.is_error);
+        try testing.expectEqualStrings("not sent to agent 1: the queue of agent 1 is full", refused.text);
+
+        harness.script.release();
+        try harness.waitQuiescent(child_id);
+        try harness.waitQuiescent(harness.core.id);
+    }
 }
