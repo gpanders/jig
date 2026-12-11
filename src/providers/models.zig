@@ -53,6 +53,8 @@ pub const AnthropicOptions = struct {
     threads: ?bool = null,
     /// Sends eligible tool schemas with `strict: true`. On by default.
     strict_tools: ?bool = null,
+    /// Sends `eager_input_streaming: true` on tool definitions. On by default.
+    eager_input_streaming: ?bool = null,
 };
 
 /// When a conversation is compacted for one model. Null leaves a field to

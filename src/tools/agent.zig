@@ -321,13 +321,18 @@ fn executeMessage(
 
 fn renderMessage(
     _: *const tools.Tool,
-    _: tools.RenderContext,
+    ctx: tools.RenderContext,
     arena: Allocator,
     args_json: []const u8,
 ) Allocator.Error!?tools.RenderedCall {
-    const args = std.json.parseFromSliceLeaky(MessageArgs, arena, args_json, .{ .ignore_unknown_fields = true }) catch
+    const args = std.json.parseFromSliceLeaky(MessageArgs, arena, args_json, .{ .ignore_unknown_fields = true }) catch {
+        if (ctx.partial) return .{ .summary = &.{} };
         return .{ .summary = try tools.content.text(arena, args_json) };
-    const to = try recipients(arena, args.to) orelse return .{ .summary = try tools.content.text(arena, args_json) };
+    };
+    const to = try recipients(arena, args.to) orelse {
+        if (ctx.partial) return .{ .summary = &.{} };
+        return .{ .summary = try tools.content.text(arena, args_json) };
+    };
     var out: std.Io.Writer.Allocating = .init(arena);
     const writer = &out.writer;
     writer.writeAll("to ") catch return error.OutOfMemory;
@@ -407,10 +412,15 @@ fn render(
     arena: Allocator,
     args_json: []const u8,
 ) Allocator.Error!?tools.RenderedCall {
-    const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{ .ignore_unknown_fields = true }) catch
+    const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{ .ignore_unknown_fields = true }) catch blk: {
+        if (ctx.partial) {
+            break :blk (try tools.parseStreamingArgs(Args, arena, args_json)) orelse return .{ .summary = &.{} };
+        }
         return .{ .summary = try tools.content.text(arena, args_json) };
+    };
     const name = if (args.agent) |agent| agent.value else default.name;
     const title = args.title.value;
+    if (ctx.partial and title.len == 0) return .{ .summary = &.{} };
     const summary = if (args.cwd) |dir|
         try arena.print("{s}: {s} ({s})", .{ name, title, ctx.path(dir.value) })
     else

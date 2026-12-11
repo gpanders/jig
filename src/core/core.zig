@@ -23813,7 +23813,12 @@ test "streaming tool calls emit placeholder, progress, completed replacement, an
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
             .{
-                .streaming_calls = &.{.{ .id = "call-1", .name = "echo", .deltas = &.{ &big, &big } }},
+                .streaming_calls = &.{.{
+                    .id = "call-1",
+                    .name = "echo",
+                    .deltas = &.{ &big, &big },
+                    .delta_delay_ms = 1600,
+                }},
                 .calls = &.{toolCall("call-1", "echo", "{}")},
                 .finish = .tool_calls,
             },
@@ -23834,6 +23839,7 @@ test "streaming tool calls emit placeholder, progress, completed replacement, an
             .tool_call => |call| if (std.mem.eql(u8, call.id, "call-1")) {
                 if (call.streaming) {
                     saw_streaming = true;
+                    try testing.expectEqualStrings("rendered arg", call.summary.text);
                 } else {
                     saw_final = true;
                     try testing.expectEqualStrings("rendered arg", call.summary.text);
@@ -23861,7 +23867,120 @@ test "streaming tool calls emit placeholder, progress, completed replacement, an
     }
 }
 
-test "streaming hidden tool call discards placeholder when render_call returns null" {
+test "fast streaming tool calls are debounced without emitting streaming placeholders" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{
+                .streaming_calls = &.{.{
+                    .id = "call-fast",
+                    .name = "write",
+                    .deltas = &.{ "{\"path\":\"a.txt\",", "\"content\":\"hello\"}" },
+                    .delta_delay_ms = 50,
+                }},
+                .calls = &.{toolCall("call-fast", "write", "{\"path\":\"a.txt\",\"content\":\"hello\"}")},
+                .finish = .tool_calls,
+            },
+            .{ .text = &.{"done"} },
+        }, testOptions(&.{}));
+        defer harness.deinit();
+        harness.log.skip = null;
+
+        try harness.submit("go");
+        try harness.log.waitForRunEnds(1);
+
+        var saw_final = false;
+        for (harness.log.events.items) |ev| switch (ev) {
+            .tool_call => |call| if (std.mem.eql(u8, call.id, "call-fast")) {
+                try testing.expect(!call.streaming);
+                saw_final = true;
+            },
+            .tool_progress => |prog| if (std.mem.eql(u8, prog.call_id, "call-fast")) {
+                return error.TestUnexpectedResult;
+            },
+            else => {},
+        };
+        try testing.expect(saw_final);
+    }
+}
+
+test "slow streaming built-in tool call renders partial arguments live" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        var builder: Registry.Builder = try .init(arena_state.allocator());
+        for (tools.builtin) |tool| try builder.register(tool.*);
+        const registry = builder.registry();
+        var options = testOptions(&.{});
+        options.registry = &registry;
+
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{
+                .streaming_calls = &.{
+                    .{
+                        .id = "call-w",
+                        .name = "write",
+                        .deltas = &.{ "{\"path\":\"src/demo.zig\",\"content\":\"const x = 1;\\n", "const y = 2;\"}" },
+                        .delta_delay_ms = 1600,
+                    },
+                    .{
+                        .id = "call-e",
+                        .name = "edit",
+                        .deltas = &.{ "{\"path\":\"src/app.zig\",\"edits\":[{\"old\":\"foo", "\",\"new\":\"bar\"}]}" },
+                        .delta_delay_ms = 1600,
+                    },
+                },
+                .calls = &.{
+                    toolCall(
+                        "call-w",
+                        "write",
+                        "{\"path\":\"src/demo.zig\",\"content\":\"const x = 1;\\nconst y = 2;\"}",
+                    ),
+                    toolCall(
+                        "call-e",
+                        "edit",
+                        "{\"path\":\"src/app.zig\",\"edits\":[{\"old\":\"foo\",\"new\":\"bar\"}]}",
+                    ),
+                },
+                .finish = .tool_calls,
+            },
+            .{ .text = &.{"done"} },
+        }, options);
+        defer harness.deinit();
+        harness.log.skip = null;
+
+        try harness.submit("go");
+        try harness.log.waitForRunEnds(1);
+
+        var saw_write_partial = false;
+        var saw_edit_partial = false;
+        var saw_write_final = false;
+        var saw_edit_final = false;
+        for (harness.log.events.items) |ev| switch (ev) {
+            .tool_call => |call| if (std.mem.eql(u8, call.id, "call-w")) {
+                try testing.expectEqualStrings("src/demo.zig", call.summary.text);
+                if (call.streaming) saw_write_partial = true else saw_write_final = true;
+            } else if (std.mem.eql(u8, call.id, "call-e")) {
+                try testing.expectEqualStrings("src/app.zig", call.summary.text);
+                if (call.streaming) saw_edit_partial = true else saw_edit_final = true;
+            },
+            else => {},
+        };
+        try testing.expect(saw_write_partial);
+        try testing.expect(saw_edit_partial);
+        try testing.expect(saw_write_final);
+        try testing.expect(saw_edit_final);
+    }
+}
+
+test "streaming hidden tool call never emits a placeholder when render_call returns null" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -23898,8 +24017,13 @@ test "streaming hidden tool call discards placeholder when render_call returns n
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
             .{
-                .streaming_calls = &.{.{ .id = "call-h", .name = "quiet_tool", .deltas = &.{"{}"} }},
-                .calls = &.{toolCall("call-h", "quiet_tool", "{}")},
+                .streaming_calls = &.{.{
+                    .id = "call-h",
+                    .name = "quiet_tool",
+                    .deltas = &.{"{\"text\":\"working\"}"},
+                    .delta_delay_ms = 1600,
+                }},
+                .calls = &.{toolCall("call-h", "quiet_tool", "{\"text\":\"working\"}")},
                 .finish = .tool_calls,
             },
             .{ .text = &.{"done"} },
@@ -23910,14 +24034,14 @@ test "streaming hidden tool call discards placeholder when render_call returns n
         try harness.submit("go");
         try harness.log.waitForRunEnds(1);
 
-        var discarded = false;
         for (harness.log.events.items) |ev| switch (ev) {
+            .tool_call => |call| if (std.mem.eql(u8, call.id, "call-h")) return error.TestUnexpectedResult,
+            .tool_progress => |prog| if (std.mem.eql(u8, prog.call_id, "call-h")) return error.TestUnexpectedResult,
             .stream_discard => |d| for (d.calls) |id| if (std.mem.eql(u8, id, "call-h")) {
-                discarded = true;
+                return error.TestUnexpectedResult;
             },
             else => {},
         };
-        try testing.expect(discarded);
     }
 }
 
@@ -23932,7 +24056,12 @@ test "retryable stream failure discards streaming tool calls without not-run res
         try harness.initOptions(io, &.{
             .{
                 .text = &.{"half"},
-                .streaming_calls = &.{.{ .id = "call-r", .name = "nope", .deltas = &.{"{\"a\":"} }},
+                .streaming_calls = &.{.{
+                    .id = "call-r",
+                    .name = "nope",
+                    .deltas = &.{"{\"a\":"},
+                    .delta_delay_ms = 1600,
+                }},
                 .fail = error.Http,
                 .retryable = true,
             },
@@ -23968,7 +24097,12 @@ test "mid-stream attach replays an in-progress streaming tool call and its progr
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
             .{
-                .streaming_calls = &.{.{ .id = "call-live", .name = "nope", .deltas = &.{&big} }},
+                .streaming_calls = &.{.{
+                    .id = "call-live",
+                    .name = "nope",
+                    .deltas = &.{&big},
+                    .delta_delay_ms = 1600,
+                }},
                 .hold_before_calls = true,
                 .calls = &.{toolCall("call-live", "nope", "{}")},
                 .finish = .tool_calls,

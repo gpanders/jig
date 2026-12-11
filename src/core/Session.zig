@@ -19,6 +19,7 @@ const actions = @import("../protocol/actions.zig");
 
 const Journal = @import("../session/Journal.zig");
 const compaction = @import("compaction.zig");
+const PartialObject = @import("partial_json.zig").PartialObject;
 const agents = @import("../prompt/agents.zig");
 const system_prompt = @import("../prompt/prompt.zig");
 const HookPrompt = @import("../tools/registry.zig").Prompt;
@@ -2640,15 +2641,20 @@ pub const Stream = struct {
     /// The ids of the kept calls hidden from clients. In `arena`.
     hidden: []const []const u8 = &.{},
 
+    const streaming_delay_ms: i64 = 1500;
     const progress_min_bytes: usize = 1024;
     const progress_min_ms: i64 = 150;
 
     const StreamingCall = struct {
         id: []u8,
+        name: []u8,
+        partial: PartialObject,
         bytes: usize = 0,
         started_ms: i64 = 0,
+        last_check_ms: ?i64 = null,
         last_progress_bytes: usize = 0,
-        last_progress_ms: i64 = 0,
+        last_progress_ms: ?i64 = null,
+        last_summary_hash: u64 = 0,
         shown: bool = false,
         completed: bool = false,
     };
@@ -2659,7 +2665,11 @@ pub const Stream = struct {
         self.thinking.deinit(gpa);
         for (self.calls.items) |call| call.deinit(gpa);
         self.calls.deinit(gpa);
-        for (self.streaming_calls.items) |entry| gpa.free(entry.id);
+        for (self.streaming_calls.items) |*entry| {
+            gpa.free(entry.id);
+            gpa.free(entry.name);
+            entry.partial.deinit();
+        }
         self.streaming_calls.deinit(gpa);
         if (self.state) |state| state.deinit(gpa);
         self.arena.deinit();
@@ -2732,49 +2742,100 @@ pub const Stream = struct {
 
     fn onCallStart(ctx: *anyopaque, id: []const u8, name: []const u8) void {
         const self: *Stream = @ptrCast(@alignCast(ctx));
-        const gpa = self.session.core.gpa;
         self.begin();
-        if (self.findStreamingCall(id) != null) return;
-        const owned_id = gpa.dupe(u8, id) catch return self.failOutOfMemory();
-        self.streaming_calls.append(gpa, .{
-            .id = owned_id,
-            .started_ms = self.session.clock(),
-        }) catch {
-            gpa.free(owned_id);
-            return self.failOutOfMemory();
-        };
         if (self.session.quiet) return;
-        const entry = &self.streaming_calls.items[self.streaming_calls.items.len - 1];
-        const wire_id = self.session.wireId(id) catch return self.failOutOfMemory();
-        const call_name = gpa.dupe(u8, name) catch {
-            gpa.free(wire_id);
-            return self.failOutOfMemory();
-        };
-        entry.shown = true;
+        self.startStreamingCall(id, name) catch self.failOutOfMemory();
+    }
+
+    fn startStreamingCall(self: *Stream, id: []const u8, name: []const u8) std.mem.Allocator.Error!void {
+        if (self.findStreamingCall(id) != null) return;
+        const gpa = self.session.core.gpa;
+        const owned_id = try gpa.dupe(u8, id);
+        errdefer gpa.free(owned_id);
+        const owned_name = try gpa.dupe(u8, name);
+        errdefer gpa.free(owned_name);
+        try self.streaming_calls.append(gpa, .{
+            .id = owned_id,
+            .name = owned_name,
+            .partial = .init(gpa),
+            .started_ms = self.session.clock(),
+        });
+    }
+
+    fn onCallDelta(ctx: *anyopaque, id: []const u8, delta: []const u8) void {
+        const self: *Stream = @ptrCast(@alignCast(ctx));
+        if (self.session.quiet or delta.len == 0) return;
+        const entry = self.findStreamingCall(id) orelse return;
+        if (entry.completed) return;
+        entry.bytes += delta.len;
+        entry.partial.feed(delta);
+        const now_ms = self.session.clock();
+        if (!entry.shown) {
+            if (now_ms - entry.started_ms < streaming_delay_ms) return;
+            if (entry.last_check_ms) |last| if (now_ms - last < progress_min_ms) return;
+            entry.last_check_ms = now_ms;
+            self.updateStreamingView(entry, now_ms);
+            return;
+        }
+        const bytes_due = entry.bytes - entry.last_progress_bytes >= progress_min_bytes;
+        const time_due = now_ms - (entry.last_progress_ms orelse entry.started_ms) >= progress_min_ms;
+        if (!bytes_due and !time_due) return;
+        self.updateStreamingView(entry, now_ms);
+    }
+
+    fn updateStreamingView(self: *Stream, entry: *StreamingCall, now_ms: i64) void {
+        const gpa = self.session.core.gpa;
+        var scratch_state: std.heap.ArenaAllocator = .init(gpa);
+        defer scratch_state.deinit();
+        const scratch = scratch_state.allocator();
+        const snap = entry.partial.snapshot(scratch) catch return;
+        const shown = renderCall(scratch, self.session, entry.name, snap, true) catch return;
+        switch (shown) {
+            .nothing => {
+                if (entry.shown) {
+                    entry.shown = false;
+                    self.discardStreamingCall(entry.id);
+                }
+                return;
+            },
+            .view => |view| {
+                const hash = streamingSummaryHash(view.name orelse entry.name, view.summary);
+                if (!entry.shown or hash != entry.last_summary_hash) {
+                    self.sendStreamingCall(entry.id, view.name orelse entry.name, view.summary) catch return;
+                    entry.shown = true;
+                    entry.last_summary_hash = hash;
+                }
+            },
+        }
+        entry.last_progress_bytes = entry.bytes;
+        entry.last_progress_ms = now_ms;
+        self.sendStreamingProgress(entry.id, entry.bytes);
+    }
+
+    fn sendStreamingCall(self: *Stream, raw_id: []const u8, name: []const u8, summary: Block) !void {
+        const gpa = self.session.core.gpa;
+        const wire_id = try self.session.wireId(raw_id);
+        errdefer gpa.free(wire_id);
+        const call_name = try gpa.dupe(u8, name);
+        errdefer gpa.free(call_name);
+        const call_summary = try summary.dupe(gpa);
+        errdefer call_summary.deinit(gpa);
         self.session.send(.{ .tool_call = .{
             .id = wire_id,
             .name = call_name,
-            .summary = .{},
+            .summary = call_summary,
             .body = &.{},
             .streaming = true,
         } });
     }
 
-    fn onCallDelta(ctx: *anyopaque, id: []const u8, delta: []const u8) void {
-        const self: *Stream = @ptrCast(@alignCast(ctx));
-        if (delta.len == 0) return;
-        const entry = self.findStreamingCall(id) orelse return;
-        if (entry.completed) return;
-        entry.bytes += delta.len;
-        if (self.session.quiet or !entry.shown) return;
-        const now_ms = self.session.clock();
-        const bytes_due = entry.bytes - entry.last_progress_bytes >= progress_min_bytes;
-        const time_due = now_ms - (if (entry.last_progress_ms > 0) entry.last_progress_ms else entry.started_ms) >=
-            progress_min_ms;
-        if (!bytes_due and !time_due) return;
-        entry.last_progress_bytes = entry.bytes;
-        entry.last_progress_ms = now_ms;
-        self.sendStreamingProgress(id, entry.bytes);
+    fn streamingSummaryHash(name: []const u8, summary: Block) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(name);
+        hasher.update("\x00");
+        hasher.update(summary.text);
+        hasher.update(std.mem.sliceAsBytes(summary.runs));
+        return hasher.final();
     }
 
     fn sendStreamingProgress(self: *Stream, raw_id: []const u8, bytes: usize) void {
@@ -2807,6 +2868,7 @@ pub const Stream = struct {
             self.session,
             owned.name,
             owned.args_json,
+            false,
         ) catch return self.failOutOfMemory();
         self.shown.append(self.arena.allocator(), shown) catch return self.failOutOfMemory();
         const was_streaming = if (self.findStreamingCall(owned.id)) |entry| blk: {
@@ -2858,6 +2920,7 @@ pub const Stream = struct {
         session: *const Session,
         name: []const u8,
         args_json: []const u8,
+        partial: bool,
     ) !Journal.Assistant.Shown {
         const span = trace.begin("agent.render_call");
         defer span.end();
@@ -2866,6 +2929,7 @@ pub const Stream = struct {
             .cwd = session.place.cwd,
             .session = if (session.core.recorded()) session.core.id else null,
             .tools = .{ .registry = core.currentRegistry(), .ctx = session, .allows = Session.allows },
+            .partial = partial,
         };
         const rendered = try core.currentRegistry().renderCall(arena, ctx, name, args_json) orelse return .nothing;
         const renamed = if (rendered.name) |shown| !std.mem.eql(u8, shown, name) else false;

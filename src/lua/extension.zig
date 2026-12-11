@@ -4136,8 +4136,10 @@ const CallShow = struct {
     fn body(vm: *lua.Vm, self: *CallShow) void {
         const state = vm.state;
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
-        pushBase(state, self.host, renderBase(self.ctx), 1);
+        pushBase(state, self.host, renderBase(self.ctx), 2);
         setTools(state, self.host, self.of, .render_call);
+        c.lua_pushboolean(state, @intFromBool(self.ctx.partial));
+        c.lua_setfield(state, -2, "partial");
         lua.pushJson(state, self.args);
         c.lua_callk(state, 2, 2, 0, null);
         const who = "rendercall";
@@ -4158,11 +4160,11 @@ fn showCall(
     const renderer = switch (Renderer.of("render_call", self)) {
         .lua => |renderer| renderer,
         .tool => |found| return found.render_call.?(found, ctx, arena, args_json),
-        .none => return try rawCall(arena, args_json),
+        .none => return if (ctx.partial) .{ .summary = &.{} } else try rawCall(arena, args_json),
     };
     const host = luaTool(self).?.host;
     const args = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch {
-        return try rawCall(arena, args_json);
+        return if (ctx.partial) .{ .summary = &.{} } else try rawCall(arena, args_json);
     };
     var show: CallShow = .{
         .host = host,
@@ -4177,7 +4179,7 @@ fn showCall(
     defer work.deinit();
     work.rendering = .{ .ctx = ctx };
     host.runBody(&work, CallShow, CallShow.body, &show) catch {
-        // A cancelled render drops its error without emitting a notice.
+        if (ctx.partial) return .{ .summary = &.{} };
         if (work.request.stopped != .interrupted) {
             host.showLine(.err, renderFailure(arena, self.name, "rendercall", work.message()));
         }
@@ -8278,6 +8280,45 @@ test "a render function that fails shows as a tool without one, with a notice" {
         try testing.expectEqualStrings("{}", (try made.renderCall(arena, .{}, "styled", "{}")).?.summary[0].text);
         try testing.expectStringEndsWith(t.lastNotice(), "a span has an unknown attribute blink");
         try testing.expectEqual(5, t.host.notices.items.len);
+
+        const streaming_broken = (try made.renderCall(arena, .{ .partial = true }, "broken", "{}")).?;
+        try testing.expectEqual(@as(usize, 0), streaming_broken.summary.len);
+        try testing.expectEqual(5, t.host.notices.items.len);
+
+        try t.loadClean(
+            \\jig.tool { name = "hidden", execute = function() return "ok" end, rendercall = function() return nil end }
+            \\jig.tool { name = "needs_url", execute = function() return "ok" end,
+            \\  rendercall = function(ctx, args)
+            \\    if ctx.partial and not args.url then return "waiting" end
+            \\    return args.url .. (ctx.partial and "…" or "!")
+            \\  end }
+            \\jig.tool { name = "strict_url", execute = function() return "ok" end,
+            \\  rendercall = function(_, args) return args.url .. "!" end }
+        );
+        const made_streaming = t.builder.registry();
+        try testing.expectEqual(
+            @as(?tools.RenderedCall, null),
+            try made_streaming.renderCall(arena, .{ .partial = true }, "hidden", "{}"),
+        );
+        const partial_missing = (try made_streaming.renderCall(arena, .{ .partial = true }, "strict_url", "{}")).?;
+        try testing.expectEqual(@as(usize, 0), partial_missing.summary.len);
+        try testing.expectEqual(5, t.host.notices.items.len);
+        const partial_flag_missing = (try made_streaming.renderCall(arena, .{ .partial = true }, "needs_url", "{}")).?;
+        try testing.expectEqualStrings("waiting", partial_flag_missing.summary[0].text);
+        const partial_present = (try made_streaming.renderCall(
+            arena,
+            .{ .partial = true },
+            "needs_url",
+            "{\"url\":\"https://x\"}",
+        )).?;
+        try testing.expectEqualStrings("https://x\u{2026}", partial_present.summary[0].text);
+        const final_present = (try made_streaming.renderCall(
+            arena,
+            .{},
+            "needs_url",
+            "{\"url\":\"https://x\"}",
+        )).?;
+        try testing.expectEqualStrings("https://x!", final_present.summary[0].text);
 
         try t.loadClean(
             \\jig.tool {

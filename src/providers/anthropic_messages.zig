@@ -158,6 +158,7 @@ fn writeRequest(
 
 fn writeTools(scratch: Allocator, json: *std.json.Stringify, request: provider.Request) chaining.Error!void {
     const strict_tools = request.model.anthropic.strict_tools orelse true;
+    const eager = request.model.anthropic.eager_input_streaming orelse true;
     const selected = if (strict_tools) blk: {
         const raw_schemas = try scratch.alloc([]const u8, request.tools.count());
         for (request.tools.values(), raw_schemas) |tool, *dst| dst.* = tool.parameters_json;
@@ -174,6 +175,10 @@ fn writeTools(scratch: Allocator, json: *std.json.Stringify, request: provider.R
         try json.write(tool.description);
         if (strict_json != null) {
             try json.objectField("strict");
+            try json.write(true);
+        }
+        if (eager) {
+            try json.objectField("eager_input_streaming");
             try json.write(true);
         }
         try json.objectField("input_schema");
@@ -214,6 +219,7 @@ fn fixedDigest(request: provider.Request) [2 * Sha256.digest_length]u8 {
         },
     }
     chaining.hashPart(&hash, if (request.model.anthropic.strict_tools orelse true) "strict" else "relaxed");
+    chaining.hashPart(&hash, if (request.model.anthropic.eager_input_streaming orelse true) "eager" else "buffered");
     for (request.tools.keys(), request.tools.values()) |name, tool| {
         chaining.hashPart(&hash, name);
         chaining.hashPart(&hash, tool.description);
@@ -545,15 +551,7 @@ pub const Parser = struct {
                     }
                 }
             },
-            .content_block_stop => {
-                if (event.index >= self.blocks.items.len) return false;
-                const block = &self.blocks.items[event.index];
-                if (block.kind == .tool_use and block.content.items.len > 0 and
-                    !(try std.json.validate(arena, block.content.items)))
-                {
-                    return self.diagnostics.fail("the input of the call of {s} is not JSON", .{block.name.items});
-                }
-            },
+            .content_block_stop => {},
             .message_delta => {
                 self.addUsage(event.usage);
                 if (event.delta) |delta| if (delta.stop_reason) |reason| {
@@ -648,8 +646,13 @@ pub const Parser = struct {
 
         self.blocks.lockPointers();
         defer self.blocks.unlockPointers();
+        const arena = self.arena.allocator();
         for (self.blocks.items) |block| {
             if (block.kind != .tool_use) continue;
+            if (block.content.items.len > 0 and !(try std.json.validate(arena, block.content.items))) {
+                if (finish == .length) continue;
+                return self.diagnostics.fail("the input of the call of {s} is not JSON", .{block.name.items});
+            }
             const args = if (block.content.items.len > 0) block.content.items else "{}";
             out.toolCall(.{ .id = block.id.items, .name = block.name.items, .args_json = args });
         }
@@ -817,6 +820,7 @@ test "request body includes model, cached system prompt, turns and tools" {
     for (tools.builtin, sent_tools) |definition, tool| {
         try testing.expectEqualStrings(definition.name, tool.object.get("name").?.string);
         try testing.expectEqualStrings(definition.description, tool.object.get("description").?.string);
+        try testing.expect(tool.object.get("eager_input_streaming").?.bool);
         const input_schema = tool.object.get("input_schema").?.object;
         try testing.expectEqualStrings("object", input_schema.get("type").?.string);
         if (tool.object.get("strict")) |flag| {
@@ -829,6 +833,7 @@ test "request body includes model, cached system prompt, turns and tools" {
 
     var relaxed = test_model;
     relaxed.anthropic.strict_tools = false;
+    relaxed.anthropic.eager_input_streaming = false;
     const relaxed_body = try http.bodyOf(@This(), arena, .{
         .system = "",
         .messages = &messages,
@@ -837,6 +842,7 @@ test "request body includes model, cached system prompt, turns and tools" {
     });
     for (relaxed_body.get("tools").?.array.items) |tool| {
         try testing.expect(tool.object.get("strict") == null);
+        try testing.expect(tool.object.get("eager_input_streaming") == null);
     }
 }
 
@@ -1110,6 +1116,27 @@ test "tool input that is not JSON is an error" {
         \\
         \\
     ));
+}
+
+test "truncated tool input on max_tokens finishes with length instead of error" {
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    try testing.expectEqual(provider.Finish.length, try http.replay(Parser, &recorder,
+        \\data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"write",
+        \\data: "input":{}}}
+        \\
+        \\data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta",
+        \\data: "partial_json":"{\"path\":\"a.zig\",\"content\":\"cut off"}}
+        \\
+        \\data: {"type":"content_block_stop","index":0}
+        \\
+        \\data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":9}}
+        \\
+        \\data: {"type":"message_stop"}
+        \\
+        \\
+    ));
+    try testing.expectEqual(@as(usize, 0), recorder.calls.items.len);
 }
 
 test "tool input that is not a JSON object goes as an empty object" {

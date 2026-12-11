@@ -701,6 +701,7 @@ test {
     _ = @import("protocol/dialog.zig");
     _ = @import("protocol/options.zig");
     _ = @import("core/core.zig");
+    _ = @import("core/partial_json.zig");
     _ = @import("core/Outbox.zig");
     _ = @import("core/Loop.zig");
     _ = @import("core/Agent.zig");

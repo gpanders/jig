@@ -403,8 +403,10 @@ pub const Registry = struct {
     ) Allocator.Error!?tools.RenderedCall {
         if (self.find(name)) |tool| {
             if (tool.render_call) |show| return show(tool, ctx, arena, args_json);
+            if (ctx.partial) return .{ .summary = &.{} };
             if (try renderMediaTypeArgs(arena, tool.parameters_json, args_json)) |rendered| return rendered;
         }
+        if (ctx.partial) return .{ .summary = &.{} };
         return .{ .summary = try tools.content.text(arena, args_json) };
     }
 

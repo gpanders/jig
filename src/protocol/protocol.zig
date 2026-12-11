@@ -781,7 +781,7 @@ pub const Message = union(enum) {
     thinking_delta: []const u8,
     /// Discards trailing streamed bytes and uncommitted tool calls from a failed
     /// attempt that is about to be retried, or removes a streaming tool call
-    /// whose completed view hides it.
+    /// when its partial or completed view hides it.
     stream_discard: struct {
         text: u64 = 0,
         thinking: u64 = 0,
@@ -805,9 +805,10 @@ pub const Message = union(enum) {
         summary: Block,
         /// Expanded call view as MIME-bundled parts. If empty, the open call displays `summary`.
         body: Body = &.{},
-        /// True while the model is still streaming the call's arguments. A later
-        /// `tool_call` with the same `id` and `streaming = false` replaces it
-        /// once the arguments are complete and rendered.
+        /// True while the model is still streaming the call's arguments. Later
+        /// `tool_call` messages with the same `id` and `streaming = true` update
+        /// the partial summary in place, and a final `tool_call` with
+        /// `streaming = false` replaces it once the arguments are complete.
         streaming: bool = false,
     },
     /// A call started to run. `started_ms` is the wall-clock time, in

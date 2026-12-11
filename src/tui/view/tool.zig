@@ -774,7 +774,7 @@ const Header = struct {
                         .text = std.mem.sliceTo(tool.progress, '\n'),
                         .style = theme.role(.muted),
                     });
-                } else if (tool.streaming and tool.call.text.len == 0) {
+                } else if (tool.streaming) {
                     try summary_segments.append(arena, .{
                         .text = "generating\u{2026}",
                         .style = theme.role(.muted),
@@ -1352,6 +1352,13 @@ test "a streaming tool call shows generating placeholder and live progress" {
     streaming.tool.progress = "generating\u{2026} 14 KB";
     const progressed = try rowText(arena, try streaming.draw(arena, 60), 0);
     try testing.expect(std.mem.find(u8, progressed, "generating\u{2026} 14 KB") != null);
+
+    var with_summary = try TestTool.init(arena, .running, "src/demo.zig", &.{}, "", false);
+    with_summary.tool.name = "write";
+    with_summary.tool.streaming = true;
+    const summary_row = try rowText(arena, try with_summary.draw(arena, 60), 0);
+    try testing.expect(std.mem.find(u8, summary_row, "src/demo.zig") != null);
+    try testing.expect(std.mem.find(u8, summary_row, "generating\u{2026}") != null);
 }
 
 test "an open call shows in a box, with its call in a part above its result, also when it fits" {

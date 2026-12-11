@@ -134,6 +134,7 @@ Visibility and fallback rules:
 - If `renderresult` returns `nil` as its first value, the call shows no summary.
 - If a tool omits `rendercall` or `renderresult`, a replacement tool inherits the replaced tool's renderer. Otherwise, if the tool's parameter schema declares `contentMediaType` on any string property (including MCP tool input schemas), Jig renders those arguments as MIME-typed code parts and the remaining arguments as `application/json`. If no `contentMediaType` is present, the call summary is its raw arguments and the result body is its text.
 - If a render function raises an error, Jig notifies the user and uses the default renderer (raw arguments for `rendercall`, result text for `renderresult`).
+- For slow streaming tool calls (after 1.5 seconds), Jig invokes `rendercall(ctx, args)` periodically with `ctx.partial = true` and a partial `args` table containing decoded top-level scalar fields and live partial string values. During partial rendering, `body` is ignored, returning `nil` keeps the streaming call hidden, and errors fall back silently to an empty summary without emitting a notice.
 
 ## Built-in tools
 

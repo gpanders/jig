@@ -521,6 +521,8 @@ pub const RenderContext = struct {
     tools: ?Tools = null,
     /// Whether the call asked to run in the background (`background = true`).
     background: bool = false,
+    /// True while the call's arguments are partial (still streaming and may be incomplete).
+    partial: bool = false,
 
     /// `path` from the working directory when it is below it, else as given.
     pub fn path(self: RenderContext, given: []const u8) []const u8 {
@@ -762,6 +764,13 @@ fn Builtin(comptime module: type) type {
                 const shown = try module.renderCall(arena, render_ctx, args);
                 return if (@TypeOf(shown) == RenderedCall) shown else .{ .summary = shown };
             } else |_| {}
+            if (ctx.partial) {
+                if (try parseStreamingArgs(module.definition.Args, arena, args_json)) |args| {
+                    const shown = try module.renderCall(arena, render_ctx, args);
+                    return if (@TypeOf(shown) == RenderedCall) shown else .{ .summary = shown };
+                }
+                return .{ .summary = &.{} };
+            }
             return .{ .summary = try content.text(arena, args_json) };
         }
 
@@ -784,6 +793,71 @@ fn Builtin(comptime module: type) type {
             return module.renderResult(arena, text, data);
         }
     };
+}
+
+/// Best-effort parser for streaming partial tool arguments. Populates fields
+/// present in `args_json` and fills missing required `schema.String` or
+/// `schema.Array` fields with empty defaults when at least one required field
+/// is already present. Returns null when the partial object cannot form a
+/// meaningful preview yet.
+pub fn parseStreamingArgs(comptime T: type, arena: Allocator, args_json: []const u8) Allocator.Error!?T {
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (root != .object) return null;
+    const obj = root.object;
+    const info = @typeInfo(T).@"struct";
+    comptime var required_count: usize = 0;
+    inline for (info.field_types, info.field_attrs) |FieldType, attrs| {
+        if (attrs.defaultValue(FieldType) == null) required_count += 1;
+    }
+
+    var out: T = undefined;
+    var parsed_required: usize = 0;
+    inline for (info.field_names, info.field_types, info.field_attrs) |name, FieldType, attrs| {
+        const default_val = attrs.defaultValue(FieldType);
+        const parsed: ?FieldType = if (obj.get(name)) |val| blk: {
+            const raw = try std.json.Stringify.valueAlloc(arena, val, .{});
+            break :blk std.json.parseFromSliceLeaky(
+                FieldType,
+                arena,
+                raw,
+                .{ .ignore_unknown_fields = true },
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            };
+        } else null;
+        if (parsed) |value| {
+            @field(out, name) = value;
+            if (default_val == null) parsed_required += 1;
+        } else if (default_val) |def| {
+            @field(out, name) = def;
+        } else if (comptime isStreamingEmptyDefault(FieldType)) {
+            @field(out, name) = streamingEmptyDefault(FieldType);
+        } else {
+            return null;
+        }
+    }
+    if (required_count > 0 and parsed_required == 0) return null;
+    return out;
+}
+
+fn isStreamingEmptyDefault(comptime F: type) bool {
+    const info = @typeInfo(F);
+    if (info != .@"struct" or info.@"struct".field_names.len != 1) return false;
+    if (@hasField(F, "value") and @FieldType(F, "value") == []const u8) return true;
+    if (@hasField(F, "items")) {
+        const ptr = @typeInfo(@FieldType(F, "items"));
+        if (ptr == .pointer and ptr.pointer.size == .slice) return true;
+    }
+    return false;
+}
+
+fn streamingEmptyDefault(comptime F: type) F {
+    if (@hasField(F, "value") and @FieldType(F, "value") == []const u8) return .{ .value = "" };
+    return .{ .items = &.{} };
 }
 
 /// The tools that jig has without an extension.

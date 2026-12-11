@@ -78,6 +78,7 @@ pub const Scripted = struct {
         id: []const u8,
         name: []const u8,
         deltas: []const []const u8 = &.{},
+        delta_delay_ms: i64 = 0,
     };
 
     pub const Step = struct {
@@ -219,7 +220,12 @@ pub const Scripted = struct {
         for (step.text) |delta| out.textDelta(delta);
         for (step.streaming_calls) |sc| {
             out.toolCallStart(sc.id, sc.name);
-            for (sc.deltas) |delta| out.toolCallDelta(sc.id, delta);
+            for (sc.deltas) |delta| {
+                if (sc.delta_delay_ms > 0) {
+                    self.io.sleep(.fromMilliseconds(sc.delta_delay_ms), .awake) catch return error.Aborted;
+                }
+                out.toolCallDelta(sc.id, delta);
+            }
         }
         if (step.hold_before_calls) {
             self.released.waitUncancelable(self.io);
