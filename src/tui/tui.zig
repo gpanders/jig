@@ -1838,6 +1838,14 @@ pub const Tui = struct {
         try self.showChrome();
     }
 
+    fn syncFeedRun(self: *Tui, feed: *Feed) !void {
+        const agent_run = self.feedRun(feed);
+        feed.transcript.setRunning(agent_run.started_ms != null);
+        if (feed.failure) |text| self.gpa.free(text);
+        feed.failure = if (agent_run.failure) |text| try self.gpa.dupe(u8, text) else null;
+        _ = try self.showActivity(feed);
+    }
+
     fn subscribe(self: *Tui, feed: *Feed) !void {
         if (self.session == null) return;
         feed.replay_cursor = null;
@@ -2097,7 +2105,10 @@ pub const Tui = struct {
                 }
             }
         }
-        if (result.subscribe) |next_feed| try self.subscribe(next_feed);
+        if (result.subscribe) |next_feed| {
+            try self.syncFeedRun(next_feed);
+            try self.subscribe(next_feed);
+        }
         if (pane == self.pane) try self.focusPane(pane) else {
             self.dirty = true;
             try self.showChrome();
@@ -2122,6 +2133,7 @@ pub const Tui = struct {
         };
         self.screen.last = null;
         try open_pane_tw.check(.focus);
+        if (opened.subscribe) |feed| try self.syncFeedRun(feed);
         try self.focusPane(opened.pane);
         if (opened.subscribe) |feed| try self.subscribe(feed);
     }
@@ -8201,6 +8213,30 @@ test "each pane's border shows its own agent's activity" {
     try harness.runAgent("s/1", test_started_ms, "Reading");
     try testing.expect(std.mem.find(u8, try row_view.plain(arena, child.view.borders[0][0]), "Reading") != null);
     try testing.expectEqual(0, root.view.borders[0][0].len);
+}
+
+test "opening or switching a pane to a running child agent shows its activity and spinner immediately" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+
+    try harness.runAgent("s/1", test_started_ms, "Reading");
+    try tui.openPane("s/1", .vertical);
+    const child = tui.pane;
+    try testing.expect(child.feed.transcript.running);
+    try testing.expect(std.mem.find(u8, try row_view.plain(arena, child.view.borders[0][0]), "Reading") != null);
+    try testing.expect(tui.spinInterval() != null);
+
+    try harness.runAgent("s/2", test_started_ms, "Building");
+    try tui.showAgent(child, "s/2");
+    try testing.expect(child.feed.transcript.running);
+    try testing.expect(std.mem.find(u8, try row_view.plain(arena, child.view.borders[0][0]), "Building") != null);
+    try testing.expect(tui.spinInterval() != null);
 }
 
 test "the footer shows the focused pane's agent with its model, cwd and usage" {
