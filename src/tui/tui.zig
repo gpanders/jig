@@ -552,7 +552,7 @@ pub const Tui = struct {
         try self.vx.setMouseMode(writer, true);
         try self.vx.setBracketedPaste(writer, true);
         try self.vx.queryTerminal(writer, .fromSeconds(1));
-        self.palette.rgb = self.vx.caps.rgb or hasTrueColor(env_map);
+        self.palette.rgb = self.vx.caps.rgb;
         self.screen.palette = &self.palette;
         if (self.palette.rgb) self.queryPalette(writer);
         // A terminal with in-band resize reports sizes itself; others need SIGWINCH.
@@ -566,11 +566,6 @@ pub const Tui = struct {
 
         try self.timers.start(&self.events);
         self.languages.enableAsync(.{ .ctx = self, .call = postSyntaxReady });
-    }
-
-    fn hasTrueColor(env_map: *const std.process.Environ.Map) bool {
-        const value = env_map.get("COLORTERM") orelse return false;
-        return std.mem.eql(u8, value, "truecolor") or std.mem.eql(u8, value, "24bit");
     }
 
     fn queryPalette(self: *const Tui, writer: *std.Io.Writer) void {
