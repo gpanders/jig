@@ -27,14 +27,3 @@ When a core exits, [`Journal.compressSession`](session/Journal.zig:compressSessi
 Connected UIs detach and reattach over the same connection, receiving the next attach response from the new core. The TUI restarts via `jig attach fd://N` and reloads its `init.lua`. `--no-session` sessions do not survive a restart.
 
 If the core crashes during a saved session, the TUI spawns a replacement core and resumes from the journal. Any interrupted tool call receives `"result unknown: the core stopped"` and is not re-executed.
-
-**Why it is this way**
-
-- Appending records keeps journal writes simple and crash-safe while the core runs.
-- A sync after each record limits the loss from a power loss to one record. A turn writes few records, so the cost is small.
-- Offset-indexed replay avoids loading full session histories into memory.
-- Restarts stay safe at any point: `ctrl+shift+r` latches and waits for background jobs, while only explicit `force` interrupts active work.
-- Restart state is stored in the journal with a `resume` flag rather than a `--resume` CLI flag.
-- Runtime directories are keyed by session id.
-- Project directories have readable names.
-- Journal formats may evolve without backward-compatibility shims while jig is in v0.

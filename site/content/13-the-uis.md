@@ -15,13 +15,3 @@ Keybindings belong to the TUI. The `keys` option is an ordered list of `{ key, a
 `jig web` runs an HTTP proxy in `web/web.zig`. Each browser connection becomes an independent UI client on a core socket (`web/Bridge.zig`). `web/Cores.zig` spawns `jig serve --stdio` cores, discovers running cores from runtime directories, and keeps a core alive while any browser uses it. The proxy maps the protocol onto HTTP: `/events` streams server-sent events and `/rpc` dispatches requests. Additional endpoints list and search sessions, report status, and list directories.
 
 The web UI is a Svelte and TypeScript app built with Vite and pnpm. Like the TUI, it provides tabs, a split tree, and panes where each pane follows one agent with its own prompt box. Its sidebar groups sessions by project with live status indicators and lists every session's agents. Prompts and interrupts target the active pane's agent. Inline `display` items render `text/html` and `image/svg+xml` inside sandboxed iframes (`sandbox="allow-scripts"` without `allow-same-origin`) while tool call and tool result boxes keep highlighting HTML as source code.
-
-**Why it is this way**
-
-- Any client that speaks the protocol can act as a UI. The core makes no UI-specific assumptions.
-- Keeping layout, overlays, keys, and modes out of the core preserves UI independence.
-- Implementing features in both the TUI and the web UI continuously tests the UI-agnostic boundary.
-- `jig web` exposes only generic protocol endpoints so custom web UIs can target it too.
-- The web UI uses Svelte with pnpm for dependency management.
-- The core emits semantic roles rather than color themes.
-- Tree-sitter grammars load at runtime. The binary links none.

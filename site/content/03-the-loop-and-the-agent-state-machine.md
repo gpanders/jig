@@ -70,10 +70,3 @@ Commands grouped by role:
 ## Workers and hand-off
 
 Blocking operations execute on workers. The Loop transfers a `Session` to a worker with `handOff` and reclaims it with `restore`. While a worker owns the `Session`, it points `session.out` to a worker sink that posts agent-tagged messages back to the Loop. While the Loop owns the `Session`, `session.out` writes through the Loop directly with the same agent tag. Because [`Session.send`](core/Session.zig:send) requires `session.out`, every live `Session` always holds one of these two sinks.
-
-**Why it is this way**
-
-- Structuring turns as a Loop state machine aligns run states directly with extension hooks.
-- `Agent` nests `Run` while the Loop remains the single owner. Because `Run` imports no I/O, the module import graph enforces layer separation.
-- Waiting on a doorbell with per-source queues avoids idle polling.
-- A run continues until all queued prompts and pending events are processed.

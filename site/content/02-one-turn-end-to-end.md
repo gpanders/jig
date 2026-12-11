@@ -11,5 +11,3 @@ This section traces a single prompt from the UI to the model and back. Later sec
 7. When the reply includes tool calls, `Run` executes them in batches. Each batch proceeds through checking, running, and changing. Tool results are sent as `tool_result` messages and appended to the journal.
 8. `Run` sends another request with the tool results. This loop repeats until a reply contains no tool calls. Then `turn_end` hooks run and the turn finishes.
 9. If more prompts or events are waiting, the agent starts a new turn within the same run. Otherwise `before_run_end` hooks run. A hook may return a prompt to continue the run, up to 8 times consecutively. Finally, `run_end` hooks run and the agent becomes idle. With no running jobs, the agent also becomes quiescent.
-
-A UI observes the turn as a stream of messages. The agent's subscribers receive `queued_prompt`, `prompt_start`, `reply_start`, `text_delta`, `tool_call`, `tool_start`, `tool_output`, and `tool_result`. Every attached UI and subscribed client receives an `agent_update` when the run starts, when its activity changes, and when it ends. Section 8 lists every protocol message.

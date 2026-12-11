@@ -43,16 +43,3 @@ Each tool sets `Tool.background` to `always`, `allowed` (default), or `never`. A
 When a background job finishes, the core posts an event to the owning agent containing a header line and up to 2048 bytes of output. `job/output` retrieves the rest.
 
 UIs track jobs through `job_start`, `job_end`, and `job_remove` messages. Background job output streams through `tool_output` on the originating tool call. Job ids are strings formatted as `<session id>/<n>`. A UI cancels a job with `stop_job`.
-
-**Why it is this way**
-
-- Internally an agent can be running, idle with jobs, or quiescent. The wire protocol exposes only running and idle. UIs display `"idle with jobs running"` or `"idle"`.
-- The user and agents invoke the same operations, with the user acting as the parent of the root agent.
-- Spawn, send, wait, interrupt, and stop form the complete set of primitives. A finished agent is simply quiescent.
-- Sending work to a descendant transfers ownership as one job per recipient. Waking an agent does not make ancestors own it.
-- The model gets `agent/spawn`, `agent/message`, and `agent/interrupt` without a separate stop tool because `job/stop` stops owned descendant work.
-- Job management is split into `job/*` tools and finished jobs require no close call.
-- Prompts carry their sender id.
-- Background jobs stream via `tool_output`, avoiding a separate `job_output` message type.
-- `jig.limits.agents` and `jig.limits.jobs` default to 64, with `nil` meaning unlimited.
-- Job completion events carry a short capped summary while job tools return full output.

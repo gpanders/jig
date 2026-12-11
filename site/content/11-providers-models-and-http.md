@@ -7,7 +7,3 @@
 Providers can obtain credentials from an `auth.command`. These commands execute in the background at startup. Outbound requests wait on either the provider token or the agent's abort latch.
 
 Compaction replaces older conversation history with a summary for subsequent provider requests while preserving the full history in the journal. Compaction runs automatically before a request when context exceeds the model window minus `reserve`, once after a provider rejects a request for context length, or when triggered manually via `compact`.
-
-**Why it is this way**
-
-- Every workaround for Zig stdlib limitations is explicitly labeled with its removal criteria and isolated behind a cross-platform interface.

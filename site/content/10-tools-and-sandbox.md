@@ -24,8 +24,3 @@ jig includes the following built-in tools (with agent and job tools implemented 
 The sandbox is disabled unless `jig.sandbox` is configured. Reads are permitted by default while writes are denied outside `/dev/null`. Access to jig's credential file is always denied. On macOS, the kernel sandbox enforces rules for `read`, `write`, `edit`, `display` (when reading a `path`), `skill`, and `bash`, including network and per-command rules. On Linux, jig checks file access for `read`, `write`, `edit`, `display` (when reading a `path`), and `skill`, and filters the environment passed to `bash`.
 
 Shims are copies of the jig binary placed first on `PATH`, one per command listed in `jig.sandbox.commands`. A shim queries the core over its socket (`sandbox_run`), then either executes the real binary under its profile or exits with the denial reason. An `"ask"` rule opens an approval dialog. Each `Place` owns its own sandbox limits. A `bash` call retains the limits of the place where it started.
-
-**Why it is this way**
-
-- Running consecutive read-only calls concurrently speeds up inspection while keeping mutating calls serialized.
-- Concurrent edits to the same file inside `jig.parallel` carry no extra lock or warning. The agent is responsible for coordinating its own parallel calls.

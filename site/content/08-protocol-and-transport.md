@@ -57,11 +57,3 @@ Each connection owns an `Outbox`. The core enqueues messages with `put` without 
 The figure below runs the `Outbox` compiled to WebAssembly, on one thread. Its limit is 128 bytes instead of 8 MiB. Press play to stream a reply. Slow the client down to see the outbox drop messages and resync the client.
 
 <!-- figure outbox -->
-
-**Why it is this way**
-
-- A slow UI must never block the core. A bounded outbox with delta merging and resync replaces backpressure.
-- Keeping `attach` and `subscribe` separate ensures events flow only to explicit subscribers.
-- The core performs no layout. Multi-transcript views are built entirely on subscriptions.
-- UIs connect over the same Unix socket the core already opens for sandbox shims.
-- The protocol stays at version 1 while jig is in v0.

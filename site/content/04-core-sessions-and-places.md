@@ -35,10 +35,3 @@ A `Session` represents one agent's conversation. [`Session.create`](core/Session
 Each agent maintains its own working directory. A child agent starts in its caller's place. The `cd` tool changes the calling agent's directory starting from the next tool call. It resolves the real path before running the sandbox check. [`Session.moveTo`](core/Session.zig:moveTo) switches to the new place and writes a `cwd` journal record. [`Session.mayEnter`](core/Session.zig:mayEnter) permits the change without prompting if the target is inside the current working directory, writable under the sandbox, or already approved for the session. Otherwise, a dialog prompts the user: Yes, Yes for this session, or No.
 
 A UI can move an idle agent with `change_dir`. The updated directory appears in `agent_update`. `change_directory` hooks run after each move. The agent's next run waits until they complete.
-
-**Why it is this way**
-
-- Each agent has an independent working directory inherited from its parent. Changing a parent's directory does not disrupt running children.
-- `cd` updates the session's working directory directly without forking a new session on workspace switches.
-- The core contains no jj or git logic. Extensions resolve directories to project roots.
-- Project configuration loads only at core startup or restart. `cd` never loads another project's configuration.
