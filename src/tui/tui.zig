@@ -1560,6 +1560,7 @@ pub const Tui = struct {
                     },
                     .dialog_close => |id| self.dialogs.close(.core, id),
                     .surface_update => |surf| try self.onSurfaceUpdate(surf),
+                    .surface_remove => |rem| try self.onSurfaceRemove(rem),
                     .agent_start, .agent_update => |snapshot| try self.useAgent(snapshot),
                     .job_start => |job| try self.onJobStart(job),
                     .job_end => |ended| self.onJobEnd(ended),
@@ -2214,7 +2215,7 @@ pub const Tui = struct {
         var drop_err: ?anyerror = null;
         if (result.orphan) |old_feed| {
             defer self.dropFeed(old_feed);
-            if (self.session != null) {
+            if (old_feed.surface == null and self.session != null) {
                 if (self.gpa.dupe(u8, self.agentOf(old_feed))) |id| {
                     self.enqueue(.{ .unsubscribe = id }) catch |err| {
                         drop_err = err;
@@ -4394,6 +4395,34 @@ pub const Tui = struct {
             try self.showChrome();
             self.dirty = true;
         }
+    }
+
+    fn onSurfaceRemove(self: *Tui, remove: protocol.SurfaceRemove) !void {
+        const gpa = self.gpa;
+        defer gpa.free(remove.id);
+        for (self.surfaces.items, 0..) |surf, idx| {
+            if (std.mem.eql(u8, surf.id, remove.id)) {
+                surf.deinit(gpa);
+                _ = self.surfaces.orderedRemove(idx);
+                break;
+            }
+        }
+        self.dialogs.close(.surface_picker, 0);
+        while (self.workspace.firstPaneOnSurface(remove.id)) |pane| {
+            self.clearDividerState();
+            switch (try self.workspace.closeAnyPane(gpa, pane)) {
+                .keep => {
+                    try self.showAgent(pane, self.rootId());
+                    break;
+                },
+                .removed => |removed| {
+                    if (removed.next_focus) |next| try self.focusPane(next);
+                    try self.releasePane(pane);
+                },
+            }
+        }
+        try self.showChrome();
+        self.dirty = true;
     }
 
     fn switchPaneToSurface(self: *Tui, pane: *Pane, surf: *const protocol.Surface) !void {
@@ -13272,6 +13301,58 @@ test "surface panes do not show background jobs strip" {
     try testing.expectEqual(KeyResult.handled, try tui.runUiAction("enter_mode", "{\"name\":\"jobs\"}"));
     try testing.expect(!tui.hasActiveMode("jobs"));
     try testing.expectEqual(items_before, surf_pane.feed.transcript.items.items.len);
+}
+
+test "surface_remove drops surface, closes panes across tabs, and falls back to root on last pane" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    tui.width = 160;
+    tui.height = 40;
+    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
+
+    const makeSurface = struct {
+        fn call(id: []const u8, title: []const u8) !protocol.Surface {
+            const parts = try content.dupeBody(testing.allocator, &.{.{
+                .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "body" } }} },
+            }});
+            return .{
+                .id = try testing.allocator.dupe(u8, id),
+                .agent = try testing.allocator.dupe(u8, "s1"),
+                .title = try testing.allocator.dupe(u8, title),
+                .parts = parts,
+                .version = 1,
+                .updated_ms = 1000,
+            };
+        }
+    }.call;
+
+    try harness.apply(.{ .surface_update = try makeSurface("dash", "Dashboard") });
+    try testing.expectEqual(@as(usize, 1), tui.surfaces.items.len);
+    try testing.expectEqual(@as(usize, 2), tui.workspace.panes.items.len);
+
+    try harness.apply(.{ .surface_remove = .{ .id = try testing.allocator.dupe(u8, "dash") } });
+    try testing.expectEqual(@as(usize, 0), tui.surfaces.items.len);
+    try testing.expectEqual(@as(usize, 1), tui.workspace.panes.items.len);
+    try testing.expect(tui.pane.feed.surface == null);
+
+    try harness.apply(.{ .surface_update = try makeSurface("solo", "Solo") });
+    const solo_pane = tui.workspace.firstPaneOnSurface("solo") orelse return error.TestUnexpectedResult;
+    const root_pane = tui.pane;
+    try tui.closePane(root_pane);
+    try testing.expectEqual(@as(usize, 1), tui.workspace.panes.items.len);
+    try testing.expectEqual(solo_pane, tui.pane);
+    try testing.expectEqualStrings("solo", tui.pane.feed.surface.?);
+
+    const before_sent = harness.sent.requests.items.len;
+    try harness.apply(.{ .surface_remove = .{ .id = try testing.allocator.dupe(u8, "solo") } });
+    try testing.expectEqual(@as(usize, 0), tui.surfaces.items.len);
+    try testing.expectEqual(@as(usize, 1), tui.workspace.panes.items.len);
+    try testing.expect(tui.pane.feed.surface == null);
+    for (harness.sent.requests.items[before_sent..]) |req| {
+        try testing.expect(req.method != .unsubscribe);
+    }
 }
 
 test "dragging a vertical split divider resizes panes, sets cursor shape, and double-click equalizes" {

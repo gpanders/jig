@@ -62,6 +62,9 @@ export class Workspace {
       onSurfaceUpdate: (surface, isNew) => {
         this.#handleSurfaceUpdate(connection, surface, isNew);
       },
+      onSurfaceRemove: (id) => {
+        this.#handleSurfaceRemove(connection, id);
+      },
     };
     const connection = this.link.open(id, host);
     this.connections.set(id, connection);
@@ -102,6 +105,19 @@ export class Workspace {
     const created = this.#open(sid, surface.id);
     model.split(this.layout, anchor.id, "row", created.id);
     if (prevFocus != null && this.panes.has(prevFocus)) this.focus(prevFocus);
+  }
+
+  #handleSurfaceRemove(connection: Connection, surfaceId: string) {
+    const matching = [...this.panes.values()].filter(
+      (pane) => pane.connection === connection && pane.surface === surfaceId,
+    );
+    for (const pane of matching) {
+      if (this.panes.size === 1) {
+        pane.show(connection.root, connection);
+      } else {
+        this.close(pane.id);
+      }
+    }
   }
 
   /** Focuses `surfaceId` if open, reuses a current-tab surface pane in place, or opens a split. */

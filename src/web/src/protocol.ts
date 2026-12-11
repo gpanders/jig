@@ -45,6 +45,8 @@ export interface Display { parts: Array<Part>; time: number }
 
 export interface Surface { id: string; agent: string; title: string; parts: Array<Part>; data: unknown; actions: Array<string>; version: number; updated_ms: number }
 
+export interface SurfaceRemove { id: string }
+
 export interface Selection { agent: string; model: string; level: Level | null }
 
 export type Level = "off" | "low" | "medium" | "high" | "max";
@@ -160,6 +162,7 @@ export interface Notifications {
   event: { source: string; text: string; body: Array<Part> };
   display: Display;
   surface_update: Surface;
+  surface_remove: SurfaceRemove;
   session: { id: string; cwd: string };
   selection: Selection;
   models: Array<SessionChoice>;

@@ -179,3 +179,31 @@ test("workspace showSurface switches current-tab surface pane in place or splits
   assert.equal(workspace.panesOf().length, 2);
   assert.equal(workspace.focused?.surface, "diff-demo");
 });
+
+test("surface_remove removes surface, closes panes, and returns last pane to root agent", () => {
+  const workspace = makeWorkspace();
+  workspace.start("s1");
+  const agentPane = workspace.focused!;
+  const conn = workspace.connection("s1");
+
+  conn.handle(surfaceMsg({ id: "dash", title: "Dashboard", version: 1 }));
+  assert.equal(conn.surfaces.size, 1);
+  assert.equal(workspace.panesOf().length, 2);
+
+  conn.handle({ method: "surface_remove", params: { id: "dash" } });
+  assert.equal(conn.surfaces.size, 0);
+  assert.equal(workspace.panesOf().length, 1);
+  assert.equal(workspace.focused, agentPane);
+
+  conn.handle(surfaceMsg({ id: "solo", title: "Solo", version: 1 }));
+  const soloPane = workspace.panesOf().find((pane) => pane.surface === "solo")!;
+  workspace.close(agentPane.id);
+  assert.equal(workspace.panes.size, 1);
+  assert.equal(workspace.focused, soloPane);
+
+  conn.handle({ method: "surface_remove", params: { id: "solo" } });
+  assert.equal(conn.surfaces.size, 0);
+  assert.equal(workspace.panes.size, 1);
+  assert.equal(soloPane.surface, null);
+  assert.equal(soloPane.agent, "s1");
+});

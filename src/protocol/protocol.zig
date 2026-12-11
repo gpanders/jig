@@ -85,11 +85,11 @@ pub const Display = struct {
     time: i64,
 };
 
-/// Persistent, updatable content surface owned by the session.
+/// Updatable content surface owned by the session.
 pub const Surface = struct {
     /// Stable identifier within the session (e.g. "walkthrough", "arch-diagram").
     id: []const u8,
-    /// Agent that last updated this surface.
+    /// Agent that last updated this surface, or empty when an extension updated it.
     agent: []const u8 = "",
     /// Short heading shown in the surface pane header.
     title: []const u8 = "",
@@ -113,6 +113,12 @@ pub const Surface = struct {
     pub fn deinit(self: Surface, gpa: std.mem.Allocator) void {
         owned.deinit(gpa, self);
     }
+};
+
+/// Removal notification for a session surface.
+pub const SurfaceRemove = struct {
+    /// Identifier of the removed surface.
+    id: []const u8,
 };
 
 /// Conversation history was compacted.
@@ -428,7 +434,7 @@ pub const Snapshot = struct {
     agents: []const AgentSnapshot = &.{},
     /// Background jobs currently in the job table (running and ended), oldest first.
     jobs: []const Job = &.{},
-    /// Persistent surfaces currently in the session, in creation order.
+    /// Active surfaces currently in the session, in creation order.
     surfaces: []const Surface = &.{},
     /// Null before the first request of the session.
     usage: ?UsageReport = null,
@@ -861,9 +867,12 @@ pub const Message = union(enum) {
     /// User-facing visual or rich content displayed inline in the transcript.
     /// Never enters model history.
     display: Display,
-    /// A persistent session surface was created or updated. Broadcast to all
-    /// attached clients. Never enters model history.
+    /// A session surface was created or updated. Broadcast to all attached
+    /// clients. Never enters model history.
     surface_update: Surface,
+    /// A session surface was removed or evicted. Broadcast to all attached
+    /// clients.
+    surface_remove: SurfaceRemove,
     /// The root agent's working directory changed. Each agent's own
     /// directory is in its `agent_update`.
     session: struct { id: []const u8, cwd: []const u8 },

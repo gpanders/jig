@@ -27,6 +27,7 @@ const owned_mem = @import("../base/owned.zig");
 const protocol = @import("../protocol/protocol.zig");
 const wire = @import("../protocol/wire.zig");
 const ui_status = @import("../protocol/status.zig");
+pub const Surfaces = @import("Surfaces.zig");
 const Vars = @import("Vars.zig");
 const actions = @import("../protocol/actions.zig");
 const dialogs = @import("../protocol/dialog.zig");
@@ -81,8 +82,8 @@ pub const Core = struct {
     place_builder: ?Place.Builder,
     problems: []const Problem,
     startup_events: []const Notice,
-    /// Persistent surfaces hydrated from a resumed journal for the loop's initial snapshot.
-    initial_surfaces: []const protocol.Surface = &.{},
+    /// Active surfaces owned by this session (persisted and non-persisted).
+    surfaces: Surfaces,
     /// The loop changes it, `full_names` and the selections of `sessions`
     /// together while it holds `status_lock`. Other tasks read them while
     /// they hold it.
@@ -196,13 +197,11 @@ pub const Core = struct {
     pub const DisplayEvent = struct {
         agent: []const u8,
         parts: []const Journal.Display.Part,
-        data_file: []const u8 = "",
         message: protocol.Message,
 
         pub fn deinit(self: DisplayEvent, gpa: std.mem.Allocator) void {
             gpa.free(self.agent);
             Journal.freeDisplayParts(gpa, self.parts);
-            if (self.data_file.len > 0) gpa.free(self.data_file);
             self.message.deinit(gpa);
         }
     };
@@ -264,6 +263,8 @@ pub const Core = struct {
         actions_changed,
         /// Extensions published values.
         published,
+        /// Session surfaces changed and should be journaled and broadcast.
+        surfaces_changed,
         /// Resumes interrupted or paused runs after startup finishes. Payload
         /// indicates whether the root agent's journal asked to resume.
         resume_run: bool,
@@ -842,14 +843,23 @@ pub const Core = struct {
             .outbox_bytes = options.outbox_bytes,
             .vars = .init(options.vars),
             .owned_vars = .init(gpa, io),
+            .surfaces = .init(gpa, io),
             .caller = options.caller,
             .runtime_gate = runtime_gate,
         };
         errdefer self.owned_vars.deinit();
+        errdefer self.surfaces.deinit();
         if (self.vars.load(io) == null) _ = self.vars.swap(io, &self.owned_vars);
         if (options.initial_vars.len > 0) try self.vars.load(io).?.seedFromJson(options.initial_vars);
-        self.initial_surfaces = try hydrateInitialSurfaces(gpa, io, options.session_dir, sid, options.initial_surfaces);
-        errdefer freeSurfaces(gpa, self.initial_surfaces);
+        const initial_surfaces = try hydrateInitialSurfaces(
+            gpa,
+            io,
+            options.session_dir,
+            sid,
+            options.initial_surfaces,
+        );
+        defer freeInitialSurfaces(gpa, initial_surfaces);
+        try self.surfaces.loadInitial(initial_surfaces);
         self.current_first_place = &self.first_place;
         const root_title = try gpa.dupe(u8, options.title);
         errdefer gpa.free(root_title);
@@ -878,6 +888,7 @@ pub const Core = struct {
             set(caller.ctx, .{ .ctx = self, .notify = actionsChanged });
         };
         if (self.currentVars()) |vars| vars.setChanged(.{ .ctx = self, .notify = published });
+        self.surfaces.setChanged(.{ .ctx = self, .notify = surfacesChanged });
         self.flushPersistedVars();
         if (options.last_request) |last| {
             const total = last.usage.total();
@@ -1973,6 +1984,7 @@ pub const Core = struct {
             .end,
             .actions_changed,
             .published,
+            .surfaces_changed,
             .resume_run,
             .started,
             .jobs_changed,
@@ -2062,9 +2074,10 @@ pub const Core = struct {
         self.drainEvents();
         if (self.caller) |caller| if (caller.set_changed) |set| set(caller.ctx, null);
         if (self.currentVars()) |vars| vars.setChanged(null);
+        self.surfaces.setChanged(null);
         self.owned_vars.deinit();
         owned_mem.deinit(self.gpa, self.attached_uis);
-        freeSurfaces(self.gpa, self.initial_surfaces);
+        self.surfaces.deinit();
         self.root.deinit();
         self.store.deinit();
         self.gpa.free(self.id);
@@ -2085,15 +2098,148 @@ pub const Core = struct {
         self.gpa.destroy(self);
     }
 
+    /// Input specification for creating or updating a session surface.
+    pub const SurfaceSpec = struct {
+        id: []const u8,
+        agent: []const u8 = "",
+        title: []const u8 = "",
+        parts: protocol.Body = &.{},
+        data: []const u8 = "",
+        actions: []const []const u8 = &.{},
+        persist: bool = false,
+    };
+
+    /// Creates or replaces a session surface, writing artifact files only when `persist` is true
+    /// and reusing existing body/data artifacts when unchanged.
+    pub fn setSurface(self: *Core, spec: SurfaceSpec) !void {
+        const time = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        var input: Surfaces.CommitInput = .{
+            .id = spec.id,
+            .agent = spec.agent,
+            .title = spec.title,
+            .parts = spec.parts,
+            .data = spec.data,
+            .actions = spec.actions,
+            .time = time,
+            .persist = spec.persist,
+        };
+        if (!spec.persist) return self.setSurfacePrebuilt(input);
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const match = self.surfaces.matchPersisted(spec.id, spec.parts, spec.data);
+        input.reuse_body = match.reuse_body;
+        input.reuse_data = match.reuse_data;
+        if (!match.reuse_body) input.journal_parts = try self.buildSurfaceJournalParts(arena, spec.parts);
+        if (!match.reuse_data and spec.data.len > 0) {
+            input.data_file = try self.writeSurfaceDataFile(arena, spec.data);
+        }
+        self.surfaces.commitSet(input) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Retry => {
+                if (match.reuse_body) input.journal_parts = try self.buildSurfaceJournalParts(arena, spec.parts);
+                if (match.reuse_data and spec.data.len > 0) {
+                    input.data_file = try self.writeSurfaceDataFile(arena, spec.data);
+                }
+                input.reuse_body = false;
+                input.reuse_data = false;
+                return self.setSurfacePrebuilt(input);
+            },
+        };
+    }
+
+    /// Commits a surface update whose journal parts and data file were already prepared.
+    pub fn setSurfacePrebuilt(self: *Core, input: Surfaces.CommitInput) std.mem.Allocator.Error!void {
+        self.surfaces.commitSet(input) catch |err| switch (err) {
+            error.Retry => unreachable,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+    }
+
+    /// Removes surface `id` if present. Returns whether it existed.
+    pub fn removeSurface(self: *Core, id: []const u8) std.mem.Allocator.Error!bool {
+        const time = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        return self.surfaces.remove(id, time);
+    }
+
+    /// Returns an owned copy of surface `id`, or null when absent.
+    pub fn getSurface(self: *Core, gpa: std.mem.Allocator, id: []const u8) std.mem.Allocator.Error!?protocol.Surface {
+        return self.surfaces.get(gpa, id);
+    }
+
+    /// Returns owned copies of all active surfaces in creation order.
+    pub fn listSurfaces(self: *Core, gpa: std.mem.Allocator) std.mem.Allocator.Error![]const protocol.Surface {
+        return self.surfaces.list(gpa);
+    }
+
+    fn writeSurfaceDataFile(self: *Core, arena: std.mem.Allocator, data: []const u8) ![]const u8 {
+        const dir = self.session_dir orelse return "";
+        const num = self.next_artifact.fetchAdd(1, .monotonic);
+        const name = try arena.print("a{d}.json", .{num});
+        try Journal.writeArtifact(self.io, dir, self.id, name, data);
+        return name;
+    }
+
+    fn buildSurfaceJournalParts(
+        self: *Core,
+        arena: std.mem.Allocator,
+        body: protocol.Body,
+    ) ![]const Journal.Display.Part {
+        var out: std.ArrayList(Journal.Display.Part) = .empty;
+        for (body) |part| {
+            const dir = self.session_dir orelse {
+                try out.append(arena, .{ .title = part.title, .file = part.file, .bundle = part.bundle });
+                continue;
+            };
+            var inline_entries: std.ArrayList(ui_content.Bundle.Entry) = .empty;
+            var artifacts: std.ArrayList(Journal.Display.Artifact) = .empty;
+            for (part.bundle.entries) |entry| {
+                switch (entry.value) {
+                    .segments, .json => try inline_entries.append(arena, entry),
+                    .text => |text| {
+                        const raw = (try decodeArtifactPayload(arena, entry.mime, text)) orelse {
+                            try inline_entries.append(arena, entry);
+                            continue;
+                        };
+                        const num = self.next_artifact.fetchAdd(1, .monotonic);
+                        const ext = Journal.artifactExt(entry.mime);
+                        const name = try arena.print("a{d}{s}", .{ num, ext });
+                        try Journal.writeArtifact(self.io, dir, self.id, name, raw);
+                        try artifacts.append(arena, .{ .mime = entry.mime, .file = name, .bytes = raw.len });
+                    },
+                }
+            }
+            try out.append(arena, .{
+                .title = part.title,
+                .file = part.file,
+                .bundle = .{ .entries = inline_entries.items },
+                .artifacts = artifacts.items,
+            });
+        }
+        return out.items;
+    }
+
+    fn decodeArtifactPayload(
+        arena: std.mem.Allocator,
+        mime: []const u8,
+        text: []const u8,
+    ) std.mem.Allocator.Error!?[]const u8 {
+        if (!Journal.isBinaryArtifactMime(mime)) return text;
+        const dec_len = std.base64.standard.Decoder.calcSizeForSlice(text) catch return null;
+        const buf = try arena.alloc(u8, dec_len);
+        std.base64.standard.Decoder.decode(buf, text) catch return null;
+        return buf;
+    }
+
     fn hydrateInitialSurfaces(
         gpa: std.mem.Allocator,
         io: std.Io,
         session_dir: ?std.Io.Dir,
         sid: []const u8,
         loaded: []const Journal.LoadedSurface,
-    ) std.mem.Allocator.Error![]const protocol.Surface {
+    ) std.mem.Allocator.Error![]const Surfaces.Initial {
         if (loaded.len == 0) return &.{};
-        var out: std.ArrayList(protocol.Surface) = .empty;
+        var out: std.ArrayList(Surfaces.Initial) = .empty;
         errdefer {
             for (out.items) |item| item.deinit(gpa);
             out.deinit(gpa);
@@ -2115,23 +2261,36 @@ pub const Core = struct {
             errdefer if (data.len > 0) gpa.free(data);
             const surface_actions = try owned_mem.dupe(gpa, item.actions);
             errdefer owned_mem.deinit(gpa, surface_actions);
+            const jparts = try Journal.dupeDisplayParts(gpa, item.parts);
+            errdefer Journal.freeDisplayParts(gpa, jparts);
+            const dfile: []const u8 = if (item.data_file.len > 0) try gpa.dupe(u8, item.data_file) else "";
+            errdefer if (dfile.len > 0) gpa.free(dfile);
             try out.append(gpa, .{
-                .id = id,
-                .agent = agent,
-                .title = title,
-                .parts = hydrated,
-                .data = .{ .text = data },
-                .actions = surface_actions,
-                .version = item.version,
-                .updated_ms = item.updated_ms,
+                .surface = .{
+                    .id = id,
+                    .agent = agent,
+                    .title = title,
+                    .parts = hydrated,
+                    .data = .{ .text = data },
+                    .actions = surface_actions,
+                    .version = item.version,
+                    .updated_ms = item.updated_ms,
+                },
+                .journal_parts = jparts,
+                .data_file = dfile,
             });
         }
         return out.toOwnedSlice(gpa);
     }
 
-    fn freeSurfaces(gpa: std.mem.Allocator, list: []const protocol.Surface) void {
+    fn freeInitialSurfaces(gpa: std.mem.Allocator, list: []const Surfaces.Initial) void {
         for (list) |item| item.deinit(gpa);
         if (list.len > 0) gpa.free(list);
+    }
+
+    pub fn surfacesChanged(ctx: *anyopaque) void {
+        const self: *Core = @ptrCast(@alignCast(ctx));
+        _ = self.postEvent(.surfaces_changed);
     }
 
     pub fn actionsChanged(ctx: *anyopaque) void {
@@ -23217,6 +23376,170 @@ test "surface display with data and actions persists, negotiates json, and enfor
     try testing.expectEqual(@as(usize, 2), snap.actions.len);
     try testing.expectEqualStrings("dash.refresh", snap.actions[0]);
     try testing.expectEqualStrings("dash.fail", snap.actions[1]);
+}
+
+test "non-persisted surfaces skip disk, persisted surfaces reuse body artifacts, and removals broadcast" {
+    const io = testing.io;
+    var tmp = try helpers.TempDir.init(io);
+    defer tmp.cleanup();
+
+    const html_body = [_]tools.content.Part{.{
+        .bundle = .{ .entries = &.{.{ .mime = tools.content.mime_html, .value = .{ .text = "<div id='x'></div>" } }} },
+    }};
+    const plain_body = [_]tools.content.Part{.{
+        .bundle = .{ .entries = &.{.{ .mime = tools.content.mime_plain, .value = .{ .text = "ephemeral" } }} },
+    }};
+
+    {
+        const journal = try testing.allocator.create(Journal);
+        try journal.create(io, tmp.dir, session_id, "/work");
+        var options = testOptions(&.{});
+        options.journal = journal;
+        options.session_dir = tmp.dir;
+
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, options);
+        defer harness.deinit();
+
+        var ui_log: EventLog = .{ .io = io, .skip = helpers.isState };
+        defer ui_log.deinit();
+        const link = try harness.core.connect(ui_log.deliveries(), null);
+        defer link.close();
+        const accept = try testing.allocator.alloc([]const u8, 2);
+        accept[0] = try testing.allocator.dupe(u8, tools.content.mime_html);
+        accept[1] = try testing.allocator.dupe(u8, tools.content.mime_plain);
+        try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = accept } } }));
+        try ui_log.waitFor(.response, 1);
+
+        try harness.core.setSurface(.{
+            .id = "tmp",
+            .title = "Temp",
+            .parts = &plain_body,
+            .persist = false,
+        });
+        try ui_log.waitFor(.surface_update, 1);
+
+        var art_path_buf: [128]u8 = undefined;
+        const art_path = try std.mem.print(&art_path_buf, "{s}/artifacts", .{harness.core.id});
+        try testing.expectError(error.FileNotFound, tmp.dir.openDir(io, art_path, .{}));
+
+        try harness.core.setSurface(.{
+            .id = "dash",
+            .title = "Dash",
+            .parts = &html_body,
+            .data = "{\"n\":1}",
+            .actions = &.{"dash.go"},
+            .persist = true,
+        });
+        try harness.core.setSurface(.{
+            .id = "dash",
+            .title = "Dash v2",
+            .parts = &html_body,
+            .data = "{\"n\":2}",
+            .actions = &.{"dash.go"},
+            .persist = true,
+        });
+        try ui_log.waitFor(.surface_update, 3);
+
+        var art_dir = try tmp.dir.openDir(io, art_path, .{ .iterate = true });
+        defer art_dir.close(io);
+        var html_files: usize = 0;
+        var json_files: usize = 0;
+        var it = art_dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (std.mem.endsWith(u8, entry.name, ".html")) html_files += 1;
+            if (std.mem.endsWith(u8, entry.name, ".json")) json_files += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), html_files);
+        try testing.expectEqual(@as(usize, 2), json_files);
+
+        var late_log: EventLog = .{ .io = io, .skip = helpers.isState };
+        defer late_log.deinit();
+        const late = try harness.core.connect(late_log.deliveries(), null);
+        defer late.close();
+        try testing.expect(late.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+        try late_log.waitFor(.response, 1);
+        late_log.collect();
+        const snap_surfs = late_log.events.items[0].response.outcome.result.attach.snapshot.surfaces;
+        try testing.expectEqual(@as(usize, 2), snap_surfs.len);
+        try testing.expectEqualStrings("tmp", snap_surfs[0].id);
+        try testing.expectEqualStrings("dash", snap_surfs[1].id);
+        try testing.expectEqual(@as(u64, 2), snap_surfs[1].version);
+
+        try testing.expect(try harness.core.removeSurface("dash"));
+        try ui_log.waitFor(.surface_remove, 1);
+        ui_log.collect();
+        var saw_remove = false;
+        for (ui_log.events.items) |ev| {
+            if (ev == .surface_remove and std.mem.eql(u8, ev.surface_remove.id, "dash")) saw_remove = true;
+        }
+        try testing.expect(saw_remove);
+        try testing.expect(!harness.core.surfaces.allowsAction("dash", "dash.go"));
+
+        try harness.core.setSurface(.{
+            .id = "dash",
+            .title = "Dash Reborn",
+            .parts = &html_body,
+            .persist = true,
+        });
+        try ui_log.waitFor(.surface_update, 4);
+        const reborn = (try harness.core.getSurface(testing.allocator, "dash")).?;
+        defer reborn.deinit(testing.allocator);
+        try testing.expectEqual(@as(u64, 1), reborn.version);
+    }
+
+    var jname_buf: [64]u8 = undefined;
+    const jname = try std.mem.print(&jname_buf, "{s}.jsonl", .{session_id});
+    const raw = try tmp.dir.readFileAlloc(io, jname, testing.allocator, .limited(256 * 1024));
+    defer testing.allocator.free(raw);
+    try testing.expect(std.mem.find(u8, raw, "\"tmp\"") == null);
+    try testing.expect(std.mem.find(u8, raw, "\"surface_remove\"") != null);
+
+    var loaded = try Journal.parse(testing.allocator, raw);
+    defer loaded.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), loaded.surfaces.len);
+    try testing.expectEqualStrings("dash", loaded.surfaces[0].id);
+    try testing.expectEqual(@as(u64, 1), loaded.surfaces[0].version);
+}
+
+test "persisted surface queued immediately before core.stop is flushed to journal" {
+    const io = testing.io;
+    var tmp = try helpers.TempDir.init(io);
+    defer tmp.cleanup();
+
+    const plain_body = [_]ui_content.Part{.{
+        .bundle = .{ .entries = &.{.{ .mime = tools.content.mime_plain, .value = .{ .text = "final" } }} },
+    }};
+
+    {
+        const journal = try testing.allocator.create(Journal);
+        try journal.create(io, tmp.dir, session_id, "/work");
+        var options = testOptions(&.{});
+        options.journal = journal;
+        options.session_dir = tmp.dir;
+
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, options);
+        defer harness.deinit();
+
+        try harness.core.setSurface(.{
+            .id = "last-second",
+            .title = "Saved on shutdown",
+            .parts = &plain_body,
+            .persist = true,
+        });
+    }
+
+    var jname_buf: [64]u8 = undefined;
+    const jname = try std.mem.print(&jname_buf, "{s}.jsonl", .{session_id});
+    const raw = try tmp.dir.readFileAlloc(io, jname, testing.allocator, .limited(256 * 1024));
+    defer testing.allocator.free(raw);
+
+    var loaded = try Journal.parse(testing.allocator, raw);
+    defer loaded.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), loaded.surfaces.len);
+    try testing.expectEqualStrings("last-second", loaded.surfaces[0].id);
+    try testing.expectEqualStrings("Saved on shutdown", loaded.surfaces[0].title);
 }
 
 test "concurrent jig.parallel display calls record cleanly without races" {

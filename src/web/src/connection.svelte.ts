@@ -16,6 +16,7 @@ export interface PaneHost {
   focused(): Pane | undefined;
   focusPane?(pane: Pane): void;
   onSurfaceUpdate?(surface: Surface, isNew: boolean): void;
+  onSurfaceRemove?(id: string): void;
 }
 
 /**
@@ -290,6 +291,11 @@ export class Connection {
         const isNew = !this.surfaces.has(message.params.id);
         this.surfaces.set(message.params.id, message.params);
         this.host.onSurfaceUpdate?.(message.params, isNew);
+        break;
+      }
+      case "surface_remove": {
+        this.surfaces.delete(message.params.id);
+        this.host.onSurfaceRemove?.(message.params.id);
         break;
       }
       case "ui_options": {

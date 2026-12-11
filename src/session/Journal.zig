@@ -502,7 +502,7 @@ pub fn compactHistory(
 }
 
 /// Parsed contents of a session file.
-/// Maximum persistent surfaces retained per session.
+/// Maximum surfaces retained per persistence group in a session.
 pub const max_surfaces = 64;
 
 /// Surface state reconstructed from journal `surface` records before artifact hydration.
@@ -675,6 +675,16 @@ pub const Surface = struct {
     actions: []const []const u8 = &.{},
 };
 
+/// Removal of a persisted named surface. Stored for session state restoration
+/// and omitted from model history and transcript replay.
+pub const SurfaceRemove = struct {
+    type: []const u8 = "surface_remove",
+    id: u32,
+    parent: ?u32,
+    surface: []const u8,
+    time: i64,
+};
+
 pub const Record = union(enum) {
     user: User,
     event: Event,
@@ -683,6 +693,7 @@ pub const Record = union(enum) {
     nested_call: NestedCall,
     display: Display,
     surface: Surface,
+    surface_remove: SurfaceRemove,
     selection: Selection,
     usage: Usage,
     compaction: Compaction,
@@ -1055,7 +1066,18 @@ fn recordToMessage(arena: Allocator, record: Record) Allocator.Error!?struct { i
             } } };
         },
         .event => |r| .{ .id = r.id, .message = .{ .event = .{ .source = r.source, .text = r.text } } },
-        .compaction, .selection, .cwd, .title, .@"var", .usage, .nested_call, .display, .surface, .restart => null,
+        .compaction,
+        .selection,
+        .cwd,
+        .title,
+        .@"var",
+        .usage,
+        .nested_call,
+        .display,
+        .surface,
+        .surface_remove,
+        .restart,
+        => null,
     };
 }
 
@@ -1297,7 +1319,18 @@ fn checkLastResults(path: []const Record, damage: ?*Damage) ParseError!void {
     var calls: []const Assistant.Call = &.{};
     var first = path.len;
     while (first > 0) : (first -= 1) switch (path[first - 1]) {
-        .tool_result, .nested_call, .display, .surface, .usage, .selection, .cwd, .title, .@"var", .restart => {},
+        .tool_result,
+        .nested_call,
+        .display,
+        .surface,
+        .surface_remove,
+        .usage,
+        .selection,
+        .cwd,
+        .title,
+        .@"var",
+        .restart,
+        => {},
         .assistant => |record| {
             calls = record.calls;
             break;
@@ -1631,6 +1664,20 @@ fn parseLinearReader(
                 try upsertLoadedSurface(gpa, &loaded_surfaces, record);
                 last_time_ms = @max(last_time_ms, record.time);
             },
+            .surface_remove => {
+                const record = parseLine(SurfaceRemove, arena, line) catch |err| {
+                    if (damage) |found| found.line = line_number;
+                    return err;
+                };
+                checkLinearOrder(node_count, record.id, record.parent) catch |err| {
+                    if (err != error.Branched) if (damage) |found| {
+                        found.line = line_number;
+                    };
+                    return err;
+                };
+                removeLoadedSurface(gpa, &loaded_surfaces, record.surface);
+                last_time_ms = @max(last_time_ms, record.time);
+            },
             .event => {
                 const record = parseLine(Event, arena, line) catch |err| {
                     if (damage) |found| found.line = line_number;
@@ -1836,6 +1883,7 @@ fn parseBranched(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: 
             .restart => |r| r.time,
             .usage => |r| r.time,
             .surface => |r| r.time,
+            .surface_remove => |r| r.time,
             .nested_call, .display => 0,
         };
         last_time_ms = @max(last_time_ms, entry_time);
@@ -1854,6 +1902,7 @@ fn parseBranched(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: 
             .title => |record| renamed = record,
             .@"var" => |record| try putVarEntry(arena, &var_map, record.name, record.value.text),
             .surface => |record| try upsertLoadedSurface(gpa, &loaded_surfaces, record),
+            .surface_remove => |record| removeLoadedSurface(gpa, &loaded_surfaces, record.surface),
             .restart => |record| {
                 resume_run = record.@"resume";
                 trackers_view = record.trackers;
@@ -2720,6 +2769,16 @@ pub fn surface(
     });
 }
 
+/// Appends a `surface_remove` record for a persisted surface. `time` is in Unix milliseconds.
+pub fn surfaceRemove(self: *Journal, surface_id: []const u8, time: i64) Error!u32 {
+    return self.appendRecord(SurfaceRemove{
+        .id = self.next_id,
+        .parent = self.leaf,
+        .surface = surface_id,
+        .time = time,
+    });
+}
+
 /// Returns the filename extension (including leading dot) for an artifact MIME type.
 pub fn artifactExt(mime: []const u8) []const u8 {
     if (std.mem.eql(u8, mime, "image/png")) return ".png";
@@ -2905,6 +2964,20 @@ fn upsertLoadedSurface(
     });
 }
 
+fn removeLoadedSurface(
+    gpa: Allocator,
+    list: *std.ArrayList(LoadedSurface),
+    surface_id: []const u8,
+) void {
+    for (list.items, 0..) |item, idx| {
+        if (std.mem.eql(u8, item.id, surface_id)) {
+            item.deinit(gpa);
+            _ = list.orderedRemove(idx);
+            return;
+        }
+    }
+}
+
 /// Loads persisted JSON surface data from `data_file` when present, falling back
 /// to inline `data`. Returns an empty slice when absent or unreadable.
 pub fn hydrateSurfaceData(
@@ -2917,9 +2990,12 @@ pub fn hydrateSurfaceData(
 ) Allocator.Error![]const u8 {
     if (data_file.len > 0 and dir != null and io != null) {
         const raw = try readArtifactOrNull(gpa, io.?, dir.?, session_id, data_file, content.max_image_bytes);
-        if (raw) |bytes| return bytes;
+        if (raw) |bytes| {
+            if (try std.json.validate(gpa, bytes)) return bytes;
+            gpa.free(bytes);
+        }
     }
-    if (data.len > 0) return gpa.dupe(u8, data);
+    if (data.len > 0 and try std.json.validate(gpa, data)) return gpa.dupe(u8, data);
     return "";
 }
 
@@ -4603,9 +4679,67 @@ test "nested_call records round-trip and do not affect model history or result o
 
     var loaded = try parse(testing.allocator, bytes);
     defer loaded.deinit(testing.allocator);
-    try testing.expectEqual(3, loaded.history.len);
+    try testing.expectEqual(@as(usize, 3), loaded.history.len);
     try testing.expectEqualSlices(u32, &.{ 0, 1, 4 }, loaded.history.items(.id));
     try testing.expectEqualStrings("call-cm", loaded.history.items(.message)[2].tool_result.call_id);
+}
+
+test "surface_remove folds out persisted surfaces and recreating starts at version 1" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var journal: Journal = undefined;
+    try journal.createMemory(testing.allocator, testing.io, "/tmp");
+    defer journal.close();
+
+    const p1 = [_]Display.Part{.{
+        .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "v1" } }} },
+    }};
+    const p2 = [_]Display.Part{.{
+        .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "v2" } }} },
+    }};
+    _ = try journal.surface("dash", "s1", "Dash", &p1, "{\"n\":1}", "", &.{"refresh"}, 2_000_000_000_100);
+    _ = try journal.surface("notes", "s1", "Notes", &p1, "", "", &.{}, 2_000_000_000_110);
+    _ = try journal.surface("dash", "s1", "Dash 2", &p2, "{\"n\":2}", "", &.{"refresh"}, 2_000_000_000_120);
+    _ = try journal.surfaceRemove("dash", 2_000_000_000_130);
+    _ = try journal.surface("dash", "s1", "Dash Fresh", &p1, "", "", &.{}, 2_000_000_000_140);
+    _ = try journal.surfaceRemove("notes", 2_000_000_000_150);
+
+    const bytes = try journal.snapshot(arena);
+    var loaded = try parse(testing.allocator, bytes);
+    defer loaded.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), loaded.surfaces.len);
+    try testing.expectEqualStrings("dash", loaded.surfaces[0].id);
+    try testing.expectEqualStrings("Dash Fresh", loaded.surfaces[0].title);
+    try testing.expectEqual(@as(u64, 1), loaded.surfaces[0].version);
+    try testing.expectEqual(@as(i64, 2_000_000_000_150), loaded.last_time_ms);
+
+    const branched = try std.mem.concat(arena, u8, &.{
+        bytes,
+        "{\"type\":\"cwd\",\"id\":6,\"parent\":0,\"time\":2000000000160,\"cwd\":\"/other\"}\n",
+    });
+    var full_loaded = try parse(testing.allocator, branched);
+    defer full_loaded.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), full_loaded.surfaces.len);
+    try testing.expectEqualStrings("dash", full_loaded.surfaces[0].id);
+}
+
+test "hydrateSurfaceData ignores corrupted JSON artifact files" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeArtifact(io, tmp.dir, "s-corrupt", "a1.json", "{not valid json");
+    try writeArtifact(io, tmp.dir, "s-corrupt", "a2.json", "{\"ok\":true}");
+
+    const bad = try hydrateSurfaceData(testing.allocator, io, tmp.dir, "s-corrupt", "", "a1.json");
+    defer if (bad.len > 0) testing.allocator.free(bad);
+    try testing.expectEqualStrings("", bad);
+
+    const good = try hydrateSurfaceData(testing.allocator, io, tmp.dir, "s-corrupt", "", "a2.json");
+    defer if (good.len > 0) testing.allocator.free(good);
+    try testing.expectEqualStrings("{\"ok\":true}", good);
 }
 
 test "restart record carries resume_run until a new message or idle restart clears it" {

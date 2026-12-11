@@ -510,6 +510,7 @@ test "every message is one line and reads back as the same message" {
             .version = 3,
             .updated_ms = 1_794_000_001_000,
         } },
+        .{ .surface_remove = .{ .id = "walkthrough" } },
         .{ .session = .{ .id = "20260102T030405-0123abcd", .cwd = "/work dir" } },
         .{ .session = .{ .id = "", .cwd = "/" } },
         .{ .selection = .{ .agent = "20260102T030405-0123abcd", .model = "kimi", .level = .off } },

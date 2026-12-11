@@ -39,7 +39,7 @@ Three requests serve distinct roles:
 
 - Transcript: `user_message`, `queued_prompt`, `prompt_start`, `prompts_returned`, `reply_start`, `text_delta`, `thinking_delta`, `stream_discard`, `reply`, `tool_call`, `tool_start`, `tool_output`, `tool_progress`, `tool_result`, `event`, `display`, `notice`, `compaction`.
 - Replay: `replay_start`, `replay_end`, `resync`.
-- State: `session`, `selection`, `models`, `usage`, `actions`, `vars`, `surface_update`.
+- State: `session`, `selection`, `models`, `usage`, `actions`, `vars`, `surface_update`, `surface_remove`.
 - Agents: `agent_start`, `agent_update`.
 - Jobs: `job_start`, `job_end`, `job_remove`.
 - Dialogs: `dialog_open`, `dialog_close`.

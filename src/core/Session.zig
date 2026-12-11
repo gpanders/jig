@@ -600,6 +600,14 @@ pub fn recordSurface(
         null);
 }
 
+/// Records a persisted surface removal on the single-writer session owner.
+pub fn recordSurfaceRemove(self: *Session, surface_id: []const u8, time: i64) void {
+    _ = self.recordEntry(if (self.recorder()) |journal|
+        journal.surfaceRemove(surface_id, time)
+    else
+        null);
+}
+
 fn hasCompacted(self: *const Session) bool {
     return self.history.len > 0 and self.history.items(.message)[0] == .summary;
 }
@@ -1586,67 +1594,50 @@ fn emitDisplayImpl(
         .bundle = .{ .entries = entries.items },
     }};
 
+    if (!core.loop_running.load(.acquire)) return error.Unavailable;
+
     const json_data: []const u8 = item.json_data orelse "";
-    const data_file: []const u8 = if (json_data.len > 0) blk: {
-        if (core.session_dir) |dir| {
-            const data_num = core.next_artifact.fetchAdd(1, .monotonic);
-            const name = try arena.print("a{d}.json", .{data_num});
-            try Journal.writeArtifact(core.io, dir, core.id, name, json_data);
-            break :blk name;
-        }
-        break :blk "";
-    } else "";
+    if (item.surface) |surface_id| {
+        const data_file: []const u8 = if (json_data.len > 0) blk: {
+            if (core.session_dir) |dir| {
+                const data_num = core.next_artifact.fetchAdd(1, .monotonic);
+                const name = try arena.print("a{d}.json", .{data_num});
+                try Journal.writeArtifact(core.io, dir, core.id, name, json_data);
+                break :blk name;
+            }
+            break :blk "";
+        } else "";
+        return core.setSurfacePrebuilt(.{
+            .id = surface_id,
+            .agent = agent_id,
+            .title = item.title orelse "",
+            .parts = &wire_parts,
+            .data = json_data,
+            .actions = item.actions,
+            .time = time,
+            .persist = true,
+            .journal_parts = &jparts,
+            .data_file = data_file,
+        });
+    }
 
-    const msg: protocol.Message = blk: {
-        const owned_parts = try tools.content.dupeBody(gpa, &wire_parts);
-        errdefer tools.content.deinitBody(gpa, owned_parts);
-
-        if (item.surface) |surface_id| {
-            const owned_surface = try gpa.dupe(u8, surface_id);
-            errdefer gpa.free(owned_surface);
-            const owned_msg_agent = try gpa.dupe(u8, agent_id);
-            errdefer gpa.free(owned_msg_agent);
-            const title_src = item.title orelse "";
-            const owned_title: []const u8 = if (title_src.len > 0) try gpa.dupe(u8, title_src) else "";
-            errdefer if (owned_title.len > 0) gpa.free(owned_title);
-            const owned_data: []const u8 = if (json_data.len > 0) try gpa.dupe(u8, json_data) else "";
-            errdefer if (owned_data.len > 0) gpa.free(owned_data);
-            const owned_actions = try deep.dupe(gpa, item.actions);
-            errdefer deep.deinit(gpa, owned_actions);
-            break :blk .{ .surface_update = .{
-                .id = owned_surface,
-                .agent = owned_msg_agent,
-                .title = owned_title,
-                .parts = owned_parts,
-                .data = .{ .text = owned_data },
-                .actions = owned_actions,
-                .version = 1,
-                .updated_ms = time,
-            } };
-        }
-        break :blk .{ .display = .{ .parts = owned_parts, .time = time } };
-    };
+    const owned_parts = try tools.content.dupeBody(gpa, &wire_parts);
+    const msg: protocol.Message = .{ .display = .{ .parts = owned_parts, .time = time } };
     var msg_owned = true;
     errdefer if (msg_owned) msg.deinit(gpa);
 
-    if (!core.loop_running.load(.acquire)) return error.Unavailable;
     const owned_agent = try gpa.dupe(u8, agent_id);
     var agent_owned = true;
     errdefer if (agent_owned) gpa.free(owned_agent);
     const owned_jparts = try Journal.dupeDisplayParts(gpa, &jparts);
     var jparts_owned = true;
     errdefer if (jparts_owned) Journal.freeDisplayParts(gpa, owned_jparts);
-    const owned_data_file: []const u8 = if (data_file.len > 0) try gpa.dupe(u8, data_file) else "";
-    var data_file_owned = true;
-    errdefer if (data_file_owned and owned_data_file.len > 0) gpa.free(owned_data_file);
     msg_owned = false;
     agent_owned = false;
     jparts_owned = false;
-    data_file_owned = false;
     if (!core.postDisplay(.{
         .agent = owned_agent,
         .parts = owned_jparts,
-        .data_file = owned_data_file,
         .message = msg,
     })) {
         return error.Unavailable;

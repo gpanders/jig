@@ -111,6 +111,46 @@ pub fn deinit(gpa: Allocator, value: anytype) void {
     }
 }
 
+/// Reports deep structural equality of two plain owned value trees.
+pub fn eql(a: anytype, b: @TypeOf(a)) bool {
+    const T = @TypeOf(a);
+    switch (@typeInfo(T)) {
+        .void => return true,
+        .bool, .int, .float, .@"enum" => return a == b,
+        .optional => {
+            if (a == null and b == null) return true;
+            if (a == null or b == null) return false;
+            return eql(a.?, b.?);
+        },
+        .array => |info| {
+            if (comptime info.child == u8) return std.mem.eql(u8, &a, &b);
+            for (a, b) |x, y| if (!eql(x, y)) return false;
+            return true;
+        },
+        .pointer => |pointer| {
+            comptime std.debug.assert(pointer.size == .slice);
+            if (a.len != b.len) return false;
+            if (comptime pointer.child == u8) return std.mem.eql(u8, a, b);
+            for (a, b) |x, y| if (!eql(x, y)) return false;
+            return true;
+        },
+        .@"struct" => |info| {
+            inline for (info.field_names) |name| {
+                if (!eql(@field(a, name), @field(b, name))) return false;
+            }
+            return true;
+        },
+        .@"union" => |info| {
+            comptime std.debug.assert(info.tag_type != null);
+            if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+            return switch (a) {
+                inline else => |payload, tag| eql(payload, @field(b, @tagName(tag))),
+            };
+        },
+        else => @compileError("owned.eql cannot compare " ++ @typeName(T)),
+    }
+}
+
 fn isPlain(comptime T: type) bool {
     if (comptime mapValue(T) != null) return false;
     return switch (@typeInfo(T)) {

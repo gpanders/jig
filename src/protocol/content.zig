@@ -574,6 +574,11 @@ pub fn deinitBody(gpa: std.mem.Allocator, body: Body) void {
     deep.deinit(gpa, body);
 }
 
+/// Reports whether two bodies have identical parts, metadata, and bundle entries.
+pub fn eqlBody(a: Body, b: Body) bool {
+    return deep.eql(a, b);
+}
+
 fn bestEntry(entries: []const Bundle.Entry, accept: []const []const u8) ?*const Bundle.Entry {
     for (accept) |pattern| {
         const wildcard = std.mem.endsWith(u8, pattern, "/*");

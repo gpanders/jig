@@ -105,6 +105,14 @@ pub const ClosedPane = union(enum) {
     },
 };
 
+/// Result of detaching a pane from whichever tab holds it.
+pub const ClosedAnyPane = union(enum) {
+    keep,
+    removed: struct {
+        next_focus: ?*Pane,
+    },
+};
+
 /// Panes detached by closing the current tab.
 pub const ClosedTab = struct {
     /// Panes that belonged to the closed tab. Caller frees the slice and releases each pane.
@@ -619,6 +627,39 @@ pub fn closePane(self: *Workspace, gpa: std.mem.Allocator, pane: *Pane) !ClosedP
     tab.layout.remove(gpa, pane);
     if (tab.layout.count() == 1) tab.zoomed = false;
     const next_focus: ?*Pane = if (self.pane == pane) order[if (at > 0) at - 1 else 1] else null;
+    return .{ .removed = .{ .next_focus = next_focus } };
+}
+
+/// Removes `pane` from whichever tab holds it, closing that tab if `pane` was
+/// its only pane. Returns `.keep` when `pane` is the only pane in the workspace.
+pub fn closeAnyPane(self: *Workspace, gpa: std.mem.Allocator, pane: *Pane) !ClosedAnyPane {
+    if (self.panes.items.len == 1) return .keep;
+    const tab_idx = for (self.tabs.items, 0..) |tab, i| {
+        if (tab.layout.contains(pane)) break i;
+    } else return .keep;
+    const tab = &self.tabs.items[tab_idx];
+    if (tab.layout.count() == 1) {
+        var closed = self.tabs.orderedRemove(tab_idx);
+        closed.layout.deinit(gpa);
+        if (tab_idx < self.tab) {
+            self.tab -= 1;
+            return .{ .removed = .{ .next_focus = null } };
+        }
+        if (tab_idx == self.tab) {
+            self.tab = self.tab -| 1;
+            if (self.tab >= self.tabs.items.len) self.tab = @intCast(self.tabs.items.len - 1);
+            return .{ .removed = .{ .next_focus = self.currentTab().pane } };
+        }
+        return .{ .removed = .{ .next_focus = null } };
+    }
+    const order = try tab.layout.leaves(gpa);
+    defer gpa.free(order);
+    const at = std.mem.findScalar(*Pane, order, pane).?;
+    const fallback = order[if (at > 0) at - 1 else 1];
+    tab.layout.remove(gpa, pane);
+    if (tab.layout.count() == 1) tab.zoomed = false;
+    if (tab.pane == pane) tab.pane = fallback;
+    const next_focus: ?*Pane = if (self.pane == pane) fallback else null;
     return .{ .removed = .{ .next_focus = next_focus } };
 }
 

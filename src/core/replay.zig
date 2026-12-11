@@ -293,21 +293,32 @@ fn emitRecord(
             .tokens_after = done.tokens_after,
             .elapsed_ms = done.elapsed_ms,
         } }),
-        .surface, .selection, .usage, .cwd, .title, .@"var", .restart => {},
+        .surface, .surface_remove, .selection, .usage, .cwd, .title, .@"var", .restart => {},
     }
 }
 
 fn isDisplayRecord(tag: RecordTag) bool {
     return switch (tag) {
         .user, .assistant, .tool_result, .nested_call, .event, .display, .compaction => true,
-        .surface, .selection, .usage, .cwd, .title, .@"var", .restart => false,
+        .surface, .surface_remove, .selection, .usage, .cwd, .title, .@"var", .restart => false,
     };
 }
 
 fn isTurnBoundary(tag: RecordTag) bool {
     return switch (tag) {
         .user, .assistant, .event, .compaction => true,
-        .tool_result, .nested_call, .display, .surface, .selection, .usage, .cwd, .title, .@"var", .restart => false,
+        .tool_result,
+        .nested_call,
+        .display,
+        .surface,
+        .surface_remove,
+        .selection,
+        .usage,
+        .cwd,
+        .title,
+        .@"var",
+        .restart,
+        => false,
     };
 }
 
