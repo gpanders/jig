@@ -505,6 +505,7 @@ test "every message is one line and reads back as the same message" {
                     .{ .mime = protocol.ui_content.mime_plain, .value = .{ .text = "const a = 1;\nconst b = 2;\n" } },
                 } },
             }},
+            .data = .{ .text = "{\"count\":2}" },
             .actions = &.{"refresh"},
             .version = 3,
             .updated_ms = 1_794_000_001_000,

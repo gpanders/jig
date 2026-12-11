@@ -1,14 +1,27 @@
 <script lang="ts">
   import Block from "./Block.svelte";
   import { usePane } from "./context.ts";
-  import { extractSurfaceParts } from "./render.ts";
+  import { bundleView } from "./render.ts";
   import ArtifactFrame from "./transcript/ArtifactFrame.svelte";
   import Markdown from "./transcript/Markdown.svelte";
 
   const pane = usePane();
   const surface = $derived(pane.surface != null ? pane.connection.surfaces.get(pane.surface) ?? null : null);
-  const extracted = $derived(surface ? extractSurfaceParts(surface.parts) : { parts: [], hasData: false, data: undefined });
-  const parts = $derived(extracted.parts);
+  const parts = $derived.by(() => {
+    if (!surface) return [];
+    return surface.parts
+      .map((part) => {
+        const bundle = part.bundle ?? {};
+        const markdown = !part.file && typeof bundle["text/markdown"] === "string" ? bundle["text/markdown"] : null;
+        return {
+          title: part.title ?? "",
+          markdown,
+          view: markdown == null ? bundleView(bundle, true, part.file) : null,
+        };
+      })
+      .filter((part) => part.markdown != null || part.view != null || part.title);
+  });
+  const hasData = $derived(surface != null && surface.data !== undefined && surface.data !== null);
   const singleFrame = $derived(parts.length === 1 && parts[0].view != null && "frame" in parts[0].view);
 
   function invokeAction(name: string, args: unknown): Promise<unknown> {
@@ -52,8 +65,8 @@
               caption={part.view.caption}
               heading={surface.title || surface.id}
               fill={singleFrame}
-              data={extracted.data}
-              hasData={extracted.hasData}
+              data={surface.data}
+              hasData={hasData}
               dataVersion={surface.version}
               allowedActions={surface.actions}
               onAction={invokeAction}

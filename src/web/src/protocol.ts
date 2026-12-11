@@ -43,7 +43,7 @@ export interface Compaction { tokens_before: number; tokens_after: number; elaps
 
 export interface Display { parts: Array<Part>; time: number }
 
-export interface Surface { id: string; agent: string; title: string; parts: Array<Part>; actions: Array<string>; version: number; updated_ms: number }
+export interface Surface { id: string; agent: string; title: string; parts: Array<Part>; data: unknown; actions: Array<string>; version: number; updated_ms: number }
 
 export interface Selection { agent: string; model: string; level: Level | null }
 

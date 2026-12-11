@@ -511,6 +511,8 @@ pub const LoadedSurface = struct {
     agent: []const u8 = "",
     title: []const u8 = "",
     parts: []const Display.Part = &.{},
+    data: []const u8 = "",
+    data_file: []const u8 = "",
     actions: []const []const u8 = &.{},
     version: u64 = 1,
     updated_ms: i64 = 0,
@@ -520,6 +522,8 @@ pub const LoadedSurface = struct {
         if (self.agent.len > 0) gpa.free(self.agent);
         if (self.title.len > 0) gpa.free(self.title);
         freeDisplayParts(gpa, self.parts);
+        if (self.data.len > 0) gpa.free(self.data);
+        if (self.data_file.len > 0) gpa.free(self.data_file);
         deep.deinit(gpa, self.actions);
     }
 };
@@ -666,6 +670,8 @@ pub const Surface = struct {
     title: []const u8 = "",
     time: i64,
     parts: []const Display.Part = &.{},
+    data: []const u8 = "",
+    data_file: []const u8 = "",
     actions: []const []const u8 = &.{},
 };
 
@@ -2695,6 +2701,8 @@ pub fn surface(
     agent: []const u8,
     title: []const u8,
     parts: []const Display.Part,
+    data: []const u8,
+    data_file: []const u8,
     actions: []const []const u8,
     time: i64,
 ) Error!u32 {
@@ -2706,6 +2714,8 @@ pub fn surface(
         .title = title,
         .time = time,
         .parts = parts,
+        .data = data,
+        .data_file = data_file,
         .actions = actions,
     });
 }
@@ -2843,6 +2853,10 @@ fn upsertLoadedSurface(
     errdefer if (title.len > 0) gpa.free(title);
     const parts = try dupeDisplayParts(gpa, record.parts);
     errdefer freeDisplayParts(gpa, parts);
+    const data = if (record.data.len > 0) try gpa.dupe(u8, record.data) else "";
+    errdefer if (data.len > 0) gpa.free(data);
+    const data_file = if (record.data_file.len > 0) try gpa.dupe(u8, record.data_file) else "";
+    errdefer if (data_file.len > 0) gpa.free(data_file);
     const actions = try deep.dupe(gpa, record.actions);
     errdefer deep.deinit(gpa, actions);
 
@@ -2851,10 +2865,14 @@ fn upsertLoadedSurface(
             if (existing.agent.len > 0) gpa.free(existing.agent);
             if (existing.title.len > 0) gpa.free(existing.title);
             freeDisplayParts(gpa, existing.parts);
+            if (existing.data.len > 0) gpa.free(existing.data);
+            if (existing.data_file.len > 0) gpa.free(existing.data_file);
             deep.deinit(gpa, existing.actions);
             existing.agent = agent;
             existing.title = title;
             existing.parts = parts;
+            existing.data = data;
+            existing.data_file = data_file;
             existing.actions = actions;
             existing.version += 1;
             existing.updated_ms = record.time;
@@ -2879,10 +2897,30 @@ fn upsertLoadedSurface(
         .agent = agent,
         .title = title,
         .parts = parts,
+        .data = data,
+        .data_file = data_file,
         .actions = actions,
         .version = 1,
         .updated_ms = record.time,
     });
+}
+
+/// Loads persisted JSON surface data from `data_file` when present, falling back
+/// to inline `data`. Returns an empty slice when absent or unreadable.
+pub fn hydrateSurfaceData(
+    gpa: Allocator,
+    io: ?Io,
+    dir: ?Io.Dir,
+    session_id: []const u8,
+    data: []const u8,
+    data_file: []const u8,
+) Allocator.Error![]const u8 {
+    if (data_file.len > 0 and dir != null and io != null) {
+        const raw = try readArtifactOrNull(gpa, io.?, dir.?, session_id, data_file, content.max_image_bytes);
+        if (raw) |bytes| return bytes;
+    }
+    if (data.len > 0) return gpa.dupe(u8, data);
+    return "";
 }
 
 /// Hydrates journal `Display.Part` entries into an owned wire `content.Body`,

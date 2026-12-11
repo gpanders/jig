@@ -194,11 +194,13 @@ pub const Core = struct {
     pub const DisplayEvent = struct {
         agent: []const u8,
         parts: []const Journal.Display.Part,
+        data_file: []const u8 = "",
         message: protocol.Message,
 
         pub fn deinit(self: DisplayEvent, gpa: std.mem.Allocator) void {
             gpa.free(self.agent);
             Journal.freeDisplayParts(gpa, self.parts);
+            if (self.data_file.len > 0) gpa.free(self.data_file);
             self.message.deinit(gpa);
         }
     };
@@ -2108,6 +2110,8 @@ pub const Core = struct {
             errdefer if (agent.len > 0) gpa.free(agent);
             const title: []const u8 = if (item.title.len > 0) try gpa.dupe(u8, item.title) else "";
             errdefer if (title.len > 0) gpa.free(title);
+            const data = try Journal.hydrateSurfaceData(gpa, io, session_dir, sid, item.data, item.data_file);
+            errdefer if (data.len > 0) gpa.free(data);
             const surface_actions = try owned_mem.dupe(gpa, item.actions);
             errdefer owned_mem.deinit(gpa, surface_actions);
             try out.append(gpa, .{
@@ -2115,6 +2119,7 @@ pub const Core = struct {
                 .agent = agent,
                 .title = title,
                 .parts = hydrated,
+                .data = .{ .text = data },
                 .actions = surface_actions,
                 .version = item.version,
                 .updated_ms = item.updated_ms,
@@ -23354,18 +23359,15 @@ test "surface display with data and actions persists, negotiates json, and enfor
             if (ev != .surface_update) continue;
             seen += 1;
             const s = ev.surface_update;
-            try testing.expectEqual(@as(usize, 2), s.parts.len);
+            try testing.expectEqual(@as(usize, 1), s.parts.len);
             const html_val = s.parts[0].bundle.get(tools.content.mime_html).?.text;
             try testing.expectEqualStrings("<div id='app'></div>", html_val);
             try testing.expectEqual(@as(usize, 2), s.actions.len);
             try testing.expectEqualStrings("dash.refresh", s.actions[0]);
             if (seen == 1) {
-                try testing.expectEqualStrings("{\"count\":1}", s.parts[1].bundle.get("application/json").?.text);
+                try testing.expectEqualStrings("{\"count\":1}", s.data.text);
             } else {
-                try testing.expectEqualStrings(
-                    "{\"count\":2,\"items\":[\"x\"]}",
-                    s.parts[1].bundle.get("application/json").?.text,
-                );
+                try testing.expectEqualStrings("{\"count\":2,\"items\":[\"x\"]}", s.data.text);
             }
         }
         try testing.expectEqual(@as(usize, 2), seen);
@@ -23375,9 +23377,9 @@ test "surface display with data and actions persists, negotiates json, and enfor
             if (ev != .surface_update) continue;
             plain_seen += 1;
             const s = ev.surface_update;
-            try testing.expectEqual(@as(usize, 2), s.parts.len);
-            try testing.expect(s.parts[1].bundle.get("application/json") == null);
-            try testing.expect(s.parts[1].bundle.plain() != null);
+            try testing.expectEqual(@as(usize, 1), s.parts.len);
+            try testing.expect(s.parts[0].bundle.get("application/json") == null);
+            try testing.expect(s.parts[0].bundle.plain() != null);
         }
         try testing.expectEqual(@as(usize, 2), plain_seen);
 
@@ -23436,12 +23438,9 @@ test "surface display with data and actions persists, negotiates json, and enfor
     const snap = restored.events.items[0].response.outcome.result.attach.snapshot.surfaces[0];
     try testing.expectEqualStrings("dash", snap.id);
     try testing.expectEqual(@as(u64, 2), snap.version);
-    try testing.expectEqual(@as(usize, 2), snap.parts.len);
+    try testing.expectEqual(@as(usize, 1), snap.parts.len);
     try testing.expectEqualStrings("<div id='app'></div>", snap.parts[0].bundle.get(tools.content.mime_html).?.text);
-    try testing.expectEqualStrings(
-        "{\"count\":2,\"items\":[\"x\"]}",
-        snap.parts[1].bundle.get("application/json").?.text,
-    );
+    try testing.expectEqualStrings("{\"count\":2,\"items\":[\"x\"]}", snap.data.text);
     try testing.expectEqual(@as(usize, 2), snap.actions.len);
     try testing.expectEqualStrings("dash.refresh", snap.actions[0]);
     try testing.expectEqualStrings("dash.fail", snap.actions[1]);

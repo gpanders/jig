@@ -95,6 +95,9 @@ pub const Surface = struct {
     title: []const u8 = "",
     /// MIME-bundled parts rendered inside the surface.
     parts: Body = &.{},
+    /// Optional structured JSON payload delivered to interactive surface views
+    /// without altering `parts`.
+    data: Json = .{},
     /// Explicit allowlist of session action names that interactive content on
     /// this surface may invoke via `run_action`. Empty by default.
     actions: []const []const u8 = &.{},

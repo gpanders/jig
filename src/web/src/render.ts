@@ -1,4 +1,4 @@
-import type { Block, File, FileHighlight, Part } from "./protocol.ts";
+import type { Block, File, FileHighlight } from "./protocol.ts";
 
 const LANGUAGE_ALIASES: Record<string, string> = {
   sh: "bash", shell: "bash", zsh: "bash", bash: "bash",
@@ -336,72 +336,6 @@ export function bundleView(bundle: Record<string, unknown>, interactive = false,
     if (!mime.startsWith("image/") && typeof value === "string" && value) return { text: value };
   }
   return null;
-}
-
-export interface SurfacePart {
-  title: string;
-  markdown: string | null;
-  view: BundleView | null;
-}
-
-export interface ExtractedSurface {
-  parts: SurfacePart[];
-  hasData: boolean;
-  data: unknown;
-}
-
-function isJsonDataPart(part: Part): boolean {
-  if (part.file) return false;
-  const bundle = part.bundle ?? {};
-  if (!Object.prototype.hasOwnProperty.call(bundle, "application/json")) return false;
-  return (
-    typeof bundle["text/html"] !== "string" &&
-    typeof bundle["image/svg+xml"] !== "string" &&
-    typeof bundle["text/markdown"] !== "string" &&
-    bundle["text/x-diff"] == null &&
-    bundle["application/vnd.jig.segments+json"] == null
-  );
-}
-
-/**
- * Splits a surface's parts into renderable entries and, when an HTML or SVG
- * frame is present, extracts any attached `application/json` data part so it
- * can be delivered to the frame via `postMessage` instead of rendered as text.
- */
-export function extractSurfaceParts(rawParts: readonly Part[]): ExtractedSurface {
-  const hasFrame = rawParts.some((part) => {
-    const bundle = part.bundle ?? {};
-    return typeof bundle["text/html"] === "string" || typeof bundle["image/svg+xml"] === "string";
-  });
-  let hasData = false;
-  let data: unknown = undefined;
-  const parts: SurfacePart[] = [];
-  for (const part of rawParts) {
-    const bundle = part.bundle ?? {};
-    if (hasFrame && isJsonDataPart(part)) {
-      const raw = bundle["application/json"];
-      if (typeof raw === "string") {
-        try {
-          data = JSON.parse(raw);
-          hasData = true;
-        } catch {
-          hasData = false;
-          data = undefined;
-        }
-      } else {
-        data = raw;
-        hasData = true;
-      }
-      continue;
-    }
-    const markdown = !part.file && typeof bundle["text/markdown"] === "string" ? bundle["text/markdown"] : null;
-    const view = markdown == null ? bundleView(bundle, true, part.file) : null;
-    const title = part.title ?? "";
-    if (markdown != null || view != null || title) {
-      parts.push({ title, markdown, view });
-    }
-  }
-  return { parts, hasData, data };
 }
 
 function escapeAttr(value: string): string {

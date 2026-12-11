@@ -16,7 +16,7 @@ Object.assign(globalThis, {
 
 const { Connection } = await import("../src/connection.svelte.ts");
 const { dialogsForPane } = await import("../src/dialog/scope.ts");
-const { bundleView, extractSurfaceParts } = await import("../src/render.ts");
+const { bundleView } = await import("../src/render.ts");
 const { Workspace } = await import("../src/workspace.svelte.ts");
 import type { Surface } from "../src/protocol.ts";
 
@@ -162,45 +162,4 @@ test("workspace showSurface switches current-tab surface pane in place or splits
   workspace.showSurface("s1", "diff-demo");
   assert.equal(workspace.panesOf().length, 2);
   assert.equal(workspace.focused?.surface, "diff-demo");
-});
-
-test("extractSurfaceParts splits application/json data from HTML/SVG surfaces without hiding standalone JSON", () => {
-  const live = extractSurfaceParts([
-    { title: "Dash", bundle: { "text/html": "<div id='app'></div>", "text/plain": "Dash" } },
-    { bundle: { "application/json": '{"count":3,"items":["a","b"]}' } },
-  ]);
-  assert.equal(live.parts.length, 1);
-  assert.ok(live.parts[0].view && "frame" in live.parts[0].view);
-  assert.equal(live.hasData, true);
-  assert.deepEqual(live.data, { count: 3, items: ["a", "b"] });
-
-  const withNull = extractSurfaceParts([
-    { bundle: { "image/svg+xml": "<svg/>" } },
-    { bundle: { "application/json": "null" } },
-  ]);
-  assert.equal(withNull.parts.length, 1);
-  assert.equal(withNull.hasData, true);
-  assert.equal(withNull.data, null);
-
-  const withRawObject = extractSurfaceParts([
-    { bundle: { "text/html": "<div/>" } },
-    { bundle: { "application/json": { ok: true } } },
-  ]);
-  assert.equal(withRawObject.parts.length, 1);
-  assert.equal(withRawObject.hasData, true);
-  assert.deepEqual(withRawObject.data, { ok: true });
-
-  const invalidJson = extractSurfaceParts([
-    { bundle: { "text/html": "<div/>" } },
-    { bundle: { "application/json": "{not-json" } },
-  ]);
-  assert.equal(invalidJson.parts.length, 1);
-  assert.equal(invalidJson.hasData, false);
-
-  const standaloneJson = extractSurfaceParts([
-    { title: "config.json", bundle: { "application/json": '{"a":1}' } },
-  ]);
-  assert.equal(standaloneJson.parts.length, 1);
-  assert.equal(standaloneJson.hasData, false);
-  assert.ok(standaloneJson.parts[0].view && !("frame" in standaloneJson.parts[0].view));
 });
