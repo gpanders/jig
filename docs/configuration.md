@@ -93,9 +93,9 @@ Only `url` is required. Define `models`, `catalog`, or both to expose models.
 | `session_header` | Header name that carries the session ID. |
 | `models` | Table mapping model names to [model definitions](#model-fields). |
 | `catalog` | [Remote model list](#catalogs). |
-| `chat_completions` | `{ include_usage = true }` asks the server to send token usage in the stream. |
-| `responses` | `{ store = true }` lets the server store replies so Jig sends only subsequent messages. Default: `false`. |
-| `anthropic` | `{ threads = true }` keeps the conversation in a message thread on the server, so Jig sends only new messages. Jig starts a new thread if the system prompt, the tools, the thinking level or earlier messages change. Default: `false`. |
+| `chat_completions` | `{ include_usage = true }` requests token usage in the stream. `{ strict_tools = true }` enables `strict: true` for eligible tool schemas (default: `false`). |
+| `responses` | `{ store = true }` lets the server store replies so Jig sends only subsequent messages (default: `false`). `{ strict_tools = false }` disables `strict: true` tool schemas (default: `true`). |
+| `anthropic` | `{ threads = true }` keeps the conversation in a message thread on the server, so Jig sends only new messages. Jig starts a new thread if the system prompt, the tools, the thinking level, or earlier messages change (default: `false`). `{ strict_tools = false }` disables `strict: true` tool schemas (default: `true`; schemas that cannot be made strict or exceed Anthropic's 24-optional-parameter budget stay non-strict). |
 
 URLs and header values expand variables:
 

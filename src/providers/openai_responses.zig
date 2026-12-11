@@ -8,6 +8,7 @@ const tools = @import("../tools/tools.zig");
 const Image = @import("../protocol/content.zig").Image;
 const http = @import("http.zig");
 const chaining = @import("chain.zig");
+const strict = @import("strict.zig");
 
 const Allocator = std.mem.Allocator;
 const Diagnostics = provider.Diagnostics;
@@ -55,6 +56,10 @@ fn isString(value: ?std.json.Value, expected: []const u8) bool {
 }
 
 pub const Error = chaining.Error;
+
+pub fn stripsStrictNulls(model: *const models.Entry) bool {
+    return model.responses.strict_tools orelse true;
+}
 
 /// Writes the JSON body of a streaming Responses request with the full
 /// history. `scratch` holds temporary data.
@@ -111,9 +116,11 @@ pub fn writeChainedBody(
     for (request.messages[start..]) |message| try writeItems(scratch, &json, message, request.model);
     try json.endArray();
 
+    const strict_tools = request.model.responses.strict_tools orelse true;
     try json.objectField("tools");
     try json.beginArray();
     for (request.tools.keys(), request.tools.values()) |name, tool| {
+        const strict_res = if (strict_tools) try strict.transform(scratch, tool.parameters_json, .openai) else null;
         try json.beginObject();
         try json.objectField("type");
         try json.write("function");
@@ -122,9 +129,9 @@ pub fn writeChainedBody(
         try json.objectField("description");
         try json.write(tool.description);
         try json.objectField("parameters");
-        try json.print("{s}", .{tool.parameters_json});
+        try json.print("{s}", .{if (strict_res) |r| r.json else tool.parameters_json});
         try json.objectField("strict");
-        try json.write(false);
+        try json.write(strict_res != null);
         try json.endObject();
     }
     try json.endArray();
@@ -525,6 +532,10 @@ pub const Parser = struct {
     diagnostics: *Diagnostics,
     /// The request of the reply, when it may be stored.
     chain: ?*const Chain = null,
+    /// Tool schemas used to strip synthesized strict-mode nulls before
+    /// recording chain digests and emitting completed calls.
+    strict_tools: ?provider.ToolSet = null,
+    strict_stripped: bool = false,
 
     const Stretch = struct { output_index: usize, start: usize, length: usize = 0 };
     const MessageText = struct { output_index: usize, hash: Sha256 = .init(.{}) };
@@ -695,6 +706,7 @@ pub const Parser = struct {
                     };
                 }
                 try self.order();
+                try self.stripStrictCalls();
                 try self.keepStored(response.id, response.store, response.previous_response_id);
                 return true;
             },
@@ -830,6 +842,24 @@ pub const Parser = struct {
         };
     }
 
+    fn stripStrictCalls(self: *Parser) Allocator.Error!void {
+        if (self.strict_stripped) return;
+        self.strict_stripped = true;
+        const tool_set = self.strict_tools orelse return;
+        if (self.calls.items.len == 0) return;
+        var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch_state.deinit();
+        const scratch = scratch_state.allocator();
+        for (self.calls.items) |*call| {
+            if (call.arguments.items.len == 0) continue;
+            const def = tool_set.get(call.name.items) orelse continue;
+            const cleaned = try strict.stripNulls(scratch, def.parameters_json, call.arguments.items);
+            if (cleaned.ptr == call.arguments.items.ptr) continue;
+            call.arguments.clearRetainingCapacity();
+            try call.arguments.appendSlice(self.gpa, cleaned);
+        }
+    }
+
     /// Hands the usage, the state and the tool calls
     /// to the sink and returns how the reply ended.
     pub fn end(self: *Parser, out: provider.StreamSink) provider.StreamError!provider.Finish {
@@ -839,6 +869,7 @@ pub const Parser = struct {
             "the stream ended before the reply finished",
             .{},
         );
+        try self.stripStrictCalls();
 
         // A single message keeps its place among the calls.
         if (self.keeps_state or self.messages > 1 or (self.messages > 0 and self.calls.items.len > 0)) {
@@ -1021,10 +1052,24 @@ test "request body includes model, instructions, input items and tools with stor
     try testing.expectEqual(tools.builtin.len, sent_tools.len);
     for (tools.builtin, sent_tools) |definition, tool| {
         try testing.expectEqualStrings("function", tool.object.get("type").?.string);
-        try testing.expect(!tool.object.get("strict").?.bool);
+        try testing.expect(tool.object.get("strict").?.bool);
         try testing.expectEqualStrings(definition.name, tool.object.get("name").?.string);
         try testing.expectEqualStrings(definition.description, tool.object.get("description").?.string);
-        try testing.expectEqualStrings("object", tool.object.get("parameters").?.object.get("type").?.string);
+        const params = tool.object.get("parameters").?.object;
+        try testing.expectEqualStrings("object", params.get("type").?.string);
+        try testing.expectEqual(false, params.get("additionalProperties").?.bool);
+    }
+
+    var relaxed = test_model;
+    relaxed.responses.strict_tools = false;
+    const relaxed_body = try http.bodyOf(@This(), arena, .{
+        .system = "",
+        .messages = &messages,
+        .tools = try tools.definitionsOf(arena, &tools.builtin),
+        .model = &relaxed,
+    });
+    for (relaxed_body.get("tools").?.array.items) |tool| {
+        try testing.expect(!tool.object.get("strict").?.bool);
     }
 }
 
@@ -2176,4 +2221,70 @@ test "function_call items stream tool_call_start and tool_call_delta before end"
     try testing.expectEqualStrings("{\"x\":", recorder.call_deltas.items[0].delta);
     try testing.expectEqualStrings("1}", recorder.call_deltas.items[1].delta);
     try testing.expectEqual(0, recorder.calls.items.len);
+}
+
+test "strict null stripping preserves store=true chain digests" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var defs: provider.ToolSet = .empty;
+    try defs.put(arena, "read", .{
+        .description = "read a file",
+        .parameters_json =
+        \\{"type":"object","properties":{"path":{"type":"string"},
+        \\"offset":{"type":"integer"}},"required":["path"]}
+        ,
+    });
+
+    var stored = test_model;
+    stored.responses.store = true;
+    var chain: Chain = .{};
+    chain.identify(test_url, &test_headers);
+    const first = [_]provider.Message{.{ .user = .{ .text = "read a" } }};
+    _ = try chainedBody(
+        arena,
+        .{ .system = "", .messages = &first, .tools = defs, .model = &stored },
+        &chain,
+    );
+
+    var diagnostics: Diagnostics = .{};
+    var parser: Parser = .init(testing.allocator, &diagnostics);
+    defer parser.deinit();
+    parser.chain = &chain;
+    parser.strict_tools = defs;
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    try testing.expect(!try parser.apply(
+        "{\"type\":\"response.output_item.done\",\"output_index\":0," ++
+            "\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"read\"," ++
+            "\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"offset\\\":null}\"}}",
+        recorder.sink(),
+    ));
+    try testing.expect(try parser.apply(
+        "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_strict\",\"status\":\"completed\"," ++
+            "\"store\":true,\"previous_response_id\":null}}",
+        recorder.sink(),
+    ));
+    try testing.expectEqual(provider.Finish.tool_calls, try parser.end(recorder.sink()));
+    try testing.expectEqualStrings("{\"path\":\"a.txt\"}", recorder.calls.items[0].args_json);
+
+    const state: provider.State = .{
+        .shape = .openai_responses,
+        .model = "fake/gpt",
+        .json = recorder.state.?.json,
+    };
+    const history = [_]provider.Message{
+        first[0],
+        .{ .assistant = .{ .text = "", .tool_calls = recorder.calls.items, .state = state } },
+        .{ .tool_result = .{ .call_id = "c1", .text = "ok" } },
+    };
+    var next: Chain = .{};
+    next.identify(test_url, &test_headers);
+    const continued = try chainedBody(
+        arena,
+        .{ .system = "", .messages = &history, .tools = defs, .model = &stored },
+        &next,
+    );
+    try testing.expectEqualStrings("resp_strict", continued.get("previous_response_id").?.string);
 }

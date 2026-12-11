@@ -8,6 +8,7 @@ const tools = @import("../tools/tools.zig");
 const Image = @import("../protocol/content.zig").Image;
 const http = @import("http.zig");
 const chaining = @import("chain.zig");
+const strict = @import("strict.zig");
 
 const Allocator = std.mem.Allocator;
 const Diagnostics = provider.Diagnostics;
@@ -41,8 +42,8 @@ const stop_reasons: std.StaticStringMap(provider.Finish) = .initComptime(.{
 });
 
 /// Writes the JSON body of a streaming Messages request with the full history.
-pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Writer.Error!void {
-    return writeRequest(writer, request, .{});
+pub fn writeBody(scratch: Allocator, writer: *std.Io.Writer, request: provider.Request) chaining.Error!void {
+    return writeRequest(scratch, writer, request, .{});
 }
 
 /// Writes the JSON body of a streaming Messages request. With threads enabled,
@@ -54,10 +55,10 @@ pub fn writeChainedBody(
     request: provider.Request,
     chain: *Chain,
 ) chaining.Error!void {
-    if (!(request.model.anthropic.threads orelse false)) return writeBody(writer, request);
+    if (!(request.model.anthropic.threads orelse false)) return writeBody(scratch, writer, request);
     const fixed = fixedDigest(request);
     const start = try chaining.find(scratch, request, chain, link_kind, &fixed, writeHashed);
-    return writeRequest(writer, request, .{ .on = true, .previous = chain.previous, .start = start });
+    return writeRequest(scratch, writer, request, .{ .on = true, .previous = chain.previous, .start = start });
 }
 
 /// The request of a message thread.
@@ -69,7 +70,12 @@ const Thread = struct {
     start: usize = 0,
 };
 
-fn writeRequest(writer: *std.Io.Writer, request: provider.Request, thread: Thread) std.Io.Writer.Error!void {
+fn writeRequest(
+    scratch: Allocator,
+    writer: *std.Io.Writer,
+    request: provider.Request,
+    thread: Thread,
+) chaining.Error!void {
     var json: std.json.Stringify = .{ .writer = writer };
     try json.beginObject();
     try json.objectField("model");
@@ -145,21 +151,36 @@ fn writeRequest(writer: *std.Io.Writer, request: provider.Request, thread: Threa
     try json.endArray();
 
     if (!continues) {
-        try json.objectField("tools");
-        try json.beginArray();
-        for (request.tools.keys(), request.tools.values()) |name, tool| {
-            try json.beginObject();
-            try json.objectField("name");
-            try json.write(name);
-            try json.objectField("description");
-            try json.write(tool.description);
-            try json.objectField("input_schema");
-            try json.print("{s}", .{tool.parameters_json});
-            try json.endObject();
-        }
-        try json.endArray();
+        try writeTools(scratch, &json, request);
     }
     try json.endObject();
+}
+
+fn writeTools(scratch: Allocator, json: *std.json.Stringify, request: provider.Request) chaining.Error!void {
+    const strict_tools = request.model.anthropic.strict_tools orelse true;
+    const selected = if (strict_tools) blk: {
+        const raw_schemas = try scratch.alloc([]const u8, request.tools.count());
+        for (request.tools.values(), raw_schemas) |tool, *dst| dst.* = tool.parameters_json;
+        break :blk try strict.selectAnthropic(scratch, raw_schemas);
+    } else null;
+    try json.objectField("tools");
+    try json.beginArray();
+    for (request.tools.keys(), request.tools.values(), 0..) |name, tool, index| {
+        const strict_json = if (selected) |sel| sel[index] else null;
+        try json.beginObject();
+        try json.objectField("name");
+        try json.write(name);
+        try json.objectField("description");
+        try json.write(tool.description);
+        if (strict_json != null) {
+            try json.objectField("strict");
+            try json.write(true);
+        }
+        try json.objectField("input_schema");
+        try json.print("{s}", .{strict_json orelse tool.parameters_json});
+        try json.endObject();
+    }
+    try json.endArray();
 }
 
 const Thinking = union(enum) {
@@ -192,6 +213,7 @@ fn fixedDigest(request: provider.Request) [2 * Sha256.digest_length]u8 {
             chaining.hashPart(&hash, effort);
         },
     }
+    chaining.hashPart(&hash, if (request.model.anthropic.strict_tools orelse true) "strict" else "relaxed");
     for (request.tools.keys(), request.tools.values()) |name, tool| {
         chaining.hashPart(&hash, name);
         chaining.hashPart(&hash, tool.description);
@@ -791,10 +813,30 @@ test "request body includes model, cached system prompt, turns and tools" {
 
     const sent_tools = body.get("tools").?.array.items;
     try testing.expectEqual(tools.builtin.len, sent_tools.len);
+    var strict_count: usize = 0;
     for (tools.builtin, sent_tools) |definition, tool| {
         try testing.expectEqualStrings(definition.name, tool.object.get("name").?.string);
         try testing.expectEqualStrings(definition.description, tool.object.get("description").?.string);
-        try testing.expectEqualStrings("object", tool.object.get("input_schema").?.object.get("type").?.string);
+        const input_schema = tool.object.get("input_schema").?.object;
+        try testing.expectEqualStrings("object", input_schema.get("type").?.string);
+        if (tool.object.get("strict")) |flag| {
+            try testing.expect(flag.bool);
+            try testing.expectEqual(false, input_schema.get("additionalProperties").?.bool);
+            strict_count += 1;
+        }
+    }
+    try testing.expect(strict_count >= tools.builtin.len - 1);
+
+    var relaxed = test_model;
+    relaxed.anthropic.strict_tools = false;
+    const relaxed_body = try http.bodyOf(@This(), arena, .{
+        .system = "",
+        .messages = &messages,
+        .tools = try tools.definitionsOf(arena, &tools.builtin),
+        .model = &relaxed,
+    });
+    for (relaxed_body.get("tools").?.array.items) |tool| {
+        try testing.expect(tool.object.get("strict") == null);
     }
 }
 

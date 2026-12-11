@@ -241,6 +241,7 @@ pub fn requestEncode(h: *Harness) !Result {
     const buffer = try h.setup.alloc(u8, 128 * 1024);
     defer h.setup.free(buffer);
     var ctx: Request = .{
+        .h = h,
         .request = .{
             .system = system,
             .messages = messages,
@@ -253,13 +254,16 @@ pub fn requestEncode(h: *Harness) !Result {
 }
 
 const Request = struct {
+    h: *Harness,
     request: provider.Request,
     buffer: []u8,
 };
 
 fn requestRun(ctx: *Request) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(ctx.h.allocator());
+    defer arena_state.deinit();
     var discarding = std.Io.Writer.Discarding.init(ctx.buffer);
-    try chat_completions.writeBody(&discarding.writer, ctx.request);
+    try chat_completions.writeBody(arena_state.allocator(), &discarding.writer, ctx.request);
     std.mem.doNotOptimizeAway(discarding.fullCount());
 }
 

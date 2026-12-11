@@ -13,6 +13,7 @@ const openai_responses = @import("openai_responses.zig");
 const gemini = @import("gemini.zig");
 const sse = @import("../net/sse.zig");
 const chaining = @import("chain.zig");
+const strict = @import("strict.zig");
 const trace = @import("../base/trace.zig");
 
 const Allocator = std.mem.Allocator;
@@ -207,14 +208,17 @@ pub const Http = struct {
         {
             const span = trace.begin("http.body");
             defer span.end();
+            var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
+            defer scratch_state.deinit();
+            const scratch = scratch_state.allocator();
             if (comptime chains(api)) {
                 chain.identify(if (request.model.url.len > 0) request.model.url else self.options.url, headers.items);
-                api.writeChainedBody(self.gpa, &body.writer, request, chain) catch return error.OutOfMemory;
+                api.writeChainedBody(scratch, &body.writer, request, chain) catch return error.OutOfMemory;
                 if (chain.store) for (api.chain_headers) |header| {
                     if (!self.given(header.name)) try headers.append(self.gpa, header);
                 };
             } else {
-                api.writeBody(&body.writer, request) catch return error.OutOfMemory;
+                api.writeBody(scratch, &body.writer, request) catch return error.OutOfMemory;
             }
         }
         trace.count("http.body_bytes", body.written().len);
@@ -326,6 +330,9 @@ pub const Http = struct {
         var parser: api.Parser = .init(self.gpa, diagnostics);
         defer parser.deinit();
         if (comptime chains(api)) parser.chain = chain;
+        if (comptime @hasField(api.Parser, "strict_tools")) {
+            if (api.stripsStrictNulls(request.model)) parser.strict_tools = request.tools;
+        }
         // A reply that fails or is aborted part way was billed too.
         defer parser.usage.report(out);
         var events: sse.Events = .{};
@@ -358,7 +365,6 @@ pub const Http = struct {
                 started,
                 reused,
             )) orelse continue;
-            // Some servers send an empty event to keep the stream alive.
             if (data.len == 0) continue;
             if (abort.isSet()) return error.Aborted;
             if (try parser.apply(data, out)) {
@@ -952,11 +958,7 @@ pub fn feed(gpa: Allocator, parser: anytype, out: provider.StreamSink, events: [
 /// The body that the shape `api` writes for `request`, parsed.
 pub fn bodyOf(comptime api: type, arena: Allocator, request: provider.Request) !std.json.ObjectMap {
     var body: std.Io.Writer.Allocating = .init(arena);
-    if (api == openai_responses) try api.writeBody(
-        arena,
-        &body.writer,
-        request,
-    ) else try api.writeBody(&body.writer, request);
+    try api.writeBody(arena, &body.writer, request);
     return (try std.json.parseFromSliceLeaky(std.json.Value, arena, body.written(), .{})).object;
 }
 
@@ -2715,6 +2717,7 @@ test "retryable HTTP statuses, HTML error body cleanup, and transient SSE errors
 test {
     _ = sse;
     _ = chaining;
+    _ = strict;
     _ = chat_completions;
     _ = anthropic_messages;
     _ = openai_responses;

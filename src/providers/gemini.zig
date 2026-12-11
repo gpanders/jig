@@ -39,7 +39,7 @@ const Role = enum { user, model };
 
 /// Writes the JSON body of a streaming request with the full history.
 /// Signatures from the state of a reply go back on the parts they came with.
-pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Writer.Error!void {
+pub fn writeBody(_: Allocator, writer: *std.Io.Writer, request: provider.Request) std.Io.Writer.Error!void {
     var json: std.json.Stringify = .{ .writer = writer };
     try json.beginObject();
     if (request.system.len > 0) {

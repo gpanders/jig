@@ -724,6 +724,7 @@ test {
     _ = @import("providers/models.zig");
     _ = @import("protocol/protocol.zig");
     _ = @import("providers/provider.zig");
+    _ = @import("providers/strict.zig");
     _ = @import("tools/registry.zig");
     _ = @import("tools/mcp.zig");
     _ = @import("net/oauth.zig");

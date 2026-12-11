@@ -347,12 +347,15 @@ function jig.every(seconds, fn) end
 
 ---@class jig.ChatCompletionsOptions Options of the chat completions API. A field that is left out is left to the server.
 ---@field include_usage? boolean Asks the server to send usage with the stream.
+---@field strict_tools? boolean Sends eligible tool schemas with `strict: true`. Default: false.
 
 ---@class jig.ResponsesOptions Options of the OpenAI Responses API.
 ---@field store? boolean Lets the server keep the reply. Default: false (thinking is sent back encrypted in each request).
+---@field strict_tools? boolean Sends eligible tool schemas with `strict: true`. Default: true.
 
 ---@class jig.AnthropicOptions Options of the Anthropic Messages API.
 ---@field threads? boolean Keeps the conversation in a message thread on the server, so that each request sends only the new messages. Default: false.
+---@field strict_tools? boolean Sends eligible tool schemas with `strict: true`. Default: true.
 
 ---@class jig.Model
 ---@field id? string The model's name in the provider's API. The default is the name of the model.

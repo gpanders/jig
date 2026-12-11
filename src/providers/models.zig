@@ -31,6 +31,9 @@ pub const ChatCompletionsOptions = struct {
     /// Asks the server to send usage with the stream. Some servers send it
     /// without being asked.
     include_usage: ?bool = null,
+    /// Sends eligible tool schemas with `strict: true`. Off by default because
+    /// many OpenAI-compatible servers reject strict schemas.
+    strict_tools: ?bool = null,
 };
 
 /// Options of the OpenAI Responses API. Null leaves a field to jig.
@@ -38,6 +41,8 @@ pub const ResponsesOptions = struct {
     /// Lets the server keep the reply. Without it, which is the default,
     /// the reasoning goes back encrypted in each request.
     store: ?bool = null,
+    /// Sends eligible tool schemas with `strict: true`. On by default.
+    strict_tools: ?bool = null,
 };
 
 /// Options of the Anthropic Messages API. Null leaves a field to jig.
@@ -46,6 +51,8 @@ pub const AnthropicOptions = struct {
     /// each request sends only the messages after the last reply. Off by
     /// default.
     threads: ?bool = null,
+    /// Sends eligible tool schemas with `strict: true`. On by default.
+    strict_tools: ?bool = null,
 };
 
 /// When a conversation is compacted for one model. Null leaves a field to

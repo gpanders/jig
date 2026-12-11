@@ -7,6 +7,7 @@ const provider = @import("provider.zig");
 const tools = @import("../tools/tools.zig");
 const Image = @import("../protocol/content.zig").Image;
 const http = @import("http.zig");
+const strict = @import("strict.zig");
 
 const Allocator = std.mem.Allocator;
 const Diagnostics = provider.Diagnostics;
@@ -70,7 +71,13 @@ fn writeImage(json: *std.json.Stringify, image: Image) std.Io.Writer.Error!void 
     try json.endObject();
 }
 
-pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Writer.Error!void {
+pub fn stripsStrictNulls(model: *const models.Entry) bool {
+    return model.chat_completions.strict_tools orelse false;
+}
+
+pub const WriteError = std.Io.Writer.Error || Allocator.Error;
+
+pub fn writeBody(scratch: Allocator, writer: *std.Io.Writer, request: provider.Request) WriteError!void {
     var json: std.json.Stringify = .{ .writer = writer };
     try json.beginObject();
     try json.objectField("model");
@@ -177,27 +184,41 @@ pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Write
     try json.endArray();
 
     if (request.tools.count() > 0) {
-        try json.objectField("tools");
-        try json.beginArray();
-        for (request.tools.keys(), request.tools.values()) |name, tool| {
-            try json.beginObject();
-            try json.objectField("type");
-            try json.write("function");
-            try json.objectField("function");
-            try json.beginObject();
-            try json.objectField("name");
-            try json.write(name);
-            try json.objectField("description");
-            try json.write(tool.description);
-            try json.objectField("parameters");
-            try json.print("{s}", .{tool.parameters_json});
-            try json.endObject();
-            try json.endObject();
-        }
-        try json.endArray();
+        try writeTools(scratch, &json, request);
     }
 
     try json.endObject();
+}
+
+fn writeTools(scratch: Allocator, json: *std.json.Stringify, request: provider.Request) WriteError!void {
+    const strict_tools = request.model.chat_completions.strict_tools orelse false;
+    try json.objectField("tools");
+    try json.beginArray();
+    for (request.tools.keys(), request.tools.values()) |name, tool| {
+        const strict_res = if (strict_tools) try strict.transform(
+            scratch,
+            tool.parameters_json,
+            .openai,
+        ) else null;
+        try json.beginObject();
+        try json.objectField("type");
+        try json.write("function");
+        try json.objectField("function");
+        try json.beginObject();
+        try json.objectField("name");
+        try json.write(name);
+        try json.objectField("description");
+        try json.write(tool.description);
+        try json.objectField("parameters");
+        try json.print("{s}", .{if (strict_res) |r| r.json else tool.parameters_json});
+        if (strict_res != null) {
+            try json.objectField("strict");
+            try json.write(true);
+        }
+        try json.endObject();
+        try json.endObject();
+    }
+    try json.endArray();
 }
 
 const Chunk = struct {
@@ -240,6 +261,7 @@ pub const Parser = struct {
     /// zero-filled chunks before the final totals).
     usage: http.UsageReport = .{},
     diagnostics: *Diagnostics,
+    strict_tools: ?provider.ToolSet = null,
 
     const Call = struct {
         id: std.ArrayList(u8) = .empty,
@@ -356,8 +378,15 @@ pub const Parser = struct {
         );
         self.calls.lockPointers();
         defer self.calls.unlockPointers();
+        var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch_state.deinit();
+        const scratch = scratch_state.allocator();
         for (self.calls.items) |call| {
-            const args = if (call.args.items.len > 0) call.args.items else "{}";
+            const raw_args = if (call.args.items.len > 0) call.args.items else "{}";
+            const args = if (self.strict_tools) |tool_set| blk: {
+                const def = tool_set.get(call.name.items) orelse break :blk raw_args;
+                break :blk try strict.stripNulls(scratch, def.parameters_json, raw_args);
+            } else raw_args;
             out.toolCall(.{ .id = call.id.items, .name = call.name.items, .args_json = args });
         }
         return finish;
@@ -456,7 +485,7 @@ test "tool result images follow in a user message or become notes without vision
     const blind = test_model;
 
     var body: std.Io.Writer.Allocating = .init(arena);
-    try writeBody(&body.writer, .{ .system = "", .messages = &messages, .tools = .empty, .model = &seeing });
+    try writeBody(arena, &body.writer, .{ .system = "", .messages = &messages, .tools = .empty, .model = &seeing });
     const sent = (try std.json.parseFromSliceLeaky(
         std.json.Value,
         arena,
@@ -476,7 +505,7 @@ test "tool result images follow in a user message or become notes without vision
     );
 
     var plain: std.Io.Writer.Allocating = .init(arena);
-    try writeBody(&plain.writer, .{ .system = "", .messages = &messages, .tools = .empty, .model = &blind });
+    try writeBody(arena, &plain.writer, .{ .system = "", .messages = &messages, .tools = .empty, .model = &blind });
     const unseen = (try std.json.parseFromSliceLeaky(
         std.json.Value,
         arena,
@@ -507,6 +536,7 @@ test "the body holds the model, the system prompt, each message and the tools" {
     };
     var body: std.Io.Writer.Allocating = .init(arena);
     try writeBody(
+        arena,
         &body.writer,
         .{
             .system = "be brief",
@@ -720,7 +750,11 @@ test "comments, other fields and blank lines are skipped" {
 
 fn bodyOf(arena: Allocator, model: *const models.Entry, level: protocol.Level) !std.json.ObjectMap {
     var body: std.Io.Writer.Allocating = .init(arena);
-    try writeBody(&body.writer, .{ .system = "", .messages = &.{}, .tools = .empty, .model = model, .level = level });
+    try writeBody(
+        arena,
+        &body.writer,
+        .{ .system = "", .messages = &.{}, .tools = .empty, .model = model, .level = level },
+    );
     return (try std.json.parseFromSliceLeaky(std.json.Value, arena, body.written(), .{})).object;
 }
 
@@ -760,15 +794,72 @@ test "the body asks for usage only when the provider needs to be asked" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var quiet: std.Io.Writer.Allocating = .init(arena);
-    try writeBody(&quiet.writer, .{ .system = "", .messages = &.{}, .tools = .empty, .model = &test_model });
+    try writeBody(arena, &quiet.writer, .{ .system = "", .messages = &.{}, .tools = .empty, .model = &test_model });
     try testing.expect(std.mem.find(u8, quiet.written(), "stream_options") == null);
 
     var asking = test_model;
     asking.chat_completions.include_usage = true;
     var asked: std.Io.Writer.Allocating = .init(arena);
-    try writeBody(&asked.writer, .{ .system = "", .messages = &.{}, .tools = .empty, .model = &asking });
+    try writeBody(arena, &asked.writer, .{ .system = "", .messages = &.{}, .tools = .empty, .model = &asking });
     const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, asked.written(), .{});
     try testing.expect(root.object.get("stream_options").?.object.get("include_usage").?.bool);
+}
+
+test "strict_tools enables strict schemas on chat completions only when opted in" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const definitions = try tools.definitionsOf(arena, &tools.builtin);
+
+    const default_body = try http.bodyOf(@This(), arena, .{
+        .system = "",
+        .messages = &.{},
+        .tools = definitions,
+        .model = &test_model,
+    });
+    for (default_body.get("tools").?.array.items) |tool| {
+        try testing.expect(tool.object.get("function").?.object.get("strict") == null);
+    }
+
+    var strict_model = test_model;
+    strict_model.chat_completions.strict_tools = true;
+    const strict_body = try http.bodyOf(@This(), arena, .{
+        .system = "",
+        .messages = &.{},
+        .tools = definitions,
+        .model = &strict_model,
+    });
+    for (strict_body.get("tools").?.array.items) |tool| {
+        const func = tool.object.get("function").?.object;
+        try testing.expect(func.get("strict").?.bool);
+        try testing.expectEqual(false, func.get("parameters").?.object.get("additionalProperties").?.bool);
+    }
+
+    var defs: provider.ToolSet = .empty;
+    try defs.put(arena, "read", .{
+        .description = "read a file",
+        .parameters_json =
+        \\{"type":"object","properties":{"path":{"type":"string"},
+        \\"offset":{"type":"integer"}},"required":["path"]}
+        ,
+    });
+    var diagnostics: Diagnostics = .{};
+    var parser: Parser = .init(testing.allocator, &diagnostics);
+    defer parser.deinit();
+    parser.strict_tools = defs;
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    try testing.expect(!try parser.apply(
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":" ++
+            "{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"offset\\\":null}\"}}]}}]}",
+        recorder.sink(),
+    ));
+    try testing.expect(!try parser.apply(
+        "{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}",
+        recorder.sink(),
+    ));
+    try testing.expectEqual(provider.Finish.tool_calls, try parser.end(recorder.sink()));
+    try testing.expectEqualStrings("{\"path\":\"a.txt\"}", recorder.calls.items[0].args_json);
 }
 
 test "each recorded reply reports its usage once" {
