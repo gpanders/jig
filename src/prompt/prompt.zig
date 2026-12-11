@@ -180,11 +180,17 @@ fn truncateNamespaceText(arena: Allocator, text: []const u8) Allocator.Error![]c
 /// as Markdown headings. Empty sections are omitted.
 pub fn render(arena: Allocator, sections: []const Section) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    for (try sorted(arena, sections, true)) |section| try write(arena, &out, section, 0);
+    try out.ensureTotalCapacity(arena, estimateList(sections, 0));
+    const ordered = try sorted(arena, sections, true);
+    var wrote = false;
+    for (ordered) |section| {
+        if (try write(arena, &out, section, 0, wrote)) wrote = true;
+    }
     return out.items;
 }
 
 fn sorted(arena: Allocator, sections: []const Section, jig_first: bool) Allocator.Error![]const Section {
+    if (sections.len <= 1) return sections;
     const copy = try arena.dupe(Section, sections);
     std.sort.insertion(Section, copy, jig_first, before);
     return copy;
@@ -200,31 +206,127 @@ fn before(jig_first: bool, a: Section, b: Section) bool {
 
 const depth_max = 16;
 
-/// Appends `section` to `out` separated by a blank line: XML tag at `depth` 0
-/// or a Markdown heading at deeper levels.
-fn write(arena: Allocator, out: *std.ArrayList(u8), section: Section, depth: usize) Allocator.Error!void {
-    std.debug.assert(depth <= depth_max);
-    var body: std.ArrayList(u8) = .empty;
-    const text = std.mem.trim(u8, try std.mem.join(arena, "\n", section.lines), "\n");
-    if (std.mem.trim(u8, text, " \t\n").len > 0) try body.appendSlice(arena, text);
-    if (depth < depth_max) {
-        for (try sorted(arena, section.sections, false)) |inner| try write(arena, &body, inner, depth + 1);
+const LineSpan = struct {
+    first: usize,
+    first_off: usize,
+    last: usize,
+    last_end: usize,
+};
+
+fn trimLines(lines: []const []const u8) ?LineSpan {
+    var has_visible = false;
+    for (lines) |line| {
+        if (std.mem.findNone(u8, line, " \t\n") != null) {
+            has_visible = true;
+            break;
+        }
     }
-    if (body.items.len == 0) return;
-    if (out.items.len > 0) try out.appendSlice(arena, "\n\n");
-    if (depth > 0) {
-        try out.appendNTimes(arena, '#', @min(depth, 6));
-        try out.print(arena, " {s}\n\n{s}", .{ section.name, body.items });
+    if (!has_visible) return null;
+
+    var first: usize = 0;
+    var first_off: usize = 0;
+    while (first < lines.len) : (first += 1) {
+        if (std.mem.findNone(u8, lines[first], "\n")) |off| {
+            first_off = off;
+            break;
+        }
+    }
+    var last: usize = lines.len;
+    var last_end: usize = 0;
+    while (last > first) {
+        last -= 1;
+        const trimmed_end = std.mem.trimEnd(u8, lines[last], "\n").len;
+        if (trimmed_end > 0) {
+            last_end = trimmed_end;
+            break;
+        }
+    }
+    return .{ .first = first, .first_off = first_off, .last = last, .last_end = last_end };
+}
+
+fn hasContent(section: Section, depth: usize) bool {
+    if (trimLines(section.lines) != null) return true;
+    if (depth >= depth_max) return false;
+    for (section.sections) |inner| {
+        if (hasContent(inner, depth + 1)) return true;
+    }
+    return false;
+}
+
+fn estimateList(sections: []const Section, depth: usize) usize {
+    var total: usize = 0;
+    for (sections) |section| total += estimateSection(section, depth);
+    return total;
+}
+
+fn estimateSection(section: Section, depth: usize) usize {
+    var total: usize = 32 + section.name.len;
+    for (section.lines) |line| total += line.len + 1;
+    if (depth < depth_max) total += estimateList(section.sections, depth + 1);
+    return total;
+}
+
+fn appendLines(
+    arena: Allocator,
+    out: *std.ArrayList(u8),
+    lines: []const []const u8,
+    span: LineSpan,
+) Allocator.Error!void {
+    if (span.first == span.last) {
+        try out.appendSlice(arena, lines[span.first][span.first_off..span.last_end]);
         return;
     }
-    try out.appendSlice(arena, "<section name=\"");
-    for (section.name) |byte| switch (byte) {
-        '"' => try out.appendSlice(arena, "&quot;"),
-        '&' => try out.appendSlice(arena, "&amp;"),
-        '<' => try out.appendSlice(arena, "&lt;"),
-        else => try out.append(arena, byte),
-    };
-    try out.print(arena, "\">\n{s}\n</section>", .{body.items});
+    try out.appendSlice(arena, lines[span.first][span.first_off..]);
+    for (lines[span.first + 1 .. span.last]) |line| {
+        try out.append(arena, '\n');
+        try out.appendSlice(arena, line);
+    }
+    try out.append(arena, '\n');
+    try out.appendSlice(arena, lines[span.last][0..span.last_end]);
+}
+
+/// Appends `section` to `out` separated by a blank line: XML tag at `depth` 0
+/// or a Markdown heading at deeper levels. Returns whether anything was written.
+fn write(
+    arena: Allocator,
+    out: *std.ArrayList(u8),
+    section: Section,
+    depth: usize,
+    need_sep: bool,
+) Allocator.Error!bool {
+    std.debug.assert(depth <= depth_max);
+    const span = trimLines(section.lines);
+    if (span == null and !hasContent(section, depth)) return false;
+
+    if (need_sep) try out.appendSlice(arena, "\n\n");
+    if (depth > 0) {
+        try out.appendNTimes(arena, '#', @min(depth, 6));
+        try out.append(arena, ' ');
+        try out.appendSlice(arena, section.name);
+        try out.appendSlice(arena, "\n\n");
+    } else {
+        try out.appendSlice(arena, "<section name=\"");
+        for (section.name) |byte| switch (byte) {
+            '"' => try out.appendSlice(arena, "&quot;"),
+            '&' => try out.appendSlice(arena, "&amp;"),
+            '<' => try out.appendSlice(arena, "&lt;"),
+            else => try out.append(arena, byte),
+        };
+        try out.appendSlice(arena, "\">\n");
+    }
+
+    var child_sep = false;
+    if (span) |lines_span| {
+        try appendLines(arena, out, section.lines, lines_span);
+        child_sep = true;
+    }
+    if (depth < depth_max) {
+        for (try sorted(arena, section.sections, false)) |inner| {
+            if (try write(arena, out, inner, depth + 1, child_sep)) child_sep = true;
+        }
+    }
+    if (depth == 0) try out.appendSlice(arena, "\n</section>");
+    return true;
 }
 
 const testing = std.testing;
