@@ -928,11 +928,33 @@ pub const Recorder = struct {
     text: std.ArrayList(u8) = .empty,
     thinking: std.ArrayList(u8) = .empty,
     calls: std.ArrayList(provider.ToolCall) = .empty,
+    call_starts: std.ArrayList(CallStart) = .empty,
+    call_deltas: std.ArrayList(CallDelta) = .empty,
     usage: ?provider.Usage = null,
     usage_reports: usize = 0,
     state: ?provider.State = null,
     /// Set when the first text arrives.
     abort: ?Abort = null,
+
+    pub const CallStart = struct {
+        id: []u8,
+        name: []u8,
+
+        fn deinit(self: CallStart, gpa: Allocator) void {
+            gpa.free(self.id);
+            gpa.free(self.name);
+        }
+    };
+
+    pub const CallDelta = struct {
+        id: []u8,
+        delta: []u8,
+
+        fn deinit(self: CallDelta, gpa: Allocator) void {
+            gpa.free(self.id);
+            gpa.free(self.delta);
+        }
+    };
 
     pub const Abort = struct {
         latch: *Latch,
@@ -944,6 +966,10 @@ pub const Recorder = struct {
         self.thinking.deinit(self.gpa);
         for (self.calls.items) |call| call.deinit(self.gpa);
         self.calls.deinit(self.gpa);
+        for (self.call_starts.items) |start| start.deinit(self.gpa);
+        self.call_starts.deinit(self.gpa);
+        for (self.call_deltas.items) |delta| delta.deinit(self.gpa);
+        self.call_deltas.deinit(self.gpa);
         if (self.state) |state| state.deinit(self.gpa);
         self.* = undefined;
     }
@@ -953,6 +979,8 @@ pub const Recorder = struct {
             .ctx = self,
             .text_delta = onText,
             .thinking_delta = onThinking,
+            .tool_call_start = onCallStart,
+            .tool_call_delta = onCallDelta,
             .tool_call = onCall,
             .usage = onUsage,
             .state = onState,
@@ -980,6 +1008,22 @@ pub const Recorder = struct {
     fn onThinking(ctx: *anyopaque, delta: []const u8) void {
         const self: *Recorder = @ptrCast(@alignCast(ctx));
         self.thinking.appendSlice(self.gpa, delta) catch unreachable;
+    }
+
+    fn onCallStart(ctx: *anyopaque, id: []const u8, name: []const u8) void {
+        const self: *Recorder = @ptrCast(@alignCast(ctx));
+        self.call_starts.append(self.gpa, .{
+            .id = self.gpa.dupe(u8, id) catch unreachable,
+            .name = self.gpa.dupe(u8, name) catch unreachable,
+        }) catch unreachable;
+    }
+
+    fn onCallDelta(ctx: *anyopaque, id: []const u8, delta: []const u8) void {
+        const self: *Recorder = @ptrCast(@alignCast(ctx));
+        self.call_deltas.append(self.gpa, .{
+            .id = self.gpa.dupe(u8, id) catch unreachable,
+            .delta = self.gpa.dupe(u8, delta) catch unreachable,
+        }) catch unreachable;
     }
 
     fn onCall(ctx: *anyopaque, call: provider.ToolCall) void {

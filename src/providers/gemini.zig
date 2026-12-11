@@ -366,6 +366,11 @@ pub const Parser = struct {
         if (candidate.content) |content| for (content.parts) |part| {
             if (part.functionCall) |call| {
                 try self.addCall(call.id, call.name, call.args, part.thoughtSignature orelse "");
+                self.calls.lockPointers();
+                defer self.calls.unlockPointers();
+                const added = self.calls.items[self.calls.items.len - 1];
+                out.toolCallStart(added.id, added.name);
+                if (added.args.len > 0) out.toolCallDelta(added.id, added.args);
                 continue;
             }
             if (part.thoughtSignature) |signature| if (signature.len > 0) {
@@ -837,4 +842,25 @@ test "error events, a call without a name and a chunk that is not JSON are error
         try testing.expectError(error.Provider, http.feed(testing.allocator, &parser, recorder.sink(), events));
         try testing.expect(diagnostics.message().len > 0);
     }
+}
+
+test "gemini functionCall chunks stream tool_call_start and tool_call_delta before end" {
+    var diagnostics: Diagnostics = .{};
+    var parser: Parser = .init(testing.allocator, &diagnostics);
+    defer parser.deinit();
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+
+    try testing.expect(!try parser.apply(
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":" ++
+            "{\"id\":\"g_1\",\"name\":\"display\",\"args\":{\"title\":\"hi\"}}}]}}]}",
+        recorder.sink(),
+    ));
+    try testing.expectEqual(1, recorder.call_starts.items.len);
+    try testing.expectEqualStrings("g_1", recorder.call_starts.items[0].id);
+    try testing.expectEqualStrings("display", recorder.call_starts.items[0].name);
+    try testing.expectEqual(1, recorder.call_deltas.items.len);
+    try testing.expectEqualStrings("g_1", recorder.call_deltas.items[0].id);
+    try testing.expect(recorder.call_deltas.items[0].delta.len > 0);
+    try testing.expectEqual(0, recorder.calls.items.len);
 }

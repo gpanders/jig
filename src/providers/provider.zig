@@ -309,6 +309,10 @@ pub const StreamSink = struct {
     ctx: *anyopaque,
     text_delta: ?*const fn (ctx: *anyopaque, delta: []const u8) void,
     thinking_delta: ?*const fn (ctx: *anyopaque, delta: []const u8) void,
+    /// Called when the model starts streaming a tool call before its arguments are complete.
+    tool_call_start: ?*const fn (ctx: *anyopaque, id: []const u8, name: []const u8) void = null,
+    /// Called as argument fragments arrive for a started tool call.
+    tool_call_delta: ?*const fn (ctx: *anyopaque, id: []const u8, delta: []const u8) void = null,
     /// Called once the arguments of a call are complete.
     tool_call: ?*const fn (ctx: *anyopaque, call: ToolCall) void,
     /// Invoked at most once if the provider reports usage (including on failed
@@ -323,6 +327,14 @@ pub const StreamSink = struct {
 
     pub fn thinkingDelta(self: StreamSink, delta: []const u8) void {
         if (self.thinking_delta) |f| f(self.ctx, delta);
+    }
+
+    pub fn toolCallStart(self: StreamSink, id: []const u8, name: []const u8) void {
+        if (self.tool_call_start) |f| f(self.ctx, id, name);
+    }
+
+    pub fn toolCallDelta(self: StreamSink, id: []const u8, delta: []const u8) void {
+        if (self.tool_call_delta) |f| f(self.ctx, id, delta);
     }
 
     pub fn toolCall(self: StreamSink, call: ToolCall) void {

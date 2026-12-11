@@ -537,6 +537,7 @@ pub const Parser = struct {
         id: std.ArrayList(u8) = .empty,
         name: std.ArrayList(u8) = .empty,
         arguments: std.ArrayList(u8) = .empty,
+        started: bool = false,
     };
 
     pub fn init(gpa: Allocator, diagnostics: *Diagnostics) Parser {
@@ -610,10 +611,16 @@ pub const Parser = struct {
             },
             .@"response.output_item.added" => {
                 const item = event.item orelse return false;
-                if (std.mem.eql(u8, item.type, "function_call")) try self.setCall(event.output_index, item);
+                if (std.mem.eql(u8, item.type, "function_call")) {
+                    try self.setCall(event.output_index, item);
+                    self.notifyCallStart(event.output_index, out);
+                }
             },
             .@"response.function_call_arguments.delta" => if (self.callAt(event.output_index)) |call| {
+                self.calls.lockPointers();
+                defer self.calls.unlockPointers();
                 try call.arguments.appendSlice(self.gpa, event.delta);
+                if (call.started and event.delta.len > 0) out.toolCallDelta(call.id.items, event.delta);
             },
             .@"response.function_call_arguments.done" => if (self.callAt(
                 event.output_index,
@@ -784,6 +791,16 @@ pub const Parser = struct {
             if (known.output_index == output_index) return known;
         }
         return null;
+    }
+
+    fn notifyCallStart(self: *Parser, output_index: usize, out: provider.StreamSink) void {
+        self.calls.lockPointers();
+        defer self.calls.unlockPointers();
+        const call = self.callAt(output_index) orelse return;
+        if (call.started or call.id.items.len == 0 or call.name.items.len == 0) return;
+        call.started = true;
+        out.toolCallStart(call.id.items, call.name.items);
+        if (call.arguments.items.len > 0) out.toolCallDelta(call.id.items, call.arguments.items);
     }
 
     /// Records call `item` at `output_index`, replacing any streamed version.
@@ -2127,4 +2144,36 @@ test "only a 400 or 404 about the previous response ID rejects a continuation" {
             rejectsPrevious(case[0], try std.json.parseFromSliceLeaky(std.json.Value, arena, case[1], .{})),
         );
     }
+}
+
+test "function_call items stream tool_call_start and tool_call_delta before end" {
+    var diagnostics: Diagnostics = .{};
+    var parser: Parser = .init(testing.allocator, &diagnostics);
+    defer parser.deinit();
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+
+    try testing.expect(!try parser.apply(
+        "{\"type\":\"response.output_item.added\",\"output_index\":0," ++
+            "\"item\":{\"type\":\"function_call\",\"call_id\":\"fc_1\",\"name\":\"display\",\"arguments\":\"\"}}",
+        recorder.sink(),
+    ));
+    try testing.expectEqual(1, recorder.call_starts.items.len);
+    try testing.expectEqualStrings("fc_1", recorder.call_starts.items[0].id);
+    try testing.expectEqualStrings("display", recorder.call_starts.items[0].name);
+    try testing.expectEqual(0, recorder.calls.items.len);
+
+    try testing.expect(!try parser.apply(
+        "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"x\\\":\"}",
+        recorder.sink(),
+    ));
+    try testing.expect(!try parser.apply(
+        "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"1}\"}",
+        recorder.sink(),
+    ));
+    try testing.expectEqual(2, recorder.call_deltas.items.len);
+    try testing.expectEqualStrings("fc_1", recorder.call_deltas.items[0].id);
+    try testing.expectEqualStrings("{\"x\":", recorder.call_deltas.items[0].delta);
+    try testing.expectEqualStrings("1}", recorder.call_deltas.items[1].delta);
+    try testing.expectEqual(0, recorder.calls.items.len);
 }

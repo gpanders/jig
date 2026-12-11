@@ -423,6 +423,7 @@ pub const Parser = struct {
         /// The thinking, the redacted data or the tool input.
         content: std.ArrayList(u8) = .empty,
         signature: std.ArrayList(u8) = .empty,
+        started: bool = false,
     };
 
     const kinds: std.StaticStringMap(@FieldType(Block, "kind")) = .initComptime(.{
@@ -493,7 +494,11 @@ pub const Parser = struct {
                         out.thinkingDelta(start.thinking);
                     },
                     .redacted_thinking => try block.content.appendSlice(self.gpa, start.data),
-                    .tool_use, .other => {},
+                    .tool_use => if (block.id.items.len > 0 and block.name.items.len > 0) {
+                        block.started = true;
+                        out.toolCallStart(block.id.items, block.name.items);
+                    },
+                    .other => {},
                 }
             },
             .content_block_delta => {
@@ -513,6 +518,9 @@ pub const Parser = struct {
                     try block.signature.appendSlice(self.gpa, delta.signature);
                 } else if (std.mem.eql(u8, delta.type, "input_json_delta")) {
                     try block.content.appendSlice(self.gpa, delta.partial_json);
+                    if (block.started and delta.partial_json.len > 0) {
+                        out.toolCallDelta(block.id.items, delta.partial_json);
+                    }
                 }
             },
             .content_block_stop => {
@@ -1448,4 +1456,38 @@ test "only a thread error about the previous message rejects a continuation" {
             rejectsPrevious(case[0], try std.json.parseFromSliceLeaky(std.json.Value, arena, case[1], .{})),
         );
     }
+}
+
+test "tool_use blocks stream tool_call_start and tool_call_delta before end" {
+    var diagnostics: Diagnostics = .{};
+    var parser: Parser = .init(testing.allocator, &diagnostics);
+    defer parser.deinit();
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+
+    try testing.expect(!try parser.apply(
+        "{\"type\":\"content_block_start\",\"index\":0," ++
+            "\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"display\"}}",
+        recorder.sink(),
+    ));
+    try testing.expectEqual(1, recorder.call_starts.items.len);
+    try testing.expectEqualStrings("tu_1", recorder.call_starts.items[0].id);
+    try testing.expectEqualStrings("display", recorder.call_starts.items[0].name);
+    try testing.expectEqual(0, recorder.calls.items.len);
+
+    try testing.expect(!try parser.apply(
+        "{\"type\":\"content_block_delta\",\"index\":0," ++
+            "\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"a\\\":\"}}",
+        recorder.sink(),
+    ));
+    try testing.expect(!try parser.apply(
+        "{\"type\":\"content_block_delta\",\"index\":0," ++
+            "\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"1}\"}}",
+        recorder.sink(),
+    ));
+    try testing.expectEqual(2, recorder.call_deltas.items.len);
+    try testing.expectEqualStrings("tu_1", recorder.call_deltas.items[0].id);
+    try testing.expectEqualStrings("{\"a\":", recorder.call_deltas.items[0].delta);
+    try testing.expectEqualStrings("1}", recorder.call_deltas.items[1].delta);
+    try testing.expectEqual(0, recorder.calls.items.len);
 }

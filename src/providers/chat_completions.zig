@@ -245,6 +245,7 @@ pub const Parser = struct {
         id: std.ArrayList(u8) = .empty,
         name: std.ArrayList(u8) = .empty,
         args: std.ArrayList(u8) = .empty,
+        started: bool = false,
     };
 
     pub fn init(gpa: Allocator, diagnostics: *Diagnostics) Parser {
@@ -301,7 +302,7 @@ pub const Parser = struct {
                 out.textDelta(delta);
             }
         }
-        for (choice.delta.tool_calls orelse &.{}) |delta| try self.addCall(delta);
+        for (choice.delta.tool_calls orelse &.{}) |delta| try self.addCall(delta, out);
         if (choice.finish_reason) |reason| {
             self.finish = finish_reasons.get(reason) orelse other: {
                 self.diagnostics.print("finish reason: {s}", .{reason});
@@ -311,7 +312,7 @@ pub const Parser = struct {
         return false;
     }
 
-    fn addCall(self: *Parser, delta: CallDelta) provider.StreamError!void {
+    fn addCall(self: *Parser, delta: CallDelta, out: provider.StreamSink) provider.StreamError!void {
         if (delta.index > self.calls.items.len) {
             return self.diagnostics.fail(
                 "tool call {d} arrived before call {d}",
@@ -321,6 +322,8 @@ pub const Parser = struct {
         if (delta.index == self.calls.items.len) {
             try self.calls.append(self.gpa, .{});
         }
+        self.calls.lockPointers();
+        defer self.calls.unlockPointers();
         const call = &self.calls.items[delta.index];
         if (delta.id) |id| {
             try call.id.appendSlice(self.gpa, id);
@@ -330,6 +333,15 @@ pub const Parser = struct {
         }
         if (delta.function.arguments) |fragment| {
             try call.args.appendSlice(self.gpa, fragment);
+        }
+        if (!call.started and call.id.items.len > 0 and call.name.items.len > 0) {
+            call.started = true;
+            out.toolCallStart(call.id.items, call.name.items);
+            if (call.args.items.len > 0) out.toolCallDelta(call.id.items, call.args.items);
+        } else if (call.started) {
+            if (delta.function.arguments) |fragment| {
+                if (fragment.len > 0) out.toolCallDelta(call.id.items, fragment);
+            }
         }
     }
 
@@ -887,4 +899,33 @@ test "error events, a skipped tool call index and a chunk that is not JSON are e
         try testing.expectError(error.Provider, http.feed(testing.allocator, &parser, recorder.sink(), events));
         try testing.expect(diagnostics.message().len > 0);
     }
+}
+
+test "chat_completions tool_calls stream tool_call_start and tool_call_delta before end" {
+    var diagnostics: Diagnostics = .{};
+    var parser: Parser = .init(testing.allocator, &diagnostics);
+    defer parser.deinit();
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+
+    try testing.expect(!try parser.apply(
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"cc_1\"," ++
+            "\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}",
+        recorder.sink(),
+    ));
+    try testing.expectEqual(1, recorder.call_starts.items.len);
+    try testing.expectEqualStrings("cc_1", recorder.call_starts.items[0].id);
+    try testing.expectEqualStrings("write", recorder.call_starts.items[0].name);
+    try testing.expectEqual(1, recorder.call_deltas.items.len);
+    try testing.expectEqualStrings("{\"path\":", recorder.call_deltas.items[0].delta);
+    try testing.expectEqual(0, recorder.calls.items.len);
+
+    try testing.expect(!try parser.apply(
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.txt\\\"}\"}}]}}]}",
+        recorder.sink(),
+    ));
+    try testing.expectEqual(1, recorder.call_starts.items.len);
+    try testing.expectEqual(2, recorder.call_deltas.items.len);
+    try testing.expectEqualStrings("\"a.txt\"}", recorder.call_deltas.items[1].delta);
+    try testing.expectEqual(0, recorder.calls.items.len);
 }
