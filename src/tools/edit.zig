@@ -96,54 +96,25 @@ pub fn execute(
         .limited(tools.max_file_bytes),
     ) catch |err| return tools.pathError(detail, arena, path, err);
 
-    const starts = try arena.alloc(usize, edits.len);
-    for (edits, starts, 1..) |edit, *start, number| {
-        const old = edit.old.value;
-        start.* = std.mem.find(u8, data, old) orelse {
-            const msg = try formatNotFoundError(arena, number, data, old);
-            return fail(detail, arena, "{s}", .{msg});
-        };
-        if (std.mem.findPos(u8, data, start.* + 1, old) != null) {
-            const msg = try formatDuplicateError(arena, number, data, old, start.*);
-            return fail(detail, arena, "{s}", .{msg});
-        }
-    }
-
-    const order = try arena.alloc(usize, edits.len);
-    for (order, 0..) |*slot, index| {
-        slot.* = index;
-    }
-    std.sort.insertion(usize, order, starts, struct {
-        fn lower(list: []const usize, a: usize, b: usize) bool {
-            return list[a] < list[b];
-        }
-    }.lower);
+    const located = switch (try locateEdits(arena, data, edits)) {
+        .ok => |plan| plan,
+        .err => |msg| return fail(detail, arena, "{s}", .{msg}),
+    };
     var size = data.len;
-    for (order, 0..) |index, rank| {
-        if (rank > 0) {
-            const before = order[rank - 1];
-            if (starts[before] + edits[before].old.value.len > starts[index]) {
-                return fail(
-                    detail,
-                    arena,
-                    "edits {d} and {d} overlap",
-                    .{ @min(before, index) + 1, @max(before, index) + 1 },
-                );
-            }
-        }
+    for (located.order) |index| {
         size = size - edits[index].old.value.len + edits[index].new.value.len;
     }
 
     var content: std.ArrayList(u8) = try .initCapacity(arena, size);
     var cursor: usize = 0;
-    for (order) |index| {
+    for (located.order) |index| {
         const edit = edits[index];
-        content.appendSliceAssumeCapacity(data[cursor..starts[index]]);
+        content.appendSliceAssumeCapacity(data[cursor..located.starts[index]]);
         content.appendSliceAssumeCapacity(edit.new.value);
-        cursor = starts[index] + edit.old.value.len;
+        cursor = located.starts[index] + edit.old.value.len;
     }
     content.appendSliceAssumeCapacity(data[cursor..]);
-    const hunks = try hunksOf(arena, data, edits, starts, order);
+    const hunks = try hunksOf(arena, data, edits, located.starts, located.order);
 
     target.replace(env.io, content.items) catch |err| return tools.pathError(detail, arena, path, err);
     // ziglint-ignore: Z026
@@ -153,6 +124,61 @@ pub fn execute(
         .path = path,
         .hunks = hunks,
     };
+}
+
+const LocatedEdits = union(enum) {
+    ok: struct {
+        starts: []const usize,
+        order: []const usize,
+    },
+    err: []const u8,
+};
+
+fn locateEdits(
+    arena: std.mem.Allocator,
+    data: []const u8,
+    edits: []const Edit,
+) std.mem.Allocator.Error!LocatedEdits {
+    const starts = try arena.alloc(usize, edits.len);
+    var matched: std.ArrayList(usize) = .empty;
+    var errors: std.ArrayList([]const u8) = .empty;
+    for (edits, starts, 0..) |edit, *start, idx| {
+        const number = idx + 1;
+        const old = edit.old.value;
+        const pos = std.mem.find(u8, data, old) orelse {
+            try errors.append(arena, try formatNotFoundError(arena, number, data, old));
+            continue;
+        };
+        if (std.mem.findPos(u8, data, pos + 1, old) != null) {
+            try errors.append(arena, try formatDuplicateError(arena, number, data, old, pos));
+            continue;
+        }
+        start.* = pos;
+        try matched.append(arena, idx);
+    }
+
+    std.sort.insertion(usize, matched.items, starts, struct {
+        fn lower(list: []const usize, a: usize, b: usize) bool {
+            return list[a] < list[b];
+        }
+    }.lower);
+    for (matched.items, 0..) |index, rank| {
+        if (rank == 0) continue;
+        const before = matched.items[rank - 1];
+        if (starts[before] + edits[before].old.value.len > starts[index]) {
+            try errors.append(
+                arena,
+                try arena.print(
+                    "edits {d} and {d} overlap",
+                    .{ @min(before, index) + 1, @max(before, index) + 1 },
+                ),
+            );
+        }
+    }
+
+    if (errors.items.len == 0) return .{ .ok = .{ .starts = starts, .order = matched.items } };
+    if (errors.items.len == 1) return .{ .err = errors.items[0] };
+    return .{ .err = try std.mem.join(arena, "\n\n", errors.items) };
 }
 
 /// Builds diff hunks for `edits` against `data`. Adjacent edits merge into one
@@ -657,6 +683,29 @@ test "edit and write name the path they cannot open" {
     const written = dir.call("write", .{ .path = under_file, .content = "x" });
     try testing.expect(written.is_error);
     try testing.expectStringStartsWith(written.text, try dir.arena().print("{s}: ", .{under_file}));
+}
+
+test "edit reports all failing edits in one batch without modifying the file" {
+    var dir = try tools.TestDir.init(testing.io);
+    defer dir.deinit();
+    const path = try dir.write("sample.txt", "alpha\nbeta\ngamma\nbeta\ndelta\n");
+
+    const edits = &.{
+        .{ .old = "missing_one", .new = "x" },
+        .{ .old = "beta", .new = "BETA" },
+        .{ .old = "alpha\nbeta", .new = "a" },
+        .{ .old = "beta\ngamma", .new = "b" },
+        .{ .old = "missing_two", .new = "y" },
+    };
+    const res = dir.call("edit", .{ .path = path, .edits = edits });
+    try testing.expect(res.is_error);
+    try testing.expect(std.mem.find(u8, res.text, "edit 1:") != null);
+    try testing.expect(std.mem.find(u8, res.text, "edit 2:") != null);
+    try testing.expect(std.mem.find(u8, res.text, "edits 3 and 4 overlap") != null);
+    try testing.expect(std.mem.find(u8, res.text, "edit 5:") != null);
+
+    const unchanged = try dir.read(path);
+    try testing.expectEqualStrings("alpha\nbeta\ngamma\nbeta\ndelta\n", unchanged);
 }
 
 /// The edited path and how many edits it makes.
