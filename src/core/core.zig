@@ -883,6 +883,7 @@ pub const Core = struct {
                 .on_start = jobNestedStart,
                 .on_result = jobNestedResult,
             },
+            .on_display = jobDisplay,
         });
         self.loop_running.store(true, .release);
         errdefer self.loop_running.store(false, .release);
@@ -1808,6 +1809,17 @@ pub const Core = struct {
         const self: *Core = @ptrCast(@alignCast(ctx));
         const message = Session.buildNestedResult(self.gpa, call_id, result, time, elapsed_ms) catch return;
         self.postAgentMessage(agent_id, message);
+    }
+
+    fn jobDisplay(
+        ctx: *anyopaque,
+        agent_id: []const u8,
+        metadata: tools.Context.Metadata,
+        abort: *const Latch,
+        item: tools.Display.Item,
+    ) anyerror!void {
+        const self: *Core = @ptrCast(@alignCast(ctx));
+        return Session.emitDisplayFor(self, agent_id, metadata, abort, item);
     }
 
     fn jobEnded(
@@ -23250,6 +23262,117 @@ test "concurrent jig.parallel display calls record cleanly without races" {
         defer loaded.deinit(testing.allocator);
         reopened.close();
         try testing.expect(loaded.history.len >= 3);
+    }
+}
+
+test "background lua script can call jig.tools.display for inline and surface updates" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var tmp = try helpers.TempDir.init(io);
+        defer tmp.cleanup();
+        const journal = try testing.allocator.create(Journal);
+        try journal.create(io, tmp.dir, session_id, "/work");
+
+        const script =
+            \\local r1, err1 = jig.tools.display({
+            \\  surface = "board",
+            \\  title = "Board",
+            \\  mime = "text/markdown",
+            \\  content = "# Live",
+            \\})
+            \\assert(not err1, tostring(err1))
+            \\local r2, err2 = jig.tools.display({
+            \\  title = "Note",
+            \\  mime = "text/plain",
+            \\  content = "from background",
+            \\})
+            \\assert(not err2, tostring(err2))
+            \\return r1.surface .. ":" .. r2.title
+        ;
+        var args_out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer args_out.deinit();
+        var js: std.json.Stringify = .{ .writer = &args_out.writer };
+        try js.write(.{ .script = script, .background = true });
+
+        const call: ToolCall = .{
+            .id = "c-bg-disp",
+            .name = "lua",
+            .args_json = args_out.written(),
+        };
+
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        var builder: Registry.Builder = try .init(arena_state.allocator());
+        const reg = builder.registry();
+
+        var options = testOptions(&.{});
+        options.session_id = session_id;
+        options.journal = journal;
+        options.session_dir = tmp.dir;
+        options.registry = &reg;
+
+        {
+            var harness: Harness = undefined;
+            try harness.initOptions(io, &.{
+                .{ .calls = &.{call} },
+                .{ .text = &.{"started"} },
+                .{ .text = &.{"finished"} },
+            }, options);
+            defer harness.deinit();
+            const core = harness.core;
+
+            var viewer: EventLog = .{ .io = io, .skip = helpers.isState };
+            defer viewer.deinit();
+            const link = try core.connect(viewer.deliveries(), null);
+            defer link.close();
+            const accept = try testing.allocator.alloc([]const u8, 2);
+            accept[0] = try testing.allocator.dupe(u8, tools.content.mime_markdown);
+            accept[1] = try testing.allocator.dupe(u8, tools.content.mime_plain);
+            try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = accept } } }));
+            try testing.expect(link.requests().send(.{
+                .id = 1,
+                .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
+            }));
+            try viewer.waitFor(.response, 2);
+
+            try harness.run("bg display");
+            try viewer.waitFor(.surface_update, 1);
+            try viewer.waitFor(.display, 1);
+            try viewer.waitFor(.job_end, 1);
+            viewer.collect();
+
+            var saw_surface = false;
+            var saw_display = false;
+            var job_ok = false;
+            for (viewer.events.items) |ev| {
+                switch (ev) {
+                    .surface_update => |surf| {
+                        try testing.expectEqualStrings("board", surf.id);
+                        try testing.expectEqualStrings("Board", surf.title);
+                        try testing.expectEqualStrings(
+                            "# Live",
+                            surf.parts[0].bundle.get(tools.content.mime_markdown).?.text,
+                        );
+                        saw_surface = true;
+                    },
+                    .display => |disp| {
+                        try testing.expectEqualStrings("Note", disp.parts[0].title.?);
+                        try testing.expectEqualStrings("from background", disp.parts[0].bundle.plain().?);
+                        saw_display = true;
+                    },
+                    .job_end => |ended| {
+                        try testing.expectEqual(protocol.Job.Status.completed, ended.status);
+                        job_ok = true;
+                    },
+                    else => {},
+                }
+            }
+            try testing.expect(saw_surface);
+            try testing.expect(saw_display);
+            try testing.expect(job_ok);
+        }
     }
 }
 

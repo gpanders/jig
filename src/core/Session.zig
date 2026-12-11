@@ -1424,7 +1424,30 @@ fn callContext(
 
 fn emitDisplay(ctx: *anyopaque, item: tools.Display.Item) anyerror!void {
     const self: *Session = @ptrCast(@alignCast(ctx));
-    const core = self.core;
+    return emitDisplayImpl(self.core, self, self.id, self.metadata(), &self.abort, self.notifier(), item);
+}
+
+/// Emits a display or surface update on behalf of `agent_id` from a background job.
+pub fn emitDisplayFor(
+    core: *Core,
+    agent_id: []const u8,
+    about: tools.Context.Metadata,
+    abort: *const Latch,
+    item: tools.Display.Item,
+) anyerror!void {
+    if (!core.loop_running.load(.acquire)) return error.Unavailable;
+    return emitDisplayImpl(core, null, agent_id, about, abort, null, item);
+}
+
+fn emitDisplayImpl(
+    core: *Core,
+    session: ?*Session,
+    agent_id: []const u8,
+    about: tools.Context.Metadata,
+    abort: *const Latch,
+    notifier_cb: ?tools.Notify,
+    item: tools.Display.Item,
+) anyerror!void {
     const gpa = core.gpa;
 
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -1459,17 +1482,18 @@ fn emitDisplay(ctx: *anyopaque, item: tools.Display.Item) anyerror!void {
     if (!native_display and reg.hasConverter(item.mime, &display_targets)) {
         if (reg.convert(
             arena,
-            self.metadata(),
+            about,
             item.mime,
             disk_path,
             item.data,
             &display_targets,
-            &self.abort,
-            self.notifier(),
+            abort,
+            notifier_cb,
         )) |res| {
             if (tools.display.isValidMime(res.mime)) {
+                const cwd = if (session) |s| s.place.cwd else about.cwd orelse ".";
                 const deriv_data: ?[]const u8 = if (res.path) |raw_path|
-                    readRenderOutput(arena, core.io, self.place.cwd, raw_path)
+                    readRenderOutput(arena, core.io, cwd, raw_path)
                 else
                     res.data;
                 if (deriv_data) |bytes| {
@@ -1564,7 +1588,7 @@ fn emitDisplay(ctx: *anyopaque, item: tools.Display.Item) anyerror!void {
     const msg: protocol.Message = if (item.surface) |surface_id| blk: {
         const owned_surface = try gpa.dupe(u8, surface_id);
         errdefer gpa.free(owned_surface);
-        const owned_msg_agent = try gpa.dupe(u8, self.id);
+        const owned_msg_agent = try gpa.dupe(u8, agent_id);
         errdefer gpa.free(owned_msg_agent);
         const title_src = item.title orelse "";
         const owned_title: []const u8 = if (title_src.len > 0) try gpa.dupe(u8, title_src) else "";
@@ -1580,7 +1604,7 @@ fn emitDisplay(ctx: *anyopaque, item: tools.Display.Item) anyerror!void {
     } else .{ .display = .{ .parts = owned_parts, .time = time } };
 
     if (core.loop_running.load(.acquire)) {
-        const owned_agent = try gpa.dupe(u8, self.id);
+        const owned_agent = try gpa.dupe(u8, agent_id);
         errdefer gpa.free(owned_agent);
         const owned_jparts = try Journal.dupeDisplayParts(gpa, &jparts);
         errdefer Journal.freeDisplayParts(gpa, owned_jparts);
@@ -1589,19 +1613,21 @@ fn emitDisplay(ctx: *anyopaque, item: tools.Display.Item) anyerror!void {
             .parts = owned_jparts,
             .message = msg,
         })) {
-            gpa.free(owned_agent);
-            Journal.freeDisplayParts(gpa, owned_jparts);
-            msg.deinit(gpa);
+            return error.Unavailable;
         }
         return;
     }
 
+    const s = session orelse {
+        msg.deinit(gpa);
+        return error.Unavailable;
+    };
     if (item.surface) |surface_id| {
-        self.recordSurface(surface_id, self.id, item.title orelse "", &jparts, time);
+        s.recordSurface(surface_id, agent_id, item.title orelse "", &jparts, time);
     } else {
-        self.recordDisplay(&jparts, time);
+        s.recordDisplay(&jparts, time);
     }
-    self.send(msg);
+    s.send(msg);
 }
 
 fn readRenderOutput(arena: std.mem.Allocator, io: std.Io, cwd: []const u8, raw_path: []const u8) ?[]const u8 {

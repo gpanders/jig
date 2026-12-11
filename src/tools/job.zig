@@ -356,7 +356,16 @@ pub const Jobs = struct {
         on_remove: ?*const fn (ctx: *anyopaque, id: u32) void = null,
         on_safe_wait: ?*const fn (ctx: *anyopaque) void = null,
         nested: ?NestedCallbacks = null,
+        on_display: ?DisplayFn = null,
     };
+
+    pub const DisplayFn = *const fn (
+        ctx: *anyopaque,
+        agent_id: []const u8,
+        metadata: tools.Context.Metadata,
+        abort: *const Latch,
+        item: tools.Display.Item,
+    ) anyerror!void;
 
     pub const NestedCallbacks = struct {
         on_call: *const fn (
@@ -660,7 +669,7 @@ pub const Jobs = struct {
         const detach = ctx.detach orelse return tool.execute(tool, ctx, arena, args_json);
         const state = self.gpa.create(DetachState) catch return tools.fail(arena, "out of memory", .{});
         const started = Io.Clock.awake.now(self.io);
-        state.init(self.gpa, self.io, tool, ctx, args_json, &self.restart_yield, .{
+        state.init(self, tool, ctx, args_json, &self.restart_yield, .{
             .ctx = self,
             .notify = notifySafeWait,
         }) catch {
@@ -1158,6 +1167,29 @@ pub const Jobs = struct {
         }
     }
 
+    const ActiveDisplay = struct { ctx: *anyopaque, cb: DisplayFn };
+
+    fn acquireDisplay(self: *Jobs) ?ActiveDisplay {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const ended = self.ended orelse return null;
+        const cb = ended.on_display orelse return null;
+        self.sending += 1;
+        return .{ .ctx = ended.ctx, .cb = cb };
+    }
+
+    fn emitDisplay(
+        self: *Jobs,
+        agent_id: []const u8,
+        metadata: tools.Context.Metadata,
+        abort: *const Latch,
+        item: tools.Display.Item,
+    ) anyerror!void {
+        const active = self.acquireDisplay() orelse return error.Unavailable;
+        defer self.finishSending();
+        return active.cb(active.ctx, agent_id, metadata, abort, item);
+    }
+
     /// Stores a rendered display block for running job `id` when `seq` still matches.
     pub fn setDisplay(self: *Jobs, id: u32, seq: u64, display: tools.content.Block) void {
         self.mutex.lockUncancelable(self.io);
@@ -1350,6 +1382,7 @@ const CallState = struct {
     args_json: []const u8,
     allowed: []const []const u8 = &.{},
     restart_point: tools.Context.RestartPoint,
+    job: ?*Job = null,
 
     fn allows(ctx: ?*const anyopaque, name: []const u8) bool {
         const self: *const CallState = @ptrCast(@alignCast(ctx.?));
@@ -1359,14 +1392,22 @@ const CallState = struct {
         return false;
     }
 
+    fn emitDisplay(raw: *anyopaque, item: tools.Display.Item) anyerror!void {
+        const self: *CallState = @ptrCast(@alignCast(raw));
+        const job = self.job orelse return error.Unavailable;
+        return job.jobs.emitDisplay(job.agent_id, self.ctx.metadata, self.ctx.abort, item);
+    }
+
     fn run(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
         const self: *CallState = @ptrCast(@alignCast(raw));
+        self.job = handle.job;
         self.ctx.abort = handle.abort();
         self.ctx.restart = &self.restart_point;
         self.ctx.background = true;
         self.ctx.job = handle;
         self.ctx.output = .{ .ctx = handle.job, .send = Job.sendOutput };
         self.ctx.progress = .{ .ctx = handle.job, .set = Job.sendProgress };
+        self.ctx.display = .{ .ctx = self, .emit = emitDisplay };
         if (!self.ctx.hidden) {
             self.ctx.nested = .{
                 .ctx = handle.job,
@@ -1415,6 +1456,7 @@ const CallState = struct {
 };
 
 const DetachState = struct {
+    jobs: *Jobs,
     gpa: Allocator,
     io: Io,
     call: CallState,
@@ -1447,15 +1489,17 @@ const DetachState = struct {
 
     fn init(
         self: *DetachState,
-        gpa: Allocator,
-        io: Io,
+        jobs: *Jobs,
         tool: *const tools.Tool,
         ctx: tools.Context,
         args_json: []const u8,
         restart_pending: *const Latch,
         on_safe_wait: tools.Context.RestartPoint.WaitHook,
     ) Allocator.Error!void {
+        const gpa = jobs.gpa;
+        const io = jobs.io;
         self.* = .{
+            .jobs = jobs,
             .gpa = gpa,
             .io = io,
             .call = .{
@@ -1779,10 +1823,25 @@ const DetachState = struct {
 
     fn emitDisplay(raw: *anyopaque, item: tools.Display.Item) anyerror!void {
         const self: *DetachState = @ptrCast(@alignCast(raw));
-        if (!self.enterForeground()) return error.Unavailable;
+        self.mutex.lockUncancelable(self.io);
+        if (!self.fg_alive or self.job != null) {
+            self.mutex.unlock(self.io);
+            return self.jobs.emitDisplay(
+                self.call.ctx.metadata.agent_id orelse "",
+                self.call.ctx.metadata,
+                &self.abort,
+                item,
+            );
+        }
+        const fg = self.fg_display orelse {
+            self.mutex.unlock(self.io);
+            return error.Unavailable;
+        };
+        self.fg_active += 1;
+        self.fg_idle.reset();
+        self.mutex.unlock(self.io);
         defer self.leaveForeground();
-        const display = self.fg_display orelse return error.Unavailable;
-        return display.emit(display.ctx, item);
+        return fg.emit(fg.ctx, item);
     }
 
     fn changeCd(raw: *anyopaque, cwd: []const u8) anyerror!void {
@@ -3433,4 +3492,145 @@ test "Jobs.runDetachable stops a running tool before detach and after detach" {
         const waited = (try jobs.wait(arena, "s", 1, 5000, &abort, null)).?;
         try testing.expectEqual(Jobs.Status.stopped, waited.report.status.?);
     }
+}
+
+test "background and detached jobs route display through Jobs.Listener.on_display" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Recorded = struct {
+        const Self = @This();
+        mutex: Io.Mutex = .init,
+        count: usize = 0,
+        last_surface: [32]u8 = undefined,
+        last_surface_len: usize = 0,
+        last_agent: [32]u8 = undefined,
+        last_agent_len: usize = 0,
+
+        fn onEnd(_: *anyopaque, _: []const u8, _: []const u8, _: u32, _: []const u8, _: tools.content.Body) void {}
+
+        fn onDisplay(
+            raw: *anyopaque,
+            agent_id: []const u8,
+            _: tools.Context.Metadata,
+            _: *const Latch,
+            item: tools.Display.Item,
+        ) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            self.count += 1;
+            const surf = item.surface orelse "";
+            @memcpy(self.last_surface[0..surf.len], surf);
+            self.last_surface_len = surf.len;
+            @memcpy(self.last_agent[0..agent_id.len], agent_id);
+            self.last_agent_len = agent_id.len;
+        }
+    };
+
+    var rec: Recorded = .{};
+    var jobs = Jobs.init(gpa, io);
+    defer jobs.deinit();
+    jobs.listen(.{ .ctx = &rec, .send = Recorded.onEnd, .on_display = Recorded.onDisplay });
+
+    const BgEmit = struct {
+        fn exec(_: *const tools.Tool, ctx: tools.Context, _: Allocator, _: []const u8) tools.Result {
+            const sink = ctx.display orelse return .{ .text = "missing", .is_error = true };
+            sink.emit(sink.ctx, .{
+                .surface = "bg",
+                .mime = tools.content.mime_plain,
+                .data = "hello",
+            }) catch return .{ .text = "emit failed", .is_error = true };
+            return .{ .text = "ok" };
+        }
+    };
+    const bg_tool: tools.Tool = .{
+        .name = "bg_emit",
+        .description = "emits display",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
+        .execute = BgEmit.exec,
+    };
+    var abort: Latch = .{};
+    const bg_ctx: tools.Context = .{
+        .io = io,
+        .gpa = gpa,
+        .environ = .empty,
+        .abort = &abort,
+        .jobs = &jobs,
+        .metadata = .{ .agent_id = "s1" },
+    };
+    const bg_id = try jobs.startCall(bg_ctx, &bg_tool, "{}");
+    const bg_done = (try jobs.wait(arena, "s1", bg_id, 5000, &abort, null)).?;
+    try testing.expectEqual(Jobs.Status.completed, bg_done.report.status.?);
+    try testing.expectEqual(@as(usize, 1), rec.count);
+    try testing.expectEqualStrings("bg", rec.last_surface[0..rec.last_surface_len]);
+    try testing.expectEqualStrings("s1", rec.last_agent[0..rec.last_agent_len]);
+
+    const DetachEmitState = struct {
+        started: Io.Event = .unset,
+        proceed: Io.Event = .unset,
+    };
+    const DetachEmit = struct {
+        fn exec(tool: *const tools.Tool, ctx: tools.Context, _: Allocator, _: []const u8) tools.Result {
+            const st: *DetachEmitState = @ptrCast(@alignCast(tool.ctx.?));
+            st.started.set(ctx.io);
+            st.proceed.waitUncancelable(ctx.io);
+            const sink = ctx.display orelse return .{ .text = "missing", .is_error = true };
+            sink.emit(sink.ctx, .{
+                .surface = "det",
+                .mime = tools.content.mime_plain,
+                .data = "after detach",
+            }) catch return .{ .text = "emit failed", .is_error = true };
+            return .{ .text = "ok" };
+        }
+    };
+    var st: DetachEmitState = .{};
+    const det_tool: tools.Tool = .{
+        .name = "det_emit",
+        .description = "emits display after detach",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
+        .ctx = &st,
+        .execute = DetachEmit.exec,
+    };
+    var detach: Latch = .{};
+    const Detacher = struct {
+        fn run(run_io: Io, state: *DetachEmitState, d: *Latch) void {
+            state.started.waitUncancelable(run_io);
+            d.set(run_io);
+        }
+    };
+    var detacher = try io.concurrent(Detacher.run, .{ io, &st, &detach });
+    defer detacher.await(io);
+    const det_ctx: tools.Context = .{
+        .io = io,
+        .gpa = gpa,
+        .environ = .empty,
+        .abort = &abort,
+        .detach = &detach,
+        .jobs = &jobs,
+        .display = .{ .ctx = &rec, .emit = struct {
+            fn fg(_: *anyopaque, _: tools.Display.Item) anyerror!void {
+                return error.UnexpectedForeground;
+            }
+        }.fg },
+        .metadata = .{ .agent_id = "s2" },
+    };
+    const det_res = jobs.runDetachable(det_ctx, arena, &det_tool, "{}");
+    try testing.expect(!det_res.is_error);
+    st.proceed.set(io);
+    const det_done = (try jobs.wait(arena, "s2", bg_id + 1, 5000, &abort, null)).?;
+    try testing.expectEqual(Jobs.Status.completed, det_done.report.status.?);
+    try testing.expectEqual(@as(usize, 2), rec.count);
+    try testing.expectEqualStrings("det", rec.last_surface[0..rec.last_surface_len]);
+    try testing.expectEqualStrings("s2", rec.last_agent[0..rec.last_agent_len]);
+
+    jobs.listen(null);
+    const after_id = try jobs.startCall(bg_ctx, &bg_tool, "{}");
+    const after_done = (try jobs.wait(arena, "s1", after_id, 5000, &abort, null)).?;
+    try testing.expectEqual(Jobs.Status.failed, after_done.report.status.?);
+    try testing.expectEqual(@as(usize, 2), rec.count);
 }
