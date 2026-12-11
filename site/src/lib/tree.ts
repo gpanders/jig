@@ -6,6 +6,8 @@ export type Agent = {
   state: "idle" | "starting" | "running" | "before_end" | "ending";
   stopping: boolean;
   quiescent: boolean;
+  /** The jobs of the agent that track other agents. */
+  jobs: number;
 };
 
 /** What the tree returned for a call. */

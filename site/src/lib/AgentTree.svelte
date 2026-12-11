@@ -19,24 +19,24 @@
       arrow: { from: "user", to: 0 },
     },
     {
-      text: "The root spawns agent 1. The task starts agent 1's run, and the root continues.",
+      text: "The root spawns agent 1. A job of the root tracks agent 1, and the root continues.",
       call: "spawn(0)",
       run: (t) => t.spawn(0),
       arrow: { from: 0, to: 1 },
     },
     {
-      text: "The root spawns agent 2. Both children run at the same time.",
+      text: "The root spawns agent 2 and opens a second job. Both children run at the same time.",
       call: "spawn(0)",
       run: (t) => t.spawn(0),
       arrow: { from: 0, to: 2 },
     },
     {
-      text: "The root ends its turn and becomes idle. Its children keep running.",
+      text: "The root ends its turn. It is idle, but not quiescent, because its two jobs still run.",
       call: "finish(0)",
       run: (t) => t.finish(0),
     },
     {
-      text: "Agent 2 spawns agent 3, two levels below the root.",
+      text: "Agent 2 spawns agent 3, two levels below the root. A job of agent 2 tracks agent 3.",
       call: "spawn(2)",
       run: (t) => t.spawn(2),
       arrow: { from: 2, to: 3 },
@@ -47,29 +47,29 @@
       run: (t) => t.spawn(3),
     },
     {
-      text: "Agent 1 finishes its run. It becomes quiescent and keeps its place in the tree.",
-      call: "finish(1)",
-      run: (t) => t.finish(1),
-    },
-    {
       text: "Agent 1 tries to interrupt its sibling, agent 2. Only an ancestor may interrupt, so the tree refuses. A plain message would be delivered.",
       call: "message(1, 2, now)",
       run: (t) => t.message(1, 2, true),
     },
     {
-      text: "The root sends agent 1 more work. Agent 1 runs again with the same conversation.",
+      text: "Agent 1 finishes its run and becomes quiescent. Its job ends, and the result starts a run of the root.",
+      call: "finish(1)",
+      run: (t) => t.finish(1),
+    },
+    {
+      text: "The root sends agent 1 more work in a new job. Agent 1 runs again with the same conversation.",
       call: "message(0, 1)",
       run: (t) => t.message(0, 1),
       arrow: { from: 0, to: 1 },
     },
     {
-      text: "The user interrupts agent 2. Only its run ends. Agent 3 keeps running.",
+      text: "The user interrupts agent 2. Only its run ends. Agent 2 is idle, but not quiescent, because its job still tracks agent 3.",
       call: "interrupt(2)",
       run: (t) => t.interrupt(2),
       arrow: { from: "user", to: 2 },
     },
     {
-      text: "The user stops the root. The root is idle, so the stop passes over it and stops every busy agent below it.",
+      text: "The user stops the root. The stop ends the run of the root and of every busy agent below it, and stops their jobs. The whole tree becomes quiescent.",
       call: "stop(0)",
       run: (t) => t.stop(0),
       arrow: { from: "user", to: 0 },
@@ -113,6 +113,11 @@
     if (agent.stopping) return "stopping";
     if (agent.quiescent) return "quiescent";
     return agent.state;
+  }
+
+  function detail(agent: Agent) {
+    if (agent.jobs === 0) return label(agent);
+    return `${label(agent)} · ${agent.jobs} ${agent.jobs === 1 ? "job" : "jobs"}`;
   }
 
   function result(view: View) {
@@ -169,7 +174,7 @@
           <g class="node {label(agent)}" transform="translate({place.x - 55} {place.y - 18})">
             <rect width="110" height="36" rx="8" />
             <text x="55" y="15">{agent.number === 0 ? "Root" : `Agent ${agent.number}`}</text>
-            <text class="state" x="55" y="29">{label(agent)}</text>
+            <text class="state" x="55" y="29">{detail(agent)}</text>
           </g>
         {/each}
       </svg>
@@ -184,7 +189,7 @@
             <li>
               <span>{agent.number === 0 ? "Root" : `Agent ${agent.number}`}</span>
               <span>depth {agent.depth}</span>
-              <span class={label(agent)}>{label(agent)}</span>
+              <span class={label(agent)}>{detail(agent)}</span>
             </li>
           {/each}
         </ul>

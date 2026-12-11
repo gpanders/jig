@@ -3,9 +3,11 @@
 //! messages, interrupts and stops.
 //!
 //! The module stands in for the loop. It drives each run the way the loop
-//! does when every model reply ends without tool calls. Each export writes
-//! the agents and the result of the call as JSON to the output buffer and
-//! returns its length.
+//! does when every model reply ends without tool calls. A spawn, or a
+//! message to a descendant, opens a job of the sender that tracks the
+//! recipient. The job ends when the recipient becomes quiescent, and its
+//! result is an event for the sender. Each export writes the agents and the
+//! result of the call as JSON to the output buffer and returns its length.
 
 const std = @import("std");
 
@@ -19,10 +21,17 @@ const gpa = std.heap.wasm_allocator;
 const max_steps = 64;
 /// The most agents that the module keeps.
 const max_agents = 32;
+/// The most jobs that the module keeps.
+const max_jobs = 64;
+
+/// A job of agent `owner` that tracks agent `target`.
+const Job = struct { owner: u32, target: u32 };
 
 var tree: Tree = .init(0, 0);
 var limits: agent_tree.Limits = .{};
 var next: u32 = 1;
+var jobs: [max_jobs]Job = undefined;
+var job_count: usize = 0;
 var output: [16 * 1024]u8 = undefined;
 
 const Result = union(enum) {
@@ -44,6 +53,7 @@ export fn reset(depth: u32, agents: u32) usize {
     tree = .init(0, 0);
     limits = .{ .depth = depth, .agents = agents };
     next = 1;
+    job_count = 0;
     return show(.none);
 }
 
@@ -67,6 +77,7 @@ export fn spawn(parent: u32) usize {
     if (spawned == .started) {
         next += 1;
         start(number);
+        open(parent, number);
     }
     return show(.{ .spawned = spawned });
 }
@@ -101,7 +112,65 @@ fn deliver(from: ?u32, to: u32, send: agent_tree.Send) usize {
     if (tree.refusal(from, to, send, limits)) |refused| return show(.{ .refused = refused });
     if (send.interrupt and tree.agent(to).busy()) handle(to, .{ .interrupt = .steer });
     start(to);
+    if (from) |sender| if (tree.isBelow(to, sender)) open(sender, to);
     return show(.none);
+}
+
+fn open(owner: u32, target: u32) void {
+    for (jobs[0..job_count]) |job| {
+        if (job.owner == owner and job.target == target) return;
+    }
+    if (job_count == max_jobs) @trap();
+    jobs[job_count] = .{ .owner = owner, .target = target };
+    job_count += 1;
+    if (!tree.agent(owner).has_jobs) handle(owner, .{ .jobs_running = true });
+}
+
+/// Stops the jobs of `owner`. Their ends start no run.
+fn close(owner: u32) void {
+    var kept: usize = 0;
+    var closed = false;
+    for (jobs[0..job_count]) |job| {
+        if (job.owner == owner) {
+            closed = true;
+        } else {
+            jobs[kept] = job;
+            kept += 1;
+        }
+    }
+    job_count = kept;
+    if (closed) handle(owner, .{ .jobs_running = false });
+}
+
+/// Ends the jobs that track `target`, which became quiescent. Each owner
+/// receives the result as an event.
+fn finished(target: u32) void {
+    var owners: [max_jobs]u32 = undefined;
+    var ended: usize = 0;
+    var kept: usize = 0;
+    for (jobs[0..job_count]) |job| {
+        if (job.target == target) {
+            owners[ended] = job.owner;
+            ended += 1;
+        } else {
+            jobs[kept] = job;
+            kept += 1;
+        }
+    }
+    job_count = kept;
+    for (owners[0..ended]) |owner| {
+        if (!tree.agent(owner).stopping) handle(owner, .event_added);
+        if (jobsOf(owner) == 0) handle(owner, .{ .jobs_running = false });
+        advance(owner, .streaming);
+    }
+}
+
+fn jobsOf(owner: u32) usize {
+    var count: usize = 0;
+    for (jobs[0..job_count]) |job| {
+        if (job.owner == owner) count += 1;
+    }
+    return count;
 }
 
 /// Queues one prompt for agent `number` and advances it until the model
@@ -149,6 +218,11 @@ fn handle(number: u32, event: Agent.Event) void {
     var buffer: [Agent.max_commands]Agent.Command = undefined;
     var commands: Agent.Commands = .initBuffer(&buffer);
     tree.handle(number, event, &commands);
+    for (commands.items) |command| switch (command) {
+        .stop_jobs => close(number),
+        .quiesced => finished(number),
+        else => {},
+    };
 }
 
 fn show(result: Result) usize {
@@ -166,8 +240,17 @@ fn write(writer: *std.Io.Writer, result: Result) std.Io.Writer.Error!void {
         first = false;
         const machine = tree.agent(number);
         try writer.print(
-            "{{\"number\":{d},\"parent\":{?d},\"depth\":{d},\"state\":\"{t}\",\"stopping\":{},\"quiescent\":{}}}",
-            .{ number, tree.parent(number), tree.depth(number), machine.state, machine.stopping, machine.quiescent() },
+            "{{\"number\":{d},\"parent\":{?d},\"depth\":{d},\"state\":\"{t}\"," ++
+                "\"stopping\":{},\"quiescent\":{},\"jobs\":{d}}}",
+            .{
+                number,
+                tree.parent(number),
+                tree.depth(number),
+                machine.state,
+                machine.stopping,
+                machine.quiescent(),
+                jobsOf(number),
+            },
         );
     }
     try writer.writeAll("],\"result\":");
