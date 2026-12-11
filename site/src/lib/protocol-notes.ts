@@ -107,6 +107,7 @@ export const errors: Record<string, string> = {
   busy: "The core cannot take the request now.",
   restart_failed: "This core cannot restart.",
   unknown_action: "No action has this name, it cannot run now, or the dialog is not open.",
+  action_failed: "The extension action raised an error or was interrupted.",
   unknown_agent: "No agent of the session has this id.",
   unknown_job: "No job of the session has this id.",
   unsupported: "The method is not offered here.",

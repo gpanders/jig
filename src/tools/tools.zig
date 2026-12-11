@@ -396,6 +396,10 @@ pub const Display = struct {
         title: ?[]const u8 = null,
         mime: []const u8,
         data: []const u8,
+        /// Optional JSON-encoded data payload attached as an `application/json` part.
+        json_data: ?[]const u8 = null,
+        /// Optional allowlist of action names callable from an interactive surface.
+        actions: []const []const u8 = &.{},
         caption: ?[]const u8 = null,
         /// Set when the item shows lines of a file on disk.
         file: ?content.File = null,

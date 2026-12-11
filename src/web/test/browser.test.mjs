@@ -181,6 +181,29 @@ before(async () => {
       '    return answer and answer[1] or "cancelled"',
       "  end,",
       "}",
+      "local secret_called = false",
+      "jig.action {",
+      '  name = "surface_echo",',
+      '  label = "Surface echo",',
+      "  execute = function(ctx, args)",
+      "    return { ok = true, echoed = args, agent = ctx.agent and ctx.agent.id or nil }",
+      "  end,",
+      "}",
+      "jig.action {",
+      '  name = "surface_secret",',
+      '  label = "Surface secret",',
+      "  execute = function()",
+      "    secret_called = true",
+      "    return { secret = true }",
+      "  end,",
+      "}",
+      "jig.action {",
+      '  name = "surface_secret_check",',
+      '  label = "Surface secret check",',
+      "  execute = function()",
+      "    return { secret_called = secret_called }",
+      "  end,",
+      "}",
       "",
     ].join("\n"),
   );
@@ -582,4 +605,142 @@ test("queued prompts render in the transcript above jobs with submitted prompt l
 
   await evaluate(`document.querySelector('.jobs .job-actions button[aria-label="Stop"]').click()`);
   await until(`!document.querySelector('.jobs .job')`);
+});
+
+test("live HTML surface updates JSON data without iframe reload and enforces allowlisted window.jig.action", { skip }, async () => {
+  await load();
+
+  async function evalFrame(expression) {
+    const { targetInfos } = await devtools.send("Target.getTargets");
+    const target = targetInfos.find((info) => info.type === "iframe");
+    if (!target) return null;
+    const { sessionId: frameSession } = await devtools.send("Target.attachToTarget", {
+      targetId: target.targetId,
+      flatten: true,
+    });
+    const { result, exceptionDetails } = await devtools.send("Runtime.evaluate", {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    }, frameSession);
+    if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+    return result.value;
+  }
+
+  async function untilFrame(expression, timeout = 15000) {
+    const deadline = Date.now() + timeout;
+    let lastError = "";
+    for (;;) {
+      const value = await evalFrame(expression).catch((err) => {
+        lastError = String(err);
+        return null;
+      });
+      if (value) return value;
+      if (Date.now() > deadline) {
+        const snapshot = await evalFrame(`document.body?.innerHTML ?? ""`).catch((err) => `ERR: ${err}`);
+        const { targetInfos } = await devtools.send("Target.getTargets");
+        throw new Error(
+          `timed out waiting for frame ${expression}\nlastError=${lastError}\nsnapshot=${snapshot}\ntargets=${JSON.stringify(targetInfos)}`,
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+
+  const html = [
+    '<div id="app">',
+    '  <input id="note" type="text" value="" />',
+    '  <div id="updates">0</div>',
+    '  <div id="data">none</div>',
+    '  <div id="echo"></div>',
+    '  <div id="secret"></div>',
+    '  <div id="check"></div>',
+    '  <button id="btn-echo" type="button">Echo</button>',
+    '  <button id="btn-secret" type="button">Secret</button>',
+    '  <button id="btn-check" type="button">Check</button>',
+    "</div>",
+    "<script>",
+    "  let count = 0;",
+    "  window.jig.onUpdate((d) => {",
+    "    count += 1;",
+    '    document.getElementById("updates").textContent = String(count);',
+    '    document.getElementById("data").textContent = JSON.stringify(d);',
+    "  });",
+    '  document.getElementById("btn-echo").addEventListener("click", async () => {',
+    '    try { const res = await window.jig.action("surface_echo", { n: 7 }); document.getElementById("echo").textContent = JSON.stringify(res); }',
+    '    catch (e) { document.getElementById("echo").textContent = "ERR:" + e.message; }',
+    "  });",
+    '  document.getElementById("btn-secret").addEventListener("click", async () => {',
+    '    try { const res = await window.jig.action("surface_secret", {}); document.getElementById("secret").textContent = JSON.stringify(res); }',
+    '    catch (e) { document.getElementById("secret").textContent = "ERR:" + e.message; }',
+    "  });",
+    '  document.getElementById("btn-check").addEventListener("click", async () => {',
+    '    try { const res = await window.jig.action("surface_secret_check"); document.getElementById("check").textContent = JSON.stringify(res); }',
+    '    catch (e) { document.getElementById("check").textContent = "ERR:" + e.message; }',
+    "  });",
+    "</script>",
+  ].join("");
+
+  const luaDisplay = (dataLua) =>
+    `lua jig.tools.display({ surface = "live-dash", title = "Live Dash", mime = "text/html", content = ${JSON.stringify(html)}, data = ${dataLua}, actions = { "surface_echo", "surface_secret_check" } })`;
+
+  await evaluate(`send(0, ${JSON.stringify(luaDisplay('{ step = 1, label = "init" }'))})`);
+  await until(`document.querySelector(".surface-view iframe.artifact-frame")`);
+
+  const surfaceMeta = await evaluate(`(() => {
+    const view = document.querySelector(".surface-view");
+    const frame = view.querySelector("iframe.artifact-frame");
+    return {
+      sandbox: frame.getAttribute("sandbox"),
+      sameOriginBlocked: frame.contentDocument === null,
+      codeBlocks: view.querySelectorAll("pre.surface-code").length,
+      frameFill: view.classList.contains("frame-fill"),
+    };
+  })()`);
+  assert.equal(surfaceMeta.sandbox, "allow-scripts");
+  assert.equal(surfaceMeta.sameOriginBlocked, true);
+  assert.equal(surfaceMeta.codeBlocks, 0);
+  assert.equal(surfaceMeta.frameFill, true);
+
+  await untilFrame(`document.getElementById("data")?.textContent?.includes('"step":1')`);
+  assert.equal(await evalFrame(`document.getElementById("updates").textContent`), "1");
+
+  // Mutate iframe DOM state and send an incremental update with unchanged HTML and new JSON data.
+  await evalFrame(`document.getElementById("note").value = "keep-me"`);
+  await evaluate(`send(0, ${JSON.stringify(luaDisplay('{ step = 2, label = "updated" }'))})`);
+  await untilFrame(`document.getElementById("data")?.textContent?.includes('"step":2')`);
+
+  assert.equal(await evalFrame(`document.getElementById("note").value`), "keep-me");
+  assert.equal(await evalFrame(`document.getElementById("updates").textContent`), "2");
+  assert.deepEqual(await evalFrame(`window.jig.data`), { step: 2, label: "updated" });
+  const lateAndUnsub = await evalFrame(`(() => {
+    const seen = [];
+    const unsub = window.jig.onUpdate((d) => seen.push(d.step));
+    unsub();
+    return seen;
+  })()`);
+  assert.deepEqual(lateAndUnsub, [2]);
+
+  // Allowlisted action round-trips through run_action and resolves with the returned JSON value.
+  await evalFrame(`document.getElementById("btn-echo").click()`);
+  await untilFrame(`document.getElementById("echo")?.textContent?.includes('"ok":true')`);
+  const echoParsed = JSON.parse(await evalFrame(`document.getElementById("echo").textContent`));
+  assert.equal(echoParsed.ok, true);
+  assert.deepEqual(echoParsed.echoed, { n: 7 });
+
+  // Non-allowlisted action rejects immediately and never reaches core.
+  await evalFrame(`document.getElementById("btn-secret").click()`);
+  await untilFrame(`document.getElementById("secret")?.textContent?.includes("action not allowed")`);
+
+  await evalFrame(`document.getElementById("btn-check").click()`);
+  await untilFrame(`document.getElementById("check")?.textContent?.includes('"secret_called":false')`);
+
+  // Reload the page and verify attach snapshot restores both latest JSON data and actions allowlist.
+  await devtools.send("Page.reload", {}, session);
+  await until(`document.querySelector(".surface-view iframe.artifact-frame")`);
+  await untilFrame(`document.getElementById("data")?.textContent?.includes('"step":2')`);
+  await evalFrame(`document.getElementById("btn-echo").click()`);
+  await untilFrame(`document.getElementById("echo")?.textContent?.includes('"ok":true')`);
+  await evalFrame(`document.getElementById("btn-secret").click()`);
+  await untilFrame(`document.getElementById("secret")?.textContent?.includes("action not allowed")`);
 });

@@ -723,7 +723,7 @@ function jig.ui.list() end
 ---@field label string Short human-readable label.
 ---@field description? string Optional longer description.
 ---@field ui? string|string[] Restricts this action to UIs whose attach name matches (omitted means every UI).
----@field execute fun(ctx: jig.Context, args: table?) Runs asynchronously when invoked from a UI or `ctx.actions`.
+---@field execute fun(ctx: jig.Context, args: table?): any Runs asynchronously when invoked from a UI or `ctx.actions`. Any JSON-encodable return value is sent back in the `run_action` response.
 
 ---Registers a named action exposed to UIs and `ctx.actions`.
 ---Registering an existing name replaces it.

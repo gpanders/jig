@@ -511,6 +511,7 @@ pub const LoadedSurface = struct {
     agent: []const u8 = "",
     title: []const u8 = "",
     parts: []const Display.Part = &.{},
+    actions: []const []const u8 = &.{},
     version: u64 = 1,
     updated_ms: i64 = 0,
 
@@ -519,6 +520,7 @@ pub const LoadedSurface = struct {
         if (self.agent.len > 0) gpa.free(self.agent);
         if (self.title.len > 0) gpa.free(self.title);
         freeDisplayParts(gpa, self.parts);
+        deep.deinit(gpa, self.actions);
     }
 };
 
@@ -664,6 +666,7 @@ pub const Surface = struct {
     title: []const u8 = "",
     time: i64,
     parts: []const Display.Part = &.{},
+    actions: []const []const u8 = &.{},
 };
 
 pub const Record = union(enum) {
@@ -2692,6 +2695,7 @@ pub fn surface(
     agent: []const u8,
     title: []const u8,
     parts: []const Display.Part,
+    actions: []const []const u8,
     time: i64,
 ) Error!u32 {
     return self.appendRecord(Surface{
@@ -2702,6 +2706,7 @@ pub fn surface(
         .title = title,
         .time = time,
         .parts = parts,
+        .actions = actions,
     });
 }
 
@@ -2838,15 +2843,19 @@ fn upsertLoadedSurface(
     errdefer if (title.len > 0) gpa.free(title);
     const parts = try dupeDisplayParts(gpa, record.parts);
     errdefer freeDisplayParts(gpa, parts);
+    const actions = try deep.dupe(gpa, record.actions);
+    errdefer deep.deinit(gpa, actions);
 
     for (list.items) |*existing| {
         if (std.mem.eql(u8, existing.id, record.surface)) {
             if (existing.agent.len > 0) gpa.free(existing.agent);
             if (existing.title.len > 0) gpa.free(existing.title);
             freeDisplayParts(gpa, existing.parts);
+            deep.deinit(gpa, existing.actions);
             existing.agent = agent;
             existing.title = title;
             existing.parts = parts;
+            existing.actions = actions;
             existing.version += 1;
             existing.updated_ms = record.time;
             return;
@@ -2870,6 +2879,7 @@ fn upsertLoadedSurface(
         .agent = agent,
         .title = title,
         .parts = parts,
+        .actions = actions,
         .version = 1,
         .updated_ms = record.time,
     });

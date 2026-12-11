@@ -205,6 +205,48 @@ pub const Options = struct {
     description: []const u8,
 };
 
+/// A JSON-encoded string or raw JSON value, captured as its serialized JSON text.
+pub fn Json(comptime options: Options) type {
+    return struct {
+        text: []const u8 = "",
+
+        const Self = @This();
+
+        pub const expected = "a JSON value or JSON-encoded string";
+
+        pub fn jsonParse(
+            allocator: std.mem.Allocator,
+            source: anytype,
+            parse_options: std.json.ParseOptions,
+        ) std.json.ParseError(@TypeOf(source.*))!Self {
+            const value = try std.json.innerParse(std.json.Value, allocator, source, parse_options);
+            if (value == .string) {
+                const raw = std.mem.trim(u8, value.string, " \t\r\n");
+                if (raw.len == 0) return error.UnexpectedToken;
+                const parsed = std.json.parseFromSliceLeaky(
+                    std.json.Value,
+                    allocator,
+                    raw,
+                    .{},
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.UnexpectedToken,
+                };
+                return .{ .text = try Stringify.valueAlloc(allocator, parsed, .{}) };
+            }
+            return .{ .text = try Stringify.valueAlloc(allocator, value, .{}) };
+        }
+
+        pub fn writeSchema(jw: *Stringify) WriterError!void {
+            try jw.beginObject();
+            try jw.objectField("type");
+            try jw.write("string");
+            try writeDescription(jw, options);
+            try jw.endObject();
+        }
+    };
+}
+
 /// One of the tags of `E`, as a string.
 pub fn Enum(comptime E: type, comptime options: Options) type {
     const names = @typeInfo(E).@"enum".field_names;

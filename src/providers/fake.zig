@@ -65,6 +65,9 @@ pub const Fake = struct {
         if (std.mem.startsWith(u8, prompt, "$ ")) {
             return self.command(out, prompt["$ ".len..]);
         }
+        if (std.mem.startsWith(u8, prompt, "lua ")) {
+            return luaCall(out, prompt["lua ".len..]);
+        }
         if (std.mem.startsWith(u8, prompt, "message ")) {
             return sendMessage(out, prompt["message ".len..]);
         }
@@ -214,6 +217,18 @@ pub const Fake = struct {
             .{std.json.fmt(.{ .command = "sleep 60", .timeout = 120, .cwd = self.cwd }, .{})},
         ) catch return error.Provider;
         out.toolCall(.{ .id = "call-sleep", .name = "bash", .args_json = args });
+        return .tool_calls;
+    }
+
+    /// Runs `script` with the built-in `lua` tool.
+    fn luaCall(out: provider.StreamSink, script: []const u8) provider.StreamError!provider.Finish {
+        var buffer: [16 * 1024]u8 = undefined;
+        const args = std.mem.print(
+            &buffer,
+            "{f}",
+            .{std.json.fmt(.{ .script = script }, .{})},
+        ) catch return error.Provider;
+        out.toolCall(.{ .id = "call-lua", .name = "lua", .args_json = args });
         return .tool_calls;
     }
 

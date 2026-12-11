@@ -70,6 +70,30 @@ test("wrapArtifactDocument handles fragments, full documents, script tags, nonce
   assert.ok(!svgDoc.includes("display:flex"));
 });
 
+test("wrapArtifactDocument injects window.jig bridge before body scripts and handles updates and actions", () => {
+  const fragment = '<div id="out"></div><script>window.jig.onUpdate((d) => {});</script>';
+  const wrapped = wrapArtifactDocument(fragment, "html", "nonce-42", { "--bg": "#111" });
+  const jigIdx = wrapped.indexOf("window.jig");
+  const userScriptIdx = wrapped.indexOf("window.jig.onUpdate((d) => {})");
+  assert.ok(jigIdx > 0, "expected window.jig bridge in wrapped document");
+  assert.ok(jigIdx < userScriptIdx, "window.jig must be defined before body scripts execute");
+  assert.ok(wrapped.includes("jig-surface-update"));
+  assert.ok(wrapped.includes("jig-action"));
+  assert.ok(wrapped.includes("jig-action-result"));
+  assert.ok(wrapped.includes("onUpdate"));
+  assert.ok(wrapped.includes("action"));
+
+  const fullDoc = "<!doctype html><html><head><title>Live</title><script>window.jig.onUpdate(render);</script></head><body><main></main></body></html>";
+  const wrappedFull = wrapArtifactDocument(fullDoc, "html", "nonce-43", {});
+  assert.ok(wrappedFull.indexOf("window.jig") < wrappedFull.indexOf("window.jig.onUpdate(render)"));
+  assert.ok(wrappedFull.indexOf("jig-artifact-height") > wrappedFull.indexOf("<main></main>"));
+  assert.ok(wrappedFull.indexOf("jig-artifact-height") < wrappedFull.lastIndexOf("</body>"));
+
+  const standalone = wrapArtifactDocument(fragment, "html", "nonce-44", {}, false);
+  assert.ok(!standalone.includes("jig-surface-update"));
+  assert.ok(!standalone.includes("jig-action"));
+});
+
 test("wrapStandaloneTabDocument sandboxes the artifact iframe without blocking its scripts via inherited CSP", () => {
   const tab = wrapStandaloneTabDocument('<script>alert("hi")</script>', "html", { "--bg": "#222" }, 'My "Chart"');
   assert.ok(!tab.includes("script-src 'none'"));

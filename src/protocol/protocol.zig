@@ -95,6 +95,9 @@ pub const Surface = struct {
     title: []const u8 = "",
     /// MIME-bundled parts rendered inside the surface.
     parts: Body = &.{},
+    /// Explicit allowlist of session action names that interactive content on
+    /// this surface may invoke via `run_action`. Empty by default.
+    actions: []const []const u8 = &.{},
     /// Monotonic revision counter for this surface, starting at 1.
     version: u64 = 1,
     /// Unix milliseconds when this surface was last updated.
@@ -494,7 +497,9 @@ pub const Response = struct {
         set_model,
         set_thinking,
         set_title,
-        run_action,
+        /// Return value of an extension action encoded as JSON, or null for
+        /// core actions and actions that return nothing.
+        run_action: Json,
         stop_job,
         dialog_reply,
         action_reply,
@@ -551,6 +556,9 @@ pub const Response = struct {
             /// `action_reply`: no action with this id waits for this
             /// connection.
             unknown_action,
+            /// To `run_action`: the extension action raised an error or was
+            /// interrupted.
+            action_failed,
             /// To `subscribe`, `unsubscribe`, `replay`, `send_prompt`,
             /// `send_event`, `interrupt`, `run_action`, `set_model`,
             /// `set_thinking`, `set_title`, `change_dir` and `status`: no
@@ -1054,8 +1062,16 @@ pub const Request = struct {
         /// Runs a named core, call, or extension action with optional
         /// arguments for the agent with this id. A call action, such as
         /// `tool.stop`, runs on the running call `call_id` and fails
-        /// without it. `tool_start` lists the actions of a call.
-        run_action: struct { agent: []const u8, name: []const u8, call_id: []const u8 = "", args: Json = .{} },
+        /// without it. `tool_start` lists the actions of a call. When
+        /// `surface` is set, the core verifies `name` is in that surface's
+        /// `actions` allowlist.
+        run_action: struct {
+            agent: []const u8,
+            name: []const u8,
+            call_id: []const u8 = "",
+            surface: []const u8 = "",
+            args: Json = .{},
+        },
         /// Stops the running background job with this `<session>/<n>` id.
         stop_job: struct { id: []const u8 },
         /// The user answered or cancelled an open dialog.

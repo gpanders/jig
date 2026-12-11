@@ -1836,10 +1836,10 @@ pub const Host = struct {
         args_json: []const u8,
         peer: ?u32,
         agent: []const u8,
-        ended: Ended,
+        done: actions.Caller.Done,
     ) error{OutOfMemory}!void {
         const self: *Host = @ptrCast(@alignCast(ctx));
-        const posted = try Posted.create(self, .task, null, ended);
+        const posted = try Posted.create(self, .task, null, null);
         errdefer posted.destroy();
         const arena = posted.work.scratch.allocator();
         posted.work.peer = peer;
@@ -1849,6 +1849,7 @@ pub const Host = struct {
             .args_json = try arena.dupe(u8, args_json),
             .agent_id = try arena.dupe(u8, agent),
             .arena = arena,
+            .done = done,
         } };
         self.post(posted, BoundRun, &posted.run.key);
     }
@@ -1923,7 +1924,22 @@ pub const Host = struct {
             };
             switch (self.run) {
                 .timer => |timer_run| host.finishTimer(timer_run.id),
-                .key, .delivery, .ui_result => {},
+                .key => |key_run| {
+                    const outcome: actions.Caller.Outcome = if (request.failure != null)
+                        .{ .err = work.message() }
+                    else if (key_run.encode_error) |msg|
+                        .{ .err = msg }
+                    else
+                        .{ .ok = key_run.result_json };
+                    const done = key_run.done;
+                    var scratch = self.work.scratch;
+                    self.work.scratch = .init(host.scratch.child_allocator);
+                    defer scratch.deinit();
+                    self.destroy();
+                    done.call(outcome);
+                    return;
+                },
+                .delivery, .ui_result => {},
             }
             const ended = self.ended;
             self.destroy();
@@ -4555,6 +4571,9 @@ const BoundRun = struct {
     /// The agent that the action runs for.
     agent_id: []const u8,
     arena: Allocator,
+    done: actions.Caller.Done,
+    result_json: []const u8 = "",
+    encode_error: ?[]const u8 = null,
 
     fn start(ctx: *anyopaque, state: State) ?u16 {
         const self: *BoundRun = @ptrCast(@alignCast(ctx));
@@ -4574,7 +4593,24 @@ const BoundRun = struct {
         return 2;
     }
 
-    fn finish(_: *anyopaque, _: State, _: c_int) void {}
+    fn finish(ctx: *anyopaque, state: State, results: c_int) void {
+        const self: *BoundRun = @ptrCast(@alignCast(ctx));
+        if (results < 1 or c.lua_isnoneornil(state, -results)) return;
+        var problem: []const u8 = "";
+        self.result_json = lua.toJson(self.arena, state, -results, &problem) catch |err| switch (err) {
+            error.OutOfMemory => {
+                self.encode_error = "out of memory";
+                return;
+            },
+            error.Unsupported => {
+                self.encode_error = self.arena.print(
+                    "action return value cannot be encoded as JSON: {s}",
+                    .{problem},
+                ) catch "unsupported return value";
+                return;
+            },
+        };
+    }
 };
 
 fn registerAction(state_or_null: ?State) callconv(.c) c_int {
@@ -11459,6 +11495,96 @@ test "an action that fails gives a notice" {
     }
 }
 
+test "jig.action returns JSON-encoded value and reports Lua errors to caller" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.action {
+            \\  name = "double",
+            \\  label = "Double",
+            \\  execute = function(_, args)
+            \\    return { doubled = (args and args.n or 0) * 2 }
+            \\  end,
+            \\}
+            \\jig.action {
+            \\  name = "empty",
+            \\  label = "Empty",
+            \\  execute = function() end,
+            \\}
+            \\jig.action {
+            \\  name = "boom",
+            \\  label = "Boom",
+            \\  execute = function() error("bad input") end,
+            \\}
+        );
+
+        const Capture = struct {
+            const Self = @This();
+            io: Io,
+            gpa: Allocator,
+            done: Io.Event = .unset,
+            is_err: bool = false,
+            text: []u8 = &.{},
+
+            fn callback(self: *Self) actions.Caller.Done {
+                return .{ .ctx = self, .run = onDone };
+            }
+
+            fn onDone(ctx: *anyopaque, outcome: actions.Caller.Outcome) void {
+                const self: *Self = @ptrCast(@alignCast(ctx));
+                switch (outcome) {
+                    .ok => |json| {
+                        self.is_err = false;
+                        self.text = if (json.len > 0) self.gpa.dupe(u8, json) catch &.{} else &.{};
+                    },
+                    .err => |msg| {
+                        self.is_err = true;
+                        self.text = if (msg.len > 0) self.gpa.dupe(u8, msg) catch &.{} else &.{};
+                    },
+                }
+                self.done.set(self.io);
+            }
+
+            fn deinit(self: *Self) void {
+                if (self.text.len > 0) self.gpa.free(self.text);
+                self.* = undefined;
+            }
+        };
+
+        const caller = t.host.caller();
+        {
+            var cap: Capture = .{ .io = io, .gpa = testing.allocator };
+            defer cap.deinit();
+            const fn_ref = caller.lookup.?(caller.ctx, "double").?;
+            try caller.call(caller.ctx, fn_ref, "{\"n\":21}", null, "", cap.callback());
+            try cap.done.wait(io);
+            try testing.expect(!cap.is_err);
+            try testing.expectEqualStrings("{\"doubled\":42}", cap.text);
+        }
+        {
+            var cap: Capture = .{ .io = io, .gpa = testing.allocator };
+            defer cap.deinit();
+            try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "empty").?, "", null, "", cap.callback());
+            try cap.done.wait(io);
+            try testing.expect(!cap.is_err);
+            try testing.expectEqualStrings("", cap.text);
+        }
+        {
+            var cap: Capture = .{ .io = io, .gpa = testing.allocator };
+            defer cap.deinit();
+            try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "boom").?, "", null, "", cap.callback());
+            try cap.done.wait(io);
+            try testing.expect(cap.is_err);
+            try testing.expect(std.mem.find(u8, cap.text, "bad input") != null);
+        }
+    }
+}
+
 /// Runs the function `function` of a key and waits until it ended.
 fn callAction(t: *TestHost, function: i32, args_json: []const u8) !void {
     return callActionFrom(t, function, args_json, null);
@@ -11467,7 +11593,7 @@ fn callAction(t: *TestHost, function: i32, args_json: []const u8) !void {
 fn callActionFrom(t: *TestHost, function: i32, args_json: []const u8, peer: ?u32) !void {
     var ended: EndedEvent = .{ .io = t.dir.tmp.io };
     const caller = t.host.caller();
-    try caller.call(caller.ctx, function, args_json, peer, "", ended.callback());
+    try caller.call(caller.ctx, function, args_json, peer, "", ended.doneCallback());
     try ended.event.wait(ended.io);
 }
 
@@ -11480,7 +11606,16 @@ const EndedEvent = struct {
         return .{ .ctx = self, .run = run };
     }
 
+    fn doneCallback(self: *EndedEvent) actions.Caller.Done {
+        return .{ .ctx = self, .run = runDone };
+    }
+
     fn run(ctx: *anyopaque) void {
+        const self: *EndedEvent = @ptrCast(@alignCast(ctx));
+        self.event.set(self.io);
+    }
+
+    fn runDone(ctx: *anyopaque, _: actions.Caller.Outcome) void {
         const self: *EndedEvent = @ptrCast(@alignCast(ctx));
         self.event.set(self.io);
     }
@@ -11502,7 +11637,7 @@ test "the function of an action runs until it is stopped" {
         );
         var ended: EndedEvent = .{ .io = io };
         const caller = t.host.caller();
-        try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "spin").?, "", null, "", ended.callback());
+        try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "spin").?, "", null, "", ended.doneCallback());
         try waitForFile(&t, "started");
         caller.stop(caller.ctx);
         try ended.event.wait(io);
@@ -11544,7 +11679,7 @@ test "the function of an action gets the context of the agent that runs it" {
         );
         var ended: EndedEvent = .{ .io = io };
         const caller = t.host.caller();
-        try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "who").?, "", null, "s/2", ended.callback());
+        try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "who").?, "", null, "s/2", ended.doneCallback());
         try ended.event.wait(io);
         try t.host.vm.run(
             \\assert(seen.id == "s/2", tostring(seen.id))
@@ -11564,7 +11699,7 @@ test "the host stops the functions of actions that run when it ends" {
         try t.loadClean("jig.action { name = 'spin', label = 'Spin', execute = function() while true do end end }");
         var ended: EndedEvent = .{ .io = io };
         const caller = t.host.caller();
-        try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "spin").?, "", null, "", ended.callback());
+        try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "spin").?, "", null, "", ended.doneCallback());
         t.deinit();
         try testing.expect(ended.event.isSet());
     }

@@ -2,12 +2,28 @@
   import { onMount } from "svelte";
   import { wrapArtifactDocument, wrapStandaloneTabDocument } from "../render.ts";
 
-  let { html, kind, caption = "", heading = "", fill = false }: {
+  let {
+    html,
+    kind,
+    caption = "",
+    heading = "",
+    fill = false,
+    data,
+    hasData = false,
+    dataVersion = 0,
+    allowedActions = [],
+    onAction,
+  }: {
     html: string;
     kind: "html" | "svg";
     caption?: string;
     heading?: string;
     fill?: boolean;
+    data?: unknown;
+    hasData?: boolean;
+    dataVersion?: number;
+    allowedActions?: readonly string[];
+    onAction?: (name: string, args: unknown) => Promise<unknown>;
   } = $props();
 
   const THEME_KEYS = [
@@ -20,6 +36,8 @@
   let iframe = $state<HTMLIFrameElement | null>(null);
   let measured = $state(160);
   let expanded = $state(false);
+  let frameLoaded = false;
+  let loadGen = 0;
 
   function readThemeVars(): Record<string, string> {
     if (typeof document === "undefined" || !document.body) return {};
@@ -42,6 +60,29 @@
     iframe?.contentWindow?.postMessage({ type: "jig-artifact-theme", nonce, vars: readThemeVars() }, "*");
   }
 
+  function postData() {
+    if (!hasData || !iframe?.contentWindow) return;
+    iframe.contentWindow.postMessage({ type: "jig-surface-update", nonce, data: $state.snapshot(data) }, "*");
+  }
+
+  function onLoad() {
+    frameLoaded = true;
+    postTheme();
+    postData();
+  }
+
+  $effect(() => {
+    void srcdoc;
+    frameLoaded = false;
+    loadGen += 1;
+  });
+
+  $effect(() => {
+    void dataVersion;
+    void data;
+    if (frameLoaded && hasData) postData();
+  });
+
   function openInTab() {
     const tabDoc = wrapStandaloneTabDocument(html, kind, readThemeVars(), heading || caption || "Artifact");
     const blob = new Blob([tabDoc], { type: "text/html;charset=utf-8" });
@@ -53,10 +94,35 @@
   onMount(() => {
     const onMessage = (event: MessageEvent) => {
       if (!iframe || event.source !== iframe.contentWindow) return;
-      const data = event.data as { type?: string; nonce?: string; height?: number } | null;
-      if (!data || data.nonce !== nonce || data.type !== "jig-artifact-height") return;
-      if (typeof data.height === "number" && Number.isFinite(data.height) && data.height > 0) {
-        measured = Math.ceil(data.height);
+      const msg = event.data as Record<string, unknown> | null;
+      if (!msg || typeof msg !== "object" || msg.nonce !== nonce) return;
+      if (msg.type === "jig-artifact-height") {
+        const height = msg.height;
+        if (typeof height === "number" && Number.isFinite(height) && height > 0) {
+          measured = Math.ceil(height);
+        }
+        return;
+      }
+      if (msg.type === "jig-action") {
+        const id = msg.id;
+        const name = msg.name;
+        const args = msg.args;
+        const target = iframe.contentWindow;
+        const gen = loadGen;
+        const postResult = (payload: { ok: true; result: unknown } | { ok: false; error: string }) => {
+          if (gen !== loadGen || iframe?.contentWindow !== target) return;
+          target?.postMessage({ type: "jig-action-result", nonce, id, ...payload }, "*");
+        };
+        if (typeof name !== "string" || !name || !allowedActions.includes(name) || !onAction) {
+          postResult({ ok: false, error: "action not allowed" });
+          return;
+        }
+        Promise.resolve()
+          .then(() => onAction(name, args))
+          .then(
+            (result) => postResult({ ok: true, result }),
+            (err) => postResult({ ok: false, error: err instanceof Error ? err.message : String(err) }),
+          );
       }
     };
     window.addEventListener("message", onMessage);
@@ -92,7 +158,7 @@
     class="artifact-frame"
     sandbox="allow-scripts"
     {srcdoc}
-    onload={postTheme}
+    onload={onLoad}
     title={heading || caption || "Artifact"}
     style:height={fill ? undefined : `${frameHeight}px`}
   ></iframe>

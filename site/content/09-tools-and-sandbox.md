@@ -9,7 +9,7 @@ jig includes the following built-in tools (with agent and job tools implemented 
 | `edit` | Apply exact text replacements atomically. |
 | `bash` | Run a command with `bash -c` while streaming output. |
 | `cd` | Change the calling agent's working directory. |
-| `display` | Show a file or inline visual (image, SVG, HTML, Markdown, or text) to the user in the transcript without sending it back to the model. |
+| `display` | Show a file or inline visual (image, SVG, HTML, Markdown, or text) inline or on a named `surface` (with optional JSON `data` and `actions` allowlist) without sending it back to the model. |
 | `skill` | Load a skill's instructions by name from the active skill directories. |
 | `lua` | Execute Lua in a fresh sandboxed VM with access to other tools (`jig.tools`, `jig.parallel`). |
 | `agent/spawn`, `agent/message`, `agent/interrupt` | Start and steer child agents (section 5). |

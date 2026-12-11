@@ -1,4 +1,4 @@
-import type { Block, File, FileHighlight } from "./protocol.ts";
+import type { Block, File, FileHighlight, Part } from "./protocol.ts";
 
 const LANGUAGE_ALIASES: Record<string, string> = {
   sh: "bash", shell: "bash", zsh: "bash", bash: "bash",
@@ -338,6 +338,72 @@ export function bundleView(bundle: Record<string, unknown>, interactive = false,
   return null;
 }
 
+export interface SurfacePart {
+  title: string;
+  markdown: string | null;
+  view: BundleView | null;
+}
+
+export interface ExtractedSurface {
+  parts: SurfacePart[];
+  hasData: boolean;
+  data: unknown;
+}
+
+function isJsonDataPart(part: Part): boolean {
+  if (part.file) return false;
+  const bundle = part.bundle ?? {};
+  if (!Object.prototype.hasOwnProperty.call(bundle, "application/json")) return false;
+  return (
+    typeof bundle["text/html"] !== "string" &&
+    typeof bundle["image/svg+xml"] !== "string" &&
+    typeof bundle["text/markdown"] !== "string" &&
+    bundle["text/x-diff"] == null &&
+    bundle["application/vnd.jig.segments+json"] == null
+  );
+}
+
+/**
+ * Splits a surface's parts into renderable entries and, when an HTML or SVG
+ * frame is present, extracts any attached `application/json` data part so it
+ * can be delivered to the frame via `postMessage` instead of rendered as text.
+ */
+export function extractSurfaceParts(rawParts: readonly Part[]): ExtractedSurface {
+  const hasFrame = rawParts.some((part) => {
+    const bundle = part.bundle ?? {};
+    return typeof bundle["text/html"] === "string" || typeof bundle["image/svg+xml"] === "string";
+  });
+  let hasData = false;
+  let data: unknown = undefined;
+  const parts: SurfacePart[] = [];
+  for (const part of rawParts) {
+    const bundle = part.bundle ?? {};
+    if (hasFrame && isJsonDataPart(part)) {
+      const raw = bundle["application/json"];
+      if (typeof raw === "string") {
+        try {
+          data = JSON.parse(raw);
+          hasData = true;
+        } catch {
+          hasData = false;
+          data = undefined;
+        }
+      } else {
+        data = raw;
+        hasData = true;
+      }
+      continue;
+    }
+    const markdown = !part.file && typeof bundle["text/markdown"] === "string" ? bundle["text/markdown"] : null;
+    const view = markdown == null ? bundleView(bundle, true, part.file) : null;
+    const title = part.title ?? "";
+    if (markdown != null || view != null || title) {
+      parts.push({ title, markdown, view });
+    }
+  }
+  return { parts, hasData, data };
+}
+
 function escapeAttr(value: string): string {
   return value
     .replace(/&/g, "&amp;")
@@ -352,7 +418,7 @@ function insertBeforeLastTag(html: string, closingTag: string, snippet: string):
   return `${html.slice(0, idx)}${snippet}${html.slice(idx)}`;
 }
 
-/** Wraps an HTML or SVG artifact with theme CSS variables and optional ResizeObserver height reporting. */
+/** Wraps an HTML or SVG artifact with theme CSS variables and optional bridge scripts. */
 export function wrapArtifactDocument(
   content: string,
   kind: "html" | "svg",
@@ -370,19 +436,32 @@ export function wrapArtifactDocument(
     (kind === "svg" ? `body{padding:8px;box-sizing:border-box;}svg{display:block;margin:0 auto;max-width:100%;height:auto;}` : "") +
     `</style>`;
   const safeNonce = JSON.stringify(nonce).replace(/</g, "\\u003c");
-  const bridge = includeBridge
+  const headBridge = includeBridge
+    ? `<script>(function(){var N=${safeNonce};var hasData=false,currentData=undefined,listeners=[],nextId=0,pending={};` +
+      `var api={data:undefined,onUpdate:function(fn){if(typeof fn!=="function")return function(){};listeners.push(fn);` +
+      `if(hasData){try{fn(currentData);}catch(_){}}return function(){var i=listeners.indexOf(fn);if(i>=0)listeners.splice(i,1);};},` +
+      `action:function(name,args){return new Promise(function(resolve,reject){var id=++nextId;pending[id]={resolve:resolve,reject:reject};` +
+      `try{parent.postMessage({type:"jig-action",nonce:N,id:id,name:name,args:args},"*");}catch(err){delete pending[id];reject(err);}});}};` +
+      `window.jig=api;` +
+      `window.addEventListener("message",function(e){var d=e.data;if(!d||d.nonce!==N)return;` +
+      `if(d.type==="jig-artifact-theme"){var r=document.documentElement;if(!r)return;for(var k in d.vars){` +
+      `if(k==="color-scheme")r.style.colorScheme=d.vars[k];else r.style.setProperty(k,d.vars[k]);}}` +
+      `else if(d.type==="jig-surface-update"){hasData=true;currentData=d.data;api.data=currentData;` +
+      `var snap=listeners.slice();for(var i=0;i<snap.length;i++){try{snap[i](currentData);}catch(_){}}}` +
+      `else if(d.type==="jig-action-result"){var p=pending[d.id];if(!p)return;delete pending[d.id];` +
+      `if(d.ok)p.resolve(d.result);else p.reject(new Error(d.error||"action failed"));}});})();<` + `/script>`
+    : "";
+  const heightBridge = includeBridge
     ? `<script>(function(){var N=${safeNonce};function send(){var b=document.body;` +
       `var h=b?Math.ceil(Math.max(b.scrollHeight,b.getBoundingClientRect().height)):0;` +
       `parent.postMessage({type:"jig-artifact-height",nonce:N,height:h},"*");}` +
-      `window.addEventListener("message",function(e){if(!e.data||e.data.nonce!==N||e.data.type!=="jig-artifact-theme")return;` +
-      `var r=document.documentElement;if(!r)return;for(var k in e.data.vars){` +
-      `if(k==="color-scheme")r.style.colorScheme=e.data.vars[k];else r.style.setProperty(k,e.data.vars[k]);}});` +
       `window.addEventListener("load",send);` +
       `if(typeof ResizeObserver!=="undefined"&&document.body){var ro=new ResizeObserver(send);ro.observe(document.body);}` +
       `send();})();<` + `/script>`
     : "";
+  const headInject = `${baseStyle}${headBridge}`;
   if (kind === "svg") {
-    return `<!doctype html><html><head><meta charset="utf-8">${baseStyle}</head><body>${content}${bridge}</body></html>`;
+    return `<!doctype html><html><head><meta charset="utf-8">${headInject}</head><body>${content}${heightBridge}</body></html>`;
   }
   const fullDoc = /^\s*(?:<!doctype\b[^>]*>\s*)?<html[\s>]/i.test(content);
   if (fullDoc) {
@@ -390,14 +469,14 @@ export function wrapArtifactDocument(
     const headMatch = /^\s*(?:<!doctype\b[^>]*>\s*)?<html\b[^>]*>\s*<head\b[^>]*>/i.exec(doc);
     if (headMatch) {
       const insertAt = headMatch[0].length;
-      doc = `${doc.slice(0, insertAt)}${baseStyle}${doc.slice(insertAt)}`;
+      doc = `${doc.slice(0, insertAt)}${headInject}${doc.slice(insertAt)}`;
     } else {
-      doc = doc.replace(/^(\s*(?:<!doctype\b[^>]*>\s*)?<html\b[^>]*>)/i, (match) => `${match}<head>${baseStyle}</head>`);
+      doc = doc.replace(/^(\s*(?:<!doctype\b[^>]*>\s*)?<html\b[^>]*>)/i, (match) => `${match}<head>${headInject}</head>`);
     }
-    if (!bridge) return doc;
-    return insertBeforeLastTag(doc, "</body>", bridge) ?? insertBeforeLastTag(doc, "</html>", bridge) ?? `${doc}${bridge}`;
+    if (!heightBridge) return doc;
+    return insertBeforeLastTag(doc, "</body>", heightBridge) ?? insertBeforeLastTag(doc, "</html>", heightBridge) ?? `${doc}${heightBridge}`;
   }
-  return `<!doctype html><html><head><meta charset="utf-8">${baseStyle}</head><body>${content}${bridge}</body></html>`;
+  return `<!doctype html><html><head><meta charset="utf-8">${headInject}</head><body>${content}${heightBridge}</body></html>`;
 }
 
 /** Wraps an artifact in a static host page with a full-viewport sandboxed iframe for opening in a tab. */

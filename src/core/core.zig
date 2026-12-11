@@ -312,7 +312,7 @@ pub const Core = struct {
         /// The loop ends once its work ended.
         end,
         /// The function of an action ended.
-        action_ended,
+        action_ended: ActionEnded,
         /// The agent with this id changed its working directory. The loop owns the id.
         moved: []const u8,
         /// A worker with nothing to hand back ended.
@@ -332,6 +332,23 @@ pub const Core = struct {
         marked: u32,
         /// A job settled without a wake event (for example on OOM); refresh states.
         jobs_changed,
+    };
+
+    pub const ActionOutcome = union(enum) {
+        ok: []const u8,
+        err: []const u8,
+
+        pub fn deinit(self: ActionOutcome, gpa: std.mem.Allocator) void {
+            switch (self) {
+                .ok => |text| if (text.len > 0) gpa.free(text),
+                .err => |text| if (text.len > 0) gpa.free(text),
+            }
+        }
+    };
+
+    pub const ActionEnded = struct {
+        reply: ?Loop.Reply = null,
+        outcome: ActionOutcome = .{ .ok = "" },
     };
 
     pub const AgentsSnapshot = struct {
@@ -1976,7 +1993,8 @@ pub const Core = struct {
                 spawned.answered.set(self.io);
             },
             .dialog_close, .catalog, .models => {},
-            .action_ended, .delivered, .stale, .marked, .worked => {},
+            .action_ended => |ended| ended.outcome.deinit(self.gpa),
+            .delivered, .stale, .marked, .worked => {},
             .moved => |id| self.gpa.free(id),
             .disconnected => |closed| closed.forgotten.set(self.io),
             .inspect => |seen| seen.done.set(self.io),
@@ -2090,11 +2108,14 @@ pub const Core = struct {
             errdefer if (agent.len > 0) gpa.free(agent);
             const title: []const u8 = if (item.title.len > 0) try gpa.dupe(u8, item.title) else "";
             errdefer if (title.len > 0) gpa.free(title);
+            const surface_actions = try owned_mem.dupe(gpa, item.actions);
+            errdefer owned_mem.deinit(gpa, surface_actions);
             try out.append(gpa, .{
                 .id = id,
                 .agent = agent,
                 .title = title,
                 .parts = hydrated,
+                .actions = surface_actions,
                 .version = item.version,
                 .updated_ms = item.updated_ms,
             });
@@ -2438,13 +2459,46 @@ pub const Core = struct {
         _ = self.confirms.complete(self.io, reply.id, index);
     }
 
-    pub fn endedAction(self: *Core) dialogs.Ended {
-        return .{ .ctx = self, .run = postActionEnded };
+    const PendingActionReply = struct {
+        core: *Core,
+        reply: Loop.Reply,
+
+        fn finish(ctx: *anyopaque, outcome: actions.Caller.Outcome) void {
+            const self: *PendingActionReply = @ptrCast(@alignCast(ctx));
+            const core = self.core;
+            const reply = self.reply;
+            core.gpa.destroy(self);
+            const owned_outcome: ActionOutcome = switch (outcome) {
+                .ok => |json| if (json.len > 0)
+                    if (core.gpa.dupe(u8, json)) |copy| .{ .ok = copy } else |_| .{ .err = "" }
+                else
+                    .{ .ok = "" },
+                .err => |msg| .{ .err = if (msg.len > 0) core.gpa.dupe(u8, msg) catch "" else "" },
+            };
+            core.events.putUncancelable(core.io, .{ .action_ended = .{
+                .reply = reply,
+                .outcome = owned_outcome,
+            } }) catch unreachable;
+        }
+    };
+
+    pub fn actionDone(self: *Core, reply: ?Loop.Reply) std.mem.Allocator.Error!actions.Caller.Done {
+        const target = reply orelse return .{ .ctx = self, .run = postActionEnded };
+        const pending = try self.gpa.create(PendingActionReply);
+        pending.* = .{ .core = self, .reply = target };
+        return .{ .ctx = pending, .run = PendingActionReply.finish };
     }
 
-    fn postActionEnded(ctx: *anyopaque) void {
+    pub fn cancelActionDone(self: *Core, done: actions.Caller.Done) void {
+        if (done.run == PendingActionReply.finish) {
+            const pending: *PendingActionReply = @ptrCast(@alignCast(done.ctx));
+            self.gpa.destroy(pending);
+        }
+    }
+
+    fn postActionEnded(ctx: *anyopaque, _: actions.Caller.Outcome) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
-        self.events.putUncancelable(self.io, .action_ended) catch unreachable;
+        self.events.putUncancelable(self.io, .{ .action_ended = .{} }) catch unreachable;
     }
 
     pub fn endedDelivery(self: *Core) dialogs.Ended {
@@ -4588,6 +4642,7 @@ const Answered = enum {
     busy,
     restart_failed,
     unknown_action,
+    action_failed,
     unsupported,
     unreadable,
     invalid,
@@ -4826,7 +4881,7 @@ const Harness = struct {
         self.log.collect();
         const answered = self.log.count(.response);
         const id = self.next_id;
-        try self.sendFrom(self.log.sink(), method);
+        try self.sendFrom(self.log.deliveries(), method);
         try self.log.waitFor(.response, answered + 1);
         var index = self.log.events.items.len;
         while (index > 0) {
@@ -12168,10 +12223,10 @@ test "run_action invokes core and custom extension actions by name" {
                 args_json: []const u8,
                 _: ?u32,
                 _: []const u8,
-                ended: actions.Ended,
+                done: actions.Caller.Done,
             ) error{OutOfMemory}!void {
                 const self: *Self = @ptrCast(@alignCast(ctx));
-                defer ended.call();
+                defer done.call(.{ .ok = "" });
                 try self.called.print(testing.allocator, "{d}:{s};", .{ function, args_json });
             }
 
@@ -12260,10 +12315,10 @@ test "ui-scoped extension actions filter per attached UI and reject mismatched r
                 args_json: []const u8,
                 _: ?u32,
                 _: []const u8,
-                ended: actions.Ended,
+                done: actions.Caller.Done,
             ) error{OutOfMemory}!void {
                 const self: *Self = @ptrCast(@alignCast(ctx));
-                defer ended.call();
+                defer done.call(.{ .ok = "" });
                 try self.called.print(testing.allocator, "{d}:{s};", .{ function, args_json });
             }
 
@@ -19778,7 +19833,7 @@ const Holding = struct {
     entered: std.Io.Event = .unset,
     stopped: std.Io.Event = .unset,
     mutex: std.Io.Mutex = .init,
-    ended: ?actions.Ended = null,
+    ended: ?actions.Caller.Done = null,
 
     fn caller(self: *Holding) actions.Caller {
         return .{ .ctx = self, .call = call, .stop = stop, .lookup = lookup };
@@ -19794,13 +19849,13 @@ const Holding = struct {
         _: []const u8,
         _: ?u32,
         _: []const u8,
-        ended: actions.Ended,
+        done: actions.Caller.Done,
     ) error{OutOfMemory}!void {
         const self: *Holding = @ptrCast(@alignCast(ctx));
         {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            self.ended = ended;
+            self.ended = done;
         }
         self.entered.set(self.io);
     }
@@ -19813,14 +19868,14 @@ const Holding = struct {
 
     /// Ends the function that runs, if one runs.
     fn finish(self: *Holding) void {
-        const ended = ended: {
+        const done = done: {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            const ended = self.ended orelse return;
+            const done = self.ended orelse return;
             self.ended = null;
-            break :ended ended;
+            break :done done;
         };
-        ended.call();
+        done.call(.{ .ok = "" });
     }
 };
 
@@ -19828,7 +19883,7 @@ const within: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock 
 
 /// Runs the action `hold` and waits until its function runs.
 fn hold(harness: *Harness, holding: *Holding) !void {
-    try testing.expectEqual(.ok, try harness.roundTrip(try runAction("hold", "")));
+    try harness.send(try runAction("hold", ""));
     try holding.entered.waitTimeout(harness.io, within);
 }
 
@@ -19848,10 +19903,10 @@ const Late = struct {
         args_json: []const u8,
         peer: ?u32,
         _: []const u8,
-        ended: actions.Ended,
+        done: actions.Caller.Done,
     ) error{OutOfMemory}!void {
         const self: *Late = @ptrCast(@alignCast(ctx));
-        try Holding.call(&self.holding, function, args_json, peer, "", ended);
+        try Holding.call(&self.holding, function, args_json, peer, "", done);
     }
 
     fn stop(ctx: *anyopaque) void {
@@ -23184,6 +23239,212 @@ test "display with surface broadcasts surface_update, snapshots on attach, and r
     try testing.expectEqual(@as(u64, 2), surf.version);
     try testing.expectEqualStrings("Notes", surf.title);
     try testing.expectEqualStrings("# Updated", surf.parts[0].bundle.get(tools.content.mime_markdown).?.text);
+}
+
+test "surface display with data and actions persists, negotiates json, and enforces allowlist" {
+    const io = testing.io;
+    var tmp = try helpers.TempDir.init(io);
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    const ResultCaller = struct {
+        const Self = @This();
+        calls: usize = 0,
+
+        fn caller(self: *Self) actions.Caller {
+            return .{ .ctx = self, .call = call, .stop = stop, .lookup = lookup };
+        }
+
+        fn call(
+            ctx: *anyopaque,
+            function: i32,
+            args_json: []const u8,
+            _: ?u32,
+            _: []const u8,
+            done: actions.Caller.Done,
+        ) error{OutOfMemory}!void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (function == 1) {
+                done.call(.{ .ok = if (args_json.len > 0) args_json else "{\"ok\":true}" });
+            } else {
+                done.call(.{ .err = "boom" });
+            }
+        }
+
+        fn stop(_: *anyopaque) void {}
+
+        fn lookup(_: *anyopaque, name: []const u8) ?i32 {
+            if (std.mem.eql(u8, name, "dash.refresh")) return 1;
+            if (std.mem.eql(u8, name, "dash.fail")) return 2;
+            if (std.mem.eql(u8, name, "dash.secret")) return 1;
+            return null;
+        }
+    };
+
+    {
+        const journal = try testing.allocator.create(Journal);
+        try journal.create(io, tmp.dir, session_id, root);
+
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        var builder: Registry.Builder = try .init(arena_state.allocator());
+        const reg = builder.registry();
+
+        const call1: ToolCall = .{
+            .id = "c-live-1",
+            .name = "display",
+            .args_json = "{\"surface\":\"dash\",\"title\":\"Dashboard\",\"mime\":\"text/html\"," ++
+                "\"content\":\"<div id='app'></div>\",\"data\":{\"count\":1}," ++
+                "\"actions\":[\"dash.refresh\",\"dash.fail\"]}",
+        };
+        const call2: ToolCall = .{
+            .id = "c-live-2",
+            .name = "display",
+            .args_json = "{\"surface\":\"dash\",\"title\":\"Dashboard\",\"mime\":\"text/html\"," ++
+                "\"content\":\"<div id='app'></div>\",\"data\":{\"count\":2,\"items\":[\"x\"]}," ++
+                "\"actions\":[\"dash.refresh\",\"dash.fail\"]}",
+        };
+
+        var custom: ResultCaller = .{};
+        var options = testOptions(&.{});
+        options.cwd = root;
+        options.journal = journal;
+        options.session_dir = tmp.dir;
+        options.registry = &reg;
+        options.caller = custom.caller();
+
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .calls = &.{call1} },
+            .{ .calls = &.{call2} },
+            .{ .text = &.{"done"} },
+        }, options);
+        defer harness.deinit();
+
+        var web_log: EventLog = .{ .io = io, .skip = helpers.isState };
+        defer web_log.deinit();
+        const web_link = try harness.core.connect(web_log.deliveries(), null);
+        defer web_link.close();
+        const web_accept = try testing.allocator.alloc([]const u8, 2);
+        web_accept[0] = try testing.allocator.dupe(u8, tools.content.mime_html);
+        web_accept[1] = try testing.allocator.dupe(u8, "application/json");
+        try testing.expect(web_link.requests().send(.{
+            .id = 0,
+            .method = .{ .attach = .{ .accept = web_accept } },
+        }));
+        try web_log.waitFor(.response, 1);
+
+        var plain_log: EventLog = .{ .io = io, .skip = helpers.isState };
+        defer plain_log.deinit();
+        const plain_link = try harness.core.connect(plain_log.deliveries(), null);
+        defer plain_link.close();
+        try testing.expect(plain_link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+        try plain_log.waitFor(.response, 1);
+
+        try harness.run("open dashboard");
+        try web_log.waitFor(.surface_update, 2);
+        try plain_log.waitFor(.surface_update, 2);
+        web_log.collect();
+        plain_log.collect();
+
+        var seen: usize = 0;
+        for (web_log.events.items) |ev| {
+            if (ev != .surface_update) continue;
+            seen += 1;
+            const s = ev.surface_update;
+            try testing.expectEqual(@as(usize, 2), s.parts.len);
+            const html_val = s.parts[0].bundle.get(tools.content.mime_html).?.text;
+            try testing.expectEqualStrings("<div id='app'></div>", html_val);
+            try testing.expectEqual(@as(usize, 2), s.actions.len);
+            try testing.expectEqualStrings("dash.refresh", s.actions[0]);
+            if (seen == 1) {
+                try testing.expectEqualStrings("{\"count\":1}", s.parts[1].bundle.get("application/json").?.text);
+            } else {
+                try testing.expectEqualStrings(
+                    "{\"count\":2,\"items\":[\"x\"]}",
+                    s.parts[1].bundle.get("application/json").?.text,
+                );
+            }
+        }
+        try testing.expectEqual(@as(usize, 2), seen);
+
+        var plain_seen: usize = 0;
+        for (plain_log.events.items) |ev| {
+            if (ev != .surface_update) continue;
+            plain_seen += 1;
+            const s = ev.surface_update;
+            try testing.expectEqual(@as(usize, 2), s.parts.len);
+            try testing.expect(s.parts[1].bundle.get("application/json") == null);
+            try testing.expect(s.parts[1].bundle.plain() != null);
+        }
+        try testing.expectEqual(@as(usize, 2), plain_seen);
+
+        const ok_resp = try harness.call(.{ .run_action = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .name = try testing.allocator.dupe(u8, "dash.refresh"),
+            .surface = try testing.allocator.dupe(u8, "dash"),
+            .args = .{ .text = try testing.allocator.dupe(u8, "{\"k\":7}") },
+        } });
+        try testing.expectEqualStrings("{\"k\":7}", ok_resp.outcome.result.run_action.text);
+
+        const fail_resp = try harness.call(.{ .run_action = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .name = try testing.allocator.dupe(u8, "dash.fail"),
+            .surface = try testing.allocator.dupe(u8, "dash"),
+        } });
+        try testing.expectEqual(.action_failed, fail_resp.outcome.err.code);
+        try testing.expectEqualStrings("boom", fail_resp.outcome.err.message);
+
+        const denied = try harness.roundTrip(.{ .run_action = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .name = try testing.allocator.dupe(u8, "dash.secret"),
+            .surface = try testing.allocator.dupe(u8, "dash"),
+        } });
+        try testing.expectEqual(.unknown_action, denied);
+        try testing.expectEqual(@as(usize, 2), custom.calls);
+    }
+
+    var reopened: Journal = undefined;
+    const loaded = try reopened.open(testing.allocator, io, tmp.dir, session_id, null);
+    defer loaded.deinit(testing.allocator);
+    defer reopened.close();
+    try testing.expectEqual(@as(usize, 1), loaded.surfaces.len);
+    try testing.expectEqual(@as(usize, 2), loaded.surfaces[0].actions.len);
+    try testing.expectEqualStrings("dash.refresh", loaded.surfaces[0].actions[0]);
+
+    var options2 = testOptions(&.{});
+    options2.cwd = root;
+    options2.session_dir = tmp.dir;
+    options2.initial_surfaces = loaded.surfaces;
+
+    var harness2: Harness = undefined;
+    try harness2.initOptions(io, &.{}, options2);
+    defer harness2.deinit();
+
+    var restored: EventLog = .{ .io = io, .skip = helpers.isState };
+    defer restored.deinit();
+    const rlink = try harness2.core.connect(restored.deliveries(), null);
+    defer rlink.close();
+    const raccept = try testing.allocator.alloc([]const u8, 2);
+    raccept[0] = try testing.allocator.dupe(u8, tools.content.mime_html);
+    raccept[1] = try testing.allocator.dupe(u8, "application/json");
+    try testing.expect(rlink.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = raccept } } }));
+    try restored.waitFor(.response, 1);
+    restored.collect();
+    const snap = restored.events.items[0].response.outcome.result.attach.snapshot.surfaces[0];
+    try testing.expectEqualStrings("dash", snap.id);
+    try testing.expectEqual(@as(u64, 2), snap.version);
+    try testing.expectEqual(@as(usize, 2), snap.parts.len);
+    try testing.expectEqualStrings("<div id='app'></div>", snap.parts[0].bundle.get(tools.content.mime_html).?.text);
+    try testing.expectEqualStrings(
+        "{\"count\":2,\"items\":[\"x\"]}",
+        snap.parts[1].bundle.get("application/json").?.text,
+    );
+    try testing.expectEqual(@as(usize, 2), snap.actions.len);
+    try testing.expectEqualStrings("dash.refresh", snap.actions[0]);
+    try testing.expectEqualStrings("dash.fail", snap.actions[1]);
 }
 
 test "concurrent jig.parallel display calls record cleanly without races" {

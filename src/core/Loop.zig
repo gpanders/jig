@@ -1296,7 +1296,7 @@ pub const Node = struct {
         const gpa = self.loop.core.gpa;
         for (self.pending_displays.items) |disp| {
             if (disp.surface) |surf| {
-                session.recordSurface(surf.id, surf.agent, surf.title, disp.parts, disp.time);
+                session.recordSurface(surf.id, surf.agent, surf.title, disp.parts, surf.actions, disp.time);
             } else {
                 session.recordDisplay(disp.parts, disp.time);
             }
@@ -1437,6 +1437,7 @@ const PendingDisplay = struct {
         id: []const u8,
         agent: []const u8,
         title: []const u8,
+        actions: []const []const u8 = &.{},
     };
 
     fn deinit(self: PendingDisplay, gpa: Allocator) void {
@@ -1445,6 +1446,7 @@ const PendingDisplay = struct {
             gpa.free(surf.id);
             if (surf.agent.len > 0) gpa.free(surf.agent);
             if (surf.title.len > 0) gpa.free(surf.title);
+            deep.deinit(gpa, surf.actions);
         }
     }
 };
@@ -1704,8 +1706,19 @@ pub fn main(core: *Core, root: *Session) void {
                 self.ending = true;
                 self.stop();
             },
-            .action_ended => {
+            .action_ended => |ended| {
                 self.functions -= 1;
+                if (ended.reply) |reply| {
+                    switch (ended.outcome) {
+                        .ok => |json| self.answer(reply, .{ .run_action = .{ .text = json } }),
+                        .err => |msg| {
+                            defer if (msg.len > 0) core.gpa.free(msg);
+                            self.failMessage(reply, .action_failed, msg);
+                        },
+                    }
+                } else {
+                    ended.outcome.deinit(core.gpa);
+                }
                 self.publish();
             },
             .delivered => self.deliveries -= 1,
@@ -1825,7 +1838,7 @@ pub fn main(core: *Core, root: *Session) void {
                 defer core.gpa.free(asked.name);
                 defer core.gpa.free(asked.call_id);
                 const target = self.agentWith(asked.agent) orelse continue;
-                _ = self.runNamedAction(target, .core, asked.name, asked.call_id, "");
+                _ = self.runNamedAction(target, .core, asked.name, asked.call_id, "", null);
             },
             .ui_action => |req| {
                 defer core.gpa.free(req.targets);
@@ -2312,7 +2325,14 @@ fn applySurfaceUpdate(self: *Loop, jparts: []const Journal.Display.Part, incomin
     const root = self.rootAgent();
     switch (root.session.state) {
         .owned => |session| {
-            session.recordSurface(owned_surf.id, owned_surf.agent, owned_surf.title, jparts, owned_surf.updated_ms);
+            session.recordSurface(
+                owned_surf.id,
+                owned_surf.agent,
+                owned_surf.title,
+                jparts,
+                owned_surf.actions,
+                owned_surf.updated_ms,
+            );
             Journal.freeDisplayParts(gpa, jparts);
         },
         .borrowed => {
@@ -2326,6 +2346,7 @@ fn applySurfaceUpdate(self: *Loop, jparts: []const Journal.Display.Part, incomin
                     gpa.free(meta.id);
                     if (meta.agent.len > 0) gpa.free(meta.agent);
                     if (meta.title.len > 0) gpa.free(meta.title);
+                    deep.deinit(gpa, meta.actions);
                 };
             } else |_| {
                 Journal.freeDisplayParts(gpa, jparts);
@@ -2360,7 +2381,20 @@ fn dupeSurfaceMeta(gpa: Allocator, surf: protocol.Surface) Allocator.Error!Pendi
     const agent: []const u8 = if (surf.agent.len > 0) try gpa.dupe(u8, surf.agent) else "";
     errdefer if (agent.len > 0) gpa.free(agent);
     const title: []const u8 = if (surf.title.len > 0) try gpa.dupe(u8, surf.title) else "";
-    return .{ .id = id, .agent = agent, .title = title };
+    errdefer if (title.len > 0) gpa.free(title);
+    const surf_actions = try deep.dupe(gpa, surf.actions);
+    return .{ .id = id, .agent = agent, .title = title, .actions = surf_actions };
+}
+
+fn surfaceAllowsAction(self: *const Loop, surface_id: []const u8, name: []const u8) bool {
+    for (self.surfaces.items) |surf| {
+        if (!std.mem.eql(u8, surf.id, surface_id)) continue;
+        for (surf.actions) |allowed| {
+            if (std.mem.eql(u8, allowed, name)) return true;
+        }
+        return false;
+    }
+    return false;
 }
 
 fn sendSurfaces(self: *Loop) void {
@@ -2979,7 +3013,7 @@ fn steer(self: *Loop, agent: *Node) bool {
     return true;
 }
 
-const ActionRun = enum { ran, unknown, busy };
+const ActionRun = enum { ran, pending, unknown, busy };
 
 const ActionCaller = union(enum) {
     core,
@@ -2996,6 +3030,7 @@ fn runNamedAction(
     name: []const u8,
     call_id: []const u8,
     args_json: []const u8,
+    reply: ?Reply,
 ) ActionRun {
     if (self.runAction(agent, from, name, call_id, args_json)) return .ran;
     switch (from) {
@@ -3012,10 +3047,14 @@ fn runNamedAction(
         .core => null,
         .client => |client| client.serial,
     };
-    caller.call(caller.ctx, function, args_json, peer, agent.id, core.endedAction()) catch return .busy;
+    const done = core.actionDone(reply) catch return .busy;
+    caller.call(caller.ctx, function, args_json, peer, agent.id, done) catch {
+        core.cancelActionDone(done);
+        return .busy;
+    };
     self.functions += 1;
     self.publish();
-    return .ran;
+    return .pending;
 }
 
 /// Sends the action `action_name` to the UI `serial`, or delivers an error
@@ -3221,8 +3260,12 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             defer self.core.gpa.free(action.agent);
             defer self.core.gpa.free(action.name);
             defer self.core.gpa.free(action.call_id);
+            defer self.core.gpa.free(action.surface);
             defer self.core.gpa.free(action.args.text);
             const agent = self.agentWith(action.agent) orelse return self.fail(reply, .unknown_agent);
+            if (action.surface.len > 0 and !self.surfaceAllowsAction(action.surface, action.name)) {
+                return self.fail(reply, .unknown_action);
+            }
             const ui_name = self.clients.uiName(reply.to.serial);
             switch (self.runNamedAction(
                 agent,
@@ -3230,8 +3273,10 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
                 action.name,
                 action.call_id,
                 action.args.text,
+                reply,
             )) {
-                .ran => self.answer(reply, .run_action),
+                .ran => self.answer(reply, .{ .run_action = .{} }),
+                .pending => {},
                 .busy => self.fail(reply, .busy),
                 .unknown => self.fail(reply, .unknown_action),
             }

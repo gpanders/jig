@@ -1630,7 +1630,9 @@ pub const Tui = struct {
                     .no_model => try self.notify("no model can be used yet"),
                     .busy => try self.notify(busy),
                     // The core sent a notice with the reason.
-                    .restart_failed => {},
+                    .restart_failed,
+                    .action_failed,
+                    => {},
                     .unreadable => try self.notify("the core sent an answer that this UI cannot read"),
                     .invalid => try self.notify("the core cannot read a request from this UI"),
                     // The action, the dialog, the run or the agent ended before the request reached the core.
@@ -1691,6 +1693,7 @@ pub const Tui = struct {
                         },
                     }
                 },
+                .run_action => |json| if (json.text.len > 0) self.gpa.free(json.text),
                 .detach,
                 .subscribe,
                 .send_event,
@@ -1700,7 +1703,6 @@ pub const Tui = struct {
                 .set_model,
                 .set_thinking,
                 .set_title,
-                .run_action,
                 .stop_job,
                 .dialog_reply,
                 .action_reply,
@@ -6578,7 +6580,12 @@ const Harness = struct {
         const sent = self.sent.requests.items[self.answered];
         self.answered += 1;
         const outcome: protocol.Response.Outcome = switch (reply) {
-            .ok => .{ .result = .done(sent.method) },
+            .ok => .{
+                .result = if (sent.method == .run_action)
+                    .{ .run_action = .{} }
+                else
+                    .done(sent.method),
+            },
             .attach => |attached| .{ .result = .{ .attach = attached } },
             .err => |code| .{ .err = .{ .code = code } },
         };

@@ -6,6 +6,8 @@ const schema = @import("schema.zig");
 
 const max_bytes = tools.content.max_image_bytes;
 const max_surface_id_bytes = 128;
+const max_surface_actions = 64;
+const max_action_name_bytes = 128;
 
 pub const definition = .{
     .name = "display",
@@ -15,13 +17,17 @@ pub const definition = .{
         \\working document, interactive HTML visualization, SVG diagram, or image).
         \\Pass `path` for a file on disk (optionally with `start_line`, `end_line`,
         \\and `annotations` for source code) or `content` with `mime` for inline
-        \\markup. Maximum payload size is {d} MB. Displayed content is shown only
-        \\to the user and does not enter model history.
+        \\markup. Named surfaces may also attach a JSON `data` payload (delivered
+        \\incrementally to interactive HTML/SVG views via `window.jig.onUpdate`
+        \\without reloading the iframe) and an explicit `actions` allowlist for
+        \\`window.jig.action`. Maximum payload size is {d} MB. Displayed content is
+        \\shown only to the user and does not enter model history.
     , .{max_bytes / (1024 * 1024)}),
     .prompt = &.{
         "Use display to show charts, diagrams, HTML visualizations, documents, code walkthroughs, or images.",
         "Omit surface for inline transcript display. Pass surface (e.g. \"walkthrough\") for a persistent side view.",
         "Pass path for files on disk (with optional start_line, end_line, and annotations) or content with mime.",
+        "For live HTML/SVG surfaces, pass a stable content shell with changing JSON data and optional actions.",
         "Displayed content is visible only to the user; use read when you need to inspect a file or image yourself.",
     },
     .background = .never,
@@ -47,6 +53,19 @@ const AnnotationsArg = schema.Array(Annotation, .{
     .description = "Highlighted line ranges and optional notes when displaying a text or source file from `path`.",
 });
 
+const DataArg = schema.Json(.{
+    .description = "Optional JSON data payload for incremental surface updates via `window.jig.onUpdate`.",
+});
+
+const ActionArg = schema.String(.{
+    .description = "Session action name allowed to be invoked from this surface.",
+    .min_length = 1,
+});
+
+const ActionsArg = schema.Array(ActionArg, .{
+    .description = "Optional allowlist of session actions callable from a surface via `window.jig.action`.",
+});
+
 pub const Annotation = struct {
     start_line: schema.Integer(.{ .description = "1-based starting line number.", .min = 1 }),
     end_line: ?schema.Integer(.{ .description = "Optional 1-based inclusive ending line number.", .min = 1 }) = null,
@@ -68,6 +87,8 @@ pub const Args = struct {
     mime: ?schema.String(.{
         .description = "MIME type (e.g. `text/html`, `image/svg+xml`, `text/markdown`). Required with `content`.",
     }) = null,
+    data: ?DataArg = null,
+    actions: ?ActionsArg = null,
     caption: ?schema.String(.{
         .description = "Short plain-text summary shown as fallback when a UI cannot render the rich format.",
     }) = null,
@@ -117,6 +138,8 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     if (has_slice_args and !has_path) {
         return fail("start_line, end_line, and annotations require path", ctx, arena, .{});
     }
+    const json_data = try parseJsonData(ctx, arena, surface, args.data);
+    const surface_actions = try parseActions(ctx, arena, surface, args.actions);
 
     const payload = if (has_path)
         try loadPathPayload(ctx, arena, args)
@@ -136,6 +159,8 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
         .title = title,
         .mime = payload.mime,
         .data = payload.data,
+        .json_data = json_data,
+        .actions = surface_actions,
         .caption = caption,
         .file = payload.file,
     }) catch |err| switch (err) {
@@ -173,6 +198,56 @@ fn parseSurfaceId(
         if (c < 0x20 or c == 0x7f) return fail("surface id must not contain control characters", ctx, arena, .{});
     }
     return trimmed;
+}
+
+fn parseJsonData(
+    ctx: tools.Context,
+    arena: std.mem.Allocator,
+    surface: ?[]const u8,
+    raw: ?DataArg,
+) !?[]const u8 {
+    const field = raw orelse return null;
+    if (surface == null) return fail("data requires surface", ctx, arena, .{});
+    if (field.text.len == 0) return null;
+    if (field.text.len > max_bytes) {
+        return fail("data exceeds the {d} MB display limit", ctx, arena, .{max_bytes / (1024 * 1024)});
+    }
+    if (!isValidTextPayload(field.text)) {
+        return fail("data must be valid UTF-8 without NUL bytes", ctx, arena, .{});
+    }
+    return field.text;
+}
+
+fn parseActions(
+    ctx: tools.Context,
+    arena: std.mem.Allocator,
+    surface: ?[]const u8,
+    raw: ?ActionsArg,
+) ![]const []const u8 {
+    const field = raw orelse return &.{};
+    if (surface == null) return fail("actions requires surface", ctx, arena, .{});
+    if (field.items.len == 0) return &.{};
+    if (field.items.len > max_surface_actions) {
+        return fail("actions exceeds maximum of {d} entries", ctx, arena, .{max_surface_actions});
+    }
+    var out: std.ArrayList([]const u8) = .empty;
+    for (field.items) |entry| {
+        const name = std.mem.trim(u8, entry.value, &std.ascii.whitespace);
+        if (name.len == 0) return fail("action name must not be empty", ctx, arena, .{});
+        if (name.len > max_action_name_bytes) {
+            return fail("action name exceeds {d} bytes", ctx, arena, .{max_action_name_bytes});
+        }
+        for (name) |c| {
+            if (c <= 0x20 or c == 0x7f) {
+                return fail("action name must not contain whitespace or control characters", ctx, arena, .{});
+            }
+        }
+        const dup = for (out.items) |existing| {
+            if (std.mem.eql(u8, existing, name)) break true;
+        } else false;
+        if (!dup) try out.append(arena, name);
+    }
+    return out.items;
 }
 
 fn loadPathPayload(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !ResolvedPayload {
@@ -505,6 +580,8 @@ const Recorder = struct {
     title: ?[]u8 = null,
     mime: ?[]u8 = null,
     data: ?[]u8 = null,
+    json_data: ?[]u8 = null,
+    actions: std.ArrayList([]u8) = .empty,
     caption: ?[]u8 = null,
     file: ?[]u8 = null,
     calls: usize = 0,
@@ -514,6 +591,9 @@ const Recorder = struct {
         if (self.title) |v| self.gpa.free(v);
         if (self.mime) |v| self.gpa.free(v);
         if (self.data) |v| self.gpa.free(v);
+        if (self.json_data) |v| self.gpa.free(v);
+        for (self.actions.items) |v| self.gpa.free(v);
+        self.actions.clearRetainingCapacity();
         if (self.caption) |v| self.gpa.free(v);
         if (self.file) |v| self.gpa.free(v);
         self.file = null;
@@ -521,11 +601,13 @@ const Recorder = struct {
         self.title = null;
         self.mime = null;
         self.data = null;
+        self.json_data = null;
         self.caption = null;
     }
 
     fn deinit(self: *Recorder) void {
         self.reset();
+        self.actions.deinit(self.gpa);
         self.* = undefined;
     }
 
@@ -536,6 +618,8 @@ const Recorder = struct {
         self.title = if (item.title) |v| try self.gpa.dupe(u8, v) else null;
         self.mime = try self.gpa.dupe(u8, item.mime);
         self.data = try self.gpa.dupe(u8, item.data);
+        self.json_data = if (item.json_data) |v| try self.gpa.dupe(u8, v) else null;
+        for (item.actions) |act| try self.actions.append(self.gpa, try self.gpa.dupe(u8, act));
         self.caption = if (item.caption) |v| try self.gpa.dupe(u8, v) else null;
         self.file = if (item.file) |v| try std.json.Stringify.valueAlloc(self.gpa, v, .{}) else null;
         self.calls += 1;
@@ -699,5 +783,89 @@ test "display emits code slices with annotations on a named surface" {
             .{root},
         ),
         rec.file.?,
+    );
+}
+
+test "display emits json data and deduplicated actions allowlist on a named surface" {
+    var latch: Latch = .{};
+    var rec: Recorder = .{ .gpa = testing.allocator };
+    defer rec.deinit();
+    var detail: ?[]const u8 = null;
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const ctx: tools.Context = .{
+        .io = testing.io,
+        .environ = .empty,
+        .abort = &latch,
+        .detail = &detail,
+        .display = .{ .ctx = &rec, .emit = Recorder.emit },
+    };
+
+    const raw_actions = [_]ActionArg{
+        .{ .value = "  dash.refresh " },
+        .{ .value = "dash.reset" },
+        .{ .value = "dash.refresh" },
+    };
+    const out = try execute(ctx, arena, .{
+        .surface = .{ .value = "dash" },
+        .title = .{ .value = "Dashboard" },
+        .mime = .{ .value = "text/html" },
+        .content = .{ .value = "<div id='app'></div>" },
+        .data = .{ .text = "{\"count\":3,\"items\":[\"a\"]}" },
+        .actions = .{ .items = &raw_actions },
+    });
+    try testing.expectEqual(@as(usize, 1), rec.calls);
+    try testing.expectEqualStrings("dash", out.surface.?);
+    try testing.expectEqualStrings("{\"count\":3,\"items\":[\"a\"]}", rec.json_data.?);
+    try testing.expectEqual(@as(usize, 2), rec.actions.items.len);
+    try testing.expectEqualStrings("dash.refresh", rec.actions.items[0]);
+    try testing.expectEqualStrings("dash.reset", rec.actions.items[1]);
+
+    try testing.expectError(error.InvalidDisplay, execute(ctx, arena, .{
+        .mime = .{ .value = "text/html" },
+        .content = .{ .value = "<div/>" },
+        .data = .{ .text = "{\"ok\":true}" },
+    }));
+    try testing.expectError(error.InvalidDisplay, execute(ctx, arena, .{
+        .mime = .{ .value = "text/html" },
+        .content = .{ .value = "<div/>" },
+        .actions = .{ .items = raw_actions[0..1] },
+    }));
+    const blank_action = [_]ActionArg{.{ .value = "   " }};
+    try testing.expectError(error.InvalidDisplay, execute(ctx, arena, .{
+        .surface = .{ .value = "dash" },
+        .mime = .{ .value = "text/html" },
+        .content = .{ .value = "<div/>" },
+        .actions = .{ .items = &blank_action },
+    }));
+    try testing.expectEqual(@as(usize, 1), rec.calls);
+
+    const parsed_obj = try std.json.parseFromSliceLeaky(
+        Args,
+        arena,
+        "{\"surface\":\"dash\",\"mime\":\"text/html\",\"content\":\"<div/>\",\"data\":{\"count\":2}}",
+        .{},
+    );
+    try testing.expectEqualStrings("{\"count\":2}", parsed_obj.data.?.text);
+
+    const parsed_str = try std.json.parseFromSliceLeaky(
+        Args,
+        arena,
+        "{\"surface\":\"dash\",\"mime\":\"text/html\",\"content\":\"<div/>\",\"data\":\"{\\\"count\\\": 2}\"}",
+        .{},
+    );
+    try testing.expectEqualStrings("{\"count\":2}", parsed_str.data.?.text);
+
+    try testing.expectError(
+        error.UnexpectedToken,
+        std.json.parseFromSliceLeaky(
+            Args,
+            arena,
+            "{\"surface\":\"dash\",\"mime\":\"text/html\",\"content\":\"<div/>\",\"data\":\"not-json\"}",
+            .{},
+        ),
     );
 }

@@ -192,10 +192,30 @@ pub const Caller = struct {
         notify: *const fn (ctx: *anyopaque) void,
     };
 
+    pub const Outcome = union(enum) {
+        /// JSON-encoded return value, or empty when the action returned nothing.
+        ok: []const u8,
+        /// Error message when the action failed or was interrupted.
+        err: []const u8,
+    };
+
+    pub const Done = struct {
+        ctx: *anyopaque,
+        run: *const fn (ctx: *anyopaque, outcome: Outcome) void,
+
+        pub const nobody: Done = .{ .ctx = undefined, .run = ignore };
+
+        pub fn call(self: Done, outcome: Outcome) void {
+            self.run(self.ctx, outcome);
+        }
+
+        fn ignore(_: *anyopaque, _: Outcome) void {}
+    };
+
     ctx: *anyopaque,
     /// Starts `function` with optional `args_json`, the invoking client's
     /// serial (null when triggered internally) and the id of the agent
-    /// that it runs for, without blocking. Invokes `ended` from any task
+    /// that it runs for, without blocking. Invokes `done` from any task
     /// when finished.
     call: *const fn (
         ctx: *anyopaque,
@@ -203,7 +223,7 @@ pub const Caller = struct {
         args_json: []const u8,
         peer: ?u32,
         agent: []const u8,
-        ended: Ended,
+        done: Done,
     ) error{OutOfMemory}!void,
     /// Stops all running action functions.
     stop: *const fn (ctx: *anyopaque) void,

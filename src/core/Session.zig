@@ -589,10 +589,11 @@ pub fn recordSurface(
     agent: []const u8,
     title: []const u8,
     parts: []const Journal.Display.Part,
+    surface_actions: []const []const u8,
     time: i64,
 ) void {
     _ = self.recordEntry(if (self.recorder()) |journal|
-        journal.surface(surface_id, agent, title, parts, time)
+        journal.surface(surface_id, agent, title, parts, surface_actions, time)
     else
         null);
 }
@@ -1565,7 +1566,8 @@ fn emitDisplayImpl(
             }
         }
     }
-    const jparts = [_]Journal.Display.Part{if (core.session_dir != null) .{
+    var jparts_list: std.ArrayList(Journal.Display.Part) = .empty;
+    try jparts_list.append(arena, if (core.session_dir != null) .{
         .title = item.title,
         .caption = item.caption,
         .file = item.file,
@@ -1575,39 +1577,60 @@ fn emitDisplayImpl(
         .caption = item.caption,
         .file = item.file,
         .bundle = .{ .entries = entries.items },
-    }};
+    });
 
-    const wire_parts = [_]tools.content.Part{.{
+    var wire_parts_list: std.ArrayList(tools.content.Part) = .empty;
+    try wire_parts_list.append(arena, .{
         .title = item.title,
         .file = item.file,
         .bundle = .{ .entries = entries.items },
-    }};
-    const owned_parts = try tools.content.dupeBody(gpa, &wire_parts);
-    errdefer tools.content.deinitBody(gpa, owned_parts);
+    });
 
-    const msg: protocol.Message = if (item.surface) |surface_id| blk: {
-        const owned_surface = try gpa.dupe(u8, surface_id);
-        errdefer gpa.free(owned_surface);
-        const owned_msg_agent = try gpa.dupe(u8, agent_id);
-        errdefer gpa.free(owned_msg_agent);
-        const title_src = item.title orelse "";
-        const owned_title: []const u8 = if (title_src.len > 0) try gpa.dupe(u8, title_src) else "";
-        errdefer if (owned_title.len > 0) gpa.free(owned_title);
-        break :blk .{ .surface_update = .{
-            .id = owned_surface,
-            .agent = owned_msg_agent,
-            .title = owned_title,
-            .parts = owned_parts,
-            .version = 1,
-            .updated_ms = time,
-        } };
-    } else .{ .display = .{ .parts = owned_parts, .time = time } };
+    if (item.json_data) |json_data| {
+        if (json_data.len > 0) {
+            try appendJsonDataPart(arena, core, json_data, &jparts_list, &wire_parts_list);
+        }
+    }
+
+    const msg: protocol.Message = blk: {
+        const owned_parts = try tools.content.dupeBody(gpa, wire_parts_list.items);
+        errdefer tools.content.deinitBody(gpa, owned_parts);
+
+        if (item.surface) |surface_id| {
+            const owned_surface = try gpa.dupe(u8, surface_id);
+            errdefer gpa.free(owned_surface);
+            const owned_msg_agent = try gpa.dupe(u8, agent_id);
+            errdefer gpa.free(owned_msg_agent);
+            const title_src = item.title orelse "";
+            const owned_title: []const u8 = if (title_src.len > 0) try gpa.dupe(u8, title_src) else "";
+            errdefer if (owned_title.len > 0) gpa.free(owned_title);
+            const owned_actions = try deep.dupe(gpa, item.actions);
+            errdefer deep.deinit(gpa, owned_actions);
+            break :blk .{ .surface_update = .{
+                .id = owned_surface,
+                .agent = owned_msg_agent,
+                .title = owned_title,
+                .parts = owned_parts,
+                .actions = owned_actions,
+                .version = 1,
+                .updated_ms = time,
+            } };
+        }
+        break :blk .{ .display = .{ .parts = owned_parts, .time = time } };
+    };
+    var msg_owned = true;
+    errdefer if (msg_owned) msg.deinit(gpa);
 
     if (core.loop_running.load(.acquire)) {
         const owned_agent = try gpa.dupe(u8, agent_id);
-        errdefer gpa.free(owned_agent);
-        const owned_jparts = try Journal.dupeDisplayParts(gpa, &jparts);
-        errdefer Journal.freeDisplayParts(gpa, owned_jparts);
+        var agent_owned = true;
+        errdefer if (agent_owned) gpa.free(owned_agent);
+        const owned_jparts = try Journal.dupeDisplayParts(gpa, jparts_list.items);
+        var jparts_owned = true;
+        errdefer if (jparts_owned) Journal.freeDisplayParts(gpa, owned_jparts);
+        msg_owned = false;
+        agent_owned = false;
+        jparts_owned = false;
         if (!core.postDisplay(.{
             .agent = owned_agent,
             .parts = owned_jparts,
@@ -1618,16 +1641,38 @@ fn emitDisplayImpl(
         return;
     }
 
-    const s = session orelse {
-        msg.deinit(gpa);
-        return error.Unavailable;
-    };
+    const s = session orelse return error.Unavailable;
     if (item.surface) |surface_id| {
-        s.recordSurface(surface_id, agent_id, item.title orelse "", &jparts, time);
+        s.recordSurface(surface_id, agent_id, item.title orelse "", jparts_list.items, item.actions, time);
     } else {
-        s.recordDisplay(&jparts, time);
+        s.recordDisplay(jparts_list.items, time);
     }
+    msg_owned = false;
     s.send(msg);
+}
+
+fn appendJsonDataPart(
+    arena: std.mem.Allocator,
+    core: *Core,
+    json_data: []const u8,
+    jparts: *std.ArrayList(Journal.Display.Part),
+    wire_parts: *std.ArrayList(tools.content.Part),
+) !void {
+    const json_entries = try arena.dupe(tools.content.Bundle.Entry, &.{
+        .{ .mime = "application/json", .value = .{ .text = json_data } },
+    });
+    try wire_parts.append(arena, .{ .bundle = .{ .entries = json_entries } });
+    if (core.session_dir) |dir| {
+        const data_num = core.next_artifact.fetchAdd(1, .monotonic);
+        const data_file = try arena.print("a{d}.json", .{data_num});
+        try Journal.writeArtifact(core.io, dir, core.id, data_file, json_data);
+        const artifacts = try arena.dupe(Journal.Display.Artifact, &.{
+            .{ .mime = "application/json", .file = data_file, .bytes = json_data.len },
+        });
+        try jparts.append(arena, .{ .artifacts = artifacts });
+    } else {
+        try jparts.append(arena, .{ .bundle = .{ .entries = json_entries } });
+    }
 }
 
 fn readRenderOutput(arena: std.mem.Allocator, io: std.Io, cwd: []const u8, raw_path: []const u8) ?[]const u8 {

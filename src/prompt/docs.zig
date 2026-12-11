@@ -306,7 +306,8 @@ test "every name of the Lua API in the docs is in its types" {
             ) or text[end] == '_' or text[end] == '.')) end += 1;
             index = end;
             const name = std.mem.trimEnd(u8, text[at..end], ".");
-            if (at > 0 and (std.ascii.isAlphanumeric(text[at - 1]) or text[at - 1] == '/')) continue;
+            if (at > 0 and (std.ascii.isAlphanumeric(text[at - 1]) or
+                text[at - 1] == '/' or text[at - 1] == '.')) continue;
             if (std.mem.endsWith(
                 u8,
                 name,

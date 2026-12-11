@@ -43,7 +43,7 @@ export interface Compaction { tokens_before: number; tokens_after: number; elaps
 
 export interface Display { parts: Array<Part>; time: number }
 
-export interface Surface { id: string; agent: string; title: string; parts: Array<Part>; version: number; updated_ms: number }
+export interface Surface { id: string; agent: string; title: string; parts: Array<Part>; actions: Array<string>; version: number; updated_ms: number }
 
 export interface Selection { agent: string; model: string; level: Level | null }
 
@@ -194,7 +194,7 @@ export interface Requests {
   set_model: { agent: string; model: string };
   set_thinking: { agent: string; level: Level };
   set_title: { agent: string; title: string };
-  run_action: { agent: string; name: string; call_id?: string; args?: unknown };
+  run_action: { agent: string; name: string; call_id?: string; surface?: string; args?: unknown };
   stop_job: { id: string };
   dialog_reply: Reply;
   action_reply: ActionReply;
@@ -217,7 +217,7 @@ export interface Results {
   set_model: null;
   set_thinking: null;
   set_title: null;
-  run_action: null;
+  run_action: unknown;
   stop_job: null;
   dialog_reply: null;
   action_reply: null;
