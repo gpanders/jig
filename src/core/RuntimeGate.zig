@@ -126,6 +126,10 @@ const vtable: tools.Runtime.VTable = .{
     .store_delete = storeDeleteFn,
     .store_keys = storeKeysFn,
     .store_clear = storeClearFn,
+    .spawn_agent = spawnAgentFn,
+    .send_agent_message = sendAgentMessageFn,
+    .interrupt_agent = interruptAgentFn,
+    .acquire_jobs = acquireJobsFn,
 };
 
 fn retainFn(ptr: *anyopaque) void {
@@ -315,6 +319,62 @@ fn storeClearFn(ptr: *anyopaque) tools.Runtime.StoreError!void {
     const core = self.enter() orelse return error.Unavailable;
     defer self.leave();
     return core.store.clear();
+}
+
+fn spawnAgentFn(
+    ptr: *anyopaque,
+    agent_id: []const u8,
+    ctx: tools.Context,
+    arena: Allocator,
+    req: tools.agent.SpawnRequest,
+) tools.Result {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return tools.plainResult(arena, "child agents cannot run here", true);
+    defer self.leave();
+    return core.spawnAgent(agent_id, ctx, arena, req);
+}
+
+fn sendAgentMessageFn(
+    ptr: *anyopaque,
+    agent_id: []const u8,
+    ctx: tools.Context,
+    arena: Allocator,
+    to: []const u32,
+    text: []const u8,
+    interrupt: bool,
+) tools.Result {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return tools.plainResult(arena, "messages cannot be sent here", true);
+    defer self.leave();
+    return core.sendAgentMessage(agent_id, ctx, arena, to, text, interrupt);
+}
+
+fn interruptAgentFn(
+    ptr: *anyopaque,
+    agent_id: []const u8,
+    arena: Allocator,
+    number: u32,
+) tools.Result {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return tools.plainResult(arena, "agents cannot be interrupted here", true);
+    defer self.leave();
+    const caller = if (agent_id.len > 0) agent_id else core.id;
+    return core.interruptFrom(arena, caller, number, null);
+}
+
+fn acquireJobsFn(ptr: *anyopaque) ?tools.Runtime.JobsLease {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    const core = self.enter() orelse return null;
+    return .{
+        .jobs = core.jobs,
+        .ctx = self,
+        .release_fn = releaseJobsLease,
+    };
+}
+
+fn releaseJobsLease(ptr: *anyopaque) void {
+    const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
+    self.leave();
 }
 
 fn noticeKind(level: tools.Notify.Level) Notice.Kind {

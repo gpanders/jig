@@ -1340,16 +1340,19 @@ const Runner = struct {
     fn luaJobs(raw: ?lua.State) callconv(.c) c_int {
         const state = raw.?;
         const self = fromUpvalue(state);
-        const jobs = self.ctx.jobs orelse {
+        const lease = (if (self.ctx.runtime) |rt| rt.acquireJobs() else null) orelse {
             lua.createArray(state, 0);
             return 1;
         };
         const agent_id = self.ctx.metadata.agent_id orelse {
+            lease.release();
             lua.createArray(state, 0);
             return 1;
         };
         _ = self.scratch.reset(.retain_capacity);
-        const listed = jobs.list(self.scratch.allocator(), agent_id) catch return lua.outOfMemory(state);
+        const listed_res = lease.jobs.list(self.scratch.allocator(), agent_id);
+        lease.release();
+        const listed = listed_res catch return lua.outOfMemory(state);
         lua.createArray(state, listed.len);
         for (listed, 1..) |summary, idx| {
             library.pushJobInfo(state, summary, null);
@@ -2115,7 +2118,7 @@ fn executeNestedCall(
     name: []const u8,
     args_json: []const u8,
 ) Allocator.Error!NestedOutcome {
-    const available = ctx.tools orelse return .{
+    const available = (if (ctx.runtime) |rt| rt.tools else null) orelse return .{
         .result = tools.plainResult(arena, "tool calls are not available here", true),
     };
     if (available.depth >= max_nesting) {
@@ -2154,12 +2157,12 @@ fn executeNestedCall(
     child_ctx.background = false;
     child_ctx.background_mode = .explicit;
     child_ctx.job = null;
-    child_ctx.tools = .{
+    child_ctx.runtime = child_ctx.runtime.?.withTools(.{
         .registry = available.registry,
         .ctx = available.ctx,
         .allows = available.allows,
         .depth = available.depth +| 1,
-    };
+    });
 
     var result = if (found == null and registered != null)
         tools.plainResult(arena, "not run: this agent cannot use the tool", true)
@@ -2403,7 +2406,7 @@ fn collectOfferedTools(
     scratch_gpa: Allocator,
     ctx: tools.Context,
 ) Allocator.Error![]const *const tools.Tool {
-    const available = ctx.tools orelse return &.{};
+    const available = (if (ctx.runtime) |rt| rt.tools else null) orelse return &.{};
     var scratch: std.heap.ArenaAllocator = .init(scratch_gpa);
     defer scratch.deinit();
     const defs = try available.registry.definitions(scratch.allocator());
@@ -3163,7 +3166,7 @@ test "lua tool calls return the result, the failure and the model's text, and ex
     });
     const registry = builder.registry();
     var ctx = dir.context();
-    ctx.tools = .{ .registry = &registry };
+    ctx.runtime = .{ .tools = .{ .registry = &registry } };
 
     const script = try dir.arena().print(
         \\assert(tools == nil and parallel == nil and catalog == nil)
@@ -3273,7 +3276,7 @@ test "lua tool runs nested calls through tool_call and tool_result hooks" {
     try builder.hook(.{ .name = "guard", .tool_call = Hooks.check, .tool_result = Hooks.change });
     const registry = builder.registry();
     var ctx = dir.context();
-    ctx.tools = .{ .registry = &registry };
+    ctx.runtime = .{ .tools = .{ .registry = &registry } };
 
     const script = try dir.arena().print(
         \\local wtext, werr = jig.tools.write{{ path = "x.txt", content = "no" }}
@@ -3360,7 +3363,7 @@ test "lua tool enforces visibility, blocks forged tool yields, and survives manu
     });
     const registry = builder.registry();
     var ctx = dir.context();
-    ctx.tools = .{ .registry = &registry };
+    ctx.runtime = .{ .tools = .{ .registry = &registry } };
 
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
@@ -3465,7 +3468,7 @@ test "lua tool parallel runs read-only calls concurrently and preserves result o
     });
     const registry = builder.registry();
     var ctx = dir.context();
-    ctx.tools = .{ .registry = &registry };
+    ctx.runtime = .{ .tools = .{ .registry = &registry } };
 
     const script =
         \\local results, errors = jig.parallel(
@@ -3566,7 +3569,7 @@ test "lua tool parallel runs mutating tools concurrently" {
     });
     const registry = builder.registry();
     var ctx = dir.context();
-    ctx.tools = .{ .registry = &registry };
+    ctx.runtime = .{ .tools = .{ .registry = &registry } };
 
     const script =
         \\local r, e = jig.parallel(
@@ -3702,7 +3705,7 @@ test "lua tool fails nested calls past the per-script call limit while letting t
     });
     const registry = builder.registry();
     var ctx = dir.context();
-    ctx.tools = .{ .registry = &registry };
+    ctx.runtime = .{ .tools = .{ .registry = &registry } };
     ctx.lua.calls = 3;
 
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
@@ -3754,7 +3757,7 @@ test "lua tool stops a script waiting on a slow tool call when Esc aborts or tim
     });
     const registry = builder.registry();
     var ctx = dir.context();
-    ctx.tools = .{ .registry = &registry };
+    ctx.runtime = .{ .tools = .{ .registry = &registry } };
 
     const Aborter = struct {
         fn run(io: std.Io, started: *std.Io.Event, abort: *Latch) void {
@@ -3793,7 +3796,7 @@ test "lua tool stops a script waiting on a slow tool call when Esc aborts or tim
     });
     const timed_registry = timed_builder.registry();
     var timed_ctx = dir.context();
-    timed_ctx.tools = .{ .registry = &timed_registry };
+    timed_ctx.runtime = .{ .tools = .{ .registry = &timed_registry } };
     const timed_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script = "jig.tools.hang{}",
         .timeout = 0.25,
@@ -4087,7 +4090,7 @@ test "catalog discovers, describes, lists, and filters lua-only tools" {
     const registry = builder.registry();
 
     var ctx = dir.context();
-    ctx.tools = .{ .registry = &registry, .allows = Handlers.allow };
+    ctx.runtime = .{ .tools = .{ .registry = &registry, .allows = Handlers.allow } };
 
     const script =
         \\-- jig.catalog.list returns sorted callable tools and excludes direct, deferred, and disallowed tools.
@@ -4201,7 +4204,7 @@ test "nested tool validation errors include expected parameter signature" {
     const registry = builder.registry();
 
     var ctx = dir.context();
-    ctx.tools = .{ .registry = &registry };
+    ctx.runtime = .{ .tools = .{ .registry = &registry } };
 
     const script =
         \\local text, err = jig.tools.notes__get_record({ id = "R-1" })
@@ -4338,8 +4341,7 @@ test "lua tool runs .always background tools synchronously by default and detach
     defer jobs.deinit();
 
     var ctx = dir.context();
-    ctx.tools = .{ .registry = &registry };
-    ctx.jobs = &jobs;
+    ctx.runtime = .{ .tools = .{ .registry = &registry }, .direct_jobs = &jobs };
     ctx.output = .{ .ctx = &probe, .send = Sink.send };
 
     // Default call inside lua runs synchronously, even for .background = .always tools,
@@ -4414,8 +4416,7 @@ test "lua tool streams print live and avoids duplicating output in background jo
     defer gate.release.set(testing.io);
 
     var ctx = dir.context();
-    ctx.tools = .{ .registry = &registry };
-    ctx.jobs = &jobs;
+    ctx.runtime = .{ .tools = .{ .registry = &registry }, .direct_jobs = &jobs };
 
     const script =
         \\print("step", 1)
@@ -4534,7 +4535,7 @@ test "lua tool parallel resumes fast coroutines without waiting for slower sibli
     });
     const registry = builder.registry();
     var ctx = dir.context();
-    ctx.tools = .{ .registry = &registry };
+    ctx.runtime = .{ .tools = .{ .registry = &registry } };
 
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
@@ -4612,7 +4613,7 @@ test "lua tool parallel shares concurrency pool across nested parallel and queue
     });
     const registry = builder.registry();
     var ctx = dir.context();
-    ctx.tools = .{ .registry = &registry };
+    ctx.runtime = .{ .tools = .{ .registry = &registry } };
 
     // Nested jig.parallel shares the pool with outer siblings (outer + 2 inner hit the 3-way barrier together).
     const nested_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
@@ -4695,7 +4696,7 @@ test "lua tool parallel aborts and joins in-flight workers on timeout and parent
     });
     const registry = builder.registry();
     var ctx = dir.context();
-    ctx.tools = .{ .registry = &registry };
+    ctx.runtime = .{ .tools = .{ .registry = &registry } };
 
     // Parent abort stops in-flight parallel workers even with timeout = 0.
     const Aborter = struct {
@@ -4735,7 +4736,7 @@ test "lua tool parallel aborts and joins in-flight workers on timeout and parent
     });
     const timed_registry = timed_builder.registry();
     var timed_ctx = dir.context();
-    timed_ctx.tools = .{ .registry = &timed_registry };
+    timed_ctx.runtime = .{ .tools = .{ .registry = &timed_registry } };
     const timed_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
         \\jig.parallel(
@@ -4794,7 +4795,7 @@ test "lua tool keeps parent call_id on child calls when no nested reporter is at
 
     var ctx = dir.context();
     ctx.call_id = "lua-parent";
-    ctx.tools = .{ .registry = &registry };
+    ctx.runtime = .{ .tools = .{ .registry = &registry } };
     ctx.nested = null;
 
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
@@ -4893,7 +4894,7 @@ test "lua tool jig.progress reports live progress, clears on nil, and ignores ne
     defer recorder.deinit();
 
     var ctx = dir.context();
-    ctx.tools = .{ .registry = &reg };
+    ctx.runtime = .{ .tools = .{ .registry = &reg } };
     ctx.call_id = "call-lua-1";
     ctx.progress = .{ .ctx = &recorder, .set = Recorder.set };
 
@@ -5138,7 +5139,7 @@ test "lua tool rejects non-finite or negative timeouts, guards backtracking patt
     var ctx = dir.context();
     ctx.gpa = gpa_counter.allocator();
     ctx.lua.memory = 512 * 1024;
-    ctx.tools = .{ .registry = &reg };
+    ctx.runtime = .{ .tools = .{ .registry = &reg } };
 
     // 80 calls x (16 KiB text + 8 KiB details + 4 KiB arg) = ~2.2 MiB of transient payloads;
     // call_arena stays tiny and total VM+scratch peak stays bounded well below 900 KiB.
@@ -5295,7 +5296,7 @@ test "lua tool exposes jig.time, jig.crypto, and jig.platform with parallel inte
     var par_restart_point: tools.Context.RestartPoint = .{ .pending = &par_restart_latch };
     var par_ctx = ctx;
     par_ctx.restart = &par_restart_point;
-    par_ctx.tools = .{ .registry = &par_registry };
+    par_ctx.runtime = .{ .tools = .{ .registry = &par_registry } };
     const Coordinator = struct {
         fn run(
             io: std.Io,
@@ -5584,7 +5585,6 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
     var sentinel: u8 = 0;
     var ctx = dir.context();
     ctx.gpa = testing.allocator;
-    ctx.jobs = &jobs;
     ctx.metadata = .{
         .session = "sess-1",
         .agent_id = "sess-1/2",
@@ -5611,6 +5611,7 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
             .read_history = FakeRuntime.readHistory,
             .fill_usage = FakeRuntime.fillUsage,
         },
+        .direct_jobs = &jobs,
     };
 
     const out = try execute(ctx, arena, .{

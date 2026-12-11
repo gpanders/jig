@@ -66,11 +66,12 @@ pub const status_tool = struct {
     }
 
     pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !bash.Output {
-        const jobs = try jobsOf(ctx);
+        const lease = try acquireJobs(ctx);
+        defer lease.release();
         const agent_id = ctx.metadata.agent_id orelse "";
-        const given = args.id orelse return formatList(arena, try jobs.list(arena, agent_id));
+        const given = args.id orelse return formatList(arena, try lease.jobs.list(arena, agent_id));
         const id: u32 = @intCast(given.value);
-        const info = try jobs.statusOf(arena, agent_id, id) orelse return missing(ctx, arena, id);
+        const info = try lease.jobs.statusOf(arena, agent_id, id) orelse return missing(ctx, arena, id);
         return formatStatus(arena, info);
     }
 
@@ -99,9 +100,11 @@ pub const output_tool = struct {
     pub const renderResult = bash.renderResult;
 
     pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !bash.Output {
-        const jobs = try jobsOf(ctx);
+        const lease = try acquireJobs(ctx);
+        defer lease.release();
         const id: u32 = @intCast(args.id.value);
-        const report = try jobs.read(arena, ctx.metadata.agent_id orelse "", id) orelse return missing(ctx, arena, id);
+        const report = try lease.jobs.read(arena, ctx.metadata.agent_id orelse "", id) orelse
+            return missing(ctx, arena, id);
         return formatReport(ctx, arena, id, report, null);
     }
 
@@ -136,12 +139,13 @@ pub const wait_tool = struct {
     pub const renderResult = bash.renderResult;
 
     pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !bash.Output {
-        const jobs = try jobsOf(ctx);
+        const lease = try acquireJobs(ctx);
+        defer lease.release();
         const id: u32 = @intCast(args.id.value);
         const seconds = if (args.timeout) |given| given.value else default_seconds;
         const timeout_ms: u64 = @intCast(seconds * std.time.ms_per_s);
         const agent_id = ctx.metadata.agent_id orelse "";
-        const outcome = try jobs.wait(arena, agent_id, id, timeout_ms, ctx.abort, ctx.restart) orelse
+        const outcome = try lease.jobs.wait(arena, agent_id, id, timeout_ms, ctx.abort, ctx.restart) orelse
             return missing(ctx, arena, id);
         const note: ?[]const u8 = if (outcome.aborted)
             try arena.print("[wait interrupted; job {d} is still running]", .{id})
@@ -176,9 +180,10 @@ pub const stop_tool = struct {
     pub const renderResult = bash.renderResult;
 
     pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !bash.Output {
-        const jobs = try jobsOf(ctx);
+        const lease = try acquireJobs(ctx);
+        defer lease.release();
         const id: u32 = @intCast(args.id.value);
-        return switch (jobs.stop(ctx.metadata.agent_id orelse "", id)) {
+        return switch (lease.jobs.stop(ctx.metadata.agent_id orelse "", id)) {
             .stopped => .{
                 .text = try arena.print("stopped job {d}", .{id}),
                 .job = .{ .id = id, .state = .{ .ended = .stopped } },
@@ -193,8 +198,9 @@ pub const stop_tool = struct {
     }
 };
 
-fn jobsOf(ctx: tools.Context) !*Jobs {
-    return ctx.jobs orelse return bash.invalid(ctx, "background jobs are not available here");
+fn acquireJobs(ctx: tools.Context) !tools.Runtime.JobsLease {
+    const rt = ctx.runtime orelse return bash.invalid(ctx, "background jobs are not available here");
+    return rt.acquireJobs() orelse return bash.invalid(ctx, "background jobs are not available here");
 }
 
 fn missing(ctx: tools.Context, arena: Allocator, id: u32) !bash.Output {
@@ -1372,9 +1378,11 @@ const CallState = struct {
                 .on_result = Job.sendNestedResult,
             };
         }
-        if (self.ctx.tools != null and self.allowed.len > 0) {
-            self.ctx.tools.?.ctx = self;
-            self.ctx.tools.?.allows = allows;
+        if (self.ctx.runtime) |*rt| {
+            if (rt.tools != null and self.allowed.len > 0) {
+                rt.tools.?.ctx = self;
+                rt.tools.?.allows = allows;
+            }
         }
         const result = self.tool.execute(self.tool, self.ctx, self.arena.allocator(), self.args_json);
         return CallState.outcome(self.arena.allocator(), handle, &self.restart_point, result);
@@ -1503,9 +1511,11 @@ const DetachState = struct {
             self.local_seen = .init(gpa, cwd);
             self.call.ctx.seen = &self.local_seen.?;
         }
-        if (self.call.ctx.tools != null and self.call.allowed.len > 0) {
-            self.call.ctx.tools.?.ctx = &self.call;
-            self.call.ctx.tools.?.allows = CallState.allows;
+        if (self.call.ctx.runtime) |*rt| {
+            if (rt.tools != null and self.call.allowed.len > 0) {
+                rt.tools.?.ctx = &self.call;
+                rt.tools.?.allows = CallState.allows;
+            }
         }
     }
 
@@ -2259,15 +2269,17 @@ fn snapshotCall(io: Io, target: *CallState, ctx: tools.Context, args_json: []con
     target.args_json = try arena.dupe(u8, args_json);
     var copy = try ctx.snapshot(arena);
     errdefer copy.release();
-    if (ctx.tools) |given| {
-        if (given.allows) |allows_fn| {
-            var kept: std.ArrayList([]const u8) = .empty;
-            const defs = try given.registry.definitions(arena);
-            for (defs.keys()) |name| {
-                if (allows_fn(given.ctx, name)) try kept.append(arena, try arena.dupe(u8, name));
+    if (ctx.runtime) |rt| {
+        if (rt.tools) |given| {
+            if (given.allows) |allows_fn| {
+                var kept: std.ArrayList([]const u8) = .empty;
+                const defs = try given.registry.definitions(arena);
+                for (defs.keys()) |name| {
+                    if (allows_fn(given.ctx, name)) try kept.append(arena, try arena.dupe(u8, name));
+                }
+                target.allowed = kept.items;
+                copy.runtime.?.tools = .{ .registry = given.registry, .depth = given.depth };
             }
-            target.allowed = kept.items;
-            copy.tools = .{ .registry = given.registry, .depth = given.depth };
         }
     }
     target.ctx = copy;
@@ -2521,7 +2533,7 @@ test "allowed, always, and never background modes control schema and execution" 
         .gpa = testing.allocator,
         .environ = .empty,
         .abort = &abort,
-        .jobs = &jobs,
+        .runtime = .{ .direct_jobs = &jobs },
         .metadata = .{ .agent_id = "agent-a" },
     };
 
@@ -2634,7 +2646,7 @@ test "tools that define their own background parameter keep it untouched" {
         .gpa = testing.allocator,
         .environ = .empty,
         .abort = &abort,
-        .jobs = &jobs,
+        .runtime = .{ .direct_jobs = &jobs },
         .metadata = .{ .agent_id = "agent-a" },
     };
 
@@ -2695,7 +2707,7 @@ test "a wait on a running job times out and job__stop ends it" {
         .gpa = testing.allocator,
         .environ = .empty,
         .abort = &abort,
-        .jobs = &jobs,
+        .runtime = .{ .direct_jobs = &jobs },
         .metadata = .{ .agent_id = "s" },
     };
 
@@ -2874,7 +2886,7 @@ test "Jobs.Handle.handoff transfers a running call to a replacement task without
         .gpa = testing.allocator,
         .environ = .empty,
         .abort = &abort,
-        .jobs = &jobs,
+        .runtime = .{ .direct_jobs = &jobs },
         .call_summary = ephemeral_summary,
         .metadata = .{ .agent_id = "s" },
     };
@@ -2972,7 +2984,7 @@ test "job output and wait forward the underlying tool's rich MIME body" {
         .gpa = testing.allocator,
         .environ = .empty,
         .abort = &abort,
-        .jobs = &jobs,
+        .runtime = .{ .direct_jobs = &jobs },
         .metadata = .{ .agent_id = "s" },
     };
 
@@ -3245,7 +3257,7 @@ test "Jobs.runDetachable returns the foreground result directly without creating
         .environ = .empty,
         .abort = &abort,
         .detach = &detach,
-        .jobs = &jobs,
+        .runtime = .{ .direct_jobs = &jobs },
         .output = .{ .ctx = &cap, .send = Capture.send },
         .metadata = .{ .agent_id = "s" },
     };
@@ -3307,7 +3319,7 @@ test "Jobs.runDetachable moves a running tool to a background job with its outpu
         .environ = .empty,
         .abort = &abort,
         .detach = &detach,
-        .jobs = &jobs,
+        .runtime = .{ .direct_jobs = &jobs },
         .call_id = "c1",
         .call_summary = ephemeral_summary,
         .metadata = .{ .agent_id = "s" },
@@ -3371,7 +3383,7 @@ test "Jobs.runDetachable stops a running tool before detach and after detach" {
             .environ = .empty,
             .abort = &abort,
             .detach = &detach,
-            .jobs = &jobs,
+            .runtime = .{ .direct_jobs = &jobs },
             .metadata = .{ .agent_id = "s" },
         };
         const res = jobs.runDetachable(ctx, arena, &tool, "{}");
@@ -3405,7 +3417,7 @@ test "Jobs.runDetachable stops a running tool before detach and after detach" {
             .environ = .empty,
             .abort = &abort,
             .detach = &detach,
-            .jobs = &jobs,
+            .runtime = .{ .direct_jobs = &jobs },
             .metadata = .{ .agent_id = "s" },
         };
         const res = jobs.runDetachable(ctx, arena, &tool, "{}");
@@ -3526,8 +3538,7 @@ test "background and detached jobs route display and notify through Runtime with
             .gpa = gpa,
             .environ = .empty,
             .abort = &abort,
-            .jobs = &jobs,
-            .runtime = rec.runtime("s1"),
+            .runtime = rec.runtime("s1").withJobs(&jobs),
             .metadata = .{ .agent_id = "s1" },
         };
         const bg_id = try jobs.startCall(bg_ctx, &bg_tool, "{}");
@@ -3581,8 +3592,7 @@ test "background and detached jobs route display and notify through Runtime with
             .environ = .empty,
             .abort = &abort,
             .detach = &detach,
-            .jobs = &jobs,
-            .runtime = rec.runtime("s2"),
+            .runtime = rec.runtime("s2").withJobs(&jobs),
             .metadata = .{ .agent_id = "s2" },
         };
         const det_res = jobs.runDetachable(det_ctx, arena, &det_tool, "{}");

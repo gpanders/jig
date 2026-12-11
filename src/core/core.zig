@@ -2983,17 +2983,6 @@ pub const Core = struct {
         return items.items;
     }
 
-    /// Starts the child agents that `agent__spawn` asks for and delivers
-    /// the messages that `agent__message` sends.
-    pub fn spawner(self: *Core) tools.agent.Spawner {
-        return .{ .ctx = self, .run = spawn, .send = sendMessage, .interrupt = interruptFor };
-    }
-
-    fn interruptFor(ctx: *anyopaque, tool_ctx: tools.Context, arena: std.mem.Allocator, number: u32) tools.Result {
-        const self: *Core = @ptrCast(@alignCast(ctx));
-        return self.interruptFrom(arena, tool_ctx.metadata.agent_id orelse self.id, number, null);
-    }
-
     /// The result of a busy agent's work, shared by everything that waits for
     /// the agent to become quiescent. The loop resolves it once. Each holder
     /// keeps a reference.
@@ -3452,15 +3441,15 @@ pub const Core = struct {
         return self.launchChild(arena, caller, "", title, session, prompt);
     }
 
-    fn spawn(
-        ctx: *anyopaque,
+    pub fn spawnAgent(
+        self: *Core,
+        agent_id: []const u8,
         tool_ctx: tools.Context,
         arena: std.mem.Allocator,
         req: tools.agent.SpawnRequest,
     ) tools.Result {
-        const self: *Core = @ptrCast(@alignCast(ctx));
         const parent = tool_ctx.metadata;
-        const caller_id = parent.agent_id orelse self.id;
+        const caller_id = if (agent_id.len > 0) agent_id else (parent.agent_id orelse self.id);
         const caller_place = self.enterPlaceOf(caller_id) orelse
             return tools.plainResult(arena, "not run: the agent does not run any more", true);
         defer self.leave(caller_place);
@@ -3477,7 +3466,7 @@ pub const Core = struct {
         };
         defer self.leave(target_place);
 
-        const definition = req.definition orelse switch (findAgentDefinition(arena, target_place, req.agent)) {
+        const definition = switch (findAgentDefinition(arena, target_place, req.agent)) {
             .ok => |def| def,
             .err => |msg| return tools.plainResult(arena, msg, true),
         };
@@ -3502,16 +3491,16 @@ pub const Core = struct {
         };
     }
 
-    fn sendMessage(
-        ctx: *anyopaque,
+    pub fn sendAgentMessage(
+        self: *Core,
+        agent_id: []const u8,
         tool_ctx: tools.Context,
         arena: std.mem.Allocator,
         to: []const u32,
         text: []const u8,
         interrupt: bool,
     ) tools.Result {
-        const self: *Core = @ptrCast(@alignCast(ctx));
-        const sender = tool_ctx.metadata.agent_id orelse self.id;
+        const sender = if (agent_id.len > 0) agent_id else (tool_ctx.metadata.agent_id orelse self.id);
         return self.sendInternal(arena, sender, tool_ctx.call_id, to, .{ .text = text }, interrupt, false);
     }
 
@@ -5665,9 +5654,8 @@ test "an unattached subscriber receives current jobs on subscribe and after resy
         try journal.create(io, tmp.dir, session_id, "/work");
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
-        var kinds: tools.agent.Agents = .{};
         var builder: Registry.Builder = try .init(arena_state.allocator());
-        try builder.register(kinds.tool());
+        try builder.register(tools.agent.spawn_tool);
         const registry = builder.registry();
         var options = testOptions(&.{});
         options.registry = &registry;
@@ -5690,7 +5678,6 @@ test "an unattached subscriber receives current jobs on subscribe and after resy
         }, options);
         defer harness.deinit();
         defer child_gate.set(io);
-        kinds.spawner = harness.core.spawner();
 
         try harness.run("start");
         try harness.log.waitFor(.job_start, 1);
@@ -6791,7 +6778,7 @@ test "a child agent's tool notices and output reach the child's subscribers" {
             .parameters_json = "{\"type\":\"object\"}",
             .execute = noteTool,
         });
-        try builder.register(kinds.tool());
+        try builder.register(tools.agent.spawn_tool);
         kinds.definitions = try arena.dupe(agents.Definition, &.{agents.default});
         const registry = builder.registry();
         var options = testOptions(&.{});
@@ -6812,7 +6799,6 @@ test "a child agent's tool notices and output reach the child's subscribers" {
             .{ .text = &.{"thanks"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.run("go");
         try harness.log.waitFor(.agent_start, 1);
@@ -6857,7 +6843,7 @@ test "a child agent's calls reach only its subscribers and name no parent call" 
             .parameters_json = "{\"type\":\"object\"}",
             .execute = noteTool,
         });
-        try builder.register(kinds.tool());
+        try builder.register(tools.agent.spawn_tool);
         kinds.definitions = try arena.dupe(agents.Definition, &.{agents.default});
         const registry = builder.registry();
         var options = testOptions(&.{});
@@ -6878,7 +6864,6 @@ test "a child agent's calls reach only its subscribers and name no parent call" 
             .{ .text = &.{"thanks"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.run("go");
         try harness.log.waitFor(.agent_start, 1);
@@ -6952,7 +6937,6 @@ test "clients that subscribe to different agents each get their own transcript" 
             .{ .text = &.{"thanks"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.run("go");
         try harness.log.waitFor(.agent_start, 1);
@@ -7020,10 +7004,9 @@ test "a child agent's messages sent on the loop task reach its subscriber" {
         const arena = arena_state.allocator();
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
-        var kinds: tools.agent.Agents = .{};
         var continuer: Continuer = .{ .left = .init(1), .agent = session_id ++ "/1" };
         var builder: Registry.Builder = try .init(arena);
-        try builder.register(kinds.tool());
+        try builder.register(tools.agent.spawn_tool);
         try builder.register(.{ .name = "echo", .description = "echo", .parameters_json = "{}", .execute = echoTool });
         try builder.hook(continuer.hook());
         const registry = builder.registry();
@@ -7052,7 +7035,6 @@ test "a child agent's messages sent on the loop task reach its subscriber" {
             .{ .text = &.{"thanks"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.run("go");
         try harness.log.waitFor(.agent_start, 1);
@@ -7182,7 +7164,6 @@ test "status shows a session as running while any of its agents runs" {
             .{ .text = &.{"done"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.submit("go");
         try harness.log.waitForRunEnds(1);
@@ -7677,7 +7658,7 @@ test "a replay leaves out the running calls of child agents" {
         try builder.register(
             .{ .name = "held", .description = "", .parameters_json = "{}", .ctx = &held, .execute = HeldTool.execute },
         );
-        try builder.register(kinds.tool());
+        try builder.register(tools.agent.spawn_tool);
         kinds.definitions = try arena.dupe(agents.Definition, &.{agents.default});
         const registry = builder.registry();
         var options = testOptions(&.{});
@@ -7699,7 +7680,6 @@ test "a replay leaves out the running calls of child agents" {
         }, options);
         defer harness.deinit();
         defer held.open.set(io);
-        kinds.spawner = harness.core.spawner();
 
         try harness.submit("go");
         held.entered.waitUncancelable(io);
@@ -8206,10 +8186,9 @@ test "the calls of a child agent that a call shown as nothing starts show nothin
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var kinds: tools.agent.Agents = .{};
         var builder: Registry.Builder = try .init(arena);
         try builder.register(.{ .name = "echo", .description = "", .parameters_json = "{}", .execute = echoTool });
-        var hidden = kinds.tool();
+        var hidden = tools.agent.spawn_tool;
         hidden.render_call = showNothing;
         try builder.register(hidden);
         const registry = builder.registry();
@@ -8228,7 +8207,6 @@ test "the calls of a child agent that a call shown as nothing starts show nothin
             .{ .text = &.{"done"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.runAndWake("go");
         harness.log.collect();
@@ -8328,10 +8306,9 @@ test "a child agent's calls name its id and the agent that started it" {
         const io = sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
-        var kinds: tools.agent.Agents = .{};
         var builder: Registry.Builder = try .init(arena_state.allocator());
         try builder.register(.{ .name = "about", .description = "", .parameters_json = "{}", .execute = metadataTool });
-        try builder.register(kinds.tool());
+        try builder.register(tools.agent.spawn_tool);
         const registry = builder.registry();
         var options = testOptions(&.{});
         options.registry = &registry;
@@ -8352,7 +8329,6 @@ test "a child agent's calls name its id and the agent that started it" {
             .{ .text = &.{"done"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.runAndWake("go");
 
@@ -8384,12 +8360,11 @@ test "the calls of the session and of its child agents keep long output in the d
             .{ .dir = tmp.dir, .sub_path = "id/output", .path = "/s/id/output" },
             null,
         }) |spill| {
-            var kinds: tools.agent.Agents = .{};
             var builder: Registry.Builder = try .init(arena);
             try builder.register(
                 .{ .name = "where", .description = "", .parameters_json = "{}", .execute = whereTool },
             );
-            try builder.register(kinds.tool());
+            try builder.register(tools.agent.spawn_tool);
             const registry = builder.registry();
             var options = testOptions(&.{});
             options.registry = &registry;
@@ -8410,7 +8385,6 @@ test "the calls of the session and of its child agents keep long output in the d
                 .{ .text = &.{"done"}, .prompt = "go" },
             }, options);
             defer harness.deinit();
-            kinds.spawner = harness.core.spawner();
             try harness.runAndWake("go");
 
             const expected = if (spill) |given| given.path else "none";
@@ -8636,7 +8610,6 @@ test "restart while a child agent runs latches until the child finishes and logs
             .{ .text = &.{"thanks"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.run("go");
         try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
@@ -8703,7 +8676,6 @@ test "restart pauses a multi-turn child agent at turn boundary and resumes it wi
                 .{ .text = &.{"should not run before restart"}, .prompt = "work" },
             }, options);
             defer harness.deinit();
-            kinds.spawner = harness.core.spawner();
 
             try harness.run("go");
             try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
@@ -8755,7 +8727,6 @@ test "restart pauses a multi-turn child agent at turn boundary and resumes it wi
             .{ .text = &.{"parent-got-child"}, .prompt = "go" },
         }, options2);
         defer resumed.deinit();
-        kinds2.spawner = resumed.core.spawner();
 
         resumed.core.resumeRun(false);
         try resumed.log.waitFor(.text_delta, 1);
@@ -8856,7 +8827,7 @@ test "background lua job waiting in job__wait yields on restart once child pause
             .execute = echoTool,
         });
         for (tools.builtin) |t| try builder.register(t.*);
-        try builder.register(kinds.tool());
+        try builder.register(tools.agent.spawn_tool);
         const registry = builder.registry();
 
         var restart: FailingRestart = .{ .io = io };
@@ -8893,7 +8864,6 @@ test "background lua job waiting in job__wait yields on restart once child pause
             .{ .text = &.{"should not run before restart"}, .prompt = "work" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.run("go");
         try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
@@ -9635,7 +9605,6 @@ test "prompts submitted while a restart waits on a background job stay queued an
         }, options);
         defer harness.deinit();
         harness.log.skip = helpers.isActionState;
-        kinds.spawner = harness.core.spawner();
 
         try harness.run("go");
         const prompts_before = harness.log.count(.prompt_start);
@@ -9696,7 +9665,6 @@ test "cancelling a pending restart clears status, runs queued prompts, and does 
         }, options);
         defer harness.deinit();
         harness.log.skip = helpers.isActionState;
-        kinds.spawner = harness.core.spawner();
 
         try harness.run("go");
         const prompts_before = harness.log.count(.prompt_start);
@@ -10719,7 +10687,7 @@ test "a child agent lists and triggers the actions of its running call" {
             .execute = waitForAction,
             .actions = &.{.{ .name = "stop", .label = "stop" }},
         });
-        try builder.register(kinds.tool());
+        try builder.register(tools.agent.spawn_tool);
         var default = agents.default;
         default.prompt = "sub system";
         kinds.definitions = try arena.dupe(agents.Definition, &.{default});
@@ -10739,7 +10707,6 @@ test "a child agent lists and triggers the actions of its running call" {
             .{ .text = &.{"stopped"}, .prompt = "wait" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.submit("go");
         const call_id = for (0..5_000) |_| {
@@ -11429,7 +11396,6 @@ test "a root and its child agent read the place of the root's directory" {
         }, options);
         var harness_deinited = false;
         defer if (!harness_deinited) harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.run("in work");
         try testing.expect(std.mem.find(u8, harness.script.answered(0).?.system, work) != null);
@@ -11554,7 +11520,6 @@ test "a cd moves the agent to the place of another directory and its later child
         .{ .text = &.{"done"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
-    kinds.spawner = harness.core.spawner();
 
     try harness.run("go");
     try harness.script.waitForCount(7);
@@ -11862,7 +11827,6 @@ test "a cd runs the change_directory hooks with the old and new directory and th
             .{ .text = &.{"done"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         harness.log.skip = helpers.isActionState;
         try harness.runAndWake("go");
@@ -13415,7 +13379,6 @@ test "the reply of a child agent tells the parent which files that it read the c
             .{ .text = &.{"done"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.runAndWake("go");
 
@@ -13434,7 +13397,7 @@ test "the reply of a child agent tells the parent which files that it read the c
 }
 
 fn reachTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
-    const available = ctx.tools.?;
+    const available = ctx.runtime.?.tools.?;
     const echo = if (available.find("echo") != null) "yes" else "no";
     const core = if (available.find("agent__spawn") != null) "yes" else "no";
     return tools.plainResult(arena, arena.print("echo {s}, agent {s}", .{ echo, core }) catch "", false);
@@ -13455,9 +13418,9 @@ fn agentRegistry(arena: std.mem.Allocator, kinds: *tools.agent.Agents) !Registry
             .execute = reachTool,
         },
     );
-    try builder.register(kinds.tool());
-    try builder.register(kinds.messageTool());
-    try builder.register(kinds.interruptTool());
+    try builder.register(tools.agent.spawn_tool);
+    try builder.register(tools.agent.message_tool);
+    try builder.register(tools.agent.interrupt_tool);
     var default = agents.default;
     default.prompt = "sub system";
     kinds.definitions = try arena.dupe(agents.Definition, &.{default});
@@ -13480,6 +13443,7 @@ test "agent__spawn errors return at once and start no agent" {
         });
         var options = testOptions(&.{});
         options.registry = &registry;
+        options.agents = &kinds;
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
             .{
@@ -13493,7 +13457,6 @@ test "agent__spawn errors return at once and start no agent" {
             .{ .text = &.{"done"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.run("go");
 
@@ -13525,6 +13488,7 @@ test "a child agent at the depth limit runs in a fresh context without agent__sp
         const registry = try agentRegistry(arena, &kinds);
         var options = testOptions(&.{});
         options.registry = &registry;
+        options.agents = &kinds;
         options.limits = .{ .depth = 1 };
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
@@ -13547,7 +13511,6 @@ test "a child agent at the depth limit runs in a fresh context without agent__sp
             .{ .text = &.{"done"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.runAndWake("go");
 
@@ -13623,6 +13586,7 @@ test "an agent with no model of its own runs on its parent's model and level" {
         };
         var options = testOptions(&.{});
         options.registry = &registry;
+        options.agents = &kinds;
         options.models = &choices;
         options.level = .high;
         var harness: Harness = undefined;
@@ -13654,7 +13618,6 @@ test "an agent with no model of its own runs on its parent's model and level" {
             .{ .text = &.{"done"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.run("go");
         try harness.script.waitForCount(5);
@@ -13701,7 +13664,7 @@ test "a choice for a child agent changes only that child agent's model" {
                 .execute = Pick.execute,
             },
         );
-        try builder.register(kinds.tool());
+        try builder.register(tools.agent.spawn_tool);
         const registry = builder.registry();
         kinds.definitions = &.{agents.default};
         var options = testOptions(&.{});
@@ -13720,7 +13683,6 @@ test "a choice for a child agent changes only that child agent's model" {
             .{ .text = &.{"done"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
         Pick.core = harness.core;
 
         try harness.runAndWake("go");
@@ -13757,7 +13719,6 @@ test "a prompt to a running child agent waits in its queue and runs after its tu
             .{ .text = &.{"done"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         const id = try arena.print("{s}/1", .{harness.core.id});
         try harness.run("go");
@@ -13861,7 +13822,6 @@ fn promptQuiescentChild(io: std.Io, unload: Core.Unload) !PromptedChild {
     }, options);
     defer harness.deinit();
     harness.log.skip = helpers.isActionState;
-    kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     try harness.log.waitForRunEnds(1);
@@ -13962,7 +13922,6 @@ test "a prompt to a quiescent grandchild while its parent finishes runs the gran
             harness.deinit();
         }
         harness.log.skip = helpers.isActionState;
-        kinds.spawner = harness.core.spawner();
 
         try harness.submit("go");
         try harness.script.waitForCount(5);
@@ -14036,7 +13995,6 @@ test "a connection subscribed to two agents gets both transcripts, each tagged w
         }, options);
         defer harness.deinit();
         defer gate.set(io);
-        kinds.spawner = harness.core.spawner();
 
         try harness.run("go");
         const root = harness.core.id;
@@ -14095,7 +14053,6 @@ test "a subscriber to a child agent gets the child agent's start, run state and 
             .{ .text = &.{"done"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.run("go");
         const id = try arena.print("{s}/1", .{harness.core.id});
@@ -14154,7 +14111,6 @@ test "an agent's notice reaches each connection subscribed to that agent once" {
             .{ .text = &.{"done"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.run("go");
         const id = try arena.print("{s}/1", .{harness.core.id});
@@ -14204,7 +14160,6 @@ test "every UI gets each agent's model and level in agent_start and agent_update
             .{ .text = &.{"done"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
         harness.log.skip = null;
 
         try harness.run("go");
@@ -14261,7 +14216,6 @@ test "a UI that is not subscribed to a child agent gets its run state" {
             .{ .text = &.{"done"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
         harness.log.skip = helpers.isActionState;
 
         try harness.run("go");
@@ -14315,7 +14269,6 @@ test "a subscriber to a child agent gets its actions, and its interrupt ends the
             .{ .text = &.{"done"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.run("go");
         const id = try arena.print("{s}/1", .{harness.core.id});
@@ -14369,7 +14322,6 @@ test "a child agent's retry discards its streamed text for its subscribers only"
         }, options);
         defer harness.deinit();
         defer gate.set(io);
-        kinds.spawner = harness.core.spawner();
 
         try harness.run("go");
         const id = try arena.print("{s}/1", .{harness.core.id});
@@ -14425,7 +14377,6 @@ test "a child agent with agent__spawn starts a child agent above the depth limit
             .{ .text = &.{"done"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.run("go");
         try harness.script.waitForCount(5);
@@ -14464,7 +14415,6 @@ test "the system prompt shows the agent namespace description once" {
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{.{ .text = &.{"done"} }}, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.run("go");
 
@@ -14489,7 +14439,6 @@ test "jig.limits.depth 0 leaves out every agent tool" {
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{.{ .text = &.{"done"} }}, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.run("go");
         try testing.expect(hasTool(harness.request(0).tools, "echo"));
@@ -14529,7 +14478,6 @@ test "jig.limits.agents caps active child agents and jig.limits.jobs caps concur
             defer harness.deinit();
             defer gate1.set(io);
             defer gate2.set(io);
-            kinds.spawner = harness.core.spawner();
 
             const first = harness.core.spawnFrom(arena, harness.core.id, "one", null, "p1", null);
             try testing.expectEqual(@as(u32, 1), first.ok.number);
@@ -14585,7 +14533,6 @@ test "jig.limits.agents caps active child agents and jig.limits.jobs caps concur
                 .{ .text = &.{"root"} },
             }, options);
             defer harness.deinit();
-            kinds.spawner = harness.core.spawner();
 
             const first = harness.core.spawnFrom(arena, harness.core.id, "one", null, "p1", null);
             try testing.expectEqual(@as(u32, 1), first.ok.number);
@@ -14619,7 +14566,6 @@ test "concurrent spawns cannot exceed jig.limits.agents" {
         }, options);
         defer harness.deinit();
         defer gate.set(io);
-        kinds.spawner = harness.core.spawner();
 
         const Runner = struct {
             const Self = @This();
@@ -14691,7 +14637,6 @@ test "parallel disallowed tool calls do not run in a child agent" {
             .{ .text = &.{"done"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.runAndWake("go");
 
@@ -14728,7 +14673,6 @@ test "an agent call sends the task as a message from the caller, and the child a
             .{ .text = &.{"thanks"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.submit("go");
         try harness.log.waitForRunEnds(1);
@@ -14801,7 +14745,6 @@ test "a lua script starts a child agent, waits on its job, and a message runs it
         }, options);
         defer harness.deinit();
         defer root_ended.set(io);
-        kinds.spawner = harness.core.spawner();
 
         harness.log.skip = helpers.isActionState;
         try harness.submit("go");
@@ -14871,7 +14814,6 @@ test "lua calling agent with background=true detaches a parent-owned job that wa
             .{ .text = &.{"thanks"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.submit("go");
         try harness.log.waitForRunEnds(1);
@@ -14935,7 +14877,6 @@ test "background lua nests its tool calls under the lua call and not its child a
             .{ .text = &.{"all done"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.submit("go");
         try harness.log.waitForRunEnds(2);
@@ -15035,7 +14976,6 @@ test "a root replay during background lua shows the nested agent call and not th
             .{ .text = &.{"all done"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.submit("go");
         try harness.log.waitForRunEnds(1);
@@ -15140,7 +15080,6 @@ test "a root replay while a detached agent from lua runs shows its nested call a
             .{ .text = &.{"agent ended"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.submit("go");
         try harness.log.waitFor(.agent_start, 1);
@@ -15193,7 +15132,6 @@ test "agent prompt includes lua guidance only when lua is enabled" {
             var harness: Harness = undefined;
             try harness.initOptions(io, &.{.{ .text = &.{"ok"}, .prompt = "go" }}, options);
             defer harness.deinit();
-            kinds.spawner = harness.core.spawner();
             try harness.run("go");
             const sent = harness.script.answered(0).?;
             try testing.expect(std.mem.find(u8, sent.system, tools.agent.lua_guideline) != null);
@@ -15213,7 +15151,6 @@ test "agent prompt includes lua guidance only when lua is enabled" {
             var harness: Harness = undefined;
             try harness.initOptions(io, &.{.{ .text = &.{"ok"}, .prompt = "go" }}, options);
             defer harness.deinit();
-            no_lua_kinds.spawner = harness.core.spawner();
             try harness.run("go");
             const sent = harness.script.answered(0).?;
             try testing.expect(std.mem.find(u8, sent.system, tools.agent.lua_guideline) == null);
@@ -15251,7 +15188,6 @@ test "a new child agent skips ids whose files exist" {
             .{ .text = &.{"thanks"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.runAndWake("go");
 
@@ -15293,7 +15229,6 @@ test "parallel child agent calls run concurrently and each reply names its agent
             .{ .text = &.{"thanks"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.submit("go");
         try harness.script.waitForCount(4);
@@ -15351,7 +15286,6 @@ test "a child agent with running child agents ends after their replies" {
             .{ .text = &.{"thanks"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.submit("go");
         try harness.script.waitForCount(5);
@@ -15412,7 +15346,6 @@ test "a child agent waits for its background job and gets its end event" {
         .{ .text = &.{"thanks"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
-    kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     try harness.script.waitForCount(4);
@@ -15484,7 +15417,6 @@ test "an event for a child agent waits while it compacts and starts a run after"
     }, options);
     defer harness.deinit();
     defer compacting.set(io);
-    kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     try harness.script.waitForCount(4);
@@ -15556,7 +15488,6 @@ test "a stopped child agent's background job event is dropped" {
         .{ .text = &.{"pong"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
-    kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     try harness.script.waitForCount(4);
@@ -15617,7 +15548,6 @@ test "stop ends an idle child agent waiting on a background job" {
         .{ .text = &.{"job started"}, .prompt = "run job" },
     }, options);
     defer harness.deinit();
-    kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     try harness.script.waitForCount(4);
@@ -15766,7 +15696,6 @@ fn messageQuiescentChild(io: std.Io, unload: Core.Unload) !void {
         .{ .text = &.{"still in sub"}, .prompt = "move to sub" },
     }, options);
     defer harness.deinit();
-    kinds.spawner = harness.core.spawner();
 
     try harness.submit("start");
     try harness.script.waitForCount(8);
@@ -15861,7 +15790,6 @@ fn messageLines(io: std.Io, unload: Core.Unload) !void {
     }, options);
     defer harness.deinit();
     defer for (&gates) |*gate| gate.set(io);
-    kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     for (&gates, [_]usize{ 1, 4 }) |*gate, step| {
@@ -15958,7 +15886,6 @@ fn messagesJoin(io: std.Io, unload: Core.Unload) !void {
     }, options);
     defer harness.deinit();
     defer child_runs.set(io);
-    kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     try harness.script.waitForCount(3);
@@ -16060,7 +15987,6 @@ fn messageOwnership(io: std.Io, unload: Core.Unload) !void {
     }, options);
     defer harness.deinit();
     defer for (&gates) |*gate| gate.set(io);
-    kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     for (&gates, owner_asked) |*gate, step| {
@@ -16152,7 +16078,6 @@ fn operationPermissions(io: std.Io, unload: Core.Unload) !void {
     }, options);
     defer harness.deinit();
     defer for (&gates) |*gate| gate.set(io);
-    kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     for (&gates, owner_asked) |*gate, step| {
@@ -16290,7 +16215,6 @@ test "agent__message with interrupt steers a running child agent" {
         }, options);
         defer harness.deinit();
         defer child_asked.set(io);
-        kinds.spawner = harness.core.spawner();
 
         try harness.submit("go");
         try harness.script.waitForStep(2);
@@ -16340,7 +16264,6 @@ test "agent__interrupt ends a child agent's run and returns its queued prompts" 
         }, options);
         defer harness.deinit();
         harness.log.skip = helpers.isActionState;
-        kinds.spawner = harness.core.spawner();
 
         try harness.submit("go");
         try harness.script.waitForStep(2);
@@ -16412,7 +16335,6 @@ fn stopRequest(io: std.Io, unload: Core.Unload) !void {
     }, options);
     defer harness.deinit();
     harness.log.skip = helpers.isActionState;
-    kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     try harness.script.waitForStep(3);
@@ -16486,7 +16408,6 @@ test "spawnFrom and agent__spawn accept optional cwd and reject invalid director
         .{ .text = &.{"root-done"} },
     }, options);
     defer harness.deinit();
-    kinds.spawner = harness.core.spawner();
 
     const missing = harness.core.spawnFrom(arena, harness.core.id, "bad", null, "p", "../missing");
     try testing.expect(missing == .err);
@@ -16614,7 +16535,6 @@ fn grandchildMessage(io: std.Io, unload: Core.Unload) !void {
     defer harness.deinit();
     defer gate.set(io);
     harness.log.skip = helpers.isActionState;
-    kinds.spawner = harness.core.spawner();
 
     try testing.expectEqual(
         @as(u32, 1),
@@ -16706,7 +16626,6 @@ fn stopReach(io: std.Io, unload: Core.Unload, first: enum { stop, interrupt }) !
     defer harness.deinit();
     defer gate.set(io);
     harness.log.skip = helpers.isActionState;
-    kinds.spawner = harness.core.spawner();
 
     const s0 = UnloadDir.sid;
     const s1 = UnloadDir.sid ++ "/1";
@@ -16778,7 +16697,6 @@ fn interruptReturns(io: std.Io, unload: Core.Unload) !void {
     }, options);
     defer harness.deinit();
     harness.log.skip = helpers.isActionState;
-    kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     try harness.script.waitForStep(2);
@@ -16849,7 +16767,6 @@ test "a prompt queued on a child agent at run end keeps its owner job active unt
         defer harness.deinit();
         defer child_hold.set(io);
         harness.log.skip = helpers.isActionState;
-        kinds.spawner = harness.core.spawner();
 
         try harness.submit("go");
         try harness.script.waitForStep(2);
@@ -16909,7 +16826,6 @@ test "interrupting a running agent leaves its running bash job alive" {
     }, options);
     defer harness.deinit();
     harness.log.skip = helpers.isActionState;
-    kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     try harness.script.waitForStep(1);
@@ -16962,7 +16878,6 @@ test "readHistory and setTitle work on an unloaded quiescent child agent" {
         defer harness.deinit();
         defer gate.set(io);
         harness.log.skip = helpers.isActionState;
-        kinds.spawner = harness.core.spawner();
 
         const child_id = UnloadDir.sid ++ "/1";
         try harness.submit("go");
@@ -17018,7 +16933,6 @@ test "stopping a quiescent child preserves its finished wait outcome and a secon
         }, options);
         defer harness.deinit();
         harness.log.skip = helpers.isActionState;
-        kinds.spawner = harness.core.spawner();
 
         try harness.runAndWake("go");
         try harness.script.waitForCount(4);
@@ -17157,7 +17071,6 @@ test "a message reaches a running child agent, a message to an unknown number fa
             .{ .text = &.{"done"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.submit("go");
         try harness.script.waitForCount(3);
@@ -17218,7 +17131,6 @@ test "a message to a running child agent reaches it at its next turn boundary an
         }, options);
         defer harness.deinit();
         defer child_asked.set(io);
-        kinds.spawner = harness.core.spawner();
 
         try harness.submit("go");
         try harness.script.waitForCount(3);
@@ -17286,7 +17198,6 @@ test "a child agent's message to its parent runs the parent with the prompt and 
         defer harness.deinit();
         defer root_waits.set(io);
         defer root_prompted.set(io);
-        kinds.spawner = harness.core.spawner();
 
         try harness.submit("go");
         try harness.log.waitForRunEnds(1);
@@ -17359,7 +17270,6 @@ test "job and agent ids use separate counters and agent ids advance past existin
         .{ .text = &.{"done"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
-    kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     try harness.script.waitForCount(3);
@@ -17425,7 +17335,6 @@ test "background jobs emit lifecycle messages, attach snapshots, replay tails, a
         .{ .text = &.{"all done"} },
     }, options);
     defer harness.deinit();
-    kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     try harness.log.waitFor(.job_start, 1);
@@ -17553,7 +17462,6 @@ test "the root and a child agent are idle while their jobs run and quiescent aft
     }, options);
     defer harness.deinit();
     harness.log.skip = helpers.isActionState;
-    kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     try harness.log.waitForState("s/1", .idle);
@@ -17637,7 +17545,6 @@ test "an interrupt of an agent without a run is a no-op and leaves its jobs runn
     }, options);
     defer harness.deinit();
     harness.log.skip = helpers.isActionState;
-    kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     try harness.script.waitForCount(2);
@@ -17687,7 +17594,6 @@ test "stop_job from any client stops a running job and validates job ids" {
         .{ .text = &.{"stopped"} },
     }, options);
     defer harness.deinit();
-    kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     try harness.log.waitFor(.job_start, 1);
@@ -17753,7 +17659,7 @@ test "background jobs use the tool call summary for generic tools and bash, and 
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
     var builder: Registry.Builder = try .init(arena);
-    try builder.register(kinds.tool());
+    try builder.register(tools.agent.spawn_tool);
     var default_agent = agents.default;
     default_agent.prompt = "sub system";
     kinds.definitions = try arena.dupe(agents.Definition, &.{default_agent});
@@ -17794,7 +17700,6 @@ test "background jobs use the tool call summary for generic tools and bash, and 
         .{ .text = &.{"after3"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
-    kinds.spawner = harness.core.spawner();
 
     var second: EventLog = .{ .io = io };
     defer second.deinit();
@@ -17896,7 +17801,6 @@ test "a nested child agent's reply goes to the agent that started it, whatever i
             .{ .text = &.{"thanks"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.submit("go");
         try harness.script.waitForCount(5);
@@ -18189,7 +18093,6 @@ test "each agent holds the state of its own run" {
             .{ .text = &.{"ok"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.submit("go");
         try harness.log.waitForRunEnds(1);
@@ -18221,9 +18124,8 @@ test "an interrupt ends the run of any agent and leaves the agents below it runn
         for ([_]?[]const u8{ null, "s/1" }) |target| {
             var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
             defer arena_state.deinit();
-            var kinds: tools.agent.Agents = .{};
             var runs: AgentRuns = .{ .io = io };
-            const registry = try agentRunsRegistry(arena_state.allocator(), &kinds, &runs);
+            const registry = try agentRunsRegistry(arena_state.allocator(), &runs);
             var options = testOptions(&.{});
             options.registry = &registry;
             var harness: Harness = undefined;
@@ -18245,7 +18147,6 @@ test "an interrupt ends the run of any agent and leaves the agents below it runn
             }, options);
             defer harness.deinit();
             harness.log.skip = helpers.isActionState;
-            kinds.spawner = harness.core.spawner();
             const id = target orelse harness.core.root.agentId();
 
             try harness.submit("go");
@@ -18307,7 +18208,6 @@ test "after a restart, the child agents of the session's files are in the tree, 
             }, options);
             defer harness.deinit();
             defer for (&gates) |*gate| gate.set(io);
-            kinds.spawner = harness.core.spawner();
             try harness.submit("go");
             try harness.script.waitForStep(3);
             gates[0].set(io);
@@ -18326,7 +18226,6 @@ test "after a restart, the child agents of the session's files are in the tree, 
             .{ .text = &.{"deeper"}, .prompt = "dig" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.sendFrom(listing.deliveries(), .{ .attach = .{} });
         try listing.waitFor(.response, 1);
@@ -18426,7 +18325,6 @@ fn messageFromSender(io: std.Io, unload: Core.Unload) !void {
             .{ .text = &.{"looked again"}, .prompt = "look" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
         try harness.runAndWake("go");
         try harness.script.waitForCount(6);
         try harness.waitIdle(harness.core.id);
@@ -18445,7 +18343,6 @@ fn messageFromSender(io: std.Io, unload: Core.Unload) !void {
     var harness: Harness = undefined;
     try harness.initOptions(io, &.{}, options);
     defer harness.deinit();
-    kinds.spawner = harness.core.spawner();
     try harness.sendFrom(restored.deliveries(), .{ .replay = .{ .agent = try testing.allocator.dupe(u8, child_id) } });
     try restored.waitFor(.replay_end, 1);
     try expectPrompts(&restored, sid);
@@ -18496,7 +18393,6 @@ test "UIs learn when an agent joins the tree, and it stays after its work ends" 
             .{ .text = &.{"thanks"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.submit("go");
         try harness.script.waitForCount(5);
@@ -19620,10 +19516,9 @@ test "stop ends a child agent that waits for a pending model along with its idle
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var kinds: tools.agent.Agents = .{};
         var gate: RunGate = .{ .io = io, .id = "s/2" };
         var builder: Registry.Builder = try .init(arena);
-        try builder.register(kinds.tool());
+        try builder.register(tools.agent.spawn_tool);
         try builder.hook(.{ .name = "gate", .ctx = &gate, .run_start = RunGate.start });
         const registry = builder.registry();
         var options = testOptions(&.{});
@@ -19646,7 +19541,6 @@ test "stop ends a child agent that waits for a pending model along with its idle
         }, options);
         defer harness.deinit();
         defer gate.open.set(io);
-        kinds.spawner = harness.core.spawner();
 
         try harness.run("go");
         gate.entered.waitUncancelable(io);
@@ -20165,7 +20059,6 @@ test "an agent's usage counts its child agents' and keeps its own context size" 
             .{ .text = &.{"done"}, .usage = .{ .input = 320 }, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.submit("go");
         try harness.script.waitForCount(3);
@@ -20385,9 +20278,9 @@ const AgentRuns = struct {
     }
 };
 
-fn agentRunsRegistry(arena: std.mem.Allocator, kinds: *tools.agent.Agents, runs: *AgentRuns) !Registry {
+fn agentRunsRegistry(arena: std.mem.Allocator, runs: *AgentRuns) !Registry {
     var builder: Registry.Builder = try .init(arena);
-    try builder.register(kinds.tool());
+    try builder.register(tools.agent.spawn_tool);
     try builder.hook(runs.hook());
     return builder.registry();
 }
@@ -20400,9 +20293,8 @@ test "the run hooks fire for each agent's run and name its agent" {
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var kinds: tools.agent.Agents = .{};
         var runs: AgentRuns = .{ .io = io };
-        const registry = try agentRunsRegistry(arena, &kinds, &runs);
+        const registry = try agentRunsRegistry(arena, &runs);
         var options = testOptions(&.{});
         options.registry = &registry;
         var harness: Harness = undefined;
@@ -20417,7 +20309,6 @@ test "the run hooks fire for each agent's run and name its agent" {
             .{ .text = &.{"done"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.runAndWake("go");
 
@@ -20437,9 +20328,8 @@ test "a before_run_end hook continues a child agent's run" {
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var kinds: tools.agent.Agents = .{};
         var runs: AgentRuns = .{ .io = io, .again = "s/1" };
-        const registry = try agentRunsRegistry(arena, &kinds, &runs);
+        const registry = try agentRunsRegistry(arena, &runs);
         var options = testOptions(&.{});
         options.registry = &registry;
         var harness: Harness = undefined;
@@ -20455,7 +20345,6 @@ test "a before_run_end hook continues a child agent's run" {
             .{ .text = &.{"done"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.runAndWake("go");
 
@@ -20489,10 +20378,9 @@ test "a child agent interrupted during its run_start hooks ends its run" {
         const io = sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
-        var kinds: tools.agent.Agents = .{};
         var gate: ChildGate = .{ .io = io };
         var builder: Registry.Builder = try .init(arena_state.allocator());
-        try builder.register(kinds.tool());
+        try builder.register(tools.agent.spawn_tool);
         try builder.hook(.{ .name = "gate", .ctx = &gate, .run_start = ChildGate.start });
         const registry = builder.registry();
         var options = testOptions(&.{});
@@ -20509,7 +20397,6 @@ test "a child agent interrupted during its run_start hooks ends its run" {
         }, options);
         defer harness.deinit();
         defer gate.open.set(io);
-        kinds.spawner = harness.core.spawner();
 
         try harness.submit("go");
         gate.entered.waitUncancelable(io);
@@ -20543,10 +20430,9 @@ test "a run_start hook can select the model of its agent" {
         const io = sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
-        var kinds: tools.agent.Agents = .{};
         var select: StartSelect = .{};
         var builder: Registry.Builder = try .init(arena_state.allocator());
-        try builder.register(kinds.tool());
+        try builder.register(tools.agent.spawn_tool);
         try builder.hook(.{ .name = "select", .ctx = &select, .run_start = StartSelect.start });
         const registry = builder.registry();
         var options = testOptions(&.{});
@@ -20564,7 +20450,6 @@ test "a run_start hook can select the model of its agent" {
         }, options);
         defer harness.deinit();
         select.core = harness.core;
-        kinds.spawner = harness.core.spawner();
 
         try harness.runAndWake("go");
         try testing.expectEqual(4, harness.script.count());
@@ -20730,10 +20615,9 @@ test "before_run_end hooks continue any agent's run a limited number of times in
         for (cases) |case| {
             var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
             defer arena_state.deinit();
-            var kinds: tools.agent.Agents = .{};
             var continuer: Continuer = .{ .left = .init(1000) };
             var builder: Registry.Builder = try .init(arena_state.allocator());
-            try builder.register(kinds.tool());
+            try builder.register(tools.agent.spawn_tool);
             try builder.hook(continuer.hook());
             const registry = builder.registry();
             var options = testOptions(&.{});
@@ -20743,7 +20627,6 @@ test "before_run_end hooks continue any agent's run a limited number of times in
             var harness: Harness = undefined;
             try harness.initOptions(io, case.steps, options);
             defer harness.deinit();
-            kinds.spawner = harness.core.spawner();
             continuer.agent = case.agent orelse harness.core.root.agentId();
 
             try harness.submit("go");
@@ -20803,10 +20686,9 @@ test "a new run of any agent resets how often before_run_end hooks continued it"
         for (cases) |case| {
             var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
             defer arena_state.deinit();
-            var kinds: tools.agent.Agents = .{};
             var continuer: Continuer = .{ .left = .init(1000) };
             var builder: Registry.Builder = try .init(arena_state.allocator());
-            try builder.register(kinds.tool());
+            try builder.register(tools.agent.spawn_tool);
             try builder.hook(continuer.hook());
             const registry = builder.registry();
             var options = testOptions(&.{});
@@ -20816,7 +20698,6 @@ test "a new run of any agent resets how often before_run_end hooks continued it"
             var harness: Harness = undefined;
             try harness.initOptions(io, case.steps, options);
             defer harness.deinit();
-            kinds.spawner = harness.core.spawner();
             continuer.agent = case.agent orelse harness.core.root.agentId();
 
             try harness.submit("go");
@@ -21596,7 +21477,6 @@ test "send_event reaches every agent it names" {
             .{ .text = &.{"noted"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.run("go");
         try harness.script.waitForCount(3);
@@ -21647,7 +21527,6 @@ test "sendPayloadFrom with run_if_idle false to a quiescent child ignores agent 
             .{ .text = &.{"root saw child2"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.run("go");
         try harness.script.waitForCount(3);
@@ -23645,6 +23524,55 @@ test "retained tools.Runtime gates Lua runtime and Store calls safely after core
     try testing.expect(chat_out == .err);
     const send_out = retained.send(arena, &.{0}, .{ .text = "hi" }, false, false);
     try testing.expect(send_out.is_error);
+
+    var abort: Latch = .{};
+    const dummy_ctx: tools.Context = .{ .io = io, .environ = .empty, .abort = &abort };
+    try testing.expect(retained.spawnAgent(dummy_ctx, arena, .{
+        .title = "after",
+        .agent = "default",
+        .task = "noop",
+    }).is_error);
+    try testing.expect(retained.sendAgentMessage(dummy_ctx, arena, &.{0}, "hi", false).is_error);
+    try testing.expect(retained.interruptAgent(arena, 0).is_error);
+    try testing.expect(retained.acquireJobs() == null);
+    try testing.expect(!retained.hasJobs());
+}
+
+test "tools.Runtime.JobsLease keeps owned_jobs alive until release during core.stop" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{}, testOptions(&.{}));
+    const core = harness.core;
+    const retained = try core.runtime(core.id).?.retain(arena);
+    defer retained.release();
+
+    const lease = retained.acquireJobs().?;
+    var stopped: std.Io.Event = .unset;
+    const Stopper = struct {
+        fn run(h: *Harness, done: *std.Io.Event, run_io: std.Io) void {
+            h.deinit();
+            done.set(run_io);
+        }
+    };
+    var stopper = try io.concurrent(Stopper.run, .{ &harness, &stopped, io });
+
+    const deadline = std.Io.Timestamp.now(io, .awake).addDuration(.fromSeconds(5));
+    while (retained.acquireJobs()) |extra| {
+        extra.release();
+        try testing.expect(std.Io.Timestamp.now(io, .awake).nanoseconds < deadline.nanoseconds);
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+    try testing.expect(!stopped.isSet());
+    const listed = try lease.jobs.list(arena, core.id);
+    try testing.expectEqual(@as(usize, 0), listed.len);
+
+    lease.release();
+    stopper.await(io);
+    try testing.expect(stopped.isSet());
 }
 test "Session.create, Session.sendStart, and Core job callbacks clean up on tripwire errors" {
     var seeds: helpers.Sim.Seeds = .selected;
@@ -24001,7 +23929,6 @@ test "unseen child notices stay out of root peers and flush to a late child subs
             .{ .text = &.{"thanks"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         try harness.submit("go");
         try harness.log.waitFor(.agent_start, 1);
@@ -24058,7 +23985,6 @@ test "message with duplicate recipient numbers sends once" {
         }, options);
         defer harness.deinit();
         defer child_seen.set(io);
-        kinds.spawner = harness.core.spawner();
 
         try harness.submit("go");
         try harness.log.waitFor(.agent_start, 1);
@@ -24810,7 +24736,6 @@ test "a full-queue send failure from an ancestor without a tracker cleans up saf
             .{ .text = &.{"drained"}, .prompt = "first" },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.core.spawner();
 
         const child_id = "20260102T030405-0123abcd/1";
         try harness.submit("start");
@@ -24887,7 +24812,6 @@ test "cancelling a pending restart resumes a paused run and runs waking events" 
         }, options);
         defer harness.deinit();
         harness.log.skip = helpers.isActionState;
-        kinds.spawner = harness.core.spawner();
 
         try harness.submit("go");
         try harness.script.waitForCount(3);

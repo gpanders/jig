@@ -884,9 +884,9 @@ pub const Reloader = struct {
         } else null;
 
         var builder: Registry.Builder = try .init(arena);
-        try builder.register(gen.agent_kinds.tool());
-        try builder.register(gen.agent_kinds.messageTool());
-        try builder.register(gen.agent_kinds.interruptTool());
+        try builder.register(tools.agent.spawn_tool);
+        try builder.register(tools.agent.message_tool);
+        try builder.register(tools.agent.interrupt_tool);
 
         var settings = self.defaults;
         if (init_source) |source| {
@@ -960,7 +960,6 @@ pub const Reloader = struct {
         };
         gen.agent_kinds.definitions = found_agents.definitions;
         gen.agent_kinds.root_agent = found_agents.root;
-        gen.agent_kinds.spawner = core.spawner();
         gen.first_place = .{
             .cwd = self.cwd,
             .prompt = &gen.prompt_source,
@@ -1479,10 +1478,6 @@ pub fn runCore(init: std.process.Init, options: CoreSetup) !void {
         core.on_ending = end.hangup();
     }
 
-    if (options.agents) |kinds| kinds.spawner = core.spawner();
-    defer if (options.agents) |kinds| {
-        kinds.spawner = null;
-    };
     try core.start();
     defer core.stop();
     if (options.host) |host| host.startTimers();

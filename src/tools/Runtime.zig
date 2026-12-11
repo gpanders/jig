@@ -9,8 +9,9 @@ const models = @import("../providers/models.zig");
 const provider = @import("../providers/provider.zig");
 const Journal = @import("../session/Journal.zig");
 const Store = @import("../session/Store.zig");
+const agent = @import("agent.zig");
 const lua = @import("lua.zig");
-const tools = @import("tools.zig");
+const tool_mod = @import("tools.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -19,9 +20,14 @@ const Runtime = @This();
 pub const StoreError = Store.SetError || error{Unavailable};
 pub const StoreReadError = Allocator.Error || error{Unavailable};
 
-ptr: *anyopaque,
+var noop_state: u8 = 0;
+const noop_vtable: VTable = .{};
+
+ptr: *anyopaque = @ptrCast(&noop_state),
 agent_id: []const u8 = "",
-vtable: *const VTable,
+vtable: *const VTable = &noop_vtable,
+tools: ?tool_mod.Tools = null,
+direct_jobs: ?*tool_mod.Jobs = null,
 
 pub const VTable = struct {
     retain: *const fn (ptr: *anyopaque) void = noopRetain,
@@ -29,22 +35,22 @@ pub const VTable = struct {
     display: ?*const fn (
         ptr: *anyopaque,
         agent_id: []const u8,
-        metadata: tools.Context.Metadata,
+        metadata: tool_mod.Context.Metadata,
         abort: *const Latch,
-        item: tools.Display.Item,
+        item: tool_mod.Display.Item,
     ) anyerror!void = null,
     notify: ?*const fn (
         ptr: *anyopaque,
         agent_id: []const u8,
-        level: tools.Notify.Level,
+        level: tool_mod.Notify.Level,
         text: []const u8,
     ) void = null,
     notify_bundle: ?*const fn (
         ptr: *anyopaque,
         agent_id: []const u8,
-        level: tools.Notify.Level,
+        level: tool_mod.Notify.Level,
         content_bundle: content.Bundle,
-        alert: ?tools.Notify.Alert,
+        alert: ?tool_mod.Notify.Alert,
     ) void = null,
     model_text: ?*const fn (
         ptr: *anyopaque,
@@ -85,7 +91,7 @@ pub const VTable = struct {
         payload: lua.SendPayload,
         interrupt: bool,
         allow_self: bool,
-    ) tools.Result = null,
+    ) tool_mod.Result = null,
     vars_get: ?*const fn (
         ptr: *anyopaque,
         arena: Allocator,
@@ -123,6 +129,41 @@ pub const VTable = struct {
     store_clear: ?*const fn (
         ptr: *anyopaque,
     ) StoreError!void = null,
+    spawn_agent: ?*const fn (
+        ptr: *anyopaque,
+        agent_id: []const u8,
+        ctx: tool_mod.Context,
+        arena: Allocator,
+        req: agent.SpawnRequest,
+    ) tool_mod.Result = null,
+    send_agent_message: ?*const fn (
+        ptr: *anyopaque,
+        agent_id: []const u8,
+        ctx: tool_mod.Context,
+        arena: Allocator,
+        to: []const u32,
+        text: []const u8,
+        interrupt: bool,
+    ) tool_mod.Result = null,
+    interrupt_agent: ?*const fn (
+        ptr: *anyopaque,
+        agent_id: []const u8,
+        arena: Allocator,
+        number: u32,
+    ) tool_mod.Result = null,
+    acquire_jobs: ?*const fn (ptr: *anyopaque) ?JobsLease = null,
+};
+
+/// Scoped lease on the backing `Jobs` pool. Call `release` before the
+/// owning scope returns so `Core.stop` can drain in-flight job access.
+pub const JobsLease = struct {
+    jobs: *tool_mod.Jobs,
+    ctx: ?*anyopaque = null,
+    release_fn: ?*const fn (*anyopaque) void = null,
+
+    pub fn release(self: JobsLease) void {
+        if (self.release_fn) |func| func(self.ctx.?);
+    }
 };
 
 fn noopRetain(_: *anyopaque) void {}
@@ -137,6 +178,8 @@ pub fn retain(self: Runtime, arena: Allocator) Allocator.Error!Runtime {
         .ptr = self.ptr,
         .agent_id = owned_agent,
         .vtable = self.vtable,
+        .tools = self.tools,
+        .direct_jobs = self.direct_jobs,
     };
 }
 
@@ -145,19 +188,49 @@ pub fn release(self: Runtime) void {
     self.vtable.release(self.ptr);
 }
 
+/// Returns a copy of this runtime with `next` as its tool registry handle.
+pub fn withTools(self: Runtime, next: ?tool_mod.Tools) Runtime {
+    var copy = self;
+    copy.tools = next;
+    return copy;
+}
+
+/// Returns a copy of this runtime with `jobs_ptr` as its direct jobs handle for tests.
+pub fn withJobs(self: Runtime, jobs_ptr: ?*tool_mod.Jobs) Runtime {
+    var copy = self;
+    copy.direct_jobs = jobs_ptr;
+    return copy;
+}
+
+/// Acquires a scoped lease on the background jobs manager when available and open.
+pub fn acquireJobs(self: Runtime) ?JobsLease {
+    if (self.vtable.acquire_jobs) |func| return func(self.ptr);
+    if (self.direct_jobs) |jobs_ptr| return .{ .jobs = jobs_ptr };
+    return null;
+}
+
+/// Reports whether a background jobs manager is currently available.
+pub fn hasJobs(self: Runtime) bool {
+    if (self.acquireJobs()) |lease| {
+        lease.release();
+        return true;
+    }
+    return false;
+}
+
 /// Emits a user-facing display or surface update on the calling agent.
 pub fn display(
     self: Runtime,
-    metadata: tools.Context.Metadata,
+    metadata: tool_mod.Context.Metadata,
     abort: *const Latch,
-    item: tools.Display.Item,
+    item: tool_mod.Display.Item,
 ) anyerror!void {
     const func = self.vtable.display orelse return error.Unavailable;
     return func(self.ptr, self.agent_id, metadata, abort, item);
 }
 
 /// Sends a plain notification to the calling agent.
-pub fn notify(self: Runtime, level: tools.Notify.Level, text: []const u8) void {
+pub fn notify(self: Runtime, level: tool_mod.Notify.Level, text: []const u8) void {
     const func = self.vtable.notify orelse return;
     func(self.ptr, self.agent_id, level, text);
 }
@@ -165,9 +238,9 @@ pub fn notify(self: Runtime, level: tools.Notify.Level, text: []const u8) void {
 /// Sends a MIME-bundled notification to the calling agent.
 pub fn notifyBundle(
     self: Runtime,
-    level: tools.Notify.Level,
+    level: tool_mod.Notify.Level,
     content_bundle: content.Bundle,
-    alert: ?tools.Notify.Alert,
+    alert: ?tool_mod.Notify.Alert,
 ) void {
     if (self.vtable.notify_bundle) |func| {
         func(self.ptr, self.agent_id, level, content_bundle, alert);
@@ -232,8 +305,8 @@ pub fn send(
     payload: lua.SendPayload,
     interrupt: bool,
     allow_self: bool,
-) tools.Result {
-    const func = self.vtable.send orelse return tools.plainResult(arena, "not sent: unavailable", true);
+) tool_mod.Result {
+    const func = self.vtable.send orelse return tool_mod.plainResult(arena, "not sent: unavailable", true);
     return func(self.ptr, self.agent_id, arena, to, payload, interrupt, allow_self);
 }
 
@@ -277,8 +350,41 @@ pub fn storeClear(self: Runtime) StoreError!void {
     return func(self.ptr);
 }
 
+/// Starts a child agent on the calling agent's runtime.
+pub fn spawnAgent(
+    self: Runtime,
+    ctx: tool_mod.Context,
+    arena: Allocator,
+    req: agent.SpawnRequest,
+) tool_mod.Result {
+    const func = self.vtable.spawn_agent orelse
+        return tool_mod.plainResult(arena, "child agents cannot run here", true);
+    return func(self.ptr, self.agent_id, ctx, arena, req);
+}
+
+/// Sends a message to one or more agents on the calling agent's runtime.
+pub fn sendAgentMessage(
+    self: Runtime,
+    ctx: tool_mod.Context,
+    arena: Allocator,
+    to: []const u32,
+    text: []const u8,
+    interrupt: bool,
+) tool_mod.Result {
+    const func = self.vtable.send_agent_message orelse
+        return tool_mod.plainResult(arena, "messages cannot be sent here", true);
+    return func(self.ptr, self.agent_id, ctx, arena, to, text, interrupt);
+}
+
+/// Ends the current run of the agent identified by `number`.
+pub fn interruptAgent(self: Runtime, arena: Allocator, number: u32) tool_mod.Result {
+    const func = self.vtable.interrupt_agent orelse
+        return tool_mod.plainResult(arena, "agents cannot be interrupted here", true);
+    return func(self.ptr, self.agent_id, arena, number);
+}
+
 /// Adapts this runtime to a `tools.Notify` sink valid for the lifetime of `self`.
-pub fn asNotify(self: *const Runtime) tools.Notify {
+pub fn asNotify(self: *const Runtime) tool_mod.Notify {
     return .{
         .ctx = @constCast(self),
         .send = notifySendAdapter,
@@ -287,7 +393,7 @@ pub fn asNotify(self: *const Runtime) tools.Notify {
 }
 
 /// Wraps a `tools.Notify` sink in a non-ref-counted `Runtime` for tests.
-pub fn fromNotify(sink: *const tools.Notify) Runtime {
+pub fn fromNotify(sink: *const tool_mod.Notify) Runtime {
     return .{
         .ptr = @constCast(sink),
         .vtable = &notify_vtable,
@@ -340,32 +446,32 @@ fn storeClearDirect(ptr: *anyopaque) StoreError!void {
     return store.clear();
 }
 
-fn notifyForward(ptr: *anyopaque, _: []const u8, level: tools.Notify.Level, text: []const u8) void {
-    const sink: *const tools.Notify = @ptrCast(@alignCast(ptr));
+fn notifyForward(ptr: *anyopaque, _: []const u8, level: tool_mod.Notify.Level, text: []const u8) void {
+    const sink: *const tool_mod.Notify = @ptrCast(@alignCast(ptr));
     sink.send(sink.ctx, level, text);
 }
 
 fn notifyBundleForward(
     ptr: *anyopaque,
     _: []const u8,
-    level: tools.Notify.Level,
+    level: tool_mod.Notify.Level,
     content_bundle: content.Bundle,
-    alert: ?tools.Notify.Alert,
+    alert: ?tool_mod.Notify.Alert,
 ) void {
-    const sink: *const tools.Notify = @ptrCast(@alignCast(ptr));
+    const sink: *const tool_mod.Notify = @ptrCast(@alignCast(ptr));
     sink.bundle(level, content_bundle, alert);
 }
 
-fn notifySendAdapter(ctx: *anyopaque, level: tools.Notify.Level, text: []const u8) void {
+fn notifySendAdapter(ctx: *anyopaque, level: tool_mod.Notify.Level, text: []const u8) void {
     const self: *const Runtime = @ptrCast(@alignCast(ctx));
     self.notify(level, text);
 }
 
 fn notifyBundleAdapter(
     ctx: *anyopaque,
-    level: tools.Notify.Level,
+    level: tool_mod.Notify.Level,
     content_bundle: content.Bundle,
-    alert: ?tools.Notify.Alert,
+    alert: ?tool_mod.Notify.Alert,
 ) void {
     const self: *const Runtime = @ptrCast(@alignCast(ctx));
     self.notifyBundle(level, content_bundle, alert);

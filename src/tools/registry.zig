@@ -337,7 +337,12 @@ pub const Registry = struct {
         }
         if (run_bg) return startGenericJob(ctx, arena, tool, run_args);
         if (ctx.detach != null and effective_bg != .never and !tool.handles_detach) {
-            if (ctx.jobs) |jobs| return jobs.runDetachable(ctx, arena, tool, run_args);
+            if (ctx.runtime) |rt| {
+                if (rt.acquireJobs()) |lease| {
+                    defer lease.release();
+                    return lease.jobs.runDetachable(ctx, arena, tool, run_args);
+                }
+            }
         }
         return tool.execute(tool, ctx, arena, run_args);
     }
@@ -348,8 +353,10 @@ pub const Registry = struct {
         tool: *const Tool,
         args_json: []const u8,
     ) tools.Result {
-        const jobs = ctx.jobs orelse return tools.fail(arena, "background jobs are not available here", .{});
-        const id = jobs.startCall(ctx, tool, args_json) catch |err| {
+        const lease = (if (ctx.runtime) |rt| rt.acquireJobs() else null) orelse
+            return tools.fail(arena, "background jobs are not available here", .{});
+        defer lease.release();
+        const id = lease.jobs.startCall(ctx, tool, args_json) catch |err| {
             return switch (err) {
                 error.TooManyJobs => tools.fail(
                     arena,

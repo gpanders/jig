@@ -59,7 +59,8 @@ pub const Context = struct {
     restart: ?*RestartPoint = null,
     /// Receives the detail of a failed call; the shared layer prefers it over the error name.
     detail: ?*?[]const u8 = null,
-    /// Agent-scoped core runtime capabilities (`display`, `notify`). Null when unavailable.
+    /// Agent-scoped core runtime capabilities (`display`, `notify`, Lua runtime,
+    /// store, agents, jobs, and tools registry). Null when unavailable.
     runtime: ?Runtime = null,
     /// Sets the text of the activity that a UI shows while the run goes on.
     /// Null when the call cannot.
@@ -78,8 +79,6 @@ pub const Context = struct {
     /// the job to a specialized task via `handoff`. Null in the foreground or
     /// in sub-tool calls.
     job: ?Jobs.Handle = null,
-    /// Where commands go on in the background. Null when they cannot.
-    jobs: ?*Jobs = null,
     /// Changes the working directory of the agent that made the call. Null
     /// when the call cannot.
     cd: ?Cd = null,
@@ -91,12 +90,8 @@ pub const Context = struct {
     hidden: bool = false,
     /// The depth of the calling agent in the agent tree. The root agent is at 0.
     depth: u32 = 0,
-    /// The tools that the call may run itself. Null when it may run none.
-    tools: ?Tools = null,
     /// The files whose contents went to the model. Null when nothing tracks them.
     seen: ?*Seen = null,
-    /// The agents that `agent__spawn` can start. Null uses the tool's own.
-    agents: ?*const agent.Agents = null,
     /// Skill directories and cache for the `skill` tool. Null disables skill loading.
     skills: ?Skills = null,
     /// Shows the output of the call to the user while it runs. Null when
@@ -297,7 +292,7 @@ pub const Context = struct {
                 .progress,
                 .job,
                 => null,
-                .io, .gpa, .environ, .abort, .jobs, .hidden, .depth, .lua, .tools => @field(self, name),
+                .io, .gpa, .environ, .abort, .hidden, .depth, .lua => @field(self, name),
                 .runtime => blk: {
                     const rt = if (self.runtime) |r| try r.retain(arena) else null;
                     retained_runtime = rt;
@@ -310,11 +305,6 @@ pub const Context = struct {
                 .sandbox => if (self.sandbox) |sb| blk: {
                     const cloned = try arena.create(sandbox.Sandbox);
                     cloned.* = try sb.dupe(arena);
-                    break :blk cloned;
-                } else null,
-                .agents => if (self.agents) |set| blk: {
-                    const cloned = try arena.create(agent.Agents);
-                    cloned.* = try set.dupe(arena);
                     break :blk cloned;
                 } else null,
                 .skills => if (self.skills) |s| blk: {
@@ -1297,11 +1287,13 @@ pub const TestDir = struct {
             .detach = self.detach,
             .sandbox = self.sandbox,
             .actions = self.actions,
-            .jobs = self.jobs,
+            .runtime = .{
+                .tools = .{ .registry = &self.registry },
+                .direct_jobs = self.jobs,
+            },
             .output = self.output,
             .spill = self.spill,
             .call_id = self.call_id,
-            .tools = .{ .registry = &self.registry },
             .metadata = self.metadata,
         };
     }
@@ -1461,8 +1453,6 @@ test "Context.snapshot clears turn-scoped callbacks, retains runtime, and surviv
             .prompt = try caller.dupe(u8, "Be brief"),
             .path = try caller.dupe(u8, "/tmp/helper.md"),
         };
-        const set = try caller.create(agent.Agents);
-        set.* = .{ .definitions = try caller.dupe(agents.Definition, &.{def.*}) };
         const sb = try caller.create(sandbox.Sandbox);
         sb.* = .{ .cwd = try caller.dupe(u8, "/work"), .policy = .{} };
 
@@ -1488,7 +1478,6 @@ test "Context.snapshot clears turn-scoped callbacks, retains runtime, and surviv
             .call_id = try caller.dupe(u8, "call-1"),
             .call_summary = try caller.dupe(u8, "echo hi"),
             .seen = &seen,
-            .agents = set,
             .output = .{ .ctx = @ptrFromInt(8), .send = Stubs.output },
             .nested = .{
                 .ctx = @ptrFromInt(8),
@@ -1530,7 +1519,6 @@ test "Context.snapshot clears turn-scoped callbacks, retains runtime, and surviv
     try testing.expectEqualStrings("call-1", snap.call_id);
     try testing.expectEqualStrings("echo hi", snap.call_summary);
     try testing.expectEqualStrings("/work", snap.sandbox.?.cwd);
-    try testing.expectEqualStrings("helper", snap.agents.?.definitions[0].name);
     try testing.expectEqualStrings("spills", snap.spill.?.sub_path);
     try testing.expectEqualStrings("/tmp/spills", snap.spill.?.path);
     try testing.expectEqualStrings("s1", snap.metadata.session.?);

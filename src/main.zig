@@ -274,9 +274,9 @@ pub fn main(init: std.process.Init) !void {
     // The VM starts only for a user who has an `init.lua`.
     var builder: Registry.Builder = try .init(arena);
     var agent_kinds: tools.agent.Agents = .{};
-    try builder.register(agent_kinds.tool());
-    try builder.register(agent_kinds.messageTool());
-    try builder.register(agent_kinds.interruptTool());
+    try builder.register(tools.agent.spawn_tool);
+    try builder.register(tools.agent.message_tool);
+    try builder.register(tools.agent.interrupt_tool);
     var host: ?*extension.Host = null;
     defer if (host) |lua_host| lua_host.destroy();
     if (init_source) |source| {

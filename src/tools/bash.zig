@@ -942,11 +942,14 @@ fn runCommand(
             } else |_| {}
         }
     };
+    const can_detach = if (ctx.runtime) |rt| rt.hasJobs() else false;
     try select.concurrent(.output, Tail.fill, .{ &tail, ctx.io, stdout });
     try select.concurrent(.stop, waitForStop, .{ ctx.io, ctx.abort, ctx.stopped, timeout });
     try select.concurrent(.exited, std.process.Child.wait, .{ &child, ctx.io });
     waiting = true;
-    if (ctx.detach) |detach| if (ctx.jobs != null) try select.concurrent(.detach, waitForDetach, .{ ctx.io, detach });
+    if (ctx.detach) |detach| {
+        if (can_detach) try select.concurrent(.detach, waitForDetach, .{ ctx.io, detach });
+    }
 
     // A background job can hold the pipe open after the command exits, so the
     // read ends a short time after the exit, or at a stop.
@@ -970,7 +973,7 @@ fn runCommand(
                 graced = true;
             },
             .grace => graced = true,
-            .detach => |moved| if (moved and exited == null and ctx.jobs != null) break,
+            .detach => |moved| if (moved and exited == null and can_detach) break,
         }
     }
 
@@ -997,8 +1000,16 @@ fn runCommand(
             }
         }
         const spilled = if (tail.file) |*file| try file.spilled(arena, tail.total) else null;
+        const jobs_lease = (if (ctx.runtime) |rt| rt.acquireJobs() else null) orelse {
+            killGroup(pid);
+            // ziglint-ignore: Z026: best-effort reap after killing process group
+            _ = child.wait(ctx.io) catch {};
+            handed = true;
+            return invalid(ctx, "background jobs are not available here");
+        };
+        defer jobs_lease.release();
         const id = DetachedProcess.start(
-            ctx.jobs.?,
+            jobs_lease.jobs,
             ctx.metadata.agent_id orelse "",
             ctx.call_id,
             if (ctx.call_summary.len > 0) ctx.call_summary else command,
@@ -1994,7 +2005,7 @@ test "failed job startup reaps the command without publishing a job" {
     defer threaded.deinit();
     var jobs: Jobs = .init(testing.allocator, threaded.io());
     defer jobs.deinit();
-    ctx.jobs = &jobs;
+    ctx.runtime.?.direct_jobs = &jobs;
     Reap.pid = null;
     detach.set(ctx.io);
     const result = runCommand(ctx, dir.arena(), "exec sleep 30", dir.root, 60);
@@ -2236,7 +2247,7 @@ test "background bash handoff spills output after CallState.arena is freed" {
         .gpa = testing.allocator,
         .environ = .empty,
         .abort = &abort,
-        .jobs = &jobs,
+        .runtime = .{ .direct_jobs = &jobs },
         .call_id = try spill_dir.dupe(u8, "call/handoff"),
         .call_summary = try spill_dir.dupe(u8, "seq 1 15000"),
         .spill = .{

@@ -35,46 +35,16 @@ pub const preamble =
 pub const SpawnRequest = struct {
     title: []const u8,
     agent: []const u8,
-    definition: ?*const Definition = null,
     task: []const u8,
     cwd: ?[]const u8 = null,
 };
 
-/// Starts child agents and sends messages between agents. `tool_ctx` carries
-/// the caller's metadata, depth, abort latch, and jobs table. Returned slices
-/// point into `arena`.
-pub const Spawner = struct {
-    ctx: *anyopaque,
-    run: *const fn (
-        ctx: *anyopaque,
-        tool_ctx: tools.Context,
-        arena: Allocator,
-        req: SpawnRequest,
-    ) tools.Result,
-    /// Sends `text` to the agents numbered `to`. With `interrupt`, ends the
-    /// current turn of each recipient that runs.
-    send: ?*const fn (
-        ctx: *anyopaque,
-        tool_ctx: tools.Context,
-        arena: Allocator,
-        to: []const u32,
-        text: []const u8,
-        interrupt: bool,
-    ) tools.Result = null,
-    /// Ends the run of the agent numbered `number` and returns the prompts
-    /// in its queue.
-    interrupt: ?*const fn (ctx: *anyopaque, tool_ctx: tools.Context, arena: Allocator, number: u32) tools.Result =
-        null,
-};
-
-/// The definitions that `agent__spawn` can start. The core sets
-/// `spawner` when it runs. The tool fails until then.
+/// The definitions that `agent__spawn` can start.
 pub const Agents = struct {
     /// Sorted by name, `default` among them.
     definitions: []const Definition = &.{default},
     /// `default` as the root session runs it. Null runs `default` as it is.
     root_agent: ?Definition = null,
-    spawner: ?Spawner = null,
 
     pub fn find(self: *const Agents, name: []const u8) ?*const Definition {
         for (self.definitions) |*definition| {
@@ -88,73 +58,45 @@ pub const Agents = struct {
         if (self.root_agent) |*agent| return agent;
         return self.find(default.name) orelse &default;
     }
+};
 
-    /// A copy of the agent definitions in `arena`.
-    pub fn dupe(self: Agents, arena: Allocator) Allocator.Error!Agents {
-        var out: Agents = undefined;
-        inline for (comptime std.meta.tags(std.meta.FieldEnum(Agents))) |tag| {
-            const name = @tagName(tag);
-            @field(out, name) = switch (tag) {
-                .definitions => blk: {
-                    const defs = try arena.alloc(Definition, self.definitions.len);
-                    for (self.definitions, defs) |def, *dst| dst.* = try def.dupe(arena);
-                    break :blk defs;
-                },
-                .root_agent => if (self.root_agent) |root_def| try root_def.dupe(arena) else null,
-                .spawner => self.spawner,
-            };
-        }
-        return out;
-    }
+/// The `agent__spawn` tool, which starts child agents through `ctx.runtime`.
+pub const spawn_tool: tools.Tool = .{
+    .name = tool_name,
+    .description = description,
+    .namespace_description = namespace_description,
+    .parameters_json = schema.schemaJson(Args),
+    .result_json = schema.schemaJson(SpawnResult),
+    .prompt = guidelines,
+    .prompt_for = promptFor,
+    .concurrent = true,
+    .background = .never,
+    .execute = execute,
+    .render_call = render,
+};
 
-    /// The `agent__spawn` tool, which starts the agents of `self`.
-    pub fn tool(self: *Agents) tools.Tool {
-        return .{
-            .name = tool_name,
-            .description = description,
-            .namespace_description = namespace_description,
-            .parameters_json = schema.schemaJson(Args),
-            .result_json = schema.schemaJson(SpawnResult),
-            .prompt = guidelines,
-            .prompt_for = promptFor,
-            .concurrent = true,
-            .background = .never,
-            .ctx = self,
-            .execute = execute,
-            .render_call = render,
-        };
-    }
+/// The `agent__message` tool, which sends messages between agents through `ctx.runtime`.
+pub const message_tool: tools.Tool = .{
+    .name = message_tool_name,
+    .description = message_description,
+    .namespace_description = namespace_description,
+    .parameters_json = schema.schemaJson(MessageSchema),
+    .result_json = schema.schemaJson(MessageResult),
+    .concurrent = true,
+    .background = .never,
+    .execute = executeMessage,
+    .render_call = renderMessage,
+};
 
-    /// The `agent__message` tool, which sends messages between the agents of
-    /// a tree.
-    pub fn messageTool(self: *Agents) tools.Tool {
-        return .{
-            .name = message_tool_name,
-            .description = message_description,
-            .namespace_description = namespace_description,
-            .parameters_json = schema.schemaJson(MessageSchema),
-            .result_json = schema.schemaJson(MessageResult),
-            .concurrent = true,
-            .background = .never,
-            .ctx = self,
-            .execute = executeMessage,
-            .render_call = renderMessage,
-        };
-    }
-
-    /// The `agent__interrupt` tool, which ends the run of an agent.
-    pub fn interruptTool(self: *Agents) tools.Tool {
-        return .{
-            .name = interrupt_tool_name,
-            .description = interrupt_description,
-            .namespace_description = namespace_description,
-            .parameters_json = schema.schemaJson(InterruptArgs),
-            .concurrent = true,
-            .background = .never,
-            .ctx = self,
-            .execute = executeInterrupt,
-        };
-    }
+/// The `agent__interrupt` tool, which ends the run of an agent through `ctx.runtime`.
+pub const interrupt_tool: tools.Tool = .{
+    .name = interrupt_tool_name,
+    .description = interrupt_description,
+    .namespace_description = namespace_description,
+    .parameters_json = schema.schemaJson(InterruptArgs),
+    .concurrent = true,
+    .background = .never,
+    .execute = executeInterrupt,
 };
 
 pub const SpawnResult = struct {
@@ -188,19 +130,16 @@ const InterruptArgs = struct {
 };
 
 fn executeInterrupt(
-    self_tool: *const tools.Tool,
+    _: *const tools.Tool,
     ctx: tools.Context,
     arena: Allocator,
     args_json: []const u8,
 ) tools.Result {
-    const self: *Agents = @ptrCast(@alignCast(self_tool.ctx.?));
     const Parsed = struct { agent: u32 };
     const args = std.json.parseFromSliceLeaky(Parsed, arena, args_json, .{ .ignore_unknown_fields = true }) catch
         return tools.plainResult(arena, "invalid arguments for agent__interrupt: it needs `agent`", true);
-    const spawner = self.spawner orelse return tools.plainResult(arena, "agents cannot be interrupted here", true);
-    const interrupt = spawner.interrupt orelse
-        return tools.plainResult(arena, "agents cannot be interrupted here", true);
-    return interrupt(spawner.ctx, ctx, arena, args.agent);
+    const rt = ctx.runtime orelse return tools.plainResult(arena, "agents cannot be interrupted here", true);
+    return rt.interruptAgent(arena, args.agent);
 }
 const description =
     \\Start a child agent with a fresh conversation to do one task. It sees
@@ -298,12 +237,11 @@ fn recipients(arena: Allocator, to: std.json.Value) Allocator.Error!?[]const u32
 }
 
 fn executeMessage(
-    self_tool: *const tools.Tool,
+    _: *const tools.Tool,
     ctx: tools.Context,
     arena: Allocator,
     args_json: []const u8,
 ) tools.Result {
-    const self: *Agents = @ptrCast(@alignCast(self_tool.ctx.?));
     const args = std.json.parseFromSliceLeaky(MessageArgs, arena, args_json, .{ .ignore_unknown_fields = true }) catch
         return tools.plainResult(arena, invalid_message, true);
     const to = (recipients(arena, args.to) catch return tools.plainResult(arena, "out of memory", true)) orelse
@@ -314,9 +252,8 @@ fn executeMessage(
         return tools.plainResult(arena, text, true);
     }
     if (args.text.len == 0) return tools.plainResult(arena, invalid_message, true);
-    const spawner = self.spawner orelse return tools.plainResult(arena, "messages cannot be sent here", true);
-    const send = spawner.send orelse return tools.plainResult(arena, "messages cannot be sent here", true);
-    return send(spawner.ctx, ctx, arena, to, args.text, args.interrupt);
+    const rt = ctx.runtime orelse return tools.plainResult(arena, "messages cannot be sent here", true);
+    return rt.sendAgentMessage(ctx, arena, to, args.text, args.interrupt);
 }
 
 fn renderMessage(
@@ -376,31 +313,22 @@ pub const Args = struct {
     }) = null,
 };
 
-fn execute(self_tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
-    const self: *Agents = @ptrCast(@alignCast(self_tool.ctx.?));
+fn execute(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
     const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{ .ignore_unknown_fields = true }) catch
         return tools.plainResult(
             arena,
             "invalid arguments for agent__spawn: it needs a title and a prompt",
             true,
         );
-    const spawner = self.spawner orelse return tools.plainResult(arena, "child agents cannot run here", true);
+    const rt = ctx.runtime orelse return tools.plainResult(arena, "child agents cannot run here", true);
     const title = args.title.value;
     const name = if (args.agent) |agent| agent.value else default.name;
     const cwd = if (args.cwd) |dir| dir.value else null;
-    const definition: ?*const Definition = if (cwd == null)
-        (ctx.agents orelse self).find(name) orelse {
-            const text = arena.print("there is no agent named {s}", .{name}) catch "there is no agent of that name";
-            return tools.plainResult(arena, text, true);
-        }
-    else
-        null;
     const task = arena.print("{s}\n\n{s}", .{ preamble, args.prompt.value }) catch
         return tools.plainResult(arena, "the child agent ran out of memory", true);
-    return spawner.run(spawner.ctx, ctx, arena, .{
+    return rt.spawnAgent(ctx, arena, .{
         .title = title,
         .agent = name,
-        .definition = definition,
         .task = task,
         .cwd = cwd,
     });
@@ -440,12 +368,13 @@ const Started = struct {
 
     fn run(
         ctx: *anyopaque,
+        _: []const u8,
         _: tools.Context,
         _: Allocator,
         req: SpawnRequest,
     ) tools.Result {
         const self: *Started = @ptrCast(@alignCast(ctx));
-        self.name = if (req.definition) |def| def.name else req.agent;
+        self.name = req.agent;
         self.task = req.task;
         self.cwd = req.cwd;
         return .{ .text = "" };
@@ -457,13 +386,12 @@ test "agent__spawn starts the default agent with the task after the preamble" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var started: Started = .{};
-    var set: Agents = .{ .spawner = .{ .ctx = &started, .run = Started.run } };
-    const tool = set.tool();
     var abort: Latch = .{};
-    _ = tool.execute(&tool, .{
+    _ = spawn_tool.execute(&spawn_tool, .{
         .io = testing.io,
         .environ = .empty,
         .abort = &abort,
+        .runtime = .{ .ptr = &started, .vtable = &.{ .spawn_agent = Started.run } },
     }, arena, "{\"title\":\"d\",\"prompt\":\"find x\"}");
     try testing.expectEqualStrings("default", started.name);
     try testing.expectEqualStrings(preamble ++ "\n\nfind x", started.task);
@@ -475,18 +403,17 @@ test "agent__spawn forwards optional cwd and includes it in the call summary" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var started: Started = .{};
-    var set: Agents = .{ .spawner = .{ .ctx = &started, .run = Started.run } };
-    const tool = set.tool();
     var abort: Latch = .{};
     const args = "{\"title\":\"d\",\"prompt\":\"find x\",\"agent\":\"scout\",\"cwd\":\"../other\"}";
-    _ = tool.execute(&tool, .{
+    _ = spawn_tool.execute(&spawn_tool, .{
         .io = testing.io,
         .environ = .empty,
         .abort = &abort,
+        .runtime = .{ .ptr = &started, .vtable = &.{ .spawn_agent = Started.run } },
     }, arena, args);
     try testing.expectEqualStrings("scout", started.name);
     try testing.expectEqualStrings("../other", started.cwd.?);
-    const rendered = (try tool.render_call.?(&tool, .{ .cwd = "." }, arena, args)).?;
+    const rendered = (try spawn_tool.render_call.?(&spawn_tool, .{ .cwd = "." }, arena, args)).?;
     try testing.expectEqualStrings("scout: d (../other)", rendered.summary[0].text);
 }
 
@@ -494,11 +421,9 @@ test "agent render emits a markdown body for the task" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var set: Agents = .{};
-    const tool = set.tool();
 
     const spawn_args = "{\"title\":\"audit\",\"prompt\":\"**check** `x`\"}";
-    const spawn = (try tool.render_call.?(&tool, .{ .cwd = "." }, arena, spawn_args)).?;
+    const spawn = (try spawn_tool.render_call.?(&spawn_tool, .{ .cwd = "." }, arena, spawn_args)).?;
     try testing.expectEqual(@as(usize, 1), spawn.body.len);
     try testing.expectEqualStrings("**check** `x`", spawn.body[0].bundle.markdown().?);
 }
@@ -512,6 +437,7 @@ const Sent = struct {
 
     fn send(
         ctx: *anyopaque,
+        _: []const u8,
         _: tools.Context,
         _: Allocator,
         to: []const u32,
@@ -527,10 +453,13 @@ const Sent = struct {
 };
 
 fn sendMessage(io: std.Io, sent: *Sent, args_json: []const u8) tools.Result {
-    var set: Agents = .{ .spawner = .{ .ctx = sent, .run = Started.run, .send = Sent.send } };
-    const tool = set.messageTool();
     var abort: Latch = .{};
-    return tool.execute(&tool, .{ .io = io, .environ = .empty, .abort = &abort }, sent.arena, args_json);
+    return message_tool.execute(&message_tool, .{
+        .io = io,
+        .environ = .empty,
+        .abort = &abort,
+        .runtime = .{ .ptr = sent, .vtable = &.{ .send_agent_message = Sent.send } },
+    }, sent.arena, args_json);
 }
 
 test "agent__message sends to a number or a list of numbers" {
@@ -570,8 +499,6 @@ test "agent__message refuses arguments without recipients or text" {
     }
     try testing.expectEqual(null, sent.to);
 
-    var set: Agents = .{};
-    const message_tool = set.messageTool();
     try testing.expect(std.mem.find(u8, message_tool.parameters_json, "\"anyOf\"") != null);
     try testing.expect(std.mem.find(u8, message_tool.parameters_json, "\"maxItems\":64") != null);
     try testing.expect(std.mem.find(u8, message_tool.parameters_json, "\"required\":[\"to\",\"text\"]") != null);
@@ -593,18 +520,21 @@ test "agent__message render names the recipients and shows the text as markdown"
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var set: Agents = .{};
-    const tool = set.messageTool();
 
-    const sent = (try tool.render_call.?(&tool, .{ .cwd = "." }, arena, "{\"to\":[1,3],\"text\":\"- step 1\"}")).?;
+    const sent = (try message_tool.render_call.?(
+        &message_tool,
+        .{ .cwd = "." },
+        arena,
+        "{\"to\":[1,3],\"text\":\"- step 1\"}",
+    )).?;
     try testing.expectEqualStrings("to 1, 3", sent.summary[0].text);
     try testing.expectEqualStrings("- step 1", sent.body[0].bundle.markdown().?);
 
-    const one = (try tool.render_call.?(&tool, .{ .cwd = "." }, arena, "{\"to\":2,\"text\":\"hi\"}")).?;
+    const one = (try message_tool.render_call.?(&message_tool, .{ .cwd = "." }, arena, "{\"to\":2,\"text\":\"hi\"}")).?;
     try testing.expectEqualStrings("to 2", one.summary[0].text);
 }
 
-test "agent__interrupt validates agent number, calls spawner.interrupt, and renders target" {
+test "agent__interrupt validates agent number, calls runtime.interruptAgent, and renders target" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -612,42 +542,42 @@ test "agent__interrupt validates agent number, calls spawner.interrupt, and rend
     const Tracker = struct {
         const Self = @This();
         target: ?u32 = null,
-        fn interrupt(raw: *anyopaque, _: tools.Context, _: Allocator, agent: u32) tools.Result {
+        fn interrupt(raw: *anyopaque, _: []const u8, _: Allocator, agent: u32) tools.Result {
             const self: *Self = @ptrCast(@alignCast(raw));
             self.target = agent;
             return .{ .text = "interrupted agent 2" };
         }
     };
     var tracker: Tracker = .{};
-    var set: Agents = .{ .spawner = .{ .ctx = &tracker, .run = Started.run, .interrupt = Tracker.interrupt } };
-    const tool = set.interruptTool();
     var abort: Latch = .{};
-    const ctx: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };
+    const ctx: tools.Context = .{
+        .io = testing.io,
+        .environ = .empty,
+        .abort = &abort,
+        .runtime = .{ .ptr = &tracker, .vtable = &.{ .interrupt_agent = Tracker.interrupt } },
+    };
 
-    const ok = tool.execute(&tool, ctx, arena, "{\"agent\":2}");
+    const ok = interrupt_tool.execute(&interrupt_tool, ctx, arena, "{\"agent\":2}");
     try testing.expect(!ok.is_error);
     try testing.expectEqual(@as(?u32, 2), tracker.target);
     try testing.expectEqualStrings("interrupted agent 2", ok.text);
 
     for ([_][]const u8{ "{}", "{\"agent\":\"x\"}", "{\"agent\":-1}" }) |bad| {
-        const res = tool.execute(&tool, ctx, arena, bad);
+        const res = interrupt_tool.execute(&interrupt_tool, ctx, arena, bad);
         try testing.expect(res.is_error);
         try testing.expect(std.mem.startsWith(u8, res.text, "invalid arguments for agent__interrupt"));
     }
 
-    try testing.expect(std.mem.find(u8, tool.parameters_json, "\"required\":[\"agent\"]") != null);
+    try testing.expect(std.mem.find(u8, interrupt_tool.parameters_json, "\"required\":[\"agent\"]") != null);
 }
 
 test "agent__spawn and agent__message declare structured result schemas" {
-    var set: Agents = .{};
-    const spawn = set.tool();
-    try testing.expect(std.mem.find(u8, spawn.result_json, "\"agent\":{\"type\":\"string\"}") != null);
-    try testing.expect(std.mem.find(u8, spawn.result_json, "\"number\":{\"type\":\"integer\"}") != null);
-    try testing.expect(std.mem.find(u8, spawn.result_json, "\"job\":{\"type\":\"integer\"}") != null);
-    try testing.expect(std.mem.find(u8, spawn.result_json, "\"required\":[\"agent\",\"number\"]") != null);
+    try testing.expect(std.mem.find(u8, spawn_tool.result_json, "\"agent\":{\"type\":\"string\"}") != null);
+    try testing.expect(std.mem.find(u8, spawn_tool.result_json, "\"number\":{\"type\":\"integer\"}") != null);
+    try testing.expect(std.mem.find(u8, spawn_tool.result_json, "\"job\":{\"type\":\"integer\"}") != null);
+    try testing.expect(std.mem.find(u8, spawn_tool.result_json, "\"required\":[\"agent\",\"number\"]") != null);
 
-    const msg = set.messageTool();
-    try testing.expect(std.mem.find(u8, msg.result_json, "\"recipients\":{\"type\":\"array\"") != null);
-    try testing.expect(std.mem.find(u8, msg.result_json, "\"sent\":{\"type\":\"boolean\"}") != null);
-    try testing.expect(std.mem.find(u8, msg.result_json, "\"error\":{\"type\":\"string\"}") != null);
+    try testing.expect(std.mem.find(u8, message_tool.result_json, "\"recipients\":{\"type\":\"array\"") != null);
+    try testing.expect(std.mem.find(u8, message_tool.result_json, "\"sent\":{\"type\":\"boolean\"}") != null);
+    try testing.expect(std.mem.find(u8, message_tool.result_json, "\"error\":{\"type\":\"string\"}") != null);
 }

@@ -2259,7 +2259,7 @@ test "time.sleep yields without blocking other Lua callbacks" {
         );
         const reg = t.builder.registry();
         var base_ctx = t.dir.context();
-        base_ctx.tools = .{ .registry = &reg };
+        base_ctx.runtime = (base_ctx.runtime orelse tools.Runtime{}).withTools(.{ .registry = &reg });
         const CallTask = struct {
             fn run(r: *const @TypeOf(reg), ctx: tools.Context, a: std.mem.Allocator) tools.Result {
                 return r.call(ctx, a, "nap", "{}");
