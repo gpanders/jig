@@ -172,8 +172,6 @@ pub const Tui = struct {
     pending_alerts: std.ArrayList(protocol.Notice.Alert) = .empty,
     /// Persistent surfaces in the current session, in creation order.
     surfaces: std.ArrayList(protocol.Surface) = .empty,
-    /// Surface ids manually closed by the user so later updates do not reopen them.
-    dismissed_surfaces: std.ArrayList([]const u8) = .empty,
     /// The shape of the mouse pointer, which the next frame sends.
     mouse_shape: vaxis.Mouse.Shape = .default,
     /// The shape that the widgets under the pointer ask for while an event routes.
@@ -523,8 +521,6 @@ pub const Tui = struct {
         self.pending_alerts.deinit(self.gpa);
         self.clearSurfaces();
         self.surfaces.deinit(self.gpa);
-        self.clearDismissedSurfaces();
-        self.dismissed_surfaces.deinit(self.gpa);
         if (self.window_title) |title| self.gpa.free(title);
         self.clearAgents();
         self.agents.deinit(self.gpa);
@@ -1816,7 +1812,6 @@ pub const Tui = struct {
         gpa.free(rest.jobs);
         rest.jobs = &.{};
         self.clearSurfaces();
-        self.clearDismissedSurfaces();
         const incoming_surfaces = rest.surfaces;
         rest.surfaces = &.{};
         defer gpa.free(incoming_surfaces);
@@ -2244,10 +2239,7 @@ pub const Tui = struct {
         self.screen.last = null;
         const feed = self.workspace.releasePane(self.gpa, pane) orelse return;
         defer self.dropFeed(feed);
-        if (feed.surface) |sid| {
-            try self.dismissSurface(sid);
-            return;
-        }
+        if (feed.surface != null) return;
         if (self.session != null) {
             try self.enqueue(.{ .unsubscribe = try self.gpa.dupe(u8, self.agentOf(feed)) });
         }
@@ -4201,41 +4193,11 @@ pub const Tui = struct {
         self.surfaces.clearRetainingCapacity();
     }
 
-    fn clearDismissedSurfaces(self: *Tui) void {
-        for (self.dismissed_surfaces.items) |sid| self.gpa.free(sid);
-        self.dismissed_surfaces.clearRetainingCapacity();
-    }
-
     fn findSurface(self: *const Tui, surface_id: []const u8) ?*const protocol.Surface {
         for (self.surfaces.items) |*surf| {
             if (std.mem.eql(u8, surf.id, surface_id)) return surf;
         }
         return null;
-    }
-
-    fn isSurfaceDismissed(self: *const Tui, surface_id: []const u8) bool {
-        for (self.dismissed_surfaces.items) |sid| {
-            if (std.mem.eql(u8, sid, surface_id)) return true;
-        }
-        return false;
-    }
-
-    fn dismissSurface(self: *Tui, surface_id: []const u8) std.mem.Allocator.Error!void {
-        if (self.isSurfaceDismissed(surface_id)) return;
-        const copy = try self.gpa.dupe(u8, surface_id);
-        self.dismissed_surfaces.append(self.gpa, copy) catch |err| {
-            self.gpa.free(copy);
-            return err;
-        };
-    }
-
-    fn undismissSurface(self: *Tui, surface_id: []const u8) void {
-        for (self.dismissed_surfaces.items, 0..) |sid, idx| {
-            if (std.mem.eql(u8, sid, surface_id)) {
-                self.gpa.free(self.dismissed_surfaces.orderedRemove(idx));
-                return;
-            }
-        }
     }
 
     fn onSurfaceUpdate(self: *Tui, surf: protocol.Surface) !void {
@@ -4268,7 +4230,7 @@ pub const Tui = struct {
             return;
         }
 
-        if (self.isSurfaceDismissed(stored_ptr.id)) {
+        if (replaced or stored_ptr.version > 1) {
             try self.showChrome();
             return;
         }
@@ -4321,7 +4283,6 @@ pub const Tui = struct {
             try self.openSurface(surface_id, mode);
             return;
         }
-        self.undismissSurface(surface_id);
         if (self.workspace.firstPaneOnSurface(surface_id)) |existing| {
             for (self.workspace.tabs.items, 0..) |tab, idx| {
                 if (tab.layout.contains(existing)) {
@@ -4345,7 +4306,6 @@ pub const Tui = struct {
     }
 
     pub fn openSurface(self: *Tui, surface_id: []const u8, split: Split) !void {
-        self.undismissSurface(surface_id);
         if (self.workspace.firstPaneOnSurface(surface_id)) |existing| {
             for (self.workspace.tabs.items, 0..) |tab, idx| {
                 if (tab.layout.contains(existing)) {
@@ -12976,10 +12936,21 @@ test "surface_update opens a companion split, reuses it, and respects manual clo
     try testing.expectEqual(@as(usize, 2), tui.workspace.panes.items.len);
     try testing.expectEqualStrings("diagram", surf_pane.feed.surface.?);
 
+    try harness.apply(.{ .surface_update = try makeSurface("walkthrough", "core.zig v3", "step 3", 3) });
+    try testing.expectEqual(@as(usize, 2), tui.workspace.panes.items.len);
+    try testing.expectEqualStrings("diagram", surf_pane.feed.surface.?);
+    try testing.expectEqualStrings("core.zig v3", tui.findSurface("walkthrough").?.title);
+
     try tui.closePane(surf_pane);
     try testing.expectEqual(@as(usize, 1), tui.workspace.panes.items.len);
     try harness.apply(.{ .surface_update = try makeSurface("diagram", "Arch v2", "boxes 2", 2) });
     try testing.expectEqual(@as(usize, 1), tui.workspace.panes.items.len);
+    try harness.apply(.{ .surface_update = try makeSurface("walkthrough", "core.zig v4", "step 4", 4) });
+    try testing.expectEqual(@as(usize, 1), tui.workspace.panes.items.len);
+
+    try harness.apply(.{ .surface_update = try makeSurface("existing-board", "Board", "rows", 5) });
+    try testing.expectEqual(@as(usize, 1), tui.workspace.panes.items.len);
+    try testing.expectEqualStrings("Board", tui.findSurface("existing-board").?.title);
 
     try tui.openSurface("diagram", .vertical);
     try testing.expectEqual(@as(usize, 2), tui.workspace.panes.items.len);

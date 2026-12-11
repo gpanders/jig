@@ -112,6 +112,10 @@ test("surface_update auto-opens one companion split, preserves focus, reuses sur
   assert.equal(workspace.panesOf().length, 2);
   assert.equal(surfacePane.surface, "diagram");
 
+  conn.handle(surfaceMsg({ id: "walkthrough", title: "core.zig v3", version: 3 }));
+  assert.equal(workspace.panesOf().length, 2);
+  assert.equal(surfacePane.surface, "diagram");
+
   conn.dialogs = [{ id: 1, agent: "s1", activity: "Approve", questions: [] }];
   const tabPanes = workspace.panesOf();
   assert.equal(dialogsForPane(surfacePane, tabPanes, surfacePane.id).length, 0);
@@ -121,10 +125,22 @@ test("surface_update auto-opens one companion split, preserves focus, reuses sur
   assert.equal(workspace.panesOf().length, 1);
   conn.handle(surfaceMsg({ id: "diagram", title: "Architecture v2", version: 2 }));
   assert.equal(workspace.panesOf().length, 1);
+  conn.handle(surfaceMsg({ id: "walkthrough", title: "core.zig v4", version: 4 }));
+  assert.equal(workspace.panesOf().length, 1);
+
+  conn.handle(surfaceMsg({ id: "existing-board", title: "Board", version: 5 }));
+  assert.equal(workspace.panesOf().length, 1);
+  assert.equal(conn.surfaces.get("existing-board")?.version, 5);
 
   workspace.openSurface("s1", "diagram");
   assert.equal(workspace.panesOf().length, 2);
   assert.equal(workspace.focused?.surface, "diagram");
+  const reopened = workspace.focused!;
+  workspace.show(reopened, "s1");
+  assert.equal(reopened.surface, null);
+  conn.handle(surfaceMsg({ id: "diagram", title: "Architecture v3", version: 3 }));
+  assert.equal(workspace.panesOf().length, 2);
+  assert.equal(reopened.surface, null);
 });
 
 test("workspace save and restore preserves open surface panes", () => {

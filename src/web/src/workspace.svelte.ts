@@ -24,8 +24,6 @@ export class Workspace {
   readonly panes = new SvelteMap<number, Pane>();
   /** The connections by session ID. */
   readonly connections = new SvelteMap<string, Connection>();
-  /** Surfaces explicitly closed by the user in this browser tab, keyed by `${session}\0${surfaceId}`. */
-  #dismissedSurfaces = new Set<string>();
 
   constructor(readonly link: Link) {}
 
@@ -61,8 +59,8 @@ export class Workspace {
           this.focus(pane.id);
         }
       },
-      onSurfaceUpdate: (surface) => {
-        this.#handleSurfaceUpdate(connection, surface);
+      onSurfaceUpdate: (surface, isNew) => {
+        this.#handleSurfaceUpdate(connection, surface, isNew);
       },
     };
     const connection = this.link.open(id, host);
@@ -82,17 +80,12 @@ export class Workspace {
     return pane;
   }
 
-  #surfaceKey(sessionId: string, surfaceId: string) {
-    return `${sessionId}\0${surfaceId}`;
-  }
-
-  #handleSurfaceUpdate(connection: Connection, surface: import("./protocol.ts").Surface) {
+  #handleSurfaceUpdate(connection: Connection, surface: import("./protocol.ts").Surface, isNew: boolean) {
     const sid = connection.root;
-    if (!sid) return;
+    if (!sid || !isNew || surface.version > 1) return;
     for (const pane of this.panes.values()) {
       if (pane.connection === connection && pane.surface === surface.id) return;
     }
-    if (this.#dismissedSurfaces.has(this.#surfaceKey(sid, surface.id))) return;
     const currentPanes = this.panesOf();
     const existingSurface = currentPanes.find((pane) => pane.connection === connection && pane.surface != null);
     if (existingSurface) {
@@ -114,7 +107,6 @@ export class Workspace {
   /** Focuses `surfaceId` if open, reuses a current-tab surface pane in place, or opens a split. */
   showSurface(sessionId: string, surfaceId: string) {
     const sid = rootId(sessionId);
-    this.#dismissedSurfaces.delete(this.#surfaceKey(sid, surfaceId));
     const connection = this.connection(sid);
     const existing = [...this.panes.values()].find((pane) => pane.connection === connection && pane.surface === surfaceId);
     if (existing) {
@@ -139,7 +131,6 @@ export class Workspace {
   /** Opens `surfaceId` of `sessionId` in a split beside `target` (or focuses an existing pane). */
   openSurface(sessionId: string, surfaceId: string, direction: Direction = "row", target = this.focused?.id) {
     const sid = rootId(sessionId);
-    this.#dismissedSurfaces.delete(this.#surfaceKey(sid, surfaceId));
     const connection = this.connection(sid);
     const existing = [...this.panes.values()].find((pane) => pane.connection === connection && pane.surface === surfaceId);
     if (existing) {
@@ -157,23 +148,14 @@ export class Workspace {
   /** Opens `surfaceId` of `sessionId` in a new tab. */
   newSurfaceTab(sessionId: string, surfaceId: string) {
     const sid = rootId(sessionId);
-    this.#dismissedSurfaces.delete(this.#surfaceKey(sid, surfaceId));
     model.newTab(this.layout, this.#open(sid, surfaceId).id);
   }
 
   #dispose(ids: number[]) {
-    const closedSurfaces: Array<{ connection: Connection; surface: string }> = [];
     for (const id of ids) {
       const pane = this.panes.get(id);
-      if (pane?.surface != null) closedSurfaces.push({ connection: pane.connection, surface: pane.surface });
       pane?.close();
       this.panes.delete(id);
-    }
-    for (const { connection, surface } of closedSurfaces) {
-      const stillShown = [...this.panes.values()].some((pane) => pane.connection === connection && pane.surface === surface);
-      if (!stillShown && connection.root) {
-        this.#dismissedSurfaces.add(this.#surfaceKey(connection.root, surface));
-      }
     }
     this.#prune();
   }
