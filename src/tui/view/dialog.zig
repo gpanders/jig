@@ -39,6 +39,7 @@ pub const Source = enum {
     rename_session,
     session_info,
     agent_picker,
+    surface_picker,
 };
 
 /// Whether `question` is a single text field.

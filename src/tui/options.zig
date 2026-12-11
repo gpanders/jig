@@ -162,6 +162,7 @@ pub const default_keys = [_]KeyBinding{
     .{ .key = "transcript/esc", .action = "tui.exit_mode" },
     .{ .key = "ctrl+s>b", .action = "tui.enter_mode", .args = "{\"name\":\"jobs\"}" },
     .{ .key = "ctrl+s>a", .action = "tui.pick_agent" },
+    .{ .key = "ctrl+s>S", .action = "tui.pick_surface" },
     .{ .key = "ctrl+s>v", .action = "tui.open_pane", .args = "{\"split\":\"vertical\"}" },
     .{ .key = "ctrl+s>s", .action = "tui.open_pane", .args = "{\"split\":\"horizontal\"}" },
     .{ .key = "ctrl+s>h", .action = "tui.focus_pane", .args = "{\"to\":\"left\"}" },

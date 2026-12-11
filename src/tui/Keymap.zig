@@ -137,6 +137,7 @@ pub const UiAction = enum {
     session_info,
     open_pane,
     pick_agent,
+    pick_surface,
     close_pane,
     close_other_panes,
     focus_pane,
@@ -191,6 +192,7 @@ pub const TuiActionSpec = struct {
         has_levels,
         multi_levels,
         has_agents,
+        has_surfaces,
         /// More than one pane in all the tabs.
         multi_panes,
         /// More than one pane in the current tab.
@@ -239,6 +241,12 @@ pub const tui_actions = [_]TuiActionSpec{
         .label = "Switch agent",
         .description = "Show another agent in this pane",
         .when = .has_agents,
+    },
+    .{
+        .action = .pick_surface,
+        .label = "Switch surface",
+        .description = "Show another surface",
+        .when = .has_surfaces,
     },
     .{
         .action = .close_pane,
@@ -409,6 +417,7 @@ pub const HintContext = struct {
     has_levels: bool = false,
     multi_levels: bool = false,
     has_agents: bool = false,
+    has_surfaces: bool = false,
     multi_panes: bool = false,
     split_tab: bool = false,
     multi_tabs: bool = false,
@@ -423,6 +432,7 @@ pub const HintContext = struct {
             .has_levels => self.has_levels,
             .multi_levels => self.multi_levels,
             .has_agents => self.has_agents,
+            .has_surfaces => self.has_surfaces,
             .multi_panes => self.multi_panes,
             .split_tab => self.split_tab,
             .multi_tabs => self.multi_tabs,

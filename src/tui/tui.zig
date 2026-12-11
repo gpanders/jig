@@ -236,6 +236,8 @@ pub const Tui = struct {
     jobs_delay_ms: i64 = 200,
     /// The ids of the agents that the open agent picker shows. Owned.
     agent_choices: [][]const u8 = &.{},
+    /// The ids of the surfaces that the open surface picker shows. Owned.
+    surface_choices: [][]const u8 = &.{},
     sessions_all: bool = false,
     /// Why `handle` last returned false.
     outcome: Outcome = .quit,
@@ -508,6 +510,7 @@ pub const Tui = struct {
         self.clearSessionChoices();
         if (self.switch_target) |target| target.deinit(self.gpa);
         self.clearAgentChoices();
+        self.clearSurfaceChoices();
         self.clearPendingAlerts();
         self.pending_alerts.deinit(self.gpa);
         self.clearSurfaces();
@@ -3969,7 +3972,7 @@ pub const Tui = struct {
                         return if (result == .passed) .handled else result;
                     },
                     .core => |name| try self.runCoreAction(name, ""),
-                    .surface => |sid| try self.openSurface(sid, .vertical),
+                    .surface => |sid| try self.showSurface(sid, null),
                     .compact => try self.openCompactInput(),
                     .call => |call| try self.runCallAction(self.pane.feed, call.name, call.call_id),
                     .all_calls => |name| for (self.pane.feed.transcript.runningTools()) |tool| {
@@ -4048,6 +4051,20 @@ pub const Tui = struct {
                 } else if (chosen_id) |id| {
                     defer self.gpa.free(id);
                     try self.showAgent(self.pane, id);
+                }
+            },
+            .surface_picker => {
+                self.dialogs.pop();
+                var chosen_id: ?[]u8 = null;
+                if (answered.reply.answer.first()) |choice| {
+                    if (choice.index < self.surface_choices.len) {
+                        chosen_id = try self.gpa.dupe(u8, self.surface_choices[choice.index]);
+                    }
+                }
+                self.clearSurfaceChoices();
+                if (chosen_id) |id| {
+                    defer self.gpa.free(id);
+                    try self.showSurface(id, null);
                 }
             },
             .session_picker => {
@@ -4186,17 +4203,7 @@ pub const Tui = struct {
         }
 
         if (self.workspace.currentTabSurfacePane()) |existing_pane| {
-            const orphan = try self.workspace.switchPaneSurface(
-                gpa,
-                existing_pane,
-                stored_ptr.id,
-                self.workspaceDefaults(),
-            );
-            if (orphan) |old_feed| self.dropFeed(old_feed);
-            existing_pane.feed.transcript.setSurface(heading, stored_ptr.parts);
-            self.workspace.dropFrames(existing_pane.feed);
-            try self.showChrome();
-            self.dirty = true;
+            try self.switchPaneToSurface(existing_pane, stored_ptr);
             return;
         }
 
@@ -4217,6 +4224,53 @@ pub const Tui = struct {
             try self.showChrome();
             self.dirty = true;
         }
+    }
+
+    fn switchPaneToSurface(self: *Tui, pane: *Pane, surf: *const protocol.Surface) !void {
+        const orphan = try self.workspace.switchPaneSurface(
+            self.gpa,
+            pane,
+            surf.id,
+            self.workspaceDefaults(),
+        );
+        if (orphan) |old_feed| self.dropFeed(old_feed);
+        const heading = if (surf.title.len > 0) surf.title else surf.id;
+        pane.feed.transcript.setSurface(heading, surf.parts);
+        self.workspace.dropFrames(pane.feed);
+        try self.showChrome();
+        self.dirty = true;
+    }
+
+    pub fn showSurface(self: *Tui, surface_id: []const u8, split: ?Split) !void {
+        const surf = self.findSurface(surface_id) orelse {
+            try self.notify("Unknown surface");
+            return;
+        };
+        if (split) |mode| {
+            try self.openSurface(surface_id, mode);
+            return;
+        }
+        self.undismissSurface(surface_id);
+        if (self.workspace.firstPaneOnSurface(surface_id)) |existing| {
+            for (self.workspace.tabs.items, 0..) |tab, idx| {
+                if (tab.layout.contains(existing)) {
+                    try self.showTab(@intCast(idx));
+                    break;
+                }
+            }
+            try self.focusPane(existing);
+            return;
+        }
+        const target: ?*Pane = if (self.pane.feed.surface != null)
+            self.pane
+        else
+            self.workspace.currentTabSurfacePane();
+        if (target) |pane| {
+            try self.switchPaneToSurface(pane, surf);
+            try self.focusPane(pane);
+            return;
+        }
+        try self.openSurface(surface_id, .vertical);
     }
 
     pub fn openSurface(self: *Tui, surface_id: []const u8, split: Split) !void {
@@ -4369,6 +4423,12 @@ pub const Tui = struct {
         self.agent_choices = &.{};
     }
 
+    fn clearSurfaceChoices(self: *Tui) void {
+        for (self.surface_choices) |id| self.gpa.free(id);
+        self.gpa.free(self.surface_choices);
+        self.surface_choices = &.{};
+    }
+
     /// Current title of the root agent, or empty when unset.
     pub fn rootTitle(self: *const Tui) []const u8 {
         for (self.agents.items) |agent| {
@@ -4456,6 +4516,76 @@ pub const Tui = struct {
         if (!self.hasChildren()) return false;
         try self.openAgentPicker();
         return true;
+    }
+
+    fn pickSurfaceAction(self: *Tui, args: []const u8) !bool {
+        const Args = struct { id: ?[]const u8 = null, split: ?Split = null };
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const json = if (args.len == 0) "{}" else args;
+        const parsed = std.json.parseFromSliceLeaky(Args, arena_state.allocator(), json, .{
+            .ignore_unknown_fields = true,
+        }) catch {
+            try self.notify("pick_surface takes { id?, split? }");
+            return true;
+        };
+        if (parsed.id) |id| {
+            try self.showSurface(id, parsed.split);
+            return true;
+        }
+        if (self.surfaces.items.len == 0) return false;
+        try self.openSurfacePicker();
+        return true;
+    }
+
+    fn openSurfacePicker(self: *Tui) !void {
+        var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch_state.deinit();
+        const arena = scratch_state.allocator();
+
+        const Entry = struct {
+            surf: *const protocol.Surface,
+            order: usize,
+        };
+        const lessThan = struct {
+            fn call(_: void, a: Entry, b: Entry) bool {
+                if (a.surf.updated_ms != b.surf.updated_ms) return a.surf.updated_ms > b.surf.updated_ms;
+                return a.order > b.order;
+            }
+        }.call;
+
+        const entries = try arena.alloc(Entry, self.surfaces.items.len);
+        for (self.surfaces.items, entries, 0..) |*surf, *dst, order| {
+            dst.* = .{ .surf = surf, .order = order };
+        }
+        std.mem.sort(Entry, entries, {}, lessThan);
+
+        var items: std.ArrayList(dialogs_ui.Option) = .empty;
+        var ids_buf: std.ArrayList([]const u8) = .empty;
+        const tab = self.currentTab();
+        for (entries) |entry| {
+            const surf = entry.surf;
+            try ids_buf.append(arena, surf.id);
+            const label = if (surf.title.len > 0) surf.title else surf.id;
+            const detail = if (surf.title.len > 0 and !std.mem.eql(u8, surf.title, surf.id))
+                try arena.print("{s} \u{00b7} v{d}", .{ surf.id, surf.version })
+            else
+                try arena.print("v{d}", .{surf.version});
+            const is_focused = if (self.pane.feed.surface) |sid| std.mem.eql(u8, sid, surf.id) else false;
+            const is_open = if (self.workspace.firstPaneOnSurface(surf.id)) |p| tab.layout.contains(p) else false;
+            const hint: []const u8 = if (is_focused) "current" else if (is_open) "open" else "";
+            try items.append(arena, .{ .label = label, .detail = detail, .hint = hint });
+        }
+
+        const ids = try owned.dupe(self.gpa, ids_buf.items);
+        errdefer owned.deinit(self.gpa, ids);
+        self.dialogs.close(.surface_picker, 0);
+        try self.showDialog(
+            .{ .id = 0, .questions = &.{.{ .header = "Switch surface", .options = items.items }} },
+            .surface_picker,
+        );
+        self.clearSurfaceChoices();
+        self.surface_choices = ids;
     }
 
     fn shortAgentId(arena: std.mem.Allocator, session_id: []const u8, id: []const u8) ![]const u8 {
@@ -4732,6 +4862,7 @@ pub const Tui = struct {
             .has_levels = level_count > 0,
             .multi_levels = level_count >= 2,
             .has_agents = self.hasChildren(),
+            .has_surfaces = self.surfaces.items.len > 0,
             .multi_panes = self.workspace.panes.items.len > 1,
             .split_tab = self.currentTab().layout.count() > 1,
             .multi_tabs = self.workspace.tabs.items.len > 1,
@@ -5447,6 +5578,7 @@ pub const Tui = struct {
             },
             .open_pane => try self.openPaneAction(args),
             .pick_agent => if (!try self.pickAgentAction(args)) return .passed,
+            .pick_surface => if (!try self.pickSurfaceAction(args)) return .passed,
             .close_pane => if (self.workspace.panes.items.len > 1) try self.closePane(self.pane) else return .passed,
             .close_other_panes => {
                 const tree = &self.currentTab().layout;
@@ -12406,6 +12538,67 @@ test "onSyntaxReady re-highlights open surface panes after grammars load" {
     defer tui.workspace.setLanguages(&tui.languages);
     tui.onSyntaxReady();
     try testing.expect(surf_pane.feed.transcript.items.items[0].display.tokens.len > 0);
+}
+
+test "tui.pick_surface opens surface picker and switches surface pane in place" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    tui.width = 160;
+    tui.height = 40;
+
+    try testing.expectEqualStrings("ctrl+s>shift+s", tui.keyForAction("tui.pick_surface").?);
+    try testing.expectEqual(KeyResult.passed, try tui.runUiAction("pick_surface", ""));
+
+    const makeSurface = struct {
+        fn build(id: []const u8, title: []const u8, text: []const u8, version: u64, updated_ms: i64) !protocol.Surface {
+            const parts = try content.dupeBody(testing.allocator, &.{.{
+                .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = text } }} },
+            }});
+            errdefer content.deinitBody(testing.allocator, parts);
+            return .{
+                .id = try testing.allocator.dupe(u8, id),
+                .agent = try testing.allocator.dupe(u8, "s1"),
+                .title = try testing.allocator.dupe(u8, title),
+                .parts = parts,
+                .version = version,
+                .updated_ms = updated_ms,
+            };
+        }
+    }.build;
+
+    try harness.apply(.{ .surface_update = try makeSurface("walkthrough", "Loop.zig", "step 1", 1, 1000) });
+    try harness.apply(.{ .surface_update = try makeSurface("diff-demo", "Diff", "patch", 1, 2000) });
+    try testing.expectEqual(@as(usize, 2), tui.workspace.panes.items.len);
+    const surf_pane = tui.workspace.currentTabSurfacePane() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("diff-demo", surf_pane.feed.surface.?);
+
+    try testing.expect(try tui.handle(ctrl('s')));
+    try testing.expect(try tui.handle(.{
+        .key_press = .{ .codepoint = 's', .shifted_codepoint = 'S', .text = "S", .mods = .{ .shift = true } },
+    }));
+    try testing.expectEqual(dialog_view.Source.surface_picker, tui.dialogs.focused().?.source);
+    try testing.expectEqual(@as(usize, 2), tui.surface_choices.len);
+    try testing.expectEqualStrings("diff-demo", tui.surface_choices[0]);
+    try testing.expectEqualStrings("walkthrough", tui.surface_choices[1]);
+
+    try harness.key(vaxis.Key.down);
+    try harness.key(vaxis.Key.enter);
+    try testing.expectEqual(@as(usize, 2), tui.workspace.panes.items.len);
+    try testing.expectEqual(surf_pane, tui.pane);
+    try testing.expectEqualStrings("walkthrough", surf_pane.feed.surface.?);
+
+    try testing.expectEqual(KeyResult.handled, try tui.runUiAction("pick_surface", "{\"id\":\"diff-demo\"}"));
+    try testing.expectEqual(@as(usize, 2), tui.workspace.panes.items.len);
+    try testing.expectEqualStrings("diff-demo", surf_pane.feed.surface.?);
+
+    try testing.expectEqual(
+        KeyResult.handled,
+        try tui.runUiAction("pick_surface", "{\"id\":\"walkthrough\",\"split\":\"vertical\"}"),
+    );
+    try testing.expectEqual(@as(usize, 3), tui.workspace.panes.items.len);
+    try testing.expectEqualStrings("walkthrough", tui.pane.feed.surface.?);
 }
 
 test {
