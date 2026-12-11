@@ -5,6 +5,10 @@ export type Agent = {
   events: number;
   continues: number;
   has_jobs: boolean;
+  held: boolean;
+  compacting: boolean;
+  resume_pending: boolean;
+  reported_quiescent: boolean;
   interrupted: boolean;
   waiting_for_user: boolean;
   stopping: boolean;
@@ -128,12 +132,26 @@ export type Edge = { from: string; to: string; events: string[] };
  */
 export type Graph = { nodes: string[]; edges: Edge[]; paths: Record<string, number[]>; commands: string[] };
 
-/** Limits the counters, so the search stays finite. */
+const flags: (keyof Agent)[] = [
+  "has_jobs",
+  "held",
+  "compacting",
+  "resume_pending",
+  "interrupted",
+  "waiting_for_user",
+  "stopping",
+  "pausing",
+  "paused_for_restart",
+  "out_of_memory",
+];
+
+/** Limits the counters and the flags set at once, so the search stays finite and reaches deep states. */
 const bounded = (agent: Agent) =>
   agent.queued <= 2 &&
   agent.events <= 2 &&
   agent.continues <= 2 &&
-  ((agent.state.running as { retries?: number } | undefined)?.retries ?? 0) <= 1;
+  ((agent.state.running as { retries?: number } | undefined)?.retries ?? 0) <= 1 &&
+  flags.filter((flag) => agent[flag] === true).length <= 1;
 
 /** Searches breadth first from a new agent over at most `limit` distinct agents. */
 export function explore(machine: Machine, limit: number): Graph {

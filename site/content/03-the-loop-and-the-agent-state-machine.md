@@ -36,7 +36,7 @@ The figure below runs the same module through one normal run. The Loop sends eac
 
 <!-- figure turn -->
 
-On the wire, `agent_update` carries an agent's run state: when its current run started, or how its last run ended. Internally, the Loop also tracks quiescence: no active run, no running jobs, and no pending input that would start a run. When an agent becomes quiescent, the Loop finishes any tracking work (section 5) and may unload a child's history to save memory. After a user interrupts a run, `waiting_for_user` is set so incoming events wait for the next user prompt instead of restarting the agent automatically.
+On the wire, `agent_update` carries an agent's run state: when its current run started, or how its last run ended. Internally, `Agent` also defines quiescence: no active run or compaction, no running jobs, no pending input that would start a run, and no hold for a restart or a resume. When an agent becomes quiescent, `Agent` emits `quiesced`. The Loop then finishes any tracking work (section 5) and may unload a child's history to save memory. After a user interrupts a run, `waiting_for_user` is set so incoming events wait for the next user prompt instead of restarting the agent automatically.
 
 Events follow the same path for every agent. `wakeAgent` publishes the event to subscribers and queues it. It holds the event while the agent is compacting manually, while a restart is pending, or while the agent has no model. `wakeHeld` releases held events once those conditions clear. Otherwise `advanceAgent` reloads the agent's history if needed and dispatches `event_added`.
 
