@@ -1,12 +1,12 @@
 # 5. Agents and jobs
 
-A jig session is a tree of agents. The user starts the root agent. Any agent can start child agents, send them messages and stop them. This section explains the shape of the tree and how work moves through it.
+A jig session is a tree of agents. The user starts the root agent. Any agent can start child agents, send them messages, and stop them. This section explains the shape of the tree and how work moves through it.
 
 ## Every agent is the same
 
-The root agent and its children run the same code. The only difference between them is their place in the tree. A UI can show, prompt, interrupt or compact any agent in the same way as the root. Lua extensions reach every agent through the same `ctx.agent`.
+The root agent and its children run the same code. The only difference between them is their place in the tree. A UI can show, prompt, interrupt, or compact any agent in the same way as the root. Lua extensions reach every agent through the same `ctx.agent`.
 
-The same rule applies to the callers. The model, a Lua extension and the user all start and steer agents through five operations: spawn, send, wait, interrupt and stop. A user prompt is a send from the user. The user is the parent of the root agent.
+The same rule applies to the callers. The model, a Lua extension, and the user all start and steer agents through five operations: spawn, send, wait, interrupt, and stop. A user prompt is a send from the user. The user is the parent of the root agent.
 
 One code path for all agents keeps the core small. A feature built for the root works for every child agent with no extra work.
 
@@ -14,13 +14,13 @@ One code path for all agents keeps the core small. A feature built for the root 
 
 Spawning a child returns at once. The parent continues while the child runs. When the child finishes, its result arrives at the parent as an event. If the parent is idle, the event starts a new run.
 
-Jig tracks this work with jobs. A job is background work owned by one agent. It is either a child agent's run or a tool call run in the background, such as a long build. Both kinds use the same job tools: an agent can check a job, read its output, wait for it or stop it. Usually an agent does none of these. It ends its turn. The job's completion event starts its next run.
+Jig tracks this work with jobs. A job is background work owned by one agent. It is either a child agent's run or a tool call run in the background, such as a long build. Both kinds use the same job tools: an agent can check a job, read its output, wait for it, or stop it. Usually an agent does none of these. It ends its turn. The job's completion event starts its next run.
 
 A model that blocks on a child loses its turn and cannot react to anything else. With background jobs, one agent can run several children at the same time and still answer the user.
 
 ## Ownership flows down the tree
 
-An agent owns every agent below it. Only an ancestor can interrupt an agent, stop it or wait for it. Any agent can send a message to any other agent. A sibling or a cousin can message an agent, but it does not own the agent. The user is above the root, so the user owns every agent.
+An agent owns every agent below it. Only an ancestor can interrupt an agent, stop it, or wait for it. Any agent can send a message to any other agent. A sibling or a cousin can message an agent, but it does not own the agent. The user is above the root, so the user owns every agent.
 
 When an agent sends a message to one of its descendants, Jig opens a job that tracks the recipient. When the recipient becomes quiescent, the job ends and the sender receives the recipient's last reply. Another message from the same sender to a busy recipient joins the open job. A message to a sibling or a cousin opens no job, and no agent waits for its result.
 
@@ -38,7 +38,7 @@ An idle child can release its conversation from memory. Jig reloads it from the 
 
 The core numbers agents in the order they start. An agent's ID never changes.
 
-## Interrupt, send now and stop
+## Interrupt, send now, and stop
 
 Three operations end work early. They differ in what continues afterwards.
 
@@ -50,14 +50,14 @@ Three operations end work early. They differ in what continues afterwards.
 
 Interrupt is the safe default. It is what `esc` does in the TUI. Use stop when work must not continue. Stopping the session stops every agent in it.
 
-Each run has one abort signal. Model requests, tool calls, hooks and network lookups in the run all check it, so an interrupt ends all of them promptly.
+Each run has one abort signal. Model requests, tool calls, hooks, and network lookups in the run all check it, so an interrupt ends all of them promptly.
 
-The figure below runs the real tree and agent state machines, compiled to WebAssembly. It steps through spawns, a limit, a refused interrupt, an interrupt and a stop.
+The figure below runs the real tree and agent state machines, compiled to WebAssembly. It steps through spawns, a limit, a refused interrupt, an interrupt, and a stop.
 
 <!-- figure agent-tree -->
 
 ## Limits
 
-Jig limits the number of busy child agents, the depth of the tree and the number of running jobs. Quiescent children do not count toward the limit on agents. The tree refuses a spawn that would pass the depth limit or the agent limit. The [configuration reference](https://tangled.org/gpanders.com/jig/blob/master/docs/configuration.md) lists the defaults.
+Jig limits the number of busy child agents, the depth of the tree, and the number of running jobs. Quiescent children do not count toward the limit on agents. The tree refuses a spawn that would pass the depth limit or the agent limit. The [configuration reference](https://tangled.org/gpanders.com/jig/blob/master/docs/configuration.md) lists the defaults.
 
 The tree's rules are in [Tree](core/Tree.zig). The [Loop](core/Loop.zig) carries them out. Replies and trackers are in [Core](core/core.zig). Jobs are in [job.zig](tools/job.zig).
