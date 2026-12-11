@@ -26,6 +26,8 @@ pub const ToolResult = struct {
     /// The name of the tool.
     name: []const u8,
     state: State = .running,
+    /// True while the model is still streaming the call's arguments.
+    streaming: bool = false,
     /// The arguments, as the tool shows them in one line.
     call: protocol.Block,
     call_expanded: protocol.Block = .{},
@@ -409,8 +411,15 @@ pub const Transcript = struct {
             },
             .text_delta => |text| self.appendText(text),
             .thinking_delta => |text| self.appendThinking(text),
-            .stream_discard => |discard| self.discardStream(discard.text, discard.thinking),
+            .stream_discard => |discard| {
+                defer event.deinit(self.gpa);
+                self.discardStream(discard.text, discard.thinking, discard.calls);
+            },
             .tool_call => |call| {
+                if (self.findToolResult(call.id)) |existing| {
+                    self.updateToolCall(existing, call);
+                    return;
+                }
                 const placed = if (call.parent != null) self.placeOf(call.parent) else self.items.items.len;
                 const nested = call.parent != null and placed < self.items.items.len;
                 if (!nested) {
@@ -423,6 +432,7 @@ pub const Transcript = struct {
                     .id = call.id,
                     .parent = call.parent,
                     .name = call.name,
+                    .streaming = call.streaming,
                     .call = call.summary,
                     .call_expanded = rendered.block,
                     .call_tokens = rendered.tokens,
@@ -478,6 +488,7 @@ pub const Transcript = struct {
                 tool.summary.deinit(self.gpa);
                 tool.expanded.deinit(self.gpa);
                 if (tool.tokens.len > 0) self.gpa.free(tool.tokens);
+                tool.streaming = false;
                 tool.state = if (result.is_error) .failed else .ok;
                 if (!isRunning(tool)) self.removeRunning(tool);
                 tool.ended_ms = result.time;
@@ -741,7 +752,33 @@ pub const Transcript = struct {
         last.thinking.text.appendSlice(self.gpa, text) catch {};
     }
 
-    fn discardStream(self: *Transcript, text_bytes: u64, thinking_bytes: u64) void {
+    fn updateToolCall(
+        self: *Transcript,
+        tool: *ToolResult,
+        call: @FieldType(protocol.Message, "tool_call"),
+    ) void {
+        self.gpa.free(call.id);
+        if (call.parent) |parent| self.gpa.free(parent);
+        const rendered = body_view.render(self.gpa, null, call.body) catch body_view.Rendered{};
+        self.gpa.free(tool.name);
+        tool.name = call.name;
+        tool.call.deinit(self.gpa);
+        tool.call = call.summary;
+        tool.call_expanded.deinit(self.gpa);
+        tool.call_expanded = rendered.block;
+        if (tool.call_tokens.len > 0) self.gpa.free(tool.call_tokens);
+        tool.call_tokens = rendered.tokens;
+        tool.call_markdown = rendered.markdown;
+        ui_content.deinitBody(self.gpa, tool.call_source);
+        tool.call_source = self.toHighlight(call.body);
+        tool.streaming = call.streaming;
+        if (!call.streaming) self.clearToolProgress(tool);
+        tool.revision +%= 1;
+        self.generation +%= 1;
+    }
+
+    fn discardStream(self: *Transcript, text_bytes: u64, thinking_bytes: u64, calls: []const []const u8) void {
+        for (calls) |call_id| self.removeDiscardedCall(call_id);
         var rem_text: usize = @intCast(@min(text_bytes, std.math.maxInt(usize)));
         var rem_thinking: usize = @intCast(@min(thinking_bytes, std.math.maxInt(usize)));
         var i = self.items.items.len;
@@ -775,6 +812,33 @@ pub const Transcript = struct {
         }
         self.open_kind = null;
         self.release();
+    }
+
+    fn removeDiscardedCall(self: *Transcript, call_id: []const u8) void {
+        var i = self.items.items.len;
+        while (i > 0) {
+            i -= 1;
+            switch (self.items.items[i]) {
+                .tool => |tool| if (std.mem.eql(u8, tool.id, call_id)) {
+                    const removed = self.items.orderedRemove(i);
+                    self.dropItem(removed);
+                    self.tool_count -|= 1;
+                    if (!self.prepending) {
+                        if (self.tool_action_hover) |*hover| {
+                            if (hover.index == i) self.tool_action_hover = null else if (hover.index > i) {
+                                hover.index -= 1;
+                            }
+                        }
+                        if (self.opened) |*opened| {
+                            if (opened.* == i) self.opened = null else if (opened.* > i) opened.* -= 1;
+                        }
+                    }
+                    self.generation +%= 1;
+                    return;
+                },
+                else => {},
+            }
+        }
     }
 
     /// Steps the thinking display from hidden to collapsed to expanded, and
@@ -2260,4 +2324,56 @@ test "running tool calls stay outside coalesced groups and fold in once complete
     const after = try transcript.places(arena);
     try testing.expectEqual(@as(?usize, 2), if (after[0].group) |g| g.last else null);
     try testing.expect(after[2].hidden);
+}
+
+test "streaming tool_call updates in place when completed call arrives" {
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
+    defer transcript.deinit();
+
+    transcript.apply(.{ .tool_call = .{
+        .id = try gpa.dupe(u8, "c1"),
+        .name = try gpa.dupe(u8, "display"),
+        .summary = .{},
+        .streaming = true,
+    } });
+    try testing.expectEqual(@as(usize, 1), transcript.items.items.len);
+    try testing.expect(transcript.items.items[0].tool.streaming);
+
+    transcript.apply(.{ .tool_progress = .{
+        .call_id = try gpa.dupe(u8, "c1"),
+        .text = try gpa.dupe(u8, "generating\u{2026} 4 KB"),
+    } });
+    try testing.expectEqualStrings("generating\u{2026} 4 KB", transcript.items.items[0].tool.progress);
+
+    transcript.apply(.{ .tool_call = .{
+        .id = try gpa.dupe(u8, "c1"),
+        .name = try gpa.dupe(u8, "display"),
+        .summary = try .init(gpa, &.{.{ .text = "walkthrough: Demo" }}),
+        .streaming = false,
+    } });
+    try testing.expectEqual(@as(usize, 1), transcript.items.items.len);
+    const tool = transcript.items.items[0].tool;
+    try testing.expect(!tool.streaming);
+    try testing.expectEqualStrings("walkthrough: Demo", tool.call.text);
+    try testing.expectEqualStrings("", tool.progress);
+}
+
+test "stream_discard removes discarded streaming tool calls without leaking" {
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
+    defer transcript.deinit();
+
+    transcript.apply(.{ .tool_call = .{
+        .id = try gpa.dupe(u8, "c1"),
+        .name = try gpa.dupe(u8, "display"),
+        .summary = .{},
+        .streaming = true,
+    } });
+    const ids = try gpa.alloc([]const u8, 1);
+    ids[0] = try gpa.dupe(u8, "c1");
+    transcript.apply(.{ .stream_discard = .{ .calls = ids } });
+    try testing.expectEqual(@as(usize, 0), transcript.items.items.len);
+    try testing.expectEqual(@as(usize, 0), transcript.runningTools().len);
+    try testing.expect(!transcript.hasCall("c1"));
 }

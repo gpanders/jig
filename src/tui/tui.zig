@@ -1437,8 +1437,9 @@ pub const Tui = struct {
                         self.screen.last = null;
                         self.dropFrames(feed);
                         const id = call.id.ptr;
+                        const was_present = feed.transcript.hasCall(call.id);
                         feed.transcript.apply(update);
-                        if (!feed.transcript.prepending) {
+                        if (!was_present and !feed.transcript.prepending) {
                             const items = feed.transcript.items.items;
                             var at = items.len;
                             while (at > 0) {
@@ -1484,6 +1485,7 @@ pub const Tui = struct {
                     .tool_call,
                     .tool_start,
                     .tool_result,
+                    .stream_discard,
                     .replay_end,
                     => if (!feed.replaying) try self.animate(),
                     .agent_update => try self.animate(),

@@ -148,9 +148,9 @@ export interface Notifications {
   reply_start: { time: number };
   text_delta: string;
   thinking_delta: string;
-  stream_discard: { text: number; thinking: number };
+  stream_discard: { text: number; thinking: number; calls: Array<string> };
   reply: { time: number; thinking: string; text: string };
-  tool_call: { id: string; parent: string | null; name: string; summary: Block; body: Array<Part> };
+  tool_call: { id: string; parent: string | null; name: string; summary: Block; body: Array<Part>; streaming: boolean };
   tool_start: { call_id: string; started_ms: number; actions: Array<Available> };
   tool_output: { call_id: string; text: string };
   tool_progress: { call_id: string; text: string; display: Block };

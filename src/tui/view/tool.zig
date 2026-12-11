@@ -774,6 +774,11 @@ const Header = struct {
                         .text = std.mem.sliceTo(tool.progress, '\n'),
                         .style = theme.role(.muted),
                     });
+                } else if (tool.streaming and tool.call.text.len == 0) {
+                    try summary_segments.append(arena, .{
+                        .text = "generating\u{2026}",
+                        .style = theme.role(.muted),
+                    });
                 }
             }
             try appendAgentLine(arena, &summary_segments, tool, theme);
@@ -1329,6 +1334,24 @@ test "an agent call row does not duplicate progress when agent_line is set" {
     const bg_row = try rowText(arena, try plain_bg.draw(arena, 80), 0);
     try testing.expect(std.mem.find(u8, bg_row, "Compiling 4/10") != null);
     try testing.expect(std.mem.find(u8, bg_row, "background") != null);
+}
+
+test "a streaming tool call shows generating placeholder and live progress" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var streaming = try TestTool.init(arena, .running, "", &.{}, "", false);
+    streaming.tool.name = "display";
+    streaming.tool.streaming = true;
+    const initial = try rowText(arena, try streaming.draw(arena, 60), 0);
+    try testing.expect(std.mem.find(u8, initial, "display") != null);
+    try testing.expect(std.mem.find(u8, initial, "generating\u{2026}") != null);
+
+    streaming.tool.progress = "generating\u{2026} 14 KB";
+    const progressed = try rowText(arena, try streaming.draw(arena, 60), 0);
+    try testing.expect(std.mem.find(u8, progressed, "generating\u{2026} 14 KB") != null);
 }
 
 test "an open call shows in a box, with its call in a part above its result, also when it fits" {

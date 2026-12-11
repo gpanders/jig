@@ -350,8 +350,8 @@ fn streamEnded(self: *Run, streamed: Streamed, out: *Commands) void {
             self.finish(.out_of_memory, out);
         },
         .failed => |failed| {
-            out.appendAssumeCapacity(.drop_shown);
             if (self.interrupted != null) {
+                out.appendAssumeCapacity(.drop_shown);
                 out.appendAssumeCapacity(.keep_text);
                 return self.endTurn(.stop, out);
             }
@@ -362,6 +362,7 @@ fn streamEnded(self: *Run, streamed: Streamed, out: *Commands) void {
                 out.appendAssumeCapacity(.{ .wait_retry = self.retries });
                 return;
             }
+            out.appendAssumeCapacity(.drop_shown);
             if (failed.overflow and !self.overflowed) {
                 self.overflowed = true;
                 return self.endTurn(.compact_overflow, out);
@@ -683,12 +684,11 @@ test "a failed request ends the turn with a notice" {
 test "a retryable failure retries up to max_retries, resets after success, and stops on interrupt" {
     const retryable: Event = .{ .streamed = .{ .failed = .{ .overflow = false, .retryable = true } } };
 
-    // Two transient failures then success on turn 1, then another transient failure on turn 2 gets a fresh budget.
     var recovers: Run = .{ .max_retries = 2 };
     try expectSteps(&recovers, &to_stream ++ [_]Step{
-        .{ retryable, &.{ .record_usage, .drop_shown, .discard_stream, .{ .wait_retry = 1 } } },
+        .{ retryable, &.{ .record_usage, .discard_stream, .{ .wait_retry = 1 } } },
         .{ .retried, &.{.stream} },
-        .{ retryable, &.{ .record_usage, .drop_shown, .discard_stream, .{ .wait_retry = 2 } } },
+        .{ retryable, &.{ .record_usage, .discard_stream, .{ .wait_retry = 2 } } },
         .{ .retried, &.{.stream} },
         .{ finished(.tool_calls, 1), &.{ .record_usage, .keep_reply, .{ .check = 0 } } },
         .{ .checked, &.{.call} },
@@ -696,25 +696,23 @@ test "a retryable failure retries up to max_retries, resets after success, and s
         .{ .{ .called = 1 }, &.{.end_turn} },
         .{ .turn_ended, &.{ .add_events, .check_model } },
     } ++ to_stream ++ [_]Step{
-        .{ retryable, &.{ .record_usage, .drop_shown, .discard_stream, .{ .wait_retry = 1 } } },
+        .{ retryable, &.{ .record_usage, .discard_stream, .{ .wait_retry = 1 } } },
         .{ .retried, &.{.stream} },
         .{ finished(.stop, 0), &.{ .record_usage, .keep_reply, .end_turn } },
         .{ .turn_ended, &.{.{ .end = .done }} },
     });
 
-    // Exhausting max_retries ends with provider_error.
     var exhausted: Run = .{ .max_retries = 1 };
     try expectSteps(&exhausted, &to_stream ++ [_]Step{
-        .{ retryable, &.{ .record_usage, .drop_shown, .discard_stream, .{ .wait_retry = 1 } } },
+        .{ retryable, &.{ .record_usage, .discard_stream, .{ .wait_retry = 1 } } },
         .{ .retried, &.{.stream} },
         .{ retryable, &.{ .record_usage, .drop_shown, .{ .notice = .provider_error }, .end_turn } },
         .{ .turn_ended, &.{.{ .end = .done }} },
     });
 
-    // An interrupt during the retry wait ends the turn when the wait ends.
     var interrupted_wait: Run = .{ .max_retries = 2 };
     try expectSteps(&interrupted_wait, &to_stream ++ [_]Step{
-        .{ retryable, &.{ .record_usage, .drop_shown, .discard_stream, .{ .wait_retry = 1 } } },
+        .{ retryable, &.{ .record_usage, .discard_stream, .{ .wait_retry = 1 } } },
         .{ .{ .interrupt = .stop }, &.{} },
         .{ .retried, &.{.end_turn} },
         .{ .turn_ended, &.{ .record_interrupted, .{ .notice = .interrupted }, .{ .end = .done } } },

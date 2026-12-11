@@ -779,9 +779,14 @@ pub const Message = union(enum) {
     reply_start: struct { time: i64 },
     text_delta: []const u8,
     thinking_delta: []const u8,
-    /// Discards trailing streamed bytes from a failed attempt that is about
-    /// to be retried.
-    stream_discard: struct { text: u64, thinking: u64 },
+    /// Discards trailing streamed bytes and uncommitted tool calls from a failed
+    /// attempt that is about to be retried, or removes a streaming tool call
+    /// whose completed view hides it.
+    stream_discard: struct {
+        text: u64 = 0,
+        thinking: u64 = 0,
+        calls: []const []const u8 = &.{},
+    },
     /// A finished reply, sent in place of `reply_start` and its deltas to a
     /// subscription or replay without `stream`. `time` is when the session
     /// recorded it. The reply's calls follow as `tool_call` messages.
@@ -800,6 +805,10 @@ pub const Message = union(enum) {
         summary: Block,
         /// Expanded call view as MIME-bundled parts. If empty, the open call displays `summary`.
         body: Body = &.{},
+        /// True while the model is still streaming the call's arguments. A later
+        /// `tool_call` with the same `id` and `streaming = false` replaces it
+        /// once the arguments are complete and rendered.
+        streaming: bool = false,
     },
     /// A call started to run. `started_ms` is the wall-clock time, in
     /// Unix milliseconds. `actions` are the actions of the call while it

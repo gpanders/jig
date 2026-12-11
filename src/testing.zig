@@ -74,9 +74,18 @@ pub const Scripted = struct {
     /// Requests can come from several tasks at once.
     lock: std.Io.Mutex = .init,
 
+    pub const StreamingCall = struct {
+        id: []const u8,
+        name: []const u8,
+        deltas: []const []const u8 = &.{},
+    };
+
     pub const Step = struct {
         thinking: []const []const u8 = &.{},
         text: []const []const u8 = &.{},
+        streaming_calls: []const StreamingCall = &.{},
+        /// Wait for `release` after `streaming_calls` and before `calls`.
+        hold_before_calls: bool = false,
         calls: []const provider.ToolCall = &.{},
         usage: ?provider.Usage = null,
         state: ?provider.State = null,
@@ -208,6 +217,13 @@ pub const Scripted = struct {
         if (step.gate) |event| event.waitUncancelable(self.io);
         for (step.thinking) |delta| out.thinkingDelta(delta);
         for (step.text) |delta| out.textDelta(delta);
+        for (step.streaming_calls) |sc| {
+            out.toolCallStart(sc.id, sc.name);
+            for (sc.deltas) |delta| out.toolCallDelta(sc.id, delta);
+        }
+        if (step.hold_before_calls) {
+            self.released.waitUncancelable(self.io);
+        }
         for (step.calls) |call| out.toolCall(call);
         if (step.usage) |usage| out.reportUsage(usage);
         if (step.state) |state| out.keepState(state);

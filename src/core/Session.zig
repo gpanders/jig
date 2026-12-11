@@ -935,14 +935,7 @@ pub fn execute(self: *Session, command: Run.Command) !?Run.Event {
             self.recordUsage(ctx.now.entry, ctx.now.name, usage);
         },
         .drop_shown => if (ctx.stream) |*stream| self.dropShown(stream),
-        .discard_stream => if (ctx.stream) |*stream| {
-            if (stream.text.items.len > 0 or stream.thinking.items.len > 0) {
-                self.send(.{ .stream_discard = .{
-                    .text = stream.text.items.len,
-                    .thinking = stream.thinking.items.len,
-                } });
-            }
-        },
+        .discard_stream => if (ctx.stream) |*stream| self.discardStream(stream),
         .wait_retry => |attempt| {
             self.waitRetry(ctx, attempt);
             return .retried;
@@ -2481,22 +2474,65 @@ fn recordResult(self: *Session, stream: *const Stream, call_id: []const u8, resu
 
 fn dropShown(self: *Session, stream: *const Stream) void {
     if (self.quiet) return;
-    const gpa = self.core.gpa;
     for (stream.calls.items, 0..) |call, index| {
         if (showsNothing(stream.shown.items, index)) continue;
-        const id = self.wireId(call.id) catch continue;
-        const text = gpa.dupe(u8, "not run") catch {
-            gpa.free(id);
-            continue;
-        };
-        self.send(.{ .tool_result = .{
-            .call_id = id,
-            .is_error = true,
-            .summary = .{ .text = text },
-            .body = &.{},
-            .time = self.clock(),
-        } });
+        self.sendNotRun(call.id);
     }
+    for (stream.streaming_calls.items) |entry| {
+        if (!entry.shown or entry.completed) continue;
+        self.sendNotRun(entry.id);
+    }
+}
+
+fn sendNotRun(self: *Session, raw_id: []const u8) void {
+    const gpa = self.core.gpa;
+    const id = self.wireId(raw_id) catch return;
+    const text = gpa.dupe(u8, "not run") catch {
+        gpa.free(id);
+        return;
+    };
+    self.send(.{ .tool_result = .{
+        .call_id = id,
+        .is_error = true,
+        .summary = .{ .text = text },
+        .body = &.{},
+        .time = self.clock(),
+    } });
+}
+
+fn discardStream(self: *Session, stream: *const Stream) void {
+    const gpa = self.core.gpa;
+    var discarded: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (discarded.items) |id| gpa.free(id);
+        discarded.deinit(gpa);
+    }
+    if (!self.quiet) {
+        for (stream.streaming_calls.items) |entry| {
+            if (!entry.shown or entry.completed) continue;
+            const id = self.wireId(entry.id) catch continue;
+            discarded.append(gpa, id) catch gpa.free(id);
+        }
+        for (stream.calls.items, 0..) |call, index| {
+            if (showsNothing(stream.shown.items, index)) continue;
+            const id = self.wireId(call.id) catch continue;
+            discarded.append(gpa, id) catch gpa.free(id);
+        }
+    }
+    if (stream.text.items.len == 0 and stream.thinking.items.len == 0 and discarded.items.len == 0) {
+        discarded.deinit(gpa);
+        return;
+    }
+    const calls = discarded.toOwnedSlice(gpa) catch {
+        for (discarded.items) |id| gpa.free(id);
+        discarded.deinit(gpa);
+        return;
+    };
+    self.send(.{ .stream_discard = .{
+        .text = stream.text.items.len,
+        .thinking = stream.thinking.items.len,
+        .calls = calls,
+    } });
 }
 
 /// Removes this child agent's wire-id prefix so journal records match raw call ids.
@@ -2584,6 +2620,8 @@ pub const Stream = struct {
     calls: std.ArrayList(ToolCall) = .empty,
     /// UI display metadata recorded for each call in `calls`. Allocated in `arena`.
     shown: std.ArrayList(?Journal.Assistant.Shown) = .empty,
+    /// In-progress tool calls started during streaming before completion.
+    streaming_calls: std.ArrayList(StreamingCall) = .empty,
     arena: std.heap.ArenaAllocator,
     usage: ?provider.Usage = null,
     /// When the reply started, in Unix milliseconds. Null until its first
@@ -2602,12 +2640,27 @@ pub const Stream = struct {
     /// The ids of the kept calls hidden from clients. In `arena`.
     hidden: []const []const u8 = &.{},
 
+    const progress_min_bytes: usize = 1024;
+    const progress_min_ms: i64 = 150;
+
+    const StreamingCall = struct {
+        id: []u8,
+        bytes: usize = 0,
+        started_ms: i64 = 0,
+        last_progress_bytes: usize = 0,
+        last_progress_ms: i64 = 0,
+        shown: bool = false,
+        completed: bool = false,
+    };
+
     pub fn deinit(self: *Stream) void {
         const gpa = self.session.core.gpa;
         self.text.deinit(gpa);
         self.thinking.deinit(gpa);
         for (self.calls.items) |call| call.deinit(gpa);
         self.calls.deinit(gpa);
+        for (self.streaming_calls.items) |entry| gpa.free(entry.id);
+        self.streaming_calls.deinit(gpa);
         if (self.state) |state| state.deinit(gpa);
         self.arena.deinit();
         self.* = undefined;
@@ -2618,6 +2671,8 @@ pub const Stream = struct {
             .ctx = self,
             .text_delta = onText,
             .thinking_delta = onThinking,
+            .tool_call_start = onCallStart,
+            .tool_call_delta = onCallDelta,
             .tool_call = onCall,
             .usage = onUsage,
             .state = onState,
@@ -2668,6 +2723,76 @@ pub const Stream = struct {
         self.session.send(.{ .thinking_delta = copy });
     }
 
+    fn findStreamingCall(self: *Stream, id: []const u8) ?*StreamingCall {
+        for (self.streaming_calls.items) |*entry| {
+            if (std.mem.eql(u8, entry.id, id)) return entry;
+        }
+        return null;
+    }
+
+    fn onCallStart(ctx: *anyopaque, id: []const u8, name: []const u8) void {
+        const self: *Stream = @ptrCast(@alignCast(ctx));
+        const gpa = self.session.core.gpa;
+        self.begin();
+        if (self.findStreamingCall(id) != null) return;
+        const owned_id = gpa.dupe(u8, id) catch return self.failOutOfMemory();
+        self.streaming_calls.append(gpa, .{
+            .id = owned_id,
+            .started_ms = self.session.clock(),
+        }) catch {
+            gpa.free(owned_id);
+            return self.failOutOfMemory();
+        };
+        if (self.session.quiet) return;
+        const entry = &self.streaming_calls.items[self.streaming_calls.items.len - 1];
+        const wire_id = self.session.wireId(id) catch return self.failOutOfMemory();
+        const call_name = gpa.dupe(u8, name) catch {
+            gpa.free(wire_id);
+            return self.failOutOfMemory();
+        };
+        entry.shown = true;
+        self.session.send(.{ .tool_call = .{
+            .id = wire_id,
+            .name = call_name,
+            .summary = .{},
+            .body = &.{},
+            .streaming = true,
+        } });
+    }
+
+    fn onCallDelta(ctx: *anyopaque, id: []const u8, delta: []const u8) void {
+        const self: *Stream = @ptrCast(@alignCast(ctx));
+        if (delta.len == 0) return;
+        const entry = self.findStreamingCall(id) orelse return;
+        if (entry.completed) return;
+        entry.bytes += delta.len;
+        if (self.session.quiet or !entry.shown) return;
+        const now_ms = self.session.clock();
+        const bytes_due = entry.bytes - entry.last_progress_bytes >= progress_min_bytes;
+        const time_due = now_ms - (if (entry.last_progress_ms > 0) entry.last_progress_ms else entry.started_ms) >=
+            progress_min_ms;
+        if (!bytes_due and !time_due) return;
+        entry.last_progress_bytes = entry.bytes;
+        entry.last_progress_ms = now_ms;
+        self.sendStreamingProgress(id, entry.bytes);
+    }
+
+    fn sendStreamingProgress(self: *Stream, raw_id: []const u8, bytes: usize) void {
+        const gpa = self.session.core.gpa;
+        var scratch_buf: [64]u8 = undefined;
+        var fixed: std.heap.FixedBufferAllocator = .init(&scratch_buf);
+        const size = tools.sizeText(fixed.allocator(), bytes) catch return;
+        const wire_id = self.session.wireId(raw_id) catch return;
+        const text = gpa.print("generating\u{2026} {s}", .{size}) catch {
+            gpa.free(wire_id);
+            return;
+        };
+        self.session.send(.{ .tool_progress = .{
+            .call_id = wire_id,
+            .text = text,
+        } });
+    }
+
     fn onCall(ctx: *anyopaque, call: ToolCall) void {
         const self: *Stream = @ptrCast(@alignCast(ctx));
         const gpa = self.session.core.gpa;
@@ -2684,11 +2809,26 @@ pub const Stream = struct {
             owned.args_json,
         ) catch return self.failOutOfMemory();
         self.shown.append(self.arena.allocator(), shown) catch return self.failOutOfMemory();
+        const was_streaming = if (self.findStreamingCall(owned.id)) |entry| blk: {
+            entry.completed = true;
+            break :blk entry.shown;
+        } else false;
         if (self.session.quiet) return;
         switch (shown) {
             .view => |view| self.show(call, view) catch self.failOutOfMemory(),
-            .nothing => {},
+            .nothing => if (was_streaming) self.discardStreamingCall(call.id),
         }
+    }
+
+    fn discardStreamingCall(self: *Stream, raw_id: []const u8) void {
+        const gpa = self.session.core.gpa;
+        const wire_id = self.session.wireId(raw_id) catch return;
+        const ids = gpa.alloc([]const u8, 1) catch {
+            gpa.free(wire_id);
+            return;
+        };
+        ids[0] = wire_id;
+        self.session.send(.{ .stream_discard = .{ .calls = ids } });
     }
 
     fn failOutOfMemory(self: *Stream) void {

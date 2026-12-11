@@ -58,7 +58,7 @@ export const messages: Record<string, { group: MessageGroup; text: string }> = {
   reply_start: { group: "Transcript", text: "The model's reply begins." },
   text_delta: { group: "Transcript", text: "The next piece of the reply's text, as the model streams it." },
   thinking_delta: { group: "Transcript", text: "The next piece of the model's reasoning, as it streams." },
-  stream_discard: { group: "Transcript", text: "Take back streamed text from an attempt that failed and is about to be retried." },
+  stream_discard: { group: "Transcript", text: "Discard streamed text, thinking, and uncommitted tool calls from a failed attempt or hidden streaming call." },
   reply: { group: "Transcript", text: "A finished reply, for a client that does not stream. Its calls follow." },
   tool_call: { group: "Tool calls", text: "The model asked for a tool call. It shows the tool and its arguments." },
   tool_start: { group: "Tool calls", text: "A tool call started to run. It lists the actions of the call, such as stop." },

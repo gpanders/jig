@@ -128,3 +128,53 @@ test("Transcript shows a whole reply's thinking and text, and an event after it 
   );
   transcript.dispose();
 });
+
+test("Transcript updates a streaming tool_call in place and removes discarded calls on stream_discard", () => {
+  const transcript = new Transcript({ running: () => true, fetch: () => {} });
+  transcript.handle({
+    method: "tool_call",
+    params: { id: "c1", parent: null, name: "display", summary: { text: "", runs: [] }, body: [], streaming: true },
+  });
+  transcript.handle({
+    method: "tool_progress",
+    params: { call_id: "c1", text: "generating… 4 KB", display: { text: "", runs: [] } },
+  });
+  assert.equal(transcript.items.length, 1);
+  const first = transcript.items[0];
+  assert.equal(first.kind, "tool");
+  if (first.kind === "tool") {
+    assert.equal(first.streaming, true);
+    assert.equal(first.progress, "generating… 4 KB");
+  }
+
+  transcript.handle({
+    method: "tool_call",
+    params: {
+      id: "c1",
+      parent: null,
+      name: "display",
+      summary: { text: "walkthrough: Demo", runs: [] },
+      body: [],
+      streaming: false,
+    },
+  });
+  assert.equal(transcript.items.length, 1);
+  if (first.kind === "tool") {
+    assert.equal(first.streaming, false);
+    assert.equal(first.call.summary.text, "walkthrough: Demo");
+    assert.equal(first.progress, "");
+  }
+
+  transcript.handle({
+    method: "tool_call",
+    params: { id: "c2", parent: null, name: "status", summary: { text: "", runs: [] }, body: [], streaming: true },
+  });
+  assert.equal(transcript.items.length, 1);
+  assert.equal(transcript.items[0].kind, "group");
+
+  transcript.handle({ method: "stream_discard", params: { text: 0, thinking: 0, calls: ["c2"] } });
+  assert.equal(transcript.items.length, 1);
+  assert.equal(transcript.items[0].kind, "tool");
+  if (transcript.items[0].kind === "tool") assert.equal(transcript.items[0].call.id, "c1");
+  transcript.dispose();
+});

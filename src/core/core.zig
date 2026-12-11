@@ -23772,6 +23772,238 @@ test "journalInfo returns a path that frees cleanly under the caller allocator" 
     }
 }
 
+test "streaming tool calls emit placeholder, progress, completed replacement, and skip non-streaming clients" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        const Echo = struct {
+            fn execute(_: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+                return .{ .text = "ok", .summary = tools.content.text(arena, "ok") catch &.{} };
+            }
+            fn renderCall(
+                _: *const tools.Tool,
+                _: tools.RenderContext,
+                arena: std.mem.Allocator,
+                _: []const u8,
+            ) std.mem.Allocator.Error!?tools.RenderedCall {
+                return .{ .summary = try tools.content.text(arena, "rendered arg") };
+            }
+            const def: tools.Tool = .{
+                .name = "echo",
+                .description = "echo",
+                .parameters_json = "{}",
+                .execute = execute,
+                .render_call = renderCall,
+            };
+        };
+
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        var builder: Registry.Builder = try .init(arena_state.allocator());
+        try builder.register(Echo.def);
+        const registry = builder.registry();
+        var options = testOptions(&.{});
+        options.registry = &registry;
+
+        var big: [1500]u8 = undefined;
+        @memset(&big, 'a');
+        var quiet: EventLog = .{ .io = io };
+        defer quiet.deinit();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{
+                .streaming_calls = &.{.{ .id = "call-1", .name = "echo", .deltas = &.{ &big, &big } }},
+                .calls = &.{toolCall("call-1", "echo", "{}")},
+                .finish = .tool_calls,
+            },
+            .{ .text = &.{"done"} },
+        }, options);
+        defer harness.deinit();
+        harness.log.skip = null;
+
+        try subscribeFinished(&harness, &quiet);
+        try harness.submit("go");
+        try harness.log.waitForRunEnds(1);
+        try quiet.waitFor(.reply, 2);
+
+        var saw_streaming = false;
+        var saw_progress = false;
+        var saw_final = false;
+        for (harness.log.events.items) |ev| switch (ev) {
+            .tool_call => |call| if (std.mem.eql(u8, call.id, "call-1")) {
+                if (call.streaming) {
+                    saw_streaming = true;
+                } else {
+                    saw_final = true;
+                    try testing.expectEqualStrings("rendered arg", call.summary.text);
+                }
+            },
+            .tool_progress => |prog| if (std.mem.eql(u8, prog.call_id, "call-1")) {
+                saw_progress = true;
+                try testing.expect(std.mem.find(u8, prog.text, "KB") != null);
+            },
+            else => {},
+        };
+        try testing.expect(saw_streaming);
+        try testing.expect(saw_progress);
+        try testing.expect(saw_final);
+
+        var quiet_calls: usize = 0;
+        for (quiet.events.items) |ev| switch (ev) {
+            .tool_call => |call| {
+                try testing.expect(!call.streaming);
+                quiet_calls += 1;
+            },
+            else => {},
+        };
+        try testing.expectEqual(@as(usize, 1), quiet_calls);
+    }
+}
+
+test "streaming hidden tool call discards placeholder when render_call returns null" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        const Hidden = struct {
+            fn execute(_: *const tools.Tool, _: tools.Context, _: std.mem.Allocator, _: []const u8) tools.Result {
+                return .{ .text = "ok" };
+            }
+            fn renderCall(
+                _: *const tools.Tool,
+                _: tools.RenderContext,
+                _: std.mem.Allocator,
+                _: []const u8,
+            ) std.mem.Allocator.Error!?tools.RenderedCall {
+                return null;
+            }
+            const def: tools.Tool = .{
+                .name = "quiet_tool",
+                .description = "quiet",
+                .parameters_json = "{}",
+                .execute = execute,
+                .render_call = renderCall,
+            };
+        };
+
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        var builder: Registry.Builder = try .init(arena_state.allocator());
+        try builder.register(Hidden.def);
+        const registry = builder.registry();
+        var options = testOptions(&.{});
+        options.registry = &registry;
+
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{
+                .streaming_calls = &.{.{ .id = "call-h", .name = "quiet_tool", .deltas = &.{"{}"} }},
+                .calls = &.{toolCall("call-h", "quiet_tool", "{}")},
+                .finish = .tool_calls,
+            },
+            .{ .text = &.{"done"} },
+        }, options);
+        defer harness.deinit();
+        harness.log.skip = null;
+
+        try harness.submit("go");
+        try harness.log.waitForRunEnds(1);
+
+        var discarded = false;
+        for (harness.log.events.items) |ev| switch (ev) {
+            .stream_discard => |d| for (d.calls) |id| if (std.mem.eql(u8, id, "call-h")) {
+                discarded = true;
+            },
+            else => {},
+        };
+        try testing.expect(discarded);
+    }
+}
+
+test "retryable stream failure discards streaming tool calls without not-run results" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var options = testOptions(&.{});
+        options.retry = .{ .max_retries = 1, .base_delay_ms = 1, .max_delay_ms = 1 };
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{
+                .text = &.{"half"},
+                .streaming_calls = &.{.{ .id = "call-r", .name = "nope", .deltas = &.{"{\"a\":"} }},
+                .fail = error.Http,
+                .retryable = true,
+            },
+            .{ .text = &.{"ok"} },
+        }, options);
+        defer harness.deinit();
+        harness.log.skip = null;
+
+        try harness.submit("go");
+        try harness.log.waitForRunEnds(1);
+
+        var discarded_call = false;
+        for (harness.log.events.items) |ev| switch (ev) {
+            .stream_discard => |d| for (d.calls) |id| if (std.mem.eql(u8, id, "call-r")) {
+                discarded_call = true;
+            },
+            .tool_result => return error.TestUnexpectedResult,
+            else => {},
+        };
+        try testing.expect(discarded_call);
+    }
+}
+
+test "mid-stream attach replays an in-progress streaming tool call and its progress" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var big: [1500]u8 = undefined;
+        @memset(&big, 'b');
+        var late: EventLog = .{ .io = io };
+        defer late.deinit();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{
+                .streaming_calls = &.{.{ .id = "call-live", .name = "nope", .deltas = &.{&big} }},
+                .hold_before_calls = true,
+                .calls = &.{toolCall("call-live", "nope", "{}")},
+                .finish = .tool_calls,
+            },
+            .{ .text = &.{"done"} },
+        }, testOptions(&.{}));
+        defer harness.deinit();
+        harness.log.skip = null;
+
+        try harness.submit("go");
+        try harness.log.waitFor(.tool_progress, 1);
+
+        try harness.sendFrom(late.deliveries(), .{ .attach = .{} });
+        try harness.subscribeFrom(late.deliveries());
+        try late.waitFor(.replay_end, 1);
+
+        var saw_streaming = false;
+        var saw_progress = false;
+        for (late.events.items) |ev| switch (ev) {
+            .tool_call => |call| if (std.mem.eql(u8, call.id, "call-live") and call.streaming) {
+                saw_streaming = true;
+            },
+            .tool_progress => |prog| if (std.mem.eql(u8, prog.call_id, "call-live")) {
+                saw_progress = true;
+            },
+            else => {},
+        };
+        try testing.expect(saw_streaming);
+        try testing.expect(saw_progress);
+
+        harness.script.release();
+        try harness.log.waitForRunEnds(1);
+    }
+}
+
 const RandomRequests = struct {
     smith: *testing.Smith,
     agent: []const u8,

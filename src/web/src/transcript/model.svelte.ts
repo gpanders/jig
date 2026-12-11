@@ -62,6 +62,8 @@ export class Text {
 
 export class Tool {
   readonly kind = "tool";
+  call = $state.raw<Call>(undefined!);
+  streaming = $state(false);
   state = $state<"pending" | "running" | "done" | "failed">("pending");
   open = $state(app.options.tools === "expanded");
   time = $state(0);
@@ -76,7 +78,10 @@ export class Tool {
   actions = $state.raw<Available[]>([]);
   children = $state<Tool[]>([]);
   group: Group | null = null;
-  constructor(readonly call: Call) {}
+  constructor(call: Call) {
+    this.call = call;
+    this.streaming = Boolean(call.streaming);
+  }
 
   sync() {
     this.output = this.raw;
@@ -169,6 +174,7 @@ class Builder {
       case "text_delta": this.delta("assistant", message.params); break;
       case "thinking_delta": this.delta("thinking", message.params); break;
       case "stream_discard":
+        this.discardCalls(message.params.calls ?? []);
         this.discard("assistant", message.params.text);
         this.discard("thinking", message.params.thinking);
         this.open = null;
@@ -257,7 +263,57 @@ class Builder {
     item.sync();
   }
 
+  discardCalls(ids: string[]) {
+    for (const id of ids) {
+      const tool = this.owner.tools.get(id);
+      if (!tool) continue;
+      this.owner.tools.delete(id);
+      if (tool.call.parent) {
+        const parent = this.owner.tools.get(tool.call.parent);
+        if (parent) {
+          const at = parent.children.indexOf(tool);
+          if (at >= 0) parent.children.splice(at, 1);
+        }
+        continue;
+      }
+      if (this.run) {
+        const at = this.run.calls.indexOf(tool);
+        if (at >= 0) this.run.calls.splice(at, 1);
+      }
+      if (tool.group) {
+        const group = tool.group;
+        const at = group.calls.indexOf(tool);
+        if (at >= 0) group.calls.splice(at, 1);
+        tool.group = null;
+        const groupIndex = this.items.indexOf(group);
+        if (group.calls.length === 1) {
+          const remaining = group.calls[0];
+          remaining.group = null;
+          if (groupIndex >= 0) this.items[groupIndex] = remaining;
+          if (this.run?.group === group) this.run.group = null;
+        } else if (group.calls.length === 0) {
+          if (groupIndex >= 0) this.items.splice(groupIndex, 1);
+          if (this.run?.group === group) this.run = null;
+        }
+      } else {
+        const at = this.items.indexOf(tool);
+        if (at >= 0) this.items.splice(at, 1);
+        if (this.run && this.run.calls.length === 0) this.run = null;
+      }
+    }
+  }
+
   call(call: Call) {
+    const existing = this.owner.tools.get(call.id);
+    if (existing) {
+      existing.call = call;
+      existing.streaming = Boolean(call.streaming);
+      if (!existing.streaming) {
+        existing.progress = "";
+        existing.progressDisplay = null;
+      }
+      return;
+    }
     const tool = new Tool(call);
     this.owner.tools.set(call.id, tool);
     const parent = call.parent ? this.owner.tools.get(call.parent) : undefined;
@@ -321,6 +377,7 @@ class Builder {
     tool.progressDisplay = null;
     tool.summary = result.summary;
     tool.body = result.body;
+    tool.streaming = false;
     tool.state = result.is_error ? "failed" : "done";
     this.seen(result.time);
   }

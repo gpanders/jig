@@ -1383,17 +1383,28 @@ const Streaming = struct {
     time: ?i64 = null,
     thinking: std.ArrayList(u8) = .empty,
     text: std.ArrayList(u8) = .empty,
-    /// `tool_call` messages.
-    calls: std.ArrayList(protocol.Message) = .empty,
+    /// `tool_call` messages with optional live progress for streaming calls.
+    calls: std.ArrayList(CallEntry) = .empty,
     /// Set when keeping part of the reply ran out of memory, so `sendReply`
     /// resyncs non-streaming subscribers after the journal persists the reply.
     lost: bool = false,
+
+    const CallEntry = struct {
+        message: protocol.Message,
+        progress: ?[]u8 = null,
+
+        fn deinit(self: *CallEntry, gpa: Allocator) void {
+            self.message.deinit(gpa);
+            if (self.progress) |text| gpa.free(text);
+            self.* = undefined;
+        }
+    };
 
     fn clear(self: *Streaming, gpa: Allocator) void {
         self.time = null;
         self.thinking.clearRetainingCapacity();
         self.text.clearRetainingCapacity();
-        for (self.calls.items) |call| call.deinit(gpa);
+        for (self.calls.items) |*entry| entry.deinit(gpa);
         self.calls.clearRetainingCapacity();
         self.lost = false;
     }
@@ -2523,8 +2534,10 @@ fn noteFailure(self: *Loop, agent: *Node, notice: Notice) void {
 
 fn received(self: *Loop, agent: *Node, message: protocol.Message) void {
     self.keep(agent, message);
-    if (message == .tool_call) self.calls.addPending(self.core.gpa, message.tool_call, agent);
-    if (message == .tool_call and message.tool_call.parent == null) self.countCall(agent);
+    if (message == .tool_call and !message.tool_call.streaming) {
+        self.calls.addPending(self.core.gpa, message.tool_call, agent);
+        if (message.tool_call.parent == null) self.countCall(agent);
+    }
     self.observe(agent, message);
     if (message == .notice) {
         var notice = message.notice;
@@ -2586,6 +2599,17 @@ fn keep(self: *Loop, agent: *Node, message: protocol.Message) void {
         .stream_discard => |discard| {
             streaming.text.shrinkRetainingCapacity(streaming.text.items.len -| discard.text);
             streaming.thinking.shrinkRetainingCapacity(streaming.thinking.items.len -| discard.thinking);
+            for (discard.calls) |id| {
+                var i: usize = 0;
+                while (i < streaming.calls.items.len) {
+                    if (std.mem.eql(u8, streaming.calls.items[i].message.tool_call.id, id)) {
+                        var removed = streaming.calls.orderedRemove(i);
+                        removed.deinit(gpa);
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
         },
         .tool_call => |call| {
             if (call.parent != null) return;
@@ -2595,10 +2619,27 @@ fn keep(self: *Loop, agent: *Node, message: protocol.Message) void {
                     return;
                 },
             };
-            streaming.calls.append(gpa, copy) catch {
+            for (streaming.calls.items) |*entry| {
+                if (std.mem.eql(u8, entry.message.tool_call.id, call.id)) {
+                    entry.deinit(gpa);
+                    entry.* = .{ .message = copy };
+                    return;
+                }
+            }
+            streaming.calls.append(gpa, .{ .message = copy }) catch {
                 copy.deinit(gpa);
                 streaming.lost = true;
             };
+        },
+        .tool_progress => |prog| {
+            for (streaming.calls.items) |*entry| {
+                if (!entry.message.tool_call.streaming) continue;
+                if (!std.mem.eql(u8, entry.message.tool_call.id, prog.call_id)) continue;
+                const copy = gpa.dupe(u8, prog.text) catch return;
+                if (entry.progress) |old| gpa.free(old);
+                entry.progress = copy;
+                return;
+            }
         },
         else => {},
     }
@@ -4003,9 +4044,16 @@ fn replayLiveState(self: *Loop, agent: *Node, stream: bool) void {
         }
         streaming.calls.lockPointers();
         defer streaming.calls.unlockPointers();
-        for (streaming.calls.items) |call| {
-            const shown = call.tool_call;
+        for (streaming.calls.items) |entry| {
+            const shown = entry.message.tool_call;
             self.sendCopy(self.rootAgent(), .tool_call, shown);
+            if (entry.progress) |text| {
+                const prog: @FieldType(protocol.Message, "tool_progress") = .{
+                    .call_id = shown.id,
+                    .text = text,
+                };
+                self.sendCopy(self.rootAgent(), .tool_progress, prog);
+            }
         }
     }
     {
@@ -5465,8 +5513,9 @@ fn sendReply(self: *Loop, agent: *Node, whole: bool) void {
     if (!whole) return;
     streaming.calls.lockPointers();
     defer streaming.calls.unlockPointers();
-    for (streaming.calls.items) |call| {
-        const copy = wire.own(@FieldType(protocol.Message, "tool_call"), gpa, call.tool_call) catch {
+    for (streaming.calls.items) |entry| {
+        if (entry.message.tool_call.streaming) continue;
+        const copy = wire.own(@FieldType(protocol.Message, "tool_call"), gpa, entry.message.tool_call) catch {
             self.clients.loseFinished(agent.id, .tool_call);
             continue;
         };
