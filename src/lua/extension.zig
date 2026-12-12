@@ -14834,6 +14834,121 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
     }
 }
 
+test "examples/hooks/changed-files.lua notes files that changed since the model read them" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        const note = struct {
+            fn of(messages: []const provider.Message) ?[]const u8 {
+                var found: ?[]const u8 = null;
+                for (messages) |msg| switch (msg) {
+                    .event => |ev| if (std.mem.eql(u8, ev.source, "changed-files")) {
+                        found = ev.text;
+                    },
+                    else => {},
+                };
+                return found;
+            }
+        }.of;
+
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.host.setModuleDirs(&.{"examples"});
+        try t.loadClean(
+            \\require("hooks.changed-files")
+            \\jig.tool {
+            \\  name = "change",
+            \\  execute = function(ctx, args)
+            \\    for _, path in ipairs(args.paths) do
+            \\      if args.remove then ctx.fs.remove(path) else ctx.fs.write(path, "changed text\n") end
+            \\    end
+            \\    return "ok"
+            \\  end,
+            \\}
+        );
+        _ = try t.dir.write("a.txt", "a\n");
+        _ = try t.dir.write("b.txt", "b\n");
+        _ = try t.dir.write("sub/c.txt", "c\n");
+        const made = t.builder.registry();
+        var script: helpers.Scripted = .init(io, &.{
+            .{ .calls = &.{
+                helpers.toolCall("r1", "read", "{\"path\":\"sub/c.txt\"}"),
+                helpers.toolCall("r2", "read", "{\"path\":\"b.txt\"}"),
+                helpers.toolCall("r3", "read", "{\"path\":\"a.txt\"}"),
+            }, .finish = .tool_calls },
+            .{ .calls = &.{
+                helpers.toolCall("c1", "change", "{\"paths\":[\"sub/c.txt\",\"a.txt\"]}"),
+            }, .finish = .tool_calls },
+            .{ .calls = &.{
+                helpers.toolCall("e1", "edit", "{\"path\":\"b.txt\",\"edits\":[{\"old\":\"b\",\"new\":\"bigger b\"}]}"),
+                helpers.toolCall("w1", "write", "{\"path\":\"d.txt\",\"content\":\"d\\n\"}"),
+            }, .finish = .tool_calls },
+            .{ .calls = &.{
+                helpers.toolCall("c2", "change", "{\"paths\":[\"a.txt\"]}"),
+            }, .finish = .tool_calls },
+            .{ .calls = &.{
+                helpers.toolCall("c3", "change", "{\"paths\":[\"d.txt\"],\"remove\":true}"),
+            }, .finish = .tool_calls },
+            .{ .text = &.{"done"} },
+        });
+        defer script.deinit();
+        var log: helpers.EventLog(protocol.Message) = .{ .io = io, .skip = helpers.isState };
+        defer log.deinit();
+        const model: models.Entry = .{
+            .name = "model",
+            .id = "provider/model",
+            .provider = "fake",
+            .max_output = 0,
+        };
+        const sid = "20260102T030405-0123abcf";
+        const core = try Core.init(testing.allocator, io, .{
+            .environ = .empty,
+            .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
+            .base_prompt = "system",
+            .registry = &made,
+            .models = (&model)[0..1],
+            .model = 0,
+            .cwd = t.dir.root,
+            .session_id = sid,
+        });
+        defer core.deinit();
+        t.host.sink = core.notifier();
+        t.host.core = .from(core);
+        try core.start();
+        const link = try core.connect(log.deliveries(), null);
+        defer link.close();
+        try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+        try testing.expect(link.requests().send(.{ .id = 1, .method = .{ .subscribe = .{
+            .agent = try testing.allocator.dupe(u8, sid),
+        } } }));
+        try testing.expect(link.requests().send(.{
+            .id = 2,
+            .method = .{ .send_prompt = .{
+                .agent = try testing.allocator.dupe(u8, sid),
+                .text = try testing.allocator.dupe(u8, "go"),
+            } },
+        }));
+        try log.waitForRunEnds(1);
+
+        const requests = script.requests.items;
+        try testing.expectEqual(6, requests.len);
+        try testing.expectEqual(null, note(requests[0].messages));
+        try testing.expectEqual(null, note(requests[1].messages));
+        try testing.expectEqualStrings(
+            "[2 files you read changed since you read them: a.txt, sub/c.txt. Read them again before you edit them.]",
+            note(requests[2].messages) orelse "",
+        );
+        try testing.expectEqual(null, note(requests[3].messages));
+        try testing.expectEqual(null, note(requests[4].messages));
+        try testing.expectEqualStrings(
+            "[1 file you read changed since you read it: d.txt. Read it again before you edit it.]",
+            note(requests[5].messages) orelse "",
+        );
+    }
+}
+
 test "examples/hooks/auto-title.lua titles on first prompt, trims output, respects existing title, and ignores errors" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
