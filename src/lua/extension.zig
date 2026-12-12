@@ -1075,6 +1075,10 @@ pub const Host = struct {
                 pushOptions(state, "chat_completions", entry.chat_completions);
                 pushOptions(state, "responses", entry.responses);
                 pushOptions(state, "anthropic", entry.anthropic);
+                if (entry.cache_ttl) |ttl| {
+                    lua.push(state, ttl);
+                    c.lua_setfield(state, -2, "cache_ttl");
+                }
                 pushHeaders(state, entry.headers);
                 c.lua_setfield(state, -2, "headers");
                 c.lua_createtable(state, 0, @intCast(entry.models.len));
@@ -1117,6 +1121,7 @@ pub const Host = struct {
                 else
                     null,
                 .cost = model.cost,
+                .cache_ttl = model.cache_ttl,
             });
             pushOptions(state, "chat_completions", model.chat_completions);
             pushOptions(state, "responses", model.responses);
@@ -1526,6 +1531,7 @@ pub const Host = struct {
             chat_completions: models.ChatCompletionsOptions = .{},
             responses: models.ResponsesOptions = .{},
             anthropic: models.AnthropicOptions = .{},
+            cache_ttl: ?u32 = null,
             models: ?std.json.Value = null,
         };
 
@@ -1548,6 +1554,7 @@ pub const Host = struct {
                 .chat_completions = fields.chat_completions,
                 .responses = fields.responses,
                 .anthropic = fields.anthropic,
+                .cache_ttl = fields.cache_ttl,
                 .models = readModels(state, arena, at, who),
                 .catalog = catalog,
             }) catch outOfMemory(state);
@@ -1576,6 +1583,7 @@ pub const Host = struct {
             max_output: u32 = (config.Model{ .name = "", .id = "" }).max_output,
             compaction: models.CompactionLimits = .{},
             cost: ?meter.Cost = null,
+            cache_ttl: ?u32 = null,
             images: bool = false,
         };
         if (c.lua_type(state, table) != c.LUA_TTABLE) {
@@ -1602,6 +1610,7 @@ pub const Host = struct {
                 .max_output = fields.max_output,
                 .compaction = fields.compaction,
                 .cost = fields.cost,
+                .cache_ttl = fields.cache_ttl,
                 .images = fields.images,
             }) catch outOfMemory(state);
             c.lua_settop(state, at - 1);
@@ -9717,6 +9726,34 @@ test "jig.compaction reads defaults and per-model overrides" {
         try testing.expectEqualStrings("small", read.compaction.model.?);
         const model = read.providers[0].models[0];
         try testing.expectEqual(models.CompactionLimits{ .reserve = 400000 }, model.compaction);
+        try testing.expectEqual(0, t.host.notices.items.len);
+    }
+}
+
+test "provider and model cache_ttl round-trip through Lua configuration" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const arena = t.dir.arena();
+        try t.host.setSettings(.{ .providers = &.{.{
+            .name = "cloud",
+            .url = "https://example.com/",
+            .cache_ttl = 300,
+            .models = &.{.{ .name = "fast", .id = "fast", .cache_ttl = 900 }},
+        }} });
+        try t.loadClean(
+            \\assert(jig.providers.cloud.cache_ttl == 300)
+            \\assert(jig.providers.cloud.models.fast.cache_ttl == 900)
+            \\jig.providers.cloud.cache_ttl = 600
+            \\jig.providers.cloud.models.fast.cache_ttl = 0
+        );
+        const read = try t.host.readSettings(arena, .{});
+        try testing.expectEqual(@as(?u32, 600), read.providers[0].cache_ttl);
+        try testing.expectEqual(@as(?u32, 0), read.providers[0].models[0].cache_ttl);
         try testing.expectEqual(0, t.host.notices.items.len);
     }
 }

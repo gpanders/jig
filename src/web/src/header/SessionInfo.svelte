@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { AgentDetails, Usage, UsageReport } from "../protocol.ts";
+  import type { AgentDetails, CacheWarmingInfo, CacheWarmingInfoReason, Usage, UsageReport } from "../protocol.ts";
   import { app } from "../state.svelte.ts";
   import { workspace } from "../stream.ts";
   import { cacheHit, sumUsage } from "../usage.ts";
@@ -65,6 +65,61 @@
     return hit == null ? null : `${(hit * 100).toFixed(1)}%`;
   }
 
+  function formatWarmDuration(seconds: number): string {
+    const whole = Math.max(0, Math.floor(seconds));
+    const mins = Math.floor(whole / 60);
+    const secs = whole % 60;
+    if (mins === 0) return `${secs}s`;
+    if (secs === 0) return `${mins}m`;
+    return `${mins}m ${secs}s`;
+  }
+
+  function warmReasonLabel(reason: CacheWarmingInfoReason): string {
+    switch (reason) {
+      case "break_even": return "break-even";
+      case "max_idle": return "max idle";
+      case "cache_miss": return "cache miss";
+      case "failed": return "failed";
+      case "no_cost": return "unpriced";
+      case "no_discount": return "no cache discount";
+      case "small_prefix": return "prefix < 4k";
+      case "threads": return "threads";
+      case "disabled": return "disabled";
+    }
+  }
+
+  function formatCacheWarming(warming: CacheWarmingInfo): string {
+    let text: string;
+    switch (warming.state) {
+      case "waiting": {
+        const parts: string[] = [];
+        if (warming.next_in_s != null) parts.push(`next in ${formatWarmDuration(warming.next_in_s)}`);
+        if (warming.interval_s != null) parts.push(`every ${formatWarmDuration(warming.interval_s)}`);
+        text = parts.length > 0 ? `waiting (${parts.join(" · ")})` : "waiting";
+        break;
+      }
+      case "pinging":
+        text = "pinging";
+        break;
+      case "stopped":
+        text = warming.reason ? `stopped (${warmReasonLabel(warming.reason)})` : "stopped";
+        break;
+      case "unavailable":
+        text = warming.reason ? `off (${warmReasonLabel(warming.reason)})` : "off";
+        break;
+      case "idle":
+        text = warming.interval_s != null ? `idle (every ${formatWarmDuration(warming.interval_s)})` : "idle";
+        break;
+    }
+    if (warming.pings > 0) {
+      const unit = warming.pings === 1 ? "ping" : "pings";
+      text += warming.cost_usd > 0
+        ? ` · ${warming.pings} ${unit} ($${warming.cost_usd.toFixed(4)})`
+        : ` · ${warming.pings} ${unit}`;
+    }
+    return text;
+  }
+
   async function copy(label: string, value: string) {
     try {
       await navigator.clipboard.writeText(value);
@@ -92,6 +147,7 @@
       ? ((report.context_tokens / report.context_window) * 100).toFixed(1)
       : null,
   );
+  const cacheWarmingText = $derived(details?.cache ? formatCacheWarming(details.cache.warming) : null);
 </script>
 
 <dialog
@@ -219,6 +275,11 @@
               ${report.cost.usd.toFixed(4)}{report.cost.unpriced > 0 ? "+" : ""}
             </dd>
           {/if}
+        {/if}
+
+        {#if cacheWarmingText}
+          <dt>Cache warming</dt>
+          <dd class="nums">{cacheWarmingText}</dd>
         {/if}
       </dl>
 

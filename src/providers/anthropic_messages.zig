@@ -55,7 +55,7 @@ pub fn writeChainedBody(
     request: provider.Request,
     chain: *Chain,
 ) chaining.Error!void {
-    if (!(request.model.anthropic.threads orelse false)) return writeBody(scratch, writer, request);
+    if (request.warm or !(request.model.anthropic.threads orelse false)) return writeBody(scratch, writer, request);
     const fixed = fixedDigest(request);
     const start = try chaining.find(scratch, request, chain, link_kind, &fixed, writeHashed);
     return writeRequest(scratch, writer, request, .{ .on = true, .previous = chain.previous, .start = start });
@@ -142,7 +142,7 @@ fn writeRequest(
             try json.objectField("content");
             try json.beginArray();
         }
-        try writeBlocks(&json, message, request.model, at == last or at == newest_reply);
+        try writeBlocks(&json, message, request.model, (!request.warm and at == last) or at == newest_reply);
     }
     if (role != null) {
         try json.endArray();
@@ -1559,4 +1559,39 @@ test "tool_use blocks stream tool_call_start and tool_call_delta before end" {
     try testing.expectEqualStrings("{\"a\":", recorder.call_deltas.items[0].delta);
     try testing.expectEqualStrings("1}", recorder.call_deltas.items[1].delta);
     try testing.expectEqual(0, recorder.calls.items.len);
+}
+
+test "warm request keeps breakpoint on newest reply and omits tail breakpoint and threads" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var threaded = test_model;
+    threaded.anthropic.threads = true;
+    const messages = [_]provider.Message{
+        .{ .user = .{ .text = "hi" } },
+        .{ .assistant = .{ .text = "hello", .tool_calls = &.{} } },
+        .{ .user = .{ .text = "." } },
+    };
+    var chain: Chain = .{};
+    const body = try chainedBody(
+        arena,
+        .{
+            .system = "be brief",
+            .messages = &messages,
+            .tools = .empty,
+            .model = &threaded,
+            .max_output = 1,
+            .warm = true,
+        },
+        &chain,
+    );
+    try testing.expectEqual(@as(?std.json.Value, null), body.get("thread"));
+    try testing.expectEqual(@as(i64, 1), body.get("max_tokens").?.integer);
+    const wire_messages = body.get("messages").?.array.items;
+    try testing.expectEqual(@as(usize, 3), wire_messages.len);
+    const reply_block = wire_messages[1].object.get("content").?.array.items[0].object;
+    try expectJson("{\"type\":\"ephemeral\"}", reply_block.get("cache_control").?);
+    const ping_block = wire_messages[2].object.get("content").?.array.items[0].object;
+    try testing.expectEqual(@as(?std.json.Value, null), ping_block.get("cache_control"));
 }

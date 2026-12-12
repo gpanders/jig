@@ -40,6 +40,8 @@ pub const Model = struct {
     max_output: u32 = 16 * 1024,
     compaction: models.CompactionLimits = .{},
     cost: ?meter.Cost = null,
+    /// Prompt cache TTL in seconds. Null inherits the provider's `cache_ttl`.
+    cache_ttl: ?u32 = null,
     /// Came from a catalog.
     remote: bool = false,
     /// Whether the model accepts images in tool results.
@@ -64,6 +66,8 @@ pub const ProviderEntry = struct {
     chat_completions: models.ChatCompletionsOptions = .{},
     responses: models.ResponsesOptions = .{},
     anthropic: models.AnthropicOptions = .{},
+    /// Default prompt cache TTL in seconds for models that omit `cache_ttl`.
+    cache_ttl: ?u32 = null,
     models: []const Model = &.{},
     /// Where more models come from.
     catalog: ?Catalog = null,
@@ -228,6 +232,7 @@ pub fn build(
                 .max_output = model.max_output,
                 .compaction = model.compaction,
                 .cost = model.cost,
+                .cache_ttl = model.cache_ttl orelse entry.cache_ttl,
                 .remote = model.remote,
                 .images = model.images,
             };

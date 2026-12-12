@@ -38,6 +38,7 @@ const Store = @import("../session/Store.zig");
 const tripwire = @import("../base/tripwire.zig");
 const session_dirs = @import("../session/dirs.zig");
 const compaction = @import("compaction.zig");
+pub const cache_warm = @import("cache_warm.zig");
 const agents = @import("../prompt/agents.zig");
 const FileCache = @import("../prompt/FileCache.zig");
 const Place = @import("Place.zig");
@@ -121,6 +122,7 @@ pub const Core = struct {
     restart: ?Restart,
     reload: ?Reload,
     compaction: compaction.Settings,
+    cache_warm: cache_warm.Settings,
     limits: agents.Limits,
     lua: tools.lua.Limits,
     store: Store,
@@ -342,6 +344,93 @@ pub const Core = struct {
         marked: u32,
         /// A job settled without a wake event (for example on OOM); refresh states.
         jobs_changed,
+        /// An idle cache-warming timer woke up (either expired or canceled).
+        warm_fired: struct { generation: u64, canceled: bool },
+        /// An idle cache-warming ping finished.
+        warm_pinged: WarmResult,
+    };
+
+    /// Shared cancel handle between the loop and one idle cache-warming worker.
+    pub const WarmCancel = struct {
+        rc: RefCounted = .init(2),
+        abort: Latch = .{},
+
+        pub fn create(gpa: std.mem.Allocator) std.mem.Allocator.Error!*WarmCancel {
+            const self = try gpa.create(WarmCancel);
+            self.* = .{};
+            return self;
+        }
+
+        pub fn cancel(self: *WarmCancel, io: std.Io) void {
+            self.abort.set(io);
+        }
+
+        pub fn release(self: *WarmCancel, gpa: std.mem.Allocator) void {
+            if (self.rc.release()) gpa.destroy(self);
+        }
+    };
+
+    /// Result posted back to the loop after a warm ping completes.
+    pub const WarmResult = struct {
+        generation: u64,
+        usage: ?provider.Usage = null,
+        failed: bool = false,
+        canceled: bool = false,
+        model_name: []const u8 = "",
+        cost: ?meter.Cost = null,
+        context_window: u32 = 0,
+
+        pub fn deinit(self: WarmResult, gpa: std.mem.Allocator) void {
+            if (self.model_name.len > 0) gpa.free(self.model_name);
+        }
+    };
+
+    /// Owned snapshot of one idle cache-warming request.
+    pub const WarmTask = struct {
+        arena: std.heap.ArenaAllocator,
+        generation: u64,
+        provider: provider.Provider,
+        model: models.Entry,
+        model_name: []const u8,
+        level: protocol.Level,
+        system: []const u8,
+        tools: provider.ToolSet,
+        messages: []const provider.Message,
+        session_id: []const u8,
+        cancel: *WarmCancel,
+
+        pub fn create(
+            gpa: std.mem.Allocator,
+            generation: u64,
+            ready: ReadyModel,
+            system: []const u8,
+            tool_set: provider.ToolSet,
+            history: []const provider.Message,
+            sid: []const u8,
+            cancel: *WarmCancel,
+        ) std.mem.Allocator.Error!*WarmTask {
+            const self = try gpa.create(WarmTask);
+            errdefer gpa.destroy(self);
+            self.arena = .init(gpa);
+            errdefer self.arena.deinit();
+            const arena = self.arena.allocator();
+            self.generation = generation;
+            self.provider = ready.provider;
+            self.model = try dupeModelEntry(arena, ready.entry.*);
+            self.model_name = try arena.dupe(u8, ready.name);
+            self.level = ready.selection.level;
+            self.system = try arena.dupe(u8, system);
+            self.tools = try dupeToolSet(arena, tool_set);
+            self.messages = try dupeWarmMessages(arena, history);
+            self.session_id = try arena.dupe(u8, sid);
+            self.cancel = cancel;
+            return self;
+        }
+
+        pub fn destroy(self: *WarmTask, gpa: std.mem.Allocator) void {
+            self.arena.deinit();
+            gpa.destroy(self);
+        }
     };
 
     pub const ActionOutcome = union(enum) {
@@ -609,6 +698,7 @@ pub const Core = struct {
         /// Runs the functions of extension actions.
         caller: ?actions.Caller = null,
         compaction: compaction.Settings = .{},
+        cache_warm: cache_warm.Settings = .{},
         limits: agents.Limits = .{},
         lua: tools.lua.Limits = .{},
         retry: RetryPolicy = .{},
@@ -838,6 +928,7 @@ pub const Core = struct {
             .reload = options.reload,
             .sessions = sessions,
             .compaction = options.compaction,
+            .cache_warm = options.cache_warm,
             .limits = options.limits,
             .lua = options.lua,
             .store = store,
@@ -1521,6 +1612,12 @@ pub const Core = struct {
         return self.compaction;
     }
 
+    pub fn currentCacheWarm(self: *Core) cache_warm.Settings {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        return self.cache_warm;
+    }
+
     pub fn currentLimits(self: *Core) agents.Limits {
         self.status_lock.lockUncancelable(self.io);
         defer self.status_lock.unlock(self.io);
@@ -2042,7 +2139,8 @@ pub const Core = struct {
             },
             .dialog_close, .catalog, .models => {},
             .action_ended => |ended| ended.outcome.deinit(self.gpa),
-            .delivered, .stale, .marked, .worked => {},
+            .delivered, .stale, .marked, .worked, .warm_fired => {},
+            .warm_pinged => |res| res.deinit(self.gpa),
             .moved => |id| self.gpa.free(id),
             .disconnected => |closed| closed.forgotten.set(self.io),
             .inspect => |seen| seen.done.set(self.io),
@@ -2959,6 +3057,159 @@ pub const Core = struct {
     pub fn resumeRun(self: *Core, resume_root: bool) void {
         // ziglint-ignore: Z026
         self.events.put(self.io, .{ .resume_run = resume_root }) catch {};
+    }
+
+    pub fn warmWaitWorker(self: *Core, generation: u64, wait_s: u32, cancel: *WarmCancel) void {
+        defer cancel.release(self.gpa);
+        const timeout: std.Io.Timeout = .{ .duration = .{
+            .raw = .fromSeconds(wait_s),
+            .clock = .awake,
+        } };
+        const canceled = cancel.abort.wait(self.io, timeout);
+        self.events.putUncancelable(self.io, .{ .warm_fired = .{
+            .generation = generation,
+            .canceled = canceled,
+        } }) catch unreachable;
+    }
+
+    const WarmUsageCapture = struct {
+        usage: ?provider.Usage = null,
+
+        fn record(ctx: *anyopaque, usage: provider.Usage) void {
+            const cap: *WarmUsageCapture = @ptrCast(@alignCast(ctx));
+            cap.usage = usage;
+        }
+    };
+
+    pub fn warmPingWorker(self: *Core, task: *WarmTask) void {
+        const cancel = task.cancel;
+        defer cancel.release(self.gpa);
+        defer task.destroy(self.gpa);
+
+        var capture: WarmUsageCapture = .{};
+        var diag: provider.Diagnostics = .{};
+        const sink: provider.StreamSink = .{
+            .ctx = &capture,
+            .text_delta = null,
+            .thinking_delta = null,
+            .tool_call = null,
+            .usage = WarmUsageCapture.record,
+            .state = null,
+        };
+        const req: provider.Request = .{
+            .system = task.system,
+            .messages = task.messages,
+            .tools = task.tools,
+            .model = &task.model,
+            .level = task.level,
+            .max_output = cache_warm.maxOutput(task.model.shape),
+            .session_id = task.session_id,
+            .warm = true,
+        };
+        const failed = if (task.provider.stream(req, sink, &task.cancel.abort, &diag)) |_| false else |_| true;
+        const canceled = task.cancel.abort.isSet();
+        const owned_name: []const u8 = self.gpa.dupe(u8, task.model_name) catch "";
+        self.events.putUncancelable(self.io, .{ .warm_pinged = .{
+            .generation = task.generation,
+            .usage = capture.usage,
+            .failed = failed,
+            .canceled = canceled,
+            .model_name = owned_name,
+            .cost = task.model.cost,
+            .context_window = task.model.context_window,
+        } }) catch unreachable;
+    }
+
+    fn dupeModelEntry(arena: std.mem.Allocator, entry: models.Entry) std.mem.Allocator.Error!models.Entry {
+        var copy: models.Entry = undefined;
+        inline for (@typeInfo(models.Entry).@"struct".field_names) |field_name| {
+            switch (@field(std.meta.FieldEnum(models.Entry), field_name)) {
+                .name, .id, .provider, .url => @field(copy, field_name) = try arena.dupe(u8, @field(entry, field_name)),
+                .levels => {
+                    var levels: std.EnumArray(protocol.Level, ?[]const u8) = .initFill(null);
+                    for (std.enums.values(protocol.Level)) |lvl| {
+                        if (entry.levels.get(lvl)) |val| levels.set(lvl, try arena.dupe(u8, val));
+                    }
+                    copy.levels = levels;
+                },
+                .shape,
+                .chat_completions,
+                .responses,
+                .anthropic,
+                .context_window,
+                .max_output,
+                .compaction,
+                .cost,
+                .cache_ttl,
+                .pending,
+                .remote,
+                .images,
+                => @field(copy, field_name) = @field(entry, field_name),
+            }
+        }
+        return copy;
+    }
+
+    pub fn dupeToolSet(arena: std.mem.Allocator, src: provider.ToolSet) std.mem.Allocator.Error!provider.ToolSet {
+        var out: provider.ToolSet = .empty;
+        try out.ensureTotalCapacity(arena, src.count());
+        for (src.keys(), src.values()) |name, def| {
+            var copy: provider.ToolDefinition = undefined;
+            inline for (@typeInfo(provider.ToolDefinition).@"struct".field_names) |field_name| {
+                switch (@field(std.meta.FieldEnum(provider.ToolDefinition), field_name)) {
+                    .description,
+                    .parameters_json,
+                    .lua_parameters_json,
+                    .result_json,
+                    => @field(copy, field_name) = try arena.dupe(u8, @field(def, field_name)),
+                    .prompt => {
+                        const lines = try arena.alloc([]const u8, def.prompt.len);
+                        for (def.prompt, lines) |line, *dst| dst.* = try arena.dupe(u8, line);
+                        copy.prompt = lines;
+                    },
+                    .namespace_description => copy.namespace_description = if (def.namespace_description) |s|
+                        try arena.dupe(u8, s)
+                    else
+                        null,
+                    .visibility, .background => @field(copy, field_name) = @field(def, field_name),
+                }
+            }
+            out.putAssumeCapacity(try arena.dupe(u8, name), copy);
+        }
+        return out;
+    }
+
+    fn dupeWarmMessages(
+        arena: std.mem.Allocator,
+        history: []const provider.Message,
+    ) std.mem.Allocator.Error![]const provider.Message {
+        const out = try arena.alloc(provider.Message, history.len + 1);
+        for (history, out[0..history.len]) |msg, *dst| dst.* = try dupeMessage(arena, msg);
+        out[history.len] = .{ .user = .{ .text = "." } };
+        return out;
+    }
+
+    fn dupeMessage(arena: std.mem.Allocator, msg: provider.Message) std.mem.Allocator.Error!provider.Message {
+        return switch (msg) {
+            .user => |prompt| .{ .user = try prompt.dupe(arena) },
+            .summary => |text| .{ .summary = try arena.dupe(u8, text) },
+            .event => |ev| .{ .event = try ev.dupe(arena) },
+            .tool_result => |res| .{ .tool_result = .{
+                .call_id = try arena.dupe(u8, res.call_id),
+                .text = try arena.dupe(u8, res.text),
+                .images = try provider.dupeImages(arena, res.images),
+            } },
+            .assistant => |said| blk: {
+                const calls = try arena.alloc(provider.ToolCall, said.tool_calls.len);
+                for (said.tool_calls, calls) |call, *dst| dst.* = try call.dupe(arena);
+                break :blk .{ .assistant = .{
+                    .text = try arena.dupe(u8, said.text),
+                    .thinking = try arena.dupe(u8, said.thinking),
+                    .tool_calls = calls,
+                    .state = if (said.state) |st| try st.dupe(arena) else null,
+                } };
+            },
+        };
     }
 
     pub fn prepareReload(self: *Core, reply: Loop.Reply) void {
@@ -26156,5 +26407,251 @@ test "an event held while no model is selected runs once a model is picked" {
         try testing.expectEqual(.ok, try harness.setModel("fake/a"));
         try harness.log.waitForRunEnds(1);
         try testing.expectEqual(@as(usize, 1), harness.script.count());
+    }
+}
+
+test "idle cache warming pings at interval until break-even or max_idle_s without polluting history" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        const warm_model = [_]models.Entry{.{
+            .name = "opus",
+            .id = "claude-opus",
+            .provider = "fake",
+            .shape = .anthropic_messages,
+            .max_output = 4096,
+            .context_window = 200_000,
+            .cost = .{ .input = 5.0, .output = 25.0, .cache_read = 0.5, .cache_write = 6.25 },
+            .cache_ttl = 300,
+        }};
+        var options = testOptions(&.{});
+        options.models = &warm_model;
+        options.model = 0;
+        options.cache_warm = .{ .enabled = true, .max_idle_s = 600, .min_tokens = 4096 };
+        const steps = [_]helpers.Scripted.Step{
+            .{ .text = &.{"hello"}, .usage = .{ .input = 10, .output = 5, .cache_write = 50_000 } },
+            .{ .text = &.{"."}, .usage = .{ .input = 1, .output = 1, .cache_read = 50_000 } },
+            .{ .text = &.{"."}, .usage = .{ .input = 1, .output = 1, .cache_read = 50_000 } },
+        };
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &steps, options);
+        defer harness.deinit();
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .send_prompt = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .text = try testing.allocator.dupe(u8, "hi"),
+        } }));
+        try harness.log.waitForRunEnds(1);
+        var probe: EventLog = .{ .io = io };
+        defer probe.deinit();
+        try harness.sendFrom(probe.deliveries(), .{ .status = .{ .details = true } });
+        try probe.waitFor(.response, 1);
+        const waiting_status = probe.events.items[0].response.outcome.result.status.details.?.cache.?.warming;
+        try testing.expectEqual(protocol.CacheWarmingInfo.State.waiting, waiting_status.state);
+        try testing.expectEqual(@as(?u32, 270), waiting_status.interval_s);
+        try testing.expectEqual(@as(u32, 0), waiting_status.pings);
+
+        try std.Io.sleep(io, .fromSeconds(270), .awake);
+        try harness.script.waitForCount(2);
+        try std.Io.sleep(io, .fromSeconds(270), .awake);
+        try harness.script.waitForCount(3);
+        try std.Io.sleep(io, .fromSeconds(400), .awake);
+        try testing.expectEqual(@as(usize, 3), harness.script.count());
+
+        try harness.sendFrom(probe.deliveries(), .{ .status = .{ .details = true } });
+        try probe.waitFor(.response, 2);
+        const stopped_status = probe.events.items[1].response.outcome.result.status.details.?.cache.?.warming;
+        try testing.expectEqual(protocol.CacheWarmingInfo.State.stopped, stopped_status.state);
+        try testing.expectEqual(@as(?protocol.CacheWarmingInfo.Reason, .max_idle), stopped_status.reason);
+        try testing.expectEqual(@as(u32, 2), stopped_status.pings);
+        try testing.expect(stopped_status.cost_usd > 0);
+
+        const r0 = harness.script.requests.items[0];
+        const r1 = harness.script.requests.items[1];
+        const r2 = harness.script.requests.items[2];
+        try testing.expect(!r0.warm);
+        try testing.expect(r1.warm);
+        try testing.expect(r2.warm);
+        try testing.expectEqual(@as(?u32, 1), r1.max_output);
+        try testing.expectEqualStrings(r0.system, r1.system);
+        try testing.expectEqual(@as(usize, 3), r1.messages.len);
+        try testing.expectEqualStrings(".", r1.messages[2].user.text);
+        try testing.expect(r1.at_ns - r0.at_ns >= 270 * std.time.ns_per_s);
+        try testing.expect(r2.at_ns - r1.at_ns >= 270 * std.time.ns_per_s);
+        try testing.expectEqual(@as(usize, 2), harness.core.root.history.len);
+        try testing.expectEqual(@as(u64, 100_000), harness.core.root.used.map.get("fake/opus").?.cache_read);
+    }
+}
+
+test "idle cache warming stops on cache miss and cancels immediately on new prompt" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        const warm_model = [_]models.Entry{.{
+            .name = "opus",
+            .id = "claude-opus",
+            .provider = "fake",
+            .shape = .anthropic_messages,
+            .max_output = 4096,
+            .context_window = 200_000,
+            .cost = .{ .input = 5.0, .output = 25.0, .cache_read = 0.5, .cache_write = 6.25 },
+            .cache_ttl = 300,
+        }};
+        var options = testOptions(&.{});
+        options.models = &warm_model;
+        options.model = 0;
+        options.cache_warm = .{ .enabled = true, .max_idle_s = 1800, .min_tokens = 4096 };
+        const steps = [_]helpers.Scripted.Step{
+            .{ .text = &.{"first"}, .usage = .{ .input = 50_000, .output = 10 } },
+            .{ .text = &.{"."}, .usage = .{ .input = 50_000, .output = 1, .cache_read = 0 } },
+            .{ .text = &.{"second"}, .usage = .{ .input = 50_000, .output = 10 } },
+            .{ .wait_for_abort = true },
+            .{ .text = &.{"third"}, .usage = .{ .input = 50_000, .output = 10 } },
+        };
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &steps, options);
+        defer harness.deinit();
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .send_prompt = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .text = try testing.allocator.dupe(u8, "turn 1"),
+        } }));
+        try harness.log.waitForRunEnds(1);
+        try std.Io.sleep(io, .fromSeconds(270), .awake);
+        try harness.script.waitForCount(2);
+        try std.Io.sleep(io, .fromSeconds(400), .awake);
+        try testing.expectEqual(@as(usize, 2), harness.script.count());
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .send_prompt = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .text = try testing.allocator.dupe(u8, "turn 2"),
+        } }));
+        try harness.log.waitForRunEnds(2);
+        try std.Io.sleep(io, .fromSeconds(270), .awake);
+        try harness.script.waitForCount(4);
+        try testing.expect(harness.script.requests.items[3].warm);
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .send_prompt = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .text = try testing.allocator.dupe(u8, "turn 3"),
+        } }));
+        try harness.log.waitForRunEnds(3);
+        try testing.expectEqual(@as(usize, 5), harness.script.count());
+        try testing.expect(!harness.script.requests.items[4].warm);
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.detach));
+        var probe: EventLog = .{ .io = io };
+        defer probe.deinit();
+        try harness.sendFrom(probe.deliveries(), .{ .status = .{ .details = true } });
+        try probe.waitFor(.response, 1);
+        const after_detach = probe.events.items[0].response.outcome.result.status.details.?.cache.?.warming;
+        try testing.expectEqual(protocol.CacheWarmingInfo.State.idle, after_detach.state);
+
+        try std.Io.sleep(io, .fromSeconds(400), .awake);
+        try testing.expectEqual(@as(usize, 5), harness.script.count());
+    }
+}
+
+test "change_dir succeeds while idle cache warming is waiting and disarms it" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        var tmp = try helpers.TempDir.init(io);
+        defer tmp.cleanup();
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const base = buf[0..try tmp.dir.realPath(io, &buf)];
+        try tmp.dir.createDirPath(io, "other");
+        const Places = struct {
+            fn build(ctx: *anyopaque, cwd: []const u8) anyerror!*Place {
+                const a: *const std.mem.Allocator = @ptrCast(@alignCast(ctx));
+                const place = try a.create(Place);
+                place.* = .{ .cwd = try testing.allocator.dupe(u8, cwd) };
+                return place;
+            }
+            fn free(_: *anyopaque, place: *Place) void {
+                testing.allocator.free(place.cwd);
+            }
+        };
+        var place_alloc = arena_state.allocator();
+        const warm_model = [_]models.Entry{.{
+            .name = "opus",
+            .id = "claude-opus",
+            .provider = "fake",
+            .shape = .anthropic_messages,
+            .max_output = 4096,
+            .context_window = 200_000,
+            .cost = .{ .input = 5.0, .output = 25.0, .cache_read = 0.5, .cache_write = 6.25 },
+            .cache_ttl = 300,
+        }};
+        var options = testOptions(&.{});
+        options.cwd = base;
+        options.places = .{ .ctx = &place_alloc, .build = Places.build, .free = Places.free };
+        options.models = &warm_model;
+        options.model = 0;
+        options.cache_warm = .{ .enabled = true, .max_idle_s = 600, .min_tokens = 4096 };
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .text = &.{"ok"}, .usage = .{ .input = 100, .output = 10, .cache_write = 20_000 } },
+        }, options);
+        defer harness.deinit();
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .send_prompt = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .text = try testing.allocator.dupe(u8, "hi"),
+        } }));
+        try harness.log.waitForRunEnds(1);
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .change_dir = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .path = try testing.allocator.dupe(u8, "other"),
+        } }));
+        var probe: EventLog = .{ .io = io };
+        defer probe.deinit();
+        try harness.sendFrom(probe.deliveries(), .{ .status = .{ .details = true } });
+        try probe.waitFor(.response, 1);
+        const after_cd = probe.events.items[0].response.outcome.result.status.details.?.cache.?.warming;
+        try testing.expectEqual(protocol.CacheWarmingInfo.State.idle, after_cd.state);
+
+        try std.Io.sleep(io, .fromSeconds(400), .awake);
+        try testing.expectEqual(@as(usize, 1), harness.script.count());
+    }
+}
+
+test "stopping core while idle cache warming is waiting drains warm_workers cleanly" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        const warm_model = [_]models.Entry{.{
+            .name = "opus",
+            .id = "claude-opus",
+            .provider = "fake",
+            .shape = .anthropic_messages,
+            .max_output = 4096,
+            .context_window = 200_000,
+            .cost = .{ .input = 5.0, .output = 25.0, .cache_read = 0.5, .cache_write = 6.25 },
+            .cache_ttl = 300,
+        }};
+        var options = testOptions(&.{});
+        options.models = &warm_model;
+        options.model = 0;
+        options.cache_warm = .{ .enabled = true, .max_idle_s = 600, .min_tokens = 4096 };
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .text = &.{"ok"}, .usage = .{ .input = 100, .output = 10, .cache_write = 20_000 } },
+        }, options);
+        defer harness.deinit();
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .send_prompt = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .text = try testing.allocator.dupe(u8, "hi"),
+        } }));
+        try harness.log.waitForRunEnds(1);
+        harness.core.end();
     }
 }

@@ -718,6 +718,7 @@ test {
     _ = @import("app/flags.zig");
     _ = @import("sandbox/denials.zig");
     _ = @import("core/compaction.zig");
+    _ = @import("core/cache_warm.zig");
     _ = @import("providers/config.zig");
     _ = @import("providers/auth.zig");
     _ = @import("providers/catalog.zig");

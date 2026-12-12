@@ -133,7 +133,15 @@ export interface SessionInfo { id: string; cwd: string; title: string; preview: 
 
 export type SessionInfoState = "idle" | "running" | "waiting" | "failed";
 
-export interface AgentDetails { id: string; agent: string; agent_name: string; title: string; cwd: string; journal_path: string; journal_bytes: number | null; socket_path: string; pid: number; model: string; level: Level | null; clients: number; agents: number; active_agents: number; running_jobs: number; total_jobs: number; user_messages: number; assistant_messages: number; tool_calls: number; tool_results: number; compactions: number }
+export interface AgentDetails { id: string; agent: string; agent_name: string; title: string; cwd: string; journal_path: string; journal_bytes: number | null; socket_path: string; pid: number; model: string; level: Level | null; clients: number; agents: number; active_agents: number; running_jobs: number; total_jobs: number; user_messages: number; assistant_messages: number; tool_calls: number; tool_results: number; compactions: number; cache: CacheInfo | null }
+
+export interface CacheInfo { warming: CacheWarmingInfo }
+
+export interface CacheWarmingInfo { state: CacheWarmingInfoState; interval_s: number | null; next_in_s: number | null; pings: number; cost_usd: number; reason: CacheWarmingInfoReason | null }
+
+export type CacheWarmingInfoState = "idle" | "waiting" | "pinging" | "stopped" | "unavailable";
+
+export type CacheWarmingInfoReason = "break_even" | "max_idle" | "cache_miss" | "failed" | "no_cost" | "no_discount" | "small_prefix" | "threads" | "disabled";
 
 export interface SessionEntry { id: string; cwd: string; vars: unknown; mtime_ms: number; preview: string; title: string; locked: boolean; live: LiveState | null; activity: string | null; older_core: boolean }
 

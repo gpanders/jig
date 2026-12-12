@@ -5197,6 +5197,7 @@ pub const Tui = struct {
                 details.model,
         });
         if (usage) |report| try appendUsageFields(arena, &fields, report);
+        if (details.cache) |cache| try appendCacheWarmingField(arena, &fields, cache.warming);
         try fields.append(arena, .{ .label = "Messages:", .value = try arena.print(
             "{d} prompts · {d} replies · {d} tool calls · {d} compactions",
             .{ details.user_messages, details.assistant_messages, details.tool_calls, details.compactions },
@@ -5239,6 +5240,84 @@ pub const Tui = struct {
             "${d:.4}{s}",
             .{ report.cost.usd, if (report.cost.unpriced > 0) "+" else "" },
         ) });
+    }
+
+    fn appendCacheWarmingField(
+        arena: std.mem.Allocator,
+        fields: *std.ArrayList(Info.Field),
+        warming: protocol.CacheWarmingInfo,
+    ) !void {
+        var out: std.ArrayList(u8) = .empty;
+        switch (warming.state) {
+            .waiting => {
+                try out.appendSlice(arena, "waiting");
+                if (warming.next_in_s != null or warming.interval_s != null) {
+                    try out.appendSlice(arena, " (");
+                    if (warming.next_in_s) |rem| {
+                        try out.appendSlice(arena, "next in ");
+                        try appendWarmDuration(arena, &out, rem);
+                    }
+                    if (warming.interval_s) |iv| {
+                        if (warming.next_in_s != null) try out.appendSlice(arena, " · ");
+                        try out.appendSlice(arena, "every ");
+                        try appendWarmDuration(arena, &out, iv);
+                    }
+                    try out.append(arena, ')');
+                }
+            },
+            .pinging => try out.appendSlice(arena, "pinging"),
+            .stopped => {
+                try out.appendSlice(arena, "stopped");
+                if (warming.reason) |why| try out.print(arena, " ({s})", .{warmReasonLabel(why)});
+            },
+            .unavailable => {
+                try out.appendSlice(arena, "off");
+                if (warming.reason) |why| try out.print(arena, " ({s})", .{warmReasonLabel(why)});
+            },
+            .idle => {
+                try out.appendSlice(arena, "idle");
+                if (warming.interval_s) |iv| {
+                    try out.appendSlice(arena, " (every ");
+                    try appendWarmDuration(arena, &out, iv);
+                    try out.append(arena, ')');
+                }
+            },
+        }
+        if (warming.pings > 0) {
+            const unit = if (warming.pings == 1) "ping" else "pings";
+            if (warming.cost_usd > 0) {
+                try out.print(arena, " · {d} {s} (${d:.4})", .{ warming.pings, unit, warming.cost_usd });
+            } else {
+                try out.print(arena, " · {d} {s}", .{ warming.pings, unit });
+            }
+        }
+        try fields.append(arena, .{ .label = "Cache warming:", .value = out.items });
+    }
+
+    fn warmReasonLabel(reason: protocol.CacheWarmingInfo.Reason) []const u8 {
+        return switch (reason) {
+            .break_even => "break-even",
+            .max_idle => "max idle",
+            .cache_miss => "cache miss",
+            .failed => "failed",
+            .no_cost => "unpriced",
+            .no_discount => "no cache discount",
+            .small_prefix => "prefix < 4k",
+            .threads => "threads",
+            .disabled => "disabled",
+        };
+    }
+
+    fn appendWarmDuration(arena: std.mem.Allocator, out: *std.ArrayList(u8), seconds: u32) !void {
+        const mins = seconds / 60;
+        const secs = seconds % 60;
+        if (mins == 0) {
+            try out.print(arena, "{d}s", .{secs});
+        } else if (secs == 0) {
+            try out.print(arena, "{d}m", .{mins});
+        } else {
+            try out.print(arena, "{d}m {d}s", .{ mins, secs });
+        }
     }
 
     fn modelTable(arena: std.mem.Allocator, report: protocol.UsageReport) !Info.Table {
@@ -13223,6 +13302,13 @@ test "tui.session_info requests the agent's status and shows its details with co
             .user_messages = 3,
             .assistant_messages = 3,
             .tool_calls = 5,
+            .cache = .{ .warming = .{
+                .state = .waiting,
+                .interval_s = 270,
+                .next_in_s = 125,
+                .pings = 2,
+                .cost_usd = 0.04,
+            } },
         }, .usage = .{
             .model = try dupe("fake/fake"),
             .request = .{ .input = 3 },
@@ -13257,16 +13343,21 @@ test "tui.session_info requests the agent's status and shows its details with co
     try screen.init(40, 100);
     defer screen.deinit();
     try tui.draw(screen.win);
-    try testing.expect(try screenHas(&screen, arena, "Session:   s1"));
+    try testing.expect(try screenHas(&screen, arena, "Session:       s1"));
     try testing.expect(!try screenHas(&screen, arena, "Copy session ID"));
     try testing.expect(try screenHas(&screen, arena, "Esc close"));
     try testing.expect(!try screenHas(&screen, arena, "Enter"));
-    try testing.expect(try screenHas(&screen, arena, "Directory: /tmp/work"));
+    try testing.expect(try screenHas(&screen, arena, "Directory:     /tmp/work"));
     try testing.expect(try screenHas(&screen, arena, "/tmp/s1.jsonl (2.0 KiB)"));
     try testing.expect(try screenHas(&screen, arena, "3 prompts"));
-    try testing.expect(try screenHas(&screen, arena, "Context:   500 / 1000 (50.0%)"));
-    try testing.expect(try screenHas(&screen, arena, "Cost:      $0.0123+"));
-    try testing.expect(try screenHas(&screen, arena, "Cache hit: 68.0%"));
+    try testing.expect(try screenHas(&screen, arena, "Context:       500 / 1000 (50.0%)"));
+    try testing.expect(try screenHas(&screen, arena, "Cost:          $0.0123+"));
+    try testing.expect(try screenHas(&screen, arena, "Cache hit:     68.0%"));
+    try testing.expect(try screenHas(
+        &screen,
+        arena,
+        "Cache warming: waiting (next in 2m 5s · every 4m 30s) · 2 pings ($0.0400)",
+    ));
     try testing.expect(try screenHas(&screen, arena, "Model         In  Out  Cache    Hit     Cost"));
     try testing.expect(try screenHas(&screen, arena, "fake/fake   1000  200   3000  75.0%  $0.0123"));
     try testing.expect(try screenHas(&screen, arena, "fake/cheap   500   50    400  40.0%        \u{2014}"));

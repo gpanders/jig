@@ -76,7 +76,7 @@ pub fn writeChainedBody(
     request: provider.Request,
     chain: *Chain,
 ) Error!void {
-    const store = request.model.responses.store orelse false;
+    const store = !request.warm and (request.model.responses.store orelse false);
     const start = if (store) try chaining.find(scratch, request, chain, "response", "", writeItems) else 0;
     var json: std.json.Stringify = .{ .writer = writer };
     try json.beginObject();
@@ -89,7 +89,7 @@ pub fn writeChainedBody(
     // The reasoning stays in the local history, which can replace a stored reply.
     try json.objectField("include");
     try json.write(.{"reasoning.encrypted_content"});
-    if (chain.previous.len > 0) {
+    if (store and chain.previous.len > 0) {
         try json.objectField("previous_response_id");
         try json.write(chain.previous);
     }
@@ -2287,4 +2287,13 @@ test "strict null stripping preserves store=true chain digests" {
         &next,
     );
     try testing.expectEqualStrings("resp_strict", continued.get("previous_response_id").?.string);
+
+    const warm_body = try chainedBody(
+        arena,
+        .{ .system = "", .messages = &history, .tools = defs, .model = &stored, .max_output = 16, .warm = true },
+        &next,
+    );
+    try testing.expect(!warm_body.get("store").?.bool);
+    try testing.expectEqual(@as(?std.json.Value, null), warm_body.get("previous_response_id"));
+    try testing.expectEqual(@as(i64, 16), warm_body.get("max_output_tokens").?.integer);
 }

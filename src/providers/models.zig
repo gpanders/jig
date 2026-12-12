@@ -85,6 +85,8 @@ pub const Entry = struct {
     max_output: u32,
     compaction: CompactionLimits = .{},
     cost: ?meter.Cost = null,
+    /// Prompt cache TTL in seconds. Null uses the API shape's default; 0 disables idle cache warming.
+    cache_ttl: ?u32 = null,
     /// Stands for a model of a catalog that has not come yet. It cannot
     /// be selected.
     pending: bool = false,

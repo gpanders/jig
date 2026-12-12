@@ -29,6 +29,8 @@ const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
 const Core = @import("core.zig").Core;
+const cache_warm = @import("cache_warm.zig");
+const meter = @import("../protocol/meter.zig");
 const Outbox = @import("Outbox.zig");
 const connection = @import("connection.zig");
 const Peer = connection.Peer;
@@ -69,6 +71,9 @@ ending: bool = false,
 unload_pending: bool = false,
 /// The worker tasks that the loop started (runs, jobs and UI attach).
 workers: Workers = .{},
+/// Tasks started by idle cache warming, kept separate from `workers` so
+/// waiting warm timers do not block `change_dir` or reload reclamation.
+warm_workers: Workers = .{},
 /// The agent whose `change_directory` hooks for a UI `change_dir` run.
 moving: ?*Node = null,
 /// Separate latch for UI `change_dir` hooks so interrupting a run does not cut them.
@@ -86,6 +91,20 @@ open_dialogs: Dialogs = .{},
 open_actions: std.ArrayList(OpenAction) = .empty,
 next_action: u32 = 1,
 catalog: Core.CatalogState = .idle,
+warmer: CacheWarmer = .{},
+
+const CacheWarmer = struct {
+    generation: u64 = 0,
+    cancel: ?*Core.WarmCancel = null,
+    phase: protocol.CacheWarmingInfo.State = .idle,
+    reason: ?protocol.CacheWarmingInfo.Reason = null,
+    next_fire_ns: i96 = 0,
+    idle_since_ns: i96 = 0,
+    prefix_tokens: u64 = 0,
+    spent_usd: f64 = 0,
+    total_pings: u32 = 0,
+    total_cost_usd: f64 = 0,
+};
 
 /// How many times in a row `before_run_end` hooks can continue a run.
 pub const max_continues = Agent.max_continues;
@@ -1780,6 +1799,7 @@ pub fn main(core: *Core, root: *Session) void {
                     defer core.status_lock.unlock(core.io);
                     break :selected (core.sessionWith(agent) orelse break :selected null).selection;
                 };
+                if (std.mem.eql(u8, agent, core.id)) self.disarmCacheWarm();
                 if (selected) |now| self.announce(agent, now);
                 self.checkModelAgain();
                 self.wakeHeld();
@@ -1888,9 +1908,16 @@ pub fn main(core: *Core, root: *Session) void {
                 self.send(.{ .dialog_close = id });
             },
             .jobs_changed => self.showStates(),
+            .warm_fired => |fired| self.onWarmFired(fired.generation, fired.canceled),
+            .warm_pinged => |pinged| {
+                defer pinged.deinit(core.gpa);
+                self.onWarmPinged(pinged);
+            },
         }
         if (self.restart_pending) self.tryPendingRestart();
     }
+    self.disarmCacheWarm();
+    self.warm_workers.await(core.io);
     self.workers.await(core.io);
     self.flushSurfaces();
     assert(!self.anyRuns());
@@ -1918,7 +1945,12 @@ pub fn main(core: *Core, root: *Session) void {
 fn shouldContinue(self: *Loop) bool {
     if (!self.ending) return true;
     self.failUiActions(true);
-    if (self.anyRuns() or self.functions > 0 or self.deliveries > 0 or !self.workers.idle()) return true;
+    if (self.warmer.cancel != null) self.disarmCacheWarm();
+    if (self.anyRuns() or self.functions > 0 or self.deliveries > 0 or
+        !self.workers.idle() or !self.warm_workers.idle())
+    {
+        return true;
+    }
     self.clients.close(self.core.gpa);
     self.syncAttachedUis();
     return false;
@@ -1926,6 +1958,7 @@ fn shouldContinue(self: *Loop) bool {
 
 fn drop(self: *Loop, serial: u32) void {
     self.clients.drop(self.core.gpa, serial);
+    if (self.clients.uis.items.len == 0) self.disarmCacheWarm();
     var all = self.tree.iterate();
     while (all.next()) |agent| {
         if (agent.return_to == serial) agent.return_to = null;
@@ -2312,6 +2345,7 @@ fn sessionDetails(self: *Loop, agent: *const Node) protocol.AgentDetails {
         .tool_calls = tool_calls,
         .tool_results = tool_results,
         .compactions = compactions,
+        .cache = self.cacheInfo(agent),
     };
 }
 
@@ -3404,7 +3438,11 @@ fn anyCompacting(self: *const Loop) bool {
 /// Queued prompts and waiting events are flushed to the journal
 /// right before exec and do not block the safe point.
 fn atSafePoint(self: *const Loop) bool {
-    return self.atSafePointWith(self.restart_forced);
+    return self.atRestartSafePoint(self.restart_forced);
+}
+
+fn atRestartSafePoint(self: *const Loop, all_jobs: bool) bool {
+    return self.atSafePointWith(all_jobs) and self.warm_workers.idle();
 }
 
 fn atSafePointWith(self: *const Loop, all_jobs: bool) bool {
@@ -3460,7 +3498,8 @@ fn handleRestart(self: *Loop, reply: Reply, req: protocol.RestartRequest) void {
 
 fn handleRestartExec(self: *Loop, reply: Reply, force: bool) void {
     if (self.core.restart == null) return self.fail(reply, .restart_failed);
-    if (self.atSafePointWith(force or self.restart_forced)) {
+    self.disarmCacheWarm();
+    if (self.atRestartSafePoint(force or self.restart_forced)) {
         self.beginRestart(reply);
         return;
     }
@@ -3526,6 +3565,11 @@ fn finishReload(self: *Loop, event: Core.ReloadReady) void {
     next_vars.setChanged(.{ .ctx = core, .notify = Core.published });
     core.flushPersistedVars();
     core.setSettings(ready.compaction, ready.limits, ready.lua);
+    self.disarmCacheWarm();
+    switch (self.rootAgent().session.state) {
+        .owned => |session| session.clearLastPrompt(),
+        .borrowed => {},
+    }
     core.invalidatePlaces(ready.first_place);
     reload.activate(reload.ctx, ready.token);
     self.has_retired_reload = true;
@@ -3808,6 +3852,8 @@ fn restart(self: *Loop) void {
         self.flushPendingForRestart();
         self.recordRestartJournals();
     }
+    self.disarmCacheWarm();
+    self.warm_workers.await(self.core.io);
     const err = replace.run(replace.ctx, kept, model, current.wanted);
     self.clearRestartState(false);
     self.sendNotice(.err, std.mem.print(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
@@ -3940,6 +3986,7 @@ fn replaceModels(
         break :swap .{ root_name, kept, core.root.selection };
     };
     const now = selected orelse return self.sendNotice(.err, "the new list of models has none that can be used");
+    self.disarmCacheWarm();
     if (kept == null and old_name.len > 0) {
         var buffer: [512]u8 = undefined;
         const text = if (now.model) |index|
@@ -4035,7 +4082,9 @@ fn pick(
         error.UnknownModel, error.AmbiguousModel, error.ProviderUnavailable => .unknown_model,
         error.NoModel => .no_model,
     });
-    self.announce(if (agent.len == 0) self.core.id else protocol.bareId(agent), selected);
+    const target = if (agent.len == 0) self.core.id else protocol.bareId(agent);
+    if (std.mem.eql(u8, target, self.core.id)) self.disarmCacheWarm();
+    self.announce(target, selected);
     self.wakeHeld();
     self.answer(reply, .done(method));
 }
@@ -4528,6 +4577,7 @@ fn detach(self: *Loop, reply: Reply) void {
     const gpa = self.core.gpa;
     if (self.clients.pendingIndex(reply.to.serial)) |index| self.clients.dropAttach(gpa, index);
     self.clients.removeUi(gpa, reply.to.serial);
+    if (self.clients.uis.items.len == 0) self.disarmCacheWarm();
     self.syncAttachedUis();
     self.clients.unsubscribe(gpa, reply.to.serial, null);
     reply.to.send(.{ .response = .{ .id = reply.id, .outcome = .{ .result = .detach } } }, .exempt);
@@ -5379,11 +5429,15 @@ fn runAgentSteps(self: *Loop, agent: *Node, initial: Agent.Event) void {
         if (!agent.machine().has_jobs and self.hasRunningJobs(agent)) setFact(agent, .{ .jobs_running = true });
         out.clearRetainingCapacity();
         self.tree.handle(agent.number, event, &out);
-        if (!was_busy and agent.machine().busy()) self.startActivity(agent);
+        if (!was_busy and agent.machine().busy()) {
+            if (agent.parent() == null) self.disarmCacheWarm();
+            self.startActivity(agent);
+        }
         next = self.executeAgent(agent, out.items);
         if (was_active and !agent.isActive()) {
             self.stopActivity(agent);
             self.flushQuietEvents(agent);
+            if (agent.parent() == null and event != .compaction_ended) self.armCacheWarm(agent);
         }
     }
 }
@@ -5919,6 +5973,7 @@ fn startCompact(self: *Loop, agent: *Node, args_json: []const u8) bool {
 
 fn startCompactWith(self: *Loop, agent: *Node, instructions_in: []const u8) bool {
     assert(!agent.isActive());
+    if (agent.parent() == null) self.disarmCacheWarm();
     if (!self.load(agent)) return false;
     const session = agent.session.require();
     assert(session.run_context == null);
@@ -6018,6 +6073,7 @@ fn stop(self: *Loop) void {
     }
     self.cancelDialogs();
     self.failUiActions(true);
+    self.disarmCacheWarm();
     self.change_dir_abort.set(core.io);
     self.abortAll();
     if (core.caller) |caller| caller.stop(caller.ctx);
@@ -6184,6 +6240,7 @@ fn changeDir(self: *Loop, reply: Reply, agent_id: []const u8, path: []const u8) 
         return self.failMessage(reply, .invalid, message);
     };
     self.syncCwd(agent);
+    if (agent.parent() == null) self.disarmCacheWarm();
     self.answer(reply, .change_dir);
     if (!core.currentRegistry().hasChangeDirectory()) return;
     const change: DirectoryChange = .{ .old = old, .new = session.place.cwd };
@@ -6323,6 +6380,265 @@ fn listOf(gpa: Allocator, id: []const u8) Allocator.Error![]const []const u8 {
     errdefer gpa.free(list);
     list[0] = try gpa.dupe(u8, id);
     return list;
+}
+
+fn clearWarmCancel(self: *Loop) void {
+    if (self.warmer.cancel) |cancel| {
+        cancel.release(self.core.gpa);
+        self.warmer.cancel = null;
+    }
+}
+
+fn disarmCacheWarm(self: *Loop) void {
+    self.warmer.generation +%= 1;
+    if (self.warmer.cancel) |cancel| {
+        cancel.cancel(self.core.io);
+        cancel.release(self.core.gpa);
+        self.warmer.cancel = null;
+    }
+    self.warmer.phase = .idle;
+    self.warmer.reason = null;
+    self.warmer.next_fire_ns = 0;
+}
+
+fn cacheInfo(self: *Loop, agent: *const Node) ?protocol.CacheInfo {
+    if (agent.parent() != null) return null;
+    const settings = self.core.currentCacheWarm();
+    const model: ?*const models.Entry = if (self.core.readyModel(&self.core.root)) |ready| ready.entry else null;
+    const interval_s: ?u32 = if (model) |entry| blk: {
+        const iv = cache_warm.pingInterval(cache_warm.effectiveTtl(entry));
+        break :blk if (iv > 0) iv else null;
+    } else null;
+    var state = self.warmer.phase;
+    var reason = self.warmer.reason;
+    if (state == .idle) {
+        if (model) |entry| {
+            if (cache_warm.modelIneligibleReason(settings, entry)) |why| {
+                state = .unavailable;
+                reason = why;
+            }
+        }
+    }
+    const next_in_s: ?u32 = if (state == .waiting and self.warmer.next_fire_ns > 0) blk: {
+        const now_ns = std.Io.Clock.awake.now(self.core.io).nanoseconds;
+        const rem_ns = @max(@as(i96, 0), self.warmer.next_fire_ns - now_ns);
+        break :blk @intCast(@min(@divFloor(rem_ns, std.time.ns_per_s), std.math.maxInt(u32)));
+    } else null;
+    return .{
+        .warming = .{
+            .state = state,
+            .interval_s = interval_s,
+            .next_in_s = next_in_s,
+            .pings = self.warmer.total_pings,
+            .cost_usd = self.warmer.total_cost_usd,
+            .reason = reason,
+        },
+    };
+}
+
+fn warmElapsedSeconds(self: *const Loop) u64 {
+    const now_ns = std.Io.Clock.awake.now(self.core.io).nanoseconds;
+    const elapsed_ns = @max(@as(i96, 0), now_ns - self.warmer.idle_since_ns);
+    return @intCast(@divFloor(elapsed_ns, std.time.ns_per_s));
+}
+
+fn armCacheWarm(self: *Loop, root: *Node) void {
+    self.disarmCacheWarm();
+    if (self.ending or self.restart_pending or self.tree.stopping) return;
+    if (self.clients.uis.items.len == 0) return;
+    if (root.isActive() or root.compacting) return;
+    const session = switch (root.session.state) {
+        .owned => |s| s,
+        .borrowed => return,
+    };
+    const messages = session.history.items(.message);
+    if (messages.len == 0) return;
+    switch (messages[messages.len - 1]) {
+        .assistant => |said| if (said.tool_calls.len > 0) return,
+        else => return,
+    }
+    if (session.last_prefix_tokens == 0) return;
+    if (session.last_prompt.system.len == 0 and session.last_prompt.tools.count() == 0) return;
+    self.warmer.idle_since_ns = std.Io.Clock.awake.now(self.core.io).nanoseconds;
+    self.warmer.prefix_tokens = session.last_prefix_tokens;
+    self.warmer.spent_usd = 0;
+    self.scheduleCacheWarm();
+}
+
+fn scheduleCacheWarm(self: *Loop) void {
+    if (self.ending or self.restart_pending or self.tree.stopping) return;
+    if (self.clients.uis.items.len == 0) return;
+    const root = self.rootAgent();
+    if (root.isActive() or root.compacting) return;
+    const session = switch (root.session.state) {
+        .owned => |s| s,
+        .borrowed => return,
+    };
+    const core = self.core;
+    const ready = core.readyModel(session) orelse return;
+    const wait_s = switch (cache_warm.evaluate(
+        core.currentCacheWarm(),
+        ready.entry,
+        self.warmer.prefix_tokens,
+        self.warmElapsedSeconds(),
+        self.warmer.spent_usd,
+    )) {
+        .wait => |seconds| seconds,
+        .stopped => |why| {
+            self.warmer.phase = .stopped;
+            self.warmer.reason = why;
+            self.warmer.next_fire_ns = 0;
+            return;
+        },
+        .unavailable => |why| {
+            self.warmer.phase = .unavailable;
+            self.warmer.reason = why;
+            self.warmer.next_fire_ns = 0;
+            return;
+        },
+    };
+    assert(self.warmer.cancel == null);
+    const cancel = Core.WarmCancel.create(core.gpa) catch return;
+    self.warm_workers.start(core.io, Core.warmWaitWorker, .{
+        core,
+        self.warmer.generation,
+        wait_s,
+        cancel,
+    }) catch {
+        cancel.release(core.gpa);
+        cancel.release(core.gpa);
+        return;
+    };
+    self.warmer.cancel = cancel;
+    self.warmer.phase = .waiting;
+    self.warmer.reason = null;
+    self.warmer.next_fire_ns = std.Io.Clock.awake.now(core.io).nanoseconds +
+        @as(i96, wait_s) * std.time.ns_per_s;
+}
+
+fn onWarmFired(self: *Loop, generation: u64, canceled: bool) void {
+    self.warm_workers.ended();
+    if (generation != self.warmer.generation) return;
+    self.clearWarmCancel();
+    self.warmer.next_fire_ns = 0;
+    if (canceled or self.ending or self.restart_pending or self.tree.stopping or
+        self.clients.uis.items.len == 0)
+    {
+        self.warmer.phase = .idle;
+        return;
+    }
+    const root = self.rootAgent();
+    if (root.isActive() or root.compacting) {
+        self.warmer.phase = .idle;
+        return;
+    }
+    const session = switch (root.session.state) {
+        .owned => |s| s,
+        .borrowed => {
+            self.warmer.phase = .idle;
+            return;
+        },
+    };
+    const ready = self.core.readyModel(session) orelse {
+        self.warmer.phase = .idle;
+        return;
+    };
+    switch (cache_warm.evaluateAt(
+        self.core.currentCacheWarm(),
+        ready.entry,
+        self.warmer.prefix_tokens,
+        self.warmElapsedSeconds(),
+        self.warmer.spent_usd,
+    )) {
+        .wait => self.dispatchWarmPing(generation, ready, session),
+        .stopped => |why| {
+            self.warmer.phase = .stopped;
+            self.warmer.reason = why;
+        },
+        .unavailable => |why| {
+            self.warmer.phase = .unavailable;
+            self.warmer.reason = why;
+        },
+    }
+}
+
+fn dispatchWarmPing(self: *Loop, generation: u64, ready: Core.ReadyModel, session: *const Session) void {
+    assert(self.warmer.cancel == null);
+    const core = self.core;
+    const cancel = Core.WarmCancel.create(core.gpa) catch {
+        self.warmer.phase = .idle;
+        return;
+    };
+    const task = Core.WarmTask.create(
+        core.gpa,
+        generation,
+        ready,
+        session.last_prompt.system,
+        session.last_prompt.tools,
+        session.history.items(.message),
+        core.id,
+        cancel,
+    ) catch {
+        cancel.release(core.gpa);
+        cancel.release(core.gpa);
+        self.warmer.phase = .idle;
+        return;
+    };
+    self.warm_workers.start(core.io, Core.warmPingWorker, .{ core, task }) catch {
+        task.destroy(core.gpa);
+        cancel.release(core.gpa);
+        cancel.release(core.gpa);
+        self.warmer.phase = .idle;
+        return;
+    };
+    self.warmer.cancel = cancel;
+    self.warmer.phase = .pinging;
+    self.warmer.reason = null;
+}
+
+fn onWarmPinged(self: *Loop, result: Core.WarmResult) void {
+    self.warm_workers.ended();
+    if (result.usage) |usage| if (result.model_name.len > 0) {
+        switch (self.rootAgent().session.state) {
+            .owned => |session| session.recordWarmUsage(result.model_name, result.context_window, usage),
+            .borrowed => {},
+        }
+    };
+    if (!result.failed and !result.canceled) {
+        self.warmer.total_pings += 1;
+        if (result.usage) |usage| if (result.cost) |prices| {
+            const ping_usd = meter.cost(prices, usage);
+            if (std.math.isFinite(ping_usd) and ping_usd > 0) {
+                self.warmer.total_cost_usd += ping_usd;
+            }
+        };
+    }
+    if (result.generation != self.warmer.generation) return;
+    self.clearWarmCancel();
+    if (result.canceled or self.ending or self.restart_pending or self.tree.stopping) {
+        self.warmer.phase = .idle;
+        return;
+    }
+    if (result.failed) {
+        self.warmer.phase = .stopped;
+        self.warmer.reason = .failed;
+        return;
+    }
+    const usage = result.usage orelse {
+        self.warmer.phase = .stopped;
+        self.warmer.reason = .cache_miss;
+        return;
+    };
+    if (!cache_warm.cacheStayedWarm(self.warmer.prefix_tokens, usage)) {
+        self.warmer.phase = .stopped;
+        self.warmer.reason = .cache_miss;
+        return;
+    }
+    if (result.cost) |prices| {
+        const ping_usd = meter.cost(prices, usage);
+        if (std.math.isFinite(ping_usd) and ping_usd > 0) self.warmer.spent_usd += ping_usd;
+    }
+    self.scheduleCacheWarm();
 }
 
 const testing = std.testing;

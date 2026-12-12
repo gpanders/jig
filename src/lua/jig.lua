@@ -377,6 +377,7 @@ function jig.every(seconds, fn) end
 ---@field max_output? integer Maximum output tokens per reply. Default: 16384.
 ---@field compaction? { reserve?: integer, keep_recent?: integer } Wins over `jig.compaction` for this model, field by field.
 ---@field cost? jig.Cost
+---@field cache_ttl? integer Prompt cache TTL in seconds. Inherits from the provider when omitted, or defaults by API shape. Set to `0` to disable idle cache warming for this model.
 ---@field images? boolean Whether the model accepts images (such as screenshots from `read`). Defaults to false, sending a text note instead.
 
 ---@alias jig.Shape
@@ -394,6 +395,7 @@ function jig.every(seconds, fn) end
 ---@field chat_completions? jig.ChatCompletionsOptions
 ---@field responses? jig.ResponsesOptions
 ---@field anthropic? jig.AnthropicOptions
+---@field cache_ttl? integer Default prompt cache TTL in seconds for models that omit `cache_ttl`.
 ---@field models? table<string, jig.Model> The models by name. One here takes the place of a model of the catalog with the same name.
 ---@field catalog? jig.Catalog Where more models come from.
 

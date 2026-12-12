@@ -699,6 +699,40 @@ pub const SessionInfo = struct {
     }
 };
 
+/// Prompt cache status for the root session.
+pub const CacheInfo = struct {
+    warming: CacheWarmingInfo = .{},
+};
+
+/// Status of idle prompt cache warming for the root session.
+pub const CacheWarmingInfo = struct {
+    state: State = .idle,
+    /// Derived interval between warm pings in seconds, when warming can run.
+    interval_s: ?u32 = null,
+    /// Seconds until the next scheduled ping while `state == .waiting`.
+    next_in_s: ?u32 = null,
+    /// Total warm pings completed in this session.
+    pings: u32 = 0,
+    /// Total USD spent on warm pings in this session.
+    cost_usd: f64 = 0,
+    /// Why warming is stopped or unavailable, when applicable.
+    reason: ?Reason = null,
+
+    pub const State = enum { idle, waiting, pinging, stopped, unavailable };
+
+    pub const Reason = enum {
+        break_even,
+        max_idle,
+        cache_miss,
+        failed,
+        no_cost,
+        no_discount,
+        small_prefix,
+        threads,
+        disabled,
+    };
+};
+
 pub const AgentDetails = struct {
     id: []const u8 = "",
     agent: []const u8 = "",
@@ -721,6 +755,7 @@ pub const AgentDetails = struct {
     tool_calls: u32 = 0,
     tool_results: u32 = 0,
     compactions: u32 = 0,
+    cache: ?CacheInfo = null,
 
     pub fn deinit(self: AgentDetails, gpa: std.mem.Allocator) void {
         owned.deinit(gpa, self);

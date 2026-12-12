@@ -96,6 +96,7 @@ Only `url` is required. Define `models`, `catalog`, or both to expose models.
 | `chat_completions` | `{ include_usage = true }` requests token usage in the stream. `{ strict_tools = true }` enables `strict: true` for eligible tool schemas (default: `false`). |
 | `responses` | `{ store = true }` lets the server store replies so Jig sends only subsequent messages (default: `false`). `{ strict_tools = false }` disables `strict: true` tool schemas (default: `true`). |
 | `anthropic` | `{ threads = true }` keeps the conversation in a message thread on the server, so Jig sends only new messages. Jig starts a new thread if the system prompt, the tools, the thinking level, or earlier messages change (default: `false`). `{ strict_tools = false }` disables `strict: true` tool schemas (default: `true`; schemas that cannot be made strict or exceed Anthropic's 24-optional-parameter budget stay non-strict). `{ eager_input_streaming = false }` disables `eager_input_streaming: true` on tool definitions (default: `true`). |
+| `cache_ttl` | Default prompt cache TTL in seconds for models of this provider (used to pace idle cache warming while a UI is attached). |
 
 URLs and header values expand variables:
 
@@ -121,6 +122,7 @@ All model fields are optional.
 | `max_output` | Output limit in tokens. Default: `16384`. |
 | `compaction` | Overrides `reserve`, `keep_recent`, or both for this model. |
 | `cost` | Prices in USD per million tokens: `{ input, output, cache_read, cache_write }`. Omitted fields count as `0`. |
+| `cache_ttl` | Prompt cache TTL in seconds. Inherits the provider's `cache_ttl` when omitted, or defaults by API shape (`300` for Anthropic, OpenAI Responses, and Chat Completions; `1200` for Gemini). Set to `0` to disable idle cache warming for this model. |
 | `images` | Default: `false`. Set to `true` if the model accepts images. Otherwise Jig sends a placeholder. |
 
 Use per-model URLs and shapes for a gateway that serves multiple APIs:

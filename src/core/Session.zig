@@ -44,6 +44,42 @@ const ClientSink = protocol.Sink(protocol.Message, .blocking);
 /// How long a request waits for the tools of servers that still connect.
 const tools_wait: std.Io.Duration = .fromSeconds(30);
 
+/// Self-contained prompt snapshot from the root session's last real request,
+/// reused for byte-identical idle cache-warming pings.
+pub const LastPrompt = struct {
+    arena: ?std.heap.ArenaAllocator = null,
+    system: []const u8 = "",
+    tools: tools.Set = .empty,
+
+    pub fn save(self: *LastPrompt, gpa: std.mem.Allocator, system: []const u8, tool_set: tools.Set) void {
+        self.clear();
+        self.* = clone(gpa, system, tool_set) catch return;
+    }
+
+    fn clone(gpa: std.mem.Allocator, system: []const u8, tool_set: tools.Set) std.mem.Allocator.Error!LastPrompt {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        errdefer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const system_copy = try arena.dupe(u8, system);
+        const tools_copy = try Core.dupeToolSet(arena, tool_set);
+        return .{
+            .arena = arena_state,
+            .system = system_copy,
+            .tools = tools_copy,
+        };
+    }
+
+    pub fn clear(self: *LastPrompt) void {
+        if (self.arena) |*arena| arena.deinit();
+        self.* = .{};
+    }
+
+    pub fn deinit(self: *LastPrompt) void {
+        self.clear();
+        self.* = undefined;
+    }
+};
+
 core: *Core,
 history: Journal.History = .empty,
 /// Guards mutations and cross-task snapshots of `history`.
@@ -64,6 +100,10 @@ journaled: ?struct { model: []const u8, wanted: protocol.Level } = null,
 journaled_cwd: ?[]u8 = null,
 /// The context of the last request, or a guess after a compaction.
 context_tokens: u64 = 0,
+/// Prompt token count (`input + cache_read + cache_write`) of the last real request.
+last_prefix_tokens: u64 = 0,
+/// System prompt and direct tools sent on the root session's last real request.
+last_prompt: LastPrompt = .{},
 used: meter.Used = .{},
 /// The agent's last request that reported usage. Null until one did.
 /// Guarded by the core's `usage_lock`.
@@ -329,6 +369,7 @@ pub fn deinit(self: *Session) void {
     if (self.journaled_cwd) |cwd| gpa.free(cwd);
     gpa.free(self.title);
     self.useFile(null);
+    self.last_prompt.deinit();
     self.memory.deinit();
     self.core.leave(self.place);
     for (self.left.items) |place| self.core.leave(place);
@@ -880,11 +921,20 @@ pub const Summarized = struct {
     elapsed_ms: u64 = 0,
 };
 
+/// Clears cached prompt snapshot and prefix size so stale prompts are not warmed.
+pub fn clearLastPrompt(self: *Session) void {
+    self.last_prompt.clear();
+    self.last_prefix_tokens = 0;
+}
+
 /// Frees the data of the run in progress.
 pub fn release(self: *Session) void {
     const gpa = self.core.gpa;
     const ctx = &self.run_context.?;
     endStream(ctx);
+    if (self.isRoot() and ctx.prompt.system.len > 0) {
+        self.last_prompt.save(gpa, ctx.prompt.system, ctx.prompt.tools);
+    }
     ctx.prompt_arena.deinit();
     gpa.free(ctx.instructions);
     if (ctx.summary) |summary| if (summary.text) |text| gpa.free(text);
@@ -2281,8 +2331,16 @@ pub fn sendStart(self: *Session, stream: *const Stream, call: ToolCall) !void {
 }
 
 fn recordUsage(self: *Session, model: *const models.Entry, name: []const u8, usage: provider.Usage) void {
+    self.last_prefix_tokens = usage.input + usage.cache_read + usage.cache_write;
     self.context_tokens = usage.total();
     self.reportUsage(model, name, usage, self.context_tokens);
+}
+
+/// Records usage from an idle cache-warming ping without changing `context_tokens`.
+pub fn recordWarmUsage(self: *Session, name: []const u8, context_window: u32, usage: provider.Usage) void {
+    if (self.recorder()) |journal| self.keep(journal.usage(name, usage));
+    const context: Core.ContextSize = .{ .tokens = self.context_tokens, .window = context_window };
+    if (self.core.addUsage(self.id, name, usage, context)) |found| self.send(.{ .usage = found });
 }
 
 /// Keeps the last request. The caller holds the core's `usage_lock`.
@@ -2458,6 +2516,7 @@ fn keepSummary(self: *Session, ctx: *RunContext) void {
         Journal.compactHistory(gpa, &self.history, summarized.at, .{ .id = id, .message = .{ .summary = text } }) catch
             unreachable;
     }
+    self.clearLastPrompt();
     self.context_tokens = after;
     self.send(.{ .compaction = .{
         .tokens_before = before,

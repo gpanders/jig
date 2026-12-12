@@ -119,6 +119,8 @@ pub const Scripted = struct {
         id: []const u8,
         level: protocol.Level,
         max_output: ?u32 = null,
+        warm: bool = false,
+        at_ns: i96 = 0,
         /// The index of the step that answered it. Null when no step did.
         step: ?usize,
     };
@@ -285,6 +287,8 @@ pub const Scripted = struct {
             .id = try arena.dupe(u8, request.model.id),
             .level = request.level,
             .max_output = request.max_output,
+            .warm = request.warm,
+            .at_ns = std.Io.Clock.awake.now(self.io).nanoseconds,
             .step = step,
         });
     }

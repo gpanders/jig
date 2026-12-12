@@ -248,6 +248,9 @@ pub const Request = struct {
     max_output: ?u32 = null,
     /// Session affinity identifier for providers that declare `session_header`.
     session_id: []const u8 = "",
+    /// Cache-warming ping: avoid writing a tail cache breakpoint or mutating
+    /// server-side thread or stored response state.
+    warm: bool = false,
 
     pub fn maxOutput(self: Request) u32 {
         return self.max_output orelse self.model.max_output;
