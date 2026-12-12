@@ -879,7 +879,6 @@ pub const Core = struct {
             .history = options.history.toMultiArrayList(),
             .next_id = Session.nextId(options.history, options.journal),
             .journal = options.journal,
-            .seen = .init(gpa, place_cwd),
             .memory = .init(gpa),
             .selection = if (options.model) |index| .{
                 .model = @intCast(index),
@@ -9803,7 +9802,7 @@ test "second non-force restart returns busy while an in-place reload is preparin
     }
 }
 
-test "Session.refreshPlace retains the old place in left and updates seen.cwd" {
+test "Session.refreshPlace retains the old place in left" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -9820,7 +9819,6 @@ test "Session.refreshPlace retains the old place in left and updates seen.cwd" {
         try harness.core.root.refreshPlace();
 
         try testing.expect(harness.core.root.place == &next_place);
-        try testing.expectEqualStrings("/tmp/refreshed-place", harness.core.root.seen.cwd);
         try testing.expectEqual(1, harness.core.root.left.items.len);
         try testing.expect(harness.core.root.left.items[0] == old);
 
@@ -14159,125 +14157,6 @@ fn resultText(messages: []const Message, call_id: []const u8) []const u8 {
         else => {},
     };
     return "";
-}
-
-test "a result tells the model which files that it read changed or are gone since it read them" {
-    const io = testing.io;
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(io);
-    defer dir.deinit();
-    var paths: [4][]const u8 = undefined;
-    var reads: [4]ToolCall = undefined;
-    for (&paths, &reads, [_][]const u8{
-        "a.txt",
-        "b.txt",
-        "c.txt",
-        "d.txt",
-    }, [_][]const u8{ "r1", "r2", "r3", "r4" }) |*path, *call, name, id| {
-        path.* = try dir.write(name, "old\n");
-        call.* = toolCall(id, "read", try std.json.Stringify.valueAlloc(arena, .{ .path = path.* }, .{}));
-    }
-    const edit = try std.json.Stringify.valueAlloc(
-        arena,
-        .{ .path = paths[3], .edits = &.{.{ .old = "old", .new = "new" }} },
-        .{},
-    );
-    const change = try std.json.Stringify.valueAlloc(
-        arena,
-        .{ .command = "echo more >> a.txt; rm c.txt", .timeout = 10, .cwd = dir.root },
-        .{},
-    );
-    const nothing = try std.json.Stringify.valueAlloc(
-        arena,
-        .{ .command = "echo more >> a.txt", .timeout = 10, .cwd = dir.root },
-        .{},
-    );
-
-    var harness: Harness = undefined;
-    var options = testOptions(&.{});
-    options.registry = &dir.registry;
-    try harness.initOptions(io, &.{
-        .{ .calls = &reads, .finish = .tool_calls },
-        .{ .calls = &.{ toolCall("e", "edit", edit), toolCall("b1", "bash", change) }, .finish = .tool_calls },
-        .{ .calls = &.{toolCall("b2", "bash", nothing)}, .finish = .tool_calls },
-        .{ .text = &.{"done"} },
-    }, options);
-    defer harness.deinit();
-
-    try harness.run("go");
-
-    const messages = harness.request(3).messages;
-    try testing.expectStringEndsWith(
-        resultText(messages, "b1"),
-        try arena.print(
-            "\n\n[2 files you read changed since you read them: {s}, {s}. Read them again before you edit them.]",
-            .{ paths[0], paths[2] },
-        ),
-    );
-
-    for ([_][]const u8{ "r1", "r2", "r3", "r4", "e", "b2" }) |id| {
-        try testing.expect(std.mem.find(u8, resultText(messages, id), "changed since") == null);
-    }
-
-    for (harness.log.events.items) |event| {
-        if (event == .tool_result) try testing.expect(
-            event.tool_result.body.len == 0 or
-                std.mem.find(u8, event.tool_result.body[0].bundle.plain() orelse "", "changed since") == null,
-        );
-    }
-}
-
-test "the reply of a child agent tells the parent which files that it read the child agent changed" {
-    var seeds: helpers.Sim.Seeds = .selected;
-    defer seeds.deinit();
-    while (try seeds.next()) |sim| {
-        const io = sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        var dir = try tools.TestDir.init(io);
-        defer dir.deinit();
-        const path = try dir.write("a.txt", "old\n");
-        const read = try std.json.Stringify.valueAlloc(arena, .{ .path = path }, .{});
-        const edit = try std.json.Stringify.valueAlloc(
-            arena,
-            .{ .path = path, .edits = &.{.{ .old = "old", .new = "new" }} },
-            .{},
-        );
-        var kinds: tools.agent.Agents = .{};
-        const registry = try agentRegistry(arena, &kinds);
-        var options = testOptions(&.{});
-        options.registry = &registry;
-        var harness: Harness = undefined;
-        try harness.initOptions(io, &.{
-            .{
-                .calls = &.{
-                    toolCall("r", "read", read),
-                    toolCall("a", "agent__spawn", "{\"title\":\"d\",\"prompt\":\"p\"}"),
-                },
-                .finish = .tool_calls,
-                .prompt = "go",
-            },
-            .{ .text = &.{"waiting"}, .prompt = "go" },
-            .{ .calls = &.{toolCall("e", "edit", edit)}, .finish = .tool_calls, .prompt = "p" },
-            .{ .text = &.{"edited"}, .hold = true, .prompt = "p" },
-            .{ .text = &.{"done"}, .prompt = "go" },
-        }, options);
-        defer harness.deinit();
-
-        try harness.runAndWake("go");
-
-        const edited = resultText(harness.script.answered(3).?.messages, "e");
-        try testing.expect(std.mem.find(u8, edited, "changed since") == null);
-        const back = harness.script.answered(4).?.messages;
-        try testing.expect(jobEventEndsWith(back[back.len - 1], try arena.print(
-            "agent 1 finished\n\nedited\n\n" ++
-                "[1 file you read changed since you read it: {s}. Read it again before you edit it.]",
-            .{path},
-        )));
-    }
 }
 
 fn reachTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
@@ -18946,71 +18825,6 @@ test "consecutive read-only tool calls run concurrently while mutating calls run
             .{ .tool_result = .{ .call_id = "c4", .text = "{\"b\":\"2a\"}" } },
             .{ .tool_result = .{ .call_id = "c5", .text = "{\"b\":\"2b\"}" } },
         }, harness.request(1).messages);
-    }
-}
-
-test "parallel read calls record known files for stale-edit detection" {
-    var seeds: helpers.Sim.Seeds = .selected;
-    defer seeds.deinit();
-    while (try seeds.next()) |sim| {
-        const io = sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        var dir = try tools.TestDir.init(io);
-        defer dir.deinit();
-        const a_path = try dir.write("a.txt", "alpha\n");
-        const b_path = try dir.write("b.txt", "beta\n");
-
-        const Mutator = struct {
-            const Self = @This();
-            path: []const u8,
-
-            fn run(
-                tool: *const tools.Tool,
-                ctx: tools.Context,
-                out_arena: std.mem.Allocator,
-                _: []const u8,
-            ) tools.Result {
-                const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
-                std.Io.Dir.cwd().writeFile(ctx.env.io, .{ .sub_path = self.path, .data = "changed!\n" }) catch
-                    return tools.plainResult(out_arena, "write failed", true);
-                return tools.plainResult(out_arena, "touched", false);
-            }
-        };
-        var mutator: Mutator = .{ .path = b_path };
-        var builder: Registry.Builder = try .init(arena);
-        try builder.register(.{
-            .name = "touch",
-            .description = "Mutates b.txt externally.",
-            .parameters_json = "{}",
-            .ctx = &mutator,
-            .execute = Mutator.run,
-        });
-        const registry = builder.registry();
-        var options = testOptions(&.{});
-        options.registry = &registry;
-        options.cwd = dir.root;
-
-        const a_args = try std.json.Stringify.valueAlloc(arena, .{ .path = a_path }, .{});
-        const b_args = try std.json.Stringify.valueAlloc(arena, .{ .path = b_path }, .{});
-        var harness: Harness = undefined;
-        try harness.initOptions(io, &.{
-            .{ .calls = &.{
-                toolCall("r1", "read", a_args),
-                toolCall("r2", "read", b_args),
-            }, .finish = .tool_calls },
-            .{ .calls = &.{toolCall("t1", "touch", "{}")}, .finish = .tool_calls },
-            .{ .text = &.{"done"} },
-        }, options);
-        defer harness.deinit();
-
-        try harness.run("go");
-
-        const req2 = harness.request(2).messages;
-        const touch_result = req2[req2.len - 1].tool_result.text;
-        try testing.expect(std.mem.find(u8, touch_result, "b.txt") != null);
-        try testing.expect(std.mem.find(u8, touch_result, "changed since you read it") != null);
     }
 }
 

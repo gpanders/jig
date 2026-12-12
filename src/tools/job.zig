@@ -888,12 +888,6 @@ pub const Jobs = struct {
 
         state.worker.await(self.io);
         state.has_worker = false;
-        if (ctx.call.seen) |target_seen| {
-            if (state.local_seen) |*local_seen| {
-                // ziglint-ignore: Z026
-                target_seen.merge(self.io, local_seen) catch {};
-            }
-        }
         const raw = state.result orelse return tools.fail(arena, "out of memory", .{});
         return owned.dupe(arena, raw) catch tools.fail(arena, "out of memory", .{});
     }
@@ -1593,7 +1587,6 @@ const DetachState = struct {
     gpa: Allocator,
     io: Io,
     call: CallState,
-    local_seen: ?tools.Seen = null,
     actions_buf: [4]u8 = undefined,
     actions: tools.Actions = undefined,
     has_actions: bool = false,
@@ -1675,11 +1668,6 @@ const DetachState = struct {
                 .on_result = sendNestedResult,
             };
         }
-        if (ctx.call.seen) |given_seen| {
-            const cwd = try self.call.arena.allocator().dupe(u8, given_seen.cwd);
-            self.local_seen = .init(gpa, cwd);
-            self.call.ctx.call.seen = &self.local_seen.?;
-        }
     }
 
     fn destroy(self: *DetachState) void {
@@ -1689,7 +1677,6 @@ const DetachState = struct {
             self.has_worker = false;
         }
         self.call.ctx.release();
-        if (self.local_seen) |*local| local.deinit();
         self.seen.deinit(self.gpa);
         self.pending_after_snapshot.deinit(self.gpa);
         self.call.arena.deinit();

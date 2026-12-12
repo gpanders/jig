@@ -51,7 +51,7 @@
         .{ .path = "tools/diff.zig", .unwraps = 1 },
         .{ .path = "tools/display.zig", .unwraps = 7 },
         .{ .path = "tools/edit.zig", .unwraps = 5 },
-        .{ .path = "tools/job.zig", .unwraps = 14 },
+        .{ .path = "tools/job.zig", .unwraps = 13 },
         .{ .path = "tools/lua.zig", .unwraps = 51 },
         .{ .path = "tools/mcp.zig", .unwraps = 13 },
         .{ .path = "tools/read.zig", .unwraps = 1 },

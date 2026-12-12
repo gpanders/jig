@@ -25,7 +25,6 @@ const agents = @import("../prompt/agents.zig");
 const FileCache = @import("../prompt/FileCache.zig");
 pub const Jobs = job.Jobs;
 pub const Runtime = @import("Runtime.zig");
-pub const Seen = @import("seen.zig").Seen;
 
 /// The most lines and bytes of text that one call returns by default.
 pub const max_output_lines = 2000;
@@ -221,8 +220,6 @@ pub const Call = struct {
     /// Reports nested tool calls made inside a tool. Null when nested calls
     /// are not streamed to UIs.
     nested: ?Nested = null,
-    /// The files whose contents went to the model. Null when nothing tracks them.
-    seen: ?*Seen = null,
 
     pub const RestartPoint = struct {
         pending: *const Latch,
@@ -303,7 +300,7 @@ pub const Call = struct {
                 .background => true,
                 .call_id => try arena.dupe(u8, self.call_id),
                 .call_summary => try arena.dupe(u8, self.call_summary),
-                .stopped, .restart, .job, .detail, .output, .progress, .nested, .seen => null,
+                .stopped, .restart, .job, .detail, .output, .progress, .nested => null,
             };
         }
         return out;
@@ -890,7 +887,7 @@ fn validateExecuteParams(comptime Fn: type, comptime Args: type, comptime backgr
             @compileError("tools requiring Turn must set .background = false");
         }
         switch (param_type) {
-            Context, Env, Call, Runtime, ?Runtime, Turn, ?Turn, ?*Seen, Detail, Allocator, Args => {},
+            Context, Env, Call, Runtime, ?Runtime, Turn, ?Turn, Detail, Allocator, Args => {},
             else => @compileError("unsupported builtin execute parameter type: " ++ @typeName(param_type)),
         }
     }
@@ -1105,7 +1102,6 @@ fn invokeExecute(
                 return error.Unavailable;
             },
             ?Turn => ctx.turn,
-            ?*Seen => ctx.call.seen,
             Detail => Detail{ .slot = detail_slot },
             Allocator => arena,
             tool.Args => args,
@@ -1690,8 +1686,6 @@ test "Context.snapshot clears turn-scoped callbacks, retains runtime, and surviv
         const sb = try caller.create(sandbox.Sandbox);
         sb.* = .{ .cwd = try caller.dupe(u8, "/work"), .policy = .{} };
 
-        var seen: Seen = .init(testing.allocator, "/work");
-        defer seen.deinit();
         var action_buf: [1]u8 = undefined;
         var actions: Actions = .init(&action_buf);
         const ctx: Context = .{
@@ -1720,7 +1714,6 @@ test "Context.snapshot clears turn-scoped callbacks, retains runtime, and surviv
                 .detail = &detail_slot,
                 .call_id = try caller.dupe(u8, "call-1"),
                 .call_summary = try caller.dupe(u8, "echo hi"),
-                .seen = &seen,
                 .output = .{ .ctx = @ptrFromInt(8), .send = Stubs.output },
                 .nested = .{
                     .ctx = @ptrFromInt(8),
@@ -1749,7 +1742,6 @@ test "Context.snapshot clears turn-scoped callbacks, retains runtime, and surviv
     try testing.expectEqualStrings("s1/1", snap.runtime.?.agent_id);
     try testing.expectEqual(null, snap.turn);
     try testing.expectEqual(null, snap.call.detail);
-    try testing.expectEqual(null, snap.call.seen);
     try testing.expectEqual(null, snap.call.nested);
     try testing.expectEqual(null, snap.call.output);
     try testing.expectEqual(null, snap.call.progress);
@@ -2219,7 +2211,7 @@ test "Context.resolve expands leading tilde from HOME" {
     try testing.expectEqualStrings("/other/work/~/cfg", try ctx.resolve(arena, "~/cfg"));
 }
 
-test "Builtin projects Env, Detail, Seen, Runtime, and Turn capabilities" {
+test "Builtin projects Env, Detail, Runtime, and Turn capabilities" {
     const EmptyArgs = struct {};
     const TextOut = struct { text: []const u8 };
     const noopRender = struct {
@@ -2240,13 +2232,12 @@ test "Builtin projects Env, Detail, Seen, Runtime, and Turn capabilities" {
         };
         pub const renderCall = noopRender.call;
         pub const renderResult = noopRender.result;
-        fn execute(env: Env, seen: ?*Seen, detail: Detail, arena: Allocator, _: EmptyArgs) !TextOut {
+        fn execute(env: Env, detail: Detail, arena: Allocator, _: EmptyArgs) !TextOut {
             if (env.metadata.cwd == null) {
                 detail.set("missing cwd");
                 return error.MissingCwd;
             }
-            const tag = if (seen != null) "seen" else "none";
-            return .{ .text = try arena.print("{s}:{s}", .{ env.metadata.cwd.?, tag }) };
+            return .{ .text = try arena.print("{s}", .{env.metadata.cwd.?}) };
         }
     };
 
@@ -2269,17 +2260,15 @@ test "Builtin projects Env, Detail, Seen, Runtime, and Turn capabilities" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var abort: Latch = .{};
-    var seen: Seen = .init(testing.allocator, "/work");
-    defer seen.deinit();
 
     const env_tool = &Builtin(EnvDetailMod).tool;
     const base_ctx: Context = .{
         .env = .{ .io = testing.io, .environ = .empty, .metadata = .{ .cwd = "/work" } },
-        .call = .{ .abort = &abort, .seen = &seen },
+        .call = .{ .abort = &abort },
     };
     const ok = env_tool.execute(env_tool, base_ctx, arena, "{}");
     try testing.expect(!ok.is_error);
-    try testing.expectEqualStrings("/work:seen", ok.text);
+    try testing.expectEqualStrings("/work", ok.text);
 
     var no_cwd = base_ctx;
     no_cwd.env.metadata.cwd = null;

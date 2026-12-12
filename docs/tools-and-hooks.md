@@ -231,11 +231,11 @@ Jig registers fifteen built-in tools before `init.lua` runs:
 
 Each agent keeps at most 16 ended background jobs. When a job ends past that number, Jig removes the oldest ended job whose result the agent read. If the agent read none, Jig removes the oldest ended job. A result counts as read when `job__output` or `job__wait` returned all of it, or when the end event held all of it. Running jobs are never removed.
 
-### File safety and change tracking
+### File safety
 
 `write` and `edit` replace files atomically so a failed write leaves the original file intact. They preserve symlinks and permissions, and reject directories, non-regular files, read-only files, and files with more than one hard link.
 
-Jig tracks text files read with `read` or modified with `write` or `edit` (including through `ctx.tools`). If a tracked file changes or disappears on disk, Jig appends a note to the next tool result or event, such as the reply of a child agent. The model then re-reads the file before editing it. Images read with `read` are not tracked.
+The [changed-files example](../examples/hooks/changed-files.lua) adds a note for the model when a file that it read, edited, or wrote changes on disk.
 
 ## Call other tools
 

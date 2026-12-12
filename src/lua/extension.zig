@@ -7893,19 +7893,11 @@ test "ctx.tools runs allowed tools through hooks without UI output" {
             \\end }
         );
         const made = t.builder.registry();
-        var seen: tools.Seen = .init(testing.allocator, t.dir.root);
-        defer seen.deinit();
         var ctx = t.dir.context();
         ctx.runtime.?.tools = .{ .registry = &made, .allows = Native.allows };
-        ctx.call.seen = &seen;
         const result = made.call(ctx, t.dir.arena(), "probe", try t.dir.arena().print("{{\"path\":\"{s}\"}}", .{path}));
         try testing.expectEqualStrings("ok", result.text);
         try testing.expectEqualStrings("hello\n", try t.dir.read("a.txt"));
-        _ = try t.dir.write("a.txt", "hello again\n");
-        try testing.expectEqualStrings(
-            "[1 file you read changed since you read it: a.txt. Read it again before you edit it.]",
-            (try seen.check(t.dir.arena(), io)) orelse "",
-        );
     }
 }
 

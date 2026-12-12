@@ -45,7 +45,6 @@ pub fn resultData(_: std.mem.Allocator, output: Output) std.mem.Allocator.Error!
 
 pub fn execute(
     env: tools.Env,
-    seen: ?*tools.Seen,
     detail: tools.Detail,
     arena: std.mem.Allocator,
     args: Args,
@@ -64,8 +63,6 @@ pub fn execute(
     try tools.permit(env, detail, arena, .write, target.path);
     target.open(env.io) catch |err| return tools.pathError(detail, arena, path, err);
     target.replace(env.io, args.content.value) catch |err| return tools.pathError(detail, arena, path, err);
-    // ziglint-ignore: Z026
-    if (seen) |tracker| tracker.recordNow(env.io, path) catch {};
 
     const text = try arena.print("wrote {d} bytes to {s}", .{ args.content.value.len, path });
     return .{ .text = text, .path = path, .bytes = args.content.value.len };

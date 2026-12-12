@@ -113,9 +113,6 @@ title: []u8 = &.{},
 /// `core.status_lock`.
 title_dirty: bool = false,
 restart_interrupted: std.atomic.Value(bool) = .init(false),
-/// The files whose contents went to the session's model. Only the session's
-/// calls change it, one at a time.
-seen: tools.Seen,
 /// Takes the session's messages for clients. Null uses the core's sink.
 out: ?ClientSink = null,
 /// The data of the run in progress. Null between runs.
@@ -173,7 +170,6 @@ fn initChild(core: *Core, options: anytype) error{OutOfMemory}!*Session {
         .selection = options.selection,
         .depth = options.depth,
         .quiet = options.quiet,
-        .seen = .init(gpa, options.place.cwd),
         .memory = .init(gpa),
         .place = options.place,
     };
@@ -330,7 +326,6 @@ pub fn deinit(self: *Session) void {
     self.problem.deinit(gpa);
     meter.freeUsed(gpa, &self.used);
     if (self.last) |last| gpa.free(last.model);
-    self.seen.deinit();
     if (self.journaled_cwd) |cwd| gpa.free(cwd);
     gpa.free(self.title);
     self.useFile(null);
@@ -711,13 +706,6 @@ fn snapshotJournalEntries(
 pub fn addEvent(self: *Session, given: provider.Event, body: tools.content.Body, visible: bool) !void {
     const gpa = self.core.gpa;
     var event = given;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const note = self.seen.check(arena_state.allocator(), self.core.io) catch null;
-    if (note) |text| if (gpa.print("{s}\n\n{s}", .{ event.text, text })) |noted| {
-        gpa.free(event.text);
-        event.text = noted;
-    } else |_| {};
     {
         self.history_lock.lockUncancelable(self.core.io);
         defer self.history_lock.unlock(self.core.io);
@@ -1419,7 +1407,6 @@ fn callContext(
             .call_id = scoped_id,
             .call_summary = callSummary(batch.stream, call.id),
             .hidden = hidden,
-            .seen = &self.seen,
             .output = if (hidden) null else self.outputSender(),
             .progress = if (hidden) null else self.progressSender(),
             .nested = if (hidden or self.quiet) null else self.nestedReporter(),
@@ -1763,8 +1750,7 @@ pub fn moveTo(self: *Session, cwd: []const u8) !void {
 }
 
 /// Replaces `self.place` with a fresh place for its current working directory,
-/// retaining the previous place in `self.left` for any active background jobs
-/// and updating `self.seen.cwd`.
+/// retaining the previous place in `self.left` for any active background jobs.
 pub fn refreshPlace(self: *Session) !void {
     try self.swapPlace(self.place.cwd);
 }
@@ -1818,7 +1804,6 @@ fn swapPlace(self: *Session, cwd: []const u8) !void {
         }
     }
     if (to_leave) |dropped| core.leave(dropped);
-    self.seen.cwd = place.cwd;
 }
 
 /// Whether the agent may cd to `cwd`. A directory where it may not write,
@@ -2030,7 +2015,7 @@ pub fn abortMessage(self: *const Session) []const u8 {
     return if (self.restart_interrupted.load(.acquire)) restart_aborted else Batch.aborted;
 }
 
-/// Runs `batch`'s current step for each call. Mutates only `self.seen`.
+/// Runs `batch`'s current step for each call.
 pub fn runStep(self: *Session, batch: *Batch) void {
     const core = self.core;
     if (batch.calls.len == 1) {
@@ -2048,10 +2033,7 @@ pub fn runStep(self: *Session, batch: *Batch) void {
     }
     if (batch.step != .change) return;
     for (batch.results) |*outcome| switch (outcome.state) {
-        .ran => |result| outcome.state = if (self.noteChanges(outcome.arena.allocator(), result)) |noted|
-            .{ .done = noted }
-        else |_|
-            .out_of_memory,
+        .ran => |result| outcome.state = .{ .done = result },
         .unchecked, .allowed, .done, .out_of_memory => {},
     };
     batch.answer(self.abortMessage());
@@ -2250,16 +2232,6 @@ fn changeResult(
     };
     const notice_sink: ?tools.Notify = if (ctx.runtime) |*rt| rt.asNotify() else null;
     return .{ .ran = self.core.currentRegistry().changeResult(notice_sink, arena, made, result) };
-}
-
-/// `result` with a note at the end of its text, for the model, when files
-/// that the model read changed since it read them.
-fn noteChanges(self: *Session, arena: std.mem.Allocator, result: tools.Result) !tools.Result {
-    const note = try self.seen.check(arena, self.core.io) orelse return result;
-    var noted = result;
-    const gap = if (result.text.len == 0) "" else if (std.mem.endsWith(u8, result.text, "\n")) "\n" else "\n\n";
-    noted.text = try std.mem.concat(arena, u8, &.{ result.text, gap, note });
-    return noted;
 }
 
 /// The id of a call in the messages to clients. A child agent's call ids have
@@ -3094,12 +3066,10 @@ test "onState replaces an earlier state without leaking it" {
     var session: Session = .{
         .core = &fake_agent,
         .id = "",
-        .seen = .init(testing.allocator, ""),
         .selection = undefined,
         .memory = undefined,
         .place = undefined,
     };
-    defer session.seen.deinit();
     var stream: Stream = .{
         .session = &session,
         .arena = .init(testing.allocator),

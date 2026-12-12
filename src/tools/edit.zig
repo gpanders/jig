@@ -75,7 +75,6 @@ const context_lines = 3;
 
 pub fn execute(
     env: tools.Env,
-    seen: ?*tools.Seen,
     detail: tools.Detail,
     arena: std.mem.Allocator,
     args: Args,
@@ -117,8 +116,6 @@ pub fn execute(
     const hunks = try hunksOf(arena, data, edits, located.starts, located.order);
 
     target.replace(env.io, content.items) catch |err| return tools.pathError(detail, arena, path, err);
-    // ziglint-ignore: Z026
-    if (seen) |tracker| tracker.recordNow(env.io, path) catch {};
     return .{
         .text = try arena.print("edited {s}: {d} edit(s)", .{ path, edits.len }),
         .path = path,

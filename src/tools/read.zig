@@ -76,7 +76,6 @@ pub const Output = struct {
 
 pub fn execute(
     env: tools.Env,
-    seen: ?*tools.Seen,
     detail: tools.Detail,
     arena: std.mem.Allocator,
     args: Args,
@@ -180,8 +179,6 @@ pub fn execute(
     } else if (more) {
         try out.print(arena, "[continue with offset={d}]\n", .{line});
     }
-    // ziglint-ignore: Z026
-    if (seen) |tracker| tracker.record(env.io, path, stat) catch {};
     return .{
         .text = out.items,
         .details = .{ .path = path, .first = first, .last = last, .newline = newline, .truncated = cut or more },
