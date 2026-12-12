@@ -1,0 +1,43 @@
+# 6. Protocol and transport
+
+Every client reaches the core through one protocol. The TUI, the web UI, the Neovim plugin, and `jig session` have no other way in. This section explains the shape of the protocol and how the core sends to clients that read at different speeds.
+
+## Requests, responses, and messages
+
+The protocol is JSON, one object per line. A client sends requests, each with an id. The core answers each request once with a response that carries the same id. The core also sends messages without a request, as things happen: a reply streams, a tool starts, an agent finishes.
+
+The types of every request, response, and message are defined once, in Zig. The web UI's TypeScript types are generated from them, so the two cannot drift apart. The [protocol page](/docs/protocol) lists every request, message, and error.
+
+The figure below holds traffic recorded between a UI and a core that runs on a fake model. Requests go from the UI to the core. Responses and messages go from the core to the UI. Select a scenario, step through it, and select a line to read what it means.
+
+<!-- figure protocol -->
+
+## Attach, subscribe, and replay
+
+A client can do three separate things:
+
+- **Attach** as a UI. An attached UI receives dialogs and UI options, and it can answer dialogs. A client that only watches does not attach.
+- **Subscribe** to an agent, to receive its transcript as it happens. A client can subscribe to several agents.
+- **Replay** an agent's past transcript, one page at a time.
+
+Keeping these apart lets a client take only what it needs. A status bar can follow one agent without attaching. A UI that opens an old transcript can page through it without loading all of it.
+
+A UI subscribes before it replays. A message that arrives between the two is then in the subscription, and the UI misses nothing.
+
+## State, not changes
+
+Messages about an agent's state carry the full state. When an agent's title, model, or run state changes, the core sends a complete `agent_update`, not only the field that changed. A UI that attaches late, or that lost messages, does not need the history of changes to show the current state.
+
+These messages go to every attached UI and to every client subscribed to the agent or one of its ancestors. A UI can show the whole tree without one subscription for each agent.
+
+## Slow clients do not slow the core
+
+The core must not wait for a client. A browser on a slow network, or a UI that stopped reading, would otherwise stop every agent in the session.
+
+Each connection has an outbox. The core puts a message into it and continues at once. A separate writer task sends the outbox to the client. When the outbox grows past its limit, it drops messages that it can restore later, such as text deltas and tool output. When the client catches up, the outbox sends `resync` and the current state. Messages that a resync cannot restore, such as responses and dialogs, are never dropped. A client that falls very far behind is disconnected.
+
+The figure below runs the real outbox, compiled to WebAssembly. Its limit is 128 bytes instead of 8 MiB. Press play to stream a reply. Slow the client down to see the outbox drop messages and resync the client.
+
+<!-- figure outbox -->
+
+The protocol types are in [protocol.zig](protocol/protocol.zig), and the framing is in [wire.zig](protocol/wire.zig). The outbox is in [Outbox.zig](core/Outbox.zig).

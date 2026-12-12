@@ -1,37 +1,47 @@
 # 1. The big picture
 
-jig is a coding agent harness written in Zig. It is small, fast, resource efficient (see [Benchmarks](/docs/benchmarks)), and extensible. The heart of jig is the core, which implements the main agent loop and communicates to clients and UIs over an RPC [protocol](/docs/protocol).
+jig is a coding agent harness written in Zig. It sends a conversation to a language model, runs the tools that the model calls, and repeats until the model has no more calls. This section names jig's main parts and the rules that hold them together.
 
-The core is configurable and extensible with Lua. Any UI can implement the protocol and speak with a jig core. Jig can communicate with multiple UIs at once, enabling multi-user workflows or multiple views for a single user. Jig itself ships with two (optional) bundled UIs: a TUI and a web UI.
+## A core and its clients
 
-## Processes and roles
+A session runs in one process, the core. The core holds the conversation, calls the model, runs tools, and writes the session to disk. It has no screen. It sends what happens as messages over a [protocol](/docs/protocol), and it accepts requests over the same protocol.
 
-The `jig` binary plays separate roles depending on how it is invoked:
+A UI is a client of the core. The TUI and the web UI that ship with jig use the same protocol as any other client, with no special access. Several clients can attach to one core at the same time. Two people can watch one session, or one person can watch it in a terminal and a browser at once.
 
-| Command | Role |
-| --- | --- |
-| `jig` | Runs the TUI and forks a new core with `jig serve --stdio`, connected over a socket pair. |
-| `jig serve [--stdio]` | Runs a core. With `--stdio`, it serves its parent client on standard input and output. Every core also serves clients on the `sock` file in its runtime directory. |
-| `jig attach fd://N`, `unix://PATH`, or a session id | Runs the TUI and connects to an existing core without starting a new one. |
-| `jig web` | Runs an HTTP proxy that serves the bundled web UI and bridges each browser connection to a core. |
-| `jig session` | Headless client that inspects and controls live cores. |
-| `jig auth` | Manages provider and MCP credentials. |
-| `jig docs` | Searches the bundled documentation. |
-| A shim name | Runs as a shim for a sandboxed command. |
+This split has three reasons:
 
-Each core has a runtime directory named by its session id: `$XDG_RUNTIME_DIR/jig/<session id>`, else `/tmp/jig-<uid>/<session id>`, or `$TMPDIR/jig/<session id>` on macOS. This directory contains `pid` and `sock`. Any client can locate a live core from the session id alone.
+- The core can run with no UI attached. A core started with `jig serve` runs until a client stops it, and UIs can attach to it and leave at any time.
+- A new UI needs only the protocol. It does not need to change the core.
+- The core cannot depend on one UI's needs, because every UI reaches it the same way.
 
-A core's lifetime depends on how it was started. A core started with a client (the TUI socket pair or stdio) exits when its last connection closes. Quitting the TUI stops any cores it started. It never stops a core that another UI is still attached to.
+The `jig` command starts a core, a UI, or both. Running `jig` in a terminal starts the TUI and a new core, connected by a socket pair. Every core also listens on a socket in a runtime directory named by the session id, so any client can find a live core from its id. [Getting started](/docs/getting-started) lists the commands.
 
-## Module map
+## One session, one tree
 
-The directory layout enforces module boundaries by strictly defining which modules may import other modules. Lint rules verify these boundaries. Neither `core` nor `tui` may import the other. Both depend on `protocol`.
+A session is a tree of agents. The user prompts the root agent. Any agent can start child agents to work in parallel. Every agent in the tree runs the same code, and the root has no special rules. Section 4 explains the tree.
+
+A core runs exactly one tree. A new session is a new core. The ids of the session and its agents never change, so a client or an extension can store them.
+
+## Small, fast, and extensible
+
+jig keeps its core small and its resource use low. The [benchmarks](/docs/benchmarks) track memory, CPU time, and executable size for each commit. Work that can happen at compile time does not happen at run time.
+
+Behavior that is not essential to the core belongs in Lua. Extensions add tools, change requests before they go to the model, check tool calls, and add UI actions. The core runs one Lua VM. Hooks and render functions run with a time limit, so a slow extension cannot stall the core. Section 5 explains hooks and Lua.
+
+## Module boundaries
+
+The source tree is split into modules. Each module may import only the modules that the figure shows. The build checks these boundaries. The core and the TUI never import each other. Both depend on the protocol module, which defines every request and message.
 
 <!-- figure module-map -->
 
 ## Design rules
 
-- Single ownership concurrency model. Only the Loop task modifies agents, clients, dialogs, and calls. Other tasks post events to it.
-- `Agent` and `Run` perform no I/O. They convert events into commands. The Loop and its workers execute those commands (see [State machine](/docs/machine)).
-- The core's state is made durable through an append-only journal. This allows cores to be stopped, resumed, and restarted without losing any state (see section 8).
-- Every agent in the agent tree operates under the same rules and behaviors. The root agent has no special cases or rules. Some actions may only be done to descendant agents; for example, while any agent can message any other agent in the tree, only ancestor agents can interrupt or stop another agent. Likewise, messages sent to sibling or "cousin" agents are fire and forget, while a message sent to a descendant agent continues as a background job that waits for that agent's run.
+These rules hold across the code. Later sections explain each one.
+
+- **One owner for shared state.** One task, the Loop, changes agents, clients, dialogs, and tool calls. Other tasks send it events, or borrow one agent's conversation for one step and return it. Each piece of state has one writer at a time, so the conversation needs no lock (section 2).
+- **State machines without I/O.** The agent and its runs are state machines that convert events into commands. The Loop and its workers carry out the commands. Tests and this guide's figures can run the state machines directly (section 2).
+- **Every agent is the same.** The root and its children run the same code, and the model, Lua, and the user steer them through the same operations (section 4).
+- **Nothing waits.** Long work runs as a background job, so an agent can continue while a build or a child agent runs (section 4).
+- **The journal is the session.** Every change to a conversation is appended to a journal on disk. A core can stop, crash, or replace itself, and the session continues from the journal (section 7).
+
+The core's main types are in [core.zig](core/core.zig), [Loop.zig](core/Loop.zig), and [Agent.zig](core/Agent.zig). The protocol is in [protocol.zig](protocol/protocol.zig).

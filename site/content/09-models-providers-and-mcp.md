@@ -1,0 +1,37 @@
+# 9. Models, providers, and MCP
+
+jig talks to the outside world in two ways: it sends requests to model providers, and it connects to MCP servers for more tools. This section explains how jig keeps both behind simple interfaces, and how it keeps a slow or failing service from blocking a run.
+
+## One interface for every provider
+
+Providers use different API formats. jig implements four: Anthropic Messages, OpenAI Responses, Chat Completions, and Gemini. Each format converts jig's conversation into its request and converts the streamed reply back into the same events. The rest of the core does not depend on the format.
+
+Each provider can publish a catalog of its models. jig downloads catalogs and caches them on disk, so a new session has a model list at once. Each model declares its context window and the thinking levels it supports. A requested level that a model does not support moves to the nearest level that it does.
+
+Some providers can check tool arguments against the tool's schema. jig converts each schema to the form that the provider accepts. A tool whose schema cannot be converted is sent without the check.
+
+## Its own HTTP client
+
+jig has its own HTTP/1.1 client, with TLS from mbedTLS. Zig's standard HTTP client cannot use an external TLS library, and its own TLS lacks some curves that servers use. The client and its TLS module are marked as workarounds, with build checks that report when they can be removed.
+
+The client checks the agent's abort signal at every step, including DNS lookups and catalog downloads. An interrupt never waits for a slow network.
+
+## Credentials do not block startup
+
+A provider can get its token from a command, such as a password manager. jig runs these commands in the background when it starts. A request waits for the token or for the agent's abort signal, whichever comes first. When the provider rejects a token, jig runs the command again once and retries.
+
+## Compaction
+
+A conversation can outgrow the model's context window. Compaction replaces older messages with a summary in the requests that follow. The journal keeps the full conversation, so a UI can still show it.
+
+Compaction runs in three cases: before a request when the conversation is too close to the window, once after a provider rejects a request as too long, and when the user asks for it.
+
+## MCP servers
+
+An MCP server provides tools over HTTP or standard input and output. jig connects to all configured servers in parallel when the core starts. A run waits until the first connections have settled, so the model receives the same tool list in every request.
+
+A server that needs a login does not block prompts. jig shows a notice with the login link and continues. Calls to that server fail until the login is complete.
+
+MCP tools are visible only through the `lua` tool by default (section 8). A model can use a large server without its schemas in every request. Calls that the server marks as read-only can run at the same time.
+
+The provider interface is in [provider.zig](providers/provider.zig). The HTTP client is in [http.zig](net/http.zig). MCP is in [mcp.zig](tools/mcp.zig). Compaction is in [compaction.zig](core/compaction.zig).
