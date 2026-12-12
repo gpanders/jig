@@ -129,9 +129,14 @@ pub const ToolResult = struct {
         failed,
     };
 
+    /// Returns whether this call displays as running, including while held after completion.
+    pub fn showsRunning(self: *const ToolResult) bool {
+        return self.state == .running or self.held == .running;
+    }
+
     /// Returns the effective display state of this call.
     pub fn visualState(self: *const ToolResult) VisualState {
-        if (self.state == .running or self.held == .running) return .running;
+        if (self.showsRunning()) return .running;
         if (self.job_running) return .background;
         if (self.state == .failed) return .failed;
         if (self.job_status) |status| {
@@ -144,7 +149,7 @@ pub const ToolResult = struct {
 
     /// Whether the open body shows `output` in place of `expanded`.
     pub fn streams(self: *const ToolResult) bool {
-        return (self.state == .running or self.job_running) and self.output.items.len > 0;
+        return (self.showsRunning() or self.job_running) and self.output.items.len > 0;
     }
 };
 
@@ -962,7 +967,7 @@ pub const Transcript = struct {
                 if (seen.get(parent)) |at| {
                     const above = items[at].tool;
                     row.* = .{ .depth = rows[at].depth +| 1, .shown = rows[at].shown and above.open and !pending };
-                    out[at].children += 1;
+                    if (!pending) out[at].children += 1;
                 }
                 place.* = .{ .depth = row.depth, .hidden = !row.shown };
             } else {
@@ -1344,6 +1349,17 @@ pub const Transcript = struct {
             }
         }
         return next;
+    }
+
+    /// Marks already-running replayed calls as visible so `present` does not
+    /// hide them behind the show delay after `replay_end`.
+    pub fn finishReplay(self: *Transcript, now_ms: i64) void {
+        const settled = now_ms - ToolResult.show_delay_ms - ToolResult.min_running_ms;
+        for (self.running_tools.items) |tool| {
+            if (tool.seen_ms != null) continue;
+            tool.seen_ms = settled;
+            tool.held = .none;
+        }
     }
 
     /// Returns the running tool calls and the calls with a running background
@@ -2486,6 +2502,35 @@ test "a pending call does not split a coalesced group" {
     const ungrouped = try transcript.places(arena);
     try testing.expect(ungrouped[2].hidden);
     try testing.expect(!ungrouped[3].hidden);
+}
+
+test "hidden child calls are not counted on their parent until shown" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var transcript: Transcript = .init(gpa);
+    defer transcript.deinit();
+
+    transcript.apply(try makeCall(gpa, "parent"));
+    _ = try transcript.present(1000);
+    _ = try transcript.present(1200);
+    transcript.apply(.{ .tool_call = .{
+        .id = try gpa.dupe(u8, "child"),
+        .parent = try gpa.dupe(u8, "parent"),
+        .name = try gpa.dupe(u8, "read"),
+        .summary = try .init(gpa, &.{.{ .text = "a.zig" }}),
+    } });
+    _ = try transcript.present(1200);
+
+    const hidden_places = try transcript.places(arena);
+    try testing.expectEqual(@as(u32, 0), hidden_places[0].children);
+    try testing.expect(hidden_places[1].hidden);
+
+    _ = try transcript.present(1400);
+    const shown_places = try transcript.places(arena);
+    try testing.expectEqual(@as(u32, 1), shown_places[0].children);
 }
 
 test "streaming tool_call updates in place when completed call arrives" {

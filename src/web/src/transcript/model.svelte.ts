@@ -102,27 +102,37 @@ export class Tool {
   actions = $state.raw<Available[]>([]);
   children = $state<Tool[]>([]);
   group: Group | null = null;
-  held = $state<Held>("hidden");
-  readonly seenAt = Date.now();
+  held = $state<Held>("none");
+  readonly live: boolean;
+  readonly seenAt: number;
   doneAt: number | null = null;
   timer: ReturnType<typeof setTimeout> | undefined;
-  constructor(call: Call) {
+  constructor(call: Call, live = true) {
     this.call = call;
-    this.present();
+    this.live = live;
     this.streaming = Boolean(call.streaming);
+    this.seenAt = live ? performance.now() : 0;
+    if (live) this.present();
   }
 
   sync() {
     this.output = this.raw;
   }
 
+  dispose() {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+  }
+
   /** Updates `held` for the current time, and again when it changes next. */
   present() {
-    const now = Date.now();
+    if (!this.live) return;
+    const now = performance.now();
     if ((this.state === "done" || this.state === "failed") && this.doneAt === null) this.doneAt = now;
     const shown = presentation(this.seenAt, this.doneAt, now);
     this.held = shown.held;
     clearTimeout(this.timer);
+    this.timer = undefined;
     if (shown.next !== null) this.timer = setTimeout(() => this.present(), shown.next - now);
   }
 }
@@ -306,6 +316,7 @@ class Builder {
     for (const id of ids) {
       const tool = this.owner.tools.get(id);
       if (!tool) continue;
+      tool.dispose();
       this.owner.tools.delete(id);
       if (tool.call.parent) {
         const parent = this.owner.tools.get(tool.call.parent);
@@ -353,7 +364,7 @@ class Builder {
       }
       return;
     }
-    const tool = new Tool(call);
+    const tool = new Tool(call, this.streaming);
     this.owner.tools.set(call.id, tool);
     const parent = call.parent ? this.owner.tools.get(call.parent) : undefined;
     if (parent) {
@@ -510,6 +521,7 @@ export class Transcript {
   }
 
   dispose() {
+    for (const tool of this.tools.values()) tool.dispose();
     this.#stop();
   }
 
@@ -522,6 +534,7 @@ export class Transcript {
 
   clear() {
     flush();
+    for (const tool of this.tools.values()) tool.dispose();
     this.tools.clear();
     this.items = [];
     this.replaying = false;

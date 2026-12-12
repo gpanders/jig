@@ -261,27 +261,36 @@ const Body = struct {
             }
         }
         if (self.part != .call) {
-            if (!tool.streams() and tool.markdown and tool.expanded.text.len > 0) {
-                try out.append(arena, try view_markdown.widget(
+            if (tool.streams()) {
+                if (try view_text.layoutStyled(
                     arena,
-                    tool.expanded.text,
+                    try shownResult(arena, tool),
+                    &.{},
                     theme,
-                    self.languages,
-                    .{},
-                    .join,
-                    self.sources,
-                ));
-            } else if (try view_text.layoutStyled(
-                arena,
-                try shownResult(arena, tool),
-                if (tool.streams()) &.{} else tool.tokens,
-                theme,
-            )) |expanded| try out.append(arena, expanded);
-            if (!tool.streams()) for (tool.pictures) |picture| {
-                const shown = try arena.create(view_picture.Picture);
-                shown.* = .{ .picture = picture };
-                try out.append(arena, shown.widget());
-            };
+                )) |expanded| try out.append(arena, expanded);
+            } else if (tool.held != .running) {
+                if (tool.markdown and tool.expanded.text.len > 0) {
+                    try out.append(arena, try view_markdown.widget(
+                        arena,
+                        tool.expanded.text,
+                        theme,
+                        self.languages,
+                        .{},
+                        .join,
+                        self.sources,
+                    ));
+                } else if (try view_text.layoutStyled(
+                    arena,
+                    tool.expanded,
+                    tool.tokens,
+                    theme,
+                )) |expanded| try out.append(arena, expanded);
+                for (tool.pictures) |picture| {
+                    const shown = try arena.create(view_picture.Picture);
+                    shown.* = .{ .picture = picture };
+                    try out.append(arena, shown.widget());
+                }
+            }
         }
     }
 
@@ -514,7 +523,12 @@ const Region = struct {
             try self.layoutPart(ctx, inner, .call, call_part, .{ tool.call_expanded.text, tool.call.text, "" })
         else
             vxfw.Surface.empty(plain);
-        const result_text = if (tool.streams()) tool.output.items else tool.expanded.text;
+        const result_text = if (tool.streams())
+            tool.output.items
+        else if (tool.held == .running)
+            ""
+        else
+            tool.expanded.text;
         const result = try self.layoutPart(ctx, inner, .result, body_part, .{ "", "", result_text });
         const above = call.size.height;
         const height: u32 = @as(u32, above) + result.size.height;
@@ -552,6 +566,7 @@ const Region = struct {
                 .width = width,
                 .width_method = scope.memo.width_method,
                 .texts = texts,
+                .held = if (part == .result) self.body.tool.held else .none,
                 .revision = if (part == .result) self.body.tool.revision else 0,
             },
             ctx,
@@ -681,7 +696,8 @@ fn longCall(tool: *const transcripts.ToolResult) bool {
 /// Whether opening the call shows more than its row.
 pub fn expandable(tool: *const transcripts.ToolResult) bool {
     return tool.call_expanded.runs.len > 0 or tool.call_source.len > 0 or
-        longCall(tool) or tool.expanded.runs.len > 0 or tool.source.len > 0 or tool.streams();
+        longCall(tool) or tool.streams() or
+        (tool.held != .running and (tool.expanded.runs.len > 0 or tool.source.len > 0));
 }
 
 fn stack(
@@ -763,7 +779,7 @@ const Header = struct {
             action_index: usize,
         };
         var action_hits: std.ArrayList(ActionHit) = .empty;
-        if (tool.state == .running) {
+        if (tool.showsRunning()) {
             if (tool.agent_line.len == 0) {
                 if (tool.progress_display.text.len > 0) {
                     try summary_segments.appendSlice(
@@ -1689,6 +1705,57 @@ test "completed nested tool call shows elapsed time in tenths while top-level ca
         try widget(arena, &nested.tool, default_theme, 0, .{}),
     )).draw(context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }));
     try testing.expectEqualStrings("\u{2713} read  a.txt \u{25b8}  12 lines", try rowText(arena, top_level, 0));
+}
+
+test "a finished call held as running withholds final summary, elapsed time, and result body" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var held = try TestTool.init(
+        arena,
+        .ok,
+        "echo hi",
+        &.{.{ .text = "1 line", .style = .{ .role = .muted } }},
+        "final result",
+        false,
+    );
+    held.tool.parent = "parent-1";
+    held.tool.started_ms = 1000;
+    held.tool.elapsed_ms = 250;
+    held.tool.held = .running;
+    held.tool.pictures = &.{.{ .id = 7, .width = 20, .height = 40 }};
+    held.now_ms = 4000;
+
+    try testing.expect(!expandable(&held.tool));
+    const collapsed = try held.draw(arena, 40);
+    try testing.expectEqualStrings("  bash  echo hi  3s", try rowText(arena, collapsed, 0));
+
+    held.tool.open = true;
+    const open_held = try held.draw(arena, 40);
+    try testing.expectEqual(@as(u16, 1), open_held.size.height);
+
+    held.tool.output = .fromOwnedSlice(try arena.dupe(u8, "live line\n"));
+    try testing.expect(expandable(&held.tool));
+    const open_streaming = try held.draw(arena, 40);
+    try testing.expectEqual(@as(u16, 4), open_streaming.size.height);
+    try testing.expect(std.mem.find(u8, try rowText(arena, open_streaming, 2), "live line") != null);
+    for (0..open_streaming.size.height) |row| for (0..open_streaming.size.width) |col| {
+        if (cellAt(open_streaming, @intCast(col), @intCast(row))) |cell| {
+            try testing.expect(cell.image == null);
+        }
+    };
+
+    held.tool.output = .empty;
+    held.tool.held = .none;
+    try testing.expect(expandable(&held.tool));
+    const settled = try held.draw(arena, 40);
+    try testing.expectEqualStrings(
+        "\u{2713} bash  echo hi \u{25be}  1 line \u{b7} 0.3s",
+        try rowText(arena, settled, 0),
+    );
+    try testing.expect(std.mem.find(u8, try rowText(arena, settled, 2), "final result") != null);
 }
 
 test "markdown tool result renders formatted markdown inside the box" {

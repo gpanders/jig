@@ -15,7 +15,7 @@
   const pane = usePane();
   const job = $derived(jobOf(pane.connection.jobs, tool.call.id));
   const state = $derived(shownState(pane.connection.jobs, tool));
-  const clock = ticker(() => state === "running" && tool.startedMs != null);
+  const clock = ticker(() => tool.held !== "hidden" && state === "running" && tool.startedMs != null);
   const marks = { pending: "○", running: "●", done: "✓", failed: "✗" };
 
   const label = $derived.by(() => {
@@ -32,8 +32,16 @@
     return "";
   });
 
-  const output = $derived(job?.status && job.result.length > 0 ? job.result : tool.body);
-  const calls = $derived(tool.children.length);
+  const summary = $derived(tool.held === "running" ? null : tool.summary);
+  const output = $derived(
+    tool.held === "running"
+      ? []
+      : job?.status && job.result.length > 0
+        ? job.result
+        : tool.body,
+  );
+  const visibleChildren = $derived(tool.children.filter((child) => child.held !== "hidden"));
+  const calls = $derived(visibleChildren.length);
   const spawned = $derived.by(() => {
     for (const agent of pane.connection.agents.values()) {
       if (agent.call === tool.call.id) return agent;
@@ -74,10 +82,10 @@
       <span class="muted">{#if job.display.text}<Block block={job.display} />{:else}{job.progress}{/if} · {label}</span>
     {:else if label}
       <span class="muted">{label}</span>
-    {:else if tool.summary && !job}
-      <span class="muted"><Block block={tool.summary} /></span>
+    {:else if summary && !job}
+      <span class="muted"><Block block={summary} /></span>
     {/if}
-    {#if elapsed}<span class="muted elapsed">{label || tool.summary ? `· ${elapsed}` : elapsed}</span>{/if}
+    {#if elapsed}<span class="muted elapsed">{label || summary ? `· ${elapsed}` : elapsed}</span>{/if}
     {#if calls > 0}<span class="muted">{calls} {calls === 1 ? "call" : "calls"}</span>{/if}
     <span class="actions">
       {#if spawned}
@@ -137,7 +145,7 @@
       {/if}
       {#if calls > 0}
         <div class="children">
-          {#each tool.children as child (child)}<Self tool={child} />{/each}
+          {#each visibleChildren as child (child)}<Self tool={child} />{/each}
         </div>
       {/if}
     </div>

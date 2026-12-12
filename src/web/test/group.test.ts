@@ -52,4 +52,8 @@ test("partitionToolGroup leaves out calls that wait for the show delay", () => {
     segments.map((s) => (s.kind === "single" ? ["single", s.key] : ["group", s.calls.map((c) => c.call.id)])),
     [["group", ["1", "3"]]],
   );
+  assert.deepEqual(
+    partitionToolGroup([fakeTool("4", "read", false, "hidden")], (tool) => tool.state === "failed"),
+    [],
+  );
 });

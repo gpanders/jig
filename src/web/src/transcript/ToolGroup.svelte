@@ -46,40 +46,42 @@
 </script>
 
 {#if app.options.tools === "coalesced"}
-  <div class="flat">
-    {#each segments as segment (segment.key)}
-      {#if segment.kind === "single"}
-        <ToolCall tool={segment.tool} />
-      {:else}
-        {@const counts = countCalls(segment.calls)}
-        {@const segRunning = segment.calls.some((tool) => shownState(pane.connection.jobs, tool) === "running")}
-        {@const current = runningIn(segment.calls)}
-        {@const open = isOpen(segment.key)}
-        <details
-          class="group"
-          {open}
-          ontoggle={(event) => setOpen(segment.key, (event.currentTarget as HTMLDetailsElement).open)}
-        >
-          <summary>
-            <span class="mark {segRunning ? 'running' : 'done'}">{segRunning ? "●" : "✓"}</span>
-            <span>
-              {#each counts as [name, calls], index (name)}{#if index > 0}{", "}{/if}<span class="name">{name}</span>{#if calls > 1}{` ×${calls}`}{/if}{/each}
-            </span>
-            <Stamp time={segment.calls[0].time} />
-            {#if current && !open}
-              <span class="current"><span class="name">{current.call.name}</span> <Block block={current.call.summary} /></span>
+  {#if segments.length > 0}
+    <div class="flat">
+      {#each segments as segment (segment.key)}
+        {#if segment.kind === "single"}
+          <ToolCall tool={segment.tool} />
+        {:else}
+          {@const counts = countCalls(segment.calls)}
+          {@const segRunning = segment.calls.some((tool) => shownState(pane.connection.jobs, tool) === "running")}
+          {@const current = runningIn(segment.calls)}
+          {@const open = isOpen(segment.key)}
+          <details
+            class="group"
+            {open}
+            ontoggle={(event) => setOpen(segment.key, (event.currentTarget as HTMLDetailsElement).open)}
+          >
+            <summary>
+              <span class="mark {segRunning ? 'running' : 'done'}">{segRunning ? "●" : "✓"}</span>
+              <span>
+                {#each counts as [name, calls], index (name)}{#if index > 0}{", "}{/if}<span class="name">{name}</span>{#if calls > 1}{` ×${calls}`}{/if}{/each}
+              </span>
+              <Stamp time={segment.calls[0].time} />
+              {#if current && !open}
+                <span class="current"><span class="name">{current.call.name}</span> <Block block={current.call.summary} /></span>
+              {/if}
+            </summary>
+            {#if open}
+              <div class="calls">
+                {#each segment.calls as tool (tool)}<ToolCall {tool} />{/each}
+              </div>
             {/if}
-          </summary>
-          {#if open}
-            <div class="calls">
-              {#each segment.calls as tool (tool)}<ToolCall {tool} />{/each}
-            </div>
-          {/if}
-        </details>
-      {/if}
-    {/each}
-  </div>
-{:else}
+          </details>
+        {/if}
+      {/each}
+    </div>
+  {/if}
+{:else if group.calls.some((tool) => tool.held !== "hidden")}
   <div class="flat">
     {#each group.calls as tool (tool)}<ToolCall {tool} />{/each}
   </div>

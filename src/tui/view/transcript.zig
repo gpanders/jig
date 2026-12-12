@@ -226,8 +226,13 @@ fn keyOf(
         .tool => |tool| {
             key.texts = .{
                 tool.call.text,
-                tool.summary.text,
-                if (tool.streams()) tool.output.items else tool.expanded.text,
+                if (tool.showsRunning()) "" else tool.summary.text,
+                if (tool.streams())
+                    tool.output.items
+                else if (tool.held == .running)
+                    ""
+                else
+                    tool.expanded.text,
             };
             key.revision = tool.revision;
             key.open = tool.open;
@@ -235,7 +240,7 @@ fn keyOf(
             key.full = tool.full;
             key.state = tool.state;
             key.held = tool.held;
-            if (tool.state == .running) {
+            if (tool.showsRunning()) {
                 if (tool.started_ms) |started| {
                     key.seconds = @divFloor(now_ms - started, std.time.ms_per_s);
                 }
@@ -329,6 +334,8 @@ pub const Heights = struct {
             .tool => |tool| .{
                 if (tool.streams())
                     tool.output.items
+                else if (tool.held == .running)
+                    ""
                 else if (tool.expanded.text.len > 0)
                     tool.expanded.text
                 else
@@ -720,7 +727,7 @@ const Item = struct {
         var background = false;
         for (self.transcript.items.items[self.index .. group.last + 1]) |entry| {
             const tool = switch (entry) {
-                .tool => |tool| if (tool.parent == null) tool else continue,
+                .tool => |tool| if (tool.parent == null and tool.held != .hidden) tool else continue,
                 else => continue,
             };
             if (tool.visualState() == .background) background = true;
@@ -1878,6 +1885,40 @@ test "a running call stays standalone outside a completed group and folds in onc
     try testing.expectEqualSlices(u16, &.{ 1, 0, 0 }, try heightsOf(arena, &transcript));
     const folded = try rowOf(arena, try surfaceOf(arena, &transcript, 0), 0);
     try testing.expectEqualStrings("  \u{2713} read \u{d7}2, bash \u{25b8}", folded);
+}
+
+test "closed group summary excludes hidden pending calls" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+    const gpa = testing.allocator;
+
+    var transcript: transcripts.Transcript = .init(gpa);
+    defer transcript.deinit();
+    try namedCall(gpa, &transcript, "1", "read", .ok);
+    try namedCall(gpa, &transcript, "2", "bash", .running);
+    transcript.items.items[1].tool.held = .hidden;
+    try namedCall(gpa, &transcript, "3", "read", .ok);
+
+    try testing.expectEqualSlices(u16, &.{ 1, 0, 0 }, try heightsOf(arena, &transcript));
+    const group_row = try surfaceOf(arena, &transcript, 0);
+    try testing.expectEqualStrings("  \u{2713} read \u{d7}2 \u{25b8}", try rowOf(arena, group_row, 0));
+}
+
+test "keyOf tracks running seconds while a finished call is held as running" {
+    const gpa = testing.allocator;
+    var transcript: transcripts.Transcript = .init(gpa);
+    defer transcript.deinit();
+    try namedCall(gpa, &transcript, "1", "bash", .ok);
+    const tool = transcript.items.items[0].tool;
+    tool.started_ms = 1000;
+    tool.held = .running;
+
+    const first = keyOf(&transcript.items.items[0], 40, .wcwidth, 2000);
+    const second = keyOf(&transcript.items.items[0], 40, .wcwidth, 3000);
+    try testing.expectEqual(@as(?i64, 1), first.seconds);
+    try testing.expectEqual(@as(?i64, 2), second.seconds);
 }
 
 test "an open group shows each call's row, and an open call shows its body" {

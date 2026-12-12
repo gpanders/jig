@@ -1447,6 +1447,7 @@ pub const Tui = struct {
                             }
                             self.toBottom(feed);
                         }
+                        feed.transcript.finishReplay(std.Io.Clock.awake.now(self.io).toMilliseconds());
                         try self.syncAgentLines(feed);
                         const few = feed.transcript.items.items.len < replay_min_items;
                         if (feed.replay_cursor != null and few) {
@@ -2838,7 +2839,7 @@ pub const Tui = struct {
         }
         if (!pane.feed.transcript.running) return fastest;
         for (running) |tool| {
-            if (tool.state != .running) continue;
+            if (tool.state != .running or tool.held == .hidden) continue;
             const ms = view.look.running.redrawInterval(&self.palette) orelse std.time.ms_per_s;
             return @min(ms, fastest orelse ms);
         }
@@ -6614,7 +6615,7 @@ const Harness = struct {
                 if (tool.seen_ms) |seen| tool.seen_ms = seen - transcripts.ToolResult.show_delay_ms;
             }
         }
-        try self.tui.presentTools();
+        try self.tui.animate();
     }
 
     /// Applies `message` as part of the subscription to `agent`.
@@ -8609,6 +8610,8 @@ test "spinners redraw at the fastest active interval and stop when none show" {
             },
         },
     );
+    try testing.expectEqual(@as(?u16, null), animation.interval_ms);
+    try harness.showTools();
     try testing.expectEqual(@as(?u16, running_ms), animation.interval_ms);
     try harness.apply(
         .{
@@ -8620,6 +8623,8 @@ test "spinners redraw at the fastest active interval and stop when none show" {
             },
         },
     );
+    const call = harness.tui.pane.feed.transcript.items.items[0].tool;
+    while (call.held == .running) try harness.applyUntilTick();
     try testing.expectEqual(@as(?u16, null), animation.interval_ms);
 
     try harness.endRun();
@@ -8672,6 +8677,67 @@ test "a running call shows after the show delay and keeps its running look for t
     try testing.expectEqual(transcripts.ToolResult.VisualState.ok, tool.visualState());
 }
 
+test "spinInterval stays null while the only running call is hidden behind the show delay" {
+    var sim: helpers.Sim = undefined;
+    try sim.init(.{});
+    defer sim.deinit();
+    const io = sim.io(0);
+    var harness: Harness = undefined;
+    try harness.init(io);
+    defer harness.deinit();
+    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
+    try harness.tui.timers.start(&harness.tui.loop.queue);
+    const gpa = testing.allocator;
+
+    try harness.startRun();
+    try harness.apply(.{ .tool_call = .{
+        .id = try dupe("call"),
+        .name = try dupe("bash"),
+        .summary = try .init(gpa, &.{.{ .text = "ls" }}),
+    } });
+    const tool = harness.tui.pane.feed.transcript.items.items[0].tool;
+    try testing.expectEqual(transcripts.ToolResult.Held.hidden, tool.held);
+    try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
+    try testing.expectEqual(@as(?u16, null), harness.tui.screen.animation.interval_ms);
+
+    while (tool.held == .hidden) try harness.applyUntilTick();
+    try testing.expect(harness.tui.spinInterval() != null);
+    try testing.expect(harness.tui.screen.animation.interval_ms != null);
+}
+
+test "a running call from replay stays visible immediately after replay_end" {
+    var sim: helpers.Sim = undefined;
+    try sim.init(.{});
+    defer sim.deinit();
+    const io = sim.io(0);
+    var harness: Harness = undefined;
+    try harness.init(io);
+    defer harness.deinit();
+    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
+    try harness.tui.timers.start(&harness.tui.loop.queue);
+    const gpa = testing.allocator;
+
+    try harness.apply(.{ .replay_start = .{} });
+    try harness.apply(.{ .tool_call = .{
+        .id = try dupe("replayed"),
+        .name = try dupe("bash"),
+        .summary = try .init(gpa, &.{.{ .text = "sleep 5" }}),
+    } });
+    try harness.apply(.{ .replay_end = .{} });
+
+    const tool = harness.tui.pane.feed.transcript.items.items[0].tool;
+    try testing.expectEqual(transcripts.ToolResult.Held.none, tool.held);
+
+    try harness.apply(.{ .tool_result = .{
+        .call_id = try dupe("replayed"),
+        .is_error = false,
+        .summary = try .init(gpa, &.{}),
+        .time = 0,
+    } });
+    try testing.expectEqual(transcripts.ToolResult.Held.none, tool.held);
+    try testing.expectEqual(transcripts.ToolResult.VisualState.ok, tool.visualState());
+}
+
 test "color reports enable smooth RGB pulsing and update spinInterval" {
     var sim: helpers.Sim = undefined;
     try sim.init(.{});
@@ -8692,6 +8758,7 @@ test "color reports enable smooth RGB pulsing and update spinInterval" {
             .summary = try .init(gpa, &.{.{ .text = "sleep 1" }}),
         },
     });
+    try harness.showTools();
     try testing.expectEqual(@as(?u16, 350), harness.tui.spinInterval());
 
     harness.tui.palette.rgb = true;
@@ -8757,6 +8824,7 @@ test "a call that runs in a pane without the focus turns the spinner" {
         .summary = try .init(gpa, &.{.{ .text = "sleep 1" }}),
     } });
     try harness.applyFor("s/1", .{ .tool_start = .{ .call_id = try dupe("c1"), .started_ms = 0, .actions = &.{} } });
+    try harness.showTools();
     try testing.expect(tui.spinInterval() != null);
 }
 
