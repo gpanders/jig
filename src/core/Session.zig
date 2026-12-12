@@ -976,8 +976,11 @@ pub fn execute(self: *Session, command: Run.Command) !?Run.Event {
 pub fn checkModel(self: *Session) Run.Model {
     const ctx = &self.run_context.?;
     const core = self.core;
-    // Selection changes apply on the next request.
-    const now = self.chosen();
+    const now = core.chosen(self) orelse {
+        ctx.unavailable = ctx.waited orelse "";
+        ctx.waited = null;
+        return .unavailable;
+    };
     if (ctx.waited == null and now.entry.pending) ctx.waited = now.name;
     if (ctx.waited) |wanted| {
         if (now.entry.pending) return .pending;
@@ -1306,9 +1309,10 @@ fn showProblem(self: *Session, ctx: *RunContext, problem: Run.Problem) void {
     switch (problem) {
         .interrupted => self.notify(.warning, "interrupted"),
         .model_unavailable => {
+            const fallback = "the prompt did not run: its model is not available";
+            if (ctx.unavailable.len == 0) return self.notify(.err, fallback);
             var buffer: [256]u8 = undefined;
             const text = "the prompt did not run: the model {s} is not available";
-            const fallback = "the prompt did not run: its model is not available";
             self.notify(.err, std.mem.print(&buffer, text, .{ctx.unavailable}) catch fallback);
         },
         .provider_error => self.notify(.err, if (detail.len == 0) "provider error" else detail),

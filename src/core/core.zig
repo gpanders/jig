@@ -732,7 +732,7 @@ pub const Core = struct {
         wanted: protocol.Level,
 
         /// Stands for no model, which only a start without a usable one has.
-        const none = std.math.maxInt(u16);
+        pub const none = std.math.maxInt(u16);
 
         pub fn isNone(self: Selection) bool {
             return self.model == none;
@@ -10137,6 +10137,37 @@ test "resume_run sends the next request on startup when history ends in a tool r
         try harness.log.waitFor(.text_delta, 1);
         try harness.log.waitForRunEnds(1);
         try testing.expectEqualStrings("continued", try harness.log.text(arena_state.allocator()));
+    }
+}
+
+test "resume_run stays idle when no model is selected" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var history: Journal.History = .empty;
+        errdefer Journal.deinitHistory(testing.allocator, &history);
+        try history.append(testing.allocator, .{
+            .id = 1,
+            .message = .{ .event = .{
+                .source = try testing.allocator.dupe(u8, "lua"),
+                .text = try testing.allocator.dupe(u8, "job stopped"),
+            } },
+        });
+        var options = testOptions(&.{});
+        options.models = &.{};
+        options.model = null;
+        options.history = history.slice();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, options);
+        history = .empty;
+        defer harness.deinit();
+
+        harness.core.resumeRun(true);
+        _ = try harness.roundTrip(.{ .status = .{} });
+        harness.log.collect();
+        try testing.expectEqual(0, harness.log.runEnds());
+        try testing.expectEqual(0, harness.script.requests.items.len);
     }
 }
 
@@ -19800,6 +19831,34 @@ test "prompt for a missing pending model emits notice and falls back to default"
         try testing.expectEqualStrings("the prompt did not run: the model fake/late is not available", texts[1]);
         try testing.expectEqual(0, harness.script.requests.items.len);
         try testing.expectEqualStrings("fake/a", harness.core.current("").model);
+    }
+}
+
+test "prompt for a missing pending model emits notice when no fallback model exists" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const waiting = [_]models.Entry{late_pending};
+        var options = testOptions(&.{});
+        options.models = &waiting;
+        options.model = 0;
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{.{ .text = &.{"hi"} }}, options);
+        defer harness.deinit();
+
+        try harness.submit("go");
+        try replaceWith(arena, harness.core, &.{}, "");
+        try harness.log.waitForRunEnds(1);
+        const texts = try noticeTexts(&harness, arena);
+        try testing.expectEqual(2, texts.len);
+        try testing.expectEqualStrings("the model fake/late is not known any more", texts[0]);
+        try testing.expectEqualStrings("the prompt did not run: the model fake/late is not available", texts[1]);
+        try testing.expectEqual(0, harness.script.requests.items.len);
+        try testing.expectEqualStrings("", harness.core.current("").model);
     }
 }
 

@@ -1793,15 +1793,16 @@ pub fn main(core: *Core, root: *Session) void {
             .surfaces_changed => self.flushSurfaces(),
             .resume_run => |resume_root| {
                 if (!self.tree.stopping) {
-                    if (resume_root and shouldResumeAgent(self.rootAgent())) {
-                        self.advanceAgent(self.rootAgent(), .{ .resume_run = true });
+                    const head = self.rootAgent();
+                    if (resume_root and !self.selectionOf(head).isNone() and shouldResumeAgent(head)) {
+                        self.advanceAgent(head, .{ .resume_run = true });
                     }
                     self.tree.lockPointers();
                     defer self.tree.unlockPointers();
                     var all = self.tree.iterateChildren();
                     while (all.next()) |agent| {
                         if (!agent.machine().resume_pending) continue;
-                        const run = self.load(agent) and shouldResumeAgent(agent);
+                        const run = !self.selectionOf(agent).isNone() and self.load(agent) and shouldResumeAgent(agent);
                         self.advanceAgent(agent, .{ .resume_run = run });
                     }
                     all = self.tree.iterateChildren();
@@ -3881,10 +3882,24 @@ fn replaceModels(
         } else null;
         const root_name = nameOf(core, core.root.selection);
         const kept = keptIndex(core, entries, full_names, root_name);
-        const root_index = kept orelse usable orelse break :swap .{ root_name, kept, null };
+        const root_index = kept orelse usable;
+        if (root_index == null) {
+            const had_usable = !core.root.selection.isNone() and core.usable(&core.models[core.root.selection.model]);
+            if (had_usable) break :swap .{ root_name, kept, null };
+            for (core.sessions.items) |session| {
+                session.selection = .{
+                    .model = Core.Selection.none,
+                    .level = session.selection.wanted,
+                    .wanted = session.selection.wanted,
+                };
+            }
+            core.models = entries;
+            core.full_names = full_names;
+            break :swap .{ root_name, kept, core.root.selection };
+        }
         for (core.sessions.items) |session| {
             const now = session.selection;
-            const at = keptIndex(core, entries, full_names, nameOf(core, now)) orelse usable orelse root_index;
+            const at = keptIndex(core, entries, full_names, nameOf(core, now)) orelse usable orelse root_index.?;
             session.selection = .{
                 .model = @intCast(at),
                 .level = models.clamp(&entries[at], now.wanted),
@@ -3898,14 +3913,16 @@ fn replaceModels(
     const now = selected orelse return self.sendNotice(.err, "the new list of models has none that can be used");
     if (kept == null and old_name.len > 0) {
         var buffer: [512]u8 = undefined;
-        self.sendNotice(
-            .err,
+        const text = if (now.isNone())
+            std.mem.print(&buffer, "the model {s} is not known any more", .{old_name}) catch
+                "the model is not known any more"
+        else
             std.mem.print(
                 &buffer,
                 "the model {s} is not known any more; using {s}",
                 .{ old_name, full_names[now.model] },
-            ) catch "the model is not known any more",
-        );
+            ) catch "the model is not known any more";
+        self.sendNotice(.err, text);
     }
     if (self.choices()) |list| self.send(.{ .models = list }) else |_| self.lose(self.rootAgent(), .models);
     {
