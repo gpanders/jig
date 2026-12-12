@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import wasm from "$treeWasm?url";
   import { Tree, type Agent, type View } from "./tree.ts";
+  import Icon from "./Icon.svelte";
 
   type Step = {
     text: string;
@@ -138,8 +139,24 @@
 
 <figure class="tree">
   <div class="controls">
-    <button onclick={() => show(index - 1)} disabled={!view || index === 0}>Back</button>
-    <button onclick={() => show(index + 1)} disabled={!view || index === steps.length - 1}>Next</button>
+    <button
+      class="icon"
+      onclick={() => show(index - 1)}
+      disabled={!view || index === 0}
+      title="Step back"
+      aria-label="Step back"
+    >
+      <Icon name="back" />
+    </button>
+    <button
+      class="icon"
+      onclick={() => show(index + 1)}
+      disabled={!view || index === steps.length - 1}
+      title="Step forward"
+      aria-label="Step forward"
+    >
+      <Icon name="forward" />
+    </button>
     <button onclick={() => show(0)} disabled={!view || index === 0}>Reset</button>
     <span class="count">Step {index + 1} of {steps.length}</span>
   </div>
