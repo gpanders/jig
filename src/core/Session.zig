@@ -2129,7 +2129,7 @@ pub const CallControls = struct {
         for (batch.calls, batch.results, list) |call, outcome, *item| {
             const wire_id = try session.wireId(call.id);
             const tool = core.currentRegistry().find(call.name);
-            const can_bg = if (tool) |found| found.background != .never else false;
+            const can_bg = if (tool) |found| found.background else false;
             item.* = .{
                 .wire_id = wire_id,
                 .can_background = can_bg,
@@ -2271,7 +2271,7 @@ pub fn sendStart(self: *Session, stream: *const Stream, call: ToolCall) !void {
     const gpa = core.gpa;
     const tool = core.currentRegistry().find(call.name);
     const declared: []const tools.Action = if (tool) |found| found.actions else &.{};
-    const can_bg = if (tool) |found| found.background != .never else false;
+    const can_bg = if (tool) |found| found.background else false;
     const generic_count: usize = 1 + @as(usize, @intFromBool(can_bg));
     const offered = try gpa.alloc(tools.Action, generic_count + declared.len);
     var done: usize = 0;

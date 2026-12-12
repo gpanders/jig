@@ -204,12 +204,8 @@ pub const Call = struct {
     /// Shared restart yield signal propagated down tool call chains so leaf wait
     /// primitives can unwind cleanly at safe points on graceful restart.
     restart: ?*RestartPoint = null,
-    /// Set when this call runs in the background (`background = true` or a
-    /// `.always` tool).
+    /// Set when this call runs in the background.
     background: bool = false,
-    /// Controls whether `.always` background tools detach by default or only
-    /// when `background = true` is passed explicitly.
-    background_mode: BackgroundMode = .tool_default,
     /// Active background job handle for this call, allowing a tool to hand off
     /// the job to a specialized task via `handoff`. Null in the foreground or
     /// in sub-tool calls.
@@ -283,13 +279,6 @@ pub const Call = struct {
         }
     };
 
-    pub const BackgroundMode = enum {
-        /// Honor each tool's `.background` policy (`.always` detaches by default).
-        tool_default,
-        /// Treat `.always` tools as `.allowed`: synchronous by default, detaching only on `background = true`.
-        explicit,
-    };
-
     /// Shows `text` after the output that the call showed before. It ends
     /// at the end of a line.
     pub fn show(self: Call, text: []const u8) void {
@@ -312,7 +301,6 @@ pub const Call = struct {
             @field(out, name) = switch (tag) {
                 .abort, .hidden => @field(self, name),
                 .background => true,
-                .background_mode => .tool_default,
                 .call_id => try arena.dupe(u8, self.call_id),
                 .call_summary => try arena.dupe(u8, self.call_summary),
                 .stopped, .restart, .job, .detail, .output, .progress, .nested, .seen => null,
@@ -364,7 +352,6 @@ pub const Context = struct {
     pub const Skills = Env.Skills;
     pub const Spill = Env.Spill;
     pub const RestartPoint = Call.RestartPoint;
-    pub const BackgroundMode = Call.BackgroundMode;
 
     /// Resolves `path`, expanding a leading `~` or `~/` from `HOME` and
     /// joining relative paths onto the agent's working directory.
@@ -703,8 +690,10 @@ pub const Tool = struct {
     annotations: Annotations = .{},
     /// Whether consecutive calls may run concurrently even when not read-only.
     concurrent: bool = false,
-    /// Whether calls of this tool may run as background jobs.
-    background: Background = .allowed,
+    /// Whether calls of this tool may run as background jobs. A call runs as
+    /// a job when its `background` argument, or that property's `default` in
+    /// `parameters_json`, is true.
+    background: bool = true,
     /// Whether this tool handles `Turn.detach` directly instead of wrapping
     /// foreground execution in a detachable background task.
     handles_detach: bool = false,
@@ -724,8 +713,6 @@ pub const Tool = struct {
         arena: Allocator,
         state_json: []const u8,
     ) Result = null,
-
-    pub const Background = provider.ToolBackground;
 
     pub const Concurrency = enum {
         /// Runs alone in call order.
@@ -845,34 +832,28 @@ pub const Tool = struct {
         for (items) |item| out.appendAssumeCapacity(try owned.dupe(arena, item));
     }
 
-    /// Effective background policy for this tool under `mode`.
-    pub fn effectiveBackground(self: *const Tool, mode: Context.BackgroundMode) Background {
-        return switch (self.background) {
-            .always => switch (mode) {
-                .tool_default => .always,
-                .explicit => .allowed,
-            },
-            .allowed => .allowed,
-            .never => .never,
-        };
+    /// Reports whether calls of this tool take a `background` boolean flag
+    /// that jig strips from their arguments at execution and render time.
+    pub fn hasBackgroundFlag(self: *const Tool, arena: Allocator) Allocator.Error!bool {
+        if (!self.background) return false;
+        if (self.background_parameters_json != null) return true;
+        if (try schema.canAddBackground(arena, self.parameters_json)) return true;
+        return schema.declaresBackgroundFlag(arena, self.parameters_json);
     }
 
-    /// Reports whether jig adds a `background` boolean flag to this tool's schema
-    /// and strips it from arguments at execution and render time.
-    pub fn hasBackgroundFlag(self: *const Tool, arena: Allocator) Allocator.Error!bool {
-        if (self.background != .allowed) return false;
-        if (self.background_parameters_json != null) return true;
-        return schema.canAddBackground(arena, self.parameters_json);
+    /// The tool's arguments schema with its `background` flag, as shown in Lua.
+    pub fn luaParameters(self: *const Tool, arena: Allocator) Allocator.Error![]const u8 {
+        if (!self.background) return self.parameters_json;
+        return self.background_parameters_json orelse try schema.withBackground(arena, self.parameters_json);
     }
 
     pub fn definition(self: *const Tool, arena: Allocator) Allocator.Error!Definition {
-        const params = if (self.background == .allowed)
-            self.background_parameters_json orelse try schema.withBackground(arena, self.parameters_json)
-        else
-            self.parameters_json;
+        const lua_params = try self.luaParameters(arena);
+        const params = try schema.forModel(arena, lua_params);
         return .{
             .description = self.description,
             .parameters_json = params,
+            .lua_parameters_json = if (params.ptr == lua_params.ptr) "" else lua_params,
             .result_json = self.result_json,
             .prompt = self.prompt,
             .visibility = self.visibility,
@@ -901,12 +882,12 @@ fn ResultData(comptime module: type) type {
     return @typeInfo(@typeInfo(@TypeOf(module.resultData)).@"fn".return_type.?).error_union.payload;
 }
 
-fn validateExecuteParams(comptime Fn: type, comptime Args: type, comptime background: Tool.Background) void {
+fn validateExecuteParams(comptime Fn: type, comptime Args: type, comptime background: bool) void {
     const info = @typeInfo(Fn).@"fn";
     inline for (info.param_types) |maybe_type| {
         const param_type = maybe_type orelse @compileError("builtin execute parameters must have concrete types");
-        if (param_type == Turn and background != .never) {
-            @compileError("tools requiring Turn must set .background = .never");
+        if (param_type == Turn and background) {
+            @compileError("tools requiring Turn must set .background = false");
         }
         switch (param_type) {
             Context, Env, Call, Runtime, ?Runtime, Turn, ?Turn, ?*Seen, Detail, Allocator, Args => {},
@@ -916,17 +897,17 @@ fn validateExecuteParams(comptime Fn: type, comptime Args: type, comptime backgr
 }
 
 fn Builtin(comptime module: type) type {
-    const background: Tool.Background = if (@hasField(@TypeOf(module.definition), "background"))
+    const background: bool = if (@hasField(@TypeOf(module.definition), "background"))
         module.definition.background
     else
-        .allowed;
+        true;
     comptime validateExecuteParams(@TypeOf(module.definition.execute), module.definition.Args, background);
     return struct {
         const tool: Tool = .{
             .name = module.definition.name,
             .description = module.definition.description,
             .parameters_json = schema.schemaJson(module.definition.Args),
-            .background_parameters_json = if (background != .never)
+            .background_parameters_json = if (background)
                 schema.schemaJsonWithBackground(module.definition.Args)
             else
                 null,
@@ -967,10 +948,10 @@ fn Builtin(comptime module: type) type {
             args_json: []const u8,
         ) Allocator.Error!?RenderedCall {
             var render_ctx = ctx;
-            if (tool.background == .allowed and std.mem.find(u8, args_json, "\"background\"") != null) {
+            if (tool.background and std.mem.find(u8, args_json, "\"background\"") != null) {
                 if (try tool.hasBackgroundFlag(arena)) {
                     if (schema.stripBackground(arena, args_json)) |stripped| {
-                        render_ctx.background = stripped.background;
+                        render_ctx.background = stripped.background orelse false;
                     } else |_| {}
                 }
             }
@@ -1568,7 +1549,7 @@ test "builtin comptime background schemas match schema.withBackground" {
 
     for (builtin) |tool| {
         const def = try tool.definition(arena);
-        if (tool.background == .allowed) {
+        if (tool.background) {
             const expected = try schema.withBackground(arena, tool.parameters_json);
             try testing.expectEqualStrings(expected, def.parameters_json);
         } else {
@@ -2270,7 +2251,7 @@ test "Builtin projects Env, Detail, Seen, Runtime, and Turn capabilities" {
         pub const definition = .{
             .name = "fg_only",
             .description = "Requires foreground Turn.",
-            .background = .never,
+            .background = false,
             .Args = EmptyArgs,
             .execute = execute,
         };
@@ -2345,7 +2326,7 @@ test "Builtin rejects missing required Runtime and permits optional capabilities
         pub const definition = .{
             .name = "opt_caps",
             .description = "Accepts optional Runtime and Turn.",
-            .background = .allowed,
+            .background = true,
             .Args = EmptyArgs,
             .execute = execute,
         };

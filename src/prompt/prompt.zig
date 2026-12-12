@@ -111,7 +111,7 @@ pub fn withTools(
     var namespaces: std.array_hash_map.String([]const u8) = .empty;
     var has_background = false;
     for (offered.keys(), offered.values()) |name, tool| {
-        if (tool.background == .allowed) has_background = true;
+        if (tool.background) has_background = true;
         var lines: std.ArrayList([]const u8) = .empty;
         for (tool.prompt) |line| {
             const item = std.mem.trim(u8, line, " \n");
@@ -648,7 +648,7 @@ test "withTools gates background guidance on offered tools and job availability"
         .description = "",
         .parameters_json = "{}",
         .prompt = &.{"Slow."},
-        .background = .allowed,
+        .background = true,
     });
     const rendered_no_job = try render(arena, try withTools(arena, &.{}, bg_no_job));
     try testing.expect(std.mem.find(u8, rendered_no_job, "background=true") != null);

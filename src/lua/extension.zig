@@ -2474,6 +2474,19 @@ fn boolField(state: State, index: c_int, comptime who: []const u8, comptime key:
     return c.lua_toboolean(state, -1) != 0;
 }
 
+/// The first problem with the `background` and `visibility` properties of
+/// `parameters_json`, or null.
+fn parameterProblem(arena: Allocator, parameters_json: []const u8, background: bool) Allocator.Error!?[]const u8 {
+    if (try tools.schema.visibilityProblem(arena, parameters_json)) |problem| return problem;
+    if (try tools.schema.declaresBackground(arena, parameters_json)) {
+        if (!background) return "a tool with background = false cannot declare a background parameter";
+        if (!try tools.schema.declaresBackgroundFlag(arena, parameters_json)) {
+            return "the background parameter must be a boolean";
+        }
+    }
+    return null;
+}
+
 /// A reference to the function in the field `key` of the table at `index`,
 /// or null for nil when the field is not required.
 fn functionField(
@@ -2557,9 +2570,11 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         break :guidelines Host.readList(state, arena, c.lua_gettop(state), kind) orelse
             lua.raise(state, who ++ ": prompt must be a list of strings or a function", .{});
     };
+    var parameters_given = false;
     const parameters = parameters: {
         const kind = c.lua_getfield(state, 1, "parameters");
         defer c.lua_settop(state, -2);
+        parameters_given = kind != c.LUA_TNIL;
         if (kind == c.LUA_TNIL) {
             break :parameters if (base) |b| b.parameters_json else "{\"type\":\"object\",\"properties\":{}}";
         }
@@ -2608,15 +2623,13 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
             .{who},
         );
     };
-    const background: tools.Tool.Background = blk: {
-        const raw = stringField(state, arena, 1, who, "background", false) orelse
-            break :blk if (base) |b| b.background else .allowed;
-        break :blk std.meta.stringToEnum(tools.Tool.Background, raw) orelse lua.raise(
-            state,
-            "{s}: background must be one of always, allowed, never",
-            .{who},
-        );
-    };
+    const background_field = boolField(state, 1, who, "background");
+    const background = background_field orelse if (base) |b| b.background else true;
+    if (base == null or parameters_given or background_field != null) {
+        if (parameterProblem(arena, parameters, background) catch outOfMemory(state)) |problem| {
+            lua.raise(state, "{s}: {s}", .{ who, problem });
+        }
+    }
     const kept = arena.create(LuaTool) catch outOfMemory(state);
     const render_progress = functionField(state, 1, who, "renderprogress", false);
     kept.* = .{
@@ -10334,8 +10347,7 @@ test "example extensions load and run their tools and hooks" {
     // A tool with no arguments.
     try testing.expect(std.mem.find(u8, t.call("now", "{}").text, "T") != null);
 
-    // A tool that declares background = "always".
-    try testing.expectEqual(tools.Tool.Background.always, made.find("build").?.background);
+    try testing.expect(try tools.schema.backgroundDefault(arena, made.find("build").?.parameters_json));
 
     // An extension action that launches the web UI.
     var saw_web = false;
@@ -10428,7 +10440,7 @@ test "example extensions load and run their tools and hooks" {
     try testing.expectStringStartsWith(t.lastNotice(), "the run took ");
 }
 
-test "Lua tools declare background mode, run in background as coroutines, and read ctx.jobs" {
+test "Lua tools declare a background flag, run in background as coroutines, and read ctx.jobs" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -10439,10 +10451,16 @@ test "Lua tools declare background mode, run in background as coroutines, and re
         _ = try t.dir.write("hello.txt", "world");
         try t.loadClean(
             \\jig.tool { name = "default_bg", execute = function() return "ok" end }
-            \\jig.tool { name = "never_bg", background = "never", execute = function() return "fg" end }
+            \\jig.tool { name = "never_bg", background = false, execute = function() return "fg" end }
             \\jig.tool {
             \\  name = "always_bg",
-            \\  background = "always",
+            \\  parameters = {
+            \\    type = "object",
+            \\    properties = {
+            \\      path = { type = "string" },
+            \\      background = { type = "boolean", default = true, visibility = "lua" },
+            \\    },
+            \\  },
             \\  execute = function(ctx, args)
             \\    local _, err, text = ctx.tools.read.execute({ path = args.path })
             \\    if err then return nil, err end
@@ -10451,23 +10469,47 @@ test "Lua tools declare background mode, run in background as coroutines, and re
             \\}
             \\jig.tool {
             \\  name = "inspect_jobs",
-            \\  background = "never",
+            \\  background = false,
             \\  execute = function(ctx, args)
             \\    local listed = ctx.jobs.list()
             \\    local one = args.id and ctx.jobs.get(args.id) or nil
             \\    return jig.json.encode({ count = #listed, one = one })
             \\  end,
             \\}
-            \\assert(jig.tools.default_bg.background == "allowed")
-            \\assert(jig.tools.never_bg.background == "never")
-            \\assert(jig.tools.always_bg.background == "always")
-            \\assert(jig.tools.write.background == "never")
+            \\assert(jig.tools.default_bg.background == true)
+            \\assert(jig.tools.never_bg.background == false)
+            \\assert(jig.tools.always_bg.parameters.properties.background.visibility == "lua")
+            \\assert(jig.tools.write.background == false)
         );
-        try t.load("jig.tool { name = 'bad_bg', background = 'sometimes', execute = function() return '' end }");
-        try testing.expectEqualStrings(
-            "init.lua:1: jig.tool: background must be one of always, allowed, never",
-            t.lastNotice(),
-        );
+        const rejected = [_]struct { []const u8, []const u8 }{
+            .{
+                "background = 'sometimes'",
+                "jig.tool: background must be a boolean",
+            },
+            .{
+                "parameters = { type = 'object', properties = { x = { type = 'string', visibility = 'model' } } }",
+                "jig.tool: the visibility of x must be both or lua",
+            },
+            .{
+                "parameters = { type = 'object', properties = { background = { type = 'string' } } }",
+                "jig.tool: the background parameter must be a boolean",
+            },
+            .{
+                "background = false, " ++
+                    "parameters = { type = 'object', properties = { background = { type = 'boolean' } } }",
+                "jig.tool: a tool with background = false cannot declare a background parameter",
+            },
+        };
+        for (rejected) |case| {
+            try t.load(try t.dir.arena().print(
+                "jig.tool {{ name = 'bad_bg', {s}, execute = function() return '' end }}",
+                .{case[0]},
+            ));
+            try testing.expectEqualStrings(
+                try t.dir.arena().print("init.lua:1: {s}", .{case[1]}),
+                t.lastNotice(),
+            );
+        }
 
         const made = t.builder.registry();
         var jobs: tools.Jobs = .init(testing.allocator, io);
@@ -10629,7 +10671,7 @@ test "Lua tool prompt function builds guidelines from ctx.tools and falls back o
             \\  prompt = function(ctx)
             \\    local lines = { "Base line." }
             \\    if ctx.tools.lua and ctx.tools.lua.visibility == "direct" then
-            \\      table.insert(lines, "Lua is enabled (" .. ctx.tools.lua.background .. ").")
+            \\      table.insert(lines, "Lua is enabled (background " .. tostring(ctx.tools.lua.background) .. ").")
             \\    end
             \\    return lines
             \\  end,
@@ -10658,12 +10700,12 @@ test "Lua tool prompt function builds guidelines from ctx.tools and falls back o
             .description = "Run lua.",
             .parameters_json = "{}",
             .visibility = .direct,
-            .background = .allowed,
+            .background = true,
         });
         const lines_with = try dyn.prompt_for.?(dyn, arena, dyn.prompt, with_lua);
         try testing.expectEqual(@as(usize, 2), lines_with.len);
         try testing.expectEqualStrings("Base line.", lines_with[0]);
-        try testing.expectEqualStrings("Lua is enabled (allowed).", lines_with[1]);
+        try testing.expectEqualStrings("Lua is enabled (background true).", lines_with[1]);
 
         var without_lua: tools.Set = .empty;
         try without_lua.put(arena, "dyn_prompt", try dyn.definition(arena));
@@ -10907,7 +10949,7 @@ test "jig.tool extends inherits all omitted fields, supports derived names, and 
             .prompt = &.{"Service rule."},
             .annotations = .{ .read_only = true, .idempotent = true, .title = "Run" },
             .visibility = .lua,
-            .background = .never,
+            .background = false,
             .namespace_description = "Service summary.",
             .execute = struct {
                 fn run(_: *const tools.Tool, _: tools.Context, a: Allocator, args: []const u8) tools.Result {
@@ -10982,7 +11024,7 @@ test "jig.tool extends inherits all omitted fields, supports derived names, and 
         const svc = made.find("svc__run").?;
         try testing.expectEqualStrings("Run in service.", svc.description);
         try testing.expectEqual(tools.Visibility.lua, svc.visibility);
-        try testing.expectEqual(tools.Tool.Background.never, svc.background);
+        try testing.expect(!svc.background);
         try testing.expectEqualStrings("Service summary.", svc.namespace_description.?);
         try testing.expectEqual(@as(?bool, true), svc.annotations.read_only);
         try testing.expectEqual(@as(?bool, true), svc.annotations.idempotent);
@@ -11008,7 +11050,11 @@ test "jig.tool extends inherits all omitted fields, supports derived names, and 
         const ext_agent = made.find("agent__spawn").?;
         try testing.expectEqualStrings("Custom agent.", ext_agent.description);
         try testing.expect(ext_agent.concurrent);
-        try testing.expectEqual(tools.Tool.Background.always, ext_agent.background);
+        try testing.expect(ext_agent.background);
+        try testing.expect(try tools.schema.backgroundDefault(arena, ext_agent.parameters_json));
+        const ext_agent_model = try ext_agent.definition(arena);
+        try testing.expect(std.mem.find(u8, ext_agent_model.parameters_json, "background") == null);
+        try testing.expect(std.mem.find(u8, ext_agent_model.lua_parameters_json, "\"default\":true") != null);
         try testing.expect(ext_agent.prompt_for != null);
         var offered: tools.Set = .empty;
         try offered.put(arena, "agent__spawn", try ext_agent.definition(arena));

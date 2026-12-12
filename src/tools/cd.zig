@@ -13,7 +13,7 @@ pub const definition = .{
         "Use cd to work in another directory, such as another workspace of the project, for more than one call.",
     },
     .visibility = .direct,
-    .background = .never,
+    .background = false,
     .Args = Args,
     .execute = execute,
 };

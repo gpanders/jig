@@ -16,7 +16,7 @@ pub const definition = .{
         "Give old enough lines that it occurs once.",
         "Put all the changes to one file in one call.",
     },
-    .background = .never,
+    .background = false,
     .Args = Args,
     .execute = execute,
 };

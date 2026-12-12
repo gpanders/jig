@@ -61,17 +61,22 @@ pub const Agents = struct {
     }
 };
 
+/// Lua calls run as jobs unless they pass `background = false`. The
+/// property is left out of the model's schema, so its calls always run as jobs.
+const lua_background = "{\"type\":\"boolean\",\"default\":true,\"visibility\":\"lua\",\"description\":\"" ++
+    schema.background_description ++ " Pass false to wait for the result.\"}";
+
 /// The `agent__spawn` tool, which starts child agents through `ctx.runtime`.
 pub const spawn_tool: tools.Tool = .{
     .name = tool_name,
     .description = description,
     .namespace_description = namespace_description,
-    .parameters_json = schema.schemaJson(Args),
+    .parameters_json = schema.withPropertyJson(schema.schemaJson(Args), "background", lua_background),
     .result_json = schema.schemaJson(SpawnResult),
     .prompt = guidelines,
     .prompt_for = promptFor,
     .concurrent = true,
-    .background = .always,
+    .background = true,
     .execute = execute,
     .@"continue" = waitStep,
     .render_call = render,
@@ -82,10 +87,10 @@ pub const message_tool: tools.Tool = .{
     .name = message_tool_name,
     .description = message_description,
     .namespace_description = namespace_description,
-    .parameters_json = schema.schemaJson(MessageSchema),
+    .parameters_json = schema.withPropertyJson(schema.schemaJson(MessageSchema), "background", lua_background),
     .result_json = schema.schemaJson(MessageResult),
     .concurrent = true,
-    .background = .always,
+    .background = true,
     .execute = executeMessage,
     .@"continue" = waitStep,
     .render_call = renderMessage,
@@ -98,7 +103,7 @@ pub const interrupt_tool: tools.Tool = .{
     .namespace_description = namespace_description,
     .parameters_json = schema.schemaJson(InterruptArgs),
     .concurrent = true,
-    .background = .never,
+    .background = false,
     .execute = executeInterrupt,
 };
 
@@ -204,12 +209,13 @@ const guidelines: []const []const u8 = &.{
 };
 
 pub const lua_guideline =
-    "For multi-agent loops (such as implement, review, fix), call `jig.tools.agent__spawn` from a `lua` script " ++
-    "(use `background = true` and `timeout = 0` for long runs). It waits for the child agent, returns " ++
-    "`result.number`, and returns the agent's last reply as its third return value `text`. " ++
-    "`jig.tools.agent__message{ to = result.number, text = ... }` then runs the child agent again and returns " ++
-    "its next reply the same way. Pass `background = true` to either call to get `result.job` and wait on it " ++
-    "later with `jig.tools.job__wait`.";
+    "For multi-agent loops (such as implement, review, fix), call `jig.tools.agent__spawn` with " ++
+    "`background = false` from a `lua` script (run the `lua` call with `background = true` and `timeout = 0` " ++
+    "for long loops). It waits for the child agent, returns `result.number`, and returns the agent's last " ++
+    "reply as its third return value `text`. `jig.tools.agent__message{ to = result.number, text = ..., " ++
+    "background = false }` then runs the child agent again and returns its next reply the same way. " ++
+    "Without `background = false`, either call returns `result.job` at once. Wait on it later with " ++
+    "`jig.tools.job__wait`.";
 
 pub const message_tool_name = "agent__message";
 

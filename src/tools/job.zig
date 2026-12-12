@@ -29,7 +29,7 @@ pub const status_tool = struct {
     pub const definition = .{
         .name = "job__status",
         .description = "Show the status of a job, or list every job when id is omitted.",
-        .background = .never,
+        .background = false,
         .namespace_description = namespace_description,
         .Args = Args,
         .execute = execute,
@@ -91,7 +91,7 @@ pub const output_tool = struct {
     pub const definition = .{
         .name = "job__output",
         .description = "Read a job's new output since the last read, and its result once it ended.",
-        .background = .never,
+        .background = false,
         .namespace_description = namespace_description,
         .Args = Args,
         .execute = execute,
@@ -129,7 +129,7 @@ pub const wait_tool = struct {
     pub const definition = .{
         .name = "job__wait",
         .description = "Wait until a job ends or the timeout passes, then read it as job__output does.",
-        .background = .never,
+        .background = false,
         .namespace_description = namespace_description,
         .Args = Args,
         .execute = execute,
@@ -184,7 +184,7 @@ pub const stop_tool = struct {
     pub const definition = .{
         .name = "job__stop",
         .description = "Stop a running job.",
-        .background = .never,
+        .background = false,
         .namespace_description = namespace_description,
         .Args = Args,
         .execute = execute,
@@ -1651,7 +1651,6 @@ const DetachState = struct {
         try snapshotCall(&self.call, ctx, args_json);
         errdefer self.call.ctx.release();
         self.call.ctx.call.background = false;
-        self.call.ctx.call.background_mode = ctx.call.background_mode;
         self.call.ctx.call.abort = &self.abort;
         self.call.ctx.call.stopped = &self.stopped;
         self.call.ctx.call.restart = &self.call.restart_point;
@@ -2657,7 +2656,7 @@ test "a job line cuts a long command between characters" {
     try std.testing.expectEqualStrings("job 1 (`" ++ xs ++ "\u{2026}`) ended with exit code 0 after 1.0s", line);
 }
 
-test "allowed, always, and never background modes control schema and execution" {
+test "the background flag and its default decide whether a call runs as a job" {
     const testing = std.testing;
     const Registry = @import("registry.zig").Registry;
     const Stub = struct {
@@ -2688,15 +2687,14 @@ test "allowed, always, and never background modes control schema and execution" 
     });
     try builder.register(.{
         .name = "always_bg",
-        .description = "Always background.",
-        .parameters_json = "{\"type\":\"object\"}",
-        .background = .always,
+        .description = "Background by default.",
+        .parameters_json = "{\"type\":\"object\",\"properties\":" ++
+            "{\"background\":{\"type\":\"boolean\",\"default\":true,\"visibility\":\"lua\"}}}",
         .ctx = &stub,
         .execute = Stub.run,
     });
     const reg = builder.registry();
 
-    // Schema check: allowed gets background; never and always do not.
     const defs = try reg.definitions(arena);
     const without = [_][]const u8{
         "write",
@@ -2778,16 +2776,23 @@ test "allowed, always, and never background modes control schema and execution" 
     try testing.expectEqual(tools.content.Role.muted, empty_list.summary[0].style.role);
     try testing.expectEqualStrings("no background jobs", empty_list.body[0].bundle.plain().?);
 
-    // background = .always starts a job without needing background = true.
     const auto_bg = reg.call(ctx, arena, "always_bg", "{}");
     try testing.expect(!auto_bg.is_error);
     try testing.expect(std.mem.find(u8, auto_bg.text, "job 2") != null);
     const auto_wait = reg.call(ctx, arena, "job__wait", "{\"id\":2,\"timeout\":5}");
     try testing.expect(!auto_wait.is_error);
     try testing.expect(std.mem.find(u8, auto_wait.text, "args={}") != null);
+
+    const auto_fg = reg.call(ctx, arena, "always_bg", "{\"background\":false}");
+    try testing.expect(!auto_fg.is_error);
+    try testing.expectEqualStrings("args={}", auto_fg.text);
+
+    const refused = reg.call(ctx, arena, "write", "{\"path\":\"x\",\"content\":\"\",\"background\":true}");
+    try testing.expect(refused.is_error);
+    try testing.expectEqualStrings("write cannot run in the background", refused.text);
 }
 
-test "tools that define their own background parameter keep it untouched" {
+test "a tool with background = false keeps its own background parameter" {
     const testing = std.testing;
     const Registry = @import("registry.zig").Registry;
     const Echo = struct {
@@ -2805,6 +2810,7 @@ test "tools that define their own background parameter keep it untouched" {
         .description = "Draws an image.",
         .parameters_json = "{\"type\":\"object\",\"properties\":" ++
             "{\"background\":{\"type\":\"string\",\"description\":\"fill\"}}}",
+        .background = false,
         .execute = Echo.run,
     });
     try builder.register(.{
@@ -2812,13 +2818,7 @@ test "tools that define their own background parameter keep it untouched" {
         .description = "Removes background.",
         .parameters_json = "{\"type\":\"object\",\"properties\":" ++
             "{\"background\":{\"type\":\"boolean\",\"description\":\"keep\"}}}",
-        .execute = Echo.run,
-    });
-    try builder.register(.{
-        .name = "always_with_bg",
-        .description = "Always runs in background with own background arg.",
-        .parameters_json = "{\"type\":\"object\",\"properties\":{\"background\":{\"type\":\"string\"}}}",
-        .background = .always,
+        .background = false,
         .execute = Echo.run,
     });
     const reg = builder.registry();
@@ -2862,14 +2862,6 @@ test "tools that define their own background parameter keep it untouched" {
         "no background jobs",
         reg.call(ctx, arena, "job__status", "{}").text,
     );
-
-    // .always tool with its own background parameter still runs as a job and keeps its argument.
-    const always_res = reg.call(ctx, arena, "always_with_bg", "{\"background\":\"red\"}");
-    try testing.expect(!always_res.is_error);
-    try testing.expect(std.mem.find(u8, always_res.text, "job 1") != null);
-    const waited = reg.call(ctx, arena, "job__wait", "{\"id\":1,\"timeout\":5}");
-    try testing.expect(!waited.is_error);
-    try testing.expect(std.mem.find(u8, waited.text, "args={\"background\":\"red\"}") != null);
 }
 
 test "a wait on a running job times out and job__stop ends it" {
@@ -4204,8 +4196,8 @@ test "a background call runs the first step in the caller and continues as a job
     try builder.register(.{
         .name = "later",
         .description = "Continues later.",
-        .parameters_json = "{}",
-        .background = .always,
+        .parameters_json = "{\"type\":\"object\",\"properties\":" ++
+            "{\"background\":{\"type\":\"boolean\",\"default\":true}}}",
         .execute = Later.execute,
         .@"continue" = Later.step,
     });
@@ -4307,8 +4299,8 @@ test "continueInBackground runs final execute when jobs are full and rejects con
     try builder.register(.{
         .name = "flexible",
         .description = "Optionally continues in background.",
-        .parameters_json = "{}",
-        .background = .always,
+        .parameters_json = "{\"type\":\"object\",\"properties\":" ++
+            "{\"background\":{\"type\":\"boolean\",\"default\":true}}}",
         .ctx = &state,
         .execute = Flexible.execute,
         .@"continue" = Flexible.step,

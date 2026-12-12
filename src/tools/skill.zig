@@ -16,7 +16,7 @@ pub const definition = .{
         "Load a skill with the skill tool when a task matches its description in the skills section.",
     },
     .visibility = .direct,
-    .background = .never,
+    .background = false,
     .annotations = tools.Annotations{ .read_only = true },
     .Args = Args,
     .execute = execute,

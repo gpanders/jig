@@ -22,12 +22,12 @@ jig.tool {
 | `name` | Yes (unless `extends` is set) | Tool name. Defaults to `extends` when omitted. Reusing an existing name replaces that tool. |
 | `description` | No | Description shown to the model. Default: `""`. |
 | `prompt` | No | List of Markdown lines added as bullets to the system prompt whenever the request offers the tool, or `function(ctx)` returning that list (or `nil`). `ctx.tools` maps each offered tool name on that turn to `{ description, visibility, background }`. |
-| `parameters` | No | JSON Schema object for tool arguments. Default: empty object schema. |
+| `parameters` | No | JSON Schema object for tool arguments. Default: empty object schema. A property can set `visibility`. See [Background calls](#background-calls). |
 | `result` | No | JSON Schema for `execute`'s result, emitted in the tool's Lua stubs. |
 | `actions` | No | List of `{ name, label }` tables exposed while the tool runs. |
 | `read_only` | No | Whether the tool does not modify state. Consecutive read-only calls in one reply run concurrently unless the tool declares `actions`. Default: `false`. |
 | `visibility` | No | Where the tool is offered: `"both"` (default), `"direct"` (model only, unavailable in `lua`), `"lua"` (`lua` only), or `"deferred"` (hidden until discovered). |
-| `background` | No | How the tool runs in the background: `"allowed"` (default, adds a `background` boolean parameter), `"always"` (every call runs as a job and returns its number at once), or `"never"` (always foreground, no `background` parameter). |
+| `background` | No | Whether calls can run as background jobs. `true` (default) adds a `background` boolean parameter. `false` runs every call in the foreground and adds no parameter. See [Background calls](#background-calls). |
 | `execute` | Yes (unless `extends` is set) | Function `execute(ctx, args)` that runs the tool. |
 | `continue` | No | Function `continue(ctx, state)` that runs the next step of a call. See [Continue a call in steps](#continue-a-call-in-steps). |
 | `rendercall` | No | Function `rendercall(ctx, args)` that formats the call in the UI. |
@@ -74,6 +74,42 @@ end,
 
 Because a Lua `renderresult` also runs when `execute` returns `nil, err`, check the type of `result.result` before indexing it.
 
+## Background calls
+
+A tool with `background = true` takes a boolean `background` argument. A call with `background = true` runs as a job and returns its job number at once. Jig adds the parameter to the tool's schema with a default of `false`.
+
+To change the default or the description, declare a `background` parameter of type `boolean` in `parameters`. Jig uses it in place of the added parameter. Jig applies its `default` to a call that leaves out `background`. Jig applies no other defaults. This tool runs as a job unless the caller passes `background = false`:
+
+```lua
+jig.tool {
+  name = "build",
+  parameters = {
+    type = "object",
+    properties = {
+      background = { type = "boolean", default = true },
+    },
+  },
+  execute = function(ctx, args) return run_build() end,
+}
+```
+
+The same rule applies to calls from the model, from `lua` scripts, and from `ctx.tools`.
+
+A parameter can set `visibility`:
+
+- `"both"` (default): the parameter is in the schema sent to the model and in Lua.
+- `"lua"`: the parameter is left out of the schema sent to the model. Lua stubs and `jig.tools.<name>.parameters` show it.
+
+`agent__spawn` and `agent__message` declare `background = { type = "boolean", default = true, visibility = "lua" }`. A call from the model always runs as a job. A call from Lua can pass `background = false` to wait for the result.
+
+`jig.tool` raises an error when:
+
+- a parameter's `visibility` is not `"both"` or `"lua"`.
+- the `background` parameter is not a boolean.
+- a tool with `background = false` declares a `background` parameter.
+
+An MCP tool whose schema declares its own `background` parameter keeps it unchanged. Its calls run in the foreground.
+
 ## Continue a call in steps
 
 A tool call can run in steps. `execute` is the first step. A step can return `ctx.continue(state)` instead of a result. The tool's `continue(ctx, state)` then runs the next step with `state`. It returns the same values as `execute`, so it can return `ctx.continue` again.
@@ -83,7 +119,12 @@ When Jig restarts while a background call runs a continue step, the new core run
 ```lua
 jig.tool {
   name = "deploy",
-  background = "always",
+  parameters = {
+    type = "object",
+    properties = {
+      background = { type = "boolean", default = true },
+    },
+  },
   execute = function(ctx, args)
     local id = start_deploy(args)
     return ctx.continue { deploy = id }
@@ -181,8 +222,8 @@ Jig registers fifteen built-in tools before `init.lua` runs:
 | `cd` | Change the agent's working directory. Later tools, commands, and child agents start there. A resumed session starts in the root agent's last directory. | — | `cwd`. |
 | `display` | Display a file or inline content (images, SVG, HTML, Markdown, or text up to 5 MiB) directly to the user inline or on a named persistent `surface`, without sending the content back to the model. Use `jig.ui.surfaces` in `lua` for interactive surfaces with live `data`, allowlisted `actions`, ephemeral updates, or removal. | — | `mime`, `bytes`, and optional `surface`, `title`. |
 | `skill` | Load a skill's instructions by name from the active skill directories (up to 256 KiB). Returns the skill's base directory and full `SKILL.md` content. | — | `name`, `path`, `directory`, `content`. |
-| `lua` | Run a Lua 5.5 script in a fresh sandboxed VM without `io`, `os`, `require`, or `debug`. Scripts call agent tools via `jig.tools.<name>(args)` (synchronously by default, or pass `background = true` to detach a background job), run concurrent branches with `jig.parallel(f1, f2, ...)`, report live one-line progress with `jig.progress(text)`, send events or messages to agents without exiting via `jig.send(opts)`, manage surfaces with `jig.ui.surfaces` (`set`, `get`, `list`), open interactive prompts with `jig.ui.dialog`, use `jig.json`, `jig.time`, `jig.crypto`, `jig.platform`, session-scoped `jig.store`, `jig.vars`, stateless `jig.models.text`/`list`, `jig.catalog` (`search`, `describe`, `list`), and read-only introspection (`jig.agent`, `jig.agents`, `jig.jobs`, `jig.history`, `jig.usage`, `jig.limits`). `print` streams live while the script runs, and only printed text and non-nil return values go to the model. | — | None. |
-| `agent__spawn` | Start a child agent with a fresh conversation and return at once. The task comes to the child agent as a message from the caller. The call continues in the background as a job that waits for the child agent. The job ends with the child agent's last reply, which comes back as an event. The `job__*` tools can inspect, wait on, read, or stop the job. The result text is `started agent N` and a line that names the job. Called from Lua without `background = true`, the call waits for the child agent and returns its last reply. | — | `agent`, `number`, `job`. |
+| `lua` | Run a Lua 5.5 script in a fresh sandboxed VM without `io`, `os`, `require`, or `debug`. Scripts call agent tools via `jig.tools.<name>(args)` (a call runs as a job when its `background` argument is true, or when the call leaves it out and the parameter's default is true), run concurrent branches with `jig.parallel(f1, f2, ...)`, report live one-line progress with `jig.progress(text)`, send events or messages to agents without exiting via `jig.send(opts)`, manage surfaces with `jig.ui.surfaces` (`set`, `get`, `list`), open interactive prompts with `jig.ui.dialog`, use `jig.json`, `jig.time`, `jig.crypto`, `jig.platform`, session-scoped `jig.store`, `jig.vars`, stateless `jig.models.text`/`list`, `jig.catalog` (`search`, `describe`, `list`), and read-only introspection (`jig.agent`, `jig.agents`, `jig.jobs`, `jig.history`, `jig.usage`, `jig.limits`). `print` streams live while the script runs, and only printed text and non-nil return values go to the model. | — | None. |
+| `agent__spawn` | Start a child agent with a fresh conversation and return at once. The task comes to the child agent as a message from the caller. The call continues in the background as a job that waits for the child agent. The job ends with the child agent's last reply, which comes back as an event. The `job__*` tools can inspect, wait on, read, or stop the job. The result text is `started agent N` and a line that names the job. Called from Lua with `background = false`, the call waits for the child agent and returns its last reply. | — | `agent`, `number`, `job`. |
 | `agent__message` | Send `text` to other agents in the tree. `to` is an agent number (the root is 0) or a list of up to 64 numbers. The recipient gets the message as a prompt from the sender. A running agent gets it before its next request. A quiescent agent starts a run with its history. With `interrupt = true`, the message ends the current turn of each running recipient. The sender may interrupt only agents below it. A message to an agent below the sender continues in the background as a job of the sender. The job ends with the recipients' last replies when they become quiescent. A message to a busy recipient that a job of the sender already waits for joins that job. The result has one line for each recipient: `sent to agent N; job J waits for it`, `sent to agent N`, or the reason the message did not go to agent N. A line names the new job when there is one. The call fails only when no recipient got the message. | — | `recipients` (list of `{ number, agent?, job?, sent, error? }`), and optional `job` when a new job waits for recipients. |
 | `agent__interrupt` | End the current run of the calling agent or an agent below it. `agent` is the agent's number. Its jobs and the agents it started keep running. The result holds the prompts that were in its queue. For an agent with no run, the result is `agent N has no run`. | — | None. |
 

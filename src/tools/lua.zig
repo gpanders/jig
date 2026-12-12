@@ -165,7 +165,8 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "returns are kept. Stdlib: `string`, `table`, `math`, `utf8`, `coroutine`, `print`, " ++
             "text-only `load`, `jig` (no `io`, `os`, `require`, `debug`).\n" ++
             "Tools: `local result, err, text = jig.tools.<name>(args)`. `result` holds the tool's fields, or its " ++
-            "text when it has none. `text` is the text formatted for the model. `background = true` detaches. " ++
+            "text when it has none. `text` is the text formatted for the model. " ++
+            "`background = true` runs a call as a job. " ++
             "`jig.parallel` runs up to 16 non-lockstep nestable branches (`jig.tools.*`, `jig.time.sleep`, " ++
             "`jig.models.text`).\n" ++
             "Built-ins: `jig.json` (`encode`, `decode`, `array`, `null`), `jig.time` (`now`, `monotonic`, " ++
@@ -282,9 +283,8 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
 
 const max_doc_summary_bytes = 240;
 
-fn luaParametersJson(arena: Allocator, def: tools.Definition) Allocator.Error![]const u8 {
-    if (def.background == .always) return schema.withBackground(arena, def.parameters_json);
-    return def.parameters_json;
+fn luaParametersJson(def: tools.Definition) []const u8 {
+    return if (def.lua_parameters_json.len > 0) def.lua_parameters_json else def.parameters_json;
 }
 
 /// Tracks shared long result types and their emitted aliases.
@@ -326,7 +326,7 @@ fn appendToolSignature(
         const full = try formatResultType(arena, def.result_json);
         break :blk try resultTypeName(arena, name, full, out, result_types);
     };
-    const params_json = try luaParametersJson(arena, def);
+    const params_json = luaParametersJson(def);
     const param_info = rootParamType(arena, params_json) catch ParamInfo{
         .type_text = "table",
         .optional = true,
@@ -2175,7 +2175,7 @@ const Runner = struct {
         const scratch_alloc = self.scratch.allocator();
 
         const def = tool.definition(scratch_alloc) catch return lua.outOfMemory(state);
-        const params_json = luaParametersJson(scratch_alloc, def) catch return lua.outOfMemory(state);
+        const params_json = luaParametersJson(def);
         var sig_buf: std.ArrayList(u8) = .empty;
         appendToolSignature(scratch_alloc, tool.name, def, &sig_buf, null) catch return lua.outOfMemory(state);
         const sig = std.mem.trimEnd(u8, sig_buf.items, "\n");
@@ -2405,7 +2405,6 @@ fn executeNestedCall(
     child_ctx.call.output = null;
     child_ctx.call.progress = null;
     child_ctx.call.background = false;
-    child_ctx.call.background_mode = .explicit;
     child_ctx.call.job = null;
     child_ctx.runtime = child_ctx.runtime.?.withTools(.{
         .registry = available.registry,
@@ -4646,7 +4645,7 @@ test "lua tool exposes jig.json encode, decode, array, and null within the VM me
     try testing.expectEqualStrings("false", big.text);
 }
 
-test "lua tool runs .always background tools synchronously by default and detaches on explicit background=true" {
+test "a lua script call of a tool whose background defaults to true runs as a job unless it passes false" {
     var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
@@ -4679,9 +4678,9 @@ test "lua tool runs .always background tools synchronously by default and detach
     var builder: Registry.Builder = try .init(dir.arena());
     try builder.register(.{
         .name = "always_bg",
-        .description = "Always runs in background directly.",
-        .parameters_json = "{\"type\":\"object\",\"properties\":{\"msg\":{\"type\":\"string\"}}}",
-        .background = .always,
+        .description = "Runs in the background by default.",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"msg\":{\"type\":\"string\"}," ++
+            "\"background\":{\"type\":\"boolean\",\"default\":true,\"visibility\":\"lua\"}}}",
         .ctx = &probe,
         .execute = Probe.exec,
     });
@@ -4694,13 +4693,11 @@ test "lua tool runs .always background tools synchronously by default and detach
     ctx.runtime = .{ .tools = .{ .registry = &registry }, .direct_jobs = &jobs };
     ctx.call.output = .{ .ctx = &probe, .send = Sink.send };
 
-    // Default call inside lua runs synchronously, even for .background = .always tools,
-    // and does not leak nested ctx.show into the parent lua output stream.
     const sync_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
         \\local info = jig.catalog.describe("always_bg")
-        \\assert(info.parameters.properties.background ~= nil, "always tool should accept background in lua")
-        \\local text, err = jig.tools.always_bg({ msg = "hi" })
+        \\assert(info.parameters.properties.background.default == true)
+        \\local text, err = jig.tools.always_bg({ msg = "hi", background = false })
         \\assert(err == nil, tostring(err))
         \\return text
         ,
@@ -4714,10 +4711,9 @@ test "lua tool runs .always background tools synchronously by default and detach
     try testing.expect(!Sink.saw);
     try testing.expectEqual(@as(usize, 0), jobs.running());
 
-    // Explicit background=true detaches into Jobs and strips the background key from args.
     const bg_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
-        \\local started, err = jig.tools.always_bg({ msg = "later", background = true })
+        \\local started, err = jig.tools.always_bg({ msg = "later" })
         \\assert(err == nil, tostring(err))
         \\assert(started.job == 1, "expected job id")
         \\local _, werr, waited = jig.tools.job__wait({ id = started.job })

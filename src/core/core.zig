@@ -9653,7 +9653,7 @@ test "pending restart waits for a non-yieldable startCall tool before yielding a
             .name = "busy_mcp",
             .description = "Non-yieldable background tool",
             .parameters_json = "{}",
-            .background = .allowed,
+            .background = true,
             .execute = BusyTool.execute,
             .ctx = &busy,
         };
@@ -15563,7 +15563,7 @@ test "an agent call sends the task as a message from the caller, and the child a
     }
 }
 
-test "a lua script runs agent__spawn and agent__message in the foreground and gets each reply" {
+test "a lua script with background = false runs agent__spawn and agent__message in the foreground" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -15585,10 +15585,14 @@ test "a lua script runs agent__spawn and agent__message in the foreground and ge
         options.session_dir = sessions_dir;
 
         const lua_script =
-            \\local info1, err1, reply1 = jig.tools.agent__spawn({ title = "step one", prompt = "first" })
+            \\local info1, err1, reply1 = jig.tools.agent__spawn({
+            \\  title = "step one", prompt = "first", background = false,
+            \\})
             \\assert(err1 == nil, tostring(err1))
             \\assert(info1.number == 1 and info1.job == nil)
-            \\local _, err2, reply2 = jig.tools.agent__message({ to = info1.number, text = "second" })
+            \\local _, err2, reply2 = jig.tools.agent__message({
+            \\  to = info1.number, text = "second", background = false,
+            \\})
             \\assert(err2 == nil, tostring(err2))
             \\return reply1 .. "|" .. reply2
         ;
@@ -15625,7 +15629,7 @@ test "a lua script runs agent__spawn and agent__message in the foreground and ge
     }
 }
 
-test "lua calling agent with background=true detaches a parent-owned job that wakes the parent" {
+test "a lua script call of agent__spawn starts a parent-owned job that wakes the parent" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -15640,7 +15644,7 @@ test "lua calling agent with background=true detaches a parent-owned job that wa
 
         const lua_script =
             \\local info, err, text = jig.tools.agent__spawn({
-            \\  title = "bg task", prompt = "look", background = true,
+            \\  title = "bg task", prompt = "look",
             \\})
             \\assert(err == nil, tostring(err))
             \\assert(info and info.job == 1)
@@ -18579,7 +18583,7 @@ test "background jobs use the tool call summary for generic tools and bash, and 
         .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
         .execute = Custom.exec,
         .render_call = Custom.render,
-        .background = .allowed,
+        .background = true,
     });
     const registry = builder.registry();
     var options = testOptions(&.{});
@@ -25013,7 +25017,7 @@ test "core emits tool_progress for foreground, background, and custom render_pro
             .name = "prog",
             .description = "reports progress with custom render_progress",
             .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
-            .background = .allowed,
+            .background = true,
             .ctx = &prog_tool,
             .execute = ProgTool.exec,
             .render_progress = ProgTool.renderProgress,
@@ -25106,7 +25110,7 @@ test "tool.stop and tool.background work generically for running tools and respe
             .name = "slow_bg",
             .description = "backgroundable slow tool",
             .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
-            .background = .allowed,
+            .background = true,
             .ctx = &slow_bg,
             .execute = SlowBg.exec,
         });
@@ -25114,7 +25118,7 @@ test "tool.stop and tool.background work generically for running tools and respe
             .name = "slow_never",
             .description = "non-backgroundable slow tool",
             .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
-            .background = .never,
+            .background = false,
             .ctx = &slow_never,
             .execute = SlowNever.exec,
         });

@@ -24,11 +24,13 @@ jig includes the following built-in tools (with agent and job tools implemented 
 Tool execution separates capabilities into four types on `tools.Context`:
 
 - `Env`: OS handles and static call configuration (`io`, `gpa`, `environ`, `metadata`, `sandbox`, `skills`, `spill`, `lua`, and `depth`). `Env` holds no live `Core` pointers.
-- `Call`: Per-invocation execution channel (`abort`, `stopped`, `call_id`, `call_summary`, `detail`, `hidden`, `seen`, `output`, `progress`, `nested`, `restart`, `background`, `background_mode`, and `job`).
+- `Call`: Per-invocation execution channel (`abort`, `stopped`, `call_id`, `call_summary`, `detail`, `hidden`, `seen`, `output`, `progress`, `nested`, `restart`, `background`, and `job`).
 - `Runtime`: Agent-scoped, reference-counted handle to live core services (`display`, `notify`, Lua model and introspection operations, `Store`, agent spawning and messaging, `Jobs`, and the `Tools` registry). `Core` backs `Runtime` with `RuntimeGate` using `RefCounted`. `Jobs` access acquires a scoped `JobsLease` through the gate so in-flight calls drain before `Core.deinit()`. After `Core.stop()`, calls return an unavailable error or no-op.
 - `Turn`: Foreground-turn-exclusive capabilities (`cd`, `activity`, `actions`, and `detach`). Background snapshots set `turn` to `null`. Detaching a foreground tool revokes `Turn` before the turn exits.
 
-`Builtin(module)` inspects `module.definition.execute` at compile time and projects only its declared parameter types (`Context`, `Env`, `Call`, `Runtime`, `?Runtime`, `Turn`, `?Turn`, `?*Seen`, `Detail`, `Allocator`, and `Args`). A tool declaring non-optional `Runtime` or `Turn` returns an error result when that capability is absent. `Builtin` rejects at compile time any tool that requires `Turn` without setting `.background = .never`.
+`Builtin(module)` inspects `module.definition.execute` at compile time and projects only its declared parameter types (`Context`, `Env`, `Call`, `Runtime`, `?Runtime`, `Turn`, `?Turn`, `?*Seen`, `Detail`, `Allocator`, and `Args`). A tool declaring non-optional `Runtime` or `Turn` returns an error result when that capability is absent. `Builtin` rejects at compile time any tool that requires `Turn` without setting `.background = false`.
+
+A tool with `background` set takes a boolean `background` argument. A call runs as a job when the argument is true, or when the call leaves it out and the schema's `background` property sets `default` to true. The same rule holds for the model, `lua` scripts, and extensions. A property whose `visibility` is `"lua"` is left out of the schema sent to the model. Lua stubs show the full schema. The agent tools declare their `background` property this way with `default` set to true, so a model's call always runs as a job and a Lua call can wait for the result. An MCP tool whose schema declares its own `background` property keeps that meaning and never runs as a job.
 
 ## Continue steps
 

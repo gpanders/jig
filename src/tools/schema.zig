@@ -428,6 +428,129 @@ fn writeOption(
 pub const background_description =
     "Run in the background as a job and return immediately with its job number.";
 
+/// The `background` property of `parameters_json`, or null when it declares
+/// none.
+fn backgroundProperty(root: std.json.Value) ?std.json.Value {
+    if (root != .object) return null;
+    const props = root.object.get("properties") orelse return null;
+    if (props != .object) return null;
+    return props.object.get("background");
+}
+
+/// Whether `parameters_json` declares a `background` property.
+pub fn declaresBackground(arena: std.mem.Allocator, parameters_json: []const u8) std.mem.Allocator.Error!bool {
+    if (std.mem.find(u8, parameters_json, "\"background\"") == null) return false;
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, parameters_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return backgroundProperty(root) != null;
+}
+
+/// Whether `parameters_json` declares a `background` property of type
+/// boolean.
+pub fn declaresBackgroundFlag(arena: std.mem.Allocator, parameters_json: []const u8) std.mem.Allocator.Error!bool {
+    if (std.mem.find(u8, parameters_json, "\"background\"") == null) return false;
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, parameters_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    const property = backgroundProperty(root) orelse return false;
+    if (property != .object) return false;
+    const kind = property.object.get("type") orelse return false;
+    return kind == .string and std.mem.eql(u8, kind.string, "boolean");
+}
+
+/// The `default` of the `background` property of `parameters_json`, or false
+/// when it sets none.
+pub fn backgroundDefault(arena: std.mem.Allocator, parameters_json: []const u8) std.mem.Allocator.Error!bool {
+    if (std.mem.find(u8, parameters_json, "\"background\"") == null) return false;
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, parameters_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    const property = backgroundProperty(root) orelse return false;
+    if (property != .object) return false;
+    const default = property.object.get("default") orelse return false;
+    return default == .bool and default.bool;
+}
+
+/// The schema of `parameters_json` sent to the model: without the
+/// properties whose `visibility` is `"lua"` and without the `visibility`
+/// keyword.
+pub fn forModel(arena: std.mem.Allocator, parameters_json: []const u8) std.mem.Allocator.Error![]const u8 {
+    if (std.mem.find(u8, parameters_json, "\"visibility\"") == null) return parameters_json;
+    var root = std.json.parseFromSliceLeaky(std.json.Value, arena, parameters_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return parameters_json,
+    };
+    if (root != .object) return parameters_json;
+    const props = root.object.getPtr("properties") orelse return parameters_json;
+    if (props.* != .object) return parameters_json;
+    var hidden: std.ArrayList([]const u8) = .empty;
+    var index: usize = 0;
+    while (index < props.object.count()) {
+        const name = props.object.keys()[index];
+        const property = &props.object.values()[index];
+        if (property.* == .object) if (property.object.fetchOrderedRemove("visibility")) |removed| {
+            if (removed.value == .string and std.mem.eql(u8, removed.value.string, "lua")) {
+                try hidden.append(arena, name);
+                props.object.orderedRemoveAt(index);
+                continue;
+            }
+        };
+        index += 1;
+    }
+    if (root.object.getPtr("required")) |required| if (required.* == .array) {
+        var kept: usize = 0;
+        for (required.array.items) |item| {
+            const drop = item == .string and for (hidden.items) |name| {
+                if (std.mem.eql(u8, name, item.string)) break true;
+            } else false;
+            if (drop) continue;
+            required.array.items[kept] = item;
+            kept += 1;
+        }
+        required.array.shrinkRetainingCapacity(kept);
+    };
+    return Stringify.valueAlloc(arena, root, .{});
+}
+
+/// The first problem with the `visibility` of a property in
+/// `parameters_json`, or null. A property's `visibility` is `"both"` or
+/// `"lua"`.
+pub fn visibilityProblem(arena: std.mem.Allocator, parameters_json: []const u8) std.mem.Allocator.Error!?[]const u8 {
+    if (std.mem.find(u8, parameters_json, "\"visibility\"") == null) return null;
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, parameters_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (root != .object) return null;
+    const props = root.object.get("properties") orelse return null;
+    if (props != .object) return null;
+    for (props.object.keys(), props.object.values()) |name, property| {
+        if (property != .object) continue;
+        const visibility = property.object.get("visibility") orelse continue;
+        const valid = visibility == .string and
+            (std.mem.eql(u8, visibility.string, "both") or std.mem.eql(u8, visibility.string, "lua"));
+        if (!valid) return try arena.print("the visibility of {s} must be both or lua", .{name});
+    }
+    return null;
+}
+
+/// `json`, a schema object with a `properties` object, with the property
+/// `name` set to `property_json` at comptime.
+pub fn withPropertyJson(
+    comptime json: []const u8,
+    comptime name: []const u8,
+    comptime property_json: []const u8,
+) []const u8 {
+    const key = "\"properties\":{";
+    const at = (std.mem.find(u8, json, key) orelse @compileError("schema has no properties")) + key.len;
+    const separator = if (json[at] == '}') "" else ",";
+    return json[0..at] ++ "\"" ++ name ++ "\":" ++ property_json ++ separator ++ json[at..];
+}
+
 /// Reports whether `withBackground` adds a `background` property to `parameters_json`.
 pub fn canAddBackground(arena: std.mem.Allocator, parameters_json: []const u8) std.mem.Allocator.Error!bool {
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, parameters_json, .{}) catch |err| switch (err) {
@@ -467,7 +590,8 @@ pub fn withBackground(arena: std.mem.Allocator, parameters_json: []const u8) std
 }
 
 pub const BackgroundArgs = struct {
-    background: bool,
+    /// The value of `background`, or null when the arguments leave it out.
+    background: ?bool,
     args_json: []const u8,
 };
 
@@ -479,19 +603,19 @@ pub fn stripBackground(
     args_json: []const u8,
 ) (std.mem.Allocator.Error || error{InvalidBackground})!BackgroundArgs {
     if (std.mem.find(u8, args_json, "\"background\"") == null) {
-        return .{ .background = false, .args_json = args_json };
+        return .{ .background = null, .args_json = args_json };
     }
     var root = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .background = false, .args_json = args_json },
+        else => return .{ .background = null, .args_json = args_json },
     };
-    if (root != .object) return .{ .background = false, .args_json = args_json };
+    if (root != .object) return .{ .background = null, .args_json = args_json };
     const removed = root.object.fetchSwapRemove("background") orelse {
-        return .{ .background = false, .args_json = args_json };
+        return .{ .background = null, .args_json = args_json };
     };
-    const flag = switch (removed.value) {
+    const flag: ?bool = switch (removed.value) {
         .bool => |b| b,
-        .null => false,
+        .null => null,
         else => return error.InvalidBackground,
     };
     return .{
@@ -503,6 +627,58 @@ pub fn stripBackground(
 const Limited = struct {
     value: String(.{ .description = "d", .min_length = 2 }),
 };
+
+test "the model's schema leaves out lua-only properties and the visibility keyword" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const declared =
+        \\{"type":"object","properties":{"to":{"type":"integer","visibility":"both"},
+        \\"background":{"type":"boolean","default":true,"visibility":"lua"}},"required":["to","background"]}
+    ;
+    try std.testing.expectEqualStrings(
+        "{\"type\":\"object\",\"properties\":{\"to\":{\"type\":\"integer\"}},\"required\":[\"to\"]}",
+        try forModel(arena, declared),
+    );
+    const plain = "{\"type\":\"object\",\"properties\":{\"to\":{\"type\":\"integer\"}}}";
+    try std.testing.expectEqual(plain.ptr, (try forModel(arena, plain)).ptr);
+}
+
+test "the background flag of a schema has a default and a boolean type" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const flag = "{\"type\":\"object\",\"properties\":{\"background\":{\"type\":\"boolean\",\"default\":true}}}";
+    try std.testing.expect(try backgroundDefault(arena, flag));
+    try std.testing.expect(try declaresBackgroundFlag(arena, flag));
+    const fill = "{\"type\":\"object\",\"properties\":{\"background\":{\"type\":\"string\",\"default\":\"red\"}}}";
+    try std.testing.expect(!try backgroundDefault(arena, fill));
+    try std.testing.expect(!try declaresBackgroundFlag(arena, fill));
+    try std.testing.expect(!try backgroundDefault(arena, "{\"type\":\"object\"}"));
+}
+
+test "a property's visibility must be both or lua" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const valid = "{\"properties\":{\"a\":{\"visibility\":\"both\"},\"b\":{\"visibility\":\"lua\"}}}";
+    try std.testing.expectEqual(null, try visibilityProblem(arena, valid));
+    try std.testing.expectEqualStrings(
+        "the visibility of b must be both or lua",
+        (try visibilityProblem(arena, "{\"properties\":{\"b\":{\"visibility\":\"direct\"}}}")).?,
+    );
+}
+
+test "withPropertyJson adds a property at comptime" {
+    try std.testing.expectEqualStrings(
+        "{\"type\":\"object\",\"properties\":{\"b\":{},\"a\":{}}}",
+        comptime withPropertyJson("{\"type\":\"object\",\"properties\":{\"a\":{}}}", "b", "{}"),
+    );
+    try std.testing.expectEqualStrings(
+        "{\"properties\":{\"b\":{}}}",
+        comptime withPropertyJson("{\"properties\":{}}", "b", "{}"),
+    );
+}
 
 test "string length limits appear in the schema and the expected text" {
     try std.testing.expectEqualStrings(

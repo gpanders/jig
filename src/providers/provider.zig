@@ -26,24 +26,20 @@ pub const ToolVisibility = enum {
     }
 };
 
-pub const ToolBackground = enum {
-    /// Always runs as a background job.
-    always,
-    /// Runs in the foreground by default, or as a job when `background=true`.
-    allowed,
-    /// Cannot run as a background job; no `background` argument is offered.
-    never,
-};
-
 pub const ToolDefinition = struct {
     description: []const u8,
+    /// The JSON Schema of the arguments sent to the model.
     parameters_json: []const u8,
+    /// The JSON Schema of the arguments shown in Lua, or empty when it is
+    /// `parameters_json`.
+    lua_parameters_json: []const u8 = "",
     /// The JSON Schema of the tool's result for Lua callers, or empty.
     result_json: []const u8 = "",
     /// Guidelines added to the system prompt when this tool is offered.
     prompt: []const []const u8 = &.{},
     visibility: ToolVisibility = .both,
-    background: ToolBackground = .never,
+    /// Whether the tool can run as a background job.
+    background: bool = false,
     /// Optional summary of the tool's namespace (the prefix before `__`).
     namespace_description: ?[]const u8 = null,
 };

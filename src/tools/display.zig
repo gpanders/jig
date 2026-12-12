@@ -27,7 +27,7 @@ pub const definition = .{
         "For interactive surfaces with live JSON data, allowlisted actions, or removal, use jig.ui.surfaces in lua.",
         "Displayed content is visible only to the user; use read when you need to inspect a file or image yourself.",
     },
-    .background = .never,
+    .background = false,
     .Args = Args,
     .execute = execute,
 };

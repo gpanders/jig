@@ -23,7 +23,7 @@ jig.tool {
   description = "Ask the user one to four questions with a list of answers to choose from. "
     .. "The user can also type a different answer. "
     .. "Use it to settle a choice that the user must make before you continue.",
-  background = "never",
+  background = false,
   parameters = {
     type = "object",
     properties = {

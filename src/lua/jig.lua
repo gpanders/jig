@@ -153,12 +153,10 @@ jig = {}
 
 ---@alias jig.ToolVisibility "both"|"direct"|"lua"|"deferred"
 
----@alias jig.ToolBackground "always"|"allowed"|"never"
-
 ---@class jig.PromptTool Summary of one tool offered on a turn, passed to `prompt(ctx)`.
 ---@field description string Tool description.
 ---@field visibility jig.ToolVisibility Where the tool is offered.
----@field background jig.ToolBackground Background policy of the tool.
+---@field background boolean Whether calls of the tool can run as background jobs.
 
 ---@class jig.PromptContext Context passed to a dynamic `prompt(ctx)` function on `jig.tool`.
 ---@field tools table<string, jig.PromptTool> Tools offered on this turn, keyed by name.
@@ -168,12 +166,12 @@ jig = {}
 ---@field name? string Tool name. Required unless `extends` is set (defaults to the extended tool's name). Reusing an existing name replaces that tool.
 ---@field description? string Tool description sent to the model.
 ---@field prompt? string[]|fun(ctx: jig.PromptContext): string[]? Markdown guideline lines added as bullets to the system prompt while registered, or a function that builds them from the tools offered on each turn.
----@field parameters? table JSON Schema object for tool arguments.
+---@field parameters? table JSON Schema object for tool arguments. A property can set `visibility` to `"both"` (default) or `"lua"`. A `"lua"` property is left out of the schema sent to the model. A `background` property must be a boolean. Its `default` applies to calls that leave it out.
 ---@field result? table JSON Schema for `execute`'s result, emitted in the tool's Lua stubs.
 ---@field actions? jig.ToolAction[] Interactive actions available while the call runs (keys and hints). Using the replaced tool's name forwards its actions in the same order when invoked via `ctx.tools`.
 ---@field read_only? boolean Whether this tool does not modify state. Consecutive read-only calls in one reply run concurrently unless the tool declares `actions`. Default: false.
 ---@field visibility? jig.ToolVisibility Where the tool is offered: `"both"` (default), `"direct"` (model only), `"lua"` (inside `lua` only), or `"deferred"` (hidden until discovered).
----@field background? jig.ToolBackground Whether the tool runs as a background job: `"allowed"` (default, adds a `background` boolean parameter), `"always"` (every call returns a job number at once), or `"never"` (always foreground, no `background` parameter).
+---@field background? boolean Whether calls can run as background jobs. `true` (default) adds a `background` boolean parameter unless `parameters` declares one. `false` runs every call in the foreground.
 ---@field execute? fun(ctx: jig.ToolContext, args: table): any, string?, string? Required unless `extends` is set. Returns the result for Lua callers and `renderresult` (a string or any `jig.json.encode`-able value), an optional failure message (sent to the model in place of the text), and the text for the model. Without the text, the model receives the result: a string unchanged, other values encoded as JSON. Raising an error produces a failed result with a traceback. Returning `ctx.continue(state)` runs `continue` next.
 ---@field continue? fun(ctx: jig.ToolContext, state: any): any, string?, string? Runs the next step of a call with the state of `ctx.continue`. Returns the same values as `execute`. When Jig restarts during a background call's continue step, the new core runs the step again from its state, so the step must be safe to run again.
 ---@field rendercall? fun(ctx: jig.CallRenderContext, args: table): jig.Segment?, jig.Body? Formats a tool call for UIs. Returns a one-line summary of the call and a body. Returning nil for the summary hides the call, its result and any child agent calls it starts. While `ctx.partial` is true, `args` holds only decoded top-level partial fields, `body` is ignored, and errors fall back silently to an empty summary. When `extends` is set and `rendercall` is omitted, inherits the extended tool's `rendercall`; otherwise shows raw arguments.
@@ -810,7 +808,7 @@ jig.platform.arch = ""
 ---@field actions jig.ToolAction[]
 ---@field read_only boolean Whether the tool is marked read-only.
 ---@field visibility jig.ToolVisibility Where the tool is offered (`"both"`, `"direct"`, `"lua"`, or `"deferred"`).
----@field background jig.ToolBackground Whether the tool runs as a background job (`"allowed"`, `"always"`, or `"never"`).
+---@field background boolean Whether calls of the tool can run as background jobs.
 ---@field annotations jig.ToolAnnotations Semantic hints about the tool's effects.
 
 ---@class jig.ToolAction

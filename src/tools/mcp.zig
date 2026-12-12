@@ -1169,17 +1169,19 @@ const Connection = struct {
         else
             "";
         const schema: std.json.Value = item.object.get("inputSchema") orelse .{ .object = .empty };
+        const parameters_json = try std.json.Stringify.valueAlloc(arena, schema, .{});
         return .{
             .tool = .{
                 .name = try toolName(arena, self.name, name.string),
                 .description = try arena.dupe(u8, description),
-                .parameters_json = try std.json.Stringify.valueAlloc(arena, schema, .{}),
+                .parameters_json = parameters_json,
                 .result_json = if (item.object.get("outputSchema")) |output|
                     if (output == .object) try std.json.Stringify.valueAlloc(arena, output, .{}) else ""
                 else
                     "",
                 .annotations = try parseAnnotations(arena, item),
                 .visibility = self.visibility,
+                .background = !try tools.schema.declaresBackground(arena, parameters_json),
                 .namespace_description = self.description,
                 .execute = call,
             },
@@ -2161,7 +2163,9 @@ const FakeServer = struct {
                         "\"idempotentHint\":true,\"openWorldHint\":false}}]," ++
                         "\"nextCursor\":\"2\"}"
                 else
-                    "{\"tools\":[{\"name\":\"drop.all\",\"inputSchema\":{\"type\":\"object\"}," ++
+                    "{\"tools\":[{\"name\":\"drop.all\"," ++
+                        "\"inputSchema\":{\"type\":\"object\"," ++
+                        "\"properties\":{\"background\":{\"type\":\"boolean\"}}}," ++
                         "\"outputSchema\":null," ++
                         "\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true," ++
                         "\"idempotentHint\":\"bad\"}}," ++
@@ -2411,7 +2415,9 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
     try testing.expectEqual(@as(?bool, false), listed[0].annotations.open_world);
     try testing.expect(listed[0].isReadOnly());
     try testing.expectEqual(Tool.Concurrency.read_only, listed[0].concurrency());
+    try testing.expect(listed[0].background);
     try testing.expectEqualStrings("work__drop_all", listed[1].name);
+    try testing.expect(!listed[1].background);
     try testing.expectEqual(tools.Visibility.lua, listed[1].visibility);
     try testing.expectEqual(@as(?[]const u8, null), listed[1].annotations.title);
     try testing.expectEqual(@as(?bool, false), listed[1].annotations.read_only);

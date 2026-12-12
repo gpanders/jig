@@ -313,34 +313,20 @@ pub const Registry = struct {
         args_json: []const u8,
     ) tools.Result {
         const tool = found orelse return tools.fail(arena, "unknown tool: {s}", .{name});
-        var run_args = args_json;
-        const effective_bg = tool.effectiveBackground(ctx.call.background_mode);
-        var run_bg = effective_bg == .always;
-        if (effective_bg == .allowed and std.mem.find(u8, args_json, "\"background\"") != null) {
-            const strip = if (tool.background_parameters_json != null)
-                true
-            else
-                tools.schema.canAddBackground(arena, tool.parameters_json) catch
-                    return tools.fail(arena, "out of memory", .{});
-            if (strip) {
-                const stripped = tools.schema.stripBackground(arena, args_json) catch |err| switch (err) {
-                    error.InvalidBackground => return tools.fail(
-                        arena,
-                        "invalid arguments for {s}: background must be a boolean",
-                        .{tool.name},
-                    ),
-                    error.OutOfMemory => return tools.fail(arena, "out of memory", .{}),
-                };
-                run_bg = stripped.background;
-                run_args = stripped.args_json;
-            }
-        }
-        if (run_bg) {
+        const split = splitBackground(arena, tool, args_json) catch |err| return switch (err) {
+            error.InvalidBackground => tools.fail(arena, "invalid arguments for {s}: background must be a boolean", .{
+                tool.name,
+            }),
+            error.ForegroundOnly => tools.fail(arena, "{s} cannot run in the background", .{tool.name}),
+            error.OutOfMemory => tools.fail(arena, "out of memory", .{}),
+        };
+        const run_args = split.args_json;
+        if (split.background) {
             if (tool.@"continue" != null) return continueInBackground(ctx, arena, tool, run_args);
             return startGenericJob(ctx, arena, tool, run_args);
         }
         const can_detach = ctx.turn != null and ctx.turn.?.detach != null;
-        if (can_detach and effective_bg != .never and !tool.handles_detach) {
+        if (can_detach and tool.background and !tool.handles_detach) {
             if (ctx.runtime) |rt| {
                 if (rt.acquireJobs()) |lease| {
                     defer lease.release();
@@ -349,6 +335,30 @@ pub const Registry = struct {
             }
         }
         return tool.run(ctx, arena, run_args);
+    }
+
+    const Split = struct { background: bool, args_json: []const u8 };
+
+    /// Whether a call of `tool` with `args_json` runs as a job, and its
+    /// arguments without jig's `background` flag.
+    fn splitBackground(
+        arena: Allocator,
+        tool: *const Tool,
+        args_json: []const u8,
+    ) (Allocator.Error || error{ InvalidBackground, ForegroundOnly })!Split {
+        var background = tool.background and try tools.schema.backgroundDefault(arena, tool.parameters_json);
+        if (std.mem.find(u8, args_json, "\"background\"") == null) {
+            return .{ .background = background, .args_json = args_json };
+        }
+        const flag = if (tool.background)
+            try tool.hasBackgroundFlag(arena)
+        else
+            try tools.schema.canAddBackground(arena, tool.parameters_json);
+        if (!flag) return .{ .background = background, .args_json = args_json };
+        const stripped = try tools.schema.stripBackground(arena, args_json);
+        if (stripped.background) |chosen| background = chosen;
+        if (background and !tool.background) return error.ForegroundOnly;
+        return .{ .background = background, .args_json = stripped.args_json };
     }
 
     /// Runs the first step of `tool` in the caller and its continue steps
