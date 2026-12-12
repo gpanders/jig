@@ -11,6 +11,7 @@
 <script lang="ts">
   import { afterNavigate } from "$app/navigation";
   import type { Snippet } from "svelte";
+  import Search from "./Search.svelte";
 
   let { groups, children }: { groups: Group[]; children: Snippet } = $props();
   let tocOpen = $state(false);
@@ -26,6 +27,7 @@
 
 <div class="page">
   {#snippet contents()}
+    <Search onopen={closeToc} />
     {#each groups as group, g (g)}
       {#if group.label}<p class="label">{group.label}</p>{/if}
       <ol>
