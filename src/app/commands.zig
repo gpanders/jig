@@ -276,7 +276,7 @@ const MockOAuth = struct {
             listener.socket.address.getPort(),
         });
         self.base_len = base.len;
-        self.group.async(io, acceptLoop, .{self});
+        try self.group.concurrent(io, acceptLoop, .{self});
     }
 
     fn baseUrl(self: *const MockOAuth) []const u8 {
