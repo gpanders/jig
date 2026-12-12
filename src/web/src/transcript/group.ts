@@ -19,6 +19,7 @@ export function partitionToolGroup(calls: Tool[], isFailed: (tool: Tool) => bool
   };
 
   for (const tool of calls) {
+    if (tool.held === "hidden") continue;
     if (isFailed(tool)) {
       flush();
       segments.push({ kind: "single", key: tool.call.id, tool });

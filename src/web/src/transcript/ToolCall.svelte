@@ -5,7 +5,7 @@
   import { workspace } from "../stream.ts";
   import { formatElapsed, formatElapsedTenths, ticker } from "../time.svelte.ts";
   import Body from "./Body.svelte";
-  import { jobOf, stateOf } from "./model.svelte.ts";
+  import { jobOf, shownState } from "./model.svelte.ts";
   import type { Tool } from "./model.svelte.ts";
   import Self from "./ToolCall.svelte";
   import Stamp from "./Stamp.svelte";
@@ -14,7 +14,7 @@
 
   const pane = usePane();
   const job = $derived(jobOf(pane.connection.jobs, tool.call.id));
-  const state = $derived(stateOf(pane.connection.jobs, tool));
+  const state = $derived(shownState(pane.connection.jobs, tool));
   const clock = ticker(() => state === "running" && tool.startedMs != null);
   const marks = { pending: "○", running: "●", done: "✓", failed: "✗" };
 
@@ -60,6 +60,7 @@
   }
 </script>
 
+{#if tool.held !== "hidden"}
 <details class="tool" bind:open={tool.open} data-call={tool.call.id}>
   <summary>
     <span class="mark {state}">{marks[state]}</span>
@@ -142,6 +143,7 @@
     </div>
   {/if}
 </details>
+{/if}
 
 <style>
   .tool {

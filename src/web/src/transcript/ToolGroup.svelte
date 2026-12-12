@@ -3,23 +3,18 @@
   import Block from "../Block.svelte";
   import { usePane } from "../context.ts";
   import { app } from "../state.svelte.ts";
-  import { ticker } from "../time.svelte.ts";
   import { partitionToolGroup } from "./group.ts";
-  import { stateOf } from "./model.svelte.ts";
+  import { shownState } from "./model.svelte.ts";
   import type { Group, Tool } from "./model.svelte.ts";
   import Stamp from "./Stamp.svelte";
   import ToolCall from "./ToolCall.svelte";
-
-  const RUNNING_DELAY_MS = 200;
 
   let { group }: { group: Group } = $props();
 
   const pane = usePane();
   const segments = $derived(
-    partitionToolGroup(group.calls, (tool) => stateOf(pane.connection.jobs, tool) === "failed"),
+    partitionToolGroup(group.calls, (tool) => shownState(pane.connection.jobs, tool) === "failed"),
   );
-  const running = $derived(group.calls.some((tool) => stateOf(pane.connection.jobs, tool) === "running"));
-  const clock = ticker(() => running, 100);
   const openOverrides = new SvelteMap<string, boolean>();
 
   $effect(() => {
@@ -46,9 +41,7 @@
   }
 
   function runningIn(calls: Tool[]): Tool | undefined {
-    return calls.find(
-      (tool) => stateOf(pane.connection.jobs, tool) === "running" && tool.time > 0 && clock.now - tool.time >= RUNNING_DELAY_MS,
-    );
+    return calls.find((tool) => shownState(pane.connection.jobs, tool) === "running");
   }
 </script>
 
@@ -59,7 +52,7 @@
         <ToolCall tool={segment.tool} />
       {:else}
         {@const counts = countCalls(segment.calls)}
-        {@const segRunning = segment.calls.some((tool) => stateOf(pane.connection.jobs, tool) === "running")}
+        {@const segRunning = segment.calls.some((tool) => shownState(pane.connection.jobs, tool) === "running")}
         {@const current = runningIn(segment.calls)}
         {@const open = isOpen(segment.key)}
         <details

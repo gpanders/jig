@@ -3,11 +3,12 @@ import { test } from "node:test";
 import { partitionToolGroup } from "../src/transcript/group.ts";
 import type { Tool } from "../src/transcript/model.svelte.ts";
 
-function fakeTool(id: string, name: string, failed = false): Tool {
+function fakeTool(id: string, name: string, failed = false, held = "none"): Tool {
   return {
     kind: "tool",
     call: { id, parent: null, name, summary: { text: "", runs: [] }, body: [] },
     state: failed ? "failed" : "done",
+    held,
   } as unknown as Tool;
 }
 
@@ -42,4 +43,13 @@ test("partitionToolGroup keeps a run of non-failed calls in one group", () => {
   if (segments[0].kind === "group") {
     assert.deepEqual(segments[0].calls.map((c) => c.call.id), ["1", "2", "3"]);
   }
+});
+
+test("partitionToolGroup leaves out calls that wait for the show delay", () => {
+  const calls = [fakeTool("1", "read"), fakeTool("2", "read", false, "hidden"), fakeTool("3", "read")];
+  const segments = partitionToolGroup(calls, (tool) => tool.state === "failed");
+  assert.deepEqual(
+    segments.map((s) => (s.kind === "single" ? ["single", s.key] : ["group", s.calls.map((c) => c.call.id)])),
+    [["group", ["1", "3"]]],
+  );
 });

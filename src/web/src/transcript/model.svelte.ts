@@ -60,6 +60,30 @@ export class Text {
   }
 }
 
+/** How long a running call shows nothing, in milliseconds. */
+export const SHOW_DELAY_MS = 200;
+/** How long a call that showed as running keeps that look at least. */
+export const MIN_RUNNING_MS = 400;
+
+/**
+ * How a call's look differs from its state: `hidden` shows nothing, and
+ * `running` keeps the running look after the call ended.
+ */
+export type Held = "none" | "hidden" | "running";
+
+/**
+ * How a call that was seen at `seen` and ended at `done` shows at `now`, and
+ * when that changes next unless the call ends first. A call that ends within
+ * the show delay never looks as if it runs.
+ */
+export function presentation(seen: number, done: number | null, now: number): { held: Held; next: number | null } {
+  const shown = seen + SHOW_DELAY_MS;
+  if (done === null) return now < shown ? { held: "hidden", next: shown } : { held: "none", next: null };
+  if (done < shown) return { held: "none", next: null };
+  const until = Math.max(done, shown + MIN_RUNNING_MS);
+  return now < until ? { held: "running", next: until } : { held: "none", next: null };
+}
+
 export class Tool {
   readonly kind = "tool";
   call = $state.raw<Call>(undefined!);
@@ -78,13 +102,28 @@ export class Tool {
   actions = $state.raw<Available[]>([]);
   children = $state<Tool[]>([]);
   group: Group | null = null;
+  held = $state<Held>("hidden");
+  readonly seenAt = Date.now();
+  doneAt: number | null = null;
+  timer: ReturnType<typeof setTimeout> | undefined;
   constructor(call: Call) {
     this.call = call;
+    this.present();
     this.streaming = Boolean(call.streaming);
   }
 
   sync() {
     this.output = this.raw;
+  }
+
+  /** Updates `held` for the current time, and again when it changes next. */
+  present() {
+    const now = Date.now();
+    if ((this.state === "done" || this.state === "failed") && this.doneAt === null) this.doneAt = now;
+    const shown = presentation(this.seenAt, this.doneAt, now);
+    this.held = shown.held;
+    clearTimeout(this.timer);
+    if (shown.next !== null) this.timer = setTimeout(() => this.present(), shown.next - now);
   }
 }
 
@@ -379,6 +418,7 @@ class Builder {
     tool.body = result.body;
     tool.streaming = false;
     tool.state = result.is_error ? "failed" : "done";
+    tool.present();
     this.seen(result.time);
   }
 }
@@ -398,6 +438,11 @@ export function stateOf(jobs: Map<string, Job>, tool: Tool): Tool["state"] {
   if (!job) return tool.state;
   if (!job.status) return "running";
   return jobFailed(job) ? "failed" : "done";
+}
+
+/** A call's state as it shows, which keeps the running look while `held` is `running`. */
+export function shownState(jobs: Map<string, Job>, tool: Tool): Tool["state"] {
+  return tool.held === "running" ? "running" : stateOf(jobs, tool);
 }
 
 export function jobFailed(job: Job) {
