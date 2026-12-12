@@ -29,6 +29,7 @@ jig.tool {
 | `visibility` | No | Where the tool is offered: `"both"` (default), `"direct"` (model only, unavailable in `lua`), `"lua"` (`lua` only), or `"deferred"` (hidden until discovered). |
 | `background` | No | How the tool runs in the background: `"allowed"` (default, adds a `background` boolean parameter), `"always"` (every call runs as a job and returns its number at once), or `"never"` (always foreground, no `background` parameter). |
 | `execute` | Yes (unless `extends` is set) | Function `execute(ctx, args)` that runs the tool. |
+| `continue` | No | Function `continue(ctx, state)` that runs the next step of a call. See [Continue a call in steps](#continue-a-call-in-steps). |
 | `rendercall` | No | Function `rendercall(ctx, args)` that formats the call in the UI. |
 | `renderresult` | No | Function `renderresult(ctx, result)` that formats the result in the UI. |
 
@@ -73,6 +74,32 @@ end,
 
 Because a Lua `renderresult` also runs when `execute` returns `nil, err`, check the type of `result.result` before indexing it.
 
+## Continue a call in steps
+
+A tool call can run in steps. `execute` is the first step. A step can return `ctx.continue(state)` instead of a result. The tool's `continue(ctx, state)` then runs the next step with `state`. It returns the same values as `execute`, so it can return `ctx.continue` again.
+
+When Jig restarts while a background call runs a continue step, the new core runs that step again from its state. `execute` never runs again. Use steps for a call that waits for work outside Jig, such as a deployment:
+
+```lua
+jig.tool {
+  name = "deploy",
+  background = "always",
+  execute = function(ctx, args)
+    local id = start_deploy(args)
+    return ctx.continue { deploy = id }
+  end,
+  continue = function(ctx, state)
+    return wait_for_deploy(state.deploy)
+  end,
+}
+```
+
+- `state` must encode as JSON. Otherwise the call fails.
+- A continue step must be safe to run again from its state.
+- `ctx.continue` only makes the value to return. It does not end the step.
+- `ctx.continue` raises an error in a tool without `continue`.
+- A restart does not resume a background call that is still in `execute`.
+
 ## Callback context
 
 Callbacks invoked by Jig receive a context table `ctx` as their first argument (except `catalog.parse`, which receives only the JSON document). Other callbacks receive `ctx` and a second argument. Name unused parameters `_`. A field of `ctx` is present only where it applies.
@@ -104,9 +131,10 @@ Most callbacks belong to an agent: agent lifecycle and tool hooks, tool calls, a
 | `ctx.jobs` | All callbacks | Read-only view of background jobs started by `ctx`'s agent. `ctx.jobs.list()` returns a list of `{ id, tool, label, progress, running, status, code?, signal?, elapsed }` tables (`status` is `"running"`, `"exited"`, `"signal"`, `"completed"`, `"failed"`, or `"stopped"`). `ctx.jobs.get(id)` returns one job table plus its buffered `output`, or `nil` if unknown. Without an agent, `list()` returns `{}` and `get(id)` returns `nil`. |
 | `ctx.agent` | Callbacks with an agent | The callback's agent: `id` (the session ID for the root, `<session ID>/<number>` for a child agent), `parent` (`nil` for the root), `name`, `description`, and `tools`, `model`, and `thinking` from its definition or parent. When `tools` is `nil`, the agent may use the session tools except those in `without`. `nil` in callbacks without an agent. Changes to the table have no effect. |
 | `ctx.after(seconds, fn)` | Callbacks with `ctx.agent` | Schedules `fn(ctx)` once after `seconds` (a finite number >= 0) with a context for the same agent. Returns a `jig.Timer` handle with `cancel()`. Absent (`nil`) when `ctx.agent` is `nil`. |
-| `ctx.tools` | Tool `execute`, `rendercall`, `renderresult`, `renderprogress` | Table of tools callable in the current scope. |
-| `ctx.background` | Tool `execute` | `true` when this tool call is running as a background job, `false` in the foreground. |
-| `ctx.progress(text?)` | Tool `execute` | Reports live one-line progress for this running call (foreground or background). Passing `nil` or `""` clears it. Raises an error if called after `execute` returns. |
+| `ctx.tools` | Tool `execute`, `continue`, `rendercall`, `renderresult`, `renderprogress` | Table of tools callable in the current scope. |
+| `ctx.background` | Tool `execute` and `continue` | `true` when this tool call is running as a background job, `false` in the foreground. |
+| `ctx.progress(text?)` | Tool `execute` and `continue` | Reports live one-line progress for this running call (foreground or background). Passing `nil` or `""` clears it. Raises an error if called after the step returns. |
+| `ctx.continue(state)` | Tool `execute` and `continue` | Returns a value for the step to return so that the tool's `continue` runs next with `state`. See [Continue a call in steps](#continue-a-call-in-steps). |
 
 ## Render calls, progress, and results
 

@@ -36,6 +36,8 @@ A tool call runs as a series of steps. `execute` is the first step. A step retur
 
 A job records the state of its current continue step. At a restart, a job in a continue step does not block the restart. The `restart` record lists the job with its tool, call id, and state. The new core starts the job again with the same id and runs the continue step from the saved state. If the tool is no longer available, the resumed job fails. A tool without `continue` runs all its work in `execute`, so a restart waits for it or stops it.
 
+A Lua tool declares its continue step as the `continue` field of `jig.tool`. Its steps return `ctx.continue(state)` in place of a result. jig encodes the state as JSON when the step returns, and the call fails when the state does not encode. The new core finds `continue` by the tool's name after it loads `init.lua` again.
+
 ## Sandbox
 
 The sandbox is disabled unless `jig.sandbox` is configured. Reads are permitted by default while writes are denied outside `/dev/null`. Access to jig's credential file is always denied. On macOS, the kernel sandbox enforces rules for `read`, `write`, `edit`, `display` (when reading a `path`), `skill`, and `bash`, including network and per-command rules. On Linux, jig checks file access for `read`, `write`, `edit`, `display` (when reading a `path`), and `skill`, and filters the environment passed to `bash`.

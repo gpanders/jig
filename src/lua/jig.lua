@@ -121,7 +121,8 @@ jig = {}
 
 ---@class jig.ToolContext: jig.RenderContext
 ---@field background boolean Whether this tool call is running as a background job.
----@field progress fun(text: string?) Reports live one-line progress for this running tool call. Passing `nil` or `""` clears it. Raises an error if called after `execute` returns.
+---@field progress fun(text: string?) Reports live one-line progress for this running tool call. Passing `nil` or `""` clears it. Raises an error if called after the step returns.
+---@field continue fun(state: any): table Returns a value for the step to return so that the tool's `continue` runs next with `state`. `state` must encode as JSON. Does not end the step. Raises an error when the tool has no `continue`.
 
 ---@class jig.Part One part of a MIME-bundled tool body.
 ---@field title? string Optional heading shown above this part.
@@ -159,7 +160,7 @@ jig = {}
 ---@field tools table<string, jig.PromptTool> Tools offered on this turn, keyed by name.
 
 ---@class jig.Tool
----@field extends? string Existing registered tool to extend. Omitted fields inherit from that tool (including `name`, `description`, `prompt`, `parameters`, `result`, `actions`, `read_only`, `visibility`, `background`, `execute`, `rendercall`, `renderresult`, and `renderprogress`).
+---@field extends? string Existing registered tool to extend. Omitted fields inherit from that tool (including `name`, `description`, `prompt`, `parameters`, `result`, `actions`, `read_only`, `visibility`, `background`, `execute`, `rendercall`, `renderresult`, and `renderprogress`). `continue` is inherited only when `execute` is.
 ---@field name? string Tool name. Required unless `extends` is set (defaults to the extended tool's name). Reusing an existing name replaces that tool.
 ---@field description? string Tool description sent to the model.
 ---@field prompt? string[]|fun(ctx: jig.PromptContext): string[]? Markdown guideline lines added as bullets to the system prompt while registered, or a function that builds them from the tools offered on each turn.
@@ -169,7 +170,8 @@ jig = {}
 ---@field read_only? boolean Whether this tool does not modify state. Consecutive read-only calls in one reply run concurrently unless the tool declares `actions`. Default: false.
 ---@field visibility? jig.ToolVisibility Where the tool is offered: `"both"` (default), `"direct"` (model only), `"lua"` (inside `lua` only), or `"deferred"` (hidden until discovered).
 ---@field background? jig.ToolBackground Whether the tool runs as a background job: `"allowed"` (default, adds a `background` boolean parameter), `"always"` (every call returns a job number at once), or `"never"` (always foreground, no `background` parameter).
----@field execute? fun(ctx: jig.ToolContext, args: table): any, string?, string? Required unless `extends` is set. Returns the result for Lua callers and `renderresult` (a string or any `jig.json.encode`-able value), an optional failure message (sent to the model in place of the text), and the text for the model. Without the text, the model receives the result: a string unchanged, other values encoded as JSON. Raising an error produces a failed result with a traceback.
+---@field execute? fun(ctx: jig.ToolContext, args: table): any, string?, string? Required unless `extends` is set. Returns the result for Lua callers and `renderresult` (a string or any `jig.json.encode`-able value), an optional failure message (sent to the model in place of the text), and the text for the model. Without the text, the model receives the result: a string unchanged, other values encoded as JSON. Raising an error produces a failed result with a traceback. Returning `ctx.continue(state)` runs `continue` next.
+---@field continue? fun(ctx: jig.ToolContext, state: any): any, string?, string? Runs the next step of a call with the state of `ctx.continue`. Returns the same values as `execute`. When Jig restarts during a background call's continue step, the new core runs the step again from its state, so the step must be safe to run again.
 ---@field rendercall? fun(ctx: jig.CallRenderContext, args: table): jig.Segment?, jig.Body? Formats a tool call for UIs. Returns a one-line summary of the call and a body. Returning nil for the summary hides the call, its result and any child agent calls it starts. While `ctx.partial` is true, `args` holds only decoded top-level partial fields, `body` is ignored, and errors fall back silently to an empty summary. When `extends` is set and `rendercall` is omitted, inherits the extended tool's `rendercall`; otherwise shows raw arguments.
 ---@field renderresult? fun(ctx: jig.RenderContext, result: { result: any, text: string }): jig.Segment?, jig.Body? Formats a tool result for UIs. Returns a one-line summary of the result and a body. A plain string summary uses the muted role. Runs even when `execute` returns `nil, err`, so check the type of `result.result` before indexing it. When `extends` is set and `renderresult` is omitted, inherits the extended tool's `renderresult`. Otherwise, the body is the result text.
 ---@field renderprogress? fun(ctx: jig.RenderContext, info: { summary: string, progress: string }): jig.Segment? Formats live progress for a running call. Receives `{ summary, progress }` and returns a one-line segment or `nil` for default UI rendering. Inherited when `extends` is set and `renderprogress` is omitted.

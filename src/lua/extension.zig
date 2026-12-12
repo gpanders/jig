@@ -2515,6 +2515,7 @@ const LuaTool = struct {
     host: *Host,
     base: ?*const tools.Tool,
     execute: ?c_int,
+    @"continue": ?c_int,
     prompt: ?c_int,
     render_call: ?c_int,
     render_result: ?c_int,
@@ -2622,6 +2623,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         .host = host,
         .base = base,
         .execute = functionField(state, 1, who, "execute", base == null),
+        .@"continue" = functionField(state, 1, who, "continue", false),
         .prompt = prompt_ref,
         .render_call = functionField(state, 1, who, "rendercall", false),
         .render_result = functionField(state, 1, who, "renderresult", false),
@@ -2645,7 +2647,8 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         .namespace_description = if (base) |b| b.namespace_description else null,
         .ctx = kept,
         .execute = runTool,
-        .@"continue" = if (kept.execute == null and base != null and base.?.@"continue" != null) runContinue else null,
+        .@"continue" = if (kept.@"continue" != null or
+            (kept.execute == null and base != null and base.?.@"continue" != null)) runContinue else null,
         .render_call = showCall,
         .render_progress = if (render_progress != null or (base != null and base.?.render_progress != null))
             showProgress
@@ -2659,20 +2662,26 @@ const ToolRun = struct {
     host: *Host,
     tool: *const tools.Tool,
     exec_of: *const tools.Tool,
-    lua_tool: *const LuaTool,
+    function: c_int,
+    step: Step,
     arena: Allocator,
-    args_json: []const u8,
+    input_json: []const u8,
     running: Host.Running,
     problem: ?[]const u8 = null,
     result: tools.Result = undefined,
 
+    const Step = enum { execute, @"continue" };
+
     fn start(ctx: *anyopaque, state: State) ?u16 {
         const self: *ToolRun = @ptrCast(@alignCast(ctx));
-        const args = std.json.parseFromSliceLeaky(std.json.Value, self.arena, self.args_json, .{}) catch {
-            self.problem = "the arguments are not JSON";
+        const input = std.json.parseFromSliceLeaky(std.json.Value, self.arena, self.input_json, .{}) catch {
+            self.problem = switch (self.step) {
+                .execute => "the arguments are not JSON",
+                .@"continue" => "the state is not JSON",
+            };
             return null;
         };
-        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.lua_tool.execute.?);
+        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
         pushBase(state, self.host, self.running.ctx.env.metadata, 3);
         setTools(state, self.host, self.exec_of, .execute);
         c.lua_pushboolean(state, @intFromBool(self.running.ctx.call.background));
@@ -2684,7 +2693,11 @@ const ToolRun = struct {
         c.lua_pushinteger(state, @bitCast(self.running.run_id));
         c.lua_pushcclosure(state, setProgress, 3);
         c.lua_setfield(state, -2, "progress");
-        lua.pushJson(state, args);
+        lua.pushString(state, self.tool.name);
+        c.lua_pushboolean(state, @intFromBool(self.tool.@"continue" != null));
+        c.lua_pushcclosure(state, ctxContinue, 2);
+        c.lua_setfield(state, -2, "continue");
+        lua.pushJson(state, input);
         return 2;
     }
 
@@ -2692,16 +2705,21 @@ const ToolRun = struct {
         const self: *ToolRun = @ptrCast(@alignCast(ctx));
         if (self.problem != null) return;
         c.lua_settop(state, c.lua_gettop(state) - results + 3);
+        if (self.continuation(state)) |next| {
+            self.result = .{ .text = "", .next = next };
+            return;
+        }
+        const who = @tagName(self.step);
         const is_error = c.lua_type(state, -2) != c.LUA_TNIL;
         const has_text = c.lua_type(state, -1) != c.LUA_TNIL;
         if (has_text and c.lua_type(state, -1) != c.LUA_TSTRING) {
-            lua.raise(state, "execute: text must be a string", .{});
+            lua.raise(state, "{s}: text must be a string", .{who});
         }
         const kind = c.lua_type(state, -3);
         const same_text = kind == c.LUA_TSTRING and has_text and
             std.mem.eql(u8, lua.string(state, -3).?, lua.string(state, -1).?);
         const plain = !is_error and kind == c.LUA_TSTRING and (!has_text or same_text);
-        const details_json = if (kind == c.LUA_TNIL or plain) "" else encode(state, self.arena, -3, "execute");
+        const details_json = if (kind == c.LUA_TNIL or plain) "" else encode(state, self.arena, -3, who);
         const shown: ?c_int = if (is_error) -2 else if (has_text) -1 else if (plain) -3 else null;
         const text = if (shown) |index| blk: {
             var len: usize = 0;
@@ -2709,6 +2727,18 @@ const ToolRun = struct {
             break :blk self.arena.dupe(u8, raw[0..len]) catch outOfMemory(state);
         } else details_json;
         self.result = self.made(text, is_error, details_json);
+    }
+
+    /// The JSON state of the step's next step, when the step returned a
+    /// value of `ctx.continue` and no error.
+    fn continuation(self: *ToolRun, state: State) ?[]const u8 {
+        if (c.lua_type(state, -2) != c.LUA_TNIL or c.lua_type(state, -3) != c.LUA_TTABLE) return null;
+        const marked = c.lua_rawgetp(state, -3, &continuation_key) != c.LUA_TNIL;
+        c.lua_settop(state, -2);
+        if (!marked) return null;
+        _ = c.lua_rawgeti(state, -3, 1);
+        defer c.lua_settop(state, -2);
+        return encode(state, self.arena, -1, "ctx.continue");
     }
 
     fn made(self: *ToolRun, text: []const u8, is_error: bool, details_json: []const u8) tools.Result {
@@ -2908,51 +2938,84 @@ fn renderFailure(
 }
 
 fn runTool(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
-    const host = luaTool(self).?.host;
     var exec_at: *const tools.Tool = self;
     while (luaTool(exec_at)) |lt| {
-        if (lt.execute != null) {
-            var run: ToolRun = .{
-                .host = host,
-                .tool = self,
-                .exec_of = exec_at,
-                .lua_tool = lt,
-                .arena = arena,
-                .args_json = args_json,
-                .running = .{ .ctx = ctx, .arena = arena },
-            };
-            var work: Host.Job = undefined;
-            work.init(host, .task, ctx.call.abort);
-            defer work.deinit();
-            work.running = &run.running;
-            work.request.ctx = &run;
-            work.request.start = ToolRun.start;
-            work.request.finish = ToolRun.finish;
-            host.lua_actor.call(&work.request);
-            // The model gets the traceback too: it may have written the tool.
-            var result = if (ctx.call.restart != null and ctx.call.restart.?.didYield())
-                tools.Result{ .text = "" }
-            else if (work.request.failure) |failure|
-                tools.fail(arena, "{s}", .{failure})
-            else if (run.problem) |problem|
-                tools.fail(arena, "{s}: {s}", .{ self.name, problem })
-            else
-                run.result;
-            result.nested = run.running.nested.items;
-            return result;
-        }
+        if (lt.execute) |function| return runStep(self, exec_at, function, .execute, ctx, arena, args_json);
         exec_at = lt.base.?;
     }
-
     return renderNative(self, ctx, arena, exec_at.execute(exec_at, ctx, arena, args_json));
 }
 
-/// Runs the continue step of the tool that `self` extends.
+/// Runs the Lua `continue` of `self`, or else the continue step of the tool
+/// that it extends.
 fn runContinue(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, state_json: []const u8) tools.Result {
-    const base = luaTool(self).?.base.?;
+    const lt = luaTool(self).?;
+    if (lt.@"continue") |function| return runStep(self, self, function, .@"continue", ctx, arena, state_json);
+    const base = lt.base.?;
     const result = base.@"continue".?(base, ctx, arena, state_json);
     if (result.next != null) return result;
     return renderNative(self, ctx, arena, result);
+}
+
+/// Runs one step of a call of `self` with the Lua `function` of `exec_of`.
+fn runStep(
+    self: *const tools.Tool,
+    exec_of: *const tools.Tool,
+    function: c_int,
+    step: ToolRun.Step,
+    ctx: tools.Context,
+    arena: Allocator,
+    input_json: []const u8,
+) tools.Result {
+    const host = luaTool(self).?.host;
+    var run: ToolRun = .{
+        .host = host,
+        .tool = self,
+        .exec_of = exec_of,
+        .function = function,
+        .step = step,
+        .arena = arena,
+        .input_json = input_json,
+        .running = .{ .ctx = ctx, .arena = arena },
+    };
+    var work: Host.Job = undefined;
+    work.init(host, .task, ctx.call.abort);
+    defer work.deinit();
+    work.running = &run.running;
+    work.request.ctx = &run;
+    work.request.start = ToolRun.start;
+    work.request.finish = ToolRun.finish;
+    host.lua_actor.call(&work.request);
+    var result = if (ctx.call.restart != null and ctx.call.restart.?.didYield())
+        tools.Result{ .text = "" }
+    else if (work.request.failure) |failure|
+        tools.fail(arena, "{s}", .{failure})
+    else if (run.problem) |problem|
+        tools.fail(arena, "{s}: {s}", .{ self.name, problem })
+    else
+        run.result;
+    result.nested = run.running.nested.items;
+    return result;
+}
+
+/// The key that marks a value of `ctx.continue`.
+var continuation_key: u8 = 0;
+
+/// `ctx.continue(state)`: a value for a step of a tool call to return, so
+/// that the tool's `continue` runs next with `state`.
+fn ctxContinue(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    if (c.lua_toboolean(state, c.lua_upvalueindex(2)) == 0) {
+        const name = lua.string(state, c.lua_upvalueindex(1)).?;
+        lua.raise(state, "ctx.continue: {s} has no continue function", .{name});
+    }
+    c.luaL_checkany(state, 1);
+    c.lua_createtable(state, 1, 1);
+    c.lua_pushvalue(state, 1);
+    c.lua_rawseti(state, -2, 1);
+    c.lua_pushboolean(state, 1);
+    c.lua_rawsetp(state, -2, &continuation_key);
+    return 1;
 }
 
 /// `result` of a native tool, shown with the Lua `renderresult` of `self`.
@@ -10602,6 +10665,77 @@ test "Lua tool prompt function builds guidelines from ctx.tools and falls back o
         try testing.expectEqual(@as(usize, 1), fallback.len);
         try testing.expectEqualStrings("fallback", fallback[0]);
         try testing.expect(t.host.notices.items.len > 0);
+    }
+}
+
+test "a jig.tool call runs continue steps from the state of ctx.continue" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const arena = t.dir.arena();
+
+        try t.loadClean(
+            \\jig.tool {
+            \\  name = "count",
+            \\  parameters = { type = "object" },
+            \\  execute = function(ctx, args)
+            \\    return ctx.continue { n = args.from, seen = {} }
+            \\  end,
+            \\  continue = function(ctx, state)
+            \\    table.insert(state.seen, state.n)
+            \\    if state.n < 3 then return ctx.continue { n = state.n + 1, seen = state.seen } end
+            \\    return table.concat(state.seen, ",")
+            \\  end,
+            \\}
+            \\jig.tool {
+            \\  name = "unused",
+            \\  execute = function(ctx)
+            \\    local _ = ctx.continue { n = 1 }
+            \\    return "done"
+            \\  end,
+            \\  continue = function() return "continued" end,
+            \\}
+            \\jig.tool {
+            \\  name = "no_steps",
+            \\  execute = function(ctx) return ctx.continue { n = 1 } end,
+            \\}
+            \\jig.tool {
+            \\  name = "bad_state",
+            \\  execute = function(ctx) return ctx.continue { f = print } end,
+            \\  continue = function() return "continued" end,
+            \\}
+            \\jig.tool {
+            \\  name = "failing",
+            \\  execute = function(ctx) return ctx.continue { n = 1 } end,
+            \\  continue = function() return nil, "lost" end,
+            \\}
+        );
+
+        try testing.expectEqualStrings("1,2,3", t.call("count", "{\"from\":1}").text);
+        try testing.expectEqualStrings("done", t.call("unused", "{}").text);
+
+        const no_steps = t.call("no_steps", "{}");
+        try testing.expect(no_steps.is_error);
+        const missing = "ctx.continue: no_steps has no continue function";
+        try testing.expect(std.mem.find(u8, no_steps.text, missing) != null);
+
+        const bad_state = t.call("bad_state", "{}");
+        try testing.expect(bad_state.is_error);
+        try testing.expect(std.mem.find(u8, bad_state.text, "ctx.continue:") != null);
+
+        const failing = t.call("failing", "{}");
+        try testing.expect(failing.is_error);
+        try testing.expectEqualStrings("lost", failing.text);
+
+        const made = t.builder.registry();
+        var ctx = t.dir.context();
+        ctx.runtime.?.tools = .{ .registry = &made };
+        const resumed = made.find("count").?.resumeFrom(ctx, arena, "{\"n\":2,\"seen\":[7]}");
+        try testing.expectEqualStrings("7,2,3", resumed.text);
     }
 }
 
