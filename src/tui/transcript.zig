@@ -71,6 +71,46 @@ pub const ToolResult = struct {
     /// when the call first shows open.
     call_source: ui_content.Body = &.{},
     source: ui_content.Body = &.{},
+    /// When `Transcript.present` first saw the call, on the awake clock.
+    seen_ms: ?i64 = null,
+    /// When `Transcript.present` first saw the call's result.
+    done_ms: ?i64 = null,
+    held: Held = .none,
+
+    /// How long a running call shows nothing, in milliseconds.
+    pub const show_delay_ms = 200;
+    /// How long a call that showed as running keeps that look at least.
+    pub const min_running_ms = 400;
+
+    /// How the call's look differs from its state.
+    pub const Held = enum {
+        none,
+        /// The call shows no row.
+        hidden,
+        /// The call has ended but still looks as if it runs.
+        running,
+    };
+
+    pub const Presentation = struct {
+        held: Held,
+        /// When the presentation changes next, unless the call ends first.
+        next: ?i64,
+    };
+
+    /// Returns how a call that was seen at `seen` and ended at `done`
+    /// shows at `now`. A call that ends within the show delay never looks
+    /// as if it runs.
+    pub fn presentation(seen: i64, done: ?i64, now: i64) Presentation {
+        const shown = seen + show_delay_ms;
+        const end = done orelse return if (now < shown)
+            .{ .held = .hidden, .next = shown }
+        else
+            .{ .held = .none, .next = null };
+
+        if (end < shown) return .{ .held = .none, .next = null };
+        const until = @max(end, shown + min_running_ms);
+        return if (now < until) .{ .held = .running, .next = until } else .{ .held = .none, .next = null };
+    }
 
     /// Bytes of streaming output kept after trimming; trims on a line boundary once `output` exceeds twice this.
     const max_kept = 50 * 1024;
@@ -91,7 +131,7 @@ pub const ToolResult = struct {
 
     /// Returns the effective display state of this call.
     pub fn visualState(self: *const ToolResult) VisualState {
-        if (self.state == .running) return .running;
+        if (self.state == .running or self.held == .running) return .running;
         if (self.job_running) return .background;
         if (self.state == .failed) return .failed;
         if (self.job_status) |status| {
@@ -153,6 +193,8 @@ pub const Transcript = struct {
     tools_by_id: std.StringHashMapUnmanaged(*ToolResult) = .empty,
     /// Running tool calls and calls with a running background job.
     running_tools: std.ArrayList(*ToolResult) = .empty,
+    /// Calls that `present` saw whose look may still change.
+    presented_tools: std.ArrayList(*ToolResult) = .empty,
     /// Number of tool calls currently stored in `items`.
     tool_count: usize = 0,
     /// True while staging messages for a prepended replay page.
@@ -217,6 +259,7 @@ pub const Transcript = struct {
         self.held.deinit(self.gpa);
         self.tools_by_id.deinit(self.gpa);
         self.running_tools.deinit(self.gpa);
+        self.presented_tools.deinit(self.gpa);
         self.tool_pool.deinit(self.gpa);
         self.images.deinit(self.gpa);
         self.* = undefined;
@@ -339,6 +382,7 @@ pub const Transcript = struct {
         self.items.shrinkRetainingCapacity(kept);
         self.tools_by_id.clearRetainingCapacity();
         self.running_tools.clearRetainingCapacity();
+        self.presented_tools.clearRetainingCapacity();
         self.tool_count = 0;
         _ = self.tool_pool.reset(self.gpa, .retain_capacity);
         self.tool_action_click = null;
@@ -859,7 +903,11 @@ pub const Transcript = struct {
 
     /// Whether `item` takes no rows.
     pub fn hides(self: *const Transcript, item: *const Item) bool {
-        return item.* == .thinking and self.thinking == .hidden;
+        return switch (item.*) {
+            .thinking => self.thinking == .hidden,
+            .tool => |tool| tool.held == .hidden,
+            else => false,
+        };
     }
 
     /// Steps the tools display from coalesced to collapsed to expanded, and
@@ -908,11 +956,12 @@ pub const Transcript = struct {
                 },
                 else => continue,
             };
+            const pending = tool.held == .hidden;
             if (tool.parent) |parent| {
-                row.* = .{ .depth = 0, .shown = true };
+                row.* = .{ .depth = 0, .shown = !pending };
                 if (seen.get(parent)) |at| {
                     const above = items[at].tool;
-                    row.* = .{ .depth = rows[at].depth +| 1, .shown = rows[at].shown and above.open };
+                    row.* = .{ .depth = rows[at].depth +| 1, .shown = rows[at].shown and above.open and !pending };
                     out[at].children += 1;
                 }
                 place.* = .{ .depth = row.depth, .hidden = !row.shown };
@@ -923,8 +972,8 @@ pub const Transcript = struct {
                 if (place.group) |heads| group = heads;
                 const grouped = group != null;
                 const open = if (group) |known| known.open else true;
-                row.* = .{ .depth = @intFromBool(grouped), .shown = open };
-                if (place.group == null) place.* = .{ .depth = @intFromBool(grouped and open), .hidden = !open };
+                row.* = .{ .depth = @intFromBool(grouped), .shown = open and !pending };
+                if (place.group == null) place.* = .{ .depth = @intFromBool(grouped and open), .hidden = !row.shown };
             }
             try seen.put(arena, tool.id, index);
         }
@@ -932,7 +981,8 @@ pub const Transcript = struct {
     }
 
     fn groupable(tool: *const ToolResult) bool {
-        return tool.parent == null and tool.visualState() != .failed and tool.visualState() != .running;
+        return tool.parent == null and tool.held != .hidden and
+            tool.visualState() != .failed and tool.visualState() != .running;
     }
 
     fn findGroups(self: *const Transcript, out: []Place) void {
@@ -954,7 +1004,7 @@ pub const Transcript = struct {
         var last = index;
         var next = index + 1;
         while (next < items.len) : (next += 1) switch (items[next]) {
-            .tool => |tool| if (tool.parent == null) {
+            .tool => |tool| if (tool.parent == null and tool.held != .hidden) {
                 if (!groupable(tool)) break;
                 last = next;
             },
@@ -975,7 +1025,7 @@ pub const Transcript = struct {
         while (at > 0) {
             at -= 1;
             switch (items[at]) {
-                .tool => |tool| if (tool.parent == null) {
+                .tool => |tool| if (tool.parent == null and tool.held != .hidden) {
                     if (!groupable(tool)) break;
                     head = at;
                 },
@@ -1264,6 +1314,38 @@ pub const Transcript = struct {
         return self.insertTool(self.items.items.len, tool);
     }
 
+    /// Updates how each live call looks at `now_ms` on the awake clock: a
+    /// call shows nothing until it has run for `ToolResult.show_delay_ms`,
+    /// and a call that showed as running keeps that look for at least
+    /// `ToolResult.min_running_ms`. Returns when a look changes next.
+    pub fn present(self: *Transcript, now_ms: i64) std.mem.Allocator.Error!?i64 {
+        for (self.running_tools.items) |tool| {
+            if (tool.seen_ms != null) continue;
+            try self.presented_tools.append(self.gpa, tool);
+            tool.seen_ms = now_ms;
+        }
+
+        var next: ?i64 = null;
+        var index: usize = 0;
+        while (index < self.presented_tools.items.len) {
+            const tool = self.presented_tools.items[index];
+            if (tool.state != .running and tool.done_ms == null) tool.done_ms = now_ms;
+            const shown = ToolResult.presentation(tool.seen_ms.?, tool.done_ms, now_ms);
+            if (shown.held != tool.held) {
+                tool.held = shown.held;
+                self.generation +%= 1;
+            }
+
+            if (shown.next) |at| next = @min(at, next orelse at);
+            if (tool.done_ms != null and shown.held == .none) {
+                _ = self.presented_tools.swapRemove(index);
+            } else {
+                index += 1;
+            }
+        }
+        return next;
+    }
+
     /// Returns the running tool calls and the calls with a running background
     /// job. Active foreground calls are ordered by `tool_start` arrival.
     pub fn runningTools(self: *const Transcript) []const *ToolResult {
@@ -1278,6 +1360,9 @@ pub const Transcript = struct {
                     if (found == tool) _ = self.tools_by_id.remove(tool.id);
                 }
                 self.removeRunning(tool);
+                if (std.mem.findScalar(*ToolResult, self.presented_tools.items, tool)) |index| {
+                    _ = self.presented_tools.swapRemove(index);
+                }
                 item.deinit(self.gpa);
                 self.tool_pool.destroy(tool);
             },
@@ -2323,6 +2408,84 @@ test "running tool calls stay outside coalesced groups and fold in once complete
     const after = try transcript.places(arena);
     try testing.expectEqual(@as(?usize, 2), if (after[0].group) |g| g.last else null);
     try testing.expect(after[2].hidden);
+}
+
+test "a call shows nothing until it has run for the show delay" {
+    const cases = [_]struct { done: ?i64, now: i64, held: ToolResult.Held, next: ?i64 }{
+        .{ .done = null, .now = 1000, .held = .hidden, .next = 1200 },
+        .{ .done = null, .now = 1199, .held = .hidden, .next = 1200 },
+        .{ .done = null, .now = 1200, .held = .none, .next = null },
+        .{ .done = 1150, .now = 1150, .held = .none, .next = null },
+        .{ .done = 1199, .now = 1300, .held = .none, .next = null },
+        .{ .done = 1250, .now = 1250, .held = .running, .next = 1600 },
+        .{ .done = 1250, .now = 1599, .held = .running, .next = 1600 },
+        .{ .done = 1250, .now = 1600, .held = .none, .next = null },
+        .{ .done = 1900, .now = 1900, .held = .none, .next = null },
+    };
+    for (cases) |case| {
+        const shown = ToolResult.presentation(1000, case.done, case.now);
+        try testing.expectEqual(case.held, shown.held);
+        try testing.expectEqual(case.next, shown.next);
+    }
+}
+
+test "a fast call appears done and a slow call keeps its running look for the minimum" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var transcript: Transcript = .init(gpa);
+    defer transcript.deinit();
+
+    transcript.apply(try makeCall(gpa, "fast"));
+    try testing.expectEqual(@as(?i64, 1200), try transcript.present(1000));
+    try testing.expect((try transcript.places(arena))[0].hidden);
+    transcript.apply(try makeResult(gpa, "fast", "ok", "ok", false));
+    try testing.expectEqual(@as(?i64, null), try transcript.present(1100));
+    try testing.expect(!(try transcript.places(arena))[0].hidden);
+    try testing.expectEqual(ToolResult.VisualState.ok, transcript.items.items[0].tool.visualState());
+
+    transcript.apply(try makeCall(gpa, "slow"));
+    try testing.expectEqual(@as(?i64, 2200), try transcript.present(2000));
+    try testing.expect((try transcript.places(arena))[1].hidden);
+    try testing.expectEqual(@as(?i64, null), try transcript.present(2200));
+    try testing.expect(!(try transcript.places(arena))[1].hidden);
+    transcript.apply(try makeResult(gpa, "slow", "boom", "boom", true));
+    try testing.expectEqual(@as(?i64, 2600), try transcript.present(2250));
+    try testing.expectEqual(ToolResult.VisualState.running, transcript.items.items[1].tool.visualState());
+    try testing.expectEqual(@as(?i64, null), try transcript.present(2600));
+    try testing.expectEqual(ToolResult.VisualState.failed, transcript.items.items[1].tool.visualState());
+}
+
+test "a pending call does not split a coalesced group" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var transcript: Transcript = .init(gpa);
+    defer transcript.deinit();
+    transcript.setTools(.coalesced);
+
+    transcript.apply(try makeCall(gpa, "c1"));
+    transcript.apply(try makeResult(gpa, "c1", "ok", "ok", false));
+    transcript.apply(try makeCall(gpa, "c2"));
+    transcript.apply(try makeResult(gpa, "c2", "ok", "ok", false));
+    transcript.apply(try makeCall(gpa, "c3"));
+    _ = try transcript.present(1000);
+    transcript.apply(try makeCall(gpa, "c4"));
+    transcript.apply(try makeResult(gpa, "c4", "ok", "ok", false));
+    _ = try transcript.present(1050);
+
+    const pending = try transcript.places(arena);
+    try testing.expectEqual(@as(?usize, 3), if (pending[0].group) |g| g.last else null);
+    try testing.expectEqual(@as(?Group, null), pending[2].group);
+
+    transcript.setTools(.collapsed);
+    const ungrouped = try transcript.places(arena);
+    try testing.expect(ungrouped[2].hidden);
+    try testing.expect(!ungrouped[3].hidden);
 }
 
 test "streaming tool_call updates in place when completed call arrives" {

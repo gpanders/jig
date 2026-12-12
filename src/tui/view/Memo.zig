@@ -39,6 +39,7 @@ pub const Key = struct {
     depth: u8 = 0,
     children: u32 = 0,
     state: transcripts.State = .ok,
+    held: transcripts.ToolResult.Held = .none,
     /// How many whole seconds a running call has run.
     seconds: ?i64 = null,
     /// The parse that a block came from.

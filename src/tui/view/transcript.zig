@@ -234,6 +234,7 @@ fn keyOf(
             key.scroll = tool.scroll;
             key.full = tool.full;
             key.state = tool.state;
+            key.held = tool.held;
             if (tool.state == .running) {
                 if (tool.started_ms) |started| {
                     key.seconds = @divFloor(now_ms - started, std.time.ms_per_s);

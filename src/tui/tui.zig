@@ -1082,6 +1082,11 @@ pub const Tui = struct {
         try self.showChrome();
     }
 
+    fn onToolsTick(self: *Tui, ctx: *vxfw.EventContext) anyerror!void {
+        try self.animate();
+        ctx.redraw = true;
+    }
+
     fn onJobsTick(self: *Tui, ctx: *vxfw.EventContext) anyerror!void {
         try self.showChrome();
         ctx.redraw = true;
@@ -2769,8 +2774,21 @@ pub const Tui = struct {
 
     /// Redraws as often as the fastest animation that shows needs, or stops.
     fn animate(self: *Tui) !void {
+        try self.presentTools();
         if (self.screen.animate(self.spinInterval())) |tick| try self.timers.arm(tick);
         try self.armJobsReveal();
+    }
+
+    fn presentTools(self: *Tui) !void {
+        const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+        var earliest: ?i64 = null;
+        for (self.workspace.feeds.items) |feed| {
+            if (feed.replaying) continue;
+            const at = try feed.transcript.present(now_ms) orelse continue;
+            earliest = @min(at, earliest orelse at);
+        }
+        const at = earliest orelse return;
+        try self.armTimer(at - now_ms, onToolsTick);
     }
 
     fn armJobsReveal(self: *Tui) !void {
@@ -2810,6 +2828,13 @@ pub const Tui = struct {
                 fastest = @min(bg_ms, fastest orelse bg_ms);
                 break;
             }
+        }
+        const held = for (pane.feed.transcript.presented_tools.items) |tool| {
+            if (tool.held == .running) break true;
+        } else false;
+        if (held) {
+            const ms = view.look.running.redrawInterval(&self.palette) orelse std.time.ms_per_s;
+            return @min(ms, fastest orelse ms);
         }
         if (!pane.feed.transcript.running) return fastest;
         for (running) |tool| {
@@ -6582,6 +6607,16 @@ const Harness = struct {
         try testing.expect(try self.tui.handle(.{ .core = .{ .message = message } }));
     }
 
+    /// Shows the calls that wait for the show delay as if it had passed.
+    fn showTools(self: *Harness) !void {
+        for (self.tui.workspace.feeds.items) |feed| {
+            for (feed.transcript.presented_tools.items) |tool| {
+                if (tool.seen_ms) |seen| tool.seen_ms = seen - transcripts.ToolResult.show_delay_ms;
+            }
+        }
+        try self.tui.presentTools();
+    }
+
     /// Applies `message` as part of the subscription to `agent`.
     fn applyFor(self: *Harness, agent: []const u8, message: protocol.Message) !void {
         const owned_agent = dupe(agent) catch |err| {
@@ -6907,6 +6942,7 @@ test "an agent call row shows its agent's state, activity and calls as they chan
     defer screen.deinit();
 
     try startAgentCall(&harness, "Reading src", 1);
+    try harness.showTools();
     try tui.draw(screen.win);
     try testing.expect(try screenHas(&screen, arena, "Reading src \u{b7} 1 call"));
 
@@ -8596,6 +8632,44 @@ test "spinners redraw at the fastest active interval and stop when none show" {
     try harness.apply(.{ .job_end = .{ .id = try dupe("s1/1"), .status = .completed, .ended_ms = 100 } });
     harness.tui.pane.view.job_rows = &.{};
     try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
+}
+
+test "a running call shows after the show delay and keeps its running look for the minimum" {
+    var sim: helpers.Sim = undefined;
+    try sim.init(.{});
+    defer sim.deinit();
+    const io = sim.io(0);
+    var harness: Harness = undefined;
+    try harness.init(io);
+    defer harness.deinit();
+    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
+    try harness.tui.timers.start(&harness.tui.loop.queue);
+    const gpa = testing.allocator;
+
+    const start = std.Io.Clock.awake.now(io);
+    try harness.apply(.{ .tool_call = .{
+        .id = try dupe("call"),
+        .name = try dupe("bash"),
+        .summary = try .init(gpa, &.{.{ .text = "ls" }}),
+    } });
+    const tool = harness.tui.pane.feed.transcript.items.items[0].tool;
+    try testing.expectEqual(transcripts.ToolResult.Held.hidden, tool.held);
+    while (tool.held == .hidden) try harness.applyUntilTick();
+    try testing.expectEqual(transcripts.ToolResult.show_delay_ms, start.untilNow(io, .awake).toMilliseconds());
+
+    try harness.apply(.{ .tool_result = .{
+        .call_id = try dupe("call"),
+        .is_error = false,
+        .summary = try .init(gpa, &.{}),
+        .time = 0,
+    } });
+    try testing.expectEqual(transcripts.ToolResult.Held.running, tool.held);
+    while (tool.held == .running) try harness.applyUntilTick();
+    try testing.expectEqual(
+        transcripts.ToolResult.show_delay_ms + transcripts.ToolResult.min_running_ms,
+        start.untilNow(io, .awake).toMilliseconds(),
+    );
+    try testing.expectEqual(transcripts.ToolResult.VisualState.ok, tool.visualState());
 }
 
 test "color reports enable smooth RGB pulsing and update spinInterval" {
@@ -12763,6 +12837,7 @@ test "tool action icon hover clears when the pointer moves away" {
         .{ .name = "tool.stop", .label = "Stop", .key = "alt+x" },
         .{ .name = "tool.background", .label = "Background", .key = "alt+b" },
     });
+    try harness.showTools();
     try tui.draw(screen.win);
 
     var icon_y: ?u16 = null;
