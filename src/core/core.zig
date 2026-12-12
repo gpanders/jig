@@ -3667,6 +3667,9 @@ pub const Core = struct {
         arena: std.mem.Allocator,
         req: tools.agent.SpawnRequest,
     ) tools.Result {
+        if (call.background and !self.jobs.hasCapacity()) {
+            return tools.fail(arena, "cannot start background job: maximum running jobs reached", .{});
+        }
         const parent = env.metadata;
         const caller_id = if (agent_id.len > 0) agent_id else (parent.agent_id orelse self.id);
         const caller_place = self.enterPlaceOf(caller_id) orelse
@@ -3950,9 +3953,9 @@ pub const Core = struct {
     }
 
     /// Ends the run of the agent `number` and stops its jobs, as `caller`
-    /// (an agent id, or null for the user). Stopping a job that tracks the
-    /// work of another agent stops that agent too. Returns the prompts in its
-    /// queue. Callable from any task but the loop's.
+    /// (an agent id, or null for the user). Stopping a job that waits for
+    /// another agent stops that agent too. Returns the prompts in its queue.
+    /// Callable from any task but the loop's.
     pub fn stopFrom(self: *Core, arena: std.mem.Allocator, caller: ?[]const u8, number: u32) tools.Result {
         var operation: Operation = .{ .kind = .stop, .caller = caller, .number = number, .arena = arena };
         self.operate(&operation);
@@ -18073,6 +18076,65 @@ test "a child agent's message to its parent runs the parent with the prompt and 
         try testing.expect(prompted);
         try testing.expectEqual(1, harness.log.count(.job_start));
         try testing.expectEqual(6, harness.script.count());
+    }
+}
+
+test "when job limit is full, agent__message to parent succeeds while agent__spawn fails without spawning" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var kinds: tools.agent.Agents = .{};
+        const registry = try agentRegistry(arena, &kinds);
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        options.limits.jobs = 1;
+
+        var root_waits: std.Io.Event = .unset;
+        var root_prompted: std.Io.Event = .unset;
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{
+                .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"work\"}")},
+                .finish = .tool_calls,
+                .prompt = "go",
+            },
+            .{ .text = &.{"waiting"}, .prompt = "go" },
+            .{
+                .calls = &.{
+                    toolCall("s", "agent__spawn", "{\"title\":\"two\",\"prompt\":\"sub\"}"),
+                    toolCall("m", "agent__message", "{\"to\":0,\"text\":\"ping\"}"),
+                },
+                .finish = .tool_calls,
+                .gate = &root_waits,
+                .prompt = "work",
+            },
+            .{ .text = &.{"child done"}, .gate = &root_prompted, .prompt = "work" },
+            .{ .text = &.{"got ping"}, .prompt = "go" },
+            .{ .text = &.{"noted"}, .prompt = "go" },
+        }, options);
+        defer harness.deinit();
+        defer root_waits.set(io);
+        defer root_prompted.set(io);
+
+        try harness.submit("go");
+        try harness.log.waitForRunEnds(1);
+        root_waits.set(io);
+        try harness.script.waitForStep(4);
+        root_prompted.set(io);
+        try harness.script.waitForCount(6);
+        try harness.waitIdle(harness.core.id);
+
+        const child_turn = harness.script.answered(3).?.messages;
+        const spawn_res = resultText(child_turn, "s");
+        const msg_res = resultText(child_turn, "m");
+        try testing.expect(std.mem.find(u8, spawn_res, "maximum running jobs reached") != null);
+        try testing.expectEqualStrings("sent to agent 0", msg_res);
+        try testing.expectEqual(1, harness.log.count(.agent_start));
+        try testing.expectEqual(1, harness.log.count(.job_start));
     }
 }
 

@@ -475,9 +475,12 @@ pub const Jobs = struct {
             self.job.steps_ended = true;
         }
 
+        pub const SetNextError = Allocator.Error || error{StateTooLarge};
+
         /// Records the state of the call's current continue step. A restart
         /// resumes the job from it.
-        pub fn setNext(self: Handle, state: []const u8) Allocator.Error!void {
+        pub fn setNext(self: Handle, state: []const u8) SetNextError!void {
+            if (state.len > tools.max_continue_state_bytes) return error.StateTooLarge;
             const jobs = self.job.jobs;
             const copy = try jobs.gpa.dupe(u8, state);
             jobs.mutex.lockUncancelable(jobs.io);
@@ -4273,4 +4276,75 @@ test "Jobs.reserveId and resumeCall reject zero and max u32 ids without overflow
     try testing.expectEqual(std.math.maxInt(u32) - 1, near_max);
     try testing.expectError(error.InvalidId, jobs.startCall(ctx, &Stepper.tool, "{}"));
     jobs.shutdown();
+}
+
+test "continueInBackground runs final execute when jobs are full and rejects continuations without blocking" {
+    const testing = std.testing;
+    const Registry = @import("registry.zig").Registry;
+    const Flexible = struct {
+        const Self = @This();
+        continued: bool = false,
+
+        fn execute(_: *const tools.Tool, _: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
+            if (std.mem.find(u8, args_json, "\"finish\":true") != null) {
+                return tools.plainResult(arena, "immediate", false);
+            }
+            return tools.continueWith(arena, .{ .n = 1 });
+        }
+
+        fn step(self_tool: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(self_tool.ctx.?));
+            self.continued = true;
+            return tools.plainResult(arena, "finished", false);
+        }
+    };
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var state: Flexible = .{};
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{
+        .name = "flexible",
+        .description = "Optionally continues in background.",
+        .parameters_json = "{}",
+        .background = .always,
+        .ctx = &state,
+        .execute = Flexible.execute,
+        .@"continue" = Flexible.step,
+    });
+    const reg = builder.registry();
+
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    jobs.setMaxRunning(0);
+    var abort: Latch = .{};
+    const ctx: tools.Context = .{
+        .env = .{ .io = testing.io, .gpa = testing.allocator, .environ = .empty, .metadata = .{ .agent_id = "s" } },
+        .call = .{ .abort = &abort },
+        .runtime = .{ .direct_jobs = &jobs },
+    };
+
+    const immediate = reg.call(ctx, arena, "flexible", "{\"finish\":true}");
+    try testing.expect(!immediate.is_error);
+    try testing.expectEqualStrings("immediate", immediate.text);
+    try testing.expect(!state.continued);
+
+    const limited = reg.call(ctx, arena, "flexible", "{}");
+    try testing.expect(limited.is_error);
+    try testing.expect(std.mem.find(u8, limited.text, "maximum running jobs reached") != null);
+    try testing.expect(!state.continued);
+
+    const no_jobs_ctx: tools.Context = .{
+        .env = .{ .io = testing.io, .gpa = testing.allocator, .environ = .empty, .metadata = .{ .agent_id = "s" } },
+        .call = .{ .abort = &abort },
+    };
+    const direct = reg.call(no_jobs_ctx, arena, "flexible", "{\"finish\":true}");
+    try testing.expect(!direct.is_error);
+    try testing.expectEqualStrings("immediate", direct.text);
+
+    const unavailable = reg.call(no_jobs_ctx, arena, "flexible", "{}");
+    try testing.expect(unavailable.is_error);
+    try testing.expect(std.mem.find(u8, unavailable.text, "background jobs are not available") != null);
+    try testing.expect(!state.continued);
 }

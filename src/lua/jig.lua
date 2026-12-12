@@ -15,6 +15,10 @@ jig = {}
 ---@field agent? string Optional agent definition name (defaults to `"default"`).
 ---@field cwd? string Optional working directory for the child agent, absolute or relative to the caller's working directory.
 
+---@class jig.Spawned Result returned by `ctx.spawn`.
+---@field number integer Agent number of the spawned child agent.
+---@field agent string Agent ID of the spawned child agent.
+
 ---@class jig.InterruptOptions Options passed to `ctx.interrupt`.
 ---@field agent? integer Target agent number (defaults to this context's agent).
 ---@field reason? string Stops the active run with this warning notice and history marker instead of `"interrupted"`.

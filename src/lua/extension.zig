@@ -2719,7 +2719,10 @@ const ToolRun = struct {
         const same_text = kind == c.LUA_TSTRING and has_text and
             std.mem.eql(u8, lua.string(state, -3).?, lua.string(state, -1).?);
         const plain = !is_error and kind == c.LUA_TSTRING and (!has_text or same_text);
-        const details_json = if (kind == c.LUA_TNIL or plain) "" else encode(state, self.arena, -3, who);
+        const details_json = if (kind == c.LUA_TNIL or plain or isContinuation(state, -3))
+            ""
+        else
+            encode(state, self.arena, -3, who);
         const shown: ?c_int = if (is_error) -2 else if (has_text) -1 else if (plain) -3 else null;
         const text = if (shown) |index| blk: {
             var len: usize = 0;
@@ -2729,16 +2732,24 @@ const ToolRun = struct {
         self.result = self.made(text, is_error, details_json);
     }
 
+    fn isContinuation(state: State, index: c_int) bool {
+        if (c.lua_type(state, index) != c.LUA_TTABLE) return false;
+        const marked = c.lua_rawgetp(state, index, &continuation_key) != c.LUA_TNIL;
+        c.lua_settop(state, -2);
+        return marked;
+    }
+
     /// The JSON state of the step's next step, when the step returned a
     /// value of `ctx.continue` and no error.
     fn continuation(self: *ToolRun, state: State) ?[]const u8 {
-        if (c.lua_type(state, -2) != c.LUA_TNIL or c.lua_type(state, -3) != c.LUA_TTABLE) return null;
-        const marked = c.lua_rawgetp(state, -3, &continuation_key) != c.LUA_TNIL;
-        c.lua_settop(state, -2);
-        if (!marked) return null;
+        if (c.lua_type(state, -2) != c.LUA_TNIL or !isContinuation(state, -3)) return null;
         _ = c.lua_rawgeti(state, -3, 1);
         defer c.lua_settop(state, -2);
-        return encode(state, self.arena, -1, "ctx.continue");
+        const encoded = encode(state, self.arena, -1, "ctx.continue");
+        if (encoded.len > tools.max_continue_state_bytes) {
+            lua.raise(state, "ctx.continue: state exceeds {d} bytes", .{tools.max_continue_state_bytes});
+        }
+        return encoded;
     }
 
     fn made(self: *ToolRun, text: []const u8, is_error: bool, details_json: []const u8) tools.Result {
@@ -2943,16 +2954,20 @@ fn runTool(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_j
         if (lt.execute) |function| return runStep(self, exec_at, function, .execute, ctx, arena, args_json);
         exec_at = lt.base.?;
     }
-    return renderNative(self, ctx, arena, exec_at.execute(exec_at, ctx, arena, args_json));
+    const result = exec_at.execute(exec_at, ctx, arena, args_json);
+    if (result.next != null and !ctx.call.background) return result;
+    return renderNative(self, ctx, arena, result);
 }
 
 /// Runs the Lua `continue` of `self`, or else the continue step of the tool
 /// that it extends.
 fn runContinue(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, state_json: []const u8) tools.Result {
-    const lt = luaTool(self).?;
-    if (lt.@"continue") |function| return runStep(self, self, function, .@"continue", ctx, arena, state_json);
-    const base = lt.base.?;
-    const result = base.@"continue".?(base, ctx, arena, state_json);
+    var cont_at: *const tools.Tool = self;
+    while (luaTool(cont_at)) |lt| {
+        if (lt.@"continue") |function| return runStep(self, cont_at, function, .@"continue", ctx, arena, state_json);
+        cont_at = lt.base.?;
+    }
+    const result = cont_at.@"continue".?(cont_at, ctx, arena, state_json);
     if (result.next != null) return result;
     return renderNative(self, ctx, arena, result);
 }
@@ -10736,6 +10751,140 @@ test "a jig.tool call runs continue steps from the state of ctx.continue" {
         ctx.runtime.?.tools = .{ .registry = &made };
         const resumed = made.find("count").?.resumeFrom(ctx, arena, "{\"n\":2,\"seen\":[7]}");
         try testing.expectEqualStrings("7,2,3", resumed.text);
+    }
+}
+
+test "ctx.continue rejects oversized state and returns error cleanly when paired with an error" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+
+        try t.loadClean(
+            \\jig.tool {
+            \\  name = "too_big",
+            \\  execute = function(ctx)
+            \\    return ctx.continue { blob = string.rep("x", 256 * 1024) }
+            \\  end,
+            \\  continue = function() return "never" end,
+            \\}
+            \\jig.tool {
+            \\  name = "cont_err",
+            \\  execute = function(ctx)
+            \\    return ctx.continue { n = 1 }, "boom"
+            \\  end,
+            \\  continue = function() return "never" end,
+            \\}
+        );
+
+        const big = t.call("too_big", "{}");
+        try testing.expect(big.is_error);
+        try testing.expect(std.mem.find(u8, big.text, "ctx.continue: state exceeds") != null);
+
+        const cont_err = t.call("cont_err", "{}");
+        try testing.expect(cont_err.is_error);
+        try testing.expectEqualStrings("boom", cont_err.text);
+        try testing.expectEqualStrings("", cont_err.details_json);
+    }
+}
+
+test "jig.tool two-level extends inherits continue and runs derived renderresult once" {
+    const NativeStepper = struct {
+        fn execute(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+            var res = tools.continueWith(arena, .{ .n = @as(u32, 41) });
+            res.text = "started";
+            res.details_json = "{\"val\":10}";
+            return res;
+        }
+
+        fn step(_: *const tools.Tool, _: tools.Context, arena: Allocator, state_json: []const u8) tools.Result {
+            const parsed = std.json.parseFromSliceLeaky(struct { n: u32 }, arena, state_json, .{}) catch unreachable;
+            var res = tools.plainResult(arena, "native done", false);
+            res.details_json = arena.print("{{\"val\":{d}}}", .{parsed.n + 1}) catch "";
+            return res;
+        }
+    };
+
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+
+        try t.builder.register(.{
+            .name = "native_step",
+            .description = "Native stepper.",
+            .parameters_json = "{}",
+            .execute = NativeStepper.execute,
+            .@"continue" = NativeStepper.step,
+        });
+        try t.loadClean(
+            \\a_renders = 0
+            \\c_renders = 0
+            \\nat_renders = 0
+            \\jig.tool {
+            \\  name = "step_a",
+            \\  execute = function(ctx) return ctx.continue { n = 1 } end,
+            \\  continue = function(_, state) return { val = state.n + 1 } end,
+            \\  renderresult = function(_, r)
+            \\    a_renders = a_renders + 1
+            \\    return "A:" .. tostring(r.result.val)
+            \\  end,
+            \\}
+            \\jig.tool { name = "step_b", extends = "step_a" }
+            \\jig.tool {
+            \\  name = "step_c",
+            \\  extends = "step_b",
+            \\  renderresult = function(_, r)
+            \\    c_renders = c_renders + 1
+            \\    return "C:" .. tostring(r.result.val)
+            \\  end,
+            \\}
+            \\jig.tool { name = "nat_b", extends = "native_step" }
+            \\jig.tool {
+            \\  name = "nat_c",
+            \\  extends = "nat_b",
+            \\  renderresult = function(_, r)
+            \\    nat_renders = nat_renders + 1
+            \\    return "NC:" .. tostring(r.result.val)
+            \\  end,
+            \\}
+            \\jig.tool {
+            \\  name = "counts",
+            \\  execute = function()
+            \\    return string.format("%d,%d,%d", a_renders, c_renders, nat_renders)
+            \\  end,
+            \\}
+        );
+
+        const res_c = t.call("step_c", "{}");
+        try testing.expect(!res_c.is_error);
+        try testing.expectEqualStrings("C:2", res_c.summary[0].text);
+
+        const res_nat = t.call("nat_c", "{}");
+        try testing.expect(!res_nat.is_error);
+        try testing.expectEqualStrings("NC:42", res_nat.summary[0].text);
+
+        try testing.expectEqualStrings("0,1,1", t.call("counts", "{}").text);
+
+        var jobs: tools.Jobs = .init(testing.allocator, io);
+        defer jobs.deinit();
+        const made = t.builder.registry();
+        var bg_ctx = t.dir.context();
+        bg_ctx.runtime = .{ .direct_jobs = &jobs, .tools = .{ .registry = &made } };
+        bg_ctx.env.metadata = .{ .agent = &agents.default, .agent_id = "s" };
+
+        const res_bg = made.call(bg_ctx, t.dir.arena(), "nat_c", "{\"background\":true}");
+        try testing.expect(!res_bg.is_error);
+        try testing.expectEqualStrings("NC:10", res_bg.summary[0].text);
+        const waited = made.call(bg_ctx, t.dir.arena(), "job__wait", "{\"id\":1,\"timeout\":5}");
+        try testing.expect(!waited.is_error);
+        try testing.expectEqualStrings("0,1,3", t.call("counts", "{}").text);
     }
 }
 

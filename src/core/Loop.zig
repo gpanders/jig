@@ -1270,8 +1270,8 @@ pub const Node = struct {
     pending_interrupt: ?Run.Interrupt = null,
     /// Optional custom reason for a stop interrupt, owned by `core.gpa`.
     stop_reason: ?[]const u8 = null,
-    /// The reply of the agent's current work, while an owner tracks it or a
-    /// caller waits for it. The loop holds a reference.
+    /// The reply of the agent's current work while a caller waits for it.
+    /// The loop holds a reference.
     reply: ?*Core.Reply = null,
 
     const State = enum { idle, running };

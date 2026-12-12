@@ -118,6 +118,7 @@ pub const RecipientResult = struct {
 
 pub const MessageResult = struct {
     recipients: []const RecipientResult,
+    job: ?u32 = null,
 };
 
 /// The state of the continue step of `agent__spawn` and `agent__message`.
@@ -622,6 +623,7 @@ test "agent__spawn and agent__message declare structured result schemas" {
     try testing.expect(std.mem.find(u8, message_tool.result_json, "\"recipients\":{\"type\":\"array\"") != null);
     try testing.expect(std.mem.find(u8, message_tool.result_json, "\"sent\":{\"type\":\"boolean\"}") != null);
     try testing.expect(std.mem.find(u8, message_tool.result_json, "\"error\":{\"type\":\"string\"}") != null);
+    try testing.expect(std.mem.find(u8, message_tool.result_json, "},\"job\":{\"type\":\"integer\"}") != null);
 }
 
 /// The agents that the last continue step waited for.

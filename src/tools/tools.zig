@@ -3,6 +3,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const Latch = @import("../base/Latch.zig");
+const owned = @import("../base/owned.zig");
 
 pub const read = @import("read.zig");
 pub const write = @import("write.zig");
@@ -31,6 +32,8 @@ pub const max_output_lines = 2000;
 pub const max_output_bytes = 50 * 1024;
 /// The most bytes of a long output that a file keeps.
 pub const max_spill_bytes = 64 * 1024 * 1024;
+/// The most bytes of JSON state a continue step may keep.
+pub const max_continue_state_bytes = 256 * 1024;
 
 /// `bytes` as a short size, such as `12 KB`.
 pub fn sizeText(arena: Allocator, bytes: u64) Allocator.Error![]const u8 {
@@ -572,6 +575,9 @@ pub const Result = struct {
 /// as JSON. The state holds plain data only.
 pub fn continueWith(arena: Allocator, state: anytype) Result {
     const json = std.json.Stringify.valueAlloc(arena, state, .{}) catch return fail(arena, "out of memory", .{});
+    if (json.len > max_continue_state_bytes) {
+        return fail(arena, "continue state exceeds {d} bytes", .{max_continue_state_bytes});
+    }
     return .{ .text = "", .next = json };
 }
 
@@ -754,18 +760,89 @@ pub const Tool = struct {
     }
 
     fn steps(self: *const Tool, ctx: Context, arena: Allocator, first: Result) Result {
-        var result = first;
+        var next_state = first.next orelse return first;
+        defer if (ctx.call.job) |handle| handle.endSteps();
         var step_ctx = ctx;
         step_ctx.turn = null;
         if (ctx.call.job != null) step_ctx.call.restart = null;
-        while (result.next) |state| {
-            const step = self.@"continue" orelse return fail(arena, "{s} has no continue step", .{self.name});
-            if (ctx.call.job) |handle| handle.setNext(state) catch return fail(arena, "out of memory", .{});
-            result = step(self, step_ctx, arena, state);
+
+        const backing = ctx.env.gpa orelse arena;
+        var step_arena: std.heap.ArenaAllocator = .init(backing);
+        defer step_arena.deinit();
+        var owned_state: ?[]u8 = null;
+        defer if (owned_state) |buf| backing.free(buf);
+
+        var nested: std.ArrayList(NestedCall) = .empty;
+        if (first.nested.len > 0) {
+            nested.appendSlice(arena, first.nested) catch return fail(arena, "out of memory", .{});
         }
-        if (first.next != null) if (ctx.call.job) |handle| handle.endSteps();
-        if (result.details_json.len == 0) result.details_json = first.details_json;
+
+        while (true) {
+            if (ctx.call.abort.isSet()) return failSteps("interrupted", arena, nested.items, .{});
+            if (next_state.len > max_continue_state_bytes) {
+                return failSteps("continue state exceeds {d} bytes", arena, nested.items, .{max_continue_state_bytes});
+            }
+            const step = self.@"continue" orelse {
+                return failSteps("{s} has no continue step", arena, nested.items, .{self.name});
+            };
+            if (ctx.call.job) |handle| handle.setNext(next_state) catch |err| return switch (err) {
+                error.StateTooLarge => failSteps(
+                    "continue state exceeds {d} bytes",
+                    arena,
+                    nested.items,
+                    .{max_continue_state_bytes},
+                ),
+                error.OutOfMemory => failSteps("out of memory", arena, nested.items, .{}),
+            };
+
+            _ = step_arena.reset(.retain_capacity);
+            var current = step(self, step_ctx, step_arena.allocator(), next_state);
+            appendNested(arena, &nested, current.nested) catch {
+                return failSteps("out of memory", arena, nested.items, .{});
+            };
+            current.nested = &.{};
+
+            if (current.next) |following| {
+                if (following.len > max_continue_state_bytes) {
+                    return failSteps(
+                        "continue state exceeds {d} bytes",
+                        arena,
+                        nested.items,
+                        .{max_continue_state_bytes},
+                    );
+                }
+                const copied = backing.dupe(u8, following) catch {
+                    return failSteps("out of memory", arena, nested.items, .{});
+                };
+                if (owned_state) |prev| backing.free(prev);
+                owned_state = copied;
+                next_state = copied;
+                continue;
+            }
+
+            var final = owned.dupe(arena, current) catch {
+                return failSteps("out of memory", arena, nested.items, .{});
+            };
+            if (final.details_json.len == 0) final.details_json = first.details_json;
+            final.nested = nested.items;
+            return final;
+        }
+    }
+
+    fn failSteps(comptime fmt: []const u8, arena: Allocator, nested: []const NestedCall, args: anytype) Result {
+        var result = fail(arena, fmt, args);
+        result.nested = nested;
         return result;
+    }
+
+    fn appendNested(
+        arena: Allocator,
+        out: *std.ArrayList(NestedCall),
+        items: []const NestedCall,
+    ) Allocator.Error!void {
+        if (items.len == 0) return;
+        try out.ensureUnusedCapacity(arena, items.len);
+        for (items) |item| out.appendAssumeCapacity(try owned.dupe(arena, item));
     }
 
     /// Effective background policy for this tool under `mode`.
@@ -2375,4 +2452,169 @@ test "a continuation from a tool without a continue step fails the call" {
     const result = tool.run(ctx, arena_state.allocator(), "{}");
     try testing.expect(result.is_error);
     try testing.expectEqualStrings("counter has no continue step", result.text);
+}
+
+test "Tool.steps stops between steps when abort is set" {
+    const Aborting = struct {
+        const Self = @This();
+        abort: *Latch,
+        io: std.Io,
+        steps_ran: u32 = 0,
+
+        fn execute(_: *const Tool, _: Context, arena: Allocator, _: []const u8) Result {
+            return continueWith(arena, .{ .n = @as(u32, 1) });
+        }
+
+        fn step(self_tool: *const Tool, _: Context, arena: Allocator, _: []const u8) Result {
+            const self: *Self = @ptrCast(@alignCast(self_tool.ctx.?));
+            self.steps_ran += 1;
+            self.abort.set(self.io);
+            if (self.steps_ran >= 5) return plainResult(arena, "did not abort", false);
+            return continueWith(arena, .{ .n = self.steps_ran + 1 });
+        }
+    };
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var abort: Latch = .{};
+    var state: Aborting = .{ .abort = &abort, .io = testing.io };
+    const tool: Tool = .{
+        .name = "aborting",
+        .description = "Aborts after first step.",
+        .parameters_json = "{}",
+        .ctx = &state,
+        .execute = Aborting.execute,
+        .@"continue" = Aborting.step,
+    };
+    const ctx: Context = .{
+        .env = .{ .io = testing.io, .gpa = testing.allocator, .environ = .empty },
+        .call = .{ .abort = &abort },
+    };
+    const result = tool.run(ctx, arena_state.allocator(), "{}");
+    try testing.expect(result.is_error);
+    try testing.expectEqualStrings("interrupted", result.text);
+    try testing.expectEqual(1, state.steps_ran);
+}
+
+test "Tool.steps bounds memory across many continue steps" {
+    const CountingAllocator = @import("../base/CountingAllocator.zig");
+    const Churned = struct {
+        fn execute(_: *const Tool, _: Context, arena: Allocator, _: []const u8) Result {
+            return continueWith(arena, .{ .n = @as(u32, 0) });
+        }
+
+        fn step(_: *const Tool, _: Context, arena: Allocator, state_json: []const u8) Result {
+            const parsed = std.json.parseFromSliceLeaky(struct { n: u32 }, arena, state_json, .{}) catch unreachable;
+            const scratch = arena.alloc(u8, 4096) catch unreachable;
+            @memset(scratch, 'x');
+            if (parsed.n < 200) return continueWith(arena, .{ .n = parsed.n + 1 });
+            return plainResult(arena, "done", false);
+        }
+    };
+
+    var counted: CountingAllocator = .init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(counted.allocator());
+    defer arena_state.deinit();
+    var abort: Latch = .{};
+    const tool: Tool = .{
+        .name = "churned",
+        .description = "Allocates scratch memory each step.",
+        .parameters_json = "{}",
+        .execute = Churned.execute,
+        .@"continue" = Churned.step,
+    };
+    const ctx: Context = .{
+        .env = .{ .io = testing.io, .gpa = counted.allocator(), .environ = .empty },
+        .call = .{ .abort = &abort },
+    };
+    const result = tool.run(ctx, arena_state.allocator(), "{}");
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("done", result.text);
+    try testing.expect(counted.counts().peak < 128 * 1024);
+}
+
+test "Tool.steps rejects oversized continue state" {
+    const Huge = struct {
+        fn execute(_: *const Tool, _: Context, arena: Allocator, _: []const u8) Result {
+            const big = arena.alloc(u8, 256 * 1024 + 1) catch unreachable;
+            @memset(big, 'a');
+            return .{ .text = "", .next = big };
+        }
+
+        fn step(_: *const Tool, _: Context, arena: Allocator, _: []const u8) Result {
+            return plainResult(arena, "should not run", false);
+        }
+    };
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var abort: Latch = .{};
+    const tool: Tool = .{
+        .name = "huge",
+        .description = "Emits oversized continue state.",
+        .parameters_json = "{}",
+        .execute = Huge.execute,
+        .@"continue" = Huge.step,
+    };
+    const ctx: Context = .{
+        .env = .{ .io = testing.io, .gpa = testing.allocator, .environ = .empty },
+        .call = .{ .abort = &abort },
+    };
+    const result = tool.run(ctx, arena_state.allocator(), "{}");
+    try testing.expect(result.is_error);
+    try testing.expect(std.mem.find(u8, result.text, "continue state exceeds") != null);
+}
+
+test "Tool.steps preserves and concatenates nested calls across steps" {
+    const NestedStepper = struct {
+        fn makeNested(arena: Allocator, id: []const u8) []const NestedCall {
+            const items = arena.alloc(NestedCall, 1) catch unreachable;
+            items[0] = .{
+                .call_id = arena.dupe(u8, id) catch unreachable,
+                .parent_call_id = "p",
+                .name = "inner",
+            };
+            return items;
+        }
+
+        fn execute(_: *const Tool, _: Context, arena: Allocator, _: []const u8) Result {
+            var res = continueWith(arena, .{ .n = @as(u32, 1) });
+            res.nested = makeNested(arena, "n0");
+            return res;
+        }
+
+        fn step(_: *const Tool, _: Context, arena: Allocator, state_json: []const u8) Result {
+            const parsed = std.json.parseFromSliceLeaky(struct { n: u32 }, arena, state_json, .{}) catch unreachable;
+            if (parsed.n == 1) {
+                var res = continueWith(arena, .{ .n = @as(u32, 2) });
+                res.nested = makeNested(arena, "n1");
+                return res;
+            }
+            var res = plainResult(arena, "ok", false);
+            res.nested = makeNested(arena, "n2");
+            return res;
+        }
+    };
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var abort: Latch = .{};
+    const tool: Tool = .{
+        .name = "nested_stepper",
+        .description = "Records nested calls on each step.",
+        .parameters_json = "{}",
+        .execute = NestedStepper.execute,
+        .@"continue" = NestedStepper.step,
+    };
+    const ctx: Context = .{
+        .env = .{ .io = testing.io, .gpa = testing.allocator, .environ = .empty },
+        .call = .{ .abort = &abort },
+    };
+    const result = tool.run(ctx, arena_state.allocator(), "{}");
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("ok", result.text);
+    try testing.expectEqual(3, result.nested.len);
+    try testing.expectEqualStrings("n0", result.nested[0].call_id);
+    try testing.expectEqualStrings("n1", result.nested[1].call_id);
+    try testing.expectEqualStrings("n2", result.nested[2].call_id);
 }
