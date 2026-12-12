@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { loadPages, renderPage, symbolLine } from "../pages.ts";
+import { isHighlightLanguage, loadPages, renderPage, symbolLine } from "../pages.ts";
 
 const files: Record<string, string> = {
   "core/Loop.zig": ["const std = @import(\"std\");", "", "pub fn advanceAgent(self: *Loop) void {", "    _ = self;", "}"].join("\n"),
@@ -116,6 +116,10 @@ test("the guide pages resolve every file, symbol, and section link against src",
       return existsSync(file) ? readFileSync(file, "utf8") : undefined;
     },
     blob: (path, line) => `https://code/${path}${line ? `#L${line}` : ""}`,
+    highlight: (code, lang) => {
+      if (!isHighlightLanguage(lang)) throw new Error(`no highlighting for ${lang}`);
+      return `<pre>${code.length}</pre>`;
+    },
   });
   assert.ok(pages.sections.length > 0);
 });

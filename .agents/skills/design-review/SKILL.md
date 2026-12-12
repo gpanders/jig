@@ -51,7 +51,7 @@ correct and finds design problems in new code.
 ## Pages
 
 - `index.md` is the introduction. Each section is `NN-slug.md`. Its
-  first line is `# N. Title`. Its address is `/docs/slug`.
+  first line is `# N. Title`. Its address is `/docs/architecture/slug`.
 - A section ends with a list under `**Why it is this way**`. Each item
   gives the reason for one design choice.
 - `<!-- module-map -->` shows the interactive module map at that place.

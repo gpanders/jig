@@ -9,9 +9,19 @@
 </script>
 
 <script lang="ts">
+  import { afterNavigate } from "$app/navigation";
   import type { Snippet } from "svelte";
 
   let { groups, children }: { groups: Group[]; children: Snippet } = $props();
+  let tocOpen = $state(false);
+
+  afterNavigate(() => {
+    tocOpen = false;
+  });
+
+  function closeToc() {
+    tocOpen = false;
+  }
 </script>
 
 <div class="page">
@@ -21,11 +31,11 @@
       <ol>
         {#each group.items as item (item.href)}
           <li class:current={item.current}>
-            <a href={item.href} aria-current={item.current ? "page" : undefined}>{item.title}</a>
+            <a href={item.href} aria-current={item.current ? "page" : undefined} onclick={closeToc}>{item.title}</a>
             {#if item.current && item.headings?.length}
               <ol class="headings">
                 {#each item.headings as heading (heading.id)}
-                  <li><a href="#{heading.id}">{heading.text}</a></li>
+                  <li><a href="#{heading.id}" onclick={closeToc}>{heading.text}</a></li>
                 {/each}
               </ol>
             {/if}
@@ -36,9 +46,9 @@
   {/snippet}
 
   <nav class="side" aria-label="Pages">{@render contents()}</nav>
-  <details class="toc">
+  <details class="toc" bind:open={tocOpen}>
     <summary>Contents</summary>
-    {@render contents()}
+    <nav aria-label="Pages">{@render contents()}</nav>
   </details>
 
   <div class="body">{@render children()}</div>

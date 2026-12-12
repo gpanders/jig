@@ -7,7 +7,7 @@ import { createHighlighter } from "shiki";
 import { defineConfig, type Plugin } from "vite";
 import { readCommits } from "./commits.ts";
 import { explore, layout, Machine } from "./src/lib/machine.ts";
-import { loadDocs, loadPages } from "./pages.ts";
+import { highlightLanguages, isHighlightLanguage, loadDocs, loadPages } from "./pages.ts";
 import { blobAt, fileAt, repo } from "./src/lib/links.ts";
 
 function currentCommit() {
@@ -35,14 +35,13 @@ const source = resolve("../src");
 const root = resolve("..");
 const docsDir = resolve(root, "docs");
 
-const languages = ["lua", "sh", "json", "markdown"];
-const highlighter = createHighlighter({ themes: ["github-light", "github-dark"], langs: languages });
+const highlighter = createHighlighter({ themes: ["github-light", "github-dark"], langs: [...highlightLanguages] });
 
 /** Returns the highlighted HTML of a code block. Throws on a language that is not loaded. */
 async function highlight() {
   const loaded = await highlighter;
   return (code: string, lang: string) => {
-    if (lang !== "text" && !languages.includes(lang)) throw new Error(`no highlighting for ${lang}`);
+    if (!isHighlightLanguage(lang)) throw new Error(`no highlighting for ${lang}`);
     return loaded.codeToHtml(code, {
       lang,
       themes: { light: "github-light", dark: "github-dark" },
@@ -53,26 +52,36 @@ async function highlight() {
 
 function pages(): Plugin {
   const id = "$pages";
+  const navId = "$pages-nav";
   const resolved = `\0${id}`;
+  const navResolved = `\0${navId}`;
   return {
     name: "jig-pages",
-    resolveId: (name) => (name === id ? resolved : undefined),
+    resolveId: (name) => (name === id ? resolved : name === navId ? navResolved : undefined),
     async load(name) {
-      if (name !== resolved) return;
+      if (name !== resolved && name !== navResolved) return;
       const loaded = loadPages(content, `${base}/architecture`, {
         read: (path) => {
           const file = resolve(source, path);
           return existsSync(file) ? readFileSync(file, "utf8") : undefined;
         },
         blob: (path, line) => blobAt(commit, path, line),
-        highlight: await highlight(),
+        highlight: name === resolved ? await highlight() : undefined,
       });
+      if (name === navResolved) {
+        const nav = {
+          sections: loaded.sections.map(({ slug, title, headings }) => ({ slug, title, headings })),
+        };
+        return `export default ${JSON.stringify(nav)};`;
+      }
       return `export default ${JSON.stringify(loaded)};`;
     },
     handleHotUpdate({ file, server }) {
       if (!file.startsWith(content)) return;
-      const module = server.moduleGraph.getModuleById(resolved);
-      if (module) server.moduleGraph.invalidateModule(module);
+      for (const moduleId of [resolved, navResolved]) {
+        const module = server.moduleGraph.getModuleById(moduleId);
+        if (module) server.moduleGraph.invalidateModule(module);
+      }
       server.ws.send({ type: "full-reload" });
     },
   };
@@ -80,23 +89,34 @@ function pages(): Plugin {
 
 function docs(): Plugin {
   const id = "$docs";
+  const navId = "$docs-nav";
   const resolved = `\0${id}`;
+  const navResolved = `\0${navId}`;
   return {
     name: "jig-docs",
-    resolveId: (name) => (name === id ? resolved : undefined),
+    resolveId: (name) => (name === id ? resolved : name === navId ? navResolved : undefined),
     async load(name) {
-      if (name !== resolved) return;
+      if (name !== resolved && name !== navResolved) return;
       for (const file of readdirSync(docsDir)) this.addWatchFile(resolve(docsDir, file));
       const loaded = loadDocs(docsDir, base, {
         file: (path) => (existsSync(resolve(root, path)) ? fileAt(commit, path) : undefined),
-        highlight: await highlight(),
+        highlight: name === resolved ? await highlight() : undefined,
       });
+      if (name === navResolved) {
+        const nav = {
+          intro: { headings: loaded.intro.headings },
+          pages: loaded.pages.map(({ slug, title, headings }) => ({ slug, title, headings })),
+        };
+        return `export default ${JSON.stringify(nav)};`;
+      }
       return `export default ${JSON.stringify(loaded)};`;
     },
     handleHotUpdate({ file, server }) {
       if (!file.startsWith(docsDir)) return;
-      const module = server.moduleGraph.getModuleById(resolved);
-      if (module) server.moduleGraph.invalidateModule(module);
+      for (const moduleId of [resolved, navResolved]) {
+        const module = server.moduleGraph.getModuleById(moduleId);
+        if (module) server.moduleGraph.invalidateModule(module);
+      }
       server.ws.send({ type: "full-reload" });
     },
   };

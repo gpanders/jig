@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { loadDocs, type DocsContext } from "../pages.ts";
+import { isHighlightLanguage, loadDocs, type DocsContext } from "../pages.ts";
 
 const context: DocsContext = {
   file: (path) => (path === "examples/tools/build.lua" ? `https://code/${path}` : undefined),
@@ -56,12 +56,14 @@ test("links between docs pages become page links and must resolve", () => {
   const pages = {
     "index.md": index,
     "keys.md": "# Keys\n\n## Key syntax\n",
-    "getting-started.md": "# Start\n\nSee [keys](keys.md), [syntax](keys.md#key-syntax), and [below](#install).\n\n## Install\n",
+    "getting-started.md":
+      "# Start\n\nSee [keys](./keys.md), [syntax](keys.md#key-syntax), [home](index.md), and [below](#install).\n\n## Install\n",
   };
   withDocs(pages, (dir) => {
     const html = loadDocs(dir, "/docs", context).pages[1].html;
     assert.match(html, /<a href="\/docs\/keys">keys<\/a>/);
     assert.match(html, /<a href="\/docs\/keys#key-syntax">syntax<\/a>/);
+    assert.match(html, /<a href="\/docs\/">home<\/a>/);
     assert.match(html, /<a href="#install">below<\/a>/);
   });
   withDocs({ ...pages, "keys.md": "# Keys\n" }, (dir) => {
@@ -69,6 +71,9 @@ test("links between docs pages become page links and must resolve", () => {
   });
   withDocs({ ...pages, "keys.md": "# Keys\n\nSee [gone](gone.md).\n" }, (dir) => {
     assert.throws(() => loadDocs(dir, "/docs", context), /keys\.md: gone\.md: no such page/);
+  });
+  withDocs({ ...pages, "keys.md": "# Keys\n\nSee [bad](javascript:alert(1)).\n" }, (dir) => {
+    assert.throws(() => loadDocs(dir, "/docs", context), /keys\.md: javascript:alert\(1\): unsupported link scheme/);
   });
 });
 
@@ -118,11 +123,29 @@ test("code blocks with a language are highlighted", () => {
   });
 });
 
-test("the docs pages resolve every link", () => {
+test("raw HTML in docs is escaped while figure comments are preserved", () => {
+  const pages = {
+    "index.md": index,
+    "keys.md": "# Keys\n\nUse <path> and <script>x</script>.\n\n<!-- figure agent-tree -->\n",
+    "getting-started.md": "# Start\n",
+  };
+  withDocs(pages, (dir) => {
+    const html = loadDocs(dir, "/docs", context).pages[0].html;
+    assert.match(html, /&lt;path&gt;/);
+    assert.match(html, /&lt;script&gt;x&lt;\/script&gt;/);
+    assert.doesNotMatch(html, /<script>/);
+    assert.match(html, /<!-- figure agent-tree -->/);
+  });
+});
+
+test("the docs pages resolve every link and use supported code block languages", () => {
   const root = resolve(import.meta.dirname, "../..");
   const docs = loadDocs(resolve(root, "docs"), "/docs", {
     file: (path) => (existsSync(resolve(root, path)) ? `https://code/${path}` : undefined),
-    highlight: (code) => `<pre>${code.length}</pre>`,
+    highlight: (code, lang) => {
+      if (!isHighlightLanguage(lang)) throw new Error(`no highlighting for ${lang}`);
+      return `<pre>${code.length}</pre>`;
+    },
   });
   assert.ok(docs.pages.length > 0);
 });

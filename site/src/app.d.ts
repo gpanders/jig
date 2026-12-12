@@ -13,9 +13,21 @@ declare module "$pages" {
   export default pages;
 }
 
+declare module "$pages-nav" {
+  import type { Heading } from "#lib/pages.ts";
+  const pages: { sections: { slug: string; title: string; headings: Heading[] }[] };
+  export default pages;
+}
+
 declare module "$docs" {
   import type { Docs } from "#lib/pages.ts";
   const docs: Docs;
+  export default docs;
+}
+
+declare module "$docs-nav" {
+  import type { Heading } from "#lib/pages.ts";
+  const docs: { intro: { headings: Heading[] }; pages: { slug: string; title: string; headings: Heading[] }[] };
   export default docs;
 }
 

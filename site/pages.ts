@@ -24,8 +24,17 @@ export type DocsContext = {
   highlight?: (code: string, lang: string) => string;
 };
 
+/** Code block languages supported by the site highlighter. */
+export const highlightLanguages = ["lua", "sh", "json", "markdown"] as const;
+
+/** Returns whether `lang` can be highlighted by the site build. */
+export function isHighlightLanguage(lang: string): boolean {
+  return lang === "text" || (highlightLanguages as readonly string[]).includes(lang);
+}
+
 const sourceRef = /^([\w/]+\.zig)(?::([\w.]+))?$/;
 const sectionRef = /\bsection (\d+)\b/gi;
+const figureComment = /^<!--\s*figure\s+[a-z-]+\s*-->\s*$/;
 
 const escapeHtml = (text: string) =>
   text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -138,6 +147,9 @@ export function renderPage(markdown: string, context: Context): Rendered {
         if (depth === 2) headings.push({ id, text: plain });
         return `<h${depth} id="${id}">${this.parser.parseInline(tokens)}</h${depth}>\n`;
       },
+      html({ text }: Tokens.HTML | Tokens.Tag) {
+        return figureComment.test(text.trim()) ? text : escapeHtml(text);
+      },
       code({ text, lang }: Tokens.Code) {
         const language = lang?.trim().split(/\s+/)[0];
         if (language && context.highlight) return context.highlight(text, language);
@@ -149,8 +161,10 @@ export function renderPage(markdown: string, context: Context): Rendered {
   return { title, html, headings, ids };
 }
 
-const pageLink = /^([\w-]+)\.md(?:#([\w-]+))?$/;
+const pageLink = /^(?:\.\/)?([\w-]+)\.md(?:#([\w-]+))?$/;
 const indexEntry = /^\|\s*\[[^\]]*\]\(([\w-]+)\.md\)/gm;
+const externalScheme = /^(?:https?|mailto):/i;
+const anyScheme = /^[a-z][a-z0-9+.-]*:/i;
 
 /**
  * Renders the user docs in `dir`: `index.md` and the pages that its table lists, in that order. A page's address is
@@ -167,12 +181,13 @@ export function loadDocs(dir: string, base: string, context: DocsContext): Docs 
   for (const slug of listed) {
     if (!files.includes(`${slug}.md`)) throw new Error(`index.md: ${slug}.md: no such page`);
   }
-  const address = (slug: string) => (slug === "index" ? base : `${base}/${slug}`);
+  const address = (slug: string) => (slug === "index" ? `${base}/` : `${base}/${slug}`);
   const anchors: { from: string; href: string; slug: string; anchor: string }[] = [];
   const render = (slug: string): Doc => {
     const from = `${slug}.md`;
     const link = (href: string) => {
-      if (/^[a-z]+:/i.test(href)) return href;
+      if (externalScheme.test(href)) return href;
+      if (anyScheme.test(href)) throw new Error(`${href}: unsupported link scheme`);
       if (href.startsWith("#")) {
         anchors.push({ from, href, slug, anchor: href.slice(1) });
         return href;

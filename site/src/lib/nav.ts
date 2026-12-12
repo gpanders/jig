@@ -1,6 +1,6 @@
 import { resolve } from "$app/paths";
-import docs from "$docs";
-import pages from "$pages";
+import docs from "$docs-nav";
+import pages from "$pages-nav";
 import type { Group } from "./SidebarPage.svelte";
 
 /** The sidebar of the user docs, with `current` the slug of the page shown, or "" for the docs index. */
