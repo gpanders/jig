@@ -986,11 +986,12 @@ pub const View = struct {
         };
     }
 
-    /// Keeps the place that a drag of the scrollbar's thumb chose. The view
-    /// follows new output again once it is back at the bottom.
+    /// Keeps the place that a scrollbar thumb drag or upward track click chose.
+    /// The view follows new output again once it is back at the bottom.
     pub fn afterMouse(self: *View) void {
-        if (!self.bars.is_dragging_vertical_thumb) return;
-        self.follow = false;
+        if (self.bars.is_dragging_vertical_thumb or self.bars.scroll_view.scroll.pending_lines < 0) {
+            self.follow = false;
+        }
     }
 
     /// True when the last transcript row is on screen, so new output stays visible.
@@ -1421,6 +1422,7 @@ pub const View = struct {
         self.pressed = null;
         self.dismissed = false;
         self.focus = null;
+        self.bars.scroll_view.scroll.pending_lines = 0;
         self.follow = true;
         self.unseen_below = false;
     }
@@ -2235,6 +2237,22 @@ test "the thumb of the scrollbar keeps its height over items of different height
     try draw_state.redraw();
     try testing.expect(bottom > 0);
     try testing.expectEqual(bottom, thumbRows(&draw_state));
+}
+
+test "toBottom clears pending upward scroll so afterMouse keeps follow enabled" {
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 12, 30);
+    defer draw_state.deinit();
+    for (0..30) |_| draw_state.assistant("line");
+    try draw_state.redraw();
+    try testing.expect(draw_state.view.follow);
+
+    draw_state.view.scrollUp(5);
+    try testing.expect(draw_state.view.bars.scroll_view.scroll.pending_lines < 0);
+    draw_state.view.toBottom();
+    draw_state.view.afterMouse();
+    try testing.expect(draw_state.view.follow);
+    try testing.expectEqual(@as(i17, 0), draw_state.view.bars.scroll_view.scroll.pending_lines);
 }
 
 test "a drag over the transcript selects its text in reverse and copies it on release" {

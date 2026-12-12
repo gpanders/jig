@@ -659,7 +659,7 @@ pub fn Watchdog(comptime Queue: type) type {
 
         fn closeLater(io: std.Io, queue: *Queue) void {
             io.sleep(.fromSeconds(10), .awake) catch return;
-            queue.close(io);
+            queue.close(error.Closed);
         }
     };
 }

@@ -2270,10 +2270,10 @@ test "the tools prompt shows its tool calls as one done group and then the answe
     try ui.pane.editor.insert("tools");
     try testing.expect(try ui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
     {
-        var watchdog: Watchdog(tui.Queue) = try .start(testing.io, &ui.events);
+        var watchdog: Watchdog(tui.Queue) = try .start(testing.io, &ui.loop.queue);
         defer watchdog.stop();
         while (true) {
-            _ = try ui.handle(try ui.events.getOne(testing.io));
+            _ = try ui.handle(try ui.loop.nextEvent());
             const items = ui.pane.feed.transcript.items.items;
             const last = if (items.len > 0) items[items.len - 1] else null;
             const answered = last != null and last.? == .assistant and std.mem.eql(
@@ -2330,12 +2330,12 @@ fn shownRows(arena: std.mem.Allocator, io: std.Io, core: *Core, prompt: ?[]const
         try testing.expect(try ui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
     }
     {
-        var watchdog: Watchdog(tui.Queue) = try .start(io, &ui.events);
+        var watchdog: Watchdog(tui.Queue) = try .start(io, &ui.loop.queue);
         defer watchdog.stop();
         var running = false;
         var ended = false;
         while (!ended) {
-            const event = try ui.events.getOne(io);
+            const event = try ui.loop.nextEvent();
             if (prompt == null) {
                 ended = event == .core and event.core.message == .replay_end;
             } else if (event == .core) {

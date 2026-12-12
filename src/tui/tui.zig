@@ -104,8 +104,7 @@ fn offers(tool: *const transcripts.ToolResult, name: []const u8) bool {
 }
 
 /// The one queue the TUI reads: input, core messages and timers all arrive here.
-pub const Queue = std.Io.Queue(Event);
-const event_queue_capacity: usize = 512;
+pub const Queue = @FieldType(vaxis.Loop(Event), "queue");
 
 const UiAction = Keymap.UiAction;
 const tui_actions = Keymap.tui_actions;
@@ -263,37 +262,23 @@ pub const Tui = struct {
     tty_buffer: [65536]u8 = undefined,
     tty: vaxis.Tty = undefined,
     vx: vaxis.Vaxis = undefined,
-    /// Backing storage for `events`.
-    event_buf: [event_queue_capacity]Event = undefined,
-    /// The one queue the TUI reads, also before `open`.
-    events: Queue,
-    /// Dedicated tty input loop so pausing terminal input for an external editor
-    /// does not close `events` while core messages keep arriving.
-    tty_loop: vaxis.Loop(TtyEvent),
-    tty_forwarder: ?std.Io.Future(void) = null,
+    /// Event loop and queue for terminal input, core messages, and timers.
+    loop: vaxis.Loop(Event),
     env_map: ?*const std.process.Environ.Map = null,
     signal_resize: bool = false,
-    /// Whether the terminal's prior window title was pushed with XTWINOPS 22.
-    title_pushed: bool = false,
     /// Last OSC 2 title written to the terminal. Owned.
     window_title: ?[]u8 = null,
     /// Terminal RGB palette discovered via OSC 4/10/11 color reports.
     palette: ui_spinner.Palette = .{},
 
-    const TtyEvent = union(enum) {
-        key_press: vaxis.Key,
-        mouse: vaxis.Mouse,
-        winsize: vaxis.Winsize,
-        paste: []const u8,
-        clipboard: vaxis.clipboard.Contents,
-        clipboard_types: vaxis.clipboard.Types,
-        clipboard_error: vaxis.clipboard.Error,
-        color_report: vaxis.Color.Report,
-    };
-
     const max_editor_bytes: usize = 16 * 1024 * 1024;
-    const push_title = "\x1b[22;2t";
-    const pop_title = "\x1b[23;2t";
+    const palette_kinds: [18]vaxis.Color.Kind = blk: {
+        var kinds: [18]vaxis.Color.Kind = undefined;
+        kinds[0] = .bg;
+        kinds[1] = .fg;
+        for (0..16) |idx| kinds[idx + 2] = .{ .index = @intCast(idx) };
+        break :blk kinds;
+    };
 
     const init_tw = tripwire.Module(enum {
         apply_bindings,
@@ -339,8 +324,7 @@ pub const Tui = struct {
                     .redraw = false,
                     .quit = false,
                 },
-                .events = .init(&tui.event_buf),
-                .tty_loop = .init(io, undefined, undefined),
+                .loop = .init(io, undefined, undefined),
                 .pending = .initBuffer(&tui.pending_buffer),
             };
             break :initSelf tui;
@@ -413,9 +397,8 @@ pub const Tui = struct {
 
     fn postSyntaxReady(ctx: *anyopaque) void {
         const self: *Tui = @ptrCast(@alignCast(ctx));
-        // A full queue already wakes the UI loop, which also drains ready grammars before draw.
-        // ziglint-ignore: Z026
-        _ = self.events.put(self.io, &.{.syntax_ready}, 0) catch {};
+        // ziglint-ignore: Z026 -- a full queue already wakes the UI loop to drain ready grammars
+        _ = self.loop.tryPostEvent(.syntax_ready) catch {};
     }
 
     pub const SessionProvider = struct {
@@ -491,11 +474,12 @@ pub const Tui = struct {
     pub fn deinit(self: *Tui) void {
         self.languages.stopAsync();
         self.timers.deinit();
-        while (true) {
-            var out: [1]Event = undefined;
-            const n = self.events.getUncancelable(self.io, &out, 0) catch break;
-            if (n == 0) break;
-            self.deinitEvent(out[0]);
+        {
+            self.loop.queue.mutex.lockUncancelable(self.io);
+            defer self.loop.queue.mutex.unlock(self.io);
+            while (self.loop.queue.drain()) |event| {
+                self.deinitEvent(event);
+            }
         }
         self.ctx.cmds.deinit(self.gpa);
         self.clearJobs();
@@ -548,14 +532,16 @@ pub const Tui = struct {
         self.data_home = env_map.get("XDG_DATA_HOME");
         try self.reloadLanguages(self.options.syntax.grammars);
 
-        try self.startTtyInput();
-        errdefer self.stopTtyInput();
+        self.loop.tty = &self.tty;
+        self.loop.vaxis = &self.vx;
+        try self.loop.start();
+        errdefer self.loop.stop();
 
         const writer = self.tty.writer();
         self.opened = true;
         errdefer self.opened = false;
         try self.vx.enterAltScreen(writer);
-        try self.writePushTitle(writer);
+        try self.vx.pushTitle(writer);
         try self.vx.setMouseMode(writer, true);
         try self.vx.setBracketedPaste(writer, true);
         try self.vx.queryTerminal(writer, .fromSeconds(1));
@@ -563,56 +549,21 @@ pub const Tui = struct {
         self.palette.rgb = self.vx.caps.rgb;
         self.screen.palette = &self.palette;
         if (self.palette.rgb) self.queryPalette(writer);
-        // A terminal with in-band resize reports sizes itself; others need SIGWINCH.
         self.signal_resize = !self.vx.state.in_band_resize;
         if (self.signal_resize) {
-            try self.tty_loop.installResizeHandler();
+            try self.loop.installResizeHandler();
         }
         errdefer if (self.signal_resize) {
-            self.tty_loop.uninstallResizeHandler();
+            self.loop.uninstallResizeHandler();
         };
 
-        try self.timers.start(&self.events);
+        try self.timers.start(&self.loop.queue);
         self.languages.enableAsync(.{ .ctx = self, .call = postSyntaxReady });
     }
 
     fn queryPalette(self: *const Tui, writer: *std.Io.Writer) void {
-        // ziglint-ignore: Z026
-        self.vx.queryColor(writer, .bg) catch return;
-        // ziglint-ignore: Z026
-        self.vx.queryColor(writer, .fg) catch return;
-        for (0..16) |idx| {
-            // ziglint-ignore: Z026
-            self.vx.queryColor(writer, .{ .index = @intCast(idx) }) catch return;
-        }
-    }
-
-    fn startTtyInput(self: *Tui) !void {
-        self.tty_loop.tty = &self.tty;
-        self.tty_loop.vaxis = &self.vx;
-        try self.tty_loop.start();
-        errdefer self.tty_loop.stop();
-        self.tty_forwarder = try self.io.concurrent(forwardTty, .{self});
-    }
-
-    fn stopTtyInput(self: *Tui) void {
-        self.tty_loop.stop();
-        if (self.tty_forwarder) |*task| {
-            task.cancel(self.io);
-            self.tty_forwarder = null;
-        }
-        while (self.tty_loop.tryEvent() catch null) |event| {
-            self.deinitTtyEvent(event);
-        }
-    }
-
-    fn deinitTtyEvent(self: *Tui, event: TtyEvent) void {
-        switch (event) {
-            .paste => |text| self.gpa.free(text),
-            .clipboard => |contents| contents.deinit(self.gpa),
-            .clipboard_types => |types| types.deinit(self.gpa),
-            else => {},
-        }
+        // ziglint-ignore: Z026 -- color queries are optional; ignore terminal write errors
+        self.vx.queryColors(writer, &palette_kinds) catch {};
     }
 
     fn deinitEvent(self: *Tui, event: Event) void {
@@ -626,51 +577,42 @@ pub const Tui = struct {
         }
     }
 
-    fn forwardTty(self: *Tui) void {
-        while (self.tty_loop.nextEvent()) |event| {
-            const mapped: Event = switch (event) {
-                .key_press => |k| .{ .key_press = k },
-                .mouse => |m| .{ .mouse = m },
-                .winsize => |w| .{ .winsize = w },
-                .paste => |text| .{ .paste = text },
-                .clipboard => |contents| .{ .clipboard = contents },
-                .clipboard_types => |types| .{ .clipboard_types = types },
-                .clipboard_error => |err| .{ .clipboard_error = err },
-                .color_report => |report| .{ .color_report = report },
-            };
-            self.events.putOne(self.io, mapped) catch {
-                self.deinitEvent(mapped);
-                return;
-            };
-        } else |_| {}
-    }
-
     fn pauseTerminal(self: *Tui) !void {
         const writer = self.tty.writer();
-        // ziglint-ignore: Z026
+        // ziglint-ignore: Z026 -- best-effort terminal status cleanup before pausing
         self.vx.clearProgramStatus(writer, null) catch {};
         self.reported = null;
-        self.writePopTitle(writer);
+        self.clearWindowTitle();
         try self.vx.resetState(writer);
         if (self.signal_resize) {
-            self.tty_loop.uninstallResizeHandler();
+            self.loop.uninstallResizeHandler();
         }
-        self.stopTtyInput();
+        self.loop.pause();
         try termios.set(self.tty.fd.handle, .FLUSH, self.tty.termios);
+    }
+
+    fn reenterTerminalModes(self: *Tui, writer: *std.Io.Writer) !void {
+        try self.vx.enterAltScreen(writer);
+        try self.vx.pushTitle(writer);
+        try self.vx.setMouseMode(writer, true);
+        try self.vx.setBracketedPaste(writer, true);
+        try self.vx.enableDetectedFeatures(writer);
+        if (!self.signal_resize) {
+            self.vx.state.in_band_resize = true;
+            errdefer self.vx.state.in_band_resize = false;
+            try writer.writeAll(vaxis.ctlseqs.in_band_resize_set);
+            try writer.flush();
+        }
+        if (self.vx.caps.clipboard) try self.vx.setClipboardPasteEvents(writer, true);
     }
 
     fn resumeTerminal(self: *Tui) !void {
         const writer = self.tty.writer();
         self.tty.termios = try vaxis.Tty.makeRaw(self.tty.fd.handle);
-        try self.startTtyInput();
-        try self.vx.enterAltScreen(writer);
-        try self.writePushTitle(writer);
-        try self.vx.setMouseMode(writer, true);
-        try self.vx.setBracketedPaste(writer, true);
-        try self.vx.queryTerminal(writer, .fromSeconds(1));
-        if (self.vx.caps.clipboard) try self.vx.setClipboardPasteEvents(writer, true);
+        try self.reenterTerminalModes(writer);
+        try self.loop.start();
         if (self.signal_resize) {
-            try self.tty_loop.installResizeHandler();
+            try self.loop.installResizeHandler();
         }
         for (self.workspace.feeds.items) |feed| feed.uploads.markMissing();
         try self.resize(try self.tty.getWinsize());
@@ -685,24 +627,20 @@ pub const Tui = struct {
             return;
         }
         const writer = self.tty.writer();
-        // ziglint-ignore: Z026
+        // ziglint-ignore: Z026 -- best-effort terminal status cleanup before suspending
         self.vx.clearProgramStatus(writer, null) catch {};
         self.reported = null;
-        self.writePopTitle(writer);
+        self.clearWindowTitle();
+        self.loop.pause();
         try self.vx.resetState(writer);
         try termios.set(self.tty.fd.handle, .FLUSH, self.tty.termios);
-        // ziglint-ignore: Z026
+        // ziglint-ignore: Z026 -- SIGTSTP delivery is best-effort
         std.posix.raise(.TSTP) catch {};
 
         self.tty.termios = try vaxis.Tty.makeRaw(self.tty.fd.handle);
-        try self.vx.enterAltScreen(writer);
-        try self.writePushTitle(writer);
-        try self.vx.setMouseMode(writer, true);
-        try self.vx.setBracketedPaste(writer, true);
-        try self.vx.queryTerminal(writer, .fromSeconds(1));
-        if (self.vx.caps.clipboard) try self.vx.setClipboardPasteEvents(writer, true);
+        try self.reenterTerminalModes(writer);
+        try self.loop.start();
         for (self.workspace.feeds.items) |feed| feed.uploads.markMissing();
-        // The shell, not jig, got the signals of a resize while jig was stopped.
         try self.resize(try self.tty.getWinsize());
         try self.showChrome();
         self.vx.queueRefresh();
@@ -834,42 +772,29 @@ pub const Tui = struct {
         if (!self.opened) return;
         self.opened = false;
         const writer = self.tty.writer();
-        // ziglint-ignore: Z026
+        // ziglint-ignore: Z026 -- best-effort terminal status cleanup on close
         self.vx.clearProgramStatus(writer, null) catch {};
-        self.writePopTitle(writer);
+        self.clearWindowTitle();
         if (self.vx.caps.kitty_graphics) {
-            // ziglint-ignore: Z026
+            // ziglint-ignore: Z026 -- best-effort kitty graphics cleanup on close
             writer.writeAll(images.delete_all) catch {};
         }
         self.languages.stopAsync();
         self.timers.stop();
         if (self.signal_resize) {
-            self.tty_loop.uninstallResizeHandler();
+            self.loop.uninstallResizeHandler();
         }
-        self.stopTtyInput();
-        self.events.close(self.io);
+        self.loop.stop();
+        self.loop.queue.close(error.Closed);
         self.vx.deinit(self.gpa, writer);
         self.tty.deinit();
     }
 
-    fn writePushTitle(self: *Tui, writer: *std.Io.Writer) !void {
-        if (self.title_pushed) return;
-        try writer.writeAll(push_title);
-        try writer.flush();
-        self.title_pushed = true;
-    }
-
-    fn writePopTitle(self: *Tui, writer: *std.Io.Writer) void {
+    fn clearWindowTitle(self: *Tui) void {
         if (self.window_title) |old| {
             self.gpa.free(old);
             self.window_title = null;
         }
-        if (!self.title_pushed) return;
-        self.title_pushed = false;
-        // ziglint-ignore: Z026
-        writer.writeAll(pop_title) catch {};
-        // ziglint-ignore: Z026
-        writer.flush() catch {};
     }
 
     fn writeWindowTitle(self: *Tui, arena: std.mem.Allocator, writer: *std.Io.Writer, status: ui_status.Status) !void {
@@ -891,9 +816,8 @@ pub const Tui = struct {
     fn sendCoreDelivery(ctx: *anyopaque, delivery: protocol.Delivery) bool {
         const self: *Tui = @ptrCast(@alignCast(ctx));
         const agent = if (delivery.agent) |name| self.gpa.dupe(u8, name) catch return false else null;
-        self.events.putOne(self.io, .{ .core = .{ .agent = agent, .message = delivery.message } }) catch |err| {
+        self.loop.postEvent(.{ .core = .{ .agent = agent, .message = delivery.message } }) catch |err| {
             if (agent) |name| self.gpa.free(name);
-            // A provider task that is canceled during the push must still stop.
             if (err == error.Canceled) {
                 self.io.recancel();
             }
@@ -911,19 +835,13 @@ pub const Tui = struct {
 
     fn sendCoreEnded(ctx: *anyopaque, output: []const u8) bool {
         const self: *Tui = @ptrCast(@alignCast(ctx));
-        self.events.putOne(self.io, .{ .core_ended = output }) catch |err| {
+        self.loop.postEvent(.{ .core_ended = output }) catch |err| {
             if (err == error.Canceled) {
                 self.io.recancel();
             }
             return false;
         };
         return true;
-    }
-
-    fn tryPopEvent(self: *Tui) !?Event {
-        var out: [1]Event = undefined;
-        const n = try self.events.get(self.io, &out, 0);
-        return if (n == 1) out[0] else null;
     }
 
     /// Attaches to `core`, then reads input and core messages and draws until
@@ -934,9 +852,8 @@ pub const Tui = struct {
     /// new core. After `restart`, close the TUI and re-exec to attach to the
     /// restarting core on the same connection.
     pub fn run(self: *Tui, core: protocol.Sink(protocol.Request, .blocking)) !Outcome {
-        // A core that waits for room in the queue could not stop otherwise.
         return self.runLoop(core) catch |err| {
-            if (err != error.IncompatibleCore) self.events.close(self.io);
+            if (err != error.IncompatibleCore) self.loop.queue.close(error.Closed);
             return err;
         };
     }
@@ -945,14 +862,12 @@ pub const Tui = struct {
         try self.attach(core);
         errdefer self.detach();
         while (true) {
-            // Apply the queued events, then draw once. The limit keeps a flood of
-            // events from delaying the frame forever.
-            var next: ?Event = try self.events.getOne(self.io);
+            var next: ?Event = try self.loop.nextEvent();
             {
                 const events = trace.begin("tui.events");
                 defer events.end();
                 var budget: usize = 512;
-                while (next) |event| : (next = if (budget == 0) null else try self.tryPopEvent()) {
+                while (next) |event| : (next = if (budget == 0) null else try self.loop.tryEvent()) {
                     budget -= 1;
                     const span = trace.begin("tui.event");
                     defer span.end();
@@ -960,7 +875,7 @@ pub const Tui = struct {
                         switch (self.outcome) {
                             .quit => {
                                 self.attached = false;
-                                self.events.close(self.io);
+                                self.loop.queue.close(error.Closed);
                             },
                             .new_session, .switch_session => self.leave(.detach),
                             else => {},
@@ -2130,16 +2045,15 @@ pub const Tui = struct {
         if (!self.request(method, null)) {
             return;
         }
-        while (self.events.getOne(self.io)) |event| switch (event) {
+        while (self.loop.nextEvent()) |event| switch (event) {
             .core => |delivery| {
                 defer delivery.deinit(self.gpa);
                 switch (delivery.message) {
                     .response => |response| if (response.id == id) return,
-                    // An interrupt just before the detach returned these, and the core forgot them.
                     .prompts_returned => |returned| {
                         const feed = if (delivery.agent) |agent| self.feedOf(agent) else null;
                         const pane = if (feed) |shown| self.promptPane(shown) else self.pane;
-                        // ziglint-ignore: Z026
+                        // ziglint-ignore: Z026 -- best-effort prompt restore while detaching
                         pane.restore(returned.text, returned.images) catch {};
                     },
                     else => {},
@@ -2149,7 +2063,7 @@ pub const Tui = struct {
                 self.gpa.free(output);
                 return;
             },
-            else => {},
+            else => self.deinitEvent(event),
         } else |_| {}
     }
 
@@ -3297,7 +3211,7 @@ pub const Tui = struct {
     /// Processes events until the core answers `attach`. Test helper.
     pub fn awaitAttach(self: *Tui) !void {
         while (!self.core_answered) {
-            if (!try self.handle(try self.events.getOne(self.io))) return error.Ended;
+            if (!try self.handle(try self.loop.nextEvent())) return error.Ended;
         }
     }
 
@@ -6253,9 +6167,9 @@ const Timers = struct {
             _ = self.armed.swapRemove(first);
             self.mutex.unlock(self.io);
             defer self.mutex.lockUncancelable(self.io);
-            self.queue.putOne(self.io, .{ .tick = due.widget }) catch |err| switch (err) {
+            self.queue.push(.{ .tick = due.widget }) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
-                error.Closed => return,
+                else => return,
             };
         }
     }
@@ -6331,8 +6245,8 @@ test "unread paste events queued on shutdown are freed" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
-    try harness.tui.events.putOne(testing.io, .{ .paste = try testing.allocator.dupe(u8, "queued") });
-    try harness.tui.events.putOne(testing.io, .{ .clipboard_types = .{
+    try harness.tui.loop.postEvent(.{ .paste = try testing.allocator.dupe(u8, "queued") });
+    try harness.tui.loop.postEvent(.{ .clipboard_types = .{
         .password = try testing.allocator.dupe(u8, "pw"),
         .list = try testing.allocator.dupe(u8, "text/plain"),
     } });
@@ -6341,7 +6255,7 @@ test "unread paste events queued on shutdown are freed" {
         .mime = try testing.allocator.dupe(u8, "text/plain"),
         .data = try testing.allocator.dupe(u8, "body"),
     };
-    try harness.tui.events.putOne(testing.io, .{ .clipboard = .{ .items = items } });
+    try harness.tui.loop.postEvent(.{ .clipboard = .{ .items = items } });
 }
 
 test "a clipboard paste reads text before an image jig can send" {
@@ -6465,15 +6379,12 @@ const Watchdog = helpers.Watchdog(Queue);
 
 /// Started timers that post into their own queue. Do not move it after `init`.
 const TimerTest = struct {
-    io: std.Io,
-    buf: [event_queue_capacity]Event = undefined,
     queue: Queue,
     timers: Timers,
     watchdog: Watchdog,
 
     fn init(self: *TimerTest, io: std.Io) !void {
-        self.io = io;
-        self.queue = .init(&self.buf);
+        self.queue = .init(io);
         self.timers = .init(testing.allocator, io);
         try self.timers.start(&self.queue);
         self.watchdog = try .start(io, &self.queue);
@@ -6481,13 +6392,13 @@ const TimerTest = struct {
 
     fn deinit(self: *TimerTest) void {
         self.watchdog.stop();
-        self.queue.close(self.io);
+        self.queue.close(error.Closed);
         self.timers.deinit();
         self.* = undefined;
     }
 
     fn expectTick(self: *TimerTest, widget: vxfw.Widget) !void {
-        const event = try self.queue.getOne(self.io);
+        const event = try self.queue.pop();
         try testing.expect(event == .tick and sameTimer(event.tick, widget));
     }
 };
@@ -6757,10 +6668,10 @@ const Harness = struct {
 
     /// Applies queued events up to and including a tick.
     fn applyUntilTick(self: *Harness) !void {
-        var watchdog: Watchdog = try .start(self.tui.io, &self.tui.events);
+        var watchdog: Watchdog = try .start(self.tui.io, &self.tui.loop.queue);
         defer watchdog.stop();
         while (true) {
-            const event = try self.tui.events.getOne(self.tui.io);
+            const event = try self.tui.loop.nextEvent();
             _ = try self.tui.handle(event);
             if (event == .tick) {
                 return;
@@ -8217,7 +8128,7 @@ test "a tick runs its widget and arms the timer the widget asks for" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
-    try harness.tui.timers.start(&harness.tui.events);
+    try harness.tui.timers.start(&harness.tui.loop.queue);
 
     var widget: RearmingWidget = .{};
     try testing.expect(try harness.tui.handle(.{ .tick = widget.widget() }));
@@ -8226,19 +8137,56 @@ test "a tick runs its widget and arms the timer the widget asks for" {
     try testing.expectEqual(@as(usize, 2), widget.calls);
 }
 
+test "pausing Tui.loop keeps the queue open for core and timer events and resumes cleanly" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try tui.timers.start(&tui.loop.queue);
+    try tui.loop.start();
+    defer tui.loop.stop();
+
+    tui.loop.pause();
+    try testing.expect(tui.deliveries().send(.{ .message = .{ .text_delta = try dupe("while paused") } }));
+    var widget: RearmingWidget = .{};
+    try tui.timers.arm(vxfw.Tick.in(testing.io, 1, widget.widget()).tick);
+
+    var watchdog: Watchdog = try .start(testing.io, &tui.loop.queue);
+    defer watchdog.stop();
+    var saw_core = false;
+    var saw_tick = false;
+    while (!saw_core or !saw_tick) {
+        const event = try tui.loop.nextEvent();
+        switch (event) {
+            .core => |delivery| {
+                defer delivery.deinit(testing.allocator);
+                try testing.expectEqualStrings("while paused", delivery.message.text_delta);
+                saw_core = true;
+            },
+            .tick => saw_tick = true,
+            else => tui.deinitEvent(event),
+        }
+    }
+
+    try tui.loop.start();
+    try testing.expect(tui.deliveries().send(.{ .message = .{ .text_delta = try dupe("after resume") } }));
+    const resumed = try tui.loop.nextEvent();
+    defer tui.deinitEvent(resumed);
+    try testing.expectEqualStrings("after resume", resumed.core.message.text_delta);
+}
+
 test "blocked core send fails on queue close and deinit frees events" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
-    const queue = &harness.tui.events;
+    const queue = &harness.tui.loop.queue;
     var blocking: std.Io.Event = .unset;
     var flood = try testing.io.concurrent(
         sendUntilRefused,
-        .{ testing.io, harness.tui.deliveries(), queue.capacity(), &blocking },
+        .{ testing.io, harness.tui.deliveries(), queue.buf.len, &blocking },
     );
     defer flood.await(testing.io);
-    // What `run` does when it returns.
-    defer queue.close(testing.io);
+    defer queue.close(error.Closed);
     try blocking.wait(testing.io);
 }
 
@@ -8263,11 +8211,11 @@ test "draining a full event queue wakes all blocked producers" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
-    const queue = &harness.tui.events;
-    const capacity = queue.capacity();
+    const queue = &harness.tui.loop.queue;
+    const capacity = queue.buf.len;
 
     for (0..capacity) |_| {
-        try queue.putOne(testing.io, .syntax_ready);
+        try queue.push(.syntax_ready);
     }
 
     const Producer = struct {
@@ -8280,7 +8228,7 @@ test "draining a full event queue wakes all blocked producers" {
 
         fn run(self: *Self) void {
             self.ready.set(self.io);
-            self.queue.putOne(self.io, self.event) catch return;
+            self.queue.push(self.event) catch return;
             self.done.set(self.io);
         }
     };
@@ -8310,7 +8258,7 @@ test "draining a full event queue wakes all blocked producers" {
 
     var drained_keys: usize = 0;
     for (0..capacity + 2) |_| {
-        const event = try queue.getOne(testing.io);
+        const event = try queue.pop();
         if (event == .key_press) drained_keys += 1;
     }
 
@@ -8482,7 +8430,7 @@ test "action hints show inline on running tools, queued prompts, and background 
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
-    try harness.tui.timers.start(&harness.tui.events);
+    try harness.tui.timers.start(&harness.tui.loop.queue);
     harness.tui.pane.feed.hints_timing = .{ .delay_ms = 20 };
 
     try harness.apply(.{ .tool_call = .{
@@ -8583,7 +8531,7 @@ test "a footer that shows the time since the run started counts up each second" 
     var harness: Harness = undefined;
     try harness.init(io);
     defer harness.deinit();
-    try harness.tui.timers.start(&harness.tui.events);
+    try harness.tui.timers.start(&harness.tui.loop.queue);
 
     try harness.setOptions("{\"footer\":[[\"${run.started|elapsed}\"]]}");
     const now = std.Io.Clock.real.now(io).toMilliseconds();
@@ -8609,7 +8557,7 @@ test "spinners redraw at the fastest active interval and stop when none show" {
     try harness.init(io);
     defer harness.deinit();
     try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
-    try harness.tui.timers.start(&harness.tui.events);
+    try harness.tui.timers.start(&harness.tui.loop.queue);
     const gpa = testing.allocator;
     const animation = &harness.tui.screen.animation;
     const running_ms = harness.tui.pane.view.look.running.redrawInterval(&harness.tui.palette).?;
@@ -8666,7 +8614,7 @@ test "color reports enable smooth RGB pulsing and update spinInterval" {
     var harness: Harness = undefined;
     try harness.init(io);
     defer harness.deinit();
-    try harness.tui.timers.start(&harness.tui.events);
+    try harness.tui.timers.start(&harness.tui.loop.queue);
     const gpa = testing.allocator;
 
     const now = std.Io.Clock.real.now(io).toMilliseconds();
@@ -9313,7 +9261,7 @@ test "full inbox refuses interrupt while preserving prompt and detach slot" {
         tui.pane.feed.transcript.items.items[1].notice.text(),
     );
 
-    try tui.events.putOne(testing.io, .{ .core = .{ .message = .{
+    try tui.loop.postEvent(.{ .core = .{ .message = .{
         .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } },
     } } });
     tui.detach();
@@ -10066,7 +10014,7 @@ test "a detach closes dialogs and the next attach clears the transcript" {
     try harness.apply(try dialogOpen(.{ .id = 5, .questions = &.{.{ .options = &.{.{ .label = "one" }} }} }));
     try harness.apply(.{ .text_delta = try dupe("old") });
 
-    try tui.events.putOne(testing.io, .{ .core = .{ .message = .{
+    try tui.loop.postEvent(.{ .core = .{ .message = .{
         .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } },
     } } });
     tui.detach();
@@ -10080,7 +10028,7 @@ test "a detach closes dialogs and the next attach clears the transcript" {
 /// Detaches `harness` and attaches it again to the session `id`.
 fn reattach(harness: *Harness, id: []const u8) !void {
     const tui = harness.tui;
-    try tui.events.putOne(tui.io, .{ .core = .{ .message = .{
+    try tui.loop.postEvent(.{ .core = .{ .message = .{
         .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } },
     } } });
     tui.detach();
@@ -10157,16 +10105,17 @@ test "detach frees the core messages that arrive before its response" {
     defer harness.deinit();
     const tui = harness.tui;
 
-    try tui.events.putOne(testing.io, .{ .core = .{ .message = .{ .text_delta = try dupe("late") } } });
-    try tui.events.putOne(testing.io, .{ .core = .{ .message = .{
+    try tui.loop.postEvent(.{ .paste = try dupe("dropped paste") });
+    try tui.loop.postEvent(.{ .core = .{ .message = .{ .text_delta = try dupe("late") } } });
+    try tui.loop.postEvent(.{ .core = .{ .message = .{
         .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } },
     } } });
-    try tui.events.putOne(testing.io, .{ .core = .{ .message = .{ .text_delta = try dupe("after") } } });
+    try tui.loop.postEvent(.{ .core = .{ .message = .{ .text_delta = try dupe("after") } } });
     tui.detach();
 
     try testing.expectEqual(1, harness.sent.count(.detach));
     try testing.expectEqual(@as(usize, 0), tui.pane.feed.transcript.items.items.len);
-    const left = try tui.events.getOne(testing.io);
+    const left = try tui.loop.nextEvent();
     try testing.expectEqualStrings("after", left.core.message.text_delta);
     left.core.deinit(testing.allocator);
 }
@@ -10178,10 +10127,10 @@ test "prompts that come back while a detach waits go to the editor" {
     const tui = harness.tui;
     try tui.pane.editor.insert("draft");
 
-    try tui.events.putOne(testing.io, .{ .core = .{ .message = .{
+    try tui.loop.postEvent(.{ .core = .{ .message = .{
         .prompts_returned = .{ .count = 1, .text = try dupe("two") },
     } } });
-    try tui.events.putOne(testing.io, .{ .core = .{ .message = .{
+    try tui.loop.postEvent(.{ .core = .{ .message = .{
         .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } },
     } } });
     tui.detach();
@@ -10200,10 +10149,10 @@ test "prompts that come back while a detach waits go to a pane on their agent" {
     while (harness.answered < harness.sent.requests.items.len) try harness.respond(.ok);
     try tui.focusPane(root);
 
-    try tui.events.putOne(testing.io, .{ .core = .{ .agent = try dupe("s/1"), .message = .{
+    try tui.loop.postEvent(.{ .core = .{ .agent = try dupe("s/1"), .message = .{
         .prompts_returned = .{ .count = 1, .text = try dupe("two") },
     } } });
-    try tui.events.putOne(testing.io, .{ .core = .{ .message = .{
+    try tui.loop.postEvent(.{ .core = .{ .message = .{
         .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } },
     } } });
     tui.detach();
@@ -10488,22 +10437,26 @@ test "window title pushes, writes deduplicated OSC 2, respects empty option, and
 
     var buf: std.Io.Writer.Allocating = .init(testing.allocator);
     defer buf.deinit();
+    var env_map: std.process.Environ.Map = .init(testing.allocator);
+    defer env_map.deinit();
+    tui.vx = try vaxis.init(testing.io, testing.allocator, &env_map, .{});
+    defer {
+        var discard: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer discard.deinit();
+        tui.vx.deinit(testing.allocator, &discard.writer);
+    }
 
-    // Push saves the previous terminal title once.
-    try tui.writePushTitle(&buf.writer);
+    try tui.vx.pushTitle(&buf.writer);
     try testing.expectEqualStrings("\x1b[22;2t", buf.written());
     buf.clearRetainingCapacity();
 
-    // Default "$title" falls back to cwd basename when title is unset.
     try tui.writeWindowTitle(arena, &buf.writer, try tui.feedStatus(arena, tui.pane.feed));
     try testing.expectEqualStrings("\x1b]2;tmp\x1b\\", buf.written());
     buf.clearRetainingCapacity();
 
-    // Unchanged title writes nothing.
     try tui.writeWindowTitle(arena, &buf.writer, try tui.feedStatus(arena, tui.pane.feed));
     try testing.expectEqualStrings("", buf.written());
 
-    // Setting root title updates OSC 2 and strips control characters.
     try harness.apply(.{ .agent_update = .{
         .agent = .{
             .id = try testing.allocator.dupe(u8, "sess-1"),
@@ -10518,7 +10471,6 @@ test "window title pushes, writes deduplicated OSC 2, respects empty option, and
     try testing.expectEqualStrings("\x1b]2;Fix]2;bad titles\x1b\\", buf.written());
     buf.clearRetainingCapacity();
 
-    // Empty window_title disables OSC 2 writes.
     tui.options.window_title = "";
     try harness.apply(.{ .agent_update = .{
         .agent = .{
@@ -10533,12 +10485,15 @@ test "window title pushes, writes deduplicated OSC 2, respects empty option, and
     try tui.writeWindowTitle(arena, &buf.writer, try tui.feedStatus(arena, tui.pane.feed));
     try testing.expectEqualStrings("", buf.written());
 
-    // Pop restores the saved title and clears cached title so resume writes again.
-    tui.writePopTitle(&buf.writer);
-    try testing.expectEqualStrings("\x1b[23;2t", buf.written());
+    tui.clearWindowTitle();
+    try tui.vx.resetState(&buf.writer);
+    try testing.expect(std.mem.endsWith(u8, buf.written(), "\x1b[23;2t"));
+    buf.clearRetainingCapacity();
+    try tui.vx.resetState(&buf.writer);
+    try testing.expect(std.mem.find(u8, buf.written(), "\x1b[23;2t") == null);
     buf.clearRetainingCapacity();
     tui.options.window_title = "$title";
-    try tui.writePushTitle(&buf.writer);
+    try tui.vx.pushTitle(&buf.writer);
     try tui.writeWindowTitle(arena, &buf.writer, try tui.feedStatus(arena, tui.pane.feed));
     try testing.expectEqualStrings("\x1b[22;2t\x1b]2;Ignored\x1b\\", buf.written());
 }
@@ -10939,6 +10894,152 @@ test "a drag of the scrollbar's thumb scrolls the transcript and stops it follow
     }
     try testing.expect(!tui.pane.view.follow);
     try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "  reply 0"));
+}
+
+test "clicking the scrollbar track pages up from follow and pages down back to follow" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tui = try Tui.init(testing.allocator, testing.io);
+    defer tui.deinit();
+    for (0..30) |index| {
+        const text = try testing.allocator.print("reply {d}", .{index});
+        const item: transcripts.Transcript.Item = .{ .assistant = .{ .text = .fromOwnedSlice(text) } };
+        try tui.pane.feed.transcript.items.append(testing.allocator, item);
+    }
+    var screen: Fixture = undefined;
+    try screen.init(12, 40);
+    defer screen.deinit();
+    try tui.draw(screen.win);
+    try testing.expect(tui.pane.view.follow);
+    const thumb_top_at_bottom: i16 = @intCast(tui.pane.view.bars.vertical_thumb_top_row);
+    try testing.expect(thumb_top_at_bottom > 0);
+    try testing.expect(std.mem.startsWith(u8, try screen.row(1, arena), "  reply 26"));
+
+    try click(tui, 0, 39);
+    try testing.expect(!tui.pane.view.follow);
+    try testing.expect(tui.dirty);
+    try tui.draw(screen.win);
+    try testing.expect(!tui.pane.view.follow);
+    try testing.expect(std.mem.startsWith(u8, try screen.row(1, arena), "  reply 22"));
+
+    try click(tui, 0, 39);
+    try tui.draw(screen.win);
+    try testing.expect(!tui.pane.view.follow);
+    try testing.expect(std.mem.startsWith(u8, try screen.row(1, arena), "  reply 18"));
+
+    const viewport: i16 = @intCast(tui.pane.view.viewport);
+    const thumb_bottom: i16 = @intCast(tui.pane.view.bars.vertical_thumb_bottom_row);
+    try testing.expect(thumb_bottom < viewport);
+    try click(tui, viewport - 1, 39);
+    try testing.expect(tui.dirty);
+    try tui.draw(screen.win);
+    try testing.expect(!tui.pane.view.follow);
+    try testing.expect(std.mem.startsWith(u8, try screen.row(1, arena), "  reply 22"));
+
+    try click(tui, viewport - 1, 39);
+    try testing.expect(tui.dirty);
+    try tui.draw(screen.win);
+    try testing.expect(tui.pane.view.follow);
+    try testing.expect(std.mem.startsWith(u8, try screen.row(1, arena), "  reply 26"));
+}
+
+test "queryPalette writes all 18 color queries in a single flush" {
+    const Counting = struct {
+        const Self = @This();
+
+        drains: usize = 0,
+        out: *std.Io.Writer,
+        writer: std.Io.Writer,
+
+        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const self: *Self = @fieldParentPtr("writer", w);
+            self.drains += 1;
+            try self.out.writeAll(w.buffered());
+            w.end = 0;
+            return self.out.writeSplat(data, splat);
+        }
+    };
+
+    const tui = try Tui.init(testing.allocator, testing.io);
+    defer tui.deinit();
+    var sink: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer sink.deinit();
+    var buf: [512]u8 = undefined;
+    var counting: Counting = .{
+        .out = &sink.writer,
+        .writer = .{ .vtable = &.{ .drain = Counting.drain }, .buffer = &buf },
+    };
+    var env_map: std.process.Environ.Map = .init(testing.allocator);
+    defer env_map.deinit();
+    tui.vx = try vaxis.init(testing.io, testing.allocator, &env_map, .{});
+    defer {
+        var discard: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer discard.deinit();
+        tui.vx.deinit(testing.allocator, &discard.writer);
+    }
+
+    tui.queryPalette(&counting.writer);
+
+    try testing.expectEqual(@as(usize, 1), counting.drains);
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(testing.allocator);
+    try expected.appendSlice(testing.allocator, "\x1b]11;?\x1b\\\x1b]10;?\x1b\\");
+    for (0..16) |idx| {
+        try expected.print(testing.allocator, "\x1b]4;{d};?\x1b\\", .{idx});
+    }
+    try testing.expectEqualStrings(expected.items, sink.written());
+}
+
+test "reenterTerminalModes restores modes without querying even when the event queue is full" {
+    const tui = try Tui.init(testing.allocator, testing.io);
+    defer tui.deinit();
+    var env_map: std.process.Environ.Map = .init(testing.allocator);
+    defer env_map.deinit();
+    tui.vx = try vaxis.init(testing.io, testing.allocator, &env_map, .{});
+    defer {
+        var discard: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer discard.deinit();
+        tui.vx.deinit(testing.allocator, &discard.writer);
+    }
+    tui.vx.setPasteAllocator(testing.allocator);
+    tui.vx.caps.kitty_keyboard = true;
+    tui.vx.caps.unicode = .unicode;
+    tui.vx.caps.explicit_width = false;
+    tui.vx.caps.clipboard = true;
+    tui.signal_resize = false;
+
+    for (0..tui.loop.queue.buf.len) |_| try tui.loop.postEvent(.syntax_ready);
+    try testing.expect(try tui.loop.queue.isFull());
+
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try tui.reenterTerminalModes(&out.writer);
+
+    const written = out.written();
+    try testing.expect(std.mem.find(u8, written, vaxis.ctlseqs.smcup) != null);
+    try testing.expect(std.mem.find(u8, written, vaxis.ctlseqs.title_push) != null);
+    try testing.expect(std.mem.find(u8, written, vaxis.ctlseqs.mouse_set) != null);
+    try testing.expect(std.mem.find(u8, written, vaxis.ctlseqs.bp_set) != null);
+    try testing.expect(std.mem.find(u8, written, "\x1b[>") != null);
+    try testing.expect(std.mem.find(u8, written, vaxis.ctlseqs.unicode_set) != null);
+    try testing.expect(std.mem.find(u8, written, vaxis.ctlseqs.in_band_resize_set) != null);
+    try testing.expect(std.mem.find(u8, written, vaxis.ctlseqs.clipboard_paste_events_set) != null);
+    try testing.expect(std.mem.find(u8, written, vaxis.ctlseqs.primary_device_attrs) == null);
+    try testing.expect(tui.vx.state.alt_screen);
+    try testing.expectEqual(@as(u8, 1), tui.vx.state.title_depth);
+    try testing.expect(tui.vx.state.mouse);
+    try testing.expect(tui.vx.state.bracketed_paste);
+    try testing.expect(tui.vx.state.kitty_keyboard);
+    try testing.expect(tui.vx.state.in_band_resize);
+    try testing.expect(tui.vx.state.clipboard_paste_events);
+
+    try tui.vx.resetState(&out.writer);
+    out.clearRetainingCapacity();
+    tui.signal_resize = true;
+    try tui.reenterTerminalModes(&out.writer);
+    try testing.expect(std.mem.find(u8, out.written(), vaxis.ctlseqs.in_band_resize_set) == null);
+    try testing.expect(!tui.vx.state.in_band_resize);
 }
 
 test "the wheel scrolls the transcript" {
@@ -12898,7 +12999,7 @@ test "Tui.run keeps its event queue open after IncompatibleCore so fallback can 
 
     var bad: Sent = .{};
     defer bad.deinit();
-    try tui.events.putOne(io, .{ .core = .{ .message = .{ .response = .{
+    try tui.loop.postEvent(.{ .core = .{ .message = .{ .response = .{
         .id = 0,
         .outcome = .{ .err = .{ .code = .incompatible } },
     } } } });
@@ -12907,7 +13008,7 @@ test "Tui.run keeps its event queue open after IncompatibleCore so fallback can 
 
     var good: Sent = .{};
     defer good.deinit();
-    try tui.events.putOne(io, .{ .core_ended = try dupe("bye") });
+    try tui.loop.postEvent(.{ .core_ended = try dupe("bye") });
     const outcome = try tui.run(good.sink());
     try testing.expectEqual(.core_failed, outcome);
     try testing.expectEqual(1, good.count(.attach));
