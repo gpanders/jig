@@ -16,9 +16,9 @@ A `Session` holds one agent's conversation, not the whole session. The whole ses
 
 Every agent has its own working directory. A child starts in its parent's directory and can move with the `cd` tool. Two children can therefore work in two checkouts of the same repository at the same time, each with its own system prompt and sandbox limits.
 
-The prompt, the agent definitions, and the sandbox limits depend only on the directory. Agents in the same directory share one `Place` and count their references to it. The core reads a directory's configuration once, however many agents work there. When the last agent leaves a directory, its place is freed.
+The prompt, the agent definitions, and the sandbox limits depend only on the directory. Agents in the same directory share one `Place` and count their references to it. The core reads a directory's configuration once, however many agents work there. When the last reference to a place is released, the place is freed.
 
-An agent can move without a question into its own directory's subdirectories, into a directory where the sandbox lets it write, or into a directory that the user already approved. Any other move opens a dialog. A move changes which files an agent can read and which limits apply to it, so the user decides on moves outside the agent's area.
+When the sandbox is enabled, an agent can move without a question into its own directory's subdirectories, into a directory where the sandbox lets it write, or into a directory that the user already approved. Any other move opens a dialog. A move changes which files an agent can read and which limits apply to it, so the user decides on moves outside the agent's area.
 
 A move does not change the limits of work that has already started. A background command keeps the sandbox limits of the place where it started. The agent keeps a reference to each place it left until the session ends, so those limits stay valid.
 

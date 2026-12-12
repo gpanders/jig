@@ -19,13 +19,13 @@ A tool cannot reach the core except through `Runtime`. When the core stops, ever
 
 ## Calls in a batch
 
-A reply can contain several tool calls. jig runs consecutive read-only calls at the same time, and also consecutive calls to tools that allow it. Other calls run one at a time, in order. A tool that offers the user interactive actions while it runs, such as a stop action, always runs alone.
+A reply can contain several tool calls. jig runs consecutive read-only calls at the same time, and also consecutive calls to the same tool when it allows concurrency. Other calls run one at a time, in order. A tool that offers the user interactive actions while it runs, such as a stop action, always runs alone.
 
 ## Background calls
 
 Any tool can declare a `background` parameter. A call with `background` set to true runs as a job: the call returns at once with a job id, and the work continues. Its completion arrives later as an event (section 4).
 
-One rule decides whether a call runs in the background, whoever makes it: the model, a `lua` script, or an extension. A call runs as a job when its `background` argument is true, or when it leaves the argument out and the tool's default is true. The agent tools default to true and hide the parameter from the model, so a model's spawn never blocks its turn.
+One rule decides whether a call runs in the background, whoever makes it: the model, a `lua` script, or an extension. A call runs as a job when its `background` argument is true, or when it leaves the argument out and the tool's default is true. `agent__spawn` and `agent__message` default to true and hide the parameter from the model, so a model's spawn never blocks its turn.
 
 ## Calls in steps
 
@@ -35,7 +35,7 @@ Steps make background work survive a restart (section 7). A job in the middle of
 
 ## Visibility
 
-A tool can be shown to the model directly, only through the `lua` tool, or not at all until the model searches for it. A tool that is visible only through `lua` costs nothing in each request, because the model does not receive its schema. The model can still find it and call it from a script. MCP tools default to this, so a server with fifty tools does not fill the context.
+A tool can be shown to the model directly, only through the `lua` tool, or hidden from both until an extension exposes it. A tool that is visible only through `lua` costs nothing in each request, because the model does not receive its schema. The model can still find it and call it from a script. MCP tools default to this, so a server with fifty tools does not fill the context.
 
 ## The sandbox
 
