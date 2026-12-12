@@ -121,6 +121,7 @@ pub fn commentLines(
         while (gap.next()) |line| : (gap_number += 1) {
             const at = std.mem.find(u8, line, "//") orelse continue;
             if (std.mem.startsWith(u8, line[at..], "// ziglint-ignore")) continue;
+            if (std.mem.startsWith(u8, line[at..], "// lint-ignore")) continue;
             try add(arena, &counted, data, path, line, gap_number);
         }
 

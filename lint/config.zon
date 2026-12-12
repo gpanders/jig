@@ -117,4 +117,16 @@
         .root = "src",
         .data = "lint/ignores.zon",
     },
+    .unwraps = .{
+        .root = "src",
+        .data = "lint/unwraps.zon",
+        .skip = .{
+            "testing.zig",
+            "testing/Sim.zig",
+            "testing/GuardAllocator.zig",
+            "test_runner.zig",
+            "test_timing.zig",
+            "tui/view/testing.zig",
+        },
+    },
 }

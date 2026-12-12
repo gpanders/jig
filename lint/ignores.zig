@@ -104,7 +104,9 @@ fn bareLines(arena: Allocator, ast: Ast) Allocator.Error![]const usize {
         while (gap.next()) |line| : (gap_number += 1) {
             const at = std.mem.find(u8, line, "//") orelse continue;
             const comment = std.mem.trimEnd(u8, line[at..], " \t\r");
-            if (!std.mem.startsWith(u8, comment, "// ziglint-ignore")) continue;
+            const is_ziglint = std.mem.startsWith(u8, comment, "// ziglint-ignore");
+            const is_lint = std.mem.startsWith(u8, comment, "// lint-ignore");
+            if (!is_ziglint and !is_lint) continue;
             if (!hasJustification(comment)) try lines.append(arena, gap_number);
         }
 
@@ -115,19 +117,23 @@ fn bareLines(arena: Allocator, ast: Ast) Allocator.Error![]const usize {
     return lines.items;
 }
 
-/// Returns true when `comment` (starting with `// ziglint-ignore`) includes a
-/// non-empty justification after `--`, such as
+/// Returns true when `comment` (starting with `// ziglint-ignore` or
+/// `// lint-ignore`) includes a non-empty justification after `--`, such as
 /// `// ziglint-ignore: Z026 -- best-effort cleanup`.
 pub fn hasJustification(comment: []const u8) bool {
-    const prefix = "// ziglint-ignore";
-    if (!std.mem.startsWith(u8, comment, prefix)) return false;
-    var rest = std.mem.trimStart(u8, comment[prefix.len..], " \t");
+    const rule_letter: u8, const after_prefix: []const u8 = if (std.mem.startsWith(u8, comment, "// ziglint-ignore"))
+        .{ 'Z', comment["// ziglint-ignore".len..] }
+    else if (std.mem.startsWith(u8, comment, "// lint-ignore"))
+        .{ 'J', comment["// lint-ignore".len..] }
+    else
+        return false;
+    var rest = std.mem.trimStart(u8, after_prefix, " \t");
     if (std.mem.startsWith(u8, rest, ":")) {
         rest = std.mem.trimStart(u8, rest[1..], " \t");
     }
     var saw_code = false;
     while (rest.len > 0) {
-        if (isRuleCodePrefix(rest)) |after_code| {
+        if (isRuleCodePrefix(rest, rule_letter)) |after_code| {
             saw_code = true;
             rest = std.mem.trimStart(u8, after_code, " \t");
             if (std.mem.startsWith(u8, rest, ",")) {
@@ -146,8 +152,8 @@ pub fn hasJustification(comment: []const u8) bool {
     return false;
 }
 
-fn isRuleCodePrefix(text: []const u8) ?[]const u8 {
-    if (text.len < 2 or text[0] != 'Z') return null;
+fn isRuleCodePrefix(text: []const u8, letter: u8) ?[]const u8 {
+    if (text.len < 2 or text[0] != letter) return null;
     var i: usize = 1;
     while (i < text.len and std.ascii.isDigit(text[i])) : (i += 1) {}
     if (i == 1) return null;
@@ -167,6 +173,8 @@ test "hasJustification requires a reason after '--' following the ziglint rule c
     try testing.expect(!hasJustification("// ziglint-ignore: Z026--reason"));
     try testing.expect(hasJustification("// ziglint-ignore: Z026 -- best-effort cleanup"));
     try testing.expect(hasJustification("// ziglint-ignore: Z026, Z030 -- test helper"));
+    try testing.expect(!hasJustification("// lint-ignore: J011"));
+    try testing.expect(hasJustification("// lint-ignore: J011 -- checked above"));
 }
 
 test "bare ziglint-ignore directives fail when above baseline and pass when justified" {
