@@ -3,7 +3,6 @@
         .{ .path = "app/attach.zig", .bare = 2 },
         .{ .path = "app/child.zig", .bare = 15 },
         .{ .path = "app/client.zig", .bare = 2 },
-        .{ .path = "app/commands.zig", .bare = 2 },
         .{ .path = "app/remote.zig", .bare = 6 },
         .{ .path = "app/serve.zig", .bare = 1 },
         .{ .path = "app/session_cmd.zig", .bare = 2 },

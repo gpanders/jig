@@ -19,7 +19,7 @@ pub fn authCommand(
 ) !u8 {
     var out_buffer: [256]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(io, &out_buffer);
-    // ziglint-ignore: Z026
+    // ziglint-ignore: Z026 -- best-effort stdout flush on command exit
     defer out.interface.flush() catch {};
     const path = auth.filePath(arena, env) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -189,7 +189,7 @@ fn mcpAuthCommand(
     try out.flush();
     var opener = io.concurrent(browser.open, .{ io, env, flow.authorization_url }) catch null;
     defer if (opener) |*task| task.cancel(io) catch |err| switch (err) {
-        error.OpenFailed => {},
+        error.InvalidUrl, error.OpenFailed, error.Canceled => {},
     };
 
     const now_ms: i64 = @intCast(std.Io.Clock.real.now(io).toMilliseconds());
@@ -252,7 +252,320 @@ const Terminal = struct {
 
     fn showInput(self: *Terminal) void {
         const saved = self.saved orelse return;
-        // ziglint-ignore: Z026
+        // ziglint-ignore: Z026 -- best-effort terminal echo restore on exit
         termios.set(std.Io.File.stdin().handle, .FLUSH, saved) catch {};
     }
 };
+
+const testing = std.testing;
+const helpers = @import("../testing.zig");
+
+const MockOAuth = struct {
+    io: std.Io,
+    listener: std.Io.net.Server,
+    group: std.Io.Group = .init,
+    stopped: std.atomic.Value(bool) = .init(false),
+    base_buf: [64]u8 = undefined,
+    base_len: usize = 0,
+
+    fn start(self: *MockOAuth, io: std.Io) !void {
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        const listener = try addr.listen(io, .{ .reuse_address = true });
+        self.* = .{ .io = io, .listener = listener };
+        const base = try std.mem.print(&self.base_buf, "http://127.0.0.1:{d}", .{
+            listener.socket.address.getPort(),
+        });
+        self.base_len = base.len;
+        self.group.async(io, acceptLoop, .{self});
+    }
+
+    fn baseUrl(self: *const MockOAuth) []const u8 {
+        return self.base_buf[0..self.base_len];
+    }
+
+    fn deinit(self: *MockOAuth) void {
+        self.stopped.store(true, .release);
+        self.group.cancel(self.io);
+        self.listener.deinit(self.io);
+        self.* = undefined;
+    }
+
+    fn acceptLoop(self: *MockOAuth) void {
+        while (!self.stopped.load(.acquire)) {
+            const conn = self.listener.accept(self.io) catch return;
+            self.group.async(self.io, handleConn, .{ self, conn });
+        }
+    }
+
+    fn handleConn(self: *MockOAuth, conn: std.Io.net.Stream) void {
+        defer conn.close(self.io);
+        // ziglint-ignore: Z026 -- test mock connection teardown ignores client disconnects
+        self.serve(conn) catch {};
+    }
+
+    fn serve(self: *MockOAuth, conn: std.Io.net.Stream) !void {
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var reader = conn.reader(self.io, &rbuf);
+        var writer = conn.writer(self.io, &wbuf);
+        var http: std.http.Server = .init(&reader.interface, &writer.interface);
+        while (!self.stopped.load(.acquire)) {
+            var req = http.receiveHead() catch return;
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            const base = self.baseUrl();
+            const target = req.head.target;
+            if (std.mem.eql(u8, target, "/mcp")) {
+                try req.respond("", .{ .status = .unauthorized });
+            } else if (std.mem.eql(u8, target, "/.well-known/oauth-protected-resource/mcp")) {
+                const body = try arena.print(
+                    "{{\"resource\":\"{s}/mcp\",\"authorization_servers\":[\"{s}\"]}}",
+                    .{ base, base },
+                );
+                try respondJson(&req, body);
+            } else if (std.mem.eql(u8, target, "/.well-known/oauth-authorization-server")) {
+                const body = try arena.print(
+                    "{{\"issuer\":\"{s}\",\"authorization_endpoint\":\"{s}/authorize\"," ++
+                        "\"token_endpoint\":\"{s}/token\",\"code_challenge_methods_supported\":[\"S256\"]}}",
+                    .{ base, base, base },
+                );
+                try respondJson(&req, body);
+            } else if (std.mem.eql(u8, target, "/token")) {
+                var body_buf: [2048]u8 = undefined;
+                _ = try req.readerExpectNone(&body_buf).discardRemaining();
+                try respondJson(&req, "{\"access_token\":\"tok-1\",\"token_type\":\"Bearer\",\"expires_in\":3600}");
+            } else {
+                try req.respond("not found", .{ .status = .not_found });
+            }
+        }
+    }
+
+    fn respondJson(req: *std.http.Server.Request, body: []const u8) !void {
+        try req.respond(body, .{
+            .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+        });
+    }
+};
+
+const SyncWriter = struct {
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+    ready: std.Io.Event = .unset,
+    buf: std.ArrayList(u8) = .empty,
+    scratch: [256]u8 = undefined,
+    writer: std.Io.Writer = undefined,
+
+    fn init(self: *SyncWriter, io: std.Io) void {
+        self.* = .{ .io = io };
+        self.writer = .{
+            .vtable = &.{ .drain = drain },
+            .buffer = &self.scratch,
+        };
+    }
+
+    fn deinit(self: *SyncWriter) void {
+        self.buf.deinit(testing.allocator);
+        self.* = undefined;
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *SyncWriter = @fieldParentPtr("writer", w);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (w.end > 0) {
+            self.buf.appendSlice(testing.allocator, w.buffered()) catch return error.WriteFailed;
+            w.end = 0;
+        }
+        var consumed: usize = 0;
+        if (data.len > 0) {
+            for (data[0 .. data.len - 1]) |chunk| {
+                self.buf.appendSlice(testing.allocator, chunk) catch return error.WriteFailed;
+                consumed += chunk.len;
+            }
+            const last = data[data.len - 1];
+            for (0..splat) |_| {
+                self.buf.appendSlice(testing.allocator, last) catch return error.WriteFailed;
+                consumed += last.len;
+            }
+        }
+        if (std.mem.find(u8, self.buf.items, "Waiting for authentication...\n") != null) {
+            self.ready.set(self.io);
+        }
+        return consumed;
+    }
+
+    fn copyBytes(self: *SyncWriter, arena: std.mem.Allocator) ![]const u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return arena.dupe(u8, self.buf.items);
+    }
+};
+
+fn completeAuthUrl(io: std.Io, auth_url: []const u8) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const q = std.mem.findScalar(u8, auth_url, '?') orelse return error.MissingQuery;
+    var redirect_uri: ?[]const u8 = null;
+    var state: ?[]const u8 = null;
+    var it = std.mem.splitScalar(u8, auth_url[q + 1 ..], '&');
+    while (it.next()) |pair| {
+        const eq = std.mem.findScalar(u8, pair, '=') orelse continue;
+        const key = pair[0..eq];
+        const raw = try arena.dupe(u8, pair[eq + 1 ..]);
+        const val = std.Uri.percentDecodeInPlace(raw);
+        if (std.mem.eql(u8, key, "redirect_uri")) redirect_uri = val;
+        if (std.mem.eql(u8, key, "state")) state = val;
+    }
+    const cb = try arena.print("{s}?code=ok&state={s}", .{
+        redirect_uri orelse return error.MissingRedirect,
+        state orelse return error.MissingState,
+    });
+    var client: http_client.Client = .{ .allocator = testing.allocator, .io = io };
+    defer client.deinit();
+    var req = try client.request(.GET, try std.Uri.parse(cb), .{});
+    defer req.deinit();
+    try req.sendBodiless();
+    var resp = try req.receiveHead();
+    var buf: [512]u8 = undefined;
+    _ = try resp.reader(&buf).discardRemaining();
+}
+
+fn completeFromFile(io: std.Io, path: []const u8) void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const deadline = std.Io.Timestamp.now(io, .awake).addDuration(.fromSeconds(10));
+    while (std.Io.Timestamp.now(io, .awake).nanoseconds < deadline.nanoseconds) {
+        if (std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(4096))) |url| {
+            if (url.len > 0) {
+                // ziglint-ignore: Z026 -- test helper exits if callback fails
+                completeAuthUrl(io, url) catch {};
+                return;
+            }
+        } else |_| {}
+        io.sleep(.fromMilliseconds(10), .awake) catch return;
+    }
+}
+
+fn completeFromWriter(io: std.Io, sink: *SyncWriter) void {
+    sink.ready.wait(io) catch return;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = sink.copyBytes(arena) catch return;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "http://127.0.0.1:")) {
+            // ziglint-ignore: Z026 -- test helper exits if callback fails
+            completeAuthUrl(io, line) catch {};
+            return;
+        }
+    }
+}
+
+test "mcpAuthCommand opens the login URL in $BROWSER and cancels a lingering opener" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var mock: MockOAuth = undefined;
+    try mock.start(io);
+    defer mock.deinit();
+
+    var tmp = try helpers.TempDir.init(io);
+    defer tmp.cleanup();
+    const opened = try std.Io.Dir.path.join(arena, &.{ tmp.path(), "opened" });
+    const script = try std.Io.Dir.path.join(arena, &.{ tmp.path(), "browser" });
+    const auth_path = try std.Io.Dir.path.join(arena, &.{ tmp.path(), "auth.json" });
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = script,
+        .data = try arena.print("#!/bin/sh\nprintf '%s' \"$1\" > '{s}'\nexec sleep 30\n", .{opened}),
+        .flags = .{ .permissions = .fromMode(0o755) },
+    });
+    var env = try tmp.env(arena);
+    try env.put("BROWSER", script);
+    try env.put("PATH", "/usr/bin:/bin");
+
+    const mcp_url = try arena.print("{s}/mcp", .{mock.baseUrl()});
+    const servers = [_]mcp.Server{.{
+        .name = "demo",
+        .transport = .{ .http = .{ .url = mcp_url, .oauth = .{ .client_id = "test-client" } } },
+    }};
+
+    var bg = try io.concurrent(completeFromFile, .{ io, opened });
+    defer bg.cancel(io);
+
+    var sink: SyncWriter = undefined;
+    sink.init(io);
+    defer sink.deinit();
+    const code = try mcpAuthCommand(
+        testing.allocator,
+        arena,
+        io,
+        &env,
+        &servers,
+        auth_path,
+        "login",
+        "demo",
+        &sink.writer,
+    );
+    bg.await(io);
+    try testing.expectEqual(@as(u8, 0), code);
+
+    const url = try std.Io.Dir.cwd().readFileAlloc(io, opened, arena, .limited(4096));
+    const expected_prefix = try arena.print("{s}/authorize?", .{mock.baseUrl()});
+    try testing.expectStringStartsWith(url, expected_prefix);
+    const saved = try std.Io.Dir.cwd().readFileAlloc(io, auth_path, arena, .limited(4096));
+    try testing.expect(std.mem.find(u8, saved, "\"tok-1\"") != null);
+}
+
+test "mcpAuthCommand still completes login when $BROWSER fails" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var mock: MockOAuth = undefined;
+    try mock.start(io);
+    defer mock.deinit();
+
+    var tmp = try helpers.TempDir.init(io);
+    defer tmp.cleanup();
+    const auth_path = try std.Io.Dir.path.join(arena, &.{ tmp.path(), "auth.json" });
+    var env = try tmp.env(arena);
+    try env.put("BROWSER", "/nonexistent/browser");
+
+    const mcp_url = try arena.print("{s}/mcp", .{mock.baseUrl()});
+    const servers = [_]mcp.Server{.{
+        .name = "demo",
+        .transport = .{ .http = .{ .url = mcp_url, .oauth = .{ .client_id = "test-client" } } },
+    }};
+
+    var sink: SyncWriter = undefined;
+    sink.init(io);
+    defer sink.deinit();
+
+    var bg = try io.concurrent(completeFromWriter, .{ io, &sink });
+    defer bg.cancel(io);
+
+    const code = try mcpAuthCommand(
+        testing.allocator,
+        arena,
+        io,
+        &env,
+        &servers,
+        auth_path,
+        "login",
+        "demo",
+        &sink.writer,
+    );
+    bg.await(io);
+    try testing.expectEqual(@as(u8, 0), code);
+
+    const saved = try std.Io.Dir.cwd().readFileAlloc(io, auth_path, arena, .limited(4096));
+    try testing.expect(std.mem.find(u8, saved, "\"tok-1\"") != null);
+}

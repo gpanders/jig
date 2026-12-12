@@ -356,7 +356,7 @@ fn addWebUi(b: *std.Build) std.Build.LazyPath {
     const out = run.addOutputDirectoryArg2("web-ui", .{});
     for ([_][]const u8{ "src/web/src", "src/web/public" }) |dir| addFileInputs(b, run, dir);
     for ([_][]const u8{
-        "index.html",     "package.json",     "pnpm-lock.yaml",
+        "index.html",     "docs.html",        "package.json",  "pnpm-lock.yaml",
         "vite.config.js", "svelte.config.js", "tsconfig.json",
     }) |file| run.addFileInput(b.path(b.pathJoin(&.{ "src/web", file })));
     return out.path(b, "files.zig");

@@ -265,13 +265,22 @@ pub fn parseDocsArgs(gpa: Allocator, args: []const []const u8, bad_arg: *[]const
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+        if (std.mem.eql(u8, arg, "--")) {
+            for (args[i + 1 ..]) |word| try words.append(gpa, word);
+            break;
+        } else if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
             opts.help = true;
         } else if (std.mem.eql(u8, arg, "--port")) {
             i += 1;
             if (i == args.len) return error.MissingValue;
             opts.port = std.fmt.parseInt(u16, args[i], 10) catch {
                 bad_arg.* = args[i];
+                return error.InvalidPort;
+            };
+        } else if (std.mem.startsWith(u8, arg, "--port=")) {
+            const val = arg["--port=".len..];
+            opts.port = std.fmt.parseInt(u16, val, 10) catch {
+                bad_arg.* = val;
                 return error.InvalidPort;
             };
         } else if (std.mem.startsWith(u8, arg, "-")) {
@@ -332,7 +341,14 @@ fn appendQueryValue(arena: Allocator, out: *std.ArrayList(u8), text: []const u8)
 }
 
 fn openDocs(io: Io, env: *const std.process.Environ.Map, url: []const u8) void {
-    browser.open(io, env, url) catch reportErr("jig docs: cannot open a browser, so open the address above\n", io, .{});
+    browser.open(io, env, url) catch |err| switch (err) {
+        error.Canceled => {},
+        error.InvalidUrl, error.OpenFailed => reportErr(
+            "jig docs: cannot open a browser, so open the address above\n",
+            io,
+            .{},
+        ),
+    };
 }
 
 /// Serves the protocol, the web UI, and the docs. With `docs_page`, prints the address of that page
@@ -2039,6 +2055,11 @@ test "web: parseDocsArgs joins the topic words and reads the port" {
     defer testing.allocator.free(pinned.topic);
     try testing.expectEqualStrings("sandbox", pinned.topic);
     try testing.expectEqual(@as(u16, 9000), pinned.port);
+
+    const eq_port = try parseDocsArgs(testing.allocator, &.{ "--port=9001", "--", "--attach" }, &bad_arg);
+    defer testing.allocator.free(eq_port.topic);
+    try testing.expectEqualStrings("--attach", eq_port.topic);
+    try testing.expectEqual(@as(u16, 9001), eq_port.port);
 
     try testing.expectError(error.UnknownFlag, parseDocsArgs(testing.allocator, &.{"--bogus"}, &bad_arg));
     try testing.expectEqualStrings("--bogus", bad_arg);

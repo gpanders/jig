@@ -1098,6 +1098,9 @@ fn nonEmpty(value: ?[]const u8) ?[]const u8 {
 
 fn validateEndpoint(value: []const u8, name: []const u8, diagnostics: *Diagnostics) Error![]const u8 {
     if (value.len == 0) return fail(diagnostics, "AS metadata has invalid {s}", .{name});
+    for (value) |byte| {
+        if (byte <= 0x20 or byte >= 0x7f) return fail(diagnostics, "AS metadata has invalid {s}", .{name});
+    }
     const uri = std.Uri.parse(value) catch return fail(diagnostics, "AS metadata has invalid {s}", .{name});
     if (!isAllowedEndpoint(uri)) return fail(diagnostics, "{s} must use HTTPS", .{name});
     return value;
@@ -1230,6 +1233,19 @@ test "canonicalResource normalizes URLs and isAllowedEndpoint enforces HTTPS out
     try testing.expect(isAllowedEndpoint(try std.Uri.parse("http://[::1]:8080/oauth")));
     try testing.expect(isAllowedEndpoint(try std.Uri.parse("http://localhost:8080/oauth")));
     try testing.expect(!isAllowedEndpoint(try std.Uri.parse("http://example.com/oauth")));
+
+    var diag: Diagnostics = .{};
+    try testing.expectEqualStrings(
+        "https://example.com/authorize",
+        try validateEndpoint("https://example.com/authorize", "authorization_endpoint", &diag),
+    );
+    for ([_][]const u8{
+        "https://example.com/auth orize",
+        "https://example.com/auth\norize",
+        "https://example.com/auth\x1borize",
+    }) |bad| {
+        try testing.expectError(error.OAuth, validateEndpoint(bad, "authorization_endpoint", &diag));
+    }
 }
 
 const FakeOAuthServer = struct {
