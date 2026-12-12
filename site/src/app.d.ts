@@ -13,6 +13,12 @@ declare module "$pages" {
   export default pages;
 }
 
+declare module "$docs" {
+  import type { Docs } from "#lib/pages.ts";
+  const docs: Docs;
+  export default docs;
+}
+
 declare module "$commits" {
   import type { Commit } from "#lib/digest.ts";
   const commits: Commit[];

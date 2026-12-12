@@ -6,9 +6,9 @@ description: Review recent changes to jig against its design and keep the archit
 # Design review
 
 The architecture guide is the Markdown pages in `site/content/`. The site
-in `site/` serves them at jig.gpanders.com/docs. The guide describes how
-jig works on master. A design review keeps the guide correct and finds
-design problems in new code.
+in `site/` serves them at jig.gpanders.com/docs/architecture. The guide
+describes how jig works on master. A design review keeps the guide
+correct and finds design problems in new code.
 
 ## Steps
 

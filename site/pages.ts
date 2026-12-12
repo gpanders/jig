@@ -1,15 +1,27 @@
 import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { Marked, type Tokens } from "marked";
-import type { Pages, Rendered } from "./src/lib/pages.ts";
+import type { Doc, Docs, Heading, Pages, Rendered } from "./src/lib/pages.ts";
 
 /** Reads source files and builds the links that a page points to. */
 export type Context = {
   /** Returns the text of a file under `src/`, or undefined when there is none. */
-  read: (path: string) => string | undefined;
-  blob: (path: string, line?: number) => string;
+  read?: (path: string) => string | undefined;
+  blob?: (path: string, line?: number) => string;
   /** Returns the address of the page for section `number`, or undefined when there is none. */
-  section: (number: number) => string | undefined;
+  section?: (number: number) => string | undefined;
+  /** Returns the address for a link target. Throws when the target does not resolve. */
+  link?: (href: string) => string;
+  /** Returns the HTML of a code block in language `lang`. */
+  highlight?: (code: string, lang: string) => string;
+};
+
+/** Builds the links of the user docs. */
+export type DocsContext = {
+  /** Returns the URL of a file in the repository, or undefined when there is none. */
+  file: (path: string) => string | undefined;
+  /** Returns the HTML of a code block in language `lang`. */
+  highlight?: (code: string, lang: string) => string;
 };
 
 const sourceRef = /^([\w/]+\.zig)(?::([\w.]+))?$/;
@@ -66,7 +78,11 @@ export function symbolLine(text: string, name: string): number {
 export function renderPage(markdown: string, context: Context): Rendered {
   let title = "";
   let inLink = false;
+  const used = new Map<string, number>();
+  const headings: Heading[] = [];
+  const ids: string[] = [];
   const sourceUrl = (text: string) => {
+    if (!context.read || !context.blob) return undefined;
     const ref = sourceRef.exec(text);
     if (!ref) return undefined;
     const [, path, symbol] = ref;
@@ -94,7 +110,7 @@ export function renderPage(markdown: string, context: Context): Rendered {
         inLink = true;
         try {
           const body = this.parser.parseInline(tokens);
-          const target = url ?? href;
+          const target = url ?? (context.link ? context.link(href) : href);
           return `<a href="${escapeHtml(target)}">${body}</a>`;
         } finally {
           inLink = wasInLink;
@@ -103,9 +119,10 @@ export function renderPage(markdown: string, context: Context): Rendered {
       text(token: Tokens.Text | Tokens.Escape) {
         if ("tokens" in token && token.tokens) return this.parser.parseInline(token.tokens);
         const html = "escaped" in token && token.escaped ? token.text : escapeHtml(token.text);
-        if (inLink) return html;
+        if (inLink || !context.section) return html;
+        const section = context.section;
         return html.replace(sectionRef, (match, number: string) => {
-          const href = context.section(Number(number));
+          const href = section(Number(number));
           if (href === undefined) throw new Error(`${match}: no such section`);
           return `<a href="${escapeHtml(href)}">${match}</a>`;
         });
@@ -113,12 +130,79 @@ export function renderPage(markdown: string, context: Context): Rendered {
       heading({ tokens, depth }: Tokens.Heading) {
         const plain = this.parser.parseInline(tokens, this.parser.textRenderer);
         if (depth === 1 && !title) title = plain;
-        return `<h${depth} id="${slug(plain)}">${this.parser.parseInline(tokens)}</h${depth}>\n`;
+        const base = slug(plain);
+        const count = used.get(base) ?? 0;
+        used.set(base, count + 1);
+        const id = count === 0 ? base : `${base}-${count}`;
+        ids.push(id);
+        if (depth === 2) headings.push({ id, text: plain });
+        return `<h${depth} id="${id}">${this.parser.parseInline(tokens)}</h${depth}>\n`;
+      },
+      code({ text, lang }: Tokens.Code) {
+        const language = lang?.trim().split(/\s+/)[0];
+        if (language && context.highlight) return context.highlight(text, language);
+        return `<pre><code>${escapeHtml(text)}\n</code></pre>\n`;
       },
     },
   });
   const html = marked.parse(markdown, { async: false });
-  return { title, html };
+  return { title, html, headings, ids };
+}
+
+const pageLink = /^([\w-]+)\.md(?:#([\w-]+))?$/;
+const indexEntry = /^\|\s*\[[^\]]*\]\(([\w-]+)\.md\)/gm;
+
+/**
+ * Renders the user docs in `dir`: `index.md` and the pages that its table lists, in that order. A page's address is
+ * `base/slug`. A link to another page becomes a page link, and a relative link outside `dir` becomes a link to the
+ * repository file. Throws when a page is not listed or a link does not resolve, naming the file.
+ */
+export function loadDocs(dir: string, base: string, context: DocsContext): Docs {
+  const indexText = readFileSync(join(dir, "index.md"), "utf8");
+  const listed = [...indexText.matchAll(indexEntry)].map((m) => m[1]);
+  const files = readdirSync(dir).filter((name) => name.endsWith(".md") && name !== "index.md");
+  for (const name of files) {
+    if (!listed.includes(name.slice(0, -3))) throw new Error(`${name}: not listed in index.md`);
+  }
+  for (const slug of listed) {
+    if (!files.includes(`${slug}.md`)) throw new Error(`index.md: ${slug}.md: no such page`);
+  }
+  const address = (slug: string) => (slug === "index" ? base : `${base}/${slug}`);
+  const anchors: { from: string; href: string; slug: string; anchor: string }[] = [];
+  const render = (slug: string): Doc => {
+    const from = `${slug}.md`;
+    const link = (href: string) => {
+      if (/^[a-z]+:/i.test(href)) return href;
+      if (href.startsWith("#")) {
+        anchors.push({ from, href, slug, anchor: href.slice(1) });
+        return href;
+      }
+      const page = pageLink.exec(href);
+      if (page) {
+        const [, target, anchor] = page;
+        if (target !== "index" && !listed.includes(target)) throw new Error(`${href}: no such page`);
+        if (anchor) anchors.push({ from, href, slug: target, anchor });
+        return anchor ? `${address(target)}#${anchor}` : address(target);
+      }
+      const path = posix.normalize(posix.join("docs", href));
+      const url = path.startsWith("..") ? undefined : context.file(path);
+      if (url === undefined) throw new Error(`${href}: no such file`);
+      return url;
+    };
+    try {
+      const page = renderPage(readFileSync(join(dir, from), "utf8"), { link, highlight: context.highlight });
+      return { ...page, slug };
+    } catch (error) {
+      throw new Error(`${from}: ${(error as Error).message}`);
+    }
+  };
+  const intro = render("index");
+  const pages = listed.map(render);
+  const bySlug = new Map([intro, ...pages].map((page) => [page.slug, page]));
+  for (const { from, href, slug, anchor } of anchors) {
+    if (!bySlug.get(slug)!.ids.includes(anchor)) throw new Error(`${from}: ${href}: no such heading`);
+  }
+  return { intro, pages };
 }
 
 /**

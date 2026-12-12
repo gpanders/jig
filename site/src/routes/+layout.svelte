@@ -5,10 +5,12 @@
   import { commit, repo } from "#lib/repo.ts";
 
   const links = [
-    { href: resolve("/"), label: "Guide", match: (id: string) => id === "/" || id === "/[slug]" },
-    { href: resolve("/map"), label: "Module map", match: (id: string) => id === "/map" },
-    { href: resolve("/machine"), label: "State machine", match: (id: string) => id === "/machine" },
-    { href: resolve("/protocol"), label: "Protocol", match: (id: string) => id === "/protocol" },
+    { href: resolve("/"), label: "Docs", match: (id: string) => id === "/" || id === "/[slug]" },
+    {
+      href: resolve("/architecture"),
+      label: "Architecture",
+      match: (id: string) => id.startsWith("/architecture") || ["/map", "/machine", "/protocol"].includes(id),
+    },
     { href: resolve("/benchmarks"), label: "Benchmarks", match: (id: string) => id === "/benchmarks" },
     { href: resolve("/changes"), label: "Changes", match: (id: string) => id.startsWith("/changes") },
   ];
@@ -69,6 +71,11 @@
   }
 
   @media (prefers-color-scheme: dark) {
+    :global(.shiki),
+    :global(.shiki span) {
+      color: var(--shiki-dark) !important;
+    }
+
     :global(:root) {
       --bg: #151513;
       --fg: #e9e6df;
@@ -184,6 +191,43 @@
 
   :global(.prose a code) {
     color: var(--accent);
+  }
+
+  :global(.prose pre) {
+    overflow-x: auto;
+    margin: 1rem 0;
+    padding: 0.75rem 1rem;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--node);
+    font-size: 0.85rem;
+    line-height: 1.5;
+  }
+
+  :global(.prose pre.shiki) {
+    background: var(--node) !important;
+  }
+
+  :global(.prose pre code) {
+    background: none;
+    padding: 0;
+    font-size: inherit;
+  }
+
+  :global(.prose blockquote) {
+    margin: 1rem 0;
+    padding-left: 1rem;
+    border-left: 3px solid var(--line);
+    color: var(--muted);
+  }
+
+  :global(.pager) {
+    display: flex;
+    justify-content: space-between;
+    gap: 1rem;
+    margin-top: 3rem;
+    padding-top: 1rem;
+    border-top: 1px solid var(--line);
   }
 
   header {

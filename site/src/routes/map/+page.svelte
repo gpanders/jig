@@ -15,7 +15,7 @@
   <h1>Module map</h1>
   <p>
     Each module is drawn one row above the highest module its layer may import. Select a module to see its imports,
-    the modules that import it and its files. <a href={resolve("/[slug]", { slug: "the-big-picture" })}>The big picture</a>
+    the modules that import it and its files. <a href={resolve("/architecture/[slug]", { slug: "the-big-picture" })}>The big picture</a>
     explains the layers.
   </p>
 </article>

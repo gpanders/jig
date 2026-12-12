@@ -4,6 +4,9 @@ export const repo = "https://tangled.org/gpanders.com/jig";
 export const blobAt = (commit: string, path: string, line?: number) =>
   `${repo}/blob/${commit}/src/${path}${line === undefined ? "" : `#L${line}`}`;
 
+/** The URL of a file in the repository at `commit`. */
+export const fileAt = (commit: string, path: string) => `${repo}/blob/${commit}/${path}`;
+
 /** The URL of a directory under src/ at `commit`. */
 export const treeAt = (commit: string, path: string) => `${repo}/tree/${commit}/src/${path}`;
 

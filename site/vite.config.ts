@@ -1,13 +1,14 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import adapter from "@sveltejs/adapter-cloudflare";
 import { sveltekit } from "@sveltejs/kit/vite";
+import { createHighlighter } from "shiki";
 import { defineConfig, type Plugin } from "vite";
 import { readCommits } from "./commits.ts";
 import { explore, layout, Machine } from "./src/lib/machine.ts";
-import { loadPages } from "./pages.ts";
-import { blobAt, repo } from "./src/lib/links.ts";
+import { loadDocs, loadPages } from "./pages.ts";
+import { blobAt, fileAt, repo } from "./src/lib/links.ts";
 
 function currentCommit() {
   if (process.env.JIG_COMMIT) return process.env.JIG_COMMIT;
@@ -31,6 +32,24 @@ const facts = resolve(process.env.JIG_FACTS ?? "../zig-out/review/facts.json");
 const wasm = resolve(facts, "../agent.wasm");
 const content = resolve("content");
 const source = resolve("../src");
+const root = resolve("..");
+const docsDir = resolve(root, "docs");
+
+const languages = ["lua", "sh", "json", "markdown"];
+const highlighter = createHighlighter({ themes: ["github-light", "github-dark"], langs: languages });
+
+/** Returns the highlighted HTML of a code block. Throws on a language that is not loaded. */
+async function highlight() {
+  const loaded = await highlighter;
+  return (code: string, lang: string) => {
+    if (lang !== "text" && !languages.includes(lang)) throw new Error(`no highlighting for ${lang}`);
+    return loaded.codeToHtml(code, {
+      lang,
+      themes: { light: "github-light", dark: "github-dark" },
+      defaultColor: "light",
+    });
+  };
+}
 
 function pages(): Plugin {
   const id = "$pages";
@@ -38,19 +57,44 @@ function pages(): Plugin {
   return {
     name: "jig-pages",
     resolveId: (name) => (name === id ? resolved : undefined),
-    load(name) {
+    async load(name) {
       if (name !== resolved) return;
-      const loaded = loadPages(content, base, {
+      const loaded = loadPages(content, `${base}/architecture`, {
         read: (path) => {
           const file = resolve(source, path);
           return existsSync(file) ? readFileSync(file, "utf8") : undefined;
         },
         blob: (path, line) => blobAt(commit, path, line),
+        highlight: await highlight(),
       });
       return `export default ${JSON.stringify(loaded)};`;
     },
     handleHotUpdate({ file, server }) {
       if (!file.startsWith(content)) return;
+      const module = server.moduleGraph.getModuleById(resolved);
+      if (module) server.moduleGraph.invalidateModule(module);
+      server.ws.send({ type: "full-reload" });
+    },
+  };
+}
+
+function docs(): Plugin {
+  const id = "$docs";
+  const resolved = `\0${id}`;
+  return {
+    name: "jig-docs",
+    resolveId: (name) => (name === id ? resolved : undefined),
+    async load(name) {
+      if (name !== resolved) return;
+      for (const file of readdirSync(docsDir)) this.addWatchFile(resolve(docsDir, file));
+      const loaded = loadDocs(docsDir, base, {
+        file: (path) => (existsSync(resolve(root, path)) ? fileAt(commit, path) : undefined),
+        highlight: await highlight(),
+      });
+      return `export default ${JSON.stringify(loaded)};`;
+    },
+    handleHotUpdate({ file, server }) {
+      if (!file.startsWith(docsDir)) return;
       const module = server.moduleGraph.getModuleById(resolved);
       if (module) server.moduleGraph.invalidateModule(module);
       server.ws.send({ type: "full-reload" });
@@ -89,7 +133,7 @@ function machine(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [pages(), commits(), machine(), sveltekit({ adapter: adapter({ platformProxy: { remoteBindings: false } }), paths: { base } })],
+  plugins: [pages(), docs(), commits(), machine(), sveltekit({ adapter: adapter({ platformProxy: { remoteBindings: false } }), paths: { base } })],
   define: { __COMMIT__: JSON.stringify(commit) },
   resolve: {
     alias: [

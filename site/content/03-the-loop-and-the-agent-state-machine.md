@@ -38,7 +38,7 @@ Its events report:
 
 Its commands are `run_hooks`, `take_input`, `run` (delegated to `Run`), `return_prompts`, `show_prompts`, `notice`, `stop_jobs`, and `quiesced`. The machine counts the waiting input (queued prompts and events) and records running jobs and holds. The Loop stores the input payloads.
 
-The [state machine page](machine) runs `Agent.handle` compiled to WebAssembly. It charts the states reached from a new agent and the transitions between them. Each event that the agent accepts in its current state steps it, and the page shows the commands that the event returns.
+The [state machine page](/docs/machine) runs `Agent.handle` compiled to WebAssembly. It charts the states reached from a new agent and the transitions between them. Each event that the agent accepts in its current state steps it, and the page shows the commands that the event returns.
 
 The figure below runs the same module through one normal run. The Loop sends each event to `Agent.handle`. The agent changes state and returns commands, and the Loop carries them out. The run makes one tool call, then replies without calls.
 

@@ -1,26 +1,29 @@
 <script lang="ts">
-  import pages from "$pages";
+  import docs from "$docs";
   import { resolve } from "$app/paths";
+  import SidebarPage from "#lib/SidebarPage.svelte";
+  import { docsGroups } from "#lib/nav.ts";
 </script>
 
 <svelte:head>
-  <title>{pages.intro.title}</title>
+  <title>{docs.intro.title}</title>
 </svelte:head>
 
-<article class="prose">
-  {@html pages.intro.html}
+<SidebarPage groups={docsGroups("")}>
+  <article class="prose">
+    {@html docs.intro.html}
 
-  <h2>Contents</h2>
-  <ol class="contents">
-    {#each pages.sections as section (section.slug)}
-      <li><a href={resolve("/[slug]", { slug: section.slug })}>{section.title.replace(/^\d+\.\s*/, "")}</a></li>
-    {/each}
-  </ol>
-</article>
+    <h2>How jig works</h2>
+    <p>
+      The <a href={resolve("/architecture")}>architecture guide</a> explains jig's design for people who want to change
+      it or understand how it works.
+    </p>
 
-<style>
-  .contents {
-    font-size: 1.05rem;
-    line-height: 1.9;
-  }
-</style>
+    <footer class="pager">
+      <span></span>
+      {#if docs.pages[0]}
+        <a href={resolve("/[slug]", { slug: docs.pages[0].slug })}>{docs.pages[0].title} →</a>
+      {/if}
+    </footer>
+  </article>
+</SidebarPage>

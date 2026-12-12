@@ -58,6 +58,6 @@ The figure below runs the real tree and agent state machines, compiled to WebAss
 
 ## Limits
 
-Jig limits the number of busy child agents, the depth of the tree, and the number of running jobs. Quiescent children do not count toward the limit on agents. The tree refuses a spawn that would pass the depth limit or the agent limit. The [configuration reference](https://tangled.org/gpanders.com/jig/blob/master/docs/configuration.md) lists the defaults.
+Jig limits the number of busy child agents, the depth of the tree, and the number of running jobs. Quiescent children do not count toward the limit on agents. The tree refuses a spawn that would pass the depth limit or the agent limit. The [configuration reference](/docs/configuration) lists the defaults.
 
 The tree's rules are in [Tree](core/Tree.zig). The [Loop](core/Loop.zig) carries them out. Replies are in [Core](core/core.zig). Jobs are in [job.zig](tools/job.zig).

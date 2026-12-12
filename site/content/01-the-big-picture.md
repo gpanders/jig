@@ -33,5 +33,5 @@ The directory layout enforces module boundaries by strictly defining which modul
 
 - Single ownership concurrency model. Only the Loop task modifies agents, clients, dialogs, and calls. Other tasks post events to it.
 - `Agent` and `Run` perform no I/O. They convert events into commands. The Loop and its workers execute those commands (see [State machine](/docs/machine)).
-- The core's state is made durable through an append-only journal. This allows cores to be stopped, resumed, and restarted without losing any state (see [Section 8](/docs/journal-sessions-on-disk-and-restart)).
+- The core's state is made durable through an append-only journal. This allows cores to be stopped, resumed, and restarted without losing any state (see section 8).
 - Every agent in the agent tree operates under the same rules and behaviors. The root agent has no special cases or rules. Some actions may only be done to descendant agents; for example, while any agent can message any other agent in the tree, only ancestor agents can interrupt or stop another agent. Likewise, messages sent to sibling or "cousin" agents are fire and forget, while a message sent to a descendant agent continues as a background job that waits for that agent's run.
