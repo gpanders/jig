@@ -3910,7 +3910,13 @@ pub const Core = struct {
             .arena = arena,
         };
         self.operate(&operation);
-        const reply = operation.reply orelse return tools.plainResult(arena, operation.text, operation.is_error);
+        const reply = operation.reply orelse {
+            var result = tools.plainResult(arena, operation.text, operation.is_error);
+            if (!operation.is_error and operation.reply_text.len > 0) {
+                result.body = tools.content.markdownBody(arena, operation.reply_text) catch &.{};
+            }
+            return result;
+        };
         defer reply.release();
         if (!reply.waitDone(abort, null)) {
             if (self.runtime_gate) |gate| if (gate.isClosed()) {
@@ -3990,6 +3996,8 @@ pub const Core = struct {
         job: u32 = 0,
         arena: std.mem.Allocator,
         text: []const u8 = "",
+        /// For a wait on an agent that already finished: its reply text.
+        reply_text: []const u8 = "",
         is_error: bool = false,
         /// For a wait on an agent that is not quiescent: its reply. The
         /// operation holds a reference.
@@ -18666,6 +18674,50 @@ test "background jobs use the tool call summary for generic tools and bash, and 
         }
     }
     try testing.expect(saw_build_event_diff and saw_agent_event_md);
+}
+
+test "waitAgent returns a markdown body even when the agent is already quiescent" {
+    var sim: helpers.Sim = undefined;
+    try sim.init(.{});
+    defer sim.deinit();
+    const io = sim.io(0);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var jobs: Jobs = .init(testing.allocator, io);
+    defer jobs.deinit();
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(tools.agent.spawn_tool);
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.jobs = &jobs;
+
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{
+        .{
+            .calls = &.{toolCall("c1", "agent__spawn", "{\"title\":\"Fast child\",\"prompt\":\"check\"}")},
+            .finish = .tool_calls,
+        },
+        .{ .text = &.{"started"}, .prompt = "go" },
+        .{ .text = &.{"**bold** reply"}, .prompt = "check" },
+        .{ .text = &.{"done"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+
+    try harness.submit("go");
+    try harness.waitIdle(harness.core.id);
+    const child_id = try arena.print("{s}/1", .{harness.core.id});
+    try harness.waitIdle(child_id);
+    try testing.expect(harness.inspect(child_id).quiescent);
+
+    var abort: Latch = .{};
+    const waited = harness.core.waitAgent(arena, harness.core.id, 1, 0, &abort);
+    try testing.expect(!waited.is_error);
+    try testing.expectEqual(@as(usize, 1), waited.body.len);
+    const markdown = waited.body[0].bundle.markdown() orelse return error.MissingMarkdown;
+    try testing.expectEqualStrings("**bold** reply", markdown);
 }
 
 test "a nested child agent's reply goes to the agent that started it, whatever its call id" {

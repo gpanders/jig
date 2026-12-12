@@ -4882,6 +4882,9 @@ fn startWait(self: *Loop, operation: *Core.Operation, target: *Node) void {
         operation.text = Core.workText(arena, outcome.header, outcome.reply) catch
             return refuse(operation, "out of memory");
         operation.is_error = outcome.status != .completed;
+        if (outcome.status == .completed and outcome.reply.len > 0) {
+            operation.reply_text = arena.dupe(u8, outcome.reply) catch return refuse(operation, "out of memory");
+        }
         return;
     }
     const reply = self.replyOf(target) catch return refuse(operation, "out of memory");
