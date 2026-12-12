@@ -4,14 +4,14 @@ This documentation explains how to install, use, configure, and extend Jig. Star
 
 | Page | Covers |
 | --- | --- |
-| [Getting started](getting-started.md) | Installation, command-line options, sessions, default keys, and transcript interactions. |
+| [Getting started](getting-started.md) | Installation, command-line options, sessions, restarts, and queued prompts. |
 | [Configuration](configuration.md) | Models, thinking levels, providers, credentials, MCP servers, compaction, context files, skills, and child agents. |
 | [Tools and hooks](tools-and-hooks.md) | Custom tools, built-in tools, tool replacement, hooks, notices, usage, and JSON helpers. |
 | [Library](library.md) | Files, paths, commands, hashes, and random values for extensions. |
 | [Keys and actions](keys.md) | Key bindings, key syntax, UI and core actions, and triggering actions from Lua. |
 | [User interface](ui.md) | Styled text, UI options, and dialogs. |
-| [Terminal UI](tui.md) | TUI options, footer and editor templates, dialog keys, and syntax highlighting. |
-| [Web server](web.md) | `jig web`, serving another web UI, and the HTTP API for web UIs. |
+| [Terminal UI](tui.md) | Sessions, default keys, the transcript, terminal status, options, templates, themes, and syntax highlighting. |
+| [Web UI](web.md) | `jig web`, the sidebar, panes and tabs, serving another web UI, and the HTTP API. |
 | [Sandbox](sandbox.md) | File access rules, environment filtering, network limits, and per-command policies. |
 | [Changing Jig with Jig](changing-jig.md) | Editing and verifying a configuration from a running session. |
 

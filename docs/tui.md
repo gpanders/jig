@@ -2,6 +2,85 @@
 
 The bundled terminal UI attaches with the name `"tui"`.
 
+Run `jig` to start a new session in the terminal UI. `jig -c` resumes the most recent non-empty session in the working directory, and `jig attach <session>` attaches to a live core or resumes a saved session. [Getting started](getting-started.md#command-line-options) lists every option.
+
+## Sessions
+
+Open the command palette (`ctrl+shift+p`) to start a new session or switch to another session without leaving Jig. To switch, the TUI opens or attaches to another core process, so an active run never stops when you switch away. When you switch back to one of the last eight sessions, the TUI shows its tabs and panes again. The TUI keeps connections to opened cores alive until you quit.
+
+The session picker lists saved sessions and live cores with their state (`running`, `idle`, or `waiting on a dialog`). A saved session locked by an older core without a socket is marked `held by an older core`. The picker defaults to the current working directory. Press `alt+a` inside the picker to toggle between the current directory and all directories.
+
+Quitting the TUI closes its core connections without sending `stop`. Any core with another connected client stays running. Any core started with `--stdio` and no remaining clients exits. Its session file stays on disk. When the TUI closes a saved session, it prints the `jig attach <id>` command to resume it.
+
+If the core stops unexpectedly during a saved session, the TUI starts a new core and resumes from the session file. If the core stops twice in quick succession, or stops under `--no-session`, Jig exits.
+
+### Restart
+
+Press `ctrl+shift+r` to reload or restart Jig. A restart replaces the TUI as well as the core. [Sessions and restarts](getting-started.md#sessions-and-restarts) describes when Jig reloads in place and when it restarts.
+
+When a run is active, Jig waits for the agents to pause before it restarts. Press `esc` while the restart is pending to cancel it and run any queued prompts. Press `ctrl+shift+r` a second time to interrupt live work (`interrupted by restart`) and restart immediately. Other sessions keep running across the restart. Under `--no-session`, a restart loses the session and any unsent text in the editor.
+
+## Default keys
+
+| Key | Action |
+| --- | --- |
+| `enter` | Send the prompt (queues if a run is active). |
+| `alt+enter` | Interrupt the active turn and send the prompt now (or send queued prompts if the editor is empty). |
+| `shift+enter`, `ctrl+j` | Insert a new line. |
+| `esc` | Stop the active run or any running extension action. |
+| `alt+up` | Return your queued prompts to the editor without stopping the run. |
+| `ctrl+c` | Stop the run, or clear the editor if idle, or quit if the editor is empty. |
+| `ctrl+shift+p` | Open the command palette. |
+| `ctrl+l` | Open the model picker. |
+| `ctrl+p` | Switch to the next model. |
+| `ctrl+t` | Switch to the next thinking level. |
+| `ctrl+o` | Cycle the tools display: one row for the calls between two replies, one row for each call, or every call open. |
+| `shift+tab` | Cycle thinking blocks: hidden, one label each, or in full. |
+| `alt+b` | Move a running call to the background. When several calls offer this, pick one. |
+| `alt+x` | Stop a running call. When several calls offer this, pick one. |
+| `ctrl+shift+r` | Restart Jig and reload `init.lua`. |
+| `ctrl+z` | Suspend Jig and return to the shell. Run `fg` to resume it. |
+| `ctrl+s>t` | Enter `transcript` mode (navigate, expand, and copy transcript items). |
+| `ctrl+s>b` | Enter `jobs` mode (inspect and stop background jobs). |
+| `ctrl+s>v`, `ctrl+s>s` | Split the focused pane to the right or below. |
+| `ctrl+s>a` | Switch the focused pane to another agent. |
+| `ctrl+s>h`, `ctrl+s>j`, `ctrl+s>k`, `ctrl+s>l`, `ctrl+s>w` | Move focus to the pane on the left, below, above, on the right, or next. |
+| `ctrl+s>q`, `ctrl+s>o` | Close the focused pane, or every other pane. |
+| `ctrl+s>z` | Zoom the focused pane to fill the screen, or show every pane again. |
+| `ctrl+s>c` | Open a new tab on the focused pane's agent. |
+| `ctrl+s>n`, `ctrl+s>p`, `ctrl+s>1` to `ctrl+s>9` | Switch to the next tab, previous tab, or numbered tab. |
+| `ctrl+s>x` | Close the current tab. |
+| `pageup`, `pagedown` | Scroll the transcript. |
+| `ctrl+y` | Quote the selected transcript text in the prompt. |
+
+See [Keys and actions](keys.md) to change bindings or add custom actions.
+
+## Queued prompts
+
+Press `alt+enter` with a prompt in the editor to interrupt the current turn and send it immediately without an interrupted notice. With prompts already queued, press `alt+enter` (with an empty editor) to send them now, press `alt+up` to move them back into the editor while the run continues, or press `esc` to stop the run and return them to the editor.
+
+## Transcript
+
+- Click the first row of a tool call or thinking block to expand or collapse it. The pointer changes to a hand over that row.
+- The tool calls between two replies show as one row that counts each tool and the failed calls. A running call shows its own row below it. Click the group's row to show one row for each call. The `tools` [TUI option](tui.md#options) and `ctrl+o` change how calls show.
+- An expanded tool call renders in a box showing at most 20 rows (configurable via the `open_call_rows` TUI option). Short call headers, such as a `bash` command, stay pinned in a top section while only the result scrolls. When the body exceeds the limit, a scrollbar marks the visible slice inside the right border. Use the mouse wheel over the box to scroll the body; scrolling up at the top or down at the end scrolls the transcript instead. Click `↕` on the call's header row to toggle between the row limit and the full body.
+- An expanded running call shows its output as it comes, such as the output of `bash`. The body follows the end of the output until you scroll it up. Scroll it down to the end to follow the end again.
+- An expanded `read` shows the lines read with line numbers. An expanded `write` shows the written content with line numbers. An expanded `edit` shows changes as hunks with three lines of context, like `git diff`.
+- Hold `ctrl` or `alt` and click anywhere on a tool call or thinking block to expand or collapse it. Keep holding and drag to set every block the drag moves over to the same state.
+- Drag across the transcript to select text and copy it on release. Copied text omits gutter marks and joins wrapped lines. Scroll with the mouse wheel while dragging to select across screens. The selection stays after the copy, so `ctrl+y` can quote it in the prompt, even after it scrolls off screen. While a selection exists, new output does not scroll the transcript. `esc` clears the selection before it interrupts a run.
+- Rendered Markdown, such as a reply, copies as Markdown source. If the selection covers an entire element (bold text, a link, a list item, or a code block), the copy includes its markup. Tool output copies as displayed.
+- Double-click to copy a word. Triple-click to copy a paragraph, code block, or table cell.
+
+## Terminal status
+
+In terminals that support the [program status protocol](https://www.superlogical.com/rex/docs/build/program-status) (OSC 7501), Jig reports its state:
+
+- Working, with the current activity and progress when known
+- Blocked, when a dialog waits for input during a run
+- Error, when an error notice occurs during a run
+- Done, when a run finishes while the terminal is unfocused
+
+
 ## Options
 
 `share/jig/types/tui.lua` declares the TUI options for the Lua language server. Change them in a `ui_attach` hook (see [User interface](ui.md#options)):
