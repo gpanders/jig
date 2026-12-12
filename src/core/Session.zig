@@ -1432,19 +1432,51 @@ fn callContext(
     };
 }
 
-/// A context for a job of this agent that resumes outside a turn. The job
-/// may use every tool that the agent may use.
-pub fn resumeContext(self: *Session, call_id: []const u8) tools.Context {
+const AllowedTools = struct {
+    names: []const []const u8,
+
+    fn allows(ctx: ?*const anyopaque, name: []const u8) bool {
+        const self: *const AllowedTools = @ptrCast(@alignCast(ctx.?));
+        for (self.names) |entry| {
+            if (std.mem.eql(u8, entry, name)) return true;
+        }
+        return false;
+    }
+};
+
+/// A snapshotted context in `arena` for a job of this agent that resumes
+/// outside a turn. Pair a returned context with `release`.
+pub fn resumeContext(
+    self: *Session,
+    arena: std.mem.Allocator,
+    call_id: []const u8,
+) std.mem.Allocator.Error!tools.Context {
     const core = self.core;
-    return .{
+    const registry = core.currentRegistry();
+    const raw: tools.Context = .{
         .env = self.toolEnv(self.metadata()),
         .call = .{ .abort = &self.abort, .call_id = call_id },
         .runtime = if (core.runtime(self.id)) |rt| rt.withTools(.{
-            .registry = core.currentRegistry(),
-            .ctx = self,
-            .allows = sessionAllows,
+            .registry = registry,
         }) else null,
     };
+    var snap = try raw.snapshot(arena);
+    errdefer snap.release();
+    if (snap.runtime != null) {
+        const defs = try registry.definitions(arena);
+        var kept: std.ArrayList([]const u8) = .empty;
+        for (defs.keys()) |name| {
+            if (self.mayUse(name)) try kept.append(arena, try arena.dupe(u8, name));
+        }
+        const allowed = try arena.create(AllowedTools);
+        allowed.* = .{ .names = kept.items };
+        snap.runtime.?.tools = .{
+            .registry = registry,
+            .ctx = allowed,
+            .allows = AllowedTools.allows,
+        };
+    }
+    return snap;
 }
 
 fn toolEnv(self: *Session, run: tools.Context.Metadata) tools.Env {
@@ -1460,11 +1492,6 @@ fn toolEnv(self: *Session, run: tools.Context.Metadata) tools.Env {
         .depth = self.depth,
         .metadata = run,
     };
-}
-
-fn sessionAllows(ctx: ?*const anyopaque, name: []const u8) bool {
-    const self: *const Session = @ptrCast(@alignCast(ctx.?));
-    return self.mayUse(name);
 }
 
 /// Emits a display or surface update on behalf of `agent_id`.

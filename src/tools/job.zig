@@ -436,7 +436,7 @@ pub const Jobs = struct {
 
     pub const incomplete_note = "; output may be incomplete";
 
-    pub const Error = Allocator.Error || Io.ConcurrentError || error{TooManyJobs};
+    pub const Error = Allocator.Error || Io.ConcurrentError || error{ TooManyJobs, InvalidId };
 
     /// Replacement task specification for `Handle.handoff`.
     pub const Handoff = struct {
@@ -727,15 +727,17 @@ pub const Jobs = struct {
     /// Keeps new jobs from taking `id`, so that a job resumed later with
     /// `resumeCall` keeps it.
     pub fn reserveId(self: *Jobs, id: u32) void {
+        if (id == 0 or id == std.math.maxInt(u32)) return;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        self.next_id = @max(self.next_id, id + 1);
+        self.next_id = @max(self.next_id, id +| 1);
     }
 
     /// Starts a job with the id of `resumed` that runs the continue step of
     /// `tool` from its saved state. Without `tool`, or when the tool has no
     /// continue step, the job fails.
     pub fn resumeCall(self: *Jobs, ctx: tools.Context, tool: ?*const tools.Tool, resumed: Continuing) Error!u32 {
+        if (resumed.id == 0 or resumed.id == std.math.maxInt(u32)) return error.InvalidId;
         const found = tool orelse &unavailable;
         return self.startCallState(ctx, found, resumed.state, .{
             .id = resumed.id,
@@ -1020,11 +1022,15 @@ pub const Jobs = struct {
             if (self.runningCountLocked() >= limit) return error.TooManyJobs;
         }
         try self.entries.ensureUnusedCapacity(self.gpa, 1);
-        const chosen = if (job.id != 0 and !self.entries.contains(job.id)) job.id else self.next_id;
+        const chosen = if (job.id != 0 and job.id != std.math.maxInt(u32) and !self.entries.contains(job.id))
+            job.id
+        else
+            self.next_id;
+        if (chosen == 0 or chosen == std.math.maxInt(u32) or self.entries.contains(chosen)) return error.InvalidId;
         job.id = chosen;
         job.task = try self.io.concurrent(Job.runTask, .{job});
         job.has_task = true;
-        self.next_id = @max(self.next_id, chosen + 1);
+        self.next_id = @max(self.next_id, chosen +| 1);
         self.entries.putAssumeCapacity(job.id, job);
         const ended = self.ended orelse return null;
         if (ended.on_start == null) return null;
@@ -4221,4 +4227,50 @@ test "a background call runs the first step in the caller and continues as a job
     try testing.expectEqualStrings("{\"job\":1,\"number\":1}", started.details_json);
     const done = reg.call(ctx, arena, "job__wait", "{\"id\":1,\"timeout\":5}");
     try testing.expect(std.mem.find(u8, done.text, "finished") != null);
+}
+
+test "Jobs.reserveId and resumeCall reject zero and max u32 ids without overflowing" {
+    const testing = std.testing;
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var abort: Latch = .{};
+    const ctx: tools.Context = .{
+        .env = .{ .io = testing.io, .gpa = testing.allocator, .environ = .empty, .metadata = .{ .agent_id = "s" } },
+        .call = .{ .abort = &abort },
+        .runtime = .{ .direct_jobs = &jobs },
+    };
+
+    jobs.reserveId(0);
+    jobs.reserveId(std.math.maxInt(u32));
+    try testing.expectError(error.InvalidId, jobs.resumeCall(ctx, &Stepper.tool, .{
+        .id = 0,
+        .tool = "stepper",
+        .label = "stepper",
+        .call_id = "c0",
+        .state = "{\"n\":1}",
+    }));
+    try testing.expectError(error.InvalidId, jobs.resumeCall(ctx, &Stepper.tool, .{
+        .id = std.math.maxInt(u32),
+        .tool = "stepper",
+        .label = "stepper",
+        .call_id = "cmax",
+        .state = "{\"n\":1}",
+    }));
+
+    const first = try jobs.startCall(ctx, &Stepper.tool, "{}");
+    try testing.expectEqual(1, first);
+    abort.set(testing.io);
+    jobs.shutdown();
+
+    jobs.reserveId(std.math.maxInt(u32) - 1);
+    const near_max = try jobs.resumeCall(ctx, &Stepper.tool, .{
+        .id = std.math.maxInt(u32) - 1,
+        .tool = "stepper",
+        .label = "stepper",
+        .call_id = "cnear",
+        .state = "{\"n\":1}",
+    });
+    try testing.expectEqual(std.math.maxInt(u32) - 1, near_max);
+    try testing.expectError(error.InvalidId, jobs.startCall(ctx, &Stepper.tool, "{}"));
+    jobs.shutdown();
 }

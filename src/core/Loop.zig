@@ -1243,6 +1243,8 @@ pub const Node = struct {
     compacting: bool = false,
     /// Whether this agent should resume after a restart exec.
     resume_on_restart: bool = false,
+    /// Whether jobs of this agent are being resumed on startup.
+    resuming_jobs: bool = false,
     activity_text: ?[]const u8 = null,
     retry: ?protocol.Retry = null,
     /// The activity that its last `activity` reported.
@@ -1661,7 +1663,10 @@ pub fn main(core: *Core, root: *Session) void {
                 self.received(target, disp.message);
             },
             .render_progress => |task| self.dispatchRenderProgress(task),
-            .jobs_resumed => self.workers.ended(),
+            .jobs_resumed => {
+                self.workers.ended();
+                self.finishResumingJobs();
+            },
             .progress_rendered => |maybe_posted| {
                 self.workers.ended();
                 const posted = maybe_posted orelse continue;
@@ -3399,9 +3404,14 @@ fn anyCompacting(self: *const Loop) bool {
 /// Queued prompts and waiting events are flushed to the journal
 /// right before exec and do not block the safe point.
 fn atSafePoint(self: *const Loop) bool {
+    return self.atSafePointWith(self.restart_forced);
+}
+
+fn atSafePointWith(self: *const Loop, all_jobs: bool) bool {
+    const busy_jobs = if (all_jobs) self.core.jobs.running() else self.core.jobs.runningUnresumable();
     return !self.anyRuns() and
         !self.anyCompacting() and
-        self.core.jobs.runningUnresumable() == 0 and
+        busy_jobs == 0 and
         self.workers.idle() and
         self.functions == 0 and
         self.deliveries == 0 and
@@ -3454,7 +3464,7 @@ fn handleRestart(self: *Loop, reply: Reply, req: protocol.RestartRequest) void {
 
 fn handleRestartExec(self: *Loop, reply: Reply, force: bool) void {
     if (self.core.restart == null) return self.fail(reply, .restart_failed);
-    if (self.atSafePoint()) {
+    if (self.atSafePointWith(force or self.restart_forced)) {
         self.beginRestart(reply);
         return;
     }
@@ -3563,7 +3573,7 @@ fn ensureFreshPlace(agent: *Node) bool {
 }
 
 fn maybeReclaimReload(self: *Loop) void {
-    if (!self.has_retired_reload or !self.atSafePoint()) return;
+    if (!self.has_retired_reload or !self.atSafePointWith(true)) return;
     const reload = self.core.reload orelse {
         self.has_retired_reload = false;
         return;
@@ -4550,7 +4560,7 @@ fn deliverWake(self: *Loop, given: Core.Wake) void {
 }
 
 fn hasRunningJobs(self: *const Loop, agent: *const Node) bool {
-    return self.core.jobs.runningFor(agent.id) > 0;
+    return agent.resuming_jobs or self.core.jobs.runningFor(agent.id) > 0;
 }
 
 /// Delivers `sent`'s event to each specified agent, or to none when any target
@@ -5070,6 +5080,7 @@ fn restoreAll(self: *Loop) void {
     resuming.* = .{ .arena = .init(core.gpa) };
     self.addResuming(resuming, self.rootAgent(), core.restart_jobs);
     self.restoreChildren(resuming);
+    std.mem.reverse(Core.Resuming.Call, resuming.calls.items);
     self.startResuming(resuming);
 }
 
@@ -5077,10 +5088,12 @@ fn restoreAll(self: *Loop) void {
 fn addResuming(self: *Loop, resuming: *Core.Resuming, owner: *Node, jobs: []const Journal.Restart.Job) void {
     const arena = resuming.arena.allocator();
     const session = owner.session.require();
+    var added: usize = 0;
     for (jobs) |job| {
         const copy = deep.dupe(arena, job) catch break;
+        var ctx = session.resumeContext(arena, copy.call_id) catch break;
         resuming.calls.append(arena, .{
-            .ctx = session.resumeContext(copy.call_id),
+            .ctx = ctx,
             .tool = self.core.currentRegistry().find(copy.tool),
             .job = .{
                 .id = copy.id,
@@ -5089,23 +5102,47 @@ fn addResuming(self: *Loop, resuming: *Core.Resuming, owner: *Node, jobs: []cons
                 .call_id = copy.call_id,
                 .state = copy.state,
             },
-        }) catch break;
-    } else return;
+        }) catch {
+            ctx.release();
+            break;
+        };
+        added += 1;
+    } else {
+        self.markResumingOwner(owner, added);
+        return;
+    }
+    self.markResumingOwner(owner, added);
     self.core.sendNotice(.err, "out of memory; jobs could not resume");
+}
+
+fn markResumingOwner(self: *Loop, owner: *Node, added: usize) void {
+    _ = self;
+    if (added == 0) return;
+    owner.resuming_jobs = true;
+    if (!owner.machine().has_jobs) setFact(owner, .{ .jobs_running = true });
+}
+
+fn finishResumingJobs(self: *Loop) void {
+    self.tree.lockPointers();
+    var all = self.tree.iterate();
+    while (all.next()) |agent| agent.resuming_jobs = false;
+    self.tree.unlockPointers();
+    self.showStates();
 }
 
 /// Starts the jobs in `resuming` on a worker, since a job that starts on the
 /// loop can block it on its own queue.
 fn startResuming(self: *Loop, resuming: *Core.Resuming) void {
     const core = self.core;
+    const had_calls = resuming.calls.items.len > 0;
     for (resuming.calls.items) |call| core.jobs.reserveId(call.job.id);
-    if (resuming.calls.items.len > 0) {
+    if (had_calls) {
         if (self.workers.start(core.io, Core.resumeJobsWorker, .{ core, resuming })) |_| {
             return;
         } else |_| core.sendNotice(.err, "jobs could not resume: no task is free");
     }
-    resuming.arena.deinit();
-    core.gpa.destroy(resuming);
+    resuming.deinit(core.gpa);
+    if (had_calls) self.finishResumingJobs();
 }
 
 fn addRestored(self: *Loop, session: *Session) !*Node {

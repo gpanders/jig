@@ -3061,14 +3061,17 @@ pub const Core = struct {
             tool: ?*const tools.Tool,
             job: Jobs.Continuing,
         };
+
+        pub fn deinit(self: *Resuming, gpa: std.mem.Allocator) void {
+            for (self.calls.items) |*call| call.ctx.release();
+            self.arena.deinit();
+            gpa.destroy(self);
+        }
     };
 
     /// Starts each job in `resuming`, off the loop, and frees it.
     pub fn resumeJobsWorker(self: *Core, resuming: *Resuming) void {
-        defer {
-            resuming.arena.deinit();
-            self.gpa.destroy(resuming);
-        }
+        defer resuming.deinit(self.gpa);
         for (resuming.calls.items) |call| {
             _ = self.jobs.resumeCall(call.ctx, call.tool, call.job) catch |err| {
                 var buffer: [160]u8 = undefined;
@@ -9120,6 +9123,287 @@ test "a restart resumes a job in a continue step with its id and delivers its re
     }
 }
 
+test "forced restart stops a continuing job and records no continuing jobs in the journal" {
+    const Waiter = struct {
+        const Self = @This();
+        io: std.Io,
+        entered: std.Io.Event = .unset,
+        aborted: bool = false,
+
+        fn execute(_: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+            return tools.continueWith(arena, .{ .phase = "wait" });
+        }
+
+        fn step(
+            waiting: *const tools.Tool,
+            ctx: tools.Context,
+            arena: std.mem.Allocator,
+            _: []const u8,
+        ) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(waiting.ctx.?));
+            var wake: std.Io.Event = .unset;
+            var on_abort: Latch.Listener = .{ .event = &wake };
+            ctx.call.abort.listen(self.io, &on_abort);
+            defer ctx.call.abort.unlisten(self.io, &on_abort);
+            self.entered.set(self.io);
+            if (!ctx.call.abort.isSet()) wake.waitUncancelable(self.io);
+            self.aborted = ctx.call.abort.isSet();
+            return tools.plainResult(arena, "stopped", true);
+        }
+
+        fn definition(self: *Self) tools.Tool {
+            return .{
+                .name = "waiter",
+                .description = "Waits in a continue step",
+                .parameters_json = "{}",
+                .execute = execute,
+                .@"continue" = step,
+                .ctx = self,
+            };
+        }
+    };
+
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var tmp = try helpers.TempDir.init(io);
+        defer tmp.cleanup();
+        const sid = "20261211T190002-01234567";
+
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const root_file = try arena.print("{s}.jsonl", .{sid});
+        var root_at_exec: []const u8 = "";
+
+        {
+            const journal = try testing.allocator.create(Journal);
+            try journal.create(io, tmp.dir, sid, tmp.path());
+            var waiter: Waiter = .{ .io = io };
+            var builder: Registry.Builder = try .init(arena);
+            for (tools.builtin) |t| try builder.register(t.*);
+            try builder.register(waiter.definition());
+            const registry = builder.registry();
+
+            var restart: FailingRestart = .{ .io = io };
+            var options = testOptions(&.{});
+            options.session_id = sid;
+            options.session_dir = tmp.dir;
+            options.journal = journal;
+            options.registry = &registry;
+            options.restart = restart.hook();
+            var harness: Harness = undefined;
+            try harness.initOptions(io, &.{
+                .{
+                    .calls = &.{toolCall("c1", "waiter", "{\"background\":true}")},
+                    .finish = .tool_calls,
+                    .prompt = "go",
+                },
+                .{ .text = &.{"waiting"}, .prompt = "go" },
+            }, options);
+            defer harness.deinit();
+            var exec: std.Io.Event = .unset;
+            restart.release = &exec;
+            defer exec.set(io);
+
+            try harness.run("go");
+            waiter.entered.waitUncancelable(io);
+            try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{ .mode = .force } }));
+            try restart.called.waitTimeout(
+                io,
+                .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+            );
+            try testing.expect(restart.asked);
+            try testing.expect(waiter.aborted);
+
+            root_at_exec = try tmp.dir.readFileAlloc(io, root_file, arena, .limited(256 * 1024));
+        }
+
+        var loaded = try Journal.parse(testing.allocator, root_at_exec);
+        defer loaded.deinit(testing.allocator);
+        try testing.expectEqual(0, loaded.restart_jobs.len);
+    }
+}
+
+test "restart preserves idle child's resuming continuing job before parent agent__spawn finishes" {
+    const Waiter = struct {
+        const Self = @This();
+        io: std.Io,
+        entered: std.Io.Event = .unset,
+        release: ?*std.Io.Event = null,
+
+        fn execute(_: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+            return tools.continueWith(arena, .{ .phase = "wait" });
+        }
+
+        fn step(
+            waiting: *const tools.Tool,
+            ctx: tools.Context,
+            arena: std.mem.Allocator,
+            state: []const u8,
+        ) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(waiting.ctx.?));
+            var wake: std.Io.Event = .unset;
+            var on_abort: Latch.Listener = .{ .event = &wake };
+            ctx.call.abort.listen(self.io, &on_abort);
+            defer ctx.call.abort.unlisten(self.io, &on_abort);
+            if (self.release) |ev| {
+                if (std.mem.eql(u8, state, "{\"phase\":\"wait\"}")) {
+                    self.entered.set(self.io);
+                    ev.waitUncancelable(self.io);
+                    return tools.plainResult(arena, arena.print("resumed {s}", .{state}) catch "", false);
+                }
+            } else {
+                self.entered.set(self.io);
+            }
+            if (!ctx.call.abort.isSet()) wake.waitUncancelable(self.io);
+            return tools.plainResult(arena, "stopped", true);
+        }
+
+        fn definition(self: *Self) tools.Tool {
+            return .{
+                .name = "waiter",
+                .description = "Waits in a continue step",
+                .parameters_json = "{}",
+                .execute = execute,
+                .@"continue" = step,
+                .ctx = self,
+            };
+        }
+    };
+
+    const io = testing.io;
+    {
+        var tmp = try helpers.TempDir.init(io);
+        defer tmp.cleanup();
+        const sid = "20261211T190003-01234567";
+
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const root_file = try arena.print("{s}.jsonl", .{sid});
+        const child_file = try arena.print("{s}/agents/1.jsonl", .{sid});
+        var root_at_exec: []const u8 = "";
+        var child_at_exec: []const u8 = "";
+
+        {
+            const journal = try testing.allocator.create(Journal);
+            try journal.create(io, tmp.dir, sid, tmp.path());
+            var waiter: Waiter = .{ .io = io };
+            var builder: Registry.Builder = try .init(arena);
+            for (tools.builtin) |t| try builder.register(t.*);
+            try builder.register(tools.agent.spawn_tool);
+            try builder.register(tools.agent.message_tool);
+            try builder.register(tools.agent.interrupt_tool);
+            try builder.register(waiter.definition());
+            const registry = builder.registry();
+
+            var restart: FailingRestart = .{ .io = io };
+            var options = testOptions(&.{});
+            options.session_id = sid;
+            options.session_dir = tmp.dir;
+            options.journal = journal;
+            options.registry = &registry;
+            options.restart = restart.hook();
+            var harness: Harness = undefined;
+            try harness.initOptions(io, &.{
+                .{
+                    .calls = &.{toolCall("a1", "agent__spawn", "{\"title\":\"worker\",\"prompt\":\"work\"}")},
+                    .finish = .tool_calls,
+                    .prompt = "go",
+                },
+                .{ .text = &.{"root waiting"}, .prompt = "go" },
+                .{
+                    .calls = &.{toolCall("c1", "waiter", "{\"background\":true}")},
+                    .finish = .tool_calls,
+                    .prompt = "work",
+                },
+                .{ .text = &.{"child waiting"}, .prompt = "work" },
+            }, options);
+            defer harness.deinit();
+            var exec: std.Io.Event = .unset;
+            restart.release = &exec;
+            defer exec.set(io);
+
+            try harness.run("go");
+            waiter.entered.waitUncancelable(io);
+            try harness.script.waitForStep(3);
+            try harness.waitIdle("1");
+            try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+            try restart.called.waitTimeout(
+                io,
+                .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+            );
+            try testing.expect(restart.asked);
+
+            child_at_exec = try tmp.dir.readFileAlloc(io, child_file, arena, .limited(256 * 1024));
+            var child_loaded = try Journal.parse(testing.allocator, child_at_exec);
+            defer child_loaded.deinit(testing.allocator);
+            try testing.expect(!child_loaded.resume_run);
+            try testing.expectEqual(1, child_loaded.restart_jobs.len);
+            root_at_exec = try tmp.dir.readFileAlloc(io, root_file, arena, .limited(256 * 1024));
+        }
+        try tmp.dir.writeFile(io, .{ .sub_path = root_file, .data = root_at_exec });
+        try tmp.dir.writeFile(io, .{ .sub_path = child_file, .data = child_at_exec });
+
+        const resumed_journal = try testing.allocator.create(Journal);
+        var opened = try resumed_journal.open(testing.allocator, io, tmp.dir, sid, null);
+        defer opened.deinit(testing.allocator);
+        try testing.expectEqual(1, opened.restart_jobs.len);
+
+        var extra_jobs: [8]Journal.Restart.Job = undefined;
+        extra_jobs[0] = opened.restart_jobs[0];
+        for (extra_jobs[1..], 0..) |*slot, i| {
+            slot.* = .{
+                .id = @intCast(10 + i),
+                .tool = "waiter",
+                .label = "waiter",
+                .call_id = "extra",
+                .state = "{\"phase\":\"extra\"}",
+            };
+        }
+
+        var release2: std.Io.Event = .unset;
+        var waiter2: Waiter = .{ .io = io, .release = &release2 };
+        var builder2: Registry.Builder = try .init(arena);
+        for (tools.builtin) |t| try builder2.register(t.*);
+        try builder2.register(tools.agent.spawn_tool);
+        try builder2.register(tools.agent.message_tool);
+        try builder2.register(tools.agent.interrupt_tool);
+        try builder2.register(waiter2.definition());
+        const registry2 = builder2.registry();
+
+        var options2 = testOptions(&.{});
+        options2.session_id = sid;
+        options2.session_dir = tmp.dir;
+        options2.journal = resumed_journal;
+        options2.history = opened.history;
+        opened.history = .empty;
+        options2.restart_jobs = &extra_jobs;
+        options2.registry = &registry2;
+        var resumed: Harness = undefined;
+        try resumed.initOptions(io, &.{
+            .{ .text = &.{"child-after-job"}, .prompt = "work" },
+            .{ .text = &.{"parent-got-child"}, .prompt = "go" },
+        }, options2);
+        defer resumed.deinit();
+
+        waiter2.entered.waitUncancelable(io);
+        _ = try resumed.roundTrip(.{ .status = .{} });
+        try testing.expect(resumed.script.answered(0) == null);
+
+        release2.set(io);
+        try resumed.log.waitFor(.text_delta, 1);
+        try resumed.waitIdle("");
+        const woken = resumed.script.answered(1) orelse return error.TestUnexpectedResult;
+        try testing.expect(jobEventEndsWith(
+            woken.messages[woken.messages.len - 1],
+            "agent 1 finished\n\nchild-after-job",
+        ));
+    }
+}
+
 test "background lua job yields at sleep safe point on restart and records generic event in journal" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
@@ -9664,6 +9948,167 @@ test "in-place reload reclaims retired generations once the loop reaches a safe 
         try harness.run("go3");
         try testing.expectEqualStrings("/tmp/reloaded-2", spy.last_cwd.?);
         try testing.expectEqualStrings("gen-2-model", spy.last_model.?);
+    }
+}
+
+test "in-place reload waits to reclaim retired generations while a continuing job runs" {
+    const Waiter = struct {
+        const Self = @This();
+        io: std.Io,
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        fn execute(_: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+            return tools.continueWith(arena, .{ .phase = "wait" });
+        }
+
+        fn step(
+            waiting: *const tools.Tool,
+            _: tools.Context,
+            arena: std.mem.Allocator,
+            _: []const u8,
+        ) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(waiting.ctx.?));
+            self.entered.set(self.io);
+            self.release.waitUncancelable(self.io);
+            return tools.plainResult(arena, "done", false);
+        }
+
+        fn definition(self: *Self) tools.Tool {
+            return .{
+                .name = "waiter",
+                .description = "Waits in a continue step",
+                .parameters_json = "{}",
+                .execute = execute,
+                .@"continue" = step,
+                .ctx = self,
+            };
+        }
+    };
+
+    const Gen = struct {
+        const Self = @This();
+        arena: std.heap.ArenaAllocator,
+        place: Place = .{ .cwd = "" },
+
+        fn create(gpa: std.mem.Allocator, index: usize) !*Self {
+            const self = try gpa.create(Self);
+            errdefer gpa.destroy(self);
+            self.* = .{ .arena = .init(gpa) };
+            errdefer self.arena.deinit();
+            const cwd = try self.arena.allocator().print("/tmp/cont-reload-{d}", .{index});
+            self.place = .{ .cwd = cwd };
+            return self;
+        }
+
+        fn destroy(self: *Self, gpa: std.mem.Allocator) void {
+            self.place.rc.assertUnreferenced();
+            self.arena.deinit();
+            self.* = undefined;
+            gpa.destroy(self);
+        }
+    };
+
+    const TrackingReload = struct {
+        const Self = @This();
+        gpa: std.mem.Allocator,
+        registry: *const Registry,
+        active: ?*Gen = null,
+        retired: std.ArrayList(*Gen) = .empty,
+        activated: usize = 0,
+        reclaimed: usize = 0,
+
+        fn deinit(self: *Self) void {
+            if (self.active) |g| g.destroy(self.gpa);
+            for (self.retired.items) |g| g.destroy(self.gpa);
+            self.retired.deinit(self.gpa);
+            self.* = undefined;
+        }
+
+        fn prepare(ctx: *anyopaque) anyerror!Core.Reload.Prepared {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            try self.retired.ensureUnusedCapacity(self.gpa, 1);
+            const gen = try Gen.create(self.gpa, self.activated + 1);
+            return .{ .ready = .{
+                .token = gen,
+                .registry = self.registry,
+                .first_place = &gen.place,
+            } };
+        }
+
+        fn activate(ctx: *anyopaque, token: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            const gen: *Gen = @ptrCast(@alignCast(token));
+            if (self.active) |prev| self.retired.appendAssumeCapacity(prev);
+            self.active = gen;
+            self.activated += 1;
+        }
+
+        fn discard(ctx: *anyopaque, token: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            const gen: *Gen = @ptrCast(@alignCast(token));
+            gen.destroy(self.gpa);
+        }
+
+        fn reclaim(ctx: *anyopaque) bool {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            for (self.retired.items) |gen| gen.destroy(self.gpa);
+            self.retired.clearRetainingCapacity();
+            self.reclaimed += 1;
+            return true;
+        }
+    };
+
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var waiter: Waiter = .{ .io = io };
+        var builder: Registry.Builder = try .init(arena);
+        for (tools.builtin) |t| try builder.register(t.*);
+        try builder.register(waiter.definition());
+        const reg = builder.registry();
+
+        var tracker: TrackingReload = .{ .gpa = testing.allocator, .registry = &reg };
+        defer tracker.deinit();
+        var options = testOptions(&.{});
+        options.registry = &reg;
+        options.reload = .{
+            .ctx = &tracker,
+            .prepare = TrackingReload.prepare,
+            .activate = TrackingReload.activate,
+            .discard = TrackingReload.discard,
+            .reclaim = TrackingReload.reclaim,
+        };
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{
+                .calls = &.{toolCall("c1", "waiter", "{\"background\":true}")},
+                .finish = .tool_calls,
+                .prompt = "go",
+            },
+            .{ .text = &.{"started"}, .prompt = "go" },
+            .{ .text = &.{"finished"}, .prompt = "go" },
+        }, options);
+        defer harness.deinit();
+        defer waiter.release.set(io);
+
+        try harness.run("go");
+        waiter.entered.waitUncancelable(io);
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+        _ = try harness.roundTrip(.{ .status = .{} });
+        try testing.expectEqual(1, tracker.activated);
+        try testing.expectEqual(0, tracker.reclaimed);
+
+        waiter.release.set(io);
+        try harness.log.waitFor(.text_delta, 2);
+        try harness.waitIdle("");
+        _ = try harness.roundTrip(.{ .status = .{} });
+        try testing.expectEqual(1, tracker.reclaimed);
     }
 }
 
