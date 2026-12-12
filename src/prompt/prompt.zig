@@ -178,12 +178,15 @@ fn truncateNamespaceText(arena: Allocator, text: []const u8) Allocator.Error![]c
 }
 
 /// Renders `sections` into a system prompt: `jig` first, then the rest sorted
-/// by name. Top-level sections render as `<section>` tags and nested sections
-/// as Markdown headings. Empty sections are omitted.
+/// by name. Built-in `jig` subsections render from most static to most dynamic
+/// (`docs`, `agents`, `skills`, `sandbox`, `tools`, `context`, `directory`),
+/// followed by custom subsections sorted by name. Top-level sections render as
+/// `<section>` tags and nested sections as Markdown headings. Empty sections
+/// are omitted.
 pub fn render(arena: Allocator, sections: []const Section) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.ensureTotalCapacity(arena, estimateList(sections, 0));
-    const ordered = try sorted(arena, sections, true);
+    const ordered = try sorted(arena, sections, .top_level);
     var wrote = false;
     for (ordered) |section| {
         if (try write(arena, &out, section, 0, wrote)) wrote = true;
@@ -191,17 +194,46 @@ pub fn render(arena: Allocator, sections: []const Section) Allocator.Error![]con
     return out.items;
 }
 
-fn sorted(arena: Allocator, sections: []const Section, jig_first: bool) Allocator.Error![]const Section {
+const SortOrder = enum { top_level, jig_subsections, alphabetical };
+
+const jig_subsection_order = [_][]const u8{
+    "docs",
+    "agents",
+    "skills",
+    "sandbox",
+    "tools",
+    "context",
+    "directory",
+};
+
+fn jigRank(name: []const u8) usize {
+    for (jig_subsection_order, 0..) |known, index| {
+        if (std.mem.eql(u8, name, known)) return index;
+    }
+    return jig_subsection_order.len;
+}
+
+fn sorted(arena: Allocator, sections: []const Section, order: SortOrder) Allocator.Error![]const Section {
     if (sections.len <= 1) return sections;
     const copy = try arena.dupe(Section, sections);
-    std.sort.insertion(Section, copy, jig_first, before);
+    std.sort.insertion(Section, copy, order, before);
     return copy;
 }
 
-fn before(jig_first: bool, a: Section, b: Section) bool {
-    if (jig_first and !std.mem.eql(u8, a.name, b.name)) {
-        if (std.mem.eql(u8, a.name, "jig")) return true;
-        if (std.mem.eql(u8, b.name, "jig")) return false;
+fn before(order: SortOrder, a: Section, b: Section) bool {
+    switch (order) {
+        .top_level => {
+            if (!std.mem.eql(u8, a.name, b.name)) {
+                if (std.mem.eql(u8, a.name, "jig")) return true;
+                if (std.mem.eql(u8, b.name, "jig")) return false;
+            }
+        },
+        .jig_subsections => {
+            const ra = jigRank(a.name);
+            const rb = jigRank(b.name);
+            if (ra != rb) return ra < rb;
+        },
+        .alphabetical => {},
     }
     return std.mem.lessThan(u8, a.name, b.name);
 }
@@ -323,7 +355,11 @@ fn write(
         child_sep = true;
     }
     if (depth < depth_max) {
-        for (try sorted(arena, section.sections, false)) |inner| {
+        const child_order: SortOrder = if (depth == 0 and std.mem.eql(u8, section.name, "jig"))
+            .jig_subsections
+        else
+            .alphabetical;
+        for (try sorted(arena, section.sections, child_order)) |inner| {
             if (try write(arena, out, inner, depth + 1, child_sep)) child_sep = true;
         }
     }
@@ -508,12 +544,12 @@ test "jig section assembles base, optional agents, context, skills, docs, sandbo
     const without = try render(arena, try source.sections(arena, "You help.", .{ .agents = false, .skills = false }));
     try testing.expectStringStartsWith(
         without,
-        "<section name=\"jig\">\nYou help.\n\n# directory\n\nWorking directory: ",
+        "<section name=\"jig\">\nYou help.\n\n# docs\n\nThe docs.\n\n" ++
+            "# sandbox\n\nA sandbox.\n\n# directory\n\nWorking directory: ",
     );
     for ([_][]const u8{ "agents", "context", "skills" }) |name| {
         try testing.expect(std.mem.find(u8, without, try arena.print("\n# {s}\n", .{name})) == null);
     }
-    try testing.expect(std.mem.find(u8, without, "# docs\n\nThe docs.\n\n# sandbox\n\nA sandbox.\n</section>") != null);
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "jig-test-notes.md", .data = "Rules of the project.\n" });
     try tmp.dir.createDirPath(testing.io, "skills/pdf");
@@ -521,16 +557,18 @@ test "jig section assembles base, optional agents, context, skills, docs, sandbo
         testing.io,
         .{ .sub_path = "skills/pdf/SKILL.md", .data = "---\nname: pdf\ndescription: PDF files.\n---\n" },
     );
-    const with = try render(arena, try source.sections(arena, "You help.", .{}));
+    const offered = try tools.definitionsOf(arena, &tools.builtin);
+    const with = try render(arena, try withTools(arena, try source.sections(arena, "You help.", .{}), offered));
     const order = [_][]const u8{
+        "\n# docs\n",
         "\n# agents\n\nThe agents.",
+        "\n# skills\n",
+        "## project\n\n- pdf: PDF files.",
+        "\n# sandbox\n",
+        "\n# tools\n",
         "\n# context\n",
         "Rules of the project.",
         "\n# directory\n",
-        "\n# docs\n",
-        "\n# sandbox\n",
-        "\n# skills\n",
-        "## project\n\n- pdf: PDF files.",
     };
     var at: usize = 0;
     for (order) |part| {

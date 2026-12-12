@@ -103,7 +103,7 @@ fn byName(_: void, a: Skill, b: Skill) bool {
 const Front = struct { name: ?[]const u8 = null, description: ?[]const u8 = null };
 
 /// Renders `skills` into the `skills` system prompt subsection, grouped into
-/// project skills under `cwd` and global skills elsewhere, or `""` if empty.
+/// global skills first and project skills under `cwd` second, or `""` if empty.
 pub fn section(arena: Allocator, skills: []const Skill, cwd: []const u8) Allocator.Error![]const u8 {
     if (skills.len == 0) return "";
     var out: std.ArrayList(u8) = .empty;
@@ -112,8 +112,8 @@ pub fn section(arena: Allocator, skills: []const Skill, cwd: []const u8) Allocat
         "A skill provides instructions for one kind of task. When a task matches a skill's description, load it " ++
             "with the `skill` tool first and follow it.",
     );
-    try appendGroup(arena, &out, "project", skills, cwd, true);
     try appendGroup(arena, &out, "global", skills, cwd, false);
+    try appendGroup(arena, &out, "project", skills, cwd, true);
     return out.items;
 }
 
@@ -269,9 +269,9 @@ test "the section segments project and global skills with names and single-line 
         },
         "/work/app/",
     );
-    try testing.expectStringEndsWith(mixed, "\n\n## project\n\n" ++
-        "- local: Project skill." ++
-        "\n\n## global\n\n" ++
+    try testing.expectStringEndsWith(mixed, "\n\n## global\n\n" ++
         "- other: Sibling dir.\n" ++
-        "- rex: Global skill.");
+        "- rex: Global skill." ++
+        "\n\n## project\n\n" ++
+        "- local: Project skill.");
 }

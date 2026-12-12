@@ -317,7 +317,7 @@ A turn is one model request, its reply, and any tool calls in that reply. These 
 
 `turn_start` runs before each turn's model request. `event.prompt` maps section names to section values. Edits apply to that turn only.
 
-A section is a string or a table. In a table, array elements are the section lines and string keys are nested subsections. Top-level sections render as `<section name="...">` tags, with `jig` first and the rest sorted by name. Nested subsections render as Markdown headings sorted by name, one heading level deeper per level. Empty sections are omitted.
+A section is a string or a table. In a table, array elements are the section lines and string keys are nested subsections. Top-level sections render as `<section name="...">` tags, with `jig` first and the rest sorted by name. Inside `jig`, built-in subsections render from most static to most dynamic (`docs`, `agents`, `skills`, `sandbox`, `tools`, `context`, `directory`), followed by custom subsections sorted by name. Other nested subsections render as Markdown headings sorted by name, one heading level deeper per level. Empty sections are omitted.
 
 ```lua
 jig.on("turn_start", function(_, event)
