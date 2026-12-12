@@ -2478,11 +2478,10 @@ fn boolField(state: State, index: c_int, comptime who: []const u8, comptime key:
 /// `parameters_json`, or null.
 fn parameterProblem(arena: Allocator, parameters_json: []const u8, background: bool) Allocator.Error!?[]const u8 {
     if (try tools.schema.visibilityProblem(arena, parameters_json)) |problem| return problem;
-    if (try tools.schema.declaresBackground(arena, parameters_json)) {
+    const bg = try tools.schema.backgroundSchema(arena, parameters_json);
+    if (bg.declared) {
         if (!background) return "a tool with background = false cannot declare a background parameter";
-        if (!try tools.schema.declaresBackgroundFlag(arena, parameters_json)) {
-            return "the background parameter must be a boolean";
-        }
+        if (!bg.is_boolean) return "the background parameter must be a boolean";
     }
     return null;
 }
@@ -2625,8 +2624,8 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
     };
     const background_field = boolField(state, 1, who, "background");
     const background = background_field orelse if (base) |b| b.background else true;
-    if (base == null or parameters_given or background_field != null) {
-        if (parameterProblem(arena, parameters, background) catch outOfMemory(state)) |problem| {
+    if (base == null or parameters_given or background != base.?.background) {
+        if (parameterProblem(host.jobArena(), parameters, background) catch outOfMemory(state)) |problem| {
             lua.raise(state, "{s}: {s}", .{ who, problem });
         }
     }
@@ -6110,10 +6109,14 @@ fn beforeToolsPairs(state_or_null: ?State) callconv(.c) c_int {
 fn materializeToolParams(state: State, before: *BeforeState, entry_index: c_int, tool_index: usize) void {
     const definition = before.prompt.tools.values()[tool_index];
     const slot = &before.slots[tool_index];
+    const source = if (definition.lua_parameters_json.len > 0)
+        definition.lua_parameters_json
+    else
+        definition.parameters_json;
     const parameters = std.json.parseFromSliceLeaky(
         std.json.Value,
         before.arena,
-        definition.parameters_json,
+        source,
         .{},
     ) catch |err| switch (err) {
         error.OutOfMemory => outOfMemory(state),
@@ -6352,17 +6355,7 @@ const HookRun = struct {
             }
             c.lua_settop(state, entry);
 
-            lua.pushString(state, "parameters");
-            const pk = if (lazy_slot != null) c.lua_rawget(state, entry) else c.lua_gettable(state, entry);
-            if (lazy_slot == null or pk != c.LUA_TNIL or lazy_slot.?.params_touched) {
-                if (pk != c.LUA_TTABLE) lua.raise(state, "{s}.parameters must be a table", .{who});
-                const parameters = encode(state, self.arena, -1, who);
-                const unchanged = if (lazy_slot) |slot|
-                    slot.initial_params_json != null and std.mem.eql(u8, parameters, slot.initial_params_json.?)
-                else
-                    false;
-                if (!unchanged) changed.parameters_json = parameters;
-            }
+            self.readToolParams(state, entry, lazy_slot, who, &changed);
             c.lua_settop(state, entry);
 
             lua.pushString(state, "prompt");
@@ -6373,6 +6366,29 @@ const HookRun = struct {
             kept.put(self.arena, offered_name, changed) catch outOfMemory(state);
         }
         return kept;
+    }
+
+    fn readToolParams(
+        self: *HookRun,
+        state: State,
+        entry: c_int,
+        lazy_slot: ?*const BeforeState.ToolSlot,
+        who: []const u8,
+        changed: *tools.Definition,
+    ) void {
+        lua.pushString(state, "parameters");
+        const pk = if (lazy_slot != null) c.lua_rawget(state, entry) else c.lua_gettable(state, entry);
+        if (lazy_slot != null and pk == c.LUA_TNIL and !lazy_slot.?.params_touched) return;
+        if (pk != c.LUA_TTABLE) lua.raise(state, "{s}.parameters must be a table", .{who});
+        const parameters = encode(state, self.arena, -1, who);
+        const unchanged = if (lazy_slot) |slot|
+            slot.initial_params_json != null and std.mem.eql(u8, parameters, slot.initial_params_json.?)
+        else
+            false;
+        if (unchanged) return;
+        const model_params = tools.schema.forModel(self.arena, parameters) catch outOfMemory(state);
+        changed.parameters_json = model_params;
+        changed.lua_parameters_json = if (model_params.ptr == parameters.ptr) "" else parameters;
     }
 
     fn readToolPrompt(self: *HookRun, state: State, kind: c_int, who: []const u8) []const []const u8 {
@@ -8839,6 +8855,57 @@ test "turn_start hooks remove or edit tools in event.tools" {
     }
 }
 
+test "turn_start parameter edits update lua_parameters_json and strip lua-only properties" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\jig.on("turn_start", function(_, event)
+            \\  event.tools.agent__spawn.parameters.properties.extra = { type = "string" }
+            \\  event.tools.agent__message.parameters = {
+            \\    type = "object",
+            \\    properties = { to = { type = "integer" } },
+            \\  }
+            \\  event.tools.read.parameters.properties.secret = { type = "string", visibility = "lua" }
+            \\end)
+            \\jig.on("turn_start", function(_, event)
+            \\  assert(event.tools.agent__spawn.parameters.properties.extra.type == "string")
+            \\  assert(event.tools.agent__spawn.parameters.properties.background.default == true)
+            \\  assert(event.tools.read.parameters.properties.secret.visibility == "lua")
+            \\  event.tools.read.parameters.properties.visible = { type = "boolean" }
+            \\end)
+        );
+        const spawn_def = try tools.agent.spawn_tool.definition(t.dir.arena());
+        const message_def = try tools.agent.message_tool.definition(t.dir.arena());
+        const offered: tools.Set = try .init(t.dir.arena(), &.{ "agent__spawn", "agent__message", "read" }, &.{
+            spawn_def,
+            message_def,
+            .{ .description = "Reads.", .parameters_json = "{\"type\":\"object\",\"properties\":{}}" },
+        });
+        const shown = t.builder.registry().turnStart(t.dir.arena(), .{ .sections = &.{}, .tools = offered }, null);
+
+        const spawn = shown.tools.get("agent__spawn").?;
+        try testing.expect(std.mem.find(u8, spawn.parameters_json, "\"extra\"") != null);
+        try testing.expect(std.mem.find(u8, spawn.parameters_json, "\"background\"") == null);
+        try testing.expect(std.mem.find(u8, spawn.lua_parameters_json, "\"extra\"") != null);
+        try testing.expect(std.mem.find(u8, spawn.lua_parameters_json, "\"default\":true") != null);
+
+        const msg = shown.tools.get("agent__message").?;
+        try testing.expect(std.mem.find(u8, msg.parameters_json, "\"to\"") != null);
+        try testing.expectEqualStrings("", msg.lua_parameters_json);
+
+        const read = shown.tools.get("read").?;
+        try testing.expect(std.mem.find(u8, read.parameters_json, "\"visible\"") != null);
+        try testing.expect(std.mem.find(u8, read.parameters_json, "\"secret\"") == null);
+        try testing.expect(std.mem.find(u8, read.lua_parameters_json, "\"secret\"") != null);
+        try testing.expect(std.mem.find(u8, read.lua_parameters_json, "\"visible\"") != null);
+    }
+}
+
 test "invalid prompt section fails turn_start hook without mutating prompt" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
@@ -10553,6 +10620,44 @@ test "Lua tools declare a background flag, run in background as coroutines, and 
         const other_parsed = try std.json.parseFromSliceLeaky(std.json.Value, t.dir.arena(), other_res.text, .{});
         try testing.expectEqual(@as(i64, 0), other_parsed.object.get("count").?.integer);
         try testing.expect(other_parsed.object.get("one") == null or other_parsed.object.get("one").? == .null);
+    }
+}
+
+test "jig.tool extends allows background = false on a base tool that owns a background parameter" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const Paint = struct {
+            fn run(_: *const tools.Tool, _: tools.Context, a: Allocator, args_json: []const u8) tools.Result {
+                return tools.plainResult(a, args_json, false);
+            }
+        };
+        try t.builder.register(.{
+            .name = "paint",
+            .description = "Draws with a background color.",
+            .parameters_json = "{\"type\":\"object\",\"properties\":{\"background\":{\"type\":\"string\"}}}",
+            .background = false,
+            .execute = Paint.run,
+        });
+        try t.loadClean(
+            \\jig.tool { name = "paint_wrap", extends = "paint", background = false }
+        );
+        const wrapped = t.builder.registry().find("paint_wrap").?;
+        try testing.expect(!wrapped.background);
+        try testing.expectEqualStrings(
+            "{\"background\":\"blue\"}",
+            t.call("paint_wrap", "{\"background\":\"blue\"}").text,
+        );
+
+        try t.load("jig.tool { name = 'paint_bad', extends = 'paint', background = true }");
+        try testing.expectEqualStrings(
+            "init.lua:1: jig.tool: the background parameter must be a boolean",
+            t.lastNotice(),
+        );
     }
 }
 

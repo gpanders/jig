@@ -1181,7 +1181,7 @@ const Connection = struct {
                     "",
                 .annotations = try parseAnnotations(arena, item),
                 .visibility = self.visibility,
-                .background = !try tools.schema.declaresBackground(arena, parameters_json),
+                .background = !tools.schema.declaresBackgroundValue(schema),
                 .namespace_description = self.description,
                 .execute = call,
             },

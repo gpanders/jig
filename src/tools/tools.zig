@@ -837,8 +837,8 @@ pub const Tool = struct {
     pub fn hasBackgroundFlag(self: *const Tool, arena: Allocator) Allocator.Error!bool {
         if (!self.background) return false;
         if (self.background_parameters_json != null) return true;
-        if (try schema.canAddBackground(arena, self.parameters_json)) return true;
-        return schema.declaresBackgroundFlag(arena, self.parameters_json);
+        const bg = try schema.backgroundSchema(arena, self.parameters_json);
+        return bg.can_add or bg.is_boolean;
     }
 
     /// The tool's arguments schema with its `background` flag, as shown in Lua.
@@ -948,11 +948,14 @@ fn Builtin(comptime module: type) type {
             args_json: []const u8,
         ) Allocator.Error!?RenderedCall {
             var render_ctx = ctx;
-            if (tool.background and std.mem.find(u8, args_json, "\"background\"") != null) {
+            if (tool.background and schema.mayHaveBackground(args_json)) {
                 if (try tool.hasBackgroundFlag(arena)) {
                     if (schema.stripBackground(arena, args_json)) |stripped| {
                         render_ctx.background = stripped.background orelse false;
-                    } else |_| {}
+                    } else |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.InvalidBackground => {},
+                    }
                 }
             }
             if (std.json.parseFromSliceLeaky(

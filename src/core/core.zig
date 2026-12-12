@@ -25069,7 +25069,7 @@ test "core emits tool_progress for foreground, background, and custom render_pro
     }
 }
 
-test "tool.stop and tool.background work generically for running tools and respect background = .never" {
+test "tool.stop and tool.background work generically for running tools and respect background = false" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
     while (try seeds.next()) |sim| {

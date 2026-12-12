@@ -111,7 +111,9 @@ pub fn withTools(
     var namespaces: std.array_hash_map.String([]const u8) = .empty;
     var has_background = false;
     for (offered.keys(), offered.values()) |name, tool| {
-        if (tool.background) has_background = true;
+        if (tool.background and std.mem.find(u8, tool.parameters_json, "\"background\"") != null) {
+            has_background = true;
+        }
         var lines: std.ArrayList([]const u8) = .empty;
         for (tool.prompt) |line| {
             const item = std.mem.trim(u8, line, " \n");
@@ -541,20 +543,7 @@ test "the built-in tools have their guidelines and namespace descriptions" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var offered: provider.ToolSet = .empty;
-    for (tools.builtin) |tool| {
-        try offered.put(
-            arena,
-            tool.name,
-            .{
-                .description = tool.description,
-                .parameters_json = tool.parameters_json,
-                .prompt = tool.prompt,
-                .background = tool.background,
-                .namespace_description = tool.namespace_description,
-            },
-        );
-    }
+    const offered = try tools.definitionsOf(arena, &tools.builtin);
     try testing.expectEqualStrings("<section name=\"jig\">\n# tools\n\n" ++
         "Tools with a `background` argument accept `background=true` to run as a background job and return a " ++
         "job number at once.\n\n" ++
@@ -643,10 +632,22 @@ test "withTools gates background guidance on offered tools and job availability"
     const rendered_none = try render(arena, try withTools(arena, &.{}, no_bg));
     try testing.expect(std.mem.find(u8, rendered_none, "background=true") == null);
 
+    var hidden_bg: provider.ToolSet = .empty;
+    try hidden_bg.put(arena, "spawn", .{
+        .description = "",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"}}}",
+        .lua_parameters_json = "{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"}," ++
+            "\"background\":{\"type\":\"boolean\",\"default\":true,\"visibility\":\"lua\"}}}",
+        .prompt = &.{"Spawn."},
+        .background = true,
+    });
+    const rendered_hidden = try render(arena, try withTools(arena, &.{}, hidden_bg));
+    try testing.expect(std.mem.find(u8, rendered_hidden, "background=true") == null);
+
     var bg_no_job: provider.ToolSet = .empty;
     try bg_no_job.put(arena, "slow", .{
         .description = "",
-        .parameters_json = "{}",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"background\":{\"type\":\"boolean\"}}}",
         .prompt = &.{"Slow."},
         .background = true,
     });

@@ -346,14 +346,16 @@ pub const Registry = struct {
         tool: *const Tool,
         args_json: []const u8,
     ) (Allocator.Error || error{ InvalidBackground, ForegroundOnly })!Split {
-        var background = tool.background and try tools.schema.backgroundDefault(arena, tool.parameters_json);
-        if (std.mem.find(u8, args_json, "\"background\"") == null) {
+        if (!tools.schema.mayHaveBackground(args_json)) {
+            const background = tool.background and try tools.schema.backgroundDefault(arena, tool.parameters_json);
             return .{ .background = background, .args_json = args_json };
         }
+        const bg_schema = try tools.schema.backgroundSchema(arena, tool.parameters_json);
+        var background = tool.background and bg_schema.default;
         const flag = if (tool.background)
-            try tool.hasBackgroundFlag(arena)
+            tool.background_parameters_json != null or bg_schema.can_add or bg_schema.is_boolean
         else
-            try tools.schema.canAddBackground(arena, tool.parameters_json);
+            bg_schema.can_add;
         if (!flag) return .{ .background = background, .args_json = args_json };
         const stripped = try tools.schema.stripBackground(arena, args_json);
         if (stripped.background) |chosen| background = chosen;
@@ -1371,4 +1373,53 @@ test "withJob trims whitespace and avoids duplicate top-level job keys" {
         "{\"n\":1,\"job\":9}",
         try Registry.withJob(arena, "{\"n\":1,\"job\":9}", 3),
     );
+}
+
+test "unicode-escaped background arguments route to background and strip the flag" {
+    var dir = try tools.TestDir.init(testing.io);
+    defer dir.deinit();
+    const arena = dir.arena();
+
+    const Echo = struct {
+        fn run(_: *const Tool, ctx: tools.Context, a: Allocator, args_json: []const u8) tools.Result {
+            const bg = if (ctx.call.background) "true" else "false";
+            return tools.plainResult(a, a.print("bg={s} args={s}", .{ bg, args_json }) catch "", false);
+        }
+    };
+
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{
+        .name = "bg_echo",
+        .description = "Echoes args.",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}}}",
+        .background = true,
+        .execute = Echo.run,
+    });
+    try builder.register(.{
+        .name = "fg_only",
+        .description = "Foreground only.",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}}}",
+        .background = false,
+        .execute = Echo.run,
+    });
+    const registry = builder.registry();
+
+    var jobs = tools.Jobs.init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var ctx = dir.context();
+    ctx.runtime = .{ .direct_jobs = &jobs };
+
+    const fg = registry.call(ctx, arena, "bg_echo", "{\"\\u0062ackground\":false,\"a\":1}");
+    try testing.expect(!fg.is_error);
+    try testing.expectEqualStrings("bg=false args={\"a\":1}", fg.text);
+
+    const bg = registry.call(ctx, arena, "bg_echo", "{\"\\u0062ackground\":true,\"a\":2}");
+    try testing.expect(!bg.is_error);
+    try testing.expect(std.mem.find(u8, bg.text, "job 1") != null);
+    const waited = registry.call(ctx, arena, "job__wait", "{\"id\":1,\"timeout\":5}");
+    try testing.expect(!waited.is_error);
+    try testing.expect(std.mem.find(u8, waited.text, "bg=true args={\"a\":2}") != null);
+
+    const refused = registry.call(ctx, arena, "fg_only", "{\"\\u0062ackground\":true,\"a\":3}");
+    try testing.expect(refused.is_error);
 }

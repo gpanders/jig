@@ -428,6 +428,18 @@ fn writeOption(
 pub const background_description =
     "Run in the background as a job and return immediately with its job number.";
 
+pub const BackgroundSchema = struct {
+    declared: bool = false,
+    is_boolean: bool = false,
+    default: bool = false,
+    can_add: bool = false,
+};
+
+/// Whether `json` may contain a `background` key, literal or unicode-escaped.
+pub fn mayHaveBackground(json: []const u8) bool {
+    return std.mem.find(u8, json, "\"background\"") != null or std.mem.find(u8, json, "\\u") != null;
+}
+
 /// The `background` property of `parameters_json`, or null when it declares
 /// none.
 fn backgroundProperty(root: std.json.Value) ?std.json.Value {
@@ -437,42 +449,42 @@ fn backgroundProperty(root: std.json.Value) ?std.json.Value {
     return props.object.get("background");
 }
 
-/// Whether `parameters_json` declares a `background` property.
-pub fn declaresBackground(arena: std.mem.Allocator, parameters_json: []const u8) std.mem.Allocator.Error!bool {
-    if (std.mem.find(u8, parameters_json, "\"background\"") == null) return false;
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, parameters_json, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
-    };
+/// Whether parsed schema `root` declares a `background` property.
+pub fn declaresBackgroundValue(root: std.json.Value) bool {
     return backgroundProperty(root) != null;
 }
 
-/// Whether `parameters_json` declares a `background` property of type
-/// boolean.
-pub fn declaresBackgroundFlag(arena: std.mem.Allocator, parameters_json: []const u8) std.mem.Allocator.Error!bool {
-    if (std.mem.find(u8, parameters_json, "\"background\"") == null) return false;
+/// Inspects the `background` property of `parameters_json` in a single parse.
+pub fn backgroundSchema(
+    arena: std.mem.Allocator,
+    parameters_json: []const u8,
+) std.mem.Allocator.Error!BackgroundSchema {
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, parameters_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
+        else => return .{},
     };
-    const property = backgroundProperty(root) orelse return false;
-    if (property != .object) return false;
-    const kind = property.object.get("type") orelse return false;
-    return kind == .string and std.mem.eql(u8, kind.string, "boolean");
+    if (root != .object) return .{};
+    const props = root.object.get("properties") orelse return .{ .can_add = true };
+    if (props != .object) return .{};
+    const property = props.object.get("background") orelse return .{ .can_add = true };
+    if (property != .object) return .{ .declared = true };
+    const kind = property.object.get("type") orelse return .{ .declared = true };
+    const is_boolean = kind == .string and std.mem.eql(u8, kind.string, "boolean");
+    const default_val = property.object.get("default");
+    const default = is_boolean and default_val != null and default_val.? == .bool and default_val.?.bool;
+    return .{
+        .declared = true,
+        .is_boolean = is_boolean,
+        .default = default,
+        .can_add = false,
+    };
 }
 
 /// The `default` of the `background` property of `parameters_json`, or false
 /// when it sets none.
 pub fn backgroundDefault(arena: std.mem.Allocator, parameters_json: []const u8) std.mem.Allocator.Error!bool {
-    if (std.mem.find(u8, parameters_json, "\"background\"") == null) return false;
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, parameters_json, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
-    };
-    const property = backgroundProperty(root) orelse return false;
-    if (property != .object) return false;
-    const default = property.object.get("default") orelse return false;
-    return default == .bool and default.bool;
+    if (!mayHaveBackground(parameters_json)) return false;
+    return (try backgroundSchema(arena, parameters_json)).default;
 }
 
 /// The schema of `parameters_json` sent to the model: without the
@@ -488,11 +500,13 @@ pub fn forModel(arena: std.mem.Allocator, parameters_json: []const u8) std.mem.A
     const props = root.object.getPtr("properties") orelse return parameters_json;
     if (props.* != .object) return parameters_json;
     var hidden: std.ArrayList([]const u8) = .empty;
+    var changed = false;
     var index: usize = 0;
     while (index < props.object.count()) {
         const name = props.object.keys()[index];
         const property = &props.object.values()[index];
         if (property.* == .object) if (property.object.fetchOrderedRemove("visibility")) |removed| {
+            changed = true;
             if (removed.value == .string and std.mem.eql(u8, removed.value.string, "lua")) {
                 try hidden.append(arena, name);
                 props.object.orderedRemoveAt(index);
@@ -501,6 +515,7 @@ pub fn forModel(arena: std.mem.Allocator, parameters_json: []const u8) std.mem.A
         };
         index += 1;
     }
+    if (!changed) return parameters_json;
     if (root.object.getPtr("required")) |required| if (required.* == .array) {
         var kept: usize = 0;
         for (required.array.items) |item| {
@@ -545,19 +560,13 @@ pub fn withPropertyJson(
     comptime name: []const u8,
     comptime property_json: []const u8,
 ) []const u8 {
+    if (std.mem.find(u8, json, "\"" ++ name ++ "\":") != null) {
+        @compileError("schema already declares property " ++ name);
+    }
     const key = "\"properties\":{";
     const at = (std.mem.find(u8, json, key) orelse @compileError("schema has no properties")) + key.len;
     const separator = if (json[at] == '}') "" else ",";
     return json[0..at] ++ "\"" ++ name ++ "\":" ++ property_json ++ separator ++ json[at..];
-}
-
-/// Reports whether `withBackground` adds a `background` property to `parameters_json`.
-pub fn canAddBackground(arena: std.mem.Allocator, parameters_json: []const u8) std.mem.Allocator.Error!bool {
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, parameters_json, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
-    };
-    return canAddBackgroundValue(root);
 }
 
 fn canAddBackgroundValue(root: std.json.Value) bool {
@@ -602,7 +611,7 @@ pub fn stripBackground(
     arena: std.mem.Allocator,
     args_json: []const u8,
 ) (std.mem.Allocator.Error || error{InvalidBackground})!BackgroundArgs {
-    if (std.mem.find(u8, args_json, "\"background\"") == null) {
+    if (!mayHaveBackground(args_json)) {
         return .{ .background = null, .args_json = args_json };
     }
     var root = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err| switch (err) {
@@ -642,6 +651,8 @@ test "the model's schema leaves out lua-only properties and the visibility keywo
     );
     const plain = "{\"type\":\"object\",\"properties\":{\"to\":{\"type\":\"integer\"}}}";
     try std.testing.expectEqual(plain.ptr, (try forModel(arena, plain)).ptr);
+    const named_visibility = "{\"type\":\"object\",\"properties\":{\"visibility\":{\"type\":\"string\"}}}";
+    try std.testing.expectEqual(named_visibility.ptr, (try forModel(arena, named_visibility)).ptr);
 }
 
 test "the background flag of a schema has a default and a boolean type" {
@@ -650,11 +661,40 @@ test "the background flag of a schema has a default and a boolean type" {
     const arena = arena_state.allocator();
     const flag = "{\"type\":\"object\",\"properties\":{\"background\":{\"type\":\"boolean\",\"default\":true}}}";
     try std.testing.expect(try backgroundDefault(arena, flag));
-    try std.testing.expect(try declaresBackgroundFlag(arena, flag));
+    try std.testing.expectEqual(
+        BackgroundSchema{ .declared = true, .is_boolean = true, .default = true, .can_add = false },
+        try backgroundSchema(arena, flag),
+    );
     const fill = "{\"type\":\"object\",\"properties\":{\"background\":{\"type\":\"string\",\"default\":\"red\"}}}";
     try std.testing.expect(!try backgroundDefault(arena, fill));
-    try std.testing.expect(!try declaresBackgroundFlag(arena, fill));
+    try std.testing.expectEqual(
+        BackgroundSchema{ .declared = true, .is_boolean = false, .default = false, .can_add = false },
+        try backgroundSchema(arena, fill),
+    );
+    const untyped = "{\"type\":\"object\",\"properties\":{\"background\":{\"default\":true}}}";
+    try std.testing.expect(!try backgroundDefault(arena, untyped));
+    try std.testing.expectEqual(
+        BackgroundSchema{ .declared = true, .is_boolean = false, .default = false, .can_add = false },
+        try backgroundSchema(arena, untyped),
+    );
     try std.testing.expect(!try backgroundDefault(arena, "{\"type\":\"object\"}"));
+    try std.testing.expectEqual(
+        BackgroundSchema{ .declared = false, .is_boolean = false, .default = false, .can_add = true },
+        try backgroundSchema(arena, "{\"type\":\"object\"}"),
+    );
+    try std.testing.expectEqual(BackgroundSchema{}, try backgroundSchema(arena, "not json"));
+}
+
+test "stripBackground handles unicode-escaped background keys" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const enabled = try stripBackground(arena, "{\"\\u0062ackground\":true,\"a\":1}");
+    try std.testing.expectEqual(@as(?bool, true), enabled.background);
+    try std.testing.expectEqualStrings("{\"a\":1}", enabled.args_json);
+    const disabled = try stripBackground(arena, "{\"\\u0062ackground\":false,\"a\":1}");
+    try std.testing.expectEqual(@as(?bool, false), disabled.background);
+    try std.testing.expectEqualStrings("{\"a\":1}", disabled.args_json);
 }
 
 test "a property's visibility must be both or lua" {

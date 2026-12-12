@@ -166,7 +166,8 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "text-only `load`, `jig` (no `io`, `os`, `require`, `debug`).\n" ++
             "Tools: `local result, err, text = jig.tools.<name>(args)`. `result` holds the tool's fields, or its " ++
             "text when it has none. `text` is the text formatted for the model. " ++
-            "`background = true` runs a call as a job. " ++
+            "`background = true` runs a call as a job; tools whose `background` defaults to `true` run as a job " ++
+            "unless `background = false` is passed. " ++
             "`jig.parallel` runs up to 16 non-lockstep nestable branches (`jig.tools.*`, `jig.time.sleep`, " ++
             "`jig.models.text`).\n" ++
             "Built-ins: `jig.json` (`encode`, `decode`, `array`, `null`), `jig.time` (`now`, `monotonic`, " ++
@@ -331,6 +332,9 @@ fn appendToolSignature(
         .type_text = "table",
         .optional = true,
     };
+    if (def.background and try tools.schema.backgroundDefault(arena, params_json)) {
+        try out.appendSlice(arena, "--- background defaults to true\n");
+    }
     if (param_info.optional) {
         try out.print(arena, "---@param args? {s}\n", .{param_info.type_text});
     } else {
@@ -2141,10 +2145,12 @@ const Runner = struct {
         lua.createArray(state, 0);
         var out_idx: lua.c.lua_Integer = 0;
         var summary_buf: [max_doc_summary_bytes + 3]u8 = undefined;
+        const scratch_alloc = self.scratch.allocator();
         for (self.offered_tools) |tool| {
             if (prefix.len > 0 and !std.mem.startsWith(u8, tool.name, prefix)) continue;
             out_idx += 1;
-            const param_info = rootParamType(self.scratch.allocator(), tool.parameters_json) catch ParamInfo{
+            const params_json = tool.luaParameters(scratch_alloc) catch return lua.outOfMemory(state);
+            const param_info = rootParamType(scratch_alloc, params_json) catch ParamInfo{
                 .type_text = "table",
                 .optional = true,
             };
@@ -2182,8 +2188,9 @@ const Runner = struct {
         const params: std.json.Value = if (params_json.len == 0)
             .{ .object = .empty }
         else
-            std.json.parseFromSliceLeaky(std.json.Value, scratch_alloc, params_json, .{}) catch .{
-                .object = .empty,
+            std.json.parseFromSliceLeaky(std.json.Value, scratch_alloc, params_json, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return lua.outOfMemory(state),
+                else => .{ .object = .empty },
             };
 
         const result_schema: ?std.json.Value = if (def.result_json.len == 0)
@@ -2271,9 +2278,11 @@ const Runner = struct {
         }
 
         _ = self.scratch.reset(.retain_capacity);
+        const scratch_alloc = self.scratch.allocator();
         var summary_buf: [max_doc_summary_bytes + 3]u8 = undefined;
         for (hits[0..hit_len], 1..) |hit, idx| {
-            const param_info = rootParamType(self.scratch.allocator(), hit.tool.parameters_json) catch ParamInfo{
+            const params_json = hit.tool.luaParameters(scratch_alloc) catch return lua.outOfMemory(state);
+            const param_info = rootParamType(scratch_alloc, params_json) catch ParamInfo{
                 .type_text = "table",
                 .optional = true,
             };
@@ -4222,6 +4231,13 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
         .description = "Hyphenated tool.",
         .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
     });
+    try offered.put(arena, "always_bg", .{
+        .description = "Runs in background by default.",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"msg\":{\"type\":\"string\"}}}",
+        .lua_parameters_json = "{\"type\":\"object\",\"properties\":{\"msg\":{\"type\":\"string\"}," ++
+            "\"background\":{\"type\":\"boolean\",\"default\":true,\"visibility\":\"lua\"}}}",
+        .background = true,
+    });
     try offered.put(arena, "cm_only", .{
         .description = "```ts\nLua only.\nSecond line.\n\nSecond paragraph.",
         .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
@@ -4282,6 +4298,17 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
     );
     try testing.expect(
         std.mem.find(u8, desc, "jig.tools[\"dash-tool\"] = function(args) end") != null,
+    );
+    try testing.expect(std.mem.find(u8, desc, "background = false") != null);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            desc,
+            "--- background defaults to true\n" ++
+                "---@param args? { msg?: string, background?: boolean }\n" ++
+                "---@return any result, string? err, string? text\n" ++
+                "function jig.tools.always_bg(args) end",
+        ) != null,
     );
     try testing.expect(std.mem.find(u8, desc, "---Search items.") == null);
     // Lua-only tools are listed by name/count only (never inlined or described).
@@ -4506,7 +4533,15 @@ test "catalog discovers, describes, lists, and filters lua-only tools" {
         \\local listed = jig.catalog.list("tracker__")
         \\assert(#listed == 2)
         \\assert(listed[1].name == "tracker__get_ticket" and listed[1].signature:find("id: string") ~= nil)
-        \\assert(listed[2].name == "tracker__update_ticket" and listed[2].signature == "{ id: string }")
+        \\assert(listed[1].signature:find("background%?: boolean") ~= nil)
+        \\assert(listed[2].name == "tracker__update_ticket")
+        \\assert(listed[2].signature == "{ id: string, background?: boolean }")
+        \\assert(hits[1].signature:find("background%?: boolean") ~= nil)
+        \\local bash_listed = jig.catalog.list("bash")
+        \\assert(#bash_listed == 1 and bash_listed[1].signature:find("background%?: boolean") ~= nil)
+        \\local bash_hits = jig.catalog.search("bash")
+        \\assert(#bash_hits >= 1 and bash_hits[1].name == "bash")
+        \\assert(bash_hits[1].signature:find("background%?: boolean") ~= nil)
         \\
         \\-- Discovered tool can be called directly in the same script.
         \\local text, err = jig.tools[hits[1].name]({ id = "T-42" })
