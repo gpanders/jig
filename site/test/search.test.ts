@@ -66,3 +66,33 @@ test("an excerpt starts near the first match", () => {
   const [hit] = search(sectionsOf(long, "/long", "Docs"), "needle");
   assert.match(hit.excerpt, /^….*needle here$/);
 });
+
+test("inline Shiki spans and hex entities keep identifiers intact", () => {
+  const highlighted = {
+    title: "Hooks",
+    html: [
+      '<h1 id="hooks">Hooks</h1>',
+      '<h2 id="events"><code>run_start</code>, <code>turn_end</code></h2>',
+      '<pre class="shiki"><code><span class="line"><span style="color:#a">jig</span><span style="color:#b">.</span><span style="color:#c">on</span><span style="color:#d">(&#39;run_start&#39;)</span></span>',
+      '<span class="line"><span style="color:#a">jig web --attach &#x3C;session-id&#x3E;</span></span></code></pre>',
+    ].join("\n"),
+  };
+  const sections = sectionsOf(highlighted, "/docs/hooks", "Docs");
+  assert.equal(sections[1].heading, "run_start, turn_end");
+  assert.equal(sections[1].text, "jig.on('run_start') jig web --attach <session-id>");
+  assert.deepEqual(
+    search(sections, "jig.on").map((hit) => hit.section.href),
+    ["/docs/hooks#events"],
+  );
+  assert.deepEqual(
+    search(sections, "<session-id>").map((hit) => hit.section.href),
+    ["/docs/hooks#events"],
+  );
+});
+
+test("search combines page title with subsection heading without flooding unrelated subsections", () => {
+  assert.deepEqual(
+    search(all, "keys core").map((hit) => hit.section.href),
+    ["/docs/keys#core-actions"],
+  );
+});

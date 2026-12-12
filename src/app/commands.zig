@@ -272,6 +272,7 @@ const MockOAuth = struct {
         const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
         const listener = try addr.listen(io, .{ .reuse_address = true });
         self.* = .{ .io = io, .listener = listener };
+        errdefer self.listener.deinit(io);
         const base = try std.mem.print(&self.base_buf, "http://127.0.0.1:{d}", .{
             listener.socket.address.getPort(),
         });

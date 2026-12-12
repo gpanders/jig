@@ -5,12 +5,22 @@ export type SearchSection = { group: string; page: string; heading: string; href
 export type Hit = { section: SearchSection; excerpt: string };
 
 const headingTag = /<h([1-4]) id="([^"]*)">([\s\S]*?)<\/h\1>/g;
-const entities: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'" };
+const blockTag =
+  /<\/?(?:p|div|li|ul|ol|pre|blockquote|table|thead|tbody|tr|th|td|hr|br|h[1-6]|dt|dd|dl|section|article|header|footer|nav|figure|figcaption)\b[^>]*>/gi;
+const entities: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+
+function decodeEntity(match: string, name: string, hex: string, dec: string): string {
+  if (name) return entities[name] ?? match;
+  const code = hex ? Number.parseInt(hex, 16) : Number.parseInt(dec, 10);
+  if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) return match;
+  return String.fromCodePoint(code);
+}
 
 function plain(html: string): string {
   return html
-    .replace(/<[^>]*>/g, " ")
-    .replace(/&(amp|lt|gt|quot|#39);/g, (_, name: string) => entities[name])
+    .replace(blockTag, " ")
+    .replace(/<[^>]*>/g, "")
+    .replace(/&(?:(amp|lt|gt|quot|apos)|#x([0-9a-fA-F]+)|#(\d+));/g, decodeEntity)
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -43,9 +53,11 @@ export function search(sections: SearchSection[], query: string): Hit[] {
   const headingHits: Hit[] = [];
   const textHits: Hit[] = [];
   for (const section of sections) {
+    const page = section.page.toLowerCase();
     const heading = section.heading.toLowerCase();
     const text = section.text.toLowerCase();
-    if (!words.every((word) => heading.includes(word) || text.includes(word))) continue;
+    if (!words.every((word) => page.includes(word) || heading.includes(word) || text.includes(word))) continue;
+    if (!words.some((word) => heading.includes(word) || text.includes(word))) continue;
     const hit = { section, excerpt: excerpt(section.text, text, words) };
     if (words.some((word) => heading.includes(word))) headingHits.push(hit);
     else textHits.push(hit);
