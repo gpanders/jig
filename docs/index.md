@@ -1,6 +1,6 @@
 # Jig documentation
 
-Jig is a coding agent for the terminal. Configure Jig and add extensions in `~/.config/jig/init.lua`.
+This documentation explains how to install, use, configure, and extend Jig. Start with [Getting started](getting-started.md). Each page in the table below covers one topic.
 
 | Page | Covers |
 | --- | --- |
