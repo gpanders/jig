@@ -1544,11 +1544,11 @@ fn running(io: std.Io, pid: std.posix.pid_t) bool {
 
 test "a timeout or an interrupt stops the command, its children and a held output" {
     const commands = [_][]const u8{
-        "sleep 30",
-        "exec >&- 2>&-; sleep 30",
-        "yes",
-        "sleep 30 & echo $! > child.pid; wait",
-        "perl -e 'setpgrp(0, 0); open(F, \">holder.pid\"); print F $$; close F; sleep 30' & wait",
+        "touch started; sleep 30",
+        "touch started; exec >&- 2>&-; sleep 30",
+        "touch started; yes",
+        "sleep 30 & echo $! > child.pid; touch started; wait",
+        "touch started; perl -e 'setpgrp(0, 0); open(F, \">holder.pid\"); print F $$; close F; sleep 30' & wait",
     };
     var runs: [2 * commands.len]Stopped = undefined;
     var ready: usize = 0;
@@ -1566,8 +1566,7 @@ test "a timeout or an interrupt stops the command, its children and a held outpu
         const command = commands[index % commands.len];
         if (interrupt) {
             try group.concurrent(testing.io, abortWhenStarted, .{&run.dir});
-            const marked = try run.dir.arena().print("touch started; {s}", .{command});
-            try group.concurrent(testing.io, Stopped.run, .{ run, marked, 60 });
+            try group.concurrent(testing.io, Stopped.run, .{ run, command, 60 });
         } else {
             try group.concurrent(testing.io, Stopped.run, .{ run, command, 1 });
         }
