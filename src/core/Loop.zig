@@ -1366,9 +1366,9 @@ pub const Node = struct {
         };
         const core = self.loop.core;
         const selected = core.selectionWith(self.id) orelse return agent;
-        if (selected.isNone()) return agent;
-        agent.model = core.full_names[selected.model];
-        agent.level = if (models.reasons(&core.models[selected.model])) selected.level else null;
+        const index = selected.model orelse return agent;
+        agent.model = core.full_names[index];
+        agent.level = if (models.reasons(&core.models[index])) selected.level else null;
         return agent;
     }
 
@@ -1879,7 +1879,7 @@ pub fn main(core: *Core, root: *Session) void {
                 defer core.gpa.free(asked.instructions);
                 const target = self.agentWith(asked.agent) orelse continue;
                 if (target.isActive() or target.session.isBorrowed() or self.tree.stopping) continue;
-                if (self.selectionOf(target).isNone()) continue;
+                if (!self.selectionUsable(target)) continue;
                 _ = self.startCompactWith(target, asked.instructions);
             },
             .dialog_open => |open| self.openDialog(open.dialog, open.handler),
@@ -2766,7 +2766,7 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
     if (agent.isActive() or self.functions > 0) {
         buffer[count] = actions.interrupt;
         count += 1;
-    } else {
+    } else if (self.selectionUsable(agent)) {
         buffer[count] = actions.compact;
         count += 1;
     }
@@ -2909,7 +2909,7 @@ fn runAction(
     }
     if (std.mem.eql(u8, name, actions.compact.name)) {
         if (agent.isActive() or agent.session.isBorrowed() or self.tree.stopping) return false;
-        if (self.selectionOf(agent).isNone()) return false;
+        if (!self.selectionUsable(agent)) return false;
         return self.startCompact(agent, args_json);
     }
     const call = self.calls.find(agent, call_id) orelse return false;
@@ -3801,7 +3801,7 @@ fn restart(self: *Loop) void {
         return self.sendNotice(.err, "cannot restart: busy");
     }
     const current = self.selection();
-    const model = if (current.isNone()) null else self.core.full_names[current.model];
+    const model = if (current.model) |index| self.core.full_names[index] else null;
     const has_file = if (self.core.root.journal) |journal| journal.hasFile() else false;
     const kept = if (self.core.recorded() and has_file) self.core.id else "";
     if (kept.len > 0) {
@@ -3885,6 +3885,11 @@ fn selectionOf(self: *Loop, agent: *const Node) Core.Selection {
     return self.selection();
 }
 
+fn selectionUsable(self: *Loop, agent: *const Node) bool {
+    const index = self.selectionOf(agent).model orelse return false;
+    return self.core.usable(&self.core.models[index]);
+}
+
 fn selectable(self: *Loop, index: usize) bool {
     return self.core.usable(&self.core.models[index]);
 }
@@ -3908,11 +3913,11 @@ fn replaceModels(
         const kept = keptIndex(core, entries, full_names, root_name);
         const root_index = kept orelse usable;
         if (root_index == null) {
-            const had_usable = !core.root.selection.isNone() and core.usable(&core.models[core.root.selection.model]);
+            const had_usable = if (core.root.selection.model) |index| core.usable(&core.models[index]) else false;
             if (had_usable) break :swap .{ root_name, kept, null };
             for (core.sessions.items) |session| {
                 session.selection = .{
-                    .model = Core.Selection.none,
+                    .model = null,
                     .level = session.selection.wanted,
                     .wanted = session.selection.wanted,
                 };
@@ -3937,15 +3942,15 @@ fn replaceModels(
     const now = selected orelse return self.sendNotice(.err, "the new list of models has none that can be used");
     if (kept == null and old_name.len > 0) {
         var buffer: [512]u8 = undefined;
-        const text = if (now.isNone())
-            std.mem.print(&buffer, "the model {s} is not known any more", .{old_name}) catch
-                "the model is not known any more"
-        else
+        const text = if (now.model) |index|
             std.mem.print(
                 &buffer,
                 "the model {s} is not known any more; using {s}",
-                .{ old_name, full_names[now.model] },
-            ) catch "the model is not known any more";
+                .{ old_name, full_names[index] },
+            ) catch "the model is not known any more"
+        else
+            std.mem.print(&buffer, "the model {s} is not known any more", .{old_name}) catch
+                "the model is not known any more";
         self.sendNotice(.err, text);
     }
     if (self.choices()) |list| self.send(.{ .models = list }) else |_| self.lose(self.rootAgent(), .models);
@@ -3965,7 +3970,7 @@ fn replaceModels(
 
 /// The full name of the model of `selected`, or empty for none.
 fn nameOf(core: *const Core, selected: Core.Selection) []const u8 {
-    return if (selected.isNone()) "" else core.full_names[selected.model];
+    return if (selected.model) |index| core.full_names[index] else "";
 }
 
 /// The index in `entries` of the model named `name`. Null when it has none
@@ -4036,11 +4041,11 @@ fn pick(
 }
 
 fn announce(self: *Loop, agent: []const u8, selected: Core.Selection) void {
-    if (selected.isNone()) return;
+    const index = selected.model orelse return;
     const gpa = self.core.gpa;
-    const entry = &self.core.models[selected.model];
+    const entry = &self.core.models[index];
     const id = gpa.dupe(u8, agent) catch return self.clients.lose(agent, .selection);
-    const model = gpa.dupe(u8, self.core.full_names[selected.model]) catch {
+    const model = gpa.dupe(u8, self.core.full_names[index]) catch {
         gpa.free(id);
         return self.clients.lose(agent, .selection);
     };
@@ -4474,8 +4479,8 @@ fn sendUiNotes(self: *Loop, peer: Peer) void {
 fn describeSession(self: *Loop) protocol.Session {
     const gpa = self.core.gpa;
     const selected = self.selection();
-    const entry: ?*const models.Entry = if (selected.isNone()) null else &self.core.models[selected.model];
-    const name = if (selected.isNone()) "" else self.core.full_names[selected.model];
+    const entry: ?*const models.Entry = if (selected.model) |index| &self.core.models[index] else null;
+    const name = if (selected.model) |index| self.core.full_names[index] else "";
     const model = gpa.dupe(u8, name) catch return .{ .model = "", .cwd = "" };
     const cwd = self.core.rootCwd(gpa) catch {
         gpa.free(model);
@@ -5918,11 +5923,12 @@ fn startCompactWith(self: *Loop, agent: *Node, instructions_in: []const u8) bool
     const session = agent.session.require();
     assert(session.run_context == null);
     const core = self.core;
+    const now = core.readyModel(session) orelse return false;
     const instructions = core.gpa.dupe(u8, instructions_in) catch return false;
     agent.abort.reset();
     session.run_context = .{
         .waited = null,
-        .now = session.chosen(),
+        .now = now,
         .prompt_arena = .init(core.gpa),
         .instructions = instructions,
     };

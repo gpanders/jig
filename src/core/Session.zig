@@ -469,10 +469,6 @@ fn metadataAt(self: *const Session, place: *const Place, model: ?Core.Writer) to
     return run;
 }
 
-pub fn chosen(self: *Session) Core.Chosen {
-    return self.core.chosen(self).?;
-}
-
 /// Sends `message` toward clients and takes ownership of it.
 pub fn send(self: *const Session, message: protocol.Message) void {
     const out = self.out.?;
@@ -860,7 +856,7 @@ pub const RunContext = struct {
     waited: ?[]const u8,
     /// The unavailable model's name, for the notice.
     unavailable: []const u8 = "",
-    now: Core.Chosen = undefined,
+    now: Core.ReadyModel = undefined,
     /// Holds `prompt` until the next `prepare`.
     prompt_arena: std.heap.ArenaAllocator,
     prompt: Prompt = .{},
@@ -990,13 +986,22 @@ pub fn checkModel(self: *Session) Run.Model {
             return .unavailable;
         }
     }
-    ctx.now = now;
+    const prov = now.provider orelse {
+        ctx.unavailable = now.name;
+        return .unavailable;
+    };
+    ctx.now = .{
+        .entry = now.entry,
+        .name = now.name,
+        .selection = now.selection,
+        .provider = prov,
+    };
     const comp = core.currentCompaction();
     const over_limit = comp.auto and compaction.overLimit(comp, now.entry, self.context_tokens);
     return .{ .ready = .{ .over_limit = over_limit } };
 }
 
-fn recordSelection(self: *Session, now: Core.Chosen) void {
+fn recordSelection(self: *Session, now: Core.ReadyModel) void {
     const journal = self.recorder() orelse return;
     if (self.journaled) |last| {
         if (std.mem.eql(u8, now.name, last.model) and now.selection.wanted == last.wanted) return;
@@ -1064,7 +1069,7 @@ fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
         break :blk joined;
     };
     const span = trace.begin("agent.reply");
-    const reply = core.providerOf(now.entry).?.stream(
+    const reply = now.provider.stream(
         .{
             .system = ctx.prompt.system,
             .messages = messages,
@@ -2358,18 +2363,24 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
         );
         return false;
     };
-    const writer = core.summaryWriter(now) orelse {
-        var buffer: [256]u8 = undefined;
-        const model = comp.model.?;
-        self.notify(.err, std.mem.print(&buffer, "cannot compact: the model {s} is not available", .{model}) catch
-            "cannot compact: its model is not available");
-        return false;
+    const writer = switch (core.summaryWriter(now)) {
+        .ready => |w| w,
+        .unavailable => |model| {
+            var buffer: [256]u8 = undefined;
+            self.notify(.err, std.mem.print(&buffer, "cannot compact: the model {s} is not available", .{model}) catch
+                "cannot compact: its model is not available");
+            return false;
+        },
     };
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const prompt = try self.buildPrompt(arena, self.metadataWith(writer), false);
+    const prompt = try self.buildPrompt(
+        arena,
+        self.metadataWith(.{ .entry = writer.entry, .name = writer.name, .level = writer.level }),
+        false,
+    );
     const messages = try arena.alloc(Message, at + 1);
     @memcpy(messages[0..at], self.history.items(.message)[0..at]);
     messages[at] = .{ .user = .{ .text = try compaction.request(arena, comp, ctx.instructions) } };
@@ -2390,7 +2401,7 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
         summary.calls = 0;
         summary.out_of_memory = false;
         diagnostics = .{};
-        reply = core.providerOf(writer.entry).?.stream(
+        reply = writer.provider.stream(
             .{
                 .system = prompt.system,
                 .messages = messages,
@@ -2424,7 +2435,12 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
     const elapsed_ms: u64 = @intCast(@max(0, elapsed));
     const text = std.mem.trim(u8, summary.text.items, &std.ascii.whitespace);
     const ok = if (reply) |_| !summary.out_of_memory and text.len > 0 and !self.abort.isSet() else |_| false;
-    ctx.summary = .{ .writer = writer, .usage = total_usage, .at = @intCast(at), .elapsed_ms = elapsed_ms };
+    ctx.summary = .{
+        .writer = .{ .entry = writer.entry, .name = writer.name, .level = writer.level },
+        .usage = total_usage,
+        .at = @intCast(at),
+        .elapsed_ms = elapsed_ms,
+    };
     if (ok) {
         ctx.summary.?.text = try gpa.dupe(u8, text);
         return true;

@@ -733,23 +733,20 @@ pub const Core = struct {
     }
 
     pub const Selection = struct {
-        /// An index in `models`, or `none`.
-        model: u16,
+        /// An index in `models`, or null when no model is selected.
+        model: ?u16,
         level: protocol.Level,
         wanted: protocol.Level,
 
-        /// Stands for no model, which only a start without a usable one has.
-        pub const none = std.math.maxInt(u16);
-
         pub fn isNone(self: Selection) bool {
-            return self.model == none;
+            return self.model == null;
         }
     };
 
     /// Allocates the core with `gpa`. `deinit` frees it. The strings in
     /// `options` must outlive the core.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, options: Options) !*Core {
-        std.debug.assert(options.models.len <= Selection.none);
+        std.debug.assert(options.models.len <= std.math.maxInt(u16));
         if (options.model) |index| std.debug.assert(index < options.models.len);
         errdefer {
             Journal.deinitHistorySlice(gpa, options.history);
@@ -888,7 +885,7 @@ pub const Core = struct {
                 .model = @intCast(index),
                 .level = models.clamp(&options.models[index], options.level),
                 .wanted = options.level,
-            } else .{ .model = Selection.none, .level = options.level, .wanted = options.level },
+            } else .{ .model = null, .level = options.level, .wanted = options.level },
         };
         self.root.call_actions = .init(&self.root.call_actions_buffer);
         self.root.used = used;
@@ -1091,11 +1088,11 @@ pub const Core = struct {
         defer self.status_lock.unlock(self.io);
         const session = self.sessionWith(agent) orelse return .{ .model = "", .level = .off, .reasons = false };
         const selected = session.selection;
-        if (selected.isNone()) return .{ .model = "", .level = selected.level, .reasons = false };
+        const index = selected.model orelse return .{ .model = "", .level = selected.level, .reasons = false };
         return .{
-            .model = self.full_names[selected.model],
+            .model = self.full_names[index],
             .level = selected.level,
-            .reasons = models.reasons(&self.models[selected.model]),
+            .reasons = models.reasons(&self.models[index]),
         };
     }
 
@@ -1106,10 +1103,21 @@ pub const Core = struct {
         return arena.dupe(u8, self.root.place.cwd);
     }
 
-    pub const Chosen = struct { entry: *const models.Entry, name: []const u8, selection: Selection };
+    pub const Chosen = struct {
+        entry: *const models.Entry,
+        name: []const u8,
+        selection: Selection,
+        provider: ?provider.Provider,
+    };
 
-    /// The selection of the agent `agent`, from any task. Null when it
-    /// does not run.
+    pub const ReadyModel = struct {
+        entry: *const models.Entry,
+        name: []const u8,
+        selection: Selection,
+        provider: provider.Provider,
+    };
+
+    /// The selection of `agent`, from any task. Null when it does not run.
     pub fn selectionWith(self: *Core, agent: []const u8) ?Selection {
         self.status_lock.lockUncancelable(self.io);
         defer self.status_lock.unlock(self.io);
@@ -1125,16 +1133,32 @@ pub const Core = struct {
     }
 
     /// The selection of `session` and its model, from any task. Null when
-    /// no model can be used. A run never gets null.
+    /// no model is selected.
     pub fn chosen(self: *Core, session: *const Session) ?Chosen {
         self.status_lock.lockUncancelable(self.io);
         defer self.status_lock.unlock(self.io);
         const selected = session.selection;
-        if (selected.isNone()) return null;
+        const index = selected.model orelse return null;
+        const entry = &self.models[index];
         return .{
-            .entry = &self.models[selected.model],
-            .name = self.full_names[selected.model],
+            .entry = entry,
+            .name = self.full_names[index],
             .selection = selected,
+            .provider = self.providerOf(entry),
+        };
+    }
+
+    /// The ready model of `session`, from any task. Null when no model is
+    /// selected, the model is pending, or its provider is unavailable.
+    pub fn readyModel(self: *Core, session: *const Session) ?ReadyModel {
+        const now = self.chosen(session) orelse return null;
+        if (now.entry.pending) return null;
+        const prov = now.provider orelse return null;
+        return .{
+            .entry = now.entry,
+            .name = now.name,
+            .selection = now.selection,
+            .provider = prov,
         };
     }
 
@@ -1157,11 +1181,11 @@ pub const Core = struct {
         session: *const Session,
     ) std.mem.Allocator.Error!tools.Context.Metadata {
         const selected = session.selection;
-        const model: ?Writer = if (selected.isNone()) null else .{
-            .entry = &self.models[selected.model],
-            .name = self.full_names[selected.model],
+        const model: ?Writer = if (selected.model) |index| .{
+            .entry = &self.models[index],
+            .name = self.full_names[index],
             .level = selected.level,
-        };
+        } else null;
         const raw = session.metadataWith(model);
         const agent_copy: ?*const agents.Definition = if (raw.agent) |def| blk: {
             const copy = try arena.create(agents.Definition);
@@ -1284,10 +1308,13 @@ pub const Core = struct {
                 const agent = req.agent orelse return .{ .err = "name a model when no agent asks" };
                 const session = self.sessionWith(agent) orelse return .{ .err = "the agent does not run" };
                 const selected = session.selection;
-                if (selected.isNone()) return .{ .err = "no model is available" };
-                break :idx selected.model;
+                break :idx selected.model orelse return .{ .err = "no model is available" };
             };
             const entry = self.models[index];
+            if (entry.pending) {
+                const msg = arena.print("the model {s} is not ready yet", .{self.full_names[index]}) catch return .oom;
+                return .{ .err = msg };
+            }
             const prov = self.providerOf(&entry) orelse {
                 const name = req.model orelse self.full_names[index];
                 return .{ .err = arena.print("the provider of {s} is not available", .{name}) catch return .oom };
@@ -1474,9 +1501,9 @@ pub const Core = struct {
             if (self.providerOf(&self.models[index]) == null) return error.ProviderUnavailable;
             selected.model = @intCast(index);
         }
-        if (selected.isNone()) return error.NoModel;
+        const index = selected.model orelse return error.NoModel;
         if (level) |wanted| selected.wanted = wanted;
-        selected.level = models.clamp(&self.models[selected.model], selected.wanted);
+        selected.level = models.clamp(&self.models[index], selected.wanted);
         session.selection = selected;
         return selected;
     }
@@ -4223,9 +4250,9 @@ pub const Core = struct {
             if (!self.usable(&self.models[index])) return null;
             selected.model = @intCast(index);
         }
-        std.debug.assert(!selected.isNone());
+        const index = selected.model orelse return null;
         if (definition.thinking) |level| selected.wanted = level;
-        selected.level = models.clamp(&self.models[selected.model], selected.wanted);
+        selected.level = models.clamp(&self.models[index], selected.wanted);
         return selected;
     }
 
@@ -4253,23 +4280,39 @@ pub const Core = struct {
 
     pub const Writer = struct { entry: *const models.Entry, name: []const u8, level: protocol.Level };
 
-    /// Model and level used for compaction summaries, or null if unavailable.
-    pub fn summaryWriter(self: *Core, now: Chosen) ?Writer {
+    pub const SummaryWriter = struct {
+        entry: *const models.Entry,
+        name: []const u8,
+        level: protocol.Level,
+        provider: provider.Provider,
+    };
+
+    pub const SummaryTarget = union(enum) {
+        ready: SummaryWriter,
+        unavailable: []const u8,
+    };
+
+    /// Model, level, and provider used for compaction summaries, or the
+    /// unavailable model name.
+    pub fn summaryWriter(self: *Core, now: ReadyModel) SummaryTarget {
         self.status_lock.lockUncancelable(self.io);
         defer self.status_lock.unlock(self.io);
-        const name = self.compaction.model orelse return .{
+        const name = self.compaction.model orelse return .{ .ready = .{
             .entry = now.entry,
             .name = now.name,
             .level = if (self.compaction.thinking) |level| models.clamp(now.entry, level) else now.selection.level,
-        };
-        const index = models.indexOf(self.models, name) orelse return null;
+            .provider = now.provider,
+        } };
+        const index = models.indexOf(self.models, name) orelse return .{ .unavailable = name };
         const entry = &self.models[index];
-        if (!self.usable(entry)) return null;
-        return .{
+        if (entry.pending) return .{ .unavailable = name };
+        const prov = self.providerOf(entry) orelse return .{ .unavailable = name };
+        return .{ .ready = .{
             .entry = entry,
             .name = self.full_names[index],
             .level = models.clamp(entry, self.compaction.thinking orelse now.selection.wanted),
-        };
+            .provider = prov,
+        } };
     }
 
     /// How many prompts can wait while the core is busy.
@@ -20445,6 +20488,93 @@ test "prompt for a missing pending model emits notice when no fallback model exi
         try testing.expectEqualStrings("the prompt did not run: the model fake/late is not available", texts[1]);
         try testing.expectEqual(0, harness.script.requests.items.len);
         try testing.expectEqualStrings("", harness.core.current("").model);
+    }
+}
+
+test "degraded model states handle prompt, resume, compact, and text without panicking" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const missing_provider = [_]models.Entry{.{
+            .provider = "gone",
+            .name = "model",
+            .id = "model",
+            .max_output = 0,
+            .context_window = 1000,
+        }};
+        const pending_only = [_]models.Entry{.{
+            .provider = "gone",
+            .name = "late",
+            .id = "late",
+            .max_output = 0,
+            .pending = true,
+        }};
+        const Cases = struct {
+            models: []const models.Entry,
+            index: ?usize,
+            expect_no_model: bool,
+            expect_unavailable: bool,
+        };
+        for ([_]Cases{
+            .{ .models = &.{}, .index = null, .expect_no_model = true, .expect_unavailable = false },
+            .{ .models = &pending_only, .index = 0, .expect_no_model = false, .expect_unavailable = false },
+            .{ .models = &missing_provider, .index = 0, .expect_no_model = false, .expect_unavailable = true },
+        }) |case| {
+            var history: Journal.History = .empty;
+            errdefer Journal.deinitHistory(testing.allocator, &history);
+            for (0..6) |i| {
+                try history.append(testing.allocator, .{
+                    .id = @intCast(i * 2 + 1),
+                    .message = .{ .user = .{ .text = try testing.allocator.dupe(u8, "turn user text") } },
+                });
+                try history.append(testing.allocator, .{
+                    .id = @intCast(i * 2 + 2),
+                    .message = .{ .assistant = .{
+                        .text = try testing.allocator.dupe(u8, "turn reply text"),
+                        .tool_calls = &.{},
+                    } },
+                });
+            }
+            var options = testOptions(&.{});
+            options.models = case.models;
+            options.model = case.index;
+            options.compaction = .{ .auto = false, .keep_recent = 1, .reserve = 100 };
+            options.history = history.slice();
+            var harness: Harness = undefined;
+            try harness.initOptions(io, &.{.{ .text = &.{"hi"} }}, options);
+            history = .empty;
+            defer harness.deinit();
+
+            harness.core.resumeRun(true);
+            try testing.expect(try harness.roundTrip(try runAction("compact", "{}")) != .ok);
+            try testing.expect(!harness.core.compactAgent(harness.core.id, ""));
+            _ = try harness.roundTrip(.{ .status = .{} });
+
+            const text_reply = harness.core.chat(arena, .{
+                .agent = harness.core.id,
+                .messages = &.{.{ .user = .{ .text = "hi" } }},
+            });
+            try testing.expect(text_reply == .err);
+
+            if (case.expect_no_model) {
+                try testing.expectEqual(.no_model, try harness.roundTrip(try harness.rootPrompt("go")));
+            } else if (case.expect_unavailable) {
+                try harness.submit("go");
+                try harness.log.waitForRunEnds(1);
+                const texts = try noticeTexts(&harness, arena);
+                try testing.expectEqual(1, texts.len);
+                try testing.expectEqualStrings(
+                    "the prompt did not run: the model gone/model is not available",
+                    texts[0],
+                );
+            }
+            try testing.expectEqual(0, harness.script.requests.items.len);
+        }
     }
 }
 
