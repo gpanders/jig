@@ -15,17 +15,6 @@
 
   {@html data.summary}
 
-  <h2>Structure</h2>
-  {#if data.structure.length === 0}
-    <p>No changes to modules, imports or files.</p>
-  {:else}
-    <ul>
-      {#each data.structure as line (line)}
-        <li>{line}</li>
-      {/each}
-    </ul>
-  {/if}
-
   <h2>Commits</h2>
   <ul>
     {#each data.commits as commit (commit.id)}

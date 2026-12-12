@@ -1,6 +1,6 @@
 import { error } from "@sveltejs/kit";
 import { env } from "cloudflare:workers";
-import { diffLines, type Digest } from "#lib/digest.ts";
+import type { Digest } from "#lib/digest.ts";
 import { renderSummary } from "#lib/summary.ts";
 
 export const prerender = false;
@@ -12,7 +12,6 @@ export const load = async ({ params }) => {
   return {
     date: digest.date,
     summary: renderSummary(digest.summary),
-    structure: diffLines(digest.diff),
     commits: digest.commits.map(({ id, subject }) => ({ id, subject })),
   };
 };

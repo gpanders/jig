@@ -55,7 +55,7 @@ export class Digest extends WorkflowEntrypoint<Env, { date: string }> {
     );
 
     await step.do("store", async () => {
-      const digest: Stored = { date, from: last?.commit, to: commits[0].id, commits, diff, summary };
+      const digest: Stored = { date, from: last?.commit, to: commits[0].id, commits, summary };
       await this.env.DIGESTS.put(`digest:${date}`, JSON.stringify(digest));
       const index = (await this.env.DIGESTS.get<IndexEntry[]>("index", "json")) ?? [];
       const entry: IndexEntry = { date, commits: commits.length, subject: commits[0].subject };

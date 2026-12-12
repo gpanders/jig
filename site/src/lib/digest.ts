@@ -1,3 +1,4 @@
+import { repo } from "./links.ts";
 import type { Facts } from "./map.ts";
 
 /** A commit on master. */
@@ -19,7 +20,6 @@ export type Digest = {
   from: string | undefined;
   to: string;
   commits: Commit[];
-  diff: FactsDiff;
   summary: string;
 };
 
@@ -32,13 +32,12 @@ export type Last = { commit: string; facts: Facts };
 export const system = [
   "You summarize one day of changes to jig as a set of release notes, a coding agent harness written in Zig.",
   "Write for a maintainer who did not read the commits.",
-  `Use the following format:
-
-Executive summary: a few short sentences highlighting the most important changes.
+  "Start with an executive summary in plain prose, of at most three sentences and 60 words, that names the most important changes. Do not put a label or a heading in front of it.",
+  `Then use these sections, and leave out a section that has no items:
 
 ## Breaking Changes
 
-List any user-facing breaking changes, e.g. changes to the extension API, protocol, journal format, etc.
+User-facing breaking changes, e.g. changes to the extension API, protocol, journal format, etc.
 
 ## Features
 
@@ -58,10 +57,12 @@ Significant changes to documentation.
 
 ## Misc
 
-Anything else goes here.
+Anything else.
 `,
-  "Except for the executive summary, which should be written as normal technical prose, every section in the template should use one bulleted line for each item, with a hyperlinked reference to the relevant commit.",
+  "Each section is a list with one bullet for each item, and each bullet is one sentence of at most 30 words. Group the commits that make one change into one bullet.",
+  `End each bullet with a link to the commit that made the change, in this form: ([1a2b3c4d](${repo}/commit/1a2b3c4d)). The id is the one printed before the commit subject in the input. Use it in both the link text and the URL.`,
   "State only what the commits and the structure changes show. Do not mention structure changes when there are none.",
+  "Do not use em dashes.",
 ].join("\n");
 
 /** Returns the commits newer than `last`, newest first. Without `last` in the list, returns the newest `limit` commits. */
@@ -71,6 +72,9 @@ export function newCommits(commits: Commit[], last: string | undefined, limit: n
 }
 
 const pairKey = (pair: Pair) => `${pair.from}\0${pair.to}`;
+
+/** The first 8 characters of a commit id, which tangled.org resolves in a commit URL. */
+const shortId = (commit: Commit) => commit.id.slice(0, 8);
 
 function pairsDiff(before: Pair[], after: Pair[]) {
   const old = new Set(before.map(pairKey));
@@ -163,7 +167,7 @@ export function prompt(commits: Commit[], diff: FactsDiff, limit: number): strin
     "",
     "Commits, newest first:",
   ].join("\n");
-  const subjects = commits.map((commit) => `\n- ${commit.subject}`);
+  const subjects = commits.map((commit) => `\n- ${shortId(commit)} ${commit.subject}`);
   let budget = limit - head.length - subjects.reduce((total, subject) => total + subject.length, 0);
   let text = head;
   for (const [index, commit] of commits.entries()) {
