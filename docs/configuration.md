@@ -151,7 +151,7 @@ jig.providers["local-llm"] = {
 }
 ```
 
-For another JSON format, provide `parse(doc)`. Unlike other callbacks, `parse` receives only the decoded JSON document (no `ctx`) and returns a table of model names to model definitions:
+For another JSON format, provide `parse(doc)`. It must return within 500 ms. Unlike other callbacks, `parse` receives only the decoded JSON document (no `ctx`) and returns a table of model names to model definitions:
 
 ```lua
 jig.providers["my-gateway"].catalog = {

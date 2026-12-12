@@ -185,6 +185,8 @@ Most callbacks belong to an agent: agent lifecycle and tool hooks, tool calls, a
 
 `renderresult(ctx, result)` receives `{ result, text }` and returns `summary, body` for the result. A plain string `summary` uses the `muted` role.
 
+Each render function must return within 50 ms. A function that runs longer stops with the error "timed out".
+
 Each return value may be `nil`, a string, a number, a span, or a list of spans (see [User interface](ui.md#styled-text)). `body` may also be a list of MIME-bundled parts `{ { title = ..., bundle = { ["text/javascript"] = ... } } }`. Standard code MIME types (such as `text/javascript`, `application/json`, `text/x-python`, `text/x-lua`, `text/x-shellscript`, and `text/x-zig`) are highlighted by UIs that accept them. A UI that does not accept the type gets the text as `text/plain`. A part that shows lines of a file on disk also sets `file = { path = ..., start = ..., highlights = ... }`. `path` is absolute. `start` is the number of the first line, and UIs number the lines from it. `highlights` is a list of `{ start = ..., ["end"] = ..., note = ... }` line ranges. UIs highlight the text in the language of the file's path.
 
 ```lua
@@ -490,7 +492,7 @@ local root = resolved.root or resolved.dir
 
 ### Hook errors and interrupts
 
-A hook that raises an error emits a notice:
+A hook must return within 10 seconds. A hook that runs longer stops with the error "timed out". A hook that raises an error emits a notice:
 
 - A failing `tool_call` hook blocks the call.
 - A failing `tool_result` hook withholds the result.
