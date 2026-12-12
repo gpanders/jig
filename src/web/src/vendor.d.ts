@@ -7,6 +7,8 @@ declare const hljs: {
 
 interface MarkdownToken {
   nesting: number;
+  content: string;
+  attrGet(name: string): string | null;
   attrSet(name: string, value: string): void;
 }
 

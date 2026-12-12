@@ -44,7 +44,7 @@ pub const usage =
     \\                                 inspect and control live cores (see jig session --help)
     \\  jig auth login|logout PROVIDER|mcp:SERVER
     \\                                 store or remove credentials
-    \\  jig docs [TEXT...]             print or search the documentation
+    \\  jig docs [TOPIC...]            open the documentation in a browser
     \\  jig web [options]              serve the browser UI (see jig web --help)
     \\
     \\Options:

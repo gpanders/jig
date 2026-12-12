@@ -115,12 +115,15 @@ pub fn main(init: std.process.Init) !void {
             ),
         );
     }
-    if (args.len > 1 and std.mem.eql(u8, args[1], "docs")) {
-        std.process.exit(try commands.docsCommand(arena, io, args[2..]));
-    }
-    if (args.len > 1 and std.mem.eql(u8, args[1], "web")) {
+    if (args.len > 1 and (std.mem.eql(u8, args[1], "web") or std.mem.eql(u8, args[1], "docs"))) {
         logging.configureProcess(arena, io, init.environ_map, .{ .role = "web" });
-        const code = try web.command(gpa, arena, io, init.environ_map, args);
+        var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
+        const docs_dir = try docs.dir(arena, io, exe);
+        const code = if (std.mem.eql(u8, args[1], "web"))
+            try web.command(gpa, arena, io, init.environ_map, args, docs_dir)
+        else
+            try web.docsCommand(gpa, arena, io, init.environ_map, args, docs_dir);
         if (code != 0) std.process.exit(code);
         return;
     }
@@ -685,6 +688,7 @@ test {
     _ = @import("base/Locked.zig");
     _ = @import("base/RefCounted.zig");
     _ = @import("testing/GuardAllocator.zig");
+    _ = @import("base/browser.zig");
     _ = @import("base/cli.zig");
     _ = @import("base/paths.zig");
     _ = @import("base/pending.zig");

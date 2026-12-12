@@ -48,7 +48,7 @@ jig --model workers-ai/deepseek-v4.1-flash
 | `jig session <subcommand> [options]` | Inspect and control live cores over their Unix sockets without the TUI: `ls`, `start`, `status`, `inspect`, `send`, `tail`, `wait`, `events`, `interrupt`, `title`, `restart`, `stop`, and `rpc`. Targets accept an exact session ID, unique substring, `SESSION/N` for a child agent, or `unix://PATH`. Pass `--json` for structured JSON output (or NDJSON from `events`). Exit code `124` indicates a `--timeout` expiry. Run `jig session --help` for full usage. |
 | `jig auth login <provider\|mcp:server>` | Store a provider API key and the values its URL and headers use, or run OAuth 2.1 login for an MCP server. |
 | `jig auth logout <provider\|mcp:server>` | Remove stored credentials for a provider or MCP server. |
-| `jig docs [text...]` | Print the documentation directory, or search installed docs for `text`. |
+| `jig docs [topic...]` | Open the installed docs in a web browser, at the search results for `topic`. |
 | `jig web [options] [-- CORE ARGS...]` | Serve the built-in browser UI over localhost (`127.0.0.1`). Connects to all live and saved sessions, or scopes to a single target with `--attach <session\|unix://PATH>`. |
 
 ## Sessions and restarts

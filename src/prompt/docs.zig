@@ -1,5 +1,4 @@
-//! Bundled documentation discovery, system prompt docs section and `jig docs`
-//! CLI search.
+//! Bundled documentation discovery and the system prompt's docs section.
 
 const std = @import("std");
 
@@ -30,81 +29,7 @@ pub fn section(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
         \\You run inside jig, a coding agent that the user can change with Lua.
         \\Its docs are in {s}: start with index.md. Read them when the user asks about jig,
         \\its settings or its extensions, or wants to change how jig works.
-        \\`jig docs <text>` prints the lines of the docs that hold the text.
     , .{path});
-}
-
-pub const Match = struct {
-    path: []const u8,
-    /// 1-based line number.
-    line: usize,
-    text: []const u8,
-};
-
-/// Case-insensitively searches Markdown files under `root` for `query`, sorted by path.
-pub fn search(arena: Allocator, io: Io, root: []const u8, query: []const u8) ![]const Match {
-    var docs = try Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
-    defer docs.close(io);
-    var pages: std.ArrayList([]const u8) = .empty;
-    var walker = try docs.walk(arena);
-    defer walker.deinit();
-    while (try walker.next(io)) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".md")) continue;
-        try pages.append(arena, try arena.dupe(u8, entry.path));
-    }
-    std.sort.heap([]const u8, pages.items, {}, lessThan);
-
-    var matches: std.ArrayList(Match) = .empty;
-    for (pages.items) |page| {
-        const text = try docs.readFileAlloc(io, page, arena, .limited(16 * 1024 * 1024));
-        const full_path = try Io.Dir.path.join(arena, &.{ root, page });
-        var lines = std.mem.splitScalar(u8, text, '\n');
-        var number: usize = 0;
-        while (lines.next()) |line| {
-            number += 1;
-            if (std.ascii.findIgnoreCase(line, query) == null) continue;
-            try matches.append(
-                arena,
-                .{ .path = full_path, .line = number, .text = line },
-            );
-        }
-    }
-    return matches.items;
-}
-
-fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.order(u8, a, b) == .lt;
-}
-
-/// Implements `jig docs [text...]`: prints the docs path or matching `path:line: text`
-/// lines. Returns exit code 1 if docs are missing or no lines match.
-pub fn command(
-    arena: Allocator,
-    io: Io,
-    root: ?[]const u8,
-    args: []const []const u8,
-    out: *Io.Writer,
-    err: *Io.Writer,
-) !u8 {
-    const path = root orelse {
-        try err.writeAll("jig: the docs are not installed next to this program\n");
-        return 1;
-    };
-    if (args.len == 0) {
-        try out.print("{s}\n", .{path});
-        return 0;
-    }
-    const query = try std.mem.join(arena, " ", args);
-    const matches = try search(arena, io, path, query);
-    if (matches.len == 0) {
-        try err.print("jig: no line of the docs holds \"{s}\"\n", .{query});
-        return 1;
-    }
-    for (matches) |match| try out.print(
-        "{s}:{d}: {s}\n",
-        .{ match.path, match.line, std.mem.trim(u8, match.text, " \t\r") },
-    );
-    return 0;
 }
 
 const testing = std.testing;
@@ -165,61 +90,10 @@ test "docs resolve under executable prefix including symlinks or return null if 
     );
 }
 
-test "jig docs prints the path, or the lines that hold the text in every page, whatever the case" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var prefix: Prefix = try .init(arena, testing.io);
-    defer prefix.tmp.cleanup();
-    const root = try Io.Dir.path.join(arena, &.{ prefix.root, below_prefix });
-
-    var out: Io.Writer.Allocating = .init(arena);
-    var err: Io.Writer.Allocating = .init(arena);
-    try testing.expectEqual(@as(u8, 0), try command(arena, testing.io, root, &.{}, &out.writer, &err.writer));
-    try testing.expectEqualStrings(try arena.print("{s}\n", .{root}), out.written());
-
-    out.clearRetainingCapacity();
-    try testing.expectEqual(
-        @as(u8, 0),
-        try command(arena, testing.io, root, &.{"JIG.SANDBOX"}, &out.writer, &err.writer),
-    );
-    try testing.expectEqualStrings(try arena.print("{s}/sandbox.md:3: jig.sandbox = {{}}\n", .{root}), out.written());
-
-    out.clearRetainingCapacity();
-    try testing.expectEqual(
-        @as(u8, 0),
-        try command(arena, testing.io, root, &.{ "the", "sandbox" }, &out.writer, &err.writer),
-    );
-    try testing.expectEqualStrings(try arena.print("{s}/index.md:3: See the Sandbox page.\n", .{root}), out.written());
-
-    out.clearRetainingCapacity();
-    try testing.expectEqual(@as(u8, 0), try command(arena, testing.io, root, &.{"sandbox"}, &out.writer, &err.writer));
-    try testing.expectEqualStrings(try arena.print(
-        \\{0s}/index.md:3: See the Sandbox page.
-        \\{0s}/sandbox.md:1: # Sandbox
-        \\{0s}/sandbox.md:3: jig.sandbox = {{}}
-        \\
-    , .{root}), out.written());
-
-    out.clearRetainingCapacity();
-    try testing.expectEqual(
-        @as(u8, 0),
-        try command(arena, testing.io, root, &.{"jig.action"}, &out.writer, &err.writer),
-    );
-    try testing.expectStringEndsWith(out.written(), "/guide/keys.md:1: Register an action with jig.action.\n");
-
-    try testing.expectEqual(@as(u8, 1), try command(arena, testing.io, root, &.{"missing"}, &out.writer, &err.writer));
-    try testing.expectEqualStrings("jig: no line of the docs holds \"missing\"\n", err.written());
-    err.clearRetainingCapacity();
-    try testing.expectEqual(@as(u8, 1), try command(arena, testing.io, null, &.{}, &out.writer, &err.writer));
-    try testing.expectEqualStrings("jig: the docs are not installed next to this program\n", err.written());
-}
-
-test "the section of the prompt names the docs and how to search them" {
+test "the section of the prompt names the docs directory and where to start" {
     const text = try section(testing.allocator, "/opt/jig/share/jig/doc");
     defer testing.allocator.free(text);
     try testing.expect(std.mem.find(u8, text, "/opt/jig/share/jig/doc: start with index.md") != null);
-    try testing.expect(std.mem.find(u8, text, "`jig docs <text>`") != null);
 }
 
 fn declared(arena: Allocator, types: []const u8) ![]const []const u8 {

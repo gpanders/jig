@@ -5,6 +5,7 @@ const std = @import("std");
 
 const Bridge = @import("Bridge.zig");
 const Cores = @import("Cores.zig");
+const browser = @import("../base/browser.zig");
 const cli = @import("../base/cli.zig");
 const web_ui = @import("web_ui");
 const session_dirs = @import("../session/dirs.zig");
@@ -46,7 +47,7 @@ const api_get_paths: std.StaticStringMap(void) = .initComptime(.{
 
 fn comptimeEtag(comptime data: []const u8, comptime suffix: []const u8) []const u8 {
     comptime {
-        @setEvalBranchQuota(data.len * 4 + 1024);
+        @setEvalBranchQuota(data.len * 8 + 4096);
         const hash = std.hash.Wyhash.hash(0, data);
         return std.fmt.comptimePrint("\"{x:0>16}{s}\"", .{ hash, suffix });
     }
@@ -222,24 +223,130 @@ fn installSignals() void {
     std.posix.sigaction(.HUP, &on_reload, null);
 }
 
-/// Entry point for `jig web`.
+/// Entry point for `jig web`. `docs_dir` is the installed docs directory, or null.
 pub fn command(
     gpa: Allocator,
     arena: Allocator,
     io: Io,
     env: *const std.process.Environ.Map,
     full_argv: []const []const u8,
+    docs_dir: ?[]const u8,
 ) !u8 {
     var bad_arg: []const u8 = "";
     const opts = parseArgs(arena, full_argv[2..], &bad_arg) catch |err| {
-        reportParseError(io, err, bad_arg);
+        reportParseError(io, "web", err, bad_arg);
         return 2;
     };
     if (opts.help) {
         writeStdout(io, usage);
         return 0;
     }
+    return serve(gpa, arena, io, env, full_argv, opts, docs_dir, null);
+}
 
+pub const docs_usage =
+    \\Usage:
+    \\  jig docs [--port PORT] [TOPIC...]
+    \\
+;
+
+pub const DocsOptions = struct {
+    port: u16 = 0,
+    /// The words of the topic, joined with spaces. Owned by the caller's allocator.
+    topic: []const u8 = "",
+    help: bool = false,
+};
+
+/// Parses the arguments of `jig docs`. Options and topic words may come in any order.
+pub fn parseDocsArgs(gpa: Allocator, args: []const []const u8, bad_arg: *[]const u8) ParseError!DocsOptions {
+    var opts: DocsOptions = .{};
+    var words: std.ArrayList([]const u8) = .empty;
+    defer words.deinit(gpa);
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            opts.help = true;
+        } else if (std.mem.eql(u8, arg, "--port")) {
+            i += 1;
+            if (i == args.len) return error.MissingValue;
+            opts.port = std.fmt.parseInt(u16, args[i], 10) catch {
+                bad_arg.* = args[i];
+                return error.InvalidPort;
+            };
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            bad_arg.* = arg;
+            return error.UnknownFlag;
+        } else {
+            try words.append(gpa, arg);
+        }
+    }
+    opts.topic = try std.mem.join(gpa, " ", words.items);
+    return opts;
+}
+
+/// Entry point for `jig docs`: serves the docs in the bundled web UI and opens them in a browser.
+pub fn docsCommand(
+    gpa: Allocator,
+    arena: Allocator,
+    io: Io,
+    env: *const std.process.Environ.Map,
+    full_argv: []const []const u8,
+    docs_dir: ?[]const u8,
+) !u8 {
+    var bad_arg: []const u8 = "";
+    const opts = parseDocsArgs(arena, full_argv[2..], &bad_arg) catch |err| {
+        reportParseError(io, "docs", err, bad_arg);
+        return 2;
+    };
+    if (opts.help) {
+        writeStdout(io, docs_usage);
+        return 0;
+    }
+    const dir = docs_dir orelse {
+        reportErr("jig docs: the docs are not installed next to this program\n", io, .{});
+        return 1;
+    };
+    if (web_ui.files.len == 0) {
+        writeStdout(io, try arena.print("{s}\n", .{dir}));
+        reportErr("jig docs: this jig has no bundled web UI, so the docs are only on disk\n", io, .{});
+        return 1;
+    }
+    var page: std.ArrayList(u8) = .empty;
+    try page.appendSlice(arena, "/docs.html");
+    if (opts.topic.len > 0) {
+        try page.appendSlice(arena, "?q=");
+        try appendQueryValue(arena, &page, opts.topic);
+    }
+    return serve(gpa, arena, io, env, full_argv, .{ .port = opts.port }, dir, page.items);
+}
+
+fn appendQueryValue(arena: Allocator, out: *std.ArrayList(u8), text: []const u8) Allocator.Error!void {
+    for (text) |byte| {
+        if (std.ascii.isAlphanumeric(byte) or std.mem.findScalar(u8, "-._~", byte) != null) {
+            try out.append(arena, byte);
+        } else {
+            try out.print(arena, "%{X:0>2}", .{byte});
+        }
+    }
+}
+
+fn openDocs(io: Io, env: *const std.process.Environ.Map, url: []const u8) void {
+    browser.open(io, env, url) catch reportErr("jig docs: cannot open a browser, so open the address above\n", io, .{});
+}
+
+/// Serves the protocol, the web UI, and the docs. With `docs_page`, prints the address of that page
+/// instead of the UI's and opens it in a browser.
+fn serve(
+    gpa: Allocator,
+    arena: Allocator,
+    io: Io,
+    env: *const std.process.Environ.Map,
+    full_argv: []const []const u8,
+    opts: Options,
+    docs_dir: ?[]const u8,
+    docs_page: ?[]const u8,
+) !u8 {
     const runtime_parent = runtime.runtimeParent(arena, io, env) catch |err| {
         reportErr("cannot locate runtime directory: {t}\n", io, .{err});
         return 1;
@@ -302,7 +409,10 @@ pub fn command(
         return 1;
     };
     const bound_port = listener.socket.address.getPort();
-    const url_line = try arena.print("http://127.0.0.1:{d}/?token={s}\n", .{ bound_port, token });
+    const url = if (docs_page) |page|
+        try arena.print("http://127.0.0.1:{d}{s}", .{ bound_port, page })
+    else
+        try arena.print("http://127.0.0.1:{d}/?token={s}", .{ bound_port, token });
 
     installSignals();
 
@@ -319,6 +429,7 @@ pub fn command(
         .runtime_parent = runtime_parent,
         .sessions_root = sessions_root,
         .assets_dir = opts.assets_dir,
+        .docs_dir = docs_dir,
     });
 
     for (kept_cores) |kept| {
@@ -345,7 +456,9 @@ pub fn command(
         }
     }
 
-    writeStdout(io, url_line);
+    writeStdout(io, try arena.print("{s}\n", .{url}));
+    var opener = if (docs_page != null) io.concurrent(openDocs, .{ io, env, url }) catch null else null;
+    defer if (opener) |*task| task.cancel(io);
 
     const result = app.run();
     if (result == .reload) {
@@ -501,6 +614,8 @@ pub const AppConfig = struct {
     runtime_parent: []const u8,
     sessions_root: ?[]const u8,
     assets_dir: ?[]const u8,
+    /// The installed docs, served under `/doc/`. Null serves none.
+    docs_dir: ?[]const u8 = null,
 };
 
 pub const RunOutcome = enum { stop, reload };
@@ -515,6 +630,7 @@ pub const App = struct {
     host_ip: []const u8,
     host_local: []const u8,
     assets_dir: ?[]const u8,
+    docs_dir: ?[]const u8,
     cores: Cores,
     bridge: Bridge,
     connections: Io.Group = .init,
@@ -543,6 +659,7 @@ pub const App = struct {
             .host_ip = try arena.print("127.0.0.1:{d}", .{cfg.port}),
             .host_local = try arena.print("localhost:{d}", .{cfg.port}),
             .assets_dir = cfg.assets_dir,
+            .docs_dir = cfg.docs_dir,
             .cores = undefined,
             .bridge = undefined,
         };
@@ -778,6 +895,12 @@ pub const App = struct {
                 return respondText(req, .internal_server_error, "failed to search sessions\n");
             };
             return respondJson(req, .ok, body);
+        }
+        if (std.mem.startsWith(u8, path, "/doc/")) {
+            const dir = self.docs_dir orelse return respondText(req, .not_found, "not found\n");
+            const asset = serveDiskAsset(arena, self.io, dir, path["/doc".len..]) orelse
+                return respondText(req, .not_found, "not found\n");
+            return respondBytes(req, .ok, asset.content, asset.content_type);
         }
         if (self.assets_dir) |dir| {
             if (serveDiskAsset(arena, self.io, dir, path)) |asset| {
@@ -1443,18 +1566,18 @@ fn reportErr(comptime fmt: []const u8, io: Io, args: anytype) void {
     err_out.interface.flush() catch {};
 }
 
-fn reportParseError(io: Io, err: ParseError, bad_arg: []const u8) void {
+fn reportParseError(io: Io, name: []const u8, err: ParseError, bad_arg: []const u8) void {
     switch (err) {
-        error.MissingValue => reportErr("jig web: option requires a value\n", io, .{}),
-        error.InvalidPort => reportErr("jig web: invalid port: {s}\n", io, .{bad_arg}),
-        error.UnknownFlag => reportErr("jig web: unknown option: {s}\n", io, .{bad_arg}),
+        error.MissingValue => reportErr("jig {s}: option requires a value\n", io, .{name}),
+        error.InvalidPort => reportErr("jig {s}: invalid port: {s}\n", io, .{ name, bad_arg }),
+        error.UnknownFlag => reportErr("jig {s}: unknown option: {s}\n", io, .{ name, bad_arg }),
         error.InvalidAttachTarget => {
-            reportErr("jig web: --attach requires a session ID or unix://PATH: {s}\n", io, .{bad_arg});
+            reportErr("jig {s}: --attach requires a session ID or unix://PATH: {s}\n", io, .{ name, bad_arg });
         },
         error.CoreArgsWithAttach => {
-            reportErr("jig web: core arguments cannot be used with --attach\n", io, .{});
+            reportErr("jig {s}: core arguments cannot be used with --attach\n", io, .{name});
         },
-        error.OutOfMemory => reportErr("jig web: out of memory\n", io, .{}),
+        error.OutOfMemory => reportErr("jig {s}: out of memory\n", io, .{name}),
     }
 }
 
@@ -1903,6 +2026,87 @@ test "web: built jig web serves default mode, auth checks, SSE, and in-place rel
         }
     }
     try testing.expect(found_moved);
+}
+
+test "web: parseDocsArgs joins the topic words and reads the port" {
+    var bad_arg: []const u8 = "";
+    const plain = try parseDocsArgs(testing.allocator, &.{ "key", "syntax" }, &bad_arg);
+    defer testing.allocator.free(plain.topic);
+    try testing.expectEqualStrings("key syntax", plain.topic);
+    try testing.expectEqual(@as(u16, 0), plain.port);
+
+    const pinned = try parseDocsArgs(testing.allocator, &.{ "sandbox", "--port", "9000" }, &bad_arg);
+    defer testing.allocator.free(pinned.topic);
+    try testing.expectEqualStrings("sandbox", pinned.topic);
+    try testing.expectEqual(@as(u16, 9000), pinned.port);
+
+    try testing.expectError(error.UnknownFlag, parseDocsArgs(testing.allocator, &.{"--bogus"}, &bad_arg));
+    try testing.expectEqualStrings("--bogus", bad_arg);
+}
+
+test "web: built jig docs opens the docs page for a topic and serves the installed docs" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const exe = try helpers.builtJig(arena, testing.io);
+    var tmp = try helpers.TempDir.init(testing.io);
+    defer tmp.cleanup();
+    var env = try tmp.env(arena);
+    const opened = try Io.Dir.path.join(arena, &.{ tmp.path(), "opened" });
+    const browser_script = try Io.Dir.path.join(arena, &.{ tmp.path(), "browser" });
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = browser_script,
+        .data = try arena.print("#!/bin/sh\nprintf '%s' \"$1\" > '{s}'\n", .{opened}),
+        .flags = .{ .permissions = .fromMode(0o755) },
+    });
+    try env.put("BROWSER", browser_script);
+
+    var proc = try std.process.spawn(io, .{
+        .argv = &.{ exe, "docs", "key", "syntax" },
+        .environ_map = &env,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    defer proc.kill(io);
+
+    if (web_ui.files.len == 0) {
+        const term = try proc.wait(io);
+        try testing.expectEqual(@as(u8, 1), term.exited);
+        return;
+    }
+
+    var line_buf: [512]u8 = undefined;
+    var reader = proc.stdout.?.readerStreaming(io, &line_buf);
+    var line: Io.Writer.Allocating = .init(arena);
+    _ = try reader.interface.streamDelimiterLimit(&line.writer, '\n', .limited(512));
+    const url = std.mem.trim(u8, line.written(), "\r\n");
+    const prefix = "http://127.0.0.1:";
+    try testing.expectStringStartsWith(url, prefix);
+    const slash = std.mem.findScalar(u8, url[prefix.len..], '/').?;
+    const port = try std.fmt.parseInt(u16, url[prefix.len..][0..slash], 10);
+    try testing.expectEqualStrings("/docs.html?q=key%20syntax", url[prefix.len + slash ..]);
+
+    const host = try arena.print("127.0.0.1:{d}", .{port});
+    const page = try rawHttp(arena, io, port, "GET", "/docs.html", host, "");
+    try testing.expectEqual(@as(u16, 200), page.status);
+    const index = try rawHttp(arena, io, port, "GET", "/doc/index.md", host, "");
+    try testing.expectEqual(@as(u16, 200), index.status);
+    try testing.expectStringStartsWith(index.body, "# Jig documentation");
+
+    const deadline = Io.Timestamp.now(io, .awake).addDuration(.fromSeconds(10));
+    while (true) {
+        if (Io.Dir.cwd().readFileAlloc(io, opened, arena, .limited(512))) |text| {
+            if (text.len > 0) {
+                try testing.expectEqualStrings(url, text);
+                break;
+            }
+        } else |_| {}
+        if (Io.Timestamp.now(io, .awake).durationTo(deadline).nanoseconds <= 0) return error.Timeout;
+        try io.sleep(.fromMilliseconds(20), .awake);
+    }
 }
 
 test "web: --attach connects by session ID and exits when core stops" {
@@ -2774,6 +2978,69 @@ test "web: GET /search requires token and returns matching session snippets" {
     try testing.expectEqual(@as(usize, 1), matches.value.len);
     try testing.expectEqualStrings(sid, matches.value[0].id);
     try testing.expect(session_dirs.findIgnoreCase(matches.value[0].snippet, "zebra") != null);
+}
+
+test "web: GET /doc serves the installed docs without a token and nothing outside them" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = try helpers.TempDir.init(testing.io);
+    defer tmp.cleanup();
+    const docs = try Io.Dir.path.join(arena, &.{ tmp.path(), "doc" });
+    try Io.Dir.cwd().createDirPath(io, try Io.Dir.path.join(arena, &.{ docs, "examples" }));
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try Io.Dir.path.join(arena, &.{ docs, "index.md" }),
+        .data = "# Docs\n",
+    });
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try Io.Dir.path.join(arena, &.{ docs, "examples", "a.lua" }),
+        .data = "return 1\n",
+    });
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "secret" }),
+        .data = "x",
+    });
+
+    const addr: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
+    const listener = try addr.listen(io, .{ .reuse_address = true });
+    const port = listener.socket.address.getPort();
+    var env = try tmp.env(arena);
+
+    var app: App = undefined;
+    try app.init(testing.allocator, arena, io, &env, .{
+        .listener = listener,
+        .port = port,
+        .token = "tok123",
+        .jig_exe = "/nonexistent",
+        .core_args = &.{},
+        .runtime_parent = tmp.path(),
+        .sessions_root = null,
+        .assets_dir = null,
+        .docs_dir = docs,
+    });
+    app.bridge.disconnect_grace_ms = 0;
+
+    var run_task = try io.concurrent(App.run, .{&app});
+    defer _ = app.close();
+    defer {
+        app.requestReload();
+        _ = run_task.await(io);
+    }
+
+    const host = try arena.print("127.0.0.1:{d}", .{port});
+    const index = try rawHttp(arena, io, port, "GET", "/doc/index.md", host, "");
+    try testing.expectEqual(@as(u16, 200), index.status);
+    try testing.expectEqualStrings("# Docs\n", index.body);
+    const example = try rawHttp(arena, io, port, "GET", "/doc/examples/a.lua", host, "");
+    try testing.expectEqualStrings("return 1\n", example.body);
+    const outside = try rawHttp(arena, io, port, "GET", "/doc/../secret", host, "");
+    try testing.expectEqual(@as(u16, 404), outside.status);
+    const encoded = try rawHttp(arena, io, port, "GET", "/doc/%2e%2e/secret", host, "");
+    try testing.expectEqual(@as(u16, 404), encoded.status);
+    const bad_host = try rawHttp(arena, io, port, "GET", "/doc/index.md", "attacker.example", "");
+    try testing.expectEqual(@as(u16, 403), bad_host.status);
 }
 
 test "web: connectEventsClient returns Unavailable while stopping without opening a session" {

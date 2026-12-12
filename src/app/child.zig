@@ -2366,7 +2366,7 @@ test "built jig leaves sandbox off by default and includes jig.prompt sections" 
     try testing.expectEqualStrings("none", told.?);
 }
 
-test "built jig exposes installed docs in prompt, jig.paths.docs and jig docs" {
+test "built jig exposes installed docs in prompt and jig.paths.docs" {
     var tc: TestCore = undefined;
     try tc.init(testing.io);
     defer tc.deinit();
@@ -2376,17 +2376,17 @@ test "built jig exposes installed docs in prompt, jig.paths.docs and jig docs" {
     const docs = try Io.Dir.path.join(arena, &.{ prefix, "share", "jig", "doc" });
     const root = try Io.Dir.cwd().realPathFileAlloc(io, docs, arena);
 
-    try tc.writeInit(
-        \\jig.agents.default = { model = "fake" }
+    try tc.writeInit(try arena.print(
+        \\jig.agents.default = {{ model = "fake" }}
         \\jig.on("turn_start", function(_, event)
         \\  local section = jig.paths.docs .. ": start with index.md"
-        \\  local has_docs = event.prompt.jig.docs[1]:find(section, 1, true) ~= nil
+        \\  local has_docs = jig.paths.docs == "{s}" and event.prompt.jig.docs[1]:find(section, 1, true) ~= nil
         \\  local web_example = jig.fs.path.join(jig.paths.docs, "examples", "web", "init.lua")
         \\  local has_web = jig.fs.stat(web_example) ~= nil
         \\  local has_sock = jig.paths.socket ~= nil and jig.paths.socket:sub(-5) == "/sock"
         \\  jig.notify((has_docs and has_web and has_sock) and "docs" or "no docs")
         \\end)
-    );
+    , .{root}));
     try tc.start(&.{ "serve", "--stdio", "--no-session" });
     try tc.attachAndRun("ping");
     tc.messages.collect();
@@ -2398,19 +2398,6 @@ test "built jig exposes installed docs in prompt, jig.paths.docs and jig docs" {
         else => {},
     };
     try testing.expectEqualStrings("docs", told.?);
-
-    const run = try std.process.run(
-        arena,
-        io,
-        .{ .cwd = .{ .dir = tc.tmp.dir }, .environ_map = &tc.environ, .argv = &.{ tc.exe, "docs" } },
-    );
-    try testing.expectEqualStrings(try arena.print("{s}\n", .{root}), run.stdout);
-    const found = try std.process.run(
-        arena,
-        io,
-        .{ .cwd = .{ .dir = tc.tmp.dir }, .environ_map = &tc.environ, .argv = &.{ tc.exe, "docs", "jig docs" } },
-    );
-    try testing.expect(std.mem.find(u8, found.stdout, "index.md:") != null);
 }
 
 test "built jig includes context files and skills in prompt and warns on duplicate skill" {

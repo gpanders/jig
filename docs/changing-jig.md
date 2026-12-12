@@ -15,7 +15,7 @@ Use this procedure to change a Jig configuration from a running session. It appl
 | Extension data | `jig.paths.data` (default: `~/.local/share/jig`) |
 | Core Unix socket | `jig.paths.socket` (set once the core is listening) |
 
-Run `jig docs <text>` to search the installed documentation for an option or function.
+Run `jig docs <topic>` to search the installed documentation for an option or function in a web browser.
 
 ## Procedure
 

@@ -15,16 +15,18 @@ This documentation explains how to install, use, configure, and extend Jig. Star
 | [Sandbox](sandbox.md) | File access rules, environment filtering, network limits, and per-command policies. |
 | [Changing Jig with Jig](changing-jig.md) | Editing and verifying a configuration from a running session. |
 
-## Search documentation
+## Read the docs in a browser
 
-Run `jig docs` from a shell to locate or search the installed documentation:
+Run `jig docs` to open the installed documentation in your web browser:
 
 ```sh
 jig docs
-jig docs jig.action
+jig docs key syntax
 ```
 
-Without arguments, `jig docs` prints the documentation directory. With one or more arguments, it joins them with spaces and prints matching Markdown lines as `path:line: text`. Search ignores case.
+With a topic, `jig docs` opens the search results for the topic. When a section heading matches the topic exactly, it opens that section. The page searches every word of the query in headings and text, and ignores case. Press Enter to open the first result.
+
+`jig docs` serves the pages from `127.0.0.1` on a free port and prints the address. It runs until you stop it with Ctrl-C. Use `--port PORT` to choose the port. Set `BROWSER` to the program that opens the address. A Jig built without the bundled web UI prints the documentation directory and exits with status 1.
 
 ## Type declarations and examples
 

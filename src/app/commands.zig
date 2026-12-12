@@ -6,7 +6,6 @@ const extension = @import("../lua/extension.zig");
 const mcp = @import("../tools/mcp.zig");
 const oauth = @import("../net/oauth.zig");
 const http_client = @import("../net/http.zig");
-const docs = @import("../prompt/docs.zig");
 const termios = @import("../base/termios.zig");
 
 pub fn authCommand(
@@ -218,18 +217,6 @@ fn mcpAuthCommand(
     });
 
     return 0;
-}
-
-pub fn docsCommand(arena: std.mem.Allocator, io: std.Io, args: []const []const u8) !u8 {
-    var out_buffer: [4096]u8 = undefined;
-    var out = std.Io.File.stdout().writerStreaming(io, &out_buffer);
-    defer out.interface.flush() catch {};
-    var err_buffer: [256]u8 = undefined;
-    var err = std.Io.File.stderr().writerStreaming(io, &err_buffer);
-    defer err.interface.flush() catch {};
-    var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
-    return docs.command(arena, io, try docs.dir(arena, io, exe), args, &out.interface, &err.interface);
 }
 
 const Terminal = struct {

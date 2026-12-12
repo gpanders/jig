@@ -35,7 +35,7 @@ To build Jig without the bundled UI, add `-Dweb-ui=false` to `zig build`. This b
 
 ## HTTP API
 
-`jig web` accepts only requests with a `Host` of `127.0.0.1:PORT` or `localhost:PORT`. All API requests need the `token` query parameter. Files of the UI do not need it. These checks stop other web pages from sending prompts to an agent.
+`jig web` accepts only requests with a `Host` of `127.0.0.1:PORT` or `localhost:PORT`. All API requests need the `token` query parameter. Files of the UI and of the docs do not need it. These checks stop other web pages from sending prompts to an agent.
 
 | Request | Does |
 | --- | --- |
@@ -47,6 +47,7 @@ To build Jig without the bundled UI, add `-Dweb-ui=false` to `zig build`. This b
 | `DELETE /sessions` | Permanently removes a saved, inactive session. |
 | `GET /search` | Searches saved session transcripts by text. |
 | `GET /status` | Gets the state of each live core. |
+| `GET /doc/PATH` | Gets a file of the installed docs, such as `/doc/index.md`. |
 | `GET /dirs` | Lists local subdirectories matching a path prefix. |
 | `POST /reload` | Restarts `jig web` in place with the same port and token. |
 
