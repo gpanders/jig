@@ -8,9 +8,9 @@ export function docsGroups(current: string): Group[] {
   return [
     {
       items: [
-        { href: resolve("/"), title: "Overview", current: current === "", headings: docs.intro.headings },
+        { href: resolve("/docs"), title: "Overview", current: current === "", headings: docs.intro.headings },
         ...docs.pages.map((page) => ({
-          href: resolve("/[slug]", { slug: page.slug }),
+          href: resolve("/docs/[slug]", { slug: page.slug }),
           title: page.title,
           current: page.slug === current,
           headings: page.headings,
@@ -25,9 +25,9 @@ export function guideGroups(current: string): Group[] {
   return [
     {
       items: [
-        { href: resolve("/architecture"), title: "Introduction", current: current === "" },
+        { href: resolve("/docs/architecture"), title: "Introduction", current: current === "" },
         ...pages.sections.map((section) => ({
-          href: resolve("/architecture/[slug]", { slug: section.slug }),
+          href: resolve("/docs/architecture/[slug]", { slug: section.slug }),
           title: section.title,
           current: section.slug === current,
           headings: section.headings,
@@ -37,9 +37,9 @@ export function guideGroups(current: string): Group[] {
     {
       label: "Explorers",
       items: [
-        { href: resolve("/map"), title: "Module map" },
-        { href: resolve("/machine"), title: "State machine" },
-        { href: resolve("/protocol"), title: "Protocol" },
+        { href: resolve("/docs/map"), title: "Module map" },
+        { href: resolve("/docs/machine"), title: "State machine" },
+        { href: resolve("/docs/protocol"), title: "Protocol" },
       ],
     },
   ];

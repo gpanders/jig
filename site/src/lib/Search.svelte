@@ -19,7 +19,7 @@
     if (status === "ready" || status === "loading") return;
     status = "loading";
     const pending = (index ??= (async () => {
-      const url = new URL(resolve("/search.json"), location.href);
+      const url = new URL(resolve("/docs/search.json"), location.href);
       const response = await fetch(url);
       if (!response.ok) throw new Error(`search index HTTP ${response.status}`);
       const loaded: SearchSection[] = await response.json();

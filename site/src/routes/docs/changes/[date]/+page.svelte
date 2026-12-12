@@ -10,7 +10,7 @@
 </svelte:head>
 
 <article class="prose">
-  <p><a href={resolve("/changes")}>All changes</a></p>
+  <p><a href={resolve("/docs/changes")}>All changes</a></p>
   <h1>Changes on {data.date}</h1>
 
   {@html data.summary}

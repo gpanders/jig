@@ -19,7 +19,7 @@
   const next = $derived(pages.sections[data.index + 1]);
   const parts = $derived(section.html.split(/<!-- figure ([a-z-]+) -->/));
   const map = moduleMap(facts);
-  const href = (slug: string) => resolve("/architecture/[slug]", { slug });
+  const href = (slug: string) => resolve("/docs/architecture/[slug]", { slug });
 </script>
 
 <svelte:head>
@@ -47,7 +47,7 @@
     {/each}
 
     <footer class="pager">
-      {#if previous}<a href={href(previous.slug)}>← {previous.title}</a>{:else}<a href={resolve("/architecture")}
+      {#if previous}<a href={href(previous.slug)}>← {previous.title}</a>{:else}<a href={resolve("/docs/architecture")}
           >← Introduction</a
         >{/if}
       {#if next}<a href={href(next.slug)}>{next.title} →</a>{/if}

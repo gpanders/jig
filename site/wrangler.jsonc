@@ -3,8 +3,7 @@
   "compatibility_date": "2026-12-01",
   "assets": { "binding": "ASSETS" },
   "routes": [
-    { "pattern": "jig.gpanders.com/docs", "zone_name": "gpanders.com" },
-    { "pattern": "jig.gpanders.com/docs/*", "zone_name": "gpanders.com" }
+    { "pattern": "jig.gpanders.com/*", "zone_name": "gpanders.com" }
   ],
   "workers_dev": false,
   "kv_namespaces": [{ "binding": "DIGESTS", "id": "1d875e3704a0415ba836d10eac707333" }],

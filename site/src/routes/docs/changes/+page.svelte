@@ -17,7 +17,7 @@
     <ul class="digests">
       {#each data.digests as digest (digest.date)}
         <li>
-          <a href={resolve("/changes/[date]", { date: digest.date })}>{digest.date}</a>
+          <a href={resolve("/docs/changes/[date]", { date: digest.date })}>{digest.date}</a>
           <span class="count">{digest.commits} {digest.commits === 1 ? "commit" : "commits"}</span>
           <span class="subject">{digest.subject}</span>
         </li>

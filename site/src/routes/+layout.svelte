@@ -5,14 +5,15 @@
   import { commit, repo } from "#lib/repo.ts";
 
   const links = [
-    { href: resolve("/"), label: "Docs", match: (id: string) => id === "/" || id === "/[slug]" },
+    { href: resolve("/docs"), label: "Docs", match: (id: string) => id === "/docs" || id === "/docs/[slug]" },
     {
-      href: resolve("/architecture"),
+      href: resolve("/docs/architecture"),
       label: "Architecture",
-      match: (id: string) => id.startsWith("/architecture") || ["/map", "/machine", "/protocol"].includes(id),
+      match: (id: string) =>
+        id.startsWith("/docs/architecture") || ["/docs/map", "/docs/machine", "/docs/protocol"].includes(id),
     },
-    { href: resolve("/benchmarks"), label: "Benchmarks", match: (id: string) => id === "/benchmarks" },
-    { href: resolve("/changes"), label: "Changes", match: (id: string) => id.startsWith("/changes") },
+    { href: resolve("/docs/benchmarks"), label: "Benchmarks", match: (id: string) => id === "/docs/benchmarks" },
+    { href: resolve("/docs/changes"), label: "Changes", match: (id: string) => id.startsWith("/docs/changes") },
   ];
 
   let { children } = $props();

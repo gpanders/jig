@@ -9,7 +9,7 @@
   const page = $derived(docs.pages[data.index]);
   const previous = $derived(data.index === 0 ? { slug: "", title: "Overview" } : docs.pages[data.index - 1]);
   const next = $derived(docs.pages[data.index + 1]);
-  const href = (slug: string) => (slug === "" ? resolve("/") : resolve("/[slug]", { slug }));
+  const href = (slug: string) => (slug === "" ? resolve("/docs") : resolve("/docs/[slug]", { slug }));
 </script>
 
 <svelte:head>

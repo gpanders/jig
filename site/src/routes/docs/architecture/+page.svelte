@@ -17,7 +17,7 @@
     <ol class="contents">
       {#each pages.sections as section (section.slug)}
         <li>
-          <a href={resolve("/architecture/[slug]", { slug: section.slug })}>{section.title.replace(/^\d+\.\s*/, "")}</a>
+          <a href={resolve("/docs/architecture/[slug]", { slug: section.slug })}>{section.title.replace(/^\d+\.\s*/, "")}</a>
         </li>
       {/each}
     </ol>

@@ -153,7 +153,7 @@ function machine(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [pages(), docs(), commits(), machine(), sveltekit({ adapter: adapter({ platformProxy: { remoteBindings: false } }), paths: { base } })],
+  plugins: [pages(), docs(), commits(), machine(), sveltekit({ adapter: adapter({ platformProxy: { remoteBindings: false } }) })],
   define: { __COMMIT__: JSON.stringify(commit) },
   resolve: {
     alias: [
