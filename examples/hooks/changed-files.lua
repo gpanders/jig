@@ -21,7 +21,7 @@ jig.on("tool_result", function(ctx, event)
   if not M.tools[event.call.name] then return end
   local path = event.call.args and event.call.args.path
   if type(path) ~= "string" then return end
-  local full = jig.fs.path.resolve(ctx.cwd, path)
+  local full = jig.fs.path.resolve(ctx.cwd, jig.fs.path.expand(path))
   local seen = files[ctx.agent.id] or {}
   files[ctx.agent.id] = seen
   seen[full] = version(full)

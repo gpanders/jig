@@ -2032,10 +2032,6 @@ pub fn runStep(self: *Session, batch: *Batch) void {
         };
     }
     if (batch.step != .change) return;
-    for (batch.results) |*outcome| switch (outcome.state) {
-        .ran => |result| outcome.state = .{ .done = result },
-        .unchecked, .allowed, .done, .out_of_memory => {},
-    };
     batch.answer(self.abortMessage());
 }
 
@@ -2231,7 +2227,7 @@ fn changeResult(
         .abort = ctx.call.abort,
     };
     const notice_sink: ?tools.Notify = if (ctx.runtime) |*rt| rt.asNotify() else null;
-    return .{ .ran = self.core.currentRegistry().changeResult(notice_sink, arena, made, result) };
+    return .{ .done = self.core.currentRegistry().changeResult(notice_sink, arena, made, result) };
 }
 
 /// The id of a call in the messages to clients. A child agent's call ids have

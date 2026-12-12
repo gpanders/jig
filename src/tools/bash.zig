@@ -1545,10 +1545,11 @@ fn running(io: std.Io, pid: std.posix.pid_t) bool {
 test "a timeout or an interrupt stops the command, its children and a held output" {
     const commands = [_][]const u8{
         "touch started; sleep 30",
-        "touch started; exec >&- 2>&-; sleep 30",
+        "exec >&- 2>&-; touch started; sleep 30",
         "touch started; yes",
         "sleep 30 & echo $! > child.pid; touch started; wait",
-        "touch started; perl -e 'setpgrp(0, 0); open(F, \">holder.pid\"); print F $$; close F; sleep 30' & wait",
+        "perl -e 'setpgrp(0, 0); open(F, \">holder.pid\"); print F $$; close F; " ++
+            "open(S, \">started\"); close S; sleep 30' & wait",
     };
     var runs: [2 * commands.len]Stopped = undefined;
     var ready: usize = 0;
