@@ -6,6 +6,7 @@ const extension = @import("../lua/extension.zig");
 const mcp = @import("../tools/mcp.zig");
 const oauth = @import("../net/oauth.zig");
 const http_client = @import("../net/http.zig");
+const browser = @import("../base/browser.zig");
 const termios = @import("../base/termios.zig");
 
 pub fn authCommand(
@@ -186,6 +187,10 @@ fn mcpAuthCommand(
     );
 
     try out.flush();
+    var opener = io.concurrent(browser.open, .{ io, env, flow.authorization_url }) catch null;
+    defer if (opener) |*task| task.cancel(io) catch |err| switch (err) {
+        error.OpenFailed => {},
+    };
 
     const now_ms: i64 = @intCast(std.Io.Clock.real.now(io).toMilliseconds());
 
