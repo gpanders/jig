@@ -1,7 +1,6 @@
 [tools]
 zig = "0.17"
 "github:baskingspot/bs" = "latest"
-"github:rockorager/ziglint" = "latest"
 zls = "0.17"
 node = "26"
 pnpm = "12"
@@ -32,7 +31,7 @@ run = "zig build test -Dtsan --test-timeout 120s"
 
 [tasks.lint]
 depends = ["web-deps", "site-deps"]
-run = ["ziglint", "bs build lint", "pnpm --dir src/web run check", "pnpm --dir site run check"]
+run = ["bs build lint", "pnpm --dir src/web run check", "pnpm --dir site run check"]
 
 [tasks.web-deps]
 dir = "src/web"

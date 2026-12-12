@@ -346,5 +346,5 @@ test "the image script writes a PNG and reads it" {
     const Args = struct { path: []const u8 };
     const parsed = try std.json.parseFromSlice(Args, testing.allocator, recorder.calls.items[0].args_json, .{});
     defer parsed.deinit();
-    try testing.expect(std.mem.endsWith(u8, parsed.value.path, "/fake.png"));
+    try testing.expectStringEndsWith(parsed.value.path, "/fake.png");
 }

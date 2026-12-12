@@ -1306,7 +1306,7 @@ test "syntax option parses grammar directories" {
     try testing.expectEqualStrings("/opt/grammars", parsed.syntax.grammars[0]);
     try testing.expectEqualStrings("~/grammars", parsed.syntax.grammars[1]);
 
-    const look = Look.of(parsed);
+    const look: Look = .of(parsed);
     const kw = look.theme.syntaxStyle(.keyword);
     try testing.expectEqual(vaxis.Color{ .rgb = .{ 0xff, 0x88, 0x00 } }, kw.fg);
     try testing.expect(kw.bold);
@@ -1324,7 +1324,7 @@ test "theme option parses grouped roles, syntax, markdown, and ui with shorthand
     const arena = arena_state.allocator();
 
     // Default empty theme resolves to the exact 16-color terminal default.
-    const default_look = Look.of(.{});
+    const default_look: Look = .of(.{});
     try testing.expect(default_look.theme.eql(themes.default));
 
     // Role-only theme cascades roles to omitted markdown/ui slots without leaking ANSI defaults.
@@ -1393,7 +1393,7 @@ test "theme option parses grouped roles, syntax, markdown, and ui with shorthand
             "\"selected\":{\"fg\":\"#eceff4\",\"bg\":\"#434c5e\"},\"match\":{\"fg\":\"#88c0d0\",\"bold\":true}}}}",
         &problem,
     );
-    const full_look = Look.of(full);
+    const full_look: Look = .of(full);
     try testing.expectEqual(vaxis.Color{ .rgb = .{ 0xe5, 0xe9, 0xf0 } }, full_look.theme.tool_running_name.fg);
     try testing.expect(!full_look.theme.tool_running_name.bold);
     try testing.expectEqual(nord4, full_look.theme.tool_failed_name.fg);
@@ -1433,7 +1433,7 @@ test "theme ui.agent_marks parses custom palettes, rotates, and enforces limit" 
         "{\"theme\":{\"ui\":{\"agent_marks\":[\"#112233\",{\"fg\":\"#445566\",\"bold\":true},6]}}}",
         &problem,
     );
-    const look = Look.of(custom);
+    const look: Look = .of(custom);
     try testing.expectEqual(@as(u8, 3), look.theme.agent_marks.len);
     const c0: vaxis.Color = .{ .rgb = .{ 0x11, 0x22, 0x33 } };
     const c1: vaxis.Color = .{ .rgb = .{ 0x44, 0x55, 0x66 } };
@@ -1446,7 +1446,7 @@ test "theme ui.agent_marks parses custom palettes, rotates, and enforces limit" 
     try testing.expectEqual(c1, look.theme.agent_marks.forAgent(4, look.user.style).fg);
 
     const empty = try read(arena, "{\"theme\":{\"ui\":{\"agent_marks\":[]}}}", &problem);
-    const empty_look = Look.of(empty);
+    const empty_look: Look = .of(empty);
     try testing.expectEqual(@as(u8, 0), empty_look.theme.agent_marks.len);
     const fallback_mark = empty_look.theme.agent_marks.forAgent(2, empty_look.user.style);
     try testing.expectEqual(empty_look.user.style.fg, fallback_mark.fg);

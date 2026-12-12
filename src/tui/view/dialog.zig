@@ -1759,10 +1759,6 @@ const Drawer = struct {
         }
     }
 
-    fn list(self: *Drawer, width: u16, height: u16) Allocator.Error!vxfw.Surface {
-        return self.listAt(width, height, 0, 0);
-    }
-
     fn listAt(
         self: *Drawer,
         width: u16,
@@ -2395,8 +2391,8 @@ test "modal picker uses top-anchored Option A layout, multi-token filter, right-
     try testing.expect(std.mem.find(u8, search_row, "1 / 4") != null);
 
     const divider_row = try surfaceRowText(ctx.arena, flat, 2);
-    try testing.expect(std.mem.startsWith(u8, divider_row, "\u{251c}"));
-    try testing.expect(std.mem.endsWith(u8, divider_row, "\u{2524}"));
+    try testing.expectStringStartsWith(divider_row, "\u{251c}");
+    try testing.expectStringEndsWith(divider_row, "\u{2524}");
 
     const opt_row = try surfaceRowText(ctx.arena, flat, 3);
     try testing.expect(std.mem.find(u8, opt_row, "Switch model") != null);

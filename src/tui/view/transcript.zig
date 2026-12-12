@@ -1462,7 +1462,7 @@ test "rowEndCol finds the exclusive end column of non-blank cells across child s
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var owned = transcripts.Transcript.init(testing.allocator);
+    var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
     try owned.appendTool(.{
         .id = try testing.allocator.dupe(u8, "call"),
@@ -1483,7 +1483,7 @@ test "items after the first start with a blank separator row" {
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var transcript = transcripts.Transcript.init(testing.allocator);
+    var transcript: transcripts.Transcript = .init(testing.allocator);
     defer transcript.deinit();
     try transcript.items.append(
         testing.allocator,
@@ -1513,7 +1513,7 @@ test "a prompt draws its pictures below its text" {
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var owned = transcripts.Transcript.init(testing.allocator);
+    var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
     const shown = try testing.allocator.alloc(ui_content.Image, 1);
     shown[0] = .{
@@ -1536,7 +1536,7 @@ test "user prompt replaces image markers inline with rendered PNG pictures" {
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var owned = transcripts.Transcript.init(testing.allocator);
+    var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
     const shown = try testing.allocator.alloc(ui_content.Image, 1);
     shown[0] = .{
@@ -1563,7 +1563,7 @@ test "user prompt preserves blank lines around replaced image markers" {
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var owned = transcripts.Transcript.init(testing.allocator);
+    var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
     const shown = try testing.allocator.alloc(ui_content.Image, 1);
     shown[0] = .{
@@ -1593,7 +1593,7 @@ test "user prompt keeps undecoded non-PNG image marker while replacing PNG marke
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var owned = transcripts.Transcript.init(testing.allocator);
+    var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
     const shown = try testing.allocator.alloc(ui_content.Image, 2);
     shown[0] = .{
@@ -1624,7 +1624,7 @@ test "prompts draw a vertical bar on every line while replies have no visible gu
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var owned = transcripts.Transcript.init(testing.allocator);
+    var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
     try owned.items.append(
         testing.allocator,
@@ -1683,7 +1683,7 @@ test "agent_marks styles agent-sent gutter and sender header by sender number" {
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var owned = transcripts.Transcript.init(testing.allocator);
+    var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
     const senders = [_][]const u8{ "", "s", "s/1", "s/2", "s/3" };
     for (senders) |from| {
@@ -1729,7 +1729,7 @@ test "tool calls in a row have no blank row between them" {
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var transcript = transcripts.Transcript.init(testing.allocator);
+    var transcript: transcripts.Transcript = .init(testing.allocator);
     defer transcript.deinit();
     try transcript.items.append(
         testing.allocator,
@@ -1809,7 +1809,7 @@ test "closed groups count non-failed calls in order while failed calls show on s
     vxfw.DrawContext.init(.wcwidth);
     const gpa = testing.allocator;
 
-    var transcript = transcripts.Transcript.init(gpa);
+    var transcript: transcripts.Transcript = .init(gpa);
     defer transcript.deinit();
     try namedCall(gpa, &transcript, "1", "read", .ok);
     try namedCall(gpa, &transcript, "2", "edit", .ok);
@@ -1827,7 +1827,7 @@ test "closed groups count non-failed calls in order while failed calls show on s
     const tail_group = try surfaceOf(arena, &transcript, 5);
     try testing.expectEqualStrings("  \u{2713} read \u{d7}2 \u{25b8}", try rowOf(arena, tail_group, 0));
 
-    var done = transcripts.Transcript.init(gpa);
+    var done: transcripts.Transcript = .init(gpa);
     defer done.deinit();
     try namedCall(gpa, &done, "1", "read", .ok);
     try namedCall(gpa, &done, "2", "read", .ok);
@@ -1860,7 +1860,7 @@ test "a running call stays standalone outside a completed group and folds in onc
     vxfw.DrawContext.init(.wcwidth);
     const gpa = testing.allocator;
 
-    var transcript = transcripts.Transcript.init(gpa);
+    var transcript: transcripts.Transcript = .init(gpa);
     defer transcript.deinit();
     try namedCall(gpa, &transcript, "1", "read", .ok);
     try namedCall(gpa, &transcript, "2", "read", .ok);
@@ -1886,7 +1886,7 @@ test "an open group shows each call's row, and an open call shows its body" {
     vxfw.DrawContext.init(.wcwidth);
     const gpa = testing.allocator;
 
-    var transcript = transcripts.Transcript.init(gpa);
+    var transcript: transcripts.Transcript = .init(gpa);
     defer transcript.deinit();
     try namedCall(gpa, &transcript, "1", "read", .ok);
     try namedCall(gpa, &transcript, "2", "bash", .ok);
@@ -1895,7 +1895,7 @@ test "an open group shows each call's row, and an open call shows its body" {
     try testing.expectEqualSlices(u16, &.{ 2, 1 }, try heightsOf(arena, &transcript));
     const head = try surfaceOf(arena, &transcript, 0);
     try testing.expectEqualStrings("  \u{2713} read, bash \u{25be}", try rowOf(arena, head, 0));
-    try testing.expect(std.mem.startsWith(u8, try rowOf(arena, head, 1), "    \u{2713} read  1"));
+    try testing.expectStringStartsWith(try rowOf(arena, head, 1), "    \u{2713} read  1");
 
     transcript.toggleItem(1);
     try testing.expect((try heightsOf(arena, &transcript))[1] > 1);
@@ -1947,7 +1947,7 @@ test "a prompt long after the item above it has a centered rule padded by blank 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
-    var transcript = transcripts.Transcript.init(testing.allocator);
+    var transcript: transcripts.Transcript = .init(testing.allocator);
     defer transcript.deinit();
     try pause(testing.allocator, &transcript, 20 * std.time.ms_per_min);
 
@@ -1977,7 +1977,7 @@ test "a prompt soon after the latest time above it has no rule" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
-    var transcript = transcripts.Transcript.init(testing.allocator);
+    var transcript: transcripts.Transcript = .init(testing.allocator);
     defer transcript.deinit();
     try pause(testing.allocator, &transcript, 5 * std.time.ms_per_min);
     try testing.expectEqualStrings("", try ruleOf(arena, &transcript, 1, 15 * std.time.ms_per_min));
@@ -1996,7 +1996,7 @@ test "a rule after a day changed shows the date" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
-    var transcript = transcripts.Transcript.init(testing.allocator);
+    var transcript: transcripts.Transcript = .init(testing.allocator);
     defer transcript.deinit();
     try pause(testing.allocator, &transcript, 10 * std.time.ms_per_hour + 30 * std.time.ms_per_min);
 
@@ -2024,7 +2024,7 @@ test "with timestamps, the first row of a prompt, a reply, a call and a group sh
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
-    var transcript = transcripts.Transcript.init(testing.allocator);
+    var transcript: transcripts.Transcript = .init(testing.allocator);
     defer transcript.deinit();
     const gpa = testing.allocator;
     try transcript.items.append(gpa, .{ .user = .{ .prompt = .{ .text = try gpa.dupe(u8, "go"), .time = two_pm } } });
@@ -2042,15 +2042,15 @@ test "with timestamps, the first row of a prompt, a reply, a call and a group sh
     transcript.items.items[5].tool.started_ms = two_pm + 5 * std.time.ms_per_min;
 
     const prompt = try stampedOf(arena, &transcript, 0);
-    try testing.expect(std.mem.startsWith(u8, try rowOf(arena, prompt, 0), "\u{2503} go"));
-    try testing.expect(std.mem.endsWith(u8, try rowOf(arena, prompt, 0), " 14:00"));
+    try testing.expectStringStartsWith(try rowOf(arena, prompt, 0), "\u{2503} go");
+    try testing.expectStringEndsWith(try rowOf(arena, prompt, 0), " 14:00");
     try testing.expectEqual(default_theme.role(.muted), cellAt(prompt, 29, 0).?.style);
-    try testing.expect(std.mem.endsWith(u8, try rowOf(arena, try stampedOf(arena, &transcript, 1), 1), " 14:01"));
-    try testing.expect(std.mem.endsWith(u8, try rowOf(arena, try stampedOf(arena, &transcript, 2), 1), " 14:02"));
+    try testing.expectStringEndsWith(try rowOf(arena, try stampedOf(arena, &transcript, 1), 1), " 14:01");
+    try testing.expectStringEndsWith(try rowOf(arena, try stampedOf(arena, &transcript, 2), 1), " 14:02");
     // The group's row shows the time of its first call.
     const group = try stampedOf(arena, &transcript, 4);
-    try testing.expect(std.mem.startsWith(u8, try rowOf(arena, group, 1), "  \u{2713} read, edit"));
-    try testing.expect(std.mem.endsWith(u8, try rowOf(arena, group, 1), " 14:04"));
+    try testing.expectStringStartsWith(try rowOf(arena, group, 1), "  \u{2713} read, edit");
+    try testing.expectStringEndsWith(try rowOf(arena, group, 1), " 14:04");
 }
 
 test "the text of an item with a timestamp wraps short of the time" {
@@ -2058,7 +2058,7 @@ test "the text of an item with a timestamp wraps short of the time" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
-    var transcript = transcripts.Transcript.init(testing.allocator);
+    var transcript: transcripts.Transcript = .init(testing.allocator);
     defer transcript.deinit();
     // 26 cells fill a row of 30 after the gutter, and not a row of 24.
     const text = "aaaaaaaaaaaaa bbbbbbbbbbbb";
@@ -2082,7 +2082,7 @@ test "a memoized item is laid out again only when it changes" {
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var owned = transcripts.Transcript.init(testing.allocator);
+    var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
     try owned.items.append(
         testing.allocator,
@@ -2122,7 +2122,7 @@ test "a memoized item is laid out again only when it changes" {
 }
 
 test "the estimate of an open call counts at most its limit, unless it shows all its rows" {
-    var owned = transcripts.Transcript.init(testing.allocator);
+    var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
     try owned.appendTool(.{
         .id = try testing.allocator.dupe(u8, "call"),
@@ -2146,7 +2146,7 @@ test "scrolling an open call lays out its row again and not its body" {
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var owned = transcripts.Transcript.init(testing.allocator);
+    var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
     try owned.appendTool(.{
         .id = try testing.allocator.dupe(u8, "call"),
@@ -2180,7 +2180,7 @@ test "a memoized parent call redraws when nested calls arrive and keeps its coun
     vxfw.DrawContext.init(.wcwidth);
 
     const gpa = testing.allocator;
-    var owned = transcripts.Transcript.init(gpa);
+    var owned: transcripts.Transcript = .init(gpa);
     defer owned.deinit();
     owned.setTools(.collapsed);
     try owned.appendTool(.{
@@ -2273,7 +2273,7 @@ test "growing reply memoizes finished blocks and relays only its tail" {
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var owned = transcripts.Transcript.init(testing.allocator);
+    var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
     const text = try testing.allocator.dupe(u8, "one\n\ntwo");
     try owned.items.append(testing.allocator, .{ .assistant = .{ .text = .fromOwnedSlice(text) } });
@@ -2310,7 +2310,7 @@ test "reply blocks memoize on second layout and persist while unchanged" {
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var owned = transcripts.Transcript.init(testing.allocator);
+    var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
     const text = try testing.allocator.dupe(u8, "one\n\ntwo\n\nthree");
     try owned.items.append(testing.allocator, .{ .assistant = .{ .text = .fromOwnedSlice(text) } });
@@ -2346,7 +2346,7 @@ test "running tool call relays once per second without extra work between" {
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var owned = transcripts.Transcript.init(testing.allocator);
+    var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
     try owned.appendTool(.{
         .id = try testing.allocator.dupe(u8, "call"),
@@ -2376,7 +2376,7 @@ test "running call updates animated mark without re-laying out its body" {
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var owned = transcripts.Transcript.init(testing.allocator);
+    var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
     try owned.appendTool(.{
         .id = try testing.allocator.dupe(u8, "call"),
@@ -2409,7 +2409,7 @@ test "an event is a row with its mark, its source and its text" {
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var owned = transcripts.Transcript.init(testing.allocator);
+    var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
     try owned.items.append(
         testing.allocator,
@@ -2442,7 +2442,7 @@ test "a multi-line event starts collapsed with a muted triangle and opens to sho
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var owned = transcripts.Transcript.init(testing.allocator);
+    var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
     owned.apply(.{ .event = .{
         .source = try testing.allocator.dupe(u8, "read"),
@@ -2480,7 +2480,7 @@ test "thinking takes no rows while hidden, one label row while collapsed, and it
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var owned = transcripts.Transcript.init(testing.allocator);
+    var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
     owned.apply(.{ .thinking_delta = try testing.allocator.dupe(u8, "first line\nsecond line") });
     var memo: Memo = .init(testing.allocator);
@@ -2515,7 +2515,7 @@ test "a hidden thinking block adds no rows and no separator" {
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var transcript = transcripts.Transcript.init(testing.allocator);
+    var transcript: transcripts.Transcript = .init(testing.allocator);
     defer transcript.deinit();
     transcript.apply(.{ .thinking_delta = try testing.allocator.dupe(u8, "hm") });
     transcript.apply(.{ .text_delta = try testing.allocator.dupe(u8, "one") });
@@ -2544,7 +2544,7 @@ test "a notice that only informs is dim" {
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var owned = transcripts.Transcript.init(testing.allocator);
+    var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
     try owned.items.append(testing.allocator, .{
         .notice = try protocol.Notice.initPlain(testing.allocator, .info, "kimi"),
@@ -2561,7 +2561,7 @@ test "a compaction item renders as a centered horizontal rule with elapsed time"
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var owned = transcripts.Transcript.init(testing.allocator);
+    var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
     try owned.items.append(testing.allocator, .{
         .compaction = .{
@@ -2601,7 +2601,7 @@ test "a notice wraps across lines and links URLs with OSC 8" {
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var owned = transcripts.Transcript.init(testing.allocator);
+    var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
     const url = "https://example.com/oauth/authorize?client_id=abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcall" ++
         "back";
@@ -2638,7 +2638,7 @@ test "a notice wraps across lines and links URLs with OSC 8" {
             try testing.expectEqualStrings(url, cell.link.uri);
             try testing.expectEqual(default_theme.link.fg, cell.style.fg);
             try testing.expectEqual(vaxis.Style.Underline.single, cell.style.ul_style);
-            try testing.expect(std.mem.startsWith(u8, cell.link.params, "id="));
+            try testing.expectStringStartsWith(cell.link.params, "id=");
             if (link_params) |prev| {
                 try testing.expectEqualStrings(prev, cell.link.params);
             } else {
@@ -2682,7 +2682,7 @@ test "a long reply and an expanded long tool result draw every line" {
     for (0..999) |_| try text.appendSlice(arena, "a  \n");
     try text.appendSlice(arena, "z");
 
-    var owned = transcripts.Transcript.init(testing.allocator);
+    var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
     try owned.items.append(
         testing.allocator,
@@ -2721,7 +2721,7 @@ test "a long line without newlines draws every character" {
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var owned = transcripts.Transcript.init(testing.allocator);
+    var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
     for ([_][]const u8{ "x", "€" }) |char| {
         var text: std.ArrayList(u8) = .empty;
@@ -2755,7 +2755,7 @@ test "display items draw open with pictures and collapse to one header row" {
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var owned = transcripts.Transcript.init(testing.allocator);
+    var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
 
     var img = try ui_content.imagePart(arena, tui_images.mime_png, tui_images.test_png, "Chart caption");
@@ -2883,7 +2883,7 @@ test "long lines that end in spaces stay whole" {
         try text.appendNTimes(arena, 'x', 297);
         try text.appendSlice(arena, "  \n");
     }
-    var owned = transcripts.Transcript.init(testing.allocator);
+    var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
     try owned.items.append(
         testing.allocator,
@@ -2903,7 +2903,7 @@ test "an item taller than the row limit is cut at the limit" {
 
     var text: std.ArrayList(u8) = .empty;
     for (0..70_000) |_| try text.appendSlice(arena, "a\n");
-    var owned = transcripts.Transcript.init(testing.allocator);
+    var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
     try owned.items.append(
         testing.allocator,
@@ -2926,7 +2926,7 @@ test "open event with a markdown body renders formatted inside a rounded box" {
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var owned = transcripts.Transcript.init(testing.allocator);
+    var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
     const parts = try ui_content.markdownBody(arena, "**bold** answer");
     owned.apply(.{ .event = .{
@@ -2965,7 +2965,7 @@ test "a call highlights its body the first time it shows open" {
 
     var languages = try syntax.Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
     defer languages.deinit();
-    var owned = transcripts.Transcript.init(testing.allocator);
+    var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
     owned.languages = &languages;
     const source = "local x = 1";

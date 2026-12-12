@@ -1604,12 +1604,12 @@ test "web: built jig web serves default mode, auth checks, SSE, and in-place rel
     const url = std.mem.trim(u8, line.written(), "\r\n");
 
     const prefix = "http://127.0.0.1:";
-    try testing.expect(std.mem.startsWith(u8, url, prefix));
+    try testing.expectStringStartsWith(url, prefix);
     const after_prefix = url[prefix.len..];
     const slash = std.mem.findScalar(u8, after_prefix, '/').?;
     const port = try std.fmt.parseInt(u16, after_prefix[0..slash], 10);
     const tok_prefix = "/?token=";
-    try testing.expect(std.mem.startsWith(u8, after_prefix[slash..], tok_prefix));
+    try testing.expectStringStartsWith(after_prefix[slash..], tok_prefix);
     const token = after_prefix[slash + tok_prefix.len ..];
 
     const host = try arena.print("127.0.0.1:{d}", .{port});
@@ -1965,7 +1965,7 @@ test "web: --attach connects by session ID and exits when core stops" {
 
     const url = std.mem.trim(u8, line.written(), "\r\n");
     const prefix = "http://127.0.0.1:";
-    try testing.expect(std.mem.startsWith(u8, url, prefix));
+    try testing.expectStringStartsWith(url, prefix);
     const after = url[prefix.len..];
     const slash = std.mem.findScalar(u8, after, '/').?;
     const port = try std.fmt.parseInt(u16, after[0..slash], 10);
@@ -2975,7 +2975,7 @@ test "web: App.run exits promptly when an HTTP keep-alive client stays connected
     var rbuf: [1024]u8 = undefined;
     var reader = keepalive.reader(io, &rbuf);
     const first_line = try reader.interface.takeDelimiterInclusive('\n');
-    try testing.expect(std.mem.startsWith(u8, first_line, "HTTP/1.1 200"));
+    try testing.expectStringStartsWith(first_line, "HTTP/1.1 200");
 
     app.requestStop();
     try stopped.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });

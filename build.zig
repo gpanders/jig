@@ -1,4 +1,5 @@
 const std = @import("std");
+const ziglint = @import("ziglint");
 const workaround = @import("src/base/workaround.zig");
 
 pub fn build(b: *std.Build) void {
@@ -219,8 +220,29 @@ pub fn build(b: *std.Build) void {
     const lint_exe = b.addExecutable(.{ .name = "lint", .root_module = lint_module });
     const run_lint = b.addRunArtifact(lint_exe);
     run_lint.setCwd(b.path("."));
-    run_lint.addArg("lint/config.zon");
-    b.step("lint", "Check the rules of jig's source layout").dependOn(&run_lint.step);
+    run_lint.addFileArg(b.path("lint/config.zon"));
+    run_lint.addFileInput(b.path("AGENTS.md"));
+    for ([_][]const u8{ "src", "docs", "examples", "site/content", "lint", "bench", "scripts" }) |dir| {
+        addFileInputs(b, run_lint, dir);
+    }
+    run_lint.expectExitCode(0);
+
+    const ziglint_dep = b.dependency("ziglint", .{ .optimize = .fast });
+    const run_ziglint = ziglint.addLint(b, ziglint_dep, &.{
+        b.path("build.zig"),
+        b.path("bench.zig"),
+        b.path("src"),
+        b.path("bench"),
+        b.path("lint"),
+        b.path("test"),
+    });
+    const ziglint_run: *std.Build.Step.Run = @fieldParentPtr("step", run_ziglint);
+    ziglint_run.addFileInput(b.path(".ziglint.zon"));
+
+    const lint_step = b.step("lint", "Run ziglint and check the rules of jig's source layout");
+    lint_step.dependOn(run_ziglint);
+    lint_step.dependOn(&run_lint.step);
+    b.getInstallStep().dependOn(lint_step);
     const lint_tests = b.addTest(.{ .root_module = lint_module, .filters = test_filters });
     test_step.dependOn(&b.addRunArtifact(lint_tests).step);
 
@@ -392,12 +414,16 @@ fn addFileInputs(b: *std.Build, run: *std.Build.Step.Run, dir: []const u8) void 
     ) catch return;
     defer root.close(io);
     b.dependOnDirectoryContents(b.path(dir));
-    var walker = root.walk(b.allocator) catch @panic("out of memory");
+    var walker = root.walkSelectively(b.allocator) catch @panic("out of memory");
     defer walker.deinit();
     while (walker.next(io) catch null) |entry| {
         const path = b.path(b.pathJoin(&.{ dir, entry.path }));
         switch (entry.kind) {
-            .directory => b.dependOnDirectoryContents(path),
+            .directory => if (!std.mem.eql(u8, entry.basename, "node_modules")) {
+                b.dependOnDirectoryContents(path);
+                // ziglint-ignore: Z026 -- unreadable directories are skipped
+                walker.enter(io, entry) catch {};
+            },
             .file => run.addFileInput(path),
             else => {},
         }

@@ -1231,7 +1231,7 @@ test "http.Client performs HTTPS POST and chunked streaming over P-521 root CA" 
 
             var req_bytes: [1024]u8 = undefined;
             const req = try conn.readUntil(&req_bytes, "{\"ok\":true}");
-            try testing.expect(std.mem.startsWith(u8, req, "POST /v1/messages HTTP/1.1\r\n"));
+            try testing.expectStringStartsWith(req, "POST /v1/messages HTTP/1.1\r\n");
             try testing.expect(std.mem.find(u8, req, "x-test: 1\r\n") != null);
             try conn.writeAll("HTTP/1.1 100 Continue\r\n\r\n" ++
                 "HTTP/1.1 200 OK\r\n" ++

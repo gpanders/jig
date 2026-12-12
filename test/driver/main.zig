@@ -616,11 +616,7 @@ test "a driven core answers requests, runs a prompt, shows its transcript and st
     });
     const recorded = try record(arena, io, dir, script);
     var lines = std.mem.splitScalar(u8, recorded, '\n');
-    try testing.expect(std.mem.startsWith(
-        u8,
-        lines.first(),
-        "{\"from\":\"ui\",\"line\":{\"id\":1,\"method\":\"attach\"",
-    ));
+    try testing.expectStringStartsWith(lines.first(), "{\"from\":\"ui\",\"line\":{\"id\":1,\"method\":\"attach\"");
     try testing.expect(std.mem.find(u8, recorded, "{\"from\":\"core\",\"line\":{\"id\":3,\"result\":null}}") != null);
     try testing.expect(std.mem.find(u8, recorded, "\"method\":\"text_delta\"") != null);
     try testing.expect(std.mem.find(u8, recorded, "\"params\":\"pong\"") != null);

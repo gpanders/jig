@@ -2994,7 +2994,7 @@ pub const Tui = struct {
                 break :blk tui_options.Options{};
             },
         };
-        const next_look = tui_options.Look.of(options);
+        const next_look: tui_options.Look = .of(options);
         if (!next_look.eql(self.screen.look)) {
             var next_look_arena: std.heap.ArenaAllocator = .init(self.gpa);
             errdefer next_look_arena.deinit();
@@ -4518,14 +4518,6 @@ pub const Tui = struct {
         }
         for (self.workspace.feeds.items) |feed| {
             if (std.mem.eql(u8, self.agentOf(feed), id)) _ = try self.showActivity(feed);
-        }
-    }
-
-    /// Updates the line of the agent `id` in the transcript of the agent
-    /// that started it.
-    fn showRunLine(self: *Tui, id: []const u8) !void {
-        for (self.agents.items) |agent| {
-            if (std.mem.eql(u8, agent.id, id)) return self.showAgentLine(agent);
         }
     }
 
@@ -7387,10 +7379,10 @@ test "Switch agent lists agents and switches the focused pane's feed" {
     try testing.expectEqualStrings("#2 \u{00b7} reviewer \u{00b7} Reading src", items[0].detail);
     try testing.expectEqualStrings("running", items[0].hint);
     try testing.expectEqualStrings("main", items[1].label);
-    try testing.expect(std.mem.startsWith(u8, items[1].detail, "root \u{00b7} default \u{00b7} "));
+    try testing.expectStringStartsWith(items[1].detail, "root \u{00b7} default \u{00b7} ");
     try testing.expectEqualStrings("current", items[1].hint);
     try testing.expectEqualStrings("look", items[2].label);
-    try testing.expect(std.mem.startsWith(u8, items[2].detail, "#1 \u{00b7} default \u{00b7} "));
+    try testing.expectStringStartsWith(items[2].detail, "#1 \u{00b7} default \u{00b7} ");
     try testing.expectEqualStrings("idle", items[2].hint);
     try typeFilter(tui, "diff");
     try harness.key(vaxis.Key.enter);
@@ -7876,7 +7868,7 @@ test "a click on the tab bar switches tabs" {
     try screen.init(24, 80);
     defer screen.deinit();
     try tui.draw(screen.win);
-    try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), " 1 s  2 one "));
+    try testing.expectStringStartsWith(try screen.row(0, arena), " 1 s  2 one ");
     try testing.expect(screen.style(6, 0).reverse);
 
     try click(tui, 0, 1);
@@ -9181,7 +9173,7 @@ test "the footer option takes the place of the footer of the TUI, and unknown op
     try screen.init(6, 20);
     defer screen.deinit();
     try harness.tui.draw(screen.win);
-    try testing.expect(std.mem.startsWith(u8, try screen.row(5, arena), "────"));
+    try testing.expectStringStartsWith(try screen.row(5, arena), "────");
 
     try harness.setOptions("{\"footer\":[[\"fake · /tmp\",\"1%\"]]}");
     try harness.tui.draw(screen.win);
@@ -10347,8 +10339,8 @@ test "a retry shows a live countdown and clears when the retry ends" {
         .reason = "HTTP 502: Bad gateway",
     } });
     const shown = tui.pane.view.retry_text orelse return error.TestUnexpectedResult;
-    try testing.expect(std.mem.startsWith(u8, shown, "Retrying (1/3) in "));
-    try testing.expect(std.mem.endsWith(u8, shown, ": HTTP 502: Bad gateway"));
+    try testing.expectStringStartsWith(shown, "Retrying (1/3) in ");
+    try testing.expectStringEndsWith(shown, ": HTTP 502: Bad gateway");
 
     try harness.updateAgent(tui.rootId(), .{ .started_ms = test_started_ms });
     try testing.expectEqual(@as(?[]const u8, null), tui.pane.view.retry_text);
@@ -10487,7 +10479,7 @@ test "window title pushes, writes deduplicated OSC 2, respects empty option, and
 
     tui.clearWindowTitle();
     try tui.vx.resetState(&buf.writer);
-    try testing.expect(std.mem.endsWith(u8, buf.written(), "\x1b[23;2t"));
+    try testing.expectStringEndsWith(buf.written(), "\x1b[23;2t");
     buf.clearRetainingCapacity();
     try tui.vx.resetState(&buf.writer);
     try testing.expect(std.mem.find(u8, buf.written(), "\x1b[23;2t") == null);
@@ -10893,7 +10885,7 @@ test "a drag of the scrollbar's thumb scrolls the transcript and stops it follow
         if (tui.dirty) try tui.draw(screen.win);
     }
     try testing.expect(!tui.pane.view.follow);
-    try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "  reply 0"));
+    try testing.expectStringStartsWith(try screen.row(0, arena), "  reply 0");
 }
 
 test "clicking the scrollbar track pages up from follow and pages down back to follow" {
@@ -10914,19 +10906,19 @@ test "clicking the scrollbar track pages up from follow and pages down back to f
     try testing.expect(tui.pane.view.follow);
     const thumb_top_at_bottom: i16 = @intCast(tui.pane.view.bars.vertical_thumb_top_row);
     try testing.expect(thumb_top_at_bottom > 0);
-    try testing.expect(std.mem.startsWith(u8, try screen.row(1, arena), "  reply 26"));
+    try testing.expectStringStartsWith(try screen.row(1, arena), "  reply 26");
 
     try click(tui, 0, 39);
     try testing.expect(!tui.pane.view.follow);
     try testing.expect(tui.dirty);
     try tui.draw(screen.win);
     try testing.expect(!tui.pane.view.follow);
-    try testing.expect(std.mem.startsWith(u8, try screen.row(1, arena), "  reply 22"));
+    try testing.expectStringStartsWith(try screen.row(1, arena), "  reply 22");
 
     try click(tui, 0, 39);
     try tui.draw(screen.win);
     try testing.expect(!tui.pane.view.follow);
-    try testing.expect(std.mem.startsWith(u8, try screen.row(1, arena), "  reply 18"));
+    try testing.expectStringStartsWith(try screen.row(1, arena), "  reply 18");
 
     const viewport: i16 = @intCast(tui.pane.view.viewport);
     const thumb_bottom: i16 = @intCast(tui.pane.view.bars.vertical_thumb_bottom_row);
@@ -10935,13 +10927,13 @@ test "clicking the scrollbar track pages up from follow and pages down back to f
     try testing.expect(tui.dirty);
     try tui.draw(screen.win);
     try testing.expect(!tui.pane.view.follow);
-    try testing.expect(std.mem.startsWith(u8, try screen.row(1, arena), "  reply 22"));
+    try testing.expectStringStartsWith(try screen.row(1, arena), "  reply 22");
 
     try click(tui, viewport - 1, 39);
     try testing.expect(tui.dirty);
     try tui.draw(screen.win);
     try testing.expect(tui.pane.view.follow);
-    try testing.expect(std.mem.startsWith(u8, try screen.row(1, arena), "  reply 26"));
+    try testing.expectStringStartsWith(try screen.row(1, arena), "  reply 26");
 }
 
 test "queryPalette writes all 18 color queries in a single flush" {
@@ -11059,20 +11051,20 @@ test "the wheel scrolls the transcript" {
     defer screen.deinit();
     // The transcript shows eight rows above the padding and the prompt.
     try tui.draw(screen.win);
-    try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "  8 "));
+    try testing.expectStringStartsWith(try screen.row(0, arena), "  8 ");
 
     try testing.expect(
         try tui.handle(.{ .mouse = .{ .col = 2, .row = 1, .button = .wheel_up, .mods = .{}, .type = .press } }),
     );
     try testing.expect(tui.dirty);
     try tui.draw(screen.win);
-    try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "  5 "));
+    try testing.expectStringStartsWith(try screen.row(0, arena), "  5 ");
 
     try testing.expect(
         try tui.handle(.{ .mouse = .{ .col = 2, .row = 1, .button = .wheel_down, .mods = .{}, .type = .press } }),
     );
     try tui.draw(screen.win);
-    try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "  8 "));
+    try testing.expectStringStartsWith(try screen.row(0, arena), "  8 ");
 }
 
 test "a turn of the wheel scrolls what it started on: an open call that can move, or else the transcript" {
@@ -11103,7 +11095,7 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
     defer screen.deinit();
     // The reply ends at the top, and the four rows of the call fill rows 4 to 7.
     try tui.draw(screen.win);
-    try testing.expect(std.mem.startsWith(u8, try screen.row(4, arena), "    \u{2502} 1 "));
+    try testing.expectStringStartsWith(try screen.row(4, arena), "    \u{2502} 1 ");
 
     // Each turn of the wheel is a list of steps that come close together.
     const turns = [_][]const struct { vaxis.Mouse.Button, []const u8, []const u8 }{
@@ -11131,8 +11123,8 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
                 try tui.handle(.{ .mouse = .{ .col = 6, .row = 4, .button = step[0], .mods = .{}, .type = .press } }),
             );
             try tui.draw(screen.win);
-            try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), step[1]));
-            try testing.expect(std.mem.startsWith(u8, try screen.row(4, arena), step[2]));
+            try testing.expectStringStartsWith(try screen.row(0, arena), step[1]);
+            try testing.expectStringStartsWith(try screen.row(4, arena), step[2]);
         }
     }
 
@@ -11144,7 +11136,7 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
         try tui.handle(.{ .mouse = .{ .col = 6, .row = 4, .button = .wheel_down, .mods = .{}, .type = .press } }),
     );
     try tui.draw(screen.win);
-    try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "  12 "));
+    try testing.expectStringStartsWith(try screen.row(0, arena), "  12 ");
     try testing.expectEqual(@as(u32, 6), tui.pane.feed.transcript.items.items[1].tool.scroll);
 
     // A running call follows the end of its output. A turn up stops that, and a
@@ -11155,7 +11147,7 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
     tool.scroll = std.math.maxInt(u32);
     tui.pane.view.toBottom();
     try tui.draw(screen.win);
-    try testing.expect(std.mem.startsWith(u8, try screen.row(4, arena), "    \u{2502} 7 "));
+    try testing.expectStringStartsWith(try screen.row(4, arena), "    \u{2502} 7 ");
     for ([_]struct { vaxis.Mouse.Button, []const u8, u32 }{
         .{ .wheel_up, "    \u{2502} 4 ", 3 },
         .{ .wheel_down, "    \u{2502} 7 ", std.math.maxInt(u32) },
@@ -11165,7 +11157,7 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
             try tui.handle(.{ .mouse = .{ .col = 6, .row = 4, .button = step[0], .mods = .{}, .type = .press } }),
         );
         try tui.draw(screen.win);
-        try testing.expect(std.mem.startsWith(u8, try screen.row(4, arena), step[1]));
+        try testing.expectStringStartsWith(try screen.row(4, arena), step[1]);
         try testing.expectEqual(step[2], tool.scroll);
     }
 }
@@ -11605,7 +11597,7 @@ test "copy_to_prompt with unknown arguments says so" {
     _ = try harness.tui.handle(ctrl('y'));
     try testing.expect(harness.tui.pane.editor.isEmpty());
     const items = harness.tui.pane.feed.transcript.items.items;
-    try testing.expect(std.mem.startsWith(u8, items[items.len - 1].notice.text(), "tui.copy_to_prompt takes"));
+    try testing.expectStringStartsWith(items[items.len - 1].notice.text(), "tui.copy_to_prompt takes");
 }
 
 test "mouse click after stream_discard before redraw skips stale frame surface" {
@@ -12372,7 +12364,7 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
         "\u{25cf} 4 background jobs running \u{25be}",
         try row_view.plain(arena, tui.pane.view.job_rows[0].segments[0]),
     );
-    try testing.expect(std.mem.startsWith(u8, try row_view.plain(arena, tui.pane.view.job_rows[1].segments[0]), "  "));
+    try testing.expectStringStartsWith(try row_view.plain(arena, tui.pane.view.job_rows[1].segments[0]), "  ");
     const row4 = try row_view.plain(arena, tui.pane.view.job_rows[4].segments[0]);
     try testing.expect(std.mem.find(u8, row4, "#4") != null);
 
@@ -12635,7 +12627,7 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
     const first_right = try row_view.plain(arena, tui.pane.view.job_rows[0].segments[1]);
     const second_right = try row_view.plain(arena, tui.pane.view.job_rows[1].segments[1]);
     try testing.expect(std.mem.find(u8, first_left, "#1") != null);
-    try testing.expect(std.mem.startsWith(u8, first_right, "enter Open \u{b7} x Stop \u{b7} "));
+    try testing.expectStringStartsWith(first_right, "enter Open \u{b7} x Stop \u{b7} ");
     try testing.expect(std.mem.find(u8, second_right, "exit 1") != null);
     try testing.expect(std.mem.find(u8, second_right, "Stop") == null);
 

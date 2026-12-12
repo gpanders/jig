@@ -1085,7 +1085,7 @@ test "a core that cannot start reports why" {
     try tc.init(testing.io);
     defer tc.deinit();
     try tc.start(&.{ "serve", "--stdio", "--no-init", "--session", "nope" });
-    try testing.expect(std.mem.startsWith(u8, try tc.ending.wait(), "cannot continue session nope"));
+    try testing.expectStringStartsWith(try tc.ending.wait(), "cannot continue session nope");
 }
 
 test "the built jig with --log-file writes its problems to the file, but not a bad flag" {
@@ -1106,14 +1106,14 @@ test "the built jig with --log-file writes its problems to the file, but not a b
     try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, failed.term);
     try testing.expectEqualStrings("", failed.stderr);
     const log = try tmp.dir.readFileAlloc(testing.io, "core.log", arena, .limited(4096));
-    try testing.expect(std.mem.startsWith(u8, log, "cannot continue session nope"));
+    try testing.expectStringStartsWith(log, "cannot continue session nope");
 
     const bad = try std.process.run(arena, testing.io, .{
         .argv = &.{ exe, "serve", "--stdio", "--log-file", "other.log", "--bogus" },
         .cwd = .{ .dir = tmp.dir },
         .environ_map = &environ,
     });
-    try testing.expect(std.mem.startsWith(u8, bad.stderr, "unknown argument: --bogus"));
+    try testing.expectStringStartsWith(bad.stderr, "unknown argument: --bogus");
 
     const outside = try std.process.run(arena, testing.io, .{
         .argv = &.{ exe, "--stdio", "--no-init" },
@@ -1121,7 +1121,7 @@ test "the built jig with --log-file writes its problems to the file, but not a b
         .environ_map = &environ,
     });
     try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, outside.term);
-    try testing.expect(std.mem.startsWith(u8, outside.stderr, "unknown argument: --stdio"));
+    try testing.expectStringStartsWith(outside.stderr, "unknown argument: --stdio");
 }
 
 test "the built jig ends when the client hangs up" {
@@ -2316,7 +2316,7 @@ test "jig named jig-sandbox runs a program in the sandbox of the profile on fd 3
         .environ_map = &environ,
     });
     try testing.expectEqual(std.process.Child.Term{ .exited = 126 }, bad.term);
-    try testing.expect(std.mem.startsWith(u8, bad.stderr, "jig: cannot apply the sandbox"));
+    try testing.expectStringStartsWith(bad.stderr, "jig: cannot apply the sandbox");
 }
 
 test "zig build installs the Lua type definitions below the prefix of jig" {

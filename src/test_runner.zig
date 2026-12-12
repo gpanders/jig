@@ -114,7 +114,7 @@ pub fn main(init: std.process.Init.Minimal) void {
         fuzz_abi.fuzzer_init(.fromSlice(cache_dir orelse @panic("missing --cache-dir=[path] argument")));
     }
 
-    const shard = Shard.fromEnviron(init.environ);
+    const shard: Shard = .fromEnviron(init.environ);
     if (listen) {
         return mainServer(init, shard) catch |err| panic("internal test runner failure: {t}", .{err});
     }

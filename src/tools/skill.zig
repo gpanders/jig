@@ -179,7 +179,7 @@ test "skill loads matching SKILL.md with base directory and respects priority or
     const res = dir.registry.call(ctx, arena, "skill", "{\"name\":\"pdf\"}");
     try testing.expect(!res.is_error);
     const expected_dir = try std.Io.Dir.path.join(arena, &.{ project, "pdf" });
-    try testing.expect(std.mem.startsWith(u8, res.text, try arena.print("Base directory: {s}\n\n", .{expected_dir})));
+    try testing.expectStringStartsWith(res.text, try arena.print("Base directory: {s}\n\n", .{expected_dir}));
     try testing.expect(std.mem.find(u8, res.text, "Use project scripts.") != null);
     try testing.expect(std.mem.find(u8, res.text, "Use global scripts.") == null);
 

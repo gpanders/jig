@@ -716,7 +716,7 @@ fn nextBoundary(text: []const u8, from: usize) usize {
 const testing = std.testing;
 
 test "typing inserts at the cursor" {
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
 
     try editor.insert("ab");
@@ -729,7 +729,7 @@ test "typing inserts at the cursor" {
 }
 
 test "backspace and delete remove one grapheme" {
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
 
     try editor.insert("a\u{e9}b");
@@ -745,7 +745,7 @@ test "backspace and delete remove one grapheme" {
 }
 
 test "arrow keys move by grapheme" {
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
     try editor.insert("a\u{e9}b");
 
@@ -766,7 +766,7 @@ fn press(editor: *Editor, codepoint: u21, mods: vaxis.Key.Modifiers) !void {
 }
 
 test "alt+b and alt+f move by word, as do alt+left and alt+right" {
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
     try editor.insert("foo bar_baz, qux");
 
@@ -781,7 +781,7 @@ test "alt+b and alt+f move by word, as do alt+left and alt+right" {
 }
 
 test "word keys never split a grapheme" {
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
     try editor.insert("a #\u{fe0f}\u{20e3}");
 
@@ -796,7 +796,7 @@ test "word keys never split a grapheme" {
 }
 
 test "word and line keys change nothing at the buffer edges" {
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
     try editor.insert("ab");
 
@@ -815,7 +815,7 @@ test "word and line keys change nothing at the buffer edges" {
 }
 
 test "ctrl+a, ctrl+e, ctrl+b, ctrl+f and ctrl+d act as home, end, left, right and delete" {
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
     try editor.insert("abc");
 
@@ -832,7 +832,7 @@ test "ctrl+a, ctrl+e, ctrl+b, ctrl+f and ctrl+d act as home, end, left, right an
 }
 
 test "ctrl+w deletes back to a space, alt+backspace and alt+d delete a word" {
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
 
     try editor.insert("foo bar.baz ");
@@ -851,7 +851,7 @@ test "ctrl+w deletes back to a space, alt+backspace and alt+d delete a word" {
 }
 
 test "ctrl+k and ctrl+u delete to line edge or join lines at edge" {
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
     try editor.insert("one\ntwo three\nfour");
 
@@ -871,7 +871,7 @@ test "ctrl+k and ctrl+u delete to line edge or join lines at edge" {
 }
 
 test "word and line keys treat a marker as one word" {
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
     try editor.insert("ab ");
     try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk");
@@ -901,7 +901,7 @@ test "word and line keys treat a marker as one word" {
 }
 
 test "a deletion next to a marker keeps its paste" {
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
     try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk");
     try editor.insert(" cd");
@@ -919,7 +919,7 @@ test "home and end move within the wrapped row" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
     try editor.insert("one two three");
 
@@ -933,7 +933,7 @@ test "up and down move between wrapped rows" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
     try editor.insert("one two three");
 
@@ -948,7 +948,7 @@ test "the editor wraps by display width and grows to eight rows" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
     try editor.insert("aaaa bbbb cccc");
 
@@ -961,7 +961,7 @@ test "the editor wraps by display width and grows to eight rows" {
 }
 
 test "take returns the text and clears the buffer" {
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
     try editor.insert("hello");
     const taken = try editor.take();
@@ -973,7 +973,7 @@ test "take returns the text and clears the buffer" {
 }
 
 test "take expands the paste markers so the agent and the user see the same text" {
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
 
     try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl");
@@ -991,7 +991,7 @@ test "end stops at the last grapheme of a soft-wrapped row" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
     try editor.insert("one two three");
 
@@ -1010,7 +1010,7 @@ test "a twenty line prompt keeps eight visible rows and follows the cursor" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
     for (0..20) |line| {
         try editor.insert("l");
@@ -1030,7 +1030,7 @@ test "a twenty line prompt keeps eight visible rows and follows the cursor" {
 }
 
 test "take expands adjacent markers" {
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
 
     try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk");
@@ -1042,7 +1042,7 @@ test "take expands adjacent markers" {
 }
 
 test "take keeps marker look-alikes that are not live pastes" {
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
 
     try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk");
@@ -1054,7 +1054,7 @@ test "take keeps marker look-alikes that are not live pastes" {
 }
 
 test "a large paste becomes one marker and expands on submit" {
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
 
     try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl");
@@ -1068,7 +1068,7 @@ test "a large paste becomes one marker and expands on submit" {
 }
 
 test "a trailing newline does not count as a pasted line" {
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
 
     try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\n");
@@ -1076,7 +1076,7 @@ test "a trailing newline does not count as a pasted line" {
 }
 
 test "a small paste is inserted literally with normalized newlines and tabs" {
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
 
     try editor.insertPaste("a\r\nb\rc\td");
@@ -1085,7 +1085,7 @@ test "a small paste is inserted literally with normalized newlines and tabs" {
 }
 
 test "a long single line paste uses a character marker" {
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
 
     const long = try testing.allocator.alloc(u8, 1001);
@@ -1096,7 +1096,7 @@ test "a long single line paste uses a character marker" {
 }
 
 test "backspace removes a marker and its paste as one unit" {
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
 
     try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk");
@@ -1110,7 +1110,7 @@ test "backspace removes a marker and its paste as one unit" {
 }
 
 test "an image becomes a marker that stays in the text and gives its image on submit" {
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
 
     const data: [4096]u8 = @splat('A');
@@ -1138,7 +1138,7 @@ test "an image becomes a marker that stays in the text and gives its image on su
 }
 
 test "backspace removes an image marker and its image" {
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
 
     try editor.insertImage("image/png", "aGk=");
@@ -1157,7 +1157,7 @@ test "backspace removes an image marker and its image" {
 }
 
 test "the cursor jumps over a marker" {
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
 
     try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk");
@@ -1172,7 +1172,7 @@ test "home, end, up and down never stop inside a marker" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
     try editor.insert("ab");
     try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk");
@@ -1202,7 +1202,7 @@ test "home, end, up and down never stop inside a marker" {
 }
 
 test "paste ids count up and restart after submit" {
-    var editor = Editor.init(testing.allocator);
+    var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
 
     try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk");
@@ -1219,7 +1219,7 @@ test "paste ids count up and restart after submit" {
 }
 
 fn pasteTwice(gpa: std.mem.Allocator) !void {
-    var editor = Editor.init(gpa);
+    var editor: Editor = .init(gpa);
     defer editor.deinit();
     try editor.insertPaste("a\nb");
     try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk");

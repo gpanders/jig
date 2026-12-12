@@ -3418,10 +3418,6 @@ fn atSafePointWith(self: *const Loop, all_jobs: bool) bool {
         self.clients.pending.items.len == 0;
 }
 
-fn rootAgentConst(self: *const Loop) *const Node {
-    return self.tree.node(0);
-}
-
 fn shouldResumeAgent(agent: *const Node) bool {
     const session = switch (agent.session.state) {
         .owned => |s| s,
@@ -5956,14 +5952,6 @@ fn submit(self: *Loop, reply: Reply, agent: *Node, prompt: provider.Prompt, inte
     if (interrupt_now and agent.queued.items.len > 0) _ = self.steer(agent);
 }
 
-/// Queues `prompt`, which it then owns, for `agent` and starts a run when
-/// the agent is free. False when the queue is full.
-fn queuePrompt(self: *Loop, agent: *Node, prompt: provider.Prompt) bool {
-    if (!self.enqueue(agent, prompt)) return false;
-    self.prompted(agent);
-    return true;
-}
-
 /// Starts a run for a prompt that joined the queue of `agent` when the agent
 /// is free.
 fn prompted(self: *Loop, agent: *Node) void {
@@ -6329,8 +6317,6 @@ fn listOf(gpa: Allocator, id: []const u8) Allocator.Error![]const []const u8 {
 }
 
 const testing = std.testing;
-
-var test_abort: Latch = .{};
 
 fn work(io: std.Io, done: *std.Io.Event) void {
     done.set(io);

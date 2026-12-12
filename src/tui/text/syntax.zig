@@ -1410,7 +1410,7 @@ test "syntax: defaultDir locates share/jig/grammars next to bin/jig" {
 
     try tmp.dir.createDirPath(testing.io, below_prefix);
     const found = (try Languages.defaultDir(arena, testing.io, bin_jig)) orelse return error.TestUnexpectedResult;
-    try testing.expect(mem.endsWith(u8, found, below_prefix));
+    try testing.expectStringEndsWith(found, below_prefix);
 }
 
 test "syntax: #match? and unknown predicates are skipped without failing" {

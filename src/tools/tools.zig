@@ -2187,10 +2187,10 @@ test "the file tools and bash resolve relative paths from the agent's cwd" {
     try testing.expect(std.mem.find(u8, shown.text, "hello there") != null);
 
     const here = dir.call("bash", .{ .command = "pwd", .timeout = @as(u32, 10) });
-    try testing.expect(std.mem.startsWith(u8, here.text, try dir.arena().print("{s}\n", .{dir.root})));
+    try testing.expectStringStartsWith(here.text, try dir.arena().print("{s}\n", .{dir.root}));
     const below = dir.call("bash", .{ .command = "pwd", .timeout = @as(u32, 10), .cwd = "sub" });
     const sub = try std.Io.Dir.path.join(dir.arena(), &.{ dir.root, "sub" });
-    try testing.expect(std.mem.startsWith(u8, below.text, try dir.arena().print("{s}\n", .{sub})));
+    try testing.expectStringStartsWith(below.text, try dir.arena().print("{s}\n", .{sub}));
 }
 
 test "Context.resolve expands leading tilde from HOME" {

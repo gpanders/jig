@@ -584,7 +584,7 @@ test "shim ask entries run only on approval and respect abandonment" {
     policies.asker = .{ .ctx = &fakes, .ask = Fakes.ask };
     const allowed = try policies.answer(arena, push, running);
     try testing.expectEqual(.allow, allowed.verdict);
-    try testing.expect(std.mem.endsWith(u8, allowed.path, "/tool"));
+    try testing.expectStringEndsWith(allowed.path, "/tool");
     try testing.expectEqualStrings("Run tool push 'a b' 'it'\\''s'?", fakes.questions.items[0]);
 
     fakes.yes = false;

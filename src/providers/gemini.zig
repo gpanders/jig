@@ -703,7 +703,7 @@ test "a recorded reply streams its thoughts and text and keeps the signature of 
         provider.Finish.stop,
         try http.replay(Parser, &recorder, @embedFile("testdata/gemini_thinking.sse")),
     );
-    try testing.expect(std.mem.startsWith(u8, recorder.thinking.items, "**Defining the Constraints**"));
+    try testing.expectStringStartsWith(recorder.thinking.items, "**Defining the Constraints**");
     try testing.expectEqualStrings("Hi there, friend!", recorder.text.items);
     try testing.expectEqual(provider.Usage{ .input = 37, .output = 9 + 223 }, recorder.usage.?);
     const state = recorder.state.?;
@@ -711,7 +711,7 @@ test "a recorded reply streams its thoughts and text and keeps the signature of 
     var sigs: Signatures = undefined;
     sigs.init(state.json);
     defer sigs.deinit();
-    try testing.expect(std.mem.startsWith(u8, sigs.next().?, "\"Et"));
+    try testing.expectStringStartsWith(sigs.next().?, "\"Et");
     try testing.expectEqual(null, sigs.next());
 }
 
@@ -745,7 +745,7 @@ test "recorded parallel calls reach the sink and the signature of the first goes
         .model = &test_model,
     });
     const parts = body.get("contents").?.array.items[1].object.get("parts").?.array.items;
-    try testing.expect(std.mem.startsWith(u8, parts[0].object.get("thoughtSignature").?.string, "EsAC"));
+    try testing.expectStringStartsWith(parts[0].object.get("thoughtSignature").?.string, "EsAC");
     try testing.expectEqual(null, parts[1].object.get("thoughtSignature"));
 }
 

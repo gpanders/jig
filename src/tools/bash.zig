@@ -1003,7 +1003,7 @@ fn runCommand(
         const spilled = if (tail.file) |*file| try file.spilled(arena, tail.total) else null;
         const jobs_lease = (if (ctx.runtime) |rt| rt.acquireJobs() else null) orelse {
             killGroup(pid);
-            // ziglint-ignore: Z026: best-effort reap after killing process group
+            // ziglint-ignore: Z026 -- best-effort reap after killing process group
             _ = child.wait(ctx.env.io) catch {};
             handed = true;
             return invalid(ctx.detail(), "background jobs are not available here");
@@ -1159,7 +1159,7 @@ test "stop action kills command process group and reports it in result" {
     try testing.expect(start.untilNow(testing.io, .awake).nanoseconds < 10 * std.time.ns_per_s);
 
     try testing.expect(result.is_error);
-    try testing.expect(std.mem.startsWith(u8, result.text, "before\n"));
+    try testing.expectStringStartsWith(result.text, "before\n");
     const elapsed = try expectStatus(result.text, "[stopped by user, elapsed ");
     try testing.expectEqualStrings(
         try dir.arena().print("stopped after {d:.2}s", .{elapsed}),
@@ -1172,8 +1172,8 @@ test "stop action kills command process group and reports it in result" {
 fn expectStatus(text: []const u8, prefix: []const u8) !f64 {
     var it = std.mem.splitBackwardsScalar(u8, text, '\n');
     const last = it.first();
-    try testing.expect(std.mem.startsWith(u8, last, prefix));
-    try testing.expect(std.mem.endsWith(u8, last, "s]"));
+    try testing.expectStringStartsWith(last, prefix);
+    try testing.expectStringEndsWith(last, "s]");
     return std.fmt.parseFloat(f64, last[prefix.len .. last.len - 2]);
 }
 
@@ -1322,7 +1322,7 @@ test "bash shows all of a long output while it runs" {
     _ = dir.call("bash", .{ .command = "seq 1 40000" });
     const expected = try seqText(dir.arena(), 40000);
     try testing.expectEqual(expected.len, shown.text.items.len);
-    try testing.expect(std.mem.eql(u8, expected, shown.text.items));
+    try testing.expectEqualStrings(expected, shown.text.items);
 }
 
 test "bash reports a zero exit code and shows the output without its status line when expanded" {
@@ -1331,12 +1331,12 @@ test "bash reports a zero exit code and shows the output without its status line
 
     const result = bash(&dir, "echo hi", 10);
     try testing.expect(!result.is_error);
-    try testing.expect(std.mem.startsWith(u8, result.text, "hi\n[exit code 0, elapsed "));
+    try testing.expectStringStartsWith(result.text, "hi\n[exit code 0, elapsed ");
     _ = try expectStatus(result.text, "[exit code 0, elapsed ");
     try testing.expectStringEndsWith(try tools.content.plain(dir.arena(), result.summary), "s");
     try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
     try testing.expectEqualStrings("hi\n", result.body[0].bundle.plain().?);
-    try testing.expect(std.mem.startsWith(u8, result.details_json, "{\"output\":\"hi\\n\",\"code\":0,\"elapsed\":"));
+    try testing.expectStringStartsWith(result.details_json, "{\"output\":\"hi\\n\",\"code\":0,\"elapsed\":");
     try tools.expectStoredOnce(dir.arena(), result);
 }
 
@@ -1359,7 +1359,7 @@ test "bash reports a non-zero exit code as a normal result" {
 
     const result = bash(&dir, "exit 3", 10);
     try testing.expect(!result.is_error);
-    try testing.expect(std.mem.startsWith(u8, result.details_json, "{\"output\":\"\",\"code\":3,\"elapsed\":"));
+    try testing.expectStringStartsWith(result.details_json, "{\"output\":\"\",\"code\":3,\"elapsed\":");
     const elapsed = try expectStatus(result.text, "[exit code 3, elapsed ");
     try testing.expectEqualStrings(
         try dir.arena().print("exit 3, {d:.2}s", .{elapsed}),
@@ -1402,7 +1402,7 @@ test "bash removes terminal escape sequences from the output" {
         10,
     );
     try testing.expect(!result.is_error);
-    try testing.expect(std.mem.startsWith(u8, result.text, "red link done\n[exit code 0, elapsed "));
+    try testing.expectStringStartsWith(result.text, "red link done\n[exit code 0, elapsed ");
 }
 
 test "bash keeps the last lines of a long output and says how much it dropped" {
@@ -1477,7 +1477,7 @@ test "bash runs in the requested cwd" {
 
     const in_sub = dir.call("bash", .{ .command = "pwd", .timeout = @as(u32, 10), .cwd = sub });
     try testing.expect(!in_sub.is_error);
-    try testing.expect(std.mem.startsWith(u8, in_sub.text, sub));
+    try testing.expectStringStartsWith(in_sub.text, sub);
 }
 
 test "bash reports a missing cwd as an error" {
@@ -1501,7 +1501,7 @@ test "bash accepts a cwd relative to the working directory" {
 
     const result = dir.call("bash", .{ .command = "pwd", .timeout = @as(u32, 10), .cwd = relative });
     try testing.expect(!result.is_error);
-    try testing.expect(std.mem.startsWith(u8, result.text, dir.root));
+    try testing.expectStringStartsWith(result.text, dir.root);
 }
 
 test "bash elapsed time is measured" {
@@ -2076,7 +2076,7 @@ test "a job finishes when its leader exits but another writer holds the pipe ope
     jobs.listen(null);
     try testing.expectEqual(0, jobs.running());
     const result = dir.call("job__output", .{ .id = id });
-    try testing.expect(std.mem.startsWith(u8, result.text, "one\n"));
+    try testing.expectStringStartsWith(result.text, "one\n");
     try testing.expect(std.mem.find(u8, result.text, "output may be incomplete") != null);
 }
 
@@ -2150,7 +2150,7 @@ test "the background action moves a running command into a job, with the output 
     const moved = bash(&dir, "printf 'a\\n\\342\\202'; sleep 0.8; printf '\\254b\\n'", 30);
     try testing.expect(start.untilNow(testing.io, .awake).nanoseconds < 700 * std.time.ns_per_ms);
     try testing.expect(!moved.is_error);
-    try testing.expect(std.mem.startsWith(u8, moved.text, "a\n[moved to the background as job 1"));
+    try testing.expectStringStartsWith(moved.text, "a\n[moved to the background as job 1");
     try testing.expectEqualStrings("{\"output\":\"a\\n\",\"job\":1}", moved.details_json);
 
     for (0..200) |_| {
@@ -2160,7 +2160,7 @@ test "the background action moves a running command into a job, with the output 
         sleepMs(testing.io, 10);
     }
     const out = dir.call("job__output", .{ .id = 1 });
-    try testing.expect(std.mem.startsWith(u8, out.text, "\u{20AC}b\n[job 1 ended with exit code 0"));
+    try testing.expectStringStartsWith(out.text, "\u{20AC}b\n[job 1 ended with exit code 0");
 }
 
 test "a command in the background keeps all of its long output in a file" {
@@ -2344,7 +2344,7 @@ test "bash requires only command and defaults to working directory" {
     try testing.expect(!result.is_error);
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const here = buffer[0..try std.process.currentPath(testing.io, &buffer)];
-    try testing.expect(std.mem.startsWith(u8, result.text, here));
+    try testing.expectStringStartsWith(result.text, here);
     _ = try expectStatus(result.text, "[exit code 0, elapsed ");
 }
 
@@ -2427,7 +2427,7 @@ test "Jobs.deinit kills running jobs and reports each completion once" {
     jobs.deinit();
     jobs_deinited = true;
     try testing.expectEqual(2, ends.lines.items.len);
-    try testing.expect(std.mem.startsWith(u8, ends.lines.items[0], "job 1 (`true`) ended with exit code 0"));
+    try testing.expectStringStartsWith(ends.lines.items[0], "job 1 (`true`) ended with exit code 0");
     const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, try dir.read("pid"), "\n"), 10);
     try testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(@intCast(0))));
 }
@@ -2505,7 +2505,7 @@ test "background bash end events include short output inline and truncate long o
     for (cap.lines.items) |line| {
         if (std.mem.find(u8, line, "job 1 (`echo short-bash-output`) ended with exit code 0") != null) {
             saw_short = true;
-            try testing.expect(std.mem.endsWith(u8, line, "\n\nshort-bash-output"));
+            try testing.expectStringEndsWith(line, "\n\nshort-bash-output");
             try testing.expect(std.mem.find(u8, line, "omitted") == null);
             try testing.expect(std.mem.find(u8, line, "truncated") == null);
         }
@@ -2514,8 +2514,8 @@ test "background bash end events include short output inline and truncate long o
             const marker = "\n\n[earlier output omitted; use job__output to read more]\n\n";
             const pos = std.mem.find(u8, line, marker) orelse return error.TestUnexpectedResult;
             const body = line[pos + marker.len ..];
-            try testing.expect(std.mem.startsWith(u8, body, "line-"));
-            try testing.expect(std.mem.endsWith(u8, body, "line-200-zzzzzzzzzzzz"));
+            try testing.expectStringStartsWith(body, "line-");
+            try testing.expectStringEndsWith(body, "line-200-zzzzzzzzzzzz");
             try testing.expect(std.mem.find(u8, body, "line-001-") == null);
             try testing.expect(body.len <= 2048);
         }

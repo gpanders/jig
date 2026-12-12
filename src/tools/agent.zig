@@ -545,7 +545,7 @@ test "agent__message refuses arguments without recipients or text" {
     }) |args| {
         const result = sendMessage(testing.io, &sent, args);
         try testing.expect(result.is_error);
-        try testing.expect(std.mem.startsWith(u8, result.text, "invalid arguments for agent__message"));
+        try testing.expectStringStartsWith(result.text, "invalid arguments for agent__message");
     }
     try testing.expectEqual(null, sent.to);
 
@@ -614,7 +614,7 @@ test "agent__interrupt validates agent number, calls runtime.interruptAgent, and
     for ([_][]const u8{ "{}", "{\"agent\":\"x\"}", "{\"agent\":-1}" }) |bad| {
         const res = interrupt_tool.execute(&interrupt_tool, ctx, arena, bad);
         try testing.expect(res.is_error);
-        try testing.expect(std.mem.startsWith(u8, res.text, "invalid arguments for agent__interrupt"));
+        try testing.expectStringStartsWith(res.text, "invalid arguments for agent__interrupt");
     }
 
     try testing.expect(std.mem.find(u8, interrupt_tool.parameters_json, "\"required\":[\"agent\"]") != null);

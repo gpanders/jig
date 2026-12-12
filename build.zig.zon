@@ -122,6 +122,10 @@
             .url = "https://github.com/sb2bg/marionette/archive/a9a03869d9685c9b07041d0e41a671950eb9296b.tar.gz",
             .hash = "marionette-0.10.0-jTrEFMMaGwCYHsHDF3y7yW2hk8-L4AlsmyNfbnHc8_IO",
         },
+        .ziglint = .{
+            .url = "https://github.com/baskingspot/ziglint/archive/d24901cf438641773e60496ad50210e4fc729252.tar.gz",
+            .hash = "ziglint-0.9.0-t0bwL33OCgBh1-8LTYI9RNWjMqWVCI5-dKmQnXYzy_xq",
+        },
     },
     .paths = .{
         "build.zig",

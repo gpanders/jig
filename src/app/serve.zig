@@ -1843,7 +1843,7 @@ test "fetched catalog updates running agent and caches copy for next start" {
     defer core.deinit();
     try core.start();
     catalogs.run(core);
-    try testing.expect(std.mem.startsWith(u8, try server.received(), "GET /v1/models HTTP/1.1\r\n"));
+    try testing.expectStringStartsWith(try server.received(), "GET /v1/models HTTP/1.1\r\n");
     var tries: usize = 0;
     while (core.choose("", "mock/m1", null)) |_| break else |_| {
         tries += 1;
@@ -2307,7 +2307,7 @@ test "the tools prompt shows its tool calls as one done group and then the answe
         if (!std.mem.startsWith(u8, row, want.prefix)) {
             continue;
         }
-        try testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, row, " "), want.suffix));
+        try testing.expectStringEndsWith(std.mem.trimEnd(u8, row, " "), want.suffix);
         if (want.user) {
             try testing.expect(!screen.style(2, line).bold);
             try testing.expectEqual(vaxis.Color.default, screen.style(0, line).bg);
@@ -2723,7 +2723,7 @@ test "a place has the problems, skills, agents and default model of its director
     try testing.expectEqual(.agents, b.problems[0].source);
     try testing.expect(std.mem.find(u8, b.problems[0].text, "bare") != null);
     try testing.expectEqual(.skills, b.problems[1].source);
-    try testing.expect(std.mem.startsWith(u8, b.problems[1].text, "the skill zig is in more than one place"));
+    try testing.expectStringStartsWith(b.problems[1].text, "the skill zig is in more than one place");
     try testing.expectEqualStrings("fake/narrow", b.agents.?.root_agent.?.model.?);
     try testing.expectEqual(.low, b.agents.?.root_agent.?.thinking.?);
     try testing.expectEqualStrings("Helper child agent", b.agents.?.find("helper").?.description);

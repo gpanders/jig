@@ -3413,7 +3413,7 @@ test "lua tool appends formatted return values after printed output" {
         ,
     });
     try testing.expect(!both.is_error);
-    try testing.expect(std.mem.startsWith(u8, both.text, "header\n{"));
+    try testing.expectStringStartsWith(both.text, "header\n{");
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, dir.arena(), both.text["header\n".len..], .{});
     try testing.expectEqualStrings("hi", parsed.object.get("a").?.string);
     try testing.expect(parsed.object.get("with space").?.bool);
@@ -3469,7 +3469,7 @@ test "lua tool error includes prior output and script-only traceback without C f
         ,
     });
     try testing.expect(failed.is_error);
-    try testing.expect(std.mem.startsWith(u8, failed.text, "first\nsecond\n"));
+    try testing.expectStringStartsWith(failed.text, "first\nsecond\n");
     try testing.expect(std.mem.find(u8, failed.text, "boom") != null);
     try testing.expect(std.mem.find(u8, failed.text, "script:4:") != null);
     try testing.expect(std.mem.find(u8, failed.text, "script:7:") != null);
@@ -3960,7 +3960,7 @@ test "lua tool stops an endless loop at the time limit and keeps prior output" {
     }, .{});
     const failed = dir.registry.call(ctx, dir.arena(), "lua", args);
     try testing.expect(failed.is_error);
-    try testing.expect(std.mem.startsWith(u8, failed.text, "before loop\n"));
+    try testing.expectStringStartsWith(failed.text, "before loop\n");
     try testing.expect(std.mem.find(u8, failed.text, "stopped: time limit") != null);
     try testing.expect(std.mem.find(u8, failed.text, "after pcall") == null);
 
@@ -4024,7 +4024,7 @@ test "lua tool caps printed output bytes and lines and stops capturing past the 
     }, .{});
     const line_capped = dir.registry.call(line_ctx, dir.arena(), "lua", line_args);
     try testing.expect(!line_capped.is_error);
-    try testing.expect(std.mem.startsWith(u8, line_capped.text, "row 1\nrow 2\nrow 3\n"));
+    try testing.expectStringStartsWith(line_capped.text, "row 1\nrow 2\nrow 3\n");
     try testing.expect(std.mem.find(u8, line_capped.text, "row 4") == null);
     try testing.expect(std.mem.find(u8, line_capped.text, "omitted") != null);
 
@@ -4137,7 +4137,7 @@ test "lua tool stops a script waiting on a slow tool call when Esc aborts or tim
     aborter.await(testing.io);
     try testing.expect(interrupted.is_error);
     try testing.expect(waiter.aborted.load(.acquire));
-    try testing.expect(std.mem.startsWith(u8, interrupted.text, "waiting\n"));
+    try testing.expectStringStartsWith(interrupted.text, "waiting\n");
     try testing.expect(std.mem.find(u8, interrupted.text, "interrupted") != null);
     try testing.expect(std.mem.find(u8, interrupted.text, "unreachable") == null);
 
@@ -4195,7 +4195,7 @@ test "lua tool bounds shared DAG return formatting and simultaneous byte+line tr
     }, .{});
     const both = dir.registry.call(both_ctx, dir.arena(), "lua", both_args);
     try testing.expect(!both.is_error);
-    try testing.expect(std.mem.startsWith(u8, both.text, "abcde\n"));
+    try testing.expectStringStartsWith(both.text, "abcde\n");
     try testing.expect(std.mem.find(u8, both.text, "kept first") == null);
     try testing.expect(std.mem.find(u8, both.text, "omitted") != null);
 
@@ -4721,7 +4721,7 @@ test "a lua script call of a tool whose background defaults to true runs as a jo
     });
     const registry = builder.registry();
 
-    var jobs = tools.Jobs.init(testing.allocator, testing.io);
+    var jobs: tools.Jobs = .init(testing.allocator, testing.io);
     defer jobs.deinit();
 
     var ctx = dir.context();
@@ -4792,7 +4792,7 @@ test "lua tool streams print live and avoids duplicating output in background jo
     });
     const registry = builder.registry();
 
-    var jobs = tools.Jobs.init(testing.allocator, testing.io);
+    var jobs: tools.Jobs = .init(testing.allocator, testing.io);
     defer jobs.deinit();
     defer gate.release.set(testing.io);
 
@@ -4858,7 +4858,7 @@ test "lua tool streams print live and avoids duplicating output in background jo
     try testing.expect(!big_started.is_error);
     _ = registry.call(small_ctx, dir.arena(), "job__wait", "{\"id\":3,\"timeout\":5}");
     const big_inspected = (try jobs.inspect(dir.arena(), "", 3)).?;
-    try testing.expect(std.mem.endsWith(u8, big_inspected.output, "\nsummary-ok"));
+    try testing.expectStringEndsWith(big_inspected.output, "\nsummary-ok");
 
     const big_ret_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script = "return string.rep('r', 128)",
@@ -6407,7 +6407,7 @@ test "lua dialog wait rejects forged, negative, float, and unowned dialog IDs" {
     for (cases) |script| {
         const out = try execute(ctx, arena, .{ .script = .{ .value = script } });
         try testing.expect(out.is_error);
-        try testing.expect(std.mem.startsWith(u8, out.text, "cannot yield from top-level script"));
+        try testing.expectStringStartsWith(out.text, "cannot yield from top-level script");
     }
     try testing.expectEqual(@as(u32, 0), tracker.waited);
     try testing.expectEqual(@as(u32, 3), tracker.closed);

@@ -438,7 +438,7 @@ test "catalog fetch sends credentials, headers and etag while reporting progress
     try testing.expectEqualSlices(u8, &.{100}, percents.seen.items);
 
     const request = try server.received();
-    try testing.expect(std.mem.startsWith(u8, request, "GET /v1/models HTTP/1.1\r\n"));
+    try testing.expectStringStartsWith(request, "GET /v1/models HTTP/1.1\r\n");
     try testing.expect(std.mem.find(u8, request, "\r\nauthorization: Bearer secret\r\n") != null);
     try testing.expect(std.mem.find(u8, request, "\r\nx-list: all\r\n") != null);
     try testing.expect(std.mem.find(u8, request, "\r\nif-none-match: \"v1\"\r\n") != null);

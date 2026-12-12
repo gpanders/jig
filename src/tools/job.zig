@@ -3718,7 +3718,7 @@ test "background and detached jobs route display and notify through Runtime with
 
     var rec: Recorded = .{};
     {
-        var jobs = Jobs.init(gpa, io);
+        var jobs: Jobs = .init(gpa, io);
         defer jobs.deinit();
         jobs.listen(.{ .ctx = &rec, .send = Recorded.onEnd });
 
@@ -3890,7 +3890,7 @@ test "Jobs.runDetachable revokes Turn capabilities after detach and preserves fo
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var jobs = Jobs.init(gpa, io);
+    var jobs: Jobs = .init(gpa, io);
     defer jobs.deinit();
 
     const TurnProbe = struct {

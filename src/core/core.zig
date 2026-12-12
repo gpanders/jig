@@ -4294,7 +4294,7 @@ const Notes = struct {
         const self: *Notes = @ptrCast(@alignCast(ctx));
         const copy = content_bundle.dupe(self.arena) catch return;
         const alert_copy = Core.dupeAlert(self.arena, alert) catch return;
-        // ziglint-ignore: Z026: best-effort startup notice capture on OOM
+        // ziglint-ignore: Z026 -- best-effort startup notice capture on OOM
         self.list.append(self.arena, .{ .kind = kindOf(level), .content = copy, .alert = alert_copy }) catch {};
     }
 
@@ -10984,19 +10984,6 @@ test "restart of a core that cannot restart fails" {
     }
 }
 
-/// The message of the last response.
-fn lastFailure(harness: *Harness) []const u8 {
-    var index = harness.log.events.items.len;
-    while (index > 0) {
-        index -= 1;
-        switch (harness.log.events.items[index]) {
-            .response => |response| return response.outcome.err.message,
-            else => {},
-        }
-    }
-    unreachable;
-}
-
 test "a second UI attaches while the first stays attached, and both get the session's messages" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
@@ -11145,12 +11132,9 @@ test "the first request holds the system prompt, the prompt and every tool" {
         try harness.run("ping");
 
         const request = harness.request(0);
-        try testing.expect(
-            std.mem.startsWith(
-                u8,
-                request.system,
-                "<section name=\"jig\">\nsystem\n\n# tools\n\nTools with a `background` argument",
-            ),
+        try testing.expectStringStartsWith(
+            request.system,
+            "<section name=\"jig\">\nsystem\n\n# tools\n\nTools with a `background` argument",
         );
         try testing.expect(std.mem.find(u8, request.system, "\n## bash\n\n- Use bash") != null);
         try expectMessages(&.{.{ .user = .{ .text = "ping" } }}, request.messages);
@@ -11620,7 +11604,7 @@ test "auto-compaction summarizes history above the token limit before the next r
         try harness.run("second");
 
         const asked = harness.request(1);
-        try testing.expect(std.mem.startsWith(u8, asked.system, "<section name=\"jig\">\nsystem\n"));
+        try testing.expectStringStartsWith(asked.system, "<section name=\"jig\">\nsystem\n");
         try expectMessages(
             &.{
                 .{ .user = .{ .text = "first" } },
@@ -11629,7 +11613,7 @@ test "auto-compaction summarizes history above the token limit before the next r
             },
             asked.messages,
         );
-        try testing.expect(std.mem.startsWith(u8, asked.messages[2].user.text, compaction.default_prompt));
+        try testing.expectStringStartsWith(asked.messages[2].user.text, compaction.default_prompt);
         try expectMessages(&.{
             .{ .summary = "the summary" },
             .{ .user = .{ .text = "second" } },
@@ -11665,7 +11649,7 @@ test "compact action summarizes with its instructions for subsequent prompts" {
         try harness.log.waitForRunEnds(ends + 1);
         const asked = harness.request(1).messages;
         try testing.expectEqual(2, asked.len);
-        try testing.expect(std.mem.endsWith(u8, asked[1].user.text, "\n\nAlso: keep the names"));
+        try testing.expectStringEndsWith(asked[1].user.text, "\n\nAlso: keep the names");
 
         try harness.run("next");
         try expectMessages(
@@ -12470,7 +12454,7 @@ test "a cd out of the writable directories asks, and an allow for the session as
         const last = harness.script.answered(5).?.messages;
         try testing.expect(std.mem.find(u8, resultText(last, "call-1"), "/work/sub") != null);
         try testing.expect(std.mem.find(u8, resultText(last, "call-2"), "/other") != null);
-        try testing.expect(std.mem.endsWith(u8, resultText(last, "call-3"), "/work: the user did not allow it"));
+        try testing.expectStringEndsWith(resultText(last, "call-3"), "/work: the user did not allow it");
         try testing.expect(std.mem.find(u8, resultText(last, "call-4"), "/work") != null);
         try testing.expect(std.mem.find(u8, resultText(last, "call-5"), "/other") != null);
     }
@@ -12518,7 +12502,7 @@ test "cd through a symlink pointing outside the working directory asks the user"
     try harness.log.waitForRunEnds(1);
     try testing.expectEqual(1, harness.log.count(.dialog_open));
     const last = harness.script.answered(1).?.messages;
-    try testing.expect(std.mem.endsWith(u8, resultText(last, "call-1"), "/other: the user did not allow it"));
+    try testing.expectStringEndsWith(resultText(last, "call-1"), "/other: the user did not allow it");
 }
 
 test "a UI cd moves the root agent and changes the header of a session with no file yet" {
@@ -13682,7 +13666,7 @@ test "run hooks mutate requests without changing session prompt, block calls and
         try harness.run("go");
 
         const changed = "<section name=\"changed\">\nChanged.\n</section>";
-        try testing.expect(std.mem.endsWith(u8, harness.request(0).system, changed));
+        try testing.expectStringEndsWith(harness.request(0).system, changed);
         try testing.expectEqual(1, std.mem.count(u8, harness.request(1).system, changed));
 
         const events = harness.log.events.items;
@@ -15559,7 +15543,7 @@ test "an agent call sends the task as a message from the caller, and the child a
         const task = harness.script.answered(2).?.messages;
         try testing.expectEqual(1, task.len);
         try testing.expectEqualStrings(harness.core.id, task[0].user.from);
-        try testing.expect(std.mem.endsWith(u8, task[0].user.text, "look"));
+        try testing.expectStringEndsWith(task[0].user.text, "look");
     }
 }
 
@@ -25434,7 +25418,7 @@ test "journalInfo returns a path that frees cleanly under the caller allocator" 
         const info = harness.core.journalInfo(harness.core.id, testing.allocator);
         defer testing.allocator.free(info.path);
         try testing.expect(info.path.len > 0);
-        try testing.expect(std.mem.endsWith(u8, info.path, Journal.extension));
+        try testing.expectStringEndsWith(info.path, Journal.extension);
         try testing.expectEqual(@as(?u64, 3), info.bytes);
     }
 }

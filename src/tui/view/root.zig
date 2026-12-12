@@ -1540,13 +1540,13 @@ test "the marks of a new look replace those drawn before" {
     defer draw_state.deinit();
     draw_state.user("hi");
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "\u{2503} hi"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(0, arena), "\u{2503} hi");
 
     var options: tui_options.Options = .{};
     options.marks.user = .{ .span = .{ .text = ">", .style = .{ .role = .accent } } };
     draw_state.setLook(.of(options));
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "> hi"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(0, arena), "> hi");
     try testing.expectEqual(themes.default.role(.accent).fg, draw_state.fixture.style(0, 0).fg);
 }
 
@@ -1563,13 +1563,13 @@ test "a prompt is plain behind its bar and a reply has clean prose" {
 
     try draw_state.redraw();
 
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "\u{2503} hi"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(0, arena), "\u{2503} hi");
     try testing.expectEqual(themes.default.user_mark.fg, draw_state.fixture.style(0, 0).fg);
     try testing.expectEqual(vaxis.Color.default, draw_state.fixture.style(2, 0).bg);
     try testing.expect(!draw_state.fixture.style(2, 0).bold);
 
     // The reply starts after a separator row.
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "  pong"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(2, arena), "  pong");
     try testing.expect(!draw_state.fixture.style(2, 2).bold);
 }
 
@@ -1586,11 +1586,11 @@ test "assistant text is plain and thinking is italic" {
 
     try draw_state.redraw();
 
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "  pong"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(0, arena), "  pong");
     try testing.expect(!draw_state.fixture.style(2, 0).bold);
     try testing.expectEqual(vaxis.Color.default, draw_state.fixture.style(2, 0).bg);
     // the thinking item starts after a separator row
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "  hm"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(2, arena), "  hm");
     try testing.expect(draw_state.fixture.style(2, 2).italic);
 }
 
@@ -1620,8 +1620,8 @@ test "the calls of an open group take one row each, dimming completed calls and 
     try testing.expectEqual(themes.default.tool_done, draw_state.fixture.style(12, 2));
     try testing.expectEqual(themes.default.tool_failed_name, draw_state.fixture.style(4, 3));
     try testing.expectEqual(themes.default.tool_failed, draw_state.fixture.style(10, 3));
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "    \u{2713} read  b.txt"));
-    try testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, try draw_state.fixture.row(2, arena), " "), "2 lines"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(2, arena), "    \u{2713} read  b.txt");
+    try testing.expectStringEndsWith(std.mem.trimEnd(u8, try draw_state.fixture.row(2, arena), " "), "2 lines");
     try testing.expectEqualStrings("", std.mem.trimEnd(u8, try draw_state.fixture.row(4, arena), " "));
 }
 
@@ -1741,8 +1741,8 @@ test "a drawn item shows its changes in the next frame" {
     try draw_state.transcript.items.items[1].assistant.text.appendSlice(testing.allocator, "ng");
     try draw_state.redraw();
 
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "    \u{2502} hi "));
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(5, arena), "  pong"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(2, arena), "    \u{2502} hi ");
+    try testing.expectStringStartsWith(try draw_state.fixture.row(5, arena), "  pong");
 
     // A second result for the same call, with text of the same length.
     draw_state.transcript.apply(.{ .tool_result = .{
@@ -1757,7 +1757,7 @@ test "a drawn item shows its changes in the next frame" {
         .time = 0,
     } });
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "    \u{2502} ho "));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(2, arena), "    \u{2502} ho ");
 }
 
 test "a collapsed call shows its summary and hides the output" {
@@ -1773,8 +1773,8 @@ test "a collapsed call shows its summary and hides the output" {
     try draw_state.redraw();
 
     const row = try draw_state.fixture.row(0, arena);
-    try testing.expect(std.mem.startsWith(u8, row, "  \u{2713} bash  echo hi"));
-    try testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, row, " "), "1.23s"));
+    try testing.expectStringStartsWith(row, "  \u{2713} bash  echo hi");
+    try testing.expectStringEndsWith(std.mem.trimEnd(u8, row, " "), "1.23s");
     try testing.expect(std.mem.find(u8, try draw_state.fixture.row(1, arena), "hi") == null);
 }
 
@@ -1791,7 +1791,7 @@ test "notices are red for errors and yellow when interrupted" {
 
     try draw_state.redraw();
 
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "  bad"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(0, arena), "  bad");
     try testing.expectEqual(@as(u8, 1), draw_state.fixture.style(2, 0).fg.index);
     try testing.expectEqual(@as(u8, 3), draw_state.fixture.style(2, 2).fg.index);
 }
@@ -1844,11 +1844,11 @@ test "text wraps by display width and wide characters take two cells" {
     try draw_state.redraw();
 
     const first = try draw_state.fixture.row(0, arena);
-    try testing.expect(std.mem.startsWith(u8, first, "  \u{4f60}"));
+    try testing.expectStringStartsWith(first, "  \u{4f60}");
     try testing.expectEqual(@as(u8, 2), draw_state.fixture.win.readCell(2, 0).?.char.width);
     // four wide glyphs per eight column row, behind the mark and left of the scrollbar
     const second = try draw_state.fixture.row(1, arena);
-    try testing.expect(std.mem.startsWith(u8, second, "  \u{4f60}"));
+    try testing.expectStringStartsWith(second, "  \u{4f60}");
 }
 
 /// `count` cells of `─`.
@@ -1890,7 +1890,7 @@ test "a queued prompt shows its first line and its sending agent behind a mark i
     const first = try draw_state.fixture.row(line, arena);
     try testing.expect(std.mem.find(u8, first, "alt+up edit") != null);
     const second = try draw_state.fixture.row(line + 1, arena);
-    try testing.expect(std.mem.startsWith(u8, second, "\u{21b3} agent 2: second "));
+    try testing.expectStringStartsWith(second, "\u{21b3} agent 2: second ");
     try testing.expectEqual(themes.default.queued.fg, draw_state.fixture.style(0, line).fg);
     try testing.expectEqual(themes.default.queued.fg, draw_state.fixture.style(2, line).fg);
     try testing.expectEqual(themes.default.queued.fg, draw_state.fixture.style(0, line + 1).fg);
@@ -1910,9 +1910,9 @@ test "the status rows show borders, the spinner and the footer" {
     try draw_state.redraw();
 
     // footer, prompt bottom border, prompt row, prompt top border
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(9, arena), "fake · /tmp"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(9, arena), "fake · /tmp");
     try testing.expectEqualStrings(try rule(arena, 40), try draw_state.fixture.row(8, arena));
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(7, arena), "hi"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(7, arena), "hi");
     try testing.expectEqualStrings(try rule(arena, 40), try draw_state.fixture.row(6, arena));
     try testing.expectEqual(themes.default.footer.fg, draw_state.fixture.style(0, 9).fg);
     try testing.expectEqual(themes.default.editor_border.fg, draw_state.fixture.style(0, 8).fg);
@@ -1963,9 +1963,9 @@ test "an empty footer takes no rows" {
     draw_state.screen.footer_rows = &.{};
 
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(9, arena), "────"));
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(8, arena), "hi"));
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(7, arena), "────"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(9, arena), "────");
+    try testing.expectStringStartsWith(try draw_state.fixture.row(8, arena), "hi");
+    try testing.expectStringStartsWith(try draw_state.fixture.row(7, arena), "────");
 }
 
 test "footer distributes one, two or three segments evenly across a row" {
@@ -2012,8 +2012,8 @@ test "each row of the footer is a row of the screen below the prompt" {
 
     try draw_state.redraw();
 
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(5, arena), "hi"));
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(6, arena), "────"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(5, arena), "hi");
+    try testing.expectStringStartsWith(try draw_state.fixture.row(6, arena), "────");
     try testing.expectEqualStrings("one                        two", try draw_state.fixture.row(7, arena));
     try testing.expectEqualStrings("second", std.mem.trimEnd(u8, try draw_state.fixture.row(8, arena), " "));
     try testing.expectEqualStrings("", std.mem.trimEnd(u8, try draw_state.fixture.row(9, arena), " "));
@@ -2032,9 +2032,9 @@ test "a window too short for every row of the footer keeps the prompt and shows 
 
     try draw_state.redraw();
 
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(1, arena), "────"));
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "hi"));
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(4, arena), "one"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(1, arena), "────");
+    try testing.expectStringStartsWith(try draw_state.fixture.row(2, arena), "hi");
+    try testing.expectStringStartsWith(try draw_state.fixture.row(4, arena), "one");
 }
 
 test "footer span uses its role style and segments show only their first line" {
@@ -2171,16 +2171,16 @@ test "the wheel and the page keys move the view and it follows the bottom again"
 
     draw_state.view.scrollUp(3);
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "  one"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(0, arena), "  one");
 
     draw_state.view.pageDown();
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "  three"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(2, arena), "  three");
     try testing.expect(draw_state.view.follow);
 
     draw_state.assistant("four");
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "  four"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(2, arena), "  four");
 }
 
 test "a scrollbar at the right shows where the view is once the transcript is taller than it" {
@@ -2207,7 +2207,7 @@ test "a scrollbar at the right shows where the view is once the transcript is ta
 
     draw_state.view.scrollUp(100);
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "  one"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(0, arena), "  one");
     try testing.expectEqualStrings(thumb, draw_state.fixture.win.readCell(19, 0).?.char.grapheme);
     try testing.expect(!std.mem.eql(u8, thumb, draw_state.fixture.win.readCell(19, rows - 1).?.char.grapheme));
 }
@@ -2403,7 +2403,7 @@ test "selection tracks text across scrolling and copies off-screen rows" {
     for (0..12) |index| draw_state.assistant(try arena.print("line {d}", .{index}));
     draw_state.view.scrollUp(100);
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "  line 0"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(0, arena), "  line 0");
 
     var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .phase = .capturing, .cmds = .empty };
     defer ctx.cmds.deinit(testing.allocator);
@@ -2416,13 +2416,13 @@ test "selection tracks text across scrolling and copies off-screen rows" {
     // The selected text moves up with the view and still shows in reverse.
     draw_state.view.scrollDown(2);
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "  line 1"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(0, arena), "  line 1");
     try testing.expect(!draw_state.fixture.style(7, 0).reverse);
 
     draw_state.view.scrollDown(100);
     try draw_state.redraw();
     const last: i16 = @intCast(draw_state.view.viewport - 1);
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(@intCast(last), arena), "  line 11"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(@intCast(last), arena), "  line 11");
     try root.captureEvent(&ctx, .{ .mouse = .{ .row = last, .col = 4, .button = .left, .mods = .{}, .type = .drag } });
     try draw_state.redraw();
     try testing.expect(draw_state.fixture.style(2, 0).reverse);
@@ -2496,7 +2496,7 @@ test "submitting jumps to the newest output" {
 
     draw_state.view.toBottom();
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "  three"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(2, arena), "  three");
 }
 
 test "the view follows a reply taller than the viewport" {
@@ -2514,19 +2514,19 @@ test "the view follows a reply taller than the viewport" {
     try draw_state.redraw();
 
     // The bottom rows of the tall item are visible and the view keeps following.
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "  f"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(2, arena), "  f");
     try testing.expect(draw_state.view.follow);
 
     draw_state.assistant("last");
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "  last"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(2, arena), "  last");
 
     var tall: std.ArrayList(u8) = .empty;
     for (0..20_000) |_| try tall.appendSlice(arena, "a  \n");
     try tall.appendSlice(arena, "end");
     draw_state.assistant(tall.items);
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "  end"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(2, arena), "  end");
 }
 
 test "a scrolled up view keeps its rows and follows again at the bottom" {
@@ -2545,11 +2545,11 @@ test "a scrolled up view keeps its rows and follows again at the bottom" {
     draw_state.view.scrollUp(2);
     try draw_state.redraw();
     try testing.expect(!draw_state.view.follow);
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "  one"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(0, arena), "  one");
 
     draw_state.assistant("four");
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "  one"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(0, arena), "  one");
 
     draw_state.view.scrollDown(4);
     try draw_state.redraw();
@@ -2557,7 +2557,7 @@ test "a scrolled up view keeps its rows and follows again at the bottom" {
 
     draw_state.assistant("five");
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "  five"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(2, arena), "  five");
 }
 
 test "not-tailing pill appears when scrolled up, highlights on new output, and clears at bottom" {
@@ -2639,11 +2639,11 @@ test "a twenty line prompt draws eight rows and keeps the transcript height" {
     try draw_state.redraw();
 
     // footer 19, bottom border 18, eight prompt rows 10-17, top border 9, padding 8, transcript 0-7
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(19, arena), "fake · /tmp"));
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(18, arena), "────"));
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(17, arena), "l19"));
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(10, arena), "l12"));
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(9, arena), "────"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(19, arena), "fake · /tmp");
+    try testing.expectStringStartsWith(try draw_state.fixture.row(18, arena), "────");
+    try testing.expectStringStartsWith(try draw_state.fixture.row(17, arena), "l19");
+    try testing.expectStringStartsWith(try draw_state.fixture.row(10, arena), "l12");
+    try testing.expectStringStartsWith(try draw_state.fixture.row(9, arena), "────");
     try testing.expect(std.mem.find(u8, try draw_state.fixture.row(8, arena), "─") == null);
 }
 
@@ -2660,7 +2660,7 @@ test "the prompt wraps by the width method of the screen" {
 
     try draw_state.redraw();
 
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(6, arena), "────"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(6, arena), "────");
     try testing.expectEqualStrings("a", draw_state.fixture.screen.readCell(6, 7).?.char.grapheme);
 }
 
@@ -2812,8 +2812,8 @@ test "a screen with more than 65535 cells draws" {
 
     try draw_state.redraw();
 
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "  hello"));
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(219, arena), "fake · /tmp"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(0, arena), "  hello");
+    try testing.expectStringStartsWith(try draw_state.fixture.row(219, arena), "fake · /tmp");
 }
 
 test "rows that the prompt gives back to the transcript are blank" {
@@ -2830,7 +2830,7 @@ test "rows that the prompt gives back to the transcript are blank" {
     try draw_state.editor.newline();
     try draw_state.editor.insert("c");
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(5, arena), "a"));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(5, arena), "a");
 
     draw_state.editor.clear();
     try draw_state.redraw();
@@ -2848,7 +2848,7 @@ test "the prompt draws the visible rows and places the cursor" {
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var editor = editors.Editor.init(testing.allocator);
+    var editor: editors.Editor = .init(testing.allocator);
     defer editor.deinit();
     for (0..20) |line| {
         try editor.insert("l");
@@ -2895,7 +2895,7 @@ test "a row that fills the width at the end of the text moves the cursor to a ne
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var editor = editors.Editor.init(testing.allocator);
+    var editor: editors.Editor = .init(testing.allocator);
     defer editor.deinit();
     try editor.insert("abcd");
 

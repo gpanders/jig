@@ -1235,7 +1235,7 @@ test "a running call shows how long it has run, in place of the summary" {
         running.now_ms = case[0];
         const row = try rowText(arena, try running.draw(arena, 30), 0);
         errdefer std.debug.print("{s}\n", .{row});
-        try testing.expect(std.mem.endsWith(u8, row, case[1]));
+        try testing.expectStringEndsWith(row, case[1]);
     }
     const surface = try running.draw(arena, 30);
     try testing.expect(cellAt(surface, 17, 0).?.style.dim);

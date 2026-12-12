@@ -9088,14 +9088,11 @@ test "lazy turn_start event supports pairs, replacements, nil validation, and po
             notices.sink(),
         );
         try testing.expectEqual(3, notices.lines.items.len);
-        try testing.expect(
-            std.mem.endsWith(u8, notices.lines.items[0].text, "event.tools.read.parameters must be a table"),
-        );
-        try testing.expect(
-            std.mem.endsWith(u8, notices.lines.items[1].text, "event.tools.read.parameters must be a table"),
-        );
-        try testing.expect(
-            std.mem.endsWith(u8, notices.lines.items[2].text, "event.tools.read.prompt must be a list of strings"),
+        try testing.expectStringEndsWith(notices.lines.items[0].text, "event.tools.read.parameters must be a table");
+        try testing.expectStringEndsWith(notices.lines.items[1].text, "event.tools.read.parameters must be a table");
+        try testing.expectStringEndsWith(
+            notices.lines.items[2].text,
+            "event.tools.read.prompt must be a list of strings",
         );
 
         try testing.expectEqual(2, shown.tools.count());
@@ -10752,7 +10749,7 @@ test "Lua wrapper replacing bash runs background=true via handoff without timeou
     }, .{});
     const started = made.call(ctx, t.dir.arena(), "bash", args_json);
     try testing.expect(!started.is_error);
-    try testing.expect(std.mem.startsWith(u8, started.text, "[started job 1 (bash) in the background;"));
+    try testing.expectStringStartsWith(started.text, "[started job 1 (bash) in the background;");
 
     const waited = made.call(ctx, t.dir.arena(), "job__wait", "{\"id\":1,\"timeout\":5}");
     try testing.expect(!waited.is_error);
@@ -13852,9 +13849,7 @@ test "Lua tool and hook participate in an agent run" {
         try log.waitForRunEnds(1);
 
         const first = script.requests.items[0];
-        try testing.expect(
-            std.mem.startsWith(u8, first.system, "<section name=\"jig\">\nsystem\n(lua)\n\n# tools\n\n"),
-        );
+        try testing.expectStringStartsWith(first.system, "<section name=\"jig\">\nsystem\n(lua)\n\n# tools\n\n");
         try testing.expectEqual(tools.builtin.len + 1, first.tools.len);
         try testing.expectEqualStrings("add", first.tools[tools.builtin.len]);
         const second = script.requests.items[1];
@@ -16394,7 +16389,7 @@ test "Lua tool composing ctx.spawn and ctx.wait matches agent__spawn" {
         const via_spawn = try Runner.run(.compose_spawn, arena, io);
         const via_agent = try Runner.run(.agent_start, arena, io);
         try testing.expectEqualStrings("agent 1 finished\n\nchild answer", via_spawn);
-        try testing.expect(std.mem.endsWith(u8, via_agent, "\n\n" ++ "agent 1 finished\n\nchild answer"));
+        try testing.expectStringEndsWith(via_agent, "\n\n" ++ "agent 1 finished\n\nchild answer");
     }
 }
 

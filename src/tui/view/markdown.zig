@@ -1153,10 +1153,10 @@ test "wide table allocates widths proportionally and wraps cells inside box bord
 
         const top = try rowText(arena, surface, 0);
         const bottom = try rowText(arena, surface, surface.size.height - 1);
-        try testing.expect(std.mem.startsWith(u8, top, "┌"));
-        try testing.expect(std.mem.endsWith(u8, top, "┐"));
-        try testing.expect(std.mem.startsWith(u8, bottom, "└"));
-        try testing.expect(std.mem.endsWith(u8, bottom, "┘"));
+        try testing.expectStringStartsWith(top, "┌");
+        try testing.expectStringEndsWith(top, "┐");
+        try testing.expectStringStartsWith(bottom, "└");
+        try testing.expectStringEndsWith(bottom, "┘");
 
         const table_width = rowDisplayWidth(ctx, top);
         try testing.expect(table_width <= max_width);

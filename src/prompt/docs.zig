@@ -206,7 +206,7 @@ test "jig docs prints the path, or the lines that hold the text in every page, w
         @as(u8, 0),
         try command(arena, testing.io, root, &.{"jig.action"}, &out.writer, &err.writer),
     );
-    try testing.expect(std.mem.endsWith(u8, out.written(), "/guide/keys.md:1: Register an action with jig.action.\n"));
+    try testing.expectStringEndsWith(out.written(), "/guide/keys.md:1: Register an action with jig.action.\n");
 
     try testing.expectEqual(@as(u8, 1), try command(arena, testing.io, root, &.{"missing"}, &out.writer, &err.writer));
     try testing.expectEqualStrings("jig: no line of the docs holds \"missing\"\n", err.written());

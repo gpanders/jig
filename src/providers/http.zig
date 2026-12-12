@@ -1366,15 +1366,12 @@ test "a streamed reply reaches the sink and the request carries the token and th
     try testing.expectEqualStrings("bash", recorder.calls.items[0].name);
 
     const request = try server.received();
-    try testing.expect(std.mem.startsWith(u8, request, "POST /chat HTTP/1.1\r\n"));
+    try testing.expectStringStartsWith(request, "POST /chat HTTP/1.1\r\n");
     try testing.expect(std.mem.find(u8, request, "\r\nauthorization: Bearer secret\r\n") != null);
-    try testing.expect(
-        std.mem.endsWith(
-            u8,
-            request,
-            "\"reasoning_effort\":\"none\",\"max_completion_tokens\":4096,\"messages\":[{\"role\":\"system\"," ++
-                "\"content\":\"\"},{\"role\":\"user\",\"content\":\"hi\"}]}",
-        ),
+    try testing.expectStringEndsWith(
+        request,
+        "\"reasoning_effort\":\"none\",\"max_completion_tokens\":4096,\"messages\":[{\"role\":\"system\"," ++
+            "\"content\":\"\"},{\"role\":\"user\",\"content\":\"hi\"}]}",
     );
 }
 
@@ -1421,7 +1418,7 @@ test "a model that sets a url is asked there" {
         &diagnostics,
     );
     try testing.expectEqualStrings("hi", recorder.text.items);
-    try testing.expect(std.mem.startsWith(u8, try server.received(), "POST /chat HTTP/1.1\r\n"));
+    try testing.expectStringStartsWith(try server.received(), "POST /chat HTTP/1.1\r\n");
 }
 
 test "a request without a token carries no authorization header" {
@@ -1997,9 +1994,7 @@ test "an error status gives the message from the error body" {
     var diagnostics: Diagnostics = .{};
 
     try testing.expectError(error.Provider, streamPrompt(testing.io, &recorder, server.url(), &abort, &diagnostics));
-    try testing.expect(
-        std.mem.startsWith(u8, diagnostics.message(), "HTTP 400: AiError: No such model: No such model nope"),
-    );
+    try testing.expectStringStartsWith(diagnostics.message(), "HTTP 400: AiError: No such model: No such model nope");
 }
 
 test "a refusal of a context that is too long is a context overflow, with the message of the server" {
@@ -2028,7 +2023,7 @@ test "a refusal of a context that is too long is a context overflow, with the me
             error.ContextOverflow,
             streamPrompt(testing.io, &recorder, server.url(), &abort, &diagnostics),
         );
-        try testing.expect(std.mem.startsWith(u8, diagnostics.message(), "HTTP 400: "));
+        try testing.expectStringStartsWith(diagnostics.message(), "HTTP 400: ");
     }
 }
 

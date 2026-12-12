@@ -1053,7 +1053,7 @@ test "a tool that replaces read keeps its place, runs in its stead and can run t
     try testing.expect(!result.is_error);
     try testing.expectEqual(2, count);
     // Each of the two replacements ran once and added its mark.
-    try testing.expect(std.mem.startsWith(u8, result.text, "[2] [2] "));
+    try testing.expectStringStartsWith(result.text, "[2] [2] ");
     try testing.expect(std.mem.find(u8, result.text, "hello") != null);
     // The replacement has no form. The first read still has one.
     try testing.expect(registry.find("read").?.previous.?.previous.?.render_call != null);
@@ -1404,7 +1404,7 @@ test "unicode-escaped background arguments route to background and strip the fla
     });
     const registry = builder.registry();
 
-    var jobs = tools.Jobs.init(testing.allocator, testing.io);
+    var jobs: tools.Jobs = .init(testing.allocator, testing.io);
     defer jobs.deinit();
     var ctx = dir.context();
     ctx.runtime = .{ .direct_jobs = &jobs };

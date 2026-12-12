@@ -629,7 +629,7 @@ test "recorded reasoning reaches the thinking sink once" {
     defer recorder.deinit();
 
     _ = try http.replay(Parser, &recorder, @embedFile("testdata/model_a_reasoning.sse"));
-    try testing.expect(std.mem.startsWith(u8, recorder.thinking.items, "We need answer only number."));
+    try testing.expectStringStartsWith(recorder.thinking.items, "We need answer only number.");
     try testing.expectEqualStrings("391", recorder.text.items);
 }
 
@@ -682,7 +682,7 @@ test "recorded replies of other models give the same text, calls, thinking and u
         defer recorder.deinit();
         try testing.expectEqual(case.finish, try http.replay(Parser, &recorder, case.events));
         try testing.expectEqualStrings(case.text, recorder.text.items);
-        try testing.expect(std.mem.startsWith(u8, recorder.thinking.items, case.thinking));
+        try testing.expectStringStartsWith(recorder.thinking.items, case.thinking);
         try testing.expectEqual(case.thinking.len == 0, recorder.thinking.items.len == 0);
         try testing.expectEqual(case.calls.len, recorder.calls.items.len);
         for (case.calls, recorder.calls.items) |want, got| {

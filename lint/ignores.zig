@@ -78,7 +78,7 @@ fn checkFile(
     if (lines.len == limit) return;
 
     const fix = if (lines.len > limit)
-        "add a justification after ':' (for example // ziglint-ignore: Z026: reason)"
+        "add a justification after '--' (for example // ziglint-ignore: Z026 -- reason)"
     else
         try arena.print("lower it in {s}", .{config.data});
     try findings.append(arena, .{
@@ -116,8 +116,7 @@ fn bareLines(arena: Allocator, ast: Ast) Allocator.Error![]const usize {
 }
 
 /// Returns true when `comment` (starting with `// ziglint-ignore`) includes a
-/// non-empty justification after its rule codes, such as
-/// `// ziglint-ignore: Z026: best-effort cleanup` or
+/// non-empty justification after `--`, such as
 /// `// ziglint-ignore: Z026 -- best-effort cleanup`.
 pub fn hasJustification(comment: []const u8) bool {
     const prefix = "// ziglint-ignore";
@@ -144,10 +143,6 @@ pub fn hasJustification(comment: []const u8) bool {
         rest = std.mem.trim(u8, rest[2..], " \t");
         return rest.len > 0;
     }
-    if (std.mem.startsWith(u8, rest, ":")) {
-        rest = std.mem.trim(u8, rest[1..], " \t");
-        return rest.len > 0;
-    }
     return false;
 }
 
@@ -156,20 +151,22 @@ fn isRuleCodePrefix(text: []const u8) ?[]const u8 {
     var i: usize = 1;
     while (i < text.len and std.ascii.isDigit(text[i])) : (i += 1) {}
     if (i == 1) return null;
-    if (i < text.len and (std.ascii.isAlphanumeric(text[i]) or text[i] == '_')) return null;
+    if (i < text.len and text[i] != ' ' and text[i] != '\t' and text[i] != ',') return null;
     return text[i..];
 }
 
 const testing = std.testing;
 
-test "hasJustification requires a reason after the ziglint rule codes" {
+test "hasJustification requires a reason after '--' following the ziglint rule codes" {
     try testing.expect(!hasJustification("// ziglint-ignore: Z026"));
     try testing.expect(!hasJustification("// ziglint-ignore: Z026, Z030"));
     try testing.expect(!hasJustification("// ziglint-ignore: Z026:"));
+    try testing.expect(!hasJustification("// ziglint-ignore: Z026: best-effort cleanup"));
+    try testing.expect(!hasJustification("// ziglint-ignore: Z026, Z030: test helper"));
     try testing.expect(!hasJustification("// ziglint-ignore: Z026 --   "));
-    try testing.expect(hasJustification("// ziglint-ignore: Z026: best-effort cleanup"));
-    try testing.expect(hasJustification("// ziglint-ignore: Z026, Z030: test helper"));
+    try testing.expect(!hasJustification("// ziglint-ignore: Z026--reason"));
     try testing.expect(hasJustification("// ziglint-ignore: Z026 -- best-effort cleanup"));
+    try testing.expect(hasJustification("// ziglint-ignore: Z026, Z030 -- test helper"));
 }
 
 test "bare ziglint-ignore directives fail when above baseline and pass when justified" {
@@ -179,7 +176,7 @@ test "bare ziglint-ignore directives fail when above baseline and pass when just
     const config: Config = .{ .root = "src", .data = "lint/ignores.zon" };
     const source =
         \\pub fn f() void {
-        \\    // ziglint-ignore: Z026: best-effort cleanup
+        \\    // ziglint-ignore: Z026 -- best-effort cleanup
         \\    _ = 1;
         \\    // ziglint-ignore: Z026
         \\    _ = 2;

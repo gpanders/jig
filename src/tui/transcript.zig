@@ -1511,7 +1511,7 @@ fn makeResult(
 
 test "a reply's items and a call's result keep the times that the core sent" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
     transcript.apply(.{ .reply_start = .{ .time = 20 } });
     transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "hm") });
@@ -1532,7 +1532,7 @@ test "a reply's items and a call's result keep the times that the core sent" {
 
 test "consecutive replies separated only by reply_start stay distinct and flush held asides" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
     transcript.setRunning(true);
 
@@ -1562,7 +1562,7 @@ test "consecutive replies separated only by reply_start stay distinct and flush 
 
 test "a call's result keeps its PNG images, and clearing the transcript drops them" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
     transcript.apply(try makeCall(gpa, "a"));
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -1588,7 +1588,7 @@ test "a call's result keeps its PNG images, and clearing the transcript drops th
 
 test "text deltas join one assistant item" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
 
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "po") });
@@ -1600,7 +1600,7 @@ test "text deltas join one assistant item" {
 
 test "nested calls go after their parent call while other items append at the end" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
 
     transcript.apply(try makeCall(gpa, "a"));
@@ -1635,7 +1635,7 @@ fn expectRunning(transcript: *const Transcript, ids: []const []const u8) !void {
 
 test "the transcript lists running calls and calls with a running background job" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
 
     transcript.apply(try makeCall(gpa, "a"));
@@ -1665,7 +1665,7 @@ fn nestedCall(gpa: std.mem.Allocator, id: []const u8, parent: ?[]const u8) !prot
 
 test "nested calls nest under the call that they run inside" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -1702,7 +1702,7 @@ test "nested calls nest under the call that they run inside" {
 
 test "nested calls arriving after assistant text for a coalesced parent stay nested and hidden" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -1731,7 +1731,7 @@ test "nested calls arriving after assistant text for a coalesced parent stay nes
 
 test "nested calls arriving during streaming do not split assistant text, thinking, or release held asides" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
 
     transcript.setRunning(true);
@@ -1758,7 +1758,7 @@ test "nested calls arriving during streaming do not split assistant text, thinki
 
 test "the calls between two replies make one group, which a reply ends" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -1812,7 +1812,7 @@ test "the calls between two replies make one group, which a reply ends" {
 
 test "thinking deltas join their own item" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
 
     transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "th") });
@@ -1826,7 +1826,7 @@ test "thinking deltas join their own item" {
 
 test "the thinking display sets every block and the blocks to come, and a click toggles one" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
 
     transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "one") });
@@ -1859,7 +1859,7 @@ test "the thinking display sets every block and the blocks to come, and a click 
 
 test "a tool result finds its call and sets the state" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
 
     transcript.apply(try makeCall(gpa, "call-1"));
@@ -1879,7 +1879,7 @@ test "a tool result finds its call and sets the state" {
 
 test "tool start keeps start time and actions until result or frees strings if unmatched" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
 
     transcript.apply(try makeCall(gpa, "call-1"));
@@ -1913,7 +1913,7 @@ fn makeOutput(gpa: std.mem.Allocator, id: []const u8, text: []const u8) !protoco
 
 test "the output of a running call grows until its result, which shows from its top" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
 
     transcript.apply(try makeCall(gpa, "call-1"));
@@ -1935,7 +1935,7 @@ test "the output of a running call grows until its result, which shows from its 
 
 test "the output of a running call keeps its last lines" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
 
     transcript.apply(try makeCall(gpa, "call-1"));
@@ -1967,7 +1967,7 @@ test "the output of a running call keeps its last lines" {
 
 test "an event is a separate item, with its source" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
 
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "working") });
@@ -1979,7 +1979,7 @@ test "an event is a separate item, with its source" {
 
 test "an event or a notice during a reply shows after it, so the reply stays whole" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
 
     transcript.setRunning(true);
@@ -1998,7 +1998,7 @@ test "an event or a notice during a reply shows after it, so the reply stays who
 
 test "a whole reply shows its thinking and text followed immediately by an event" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
 
     transcript.setRunning(true);
@@ -2018,7 +2018,7 @@ test "a whole reply shows its thinking and text followed immediately by an event
 
 test "a prompt keeps its PNG images as pictures" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
 
     const shown = try gpa.alloc(ui_content.Image, 2);
@@ -2036,7 +2036,7 @@ test "a prompt keeps its PNG images as pictures" {
 
 test "stream_discard removes failed partial thinking and text without touching earlier items" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
 
     transcript.setRunning(true);
@@ -2059,7 +2059,7 @@ test "stream_discard removes failed partial thinking and text without touching e
 
 test "a failed result marks the tool failed and notices are kept" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
 
     transcript.apply(try makeCall(gpa, "call-1"));
@@ -2073,7 +2073,7 @@ test "a failed result marks the tool failed and notices are kept" {
 
 test "the tools display opens or closes every call, and later calls follow it" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
 
     transcript.apply(try makeCall(gpa, "call-1"));
@@ -2098,7 +2098,7 @@ test "the tools display opens or closes every call, and later calls follow it" {
 
 test "toggling one item leaves the others alone" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
 
     transcript.apply(try makeCall(gpa, "call-1"));
@@ -2116,7 +2116,7 @@ test "toggling one item leaves the others alone" {
 
 test "display items start open, decode PNG pictures, break coalesced tool groups, and toggle" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
 
     transcript.apply(try makeCall(gpa, "call-1"));
@@ -2148,7 +2148,7 @@ test "display items start open, decode PNG pictures, break coalesced tool groups
 
 test "multi-line events toggle manually, single-line events do not, and setTools leaves events alone" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
 
     transcript.apply(.{ .event = .{
@@ -2179,7 +2179,7 @@ test "multi-line events toggle manually, single-line events do not, and setTools
 
 test "a result with no call and a repeated result free their strings" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
 
     transcript.apply(try makeResult(gpa, "gone", "orphan", "orphan", false));
@@ -2199,7 +2199,7 @@ test "syntax notice during job updates does not invalidate tool pointer" {
     var langs = try syntax.Languages.init(gpa, testing.io, &.{});
     defer langs.deinit();
 
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
     transcript.languages = &langs;
 
@@ -2227,7 +2227,7 @@ test "tool_call OOM at every insertTool tripwire point frees call.body without d
     const gpa = testing.allocator;
     for (std.enums.values(Transcript.insert_tool_tw.FailPoint)) |point| {
         defer Transcript.insert_tool_tw.reset();
-        var transcript = Transcript.init(gpa);
+        var transcript: Transcript = .init(gpa);
         defer transcript.deinit();
 
         Transcript.insert_tool_tw.errorAlways(point, error.OutOfMemory);
@@ -2255,7 +2255,7 @@ test "finishPrepend OOM at every tripwire point discards staged tail without lea
     const gpa = testing.allocator;
     for (std.enums.values(Transcript.finish_prepend_tw.FailPoint)) |point| {
         defer Transcript.finish_prepend_tw.reset();
-        var transcript = Transcript.init(gpa);
+        var transcript: Transcript = .init(gpa);
         defer transcript.deinit();
 
         transcript.apply(try makeCall(gpa, "live-1"));
@@ -2275,7 +2275,7 @@ test "finishPrepend OOM at every tripwire point discards staged tail without lea
 
 test "prepend replay preserves running_tools order, newest-wins tools_by_id, and shifts hover" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
 
     transcript.apply(try makeCall(gpa, "shared"));
@@ -2304,7 +2304,7 @@ test "running tool calls stay outside coalesced groups and fold in once complete
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
     transcript.setTools(.coalesced);
 
@@ -2327,7 +2327,7 @@ test "running tool calls stay outside coalesced groups and fold in once complete
 
 test "streaming tool_call updates in place when completed call arrives" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
 
     transcript.apply(.{ .tool_call = .{
@@ -2360,7 +2360,7 @@ test "streaming tool_call updates in place when completed call arrives" {
 
 test "stream_discard removes discarded streaming tool calls without leaking" {
     const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
+    var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
 
     transcript.apply(.{ .tool_call = .{

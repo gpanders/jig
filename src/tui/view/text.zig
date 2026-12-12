@@ -542,7 +542,7 @@ test "linkSegments links http and https URLs while trimming trailing punctuation
 
     try testing.expectEqualStrings("https://example.com/a_(b)", segs[1].text);
     try testing.expectEqualStrings("https://example.com/a_(b)", segs[1].link.uri);
-    try testing.expect(std.mem.startsWith(u8, segs[1].link.params, "id="));
+    try testing.expectStringStartsWith(segs[1].link.params, "id=");
 
     try testing.expectEqualStrings("), or ", segs[2].text);
     try testing.expectEqualStrings("", segs[2].link.uri);

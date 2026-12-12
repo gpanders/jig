@@ -520,7 +520,7 @@ test "jig --help prints the usage and an unknown flag fails" {
     }) |argv| {
         const result = try std.process.run(arena, testing.io, .{ .argv = argv, .environ_map = &env });
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
-        try testing.expect(std.mem.startsWith(u8, result.stdout, "Usage:"));
+        try testing.expectStringStartsWith(result.stdout, "Usage:");
         try testing.expectEqualStrings("", result.stderr);
     }
 

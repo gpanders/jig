@@ -386,7 +386,7 @@ test "render orders jig first, sorts sections and subsections as headings, drops
         const inner = try arena.dupe(Section, &.{deep});
         deep = .{ .name = try arena.print("{d}", .{level}), .sections = inner };
     }
-    try testing.expect(std.mem.endsWith(u8, try render(arena, &.{deep}), "\n###### 7\n\n###### 8\n\ndeep\n</section>"));
+    try testing.expectStringEndsWith(try render(arena, &.{deep}), "\n###### 7\n\n###### 8\n\ndeep\n</section>");
 }
 
 test "tools section renders bulleted tool guidelines replacing any previous tools section" {
@@ -506,8 +506,9 @@ test "jig section assembles base, optional agents, context, skills, docs, sandbo
         .sandbox = "A sandbox.",
     };
     const without = try render(arena, try source.sections(arena, "You help.", .{ .agents = false, .skills = false }));
-    try testing.expect(
-        std.mem.startsWith(u8, without, "<section name=\"jig\">\nYou help.\n\n# directory\n\nWorking directory: "),
+    try testing.expectStringStartsWith(
+        without,
+        "<section name=\"jig\">\nYou help.\n\n# directory\n\nWorking directory: ",
     );
     for ([_][]const u8{ "agents", "context", "skills" }) |name| {
         try testing.expect(std.mem.find(u8, without, try arena.print("\n# {s}\n", .{name})) == null);

@@ -35,10 +35,6 @@ const Out = struct {
         if (token != null) self.has_tokens = true;
     }
 
-    fn appendPlain(self: *Out, arena: Allocator, items: []const Span) Allocator.Error!void {
-        for (items) |span| try self.append(arena, span, null);
-    }
-
     fn ensureUnusedCapacity(self: *Out, arena: Allocator, count: usize) Allocator.Error!void {
         try self.spans.ensureUnusedCapacity(arena, count);
         try self.tokens.ensureUnusedCapacity(arena, count);

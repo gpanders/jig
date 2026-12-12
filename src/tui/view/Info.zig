@@ -483,10 +483,10 @@ test "a short screen clips wrapped fields above the footer divider and border" {
 
     const result = try drawInfo(&info, arena, .{ .width = 24, .height = 6 });
     try testing.expectEqual(@as(usize, 6), result.rows.len);
-    try testing.expect(std.mem.startsWith(u8, result.rows[3], "\u{251c}\u{2500}"));
+    try testing.expectStringStartsWith(result.rows[3], "\u{251c}\u{2500}");
     try testing.expect(std.mem.find(u8, result.rows[4], "Esc close") != null);
     try testing.expect(std.mem.find(u8, result.rows[4], "Click Copy") == null);
-    try testing.expect(std.mem.startsWith(u8, result.rows[5], "\u{2570}\u{2500}"));
+    try testing.expectStringStartsWith(result.rows[5], "\u{2570}\u{2500}");
 }
 
 test "a narrow screen keeps long labels and copy buttons inside the box without overlap" {

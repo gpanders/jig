@@ -258,11 +258,7 @@ test "the section segments project and global skills with names and single-line 
         "/work/app",
     );
     try testing.expect(std.mem.find(u8, global_only, "## project") == null);
-    try testing.expect(std.mem.endsWith(
-        u8,
-        global_only,
-        "\n\n## global\n\n- pdf: Read PDF files.",
-    ));
+    try testing.expectStringEndsWith(global_only, "\n\n## global\n\n- pdf: Read PDF files.");
 
     const mixed = try section(
         arena,
@@ -273,13 +269,9 @@ test "the section segments project and global skills with names and single-line 
         },
         "/work/app/",
     );
-    try testing.expect(std.mem.endsWith(
-        u8,
-        mixed,
-        "\n\n## project\n\n" ++
-            "- local: Project skill." ++
-            "\n\n## global\n\n" ++
-            "- other: Sibling dir.\n" ++
-            "- rex: Global skill.",
-    ));
+    try testing.expectStringEndsWith(mixed, "\n\n## project\n\n" ++
+        "- local: Project skill." ++
+        "\n\n## global\n\n" ++
+        "- other: Sibling dir.\n" ++
+        "- rex: Global skill.");
 }

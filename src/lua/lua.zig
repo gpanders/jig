@@ -904,7 +904,7 @@ test "a VM runs Lua code and reports an error with its message" {
         try testing.expectError(error.Lua, vm.run("error('boom')", "=test"));
         try testing.expectEqualStrings("test:1: boom", vm.takeMessage());
         try testing.expectError(error.Lua, vm.run("x = = 1", "=test"));
-        try testing.expect(std.mem.startsWith(u8, vm.takeMessage(), "test:1:"));
+        try testing.expectStringStartsWith(vm.takeMessage(), "test:1:");
         try testing.expectEqual(0, c.lua_gettop(vm.state));
 
         try vm.run("answer = answer + 1", "=test");
@@ -920,7 +920,7 @@ test "an error carries a traceback after its first line" {
         defer vm.destroy();
         try testing.expectError(error.Lua, vm.run("local function inner() error('deep') end\ninner()", "=test"));
         const full = vm.takeError();
-        try testing.expect(std.mem.startsWith(u8, full, "test:1: deep\nstack traceback:"));
+        try testing.expectStringStartsWith(full, "test:1: deep\nstack traceback:");
         try testing.expect(std.mem.find(u8, full, "inner") != null);
     }
 }
