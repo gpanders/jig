@@ -29,7 +29,7 @@ const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
 const Core = @import("core.zig").Core;
-const cache_warm = @import("cache_warm.zig");
+const cache = @import("cache.zig");
 const meter = @import("../protocol/meter.zig");
 const Outbox = @import("Outbox.zig");
 const connection = @import("connection.zig");
@@ -6462,14 +6462,14 @@ fn cacheInfo(self: *Loop, agent: *const Node) ?protocol.CacheInfo {
     const settings = self.core.currentCacheWarm();
     const model: ?*const models.Entry = if (self.core.readyModel(&self.core.root)) |ready| ready.entry else null;
     const interval_s: ?u32 = if (model) |entry| blk: {
-        const iv = cache_warm.pingInterval(cache_warm.effectiveTtl(entry));
+        const iv = cache.pingInterval(cache.effectiveTtl(entry));
         break :blk if (iv > 0) iv else null;
     } else null;
     var state = self.warmer.phase;
     var reason = self.warmer.reason;
     if (state == .idle) {
         if (model) |entry| {
-            if (cache_warm.modelIneligibleReason(settings, entry)) |why| {
+            if (cache.modelIneligibleReason(settings, entry)) |why| {
                 state = .unavailable;
                 reason = why;
             }
@@ -6532,7 +6532,7 @@ fn scheduleCacheWarm(self: *Loop) void {
     };
     const core = self.core;
     const ready = core.readyModel(session) orelse return;
-    const wait_s = switch (cache_warm.evaluate(
+    const wait_s = switch (cache.evaluate(
         core.currentCacheWarm(),
         ready.entry,
         self.warmer.prefix_tokens,
@@ -6599,7 +6599,7 @@ fn onWarmFired(self: *Loop, generation: u64, canceled: bool) void {
         self.warmer.phase = .idle;
         return;
     };
-    switch (cache_warm.evaluateAt(
+    switch (cache.evaluateAt(
         self.core.currentCacheWarm(),
         ready.entry,
         self.warmer.prefix_tokens,
@@ -6685,7 +6685,7 @@ fn onWarmPinged(self: *Loop, result: Core.WarmResult) void {
         self.warmer.reason = .cache_miss;
         return;
     };
-    if (!cache_warm.cacheStayedWarm(self.warmer.prefix_tokens, usage)) {
+    if (!cache.cacheStayedWarm(self.warmer.prefix_tokens, usage)) {
         self.warmer.phase = .stopped;
         self.warmer.reason = .cache_miss;
         return;

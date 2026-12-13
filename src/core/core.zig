@@ -38,7 +38,7 @@ const Store = @import("../session/Store.zig");
 const tripwire = @import("../base/tripwire.zig");
 const session_dirs = @import("../session/dirs.zig");
 const compaction = @import("compaction.zig");
-pub const cache_warm = @import("cache_warm.zig");
+pub const cache = @import("cache.zig");
 const agents = @import("../prompt/agents.zig");
 const FileCache = @import("../prompt/FileCache.zig");
 const Place = @import("Place.zig");
@@ -122,7 +122,7 @@ pub const Core = struct {
     restart: ?Restart,
     reload: ?Reload,
     compaction: compaction.Settings,
-    cache_warm: cache_warm.Settings,
+    cache_warm: cache.Settings,
     limits: agents.Limits,
     lua: tools.lua.Limits,
     store: Store,
@@ -698,7 +698,7 @@ pub const Core = struct {
         /// Runs the functions of extension actions.
         caller: ?actions.Caller = null,
         compaction: compaction.Settings = .{},
-        cache_warm: cache_warm.Settings = .{},
+        cache_warm: cache.Settings = .{},
         limits: agents.Limits = .{},
         lua: tools.lua.Limits = .{},
         retry: RetryPolicy = .{},
@@ -1628,7 +1628,7 @@ pub const Core = struct {
         return self.compaction;
     }
 
-    pub fn currentCacheWarm(self: *Core) cache_warm.Settings {
+    pub fn currentCacheWarm(self: *Core) cache.Settings {
         self.status_lock.lockUncancelable(self.io);
         defer self.status_lock.unlock(self.io);
         return self.cache_warm;
@@ -3124,7 +3124,7 @@ pub const Core = struct {
             .tools = task.tools,
             .model = &task.model,
             .level = task.level,
-            .max_output = cache_warm.maxOutput(task.model.shape),
+            .max_output = cache.maxOutput(task.model.shape),
             .session_id = task.session_id,
             .warm = true,
         };

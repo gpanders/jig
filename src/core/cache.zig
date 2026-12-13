@@ -1,4 +1,4 @@
-//! Cost-aware idle cache warming policy.
+//! Prompt caching policy and idle cache warming.
 
 const std = @import("std");
 const models = @import("../providers/models.zig");
