@@ -5,6 +5,7 @@ const protocol = @import("../protocol/protocol.zig");
 const wire = @import("../protocol/wire.zig");
 const Latch = @import("../base/Latch.zig");
 const peer = @import("peer.zig");
+const workaround = @import("../base/workaround.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -153,9 +154,11 @@ pub const Socket = struct {
     io: Io,
     server: net.Server,
     options: Options,
+    /// The path of the socket, owned by `gpa`.
+    path: []const u8,
     accepting: ?Io.Future(void) = null,
     answering: Io.Group = .init,
-    stopped: bool = false,
+    stopped: std.atomic.Value(bool) = .init(false),
 
     pub const Options = struct {
         decider: ?Decider = null,
@@ -175,20 +178,27 @@ pub const Socket = struct {
             // ziglint-ignore: Z026
             Io.Dir.cwd().deleteFile(io, path) catch {};
         }
-        return serve(gpa, io, server, options);
+        return serve(gpa, io, server, options, path);
     }
 
-    fn serve(gpa: Allocator, io: Io, server: net.Server, options: Options) !*Socket {
+    fn serve(gpa: Allocator, io: Io, server: net.Server, options: Options, path: []const u8) !*Socket {
         const self = try gpa.create(Socket);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .io = io, .server = server, .options = options };
+        const owned = try gpa.dupe(u8, path);
+        errdefer gpa.free(owned);
+        self.* = .{ .gpa = gpa, .io = io, .server = server, .options = options, .path = owned };
         self.accepting = try io.concurrent(accept, .{self});
         return self;
     }
 
     pub fn stop(self: *Socket) void {
-        if (self.stopped) return;
-        self.stopped = true;
+        comptime workaround.recheckAfter(
+            "0.17.1",
+            "Io.Threaded.netAcceptPosix starts its cancelable syscall once, outside the loop, " ++
+                "so canceling a blocked accept can hang when a connection arrives at the same time",
+        );
+        if (self.stopped.swap(true, .acquire)) return;
+        self.wake();
         if (self.accepting) |*task| task.cancel(self.io);
         self.server.deinit(self.io);
         self.answering.cancel(self.io);
@@ -196,7 +206,15 @@ pub const Socket = struct {
 
     pub fn destroy(self: *Socket) void {
         self.stop();
+        self.gpa.free(self.path);
         self.gpa.destroy(self);
+    }
+
+    /// Connects to the socket and closes, so that a blocked accept returns.
+    fn wake(self: *Socket) void {
+        const address = unixAddress(self.path) catch return;
+        const stream = address.connect(self.io) catch return;
+        stream.close(self.io);
     }
 
     fn accept(self: *Socket) void {
@@ -205,6 +223,10 @@ pub const Socket = struct {
                 error.Canceled => return,
                 else => continue,
             };
+            if (self.stopped.load(.acquire)) {
+                stream.close(self.io);
+                return;
+            }
             if (!self.options.admits(stream.socket.handle)) {
                 stream.close(self.io);
                 continue;
@@ -776,6 +798,49 @@ test "stop ends the checks that wait" {
     try writer.interface.flush();
     try waiter.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
     set.stop();
+}
+
+test "stop ends the accept task while clients keep connecting" {
+    const io = testing.io;
+    var tmp = try helpers.TempDir.init(io);
+    defer tmp.cleanup();
+
+    const Connector = struct {
+        io: Io,
+        path: []const u8,
+        done: *std.atomic.Value(bool),
+
+        const Self = @This();
+
+        fn run(self: *Self) void {
+            while (!self.done.load(.acquire)) {
+                const address = unixAddress(self.path) catch return;
+                const stream = address.connect(self.io) catch continue;
+                stream.close(self.io);
+            }
+        }
+    };
+
+    var done: std.atomic.Value(bool) = .init(false);
+    for (0..16) |index| {
+        const dir = try testing.allocator.print("{s}/{d}", .{ tmp.path(), index });
+        defer testing.allocator.free(dir);
+        _ = try Io.Dir.cwd().createDirPathStatus(io, dir, .default_dir);
+        const path = try Io.Dir.path.join(testing.allocator, &.{ dir, socket_name });
+        defer testing.allocator.free(path);
+        const set = try Socket.listen(testing.allocator, io, dir, .{});
+        var connector: Connector = .{ .io = io, .path = path, .done = &done };
+        var task = try io.concurrent(Connector.run, .{&connector});
+        try io.sleep(.fromMilliseconds(1), .awake);
+        const started = Io.Clock.awake.now(io);
+        set.stop();
+        const elapsed = started.untilNow(io, .awake);
+        set.destroy();
+        done.store(true, .release);
+        task.await(io);
+        done.store(false, .release);
+        try testing.expect(elapsed.nanoseconds < 2 * std.time.ns_per_s);
+    }
 }
 
 test "unixAddress rejects paths that exceed the platform sun_path limit" {
