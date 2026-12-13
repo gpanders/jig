@@ -5,7 +5,6 @@ const std = @import("std");
 const protocol = @import("../protocol/protocol.zig");
 const wire = @import("../protocol/wire.zig");
 const Journal = @import("../session/Journal.zig");
-const provider = @import("../providers/provider.zig");
 const content = @import("../protocol/content.zig");
 
 const Allocator = std.mem.Allocator;
@@ -190,7 +189,7 @@ fn emitRecord(
             errdefer gpa.free(text);
             const from = try gpa.dupe(u8, user.from orelse "");
             errdefer gpa.free(from);
-            const images = try provider.dupeImages(gpa, user.images);
+            const images = try Journal.hydrateUserImages(gpa, io, options.dir, options.session_id, user);
             sink.send(.{ .user_message = .{ .text = text, .from = from, .images = images, .time = user.time } });
         },
         .assistant => |*assistant| {
@@ -225,6 +224,27 @@ fn emitRecord(
         .tool_result => |*result| {
             for (hidden.items) |id| {
                 if (std.mem.eql(u8, id, result.call_id)) return;
+            }
+            if (result.artifacts.len > 0) {
+                const hydrated = try Journal.hydrateToolResultParts(
+                    gpa,
+                    io,
+                    options.dir,
+                    options.session_id,
+                    result,
+                );
+                errdefer content.deinitBody(gpa, hydrated);
+                const call_id = try gpa.dupe(u8, result.call_id);
+                errdefer gpa.free(call_id);
+                const summary = try wire.own(content.Block, gpa, result.summary);
+                sink.send(.{ .tool_result = .{
+                    .call_id = call_id,
+                    .is_error = result.is_error,
+                    .summary = summary,
+                    .body = hydrated,
+                    .time = result.time,
+                } });
+                return;
             }
             var stack_parts: [8]content.Part = undefined;
             var heap_parts: std.ArrayList(content.Part) = .empty;
@@ -322,16 +342,36 @@ fn isTurnBoundary(tag: RecordTag) bool {
     };
 }
 
+fn artifactWireBytes(mime: []const u8, bytes: u64) usize {
+    const raw: usize = @intCast(@min(bytes, content.max_image_bytes));
+    return if (Journal.isBinaryArtifactMime(mime)) (raw * 4) / 3 + 4 else raw;
+}
+
 fn displayArtifactWireBytes(disp: Journal.Display) usize {
     var total: usize = 0;
     for (disp.parts) |part| {
-        for (part.artifacts) |art| {
-            const raw: usize = @intCast(@min(art.bytes, content.max_image_bytes));
-            const wire_size = if (Journal.isBinaryArtifactMime(art.mime)) (raw * 4) / 3 + 4 else raw;
-            total +|= wire_size;
-        }
+        for (part.artifacts) |art| total +|= artifactWireBytes(art.mime, art.bytes);
     }
     return total;
+}
+
+fn recordArtifactWireBytes(arena: Allocator, tag: std.meta.Tag(Journal.Record), line: []const u8) !usize {
+    return switch (tag) {
+        .display => displayArtifactWireBytes((try Journal.parseRecord(arena, .display, line)).display),
+        .user => if (std.mem.find(u8, line, "\"artifacts\":[") != null) blk: {
+            const rec = try Journal.parseRecord(arena, .user, line);
+            var total: usize = 0;
+            for (rec.user.artifacts) |art| total +|= artifactWireBytes(art.mime, art.bytes);
+            break :blk total;
+        } else 0,
+        .tool_result => if (std.mem.find(u8, line, "\"artifacts\":[") != null) blk: {
+            const rec = try Journal.parseRecord(arena, .tool_result, line);
+            var total: usize = 0;
+            for (rec.tool_result.artifacts) |art| total +|= artifactWireBytes(art.mime, art.bytes);
+            break :blk total;
+        } else 0,
+        else => 0,
+    };
 }
 
 const FileTurnReader = struct {
@@ -342,13 +382,12 @@ const FileTurnReader = struct {
 
     fn entryBytes(self: FileTurnReader, line_buf: *std.ArrayList(u8), entry: Journal.FileLineRef) !usize {
         var bytes: usize = entry.len;
-        if (entry.tag == .display) {
+        if (entry.tag == .display or entry.tag == .user or entry.tag == .tool_result) {
             defer _ = self.arena.reset(.retain_capacity);
             try line_buf.resize(self.gpa, entry.len);
             const got = try self.file.readPositionalAll(self.io, line_buf.items, entry.offset);
             if (got < entry.len) return error.Invalid;
-            const rec = try Journal.parseRecord(self.arena.allocator(), .display, line_buf.items);
-            bytes +|= displayArtifactWireBytes(rec.display);
+            bytes +|= try recordArtifactWireBytes(self.arena.allocator(), entry.tag, line_buf.items);
         }
         return bytes;
     }
@@ -359,10 +398,9 @@ const TextTurnReader = struct {
 
     fn entryBytes(self: TextTurnReader, _: *std.ArrayList(u8), entry: Journal.LineRef) !usize {
         var bytes: usize = entry.line.len;
-        if (entry.tag == .display) {
+        if (entry.tag == .display or entry.tag == .user or entry.tag == .tool_result) {
             defer _ = self.arena.reset(.retain_capacity);
-            const rec = try Journal.parseRecord(self.arena.allocator(), .display, entry.line);
-            bytes +|= displayArtifactWireBytes(rec.display);
+            bytes +|= try recordArtifactWireBytes(self.arena.allocator(), entry.tag, entry.line);
         }
         return bytes;
     }
@@ -707,6 +745,42 @@ test "fromFile paginates a large journal file without reading the whole file int
     const cursor2 = try fromFile(testing.allocator, testing.io, file, cursor1, 3, .{}, &page2);
     try testing.expectEqual(@as(?u64, 235), cursor2);
     try testing.expectEqualStrings("a78", page2.items.items[1].text_delta);
+}
+
+test "fromText page budget counts externalized user and tool_result image artifact bytes" {
+    const text =
+        "{\"type\":\"session\",\"version\":1,\"id\":\"20260102T030405-0123abcd\",\"cwd\":\"/work\",\"time\":1}\n" ++
+        "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":1,\"text\":\"t0\"," ++
+        "\"artifacts\":[{\"mime\":\"image/png\",\"file\":\"a1.png\",\"bytes\":2097152}]}\n" ++
+        "{\"type\":\"assistant\",\"id\":1,\"parent\":0,\"time\":2,\"model\":\"m\",\"text\":\"a0\"}\n" ++
+        "{\"type\":\"user\",\"id\":2,\"parent\":1,\"time\":3,\"text\":\"t1\"}\n" ++
+        "{\"type\":\"assistant\",\"id\":3,\"parent\":2,\"time\":4,\"model\":\"m\",\"text\":\"a1\"," ++
+        "\"calls\":[{\"id\":\"c1\",\"name\":\"read\",\"args\":\"{}\"}]}\n" ++
+        "{\"type\":\"tool_result\",\"id\":4,\"parent\":3,\"time\":5,\"call_id\":\"c1\"," ++
+        "\"is_error\":false,\"parts\":[{\"bundle\":{}}]," ++
+        "\"artifacts\":[{\"part\":0,\"mime\":\"image/png\",\"file\":\"a2.png\",\"bytes\":2097152}]}\n";
+    const Collector = struct {
+        const Self = @This();
+        gpa: Allocator,
+        items: std.ArrayList(protocol.Message) = .empty,
+
+        pub fn send(self: *Self, msg: protocol.Message) void {
+            self.items.append(self.gpa, msg) catch unreachable;
+        }
+
+        fn deinit(self: *Self) void {
+            for (self.items.items) |m| m.deinit(self.gpa);
+            self.items.deinit(self.gpa);
+            self.* = undefined;
+        }
+    };
+
+    var out: Collector = .{ .gpa = testing.allocator };
+    defer out.deinit();
+    const cursor = try fromText(testing.allocator, text, null, 10, .{}, &out);
+    try testing.expectEqual(@as(?u64, 1), cursor);
+    try testing.expectEqual(.reply_started, std.meta.activeTag(out.items.items[0]));
+    try testing.expectEqualStrings("a0", out.items.items[1].text_delta);
 }
 
 test "fromFile hydrates display artifacts and splits pages by byte budget" {

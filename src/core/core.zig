@@ -2379,6 +2379,80 @@ pub const Core = struct {
         return out.items;
     }
 
+    pub const ExternalizedParts = struct {
+        parts: ui_content.Body,
+        artifacts: []const Journal.ToolResult.PartArtifact = &.{},
+    };
+
+    /// Writes `images` as binary files under `<session>/artifacts/` when the
+    /// session is disk-backed. Returns empty on in-memory sessions or failure so
+    /// callers fall back to inline storage without losing data.
+    pub fn externalizePromptImages(
+        self: *Core,
+        arena: std.mem.Allocator,
+        images: []const ui_content.Image,
+    ) std.mem.Allocator.Error![]const Journal.Display.Artifact {
+        if (images.len == 0) return &.{};
+        const dir = self.session_dir orelse return &.{};
+        var out: std.ArrayList(Journal.Display.Artifact) = .empty;
+        for (images) |img| {
+            const raw = (try decodeArtifactPayload(arena, img.media_type, img.data)) orelse return &.{};
+            const num = self.next_artifact.fetchAdd(1, .monotonic);
+            const name = try arena.print("a{d}{s}", .{ num, Journal.artifactExt(img.media_type) });
+            Journal.writeArtifact(self.io, dir, self.id, name, raw) catch return &.{};
+            try out.append(arena, .{ .mime = img.media_type, .file = name, .bytes = raw.len });
+        }
+        return out.items;
+    }
+
+    /// Writes supported image entries in `parts` to `<session>/artifacts/` and
+    /// returns stripped parts paired with artifact references.
+    pub fn externalizeToolResultParts(
+        self: *Core,
+        arena: std.mem.Allocator,
+        parts: ui_content.Body,
+    ) std.mem.Allocator.Error!ExternalizedParts {
+        const dir = self.session_dir orelse return .{ .parts = parts };
+        var has_image = false;
+        outer: for (parts) |part| {
+            for (part.bundle.entries) |entry| {
+                if (entry.value == .text and ui_content.isSupportedImageType(entry.mime)) {
+                    has_image = true;
+                    break :outer;
+                }
+            }
+        }
+        if (!has_image) return .{ .parts = parts };
+
+        var out_parts: std.ArrayList(ui_content.Part) = .empty;
+        var artifacts: std.ArrayList(Journal.ToolResult.PartArtifact) = .empty;
+        for (parts, 0..) |part, part_idx| {
+            var entries: std.ArrayList(ui_content.Bundle.Entry) = .empty;
+            for (part.bundle.entries) |entry| {
+                if (entry.value == .text and ui_content.isSupportedImageType(entry.mime)) {
+                    if (try decodeArtifactPayload(arena, entry.mime, entry.value.text)) |raw| {
+                        const num = self.next_artifact.fetchAdd(1, .monotonic);
+                        const name = try arena.print("a{d}{s}", .{ num, Journal.artifactExt(entry.mime) });
+                        if (Journal.writeArtifact(self.io, dir, self.id, name, raw)) |_| {
+                            try artifacts.append(arena, .{
+                                .part = @intCast(part_idx),
+                                .mime = entry.mime,
+                                .file = name,
+                                .bytes = raw.len,
+                            });
+                            continue;
+                        } else |_| {}
+                    }
+                }
+                try entries.append(arena, entry);
+            }
+            var stripped = part;
+            stripped.bundle = .{ .entries = entries.items };
+            try out_parts.append(arena, stripped);
+        }
+        return .{ .parts = out_parts.items, .artifacts = artifacts.items };
+    }
+
     fn decodeArtifactPayload(
         arena: std.mem.Allocator,
         mime: []const u8,
@@ -24093,6 +24167,102 @@ test "display tool saves artifacts, runs converters, negotiates per UI, and repl
         try testing.expect(replayed.parts[0].bundle.get("image/png") != null);
         try testing.expectEqualStrings("Summary", replayed.parts[0].bundle.plain().?);
     }
+}
+
+test "prompt and tool_result images externalize to artifacts and hydrate on replay" {
+    const io = testing.io;
+    const png_bytes = "\x89PNG\r\n\x1a\nfake-shot";
+    var b64_buf: [64]u8 = undefined;
+    const png_b64 = std.base64.standard.Encoder.encode(&b64_buf, png_bytes);
+
+    const ShotTool = struct {
+        fn run(_: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+            var local_b64: [64]u8 = undefined;
+            const b64 = std.base64.standard.Encoder.encode(&local_b64, png_bytes);
+            const entries = arena.alloc(ui_content.Bundle.Entry, 2) catch unreachable;
+            entries[0] = .{ .mime = ui_content.mime_plain, .value = .{ .text = "shot caption" } };
+            entries[1] = .{ .mime = "image/png", .value = .{ .text = arena.dupe(u8, b64) catch unreachable } };
+            const body = arena.alloc(ui_content.Part, 1) catch unreachable;
+            body[0] = .{ .bundle = .{ .entries = entries } };
+            const imgs = arena.alloc(ui_content.Image, 1) catch unreachable;
+            imgs[0] = .{ .media_type = "image/png", .data = arena.dupe(u8, b64) catch unreachable };
+            return .{ .text = "shot caption", .images = imgs, .body = body };
+        }
+    };
+
+    var tmp = try helpers.TempDir.init(io);
+    defer tmp.cleanup();
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(io, tmp.dir, session_id, "/work");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    try builder.register(.{ .name = "shot", .description = "shot", .parameters_json = "{}", .execute = ShotTool.run });
+    const reg = builder.registry();
+
+    var options = testOptions(&.{});
+    options.journal = journal;
+    options.session_dir = tmp.dir;
+    options.registry = &reg;
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{
+        .{ .calls = &.{.{ .id = "c-shot", .name = "shot", .args_json = "{}" }} },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+
+    const core = harness.core;
+    const plink = try core.connect(harness.log.deliveries(), null);
+    defer plink.close();
+    const p_imgs = try testing.allocator.alloc(ui_content.Image, 1);
+    p_imgs[0] = .{
+        .media_type = try testing.allocator.dupe(u8, "image/png"),
+        .data = try testing.allocator.dupe(u8, png_b64),
+    };
+    try testing.expect(plink.requests().send(.{
+        .id = 9,
+        .method = .{ .prompt_send = .{
+            .agent = try testing.allocator.dupe(u8, core.id),
+            .text = try testing.allocator.dupe(u8, "check [image 1]"),
+            .images = p_imgs,
+        } },
+    }));
+    try harness.log.waitForRunEnds(1);
+
+    const raw_jsonl = try tmp.dir.readFileAlloc(io, session_id ++ Journal.extension, testing.allocator, .unlimited);
+    defer testing.allocator.free(raw_jsonl);
+    try testing.expect(std.mem.find(u8, raw_jsonl, png_b64) == null);
+    var art_buf: [128]u8 = undefined;
+    _ = try tmp.dir.statFile(io, try std.mem.print(&art_buf, "{s}/artifacts/a1.png", .{core.id}), .{});
+    _ = try tmp.dir.statFile(io, try std.mem.print(&art_buf, "{s}/artifacts/a2.png", .{core.id}), .{});
+
+    var rlog: EventLog = .{ .io = io, .skip = helpers.isState };
+    defer rlog.deinit();
+    const rlink = try core.connect(rlog.deliveries(), null);
+    defer rlink.close();
+    const raccept = try testing.allocator.alloc([]const u8, 2);
+    raccept[0] = try testing.allocator.dupe(u8, "text/*");
+    raccept[1] = try testing.allocator.dupe(u8, "image/png");
+    try testing.expect(rlink.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = raccept } } }));
+    try testing.expect(rlink.requests().send(.{
+        .id = 1,
+        .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
+    }));
+    try testing.expect(rlink.requests().send(.{
+        .id = 2,
+        .method = .{ .replay = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
+    }));
+    try rlog.waitFor(.replay_ended, 1);
+    rlog.collect();
+    const replayed_user = for (rlog.events.items) |ev| {
+        if (ev == .user_message) break ev.user_message;
+    } else return error.TestExpectedEqual;
+    try testing.expectEqual(@as(usize, 1), replayed_user.images.len);
+    try testing.expectEqualStrings(png_b64, replayed_user.images[0].data);
+    const replayed_tr = for (rlog.events.items) |ev| {
+        if (ev == .tool_result) break ev.tool_result;
+    } else return error.TestExpectedEqual;
+    try testing.expectEqualStrings(png_b64, replayed_tr.body[0].bundle.get("image/png").?.text);
 }
 
 test "display with surface broadcasts surface_updated, snapshots on attach, and restores from journal" {

@@ -644,6 +644,11 @@ fn hasCompacted(self: *const Session) bool {
     return self.history.len > 0 and self.history.items(.message)[0] == .summary;
 }
 
+fn artifactSource(self: *const Session) ?Journal.ArtifactSource {
+    const dir = self.core.session_dir orelse return null;
+    return .{ .io = self.core.io, .dir = dir, .session_id = self.core.id };
+}
+
 /// Conversation entries on the branch ending at `at` (or the current position
 fn readUnrecorded(
     self: *const Session,
@@ -654,10 +659,11 @@ fn readUnrecorded(
 ) ![]const Journal.Entry {
     const text = try journal.snapshot(arena);
     const file = try Journal.read(arena, text);
+    const src = self.artifactSource();
     if (at) |target| if (file.leaf) |leaf| if (target <= leaf) {
-        return Journal.branchEntries(arena, text, target, context);
+        return Journal.branchEntriesWithArtifacts(arena, text, target, context, src);
     };
-    const base = try Journal.branchEntries(arena, text, null, context);
+    const base = try Journal.branchEntriesWithArtifacts(arena, text, null, context, src);
     const cutoff: i64 = if (file.leaf) |leaf| leaf else -1;
     var out: std.ArrayList(Journal.Entry) = .empty;
     try out.appendSlice(arena, base);
@@ -725,7 +731,7 @@ fn snapshotUnloadedEntries(
     var buffer: [4096]u8 = undefined;
     var reader = file.reader(self.core.io, &buffer);
     const text = try reader.interface.allocRemaining(scratch, .limited(1 << 30));
-    return Journal.branchEntries(scratch, text, at, context);
+    return Journal.branchEntriesWithArtifacts(scratch, text, at, context, self.artifactSource());
 }
 
 fn snapshotJournalEntries(
@@ -737,7 +743,7 @@ fn snapshotJournalEntries(
     const journal = self.journal.?;
     if (!self.unrecorded.load(.acquire)) {
         const text = try journal.snapshot(scratch);
-        return Journal.branchEntries(scratch, text, at, context);
+        return Journal.branchEntriesWithArtifacts(scratch, text, at, context, self.artifactSource());
     }
     self.history_lock.lockUncancelable(self.core.io);
     defer self.history_lock.unlock(self.core.io);
@@ -777,7 +783,13 @@ pub fn addPrompt(self: *Session, prompt: provider.Prompt, time: i64) !void {
             return err;
         };
     }
-    const id = self.recordEntry(if (self.recorder()) |journal| journal.user(prompt, time) else null);
+    const id = self.recordEntry(if (self.recorder()) |journal| blk: {
+        if (prompt.images.len == 0) break :blk journal.user(prompt, time);
+        var arena_state: std.heap.ArenaAllocator = .init(self.core.gpa);
+        defer arena_state.deinit();
+        const artifacts = self.core.externalizePromptImages(arena_state.allocator(), prompt.images) catch &.{};
+        break :blk journal.userWithArtifacts(prompt, artifacts, time);
+    } else null);
     self.history_lock.lockUncancelable(self.core.io);
     defer self.history_lock.unlock(self.core.io);
     self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .user = prompt } });
@@ -2580,11 +2592,14 @@ fn recordResult(self: *Session, stream: *const Stream, call_id: []const u8, resu
                 }
                 break :fallback list.items;
             };
-            break :blk journal.toolResult(
+            const ext = self.core.externalizeToolResultParts(arena_state.allocator(), parts) catch
+                Core.ExternalizedParts{ .parts = parts };
+            break :blk journal.toolResultWithArtifacts(
                 call_id,
                 result.is_error,
                 .{},
-                parts,
+                ext.parts,
+                ext.artifacts,
                 self.clock(),
             );
         } else null,
@@ -2719,8 +2734,10 @@ fn showResult(
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
         const parts = try tools.content.splitForModel(arena_state.allocator(), text, result.images, body);
+        const ext = self.core.externalizeToolResultParts(arena_state.allocator(), parts) catch
+            Core.ExternalizedParts{ .parts = parts };
         break :blk if (self.recorder()) |still|
-            still.toolResult(call_id, result.is_error, summary, parts, time)
+            still.toolResultWithArtifacts(call_id, result.is_error, summary, ext.parts, ext.artifacts, time)
         else
             null;
     } else null);

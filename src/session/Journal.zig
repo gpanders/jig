@@ -183,6 +183,7 @@ pub const User = struct {
     /// The sender's agent id. Null for the user.
     from: ?[]const u8 = null,
     images: []const content.Image = &.{},
+    artifacts: []const Display.Artifact = &.{},
 
     pub fn jsonStringify(self: User, json: *std.json.Stringify) Io.Writer.Error!void {
         try json.beginObject();
@@ -197,6 +198,10 @@ pub const User = struct {
         if (self.images.len > 0) {
             try json.objectField("images");
             try json.write(self.images);
+        }
+        if (self.artifacts.len > 0) {
+            try json.objectField("artifacts");
+            try json.write(self.artifacts);
         }
         try json.endObject();
     }
@@ -265,6 +270,27 @@ pub const ToolResult = struct {
     is_error: bool,
     summary: content.Block = .{},
     parts: content.Body,
+    artifacts: []const PartArtifact = &.{},
+
+    pub const PartArtifact = struct {
+        part: u32,
+        mime: []const u8,
+        file: []const u8,
+        bytes: u64 = 0,
+    };
+
+    pub fn jsonStringify(self: ToolResult, json: *std.json.Stringify) Io.Writer.Error!void {
+        try json.beginObject();
+        inline for (.{ "type", "id", "parent", "time", "call_id", "is_error", "summary", "parts" }) |name| {
+            try json.objectField(name);
+            try json.write(@field(self, name));
+        }
+        if (self.artifacts.len > 0) {
+            try json.objectField("artifacts");
+            try json.write(self.artifacts);
+        }
+        try json.endObject();
+    }
 };
 
 pub const Selection = struct {
@@ -1007,12 +1033,16 @@ pub fn read(arena: Allocator, text: []const u8) ParseError!File {
     return readLines(true, arena, text, null, null);
 }
 
-fn recordToMessage(arena: Allocator, record: Record) Allocator.Error!?struct { id: u32, message: Message } {
+fn recordToMessage(
+    arena: Allocator,
+    record: Record,
+    source: ?ArtifactSource,
+) Allocator.Error!?struct { id: u32, message: Message } {
     return switch (record) {
         .user => |r| .{ .id = r.id, .message = .{ .user = .{
             .text = r.text,
             .from = r.from orelse "",
-            .images = r.images,
+            .images = try hydrateUserImagesArena(arena, source, r.images, r.artifacts),
         } } },
         .assistant => |r| blk: {
             const calls = try arena.alloc(provider.ToolCall, r.calls.len);
@@ -1029,7 +1059,7 @@ fn recordToMessage(arena: Allocator, record: Record) Allocator.Error!?struct { i
             } } };
         },
         .tool_result => |r| blk: {
-            const model = try content.projectForModel(arena, r.parts);
+            const model = try projectToolResultForModel(arena, source, r.parts, r.artifacts);
             break :blk .{ .id = r.id, .message = .{ .tool_result = .{
                 .call_id = r.call_id,
                 .text = model.text,
@@ -1053,10 +1083,20 @@ fn recordToMessage(arena: Allocator, record: Record) Allocator.Error!?struct { i
 }
 
 pub fn branchEntries(arena: Allocator, text: []const u8, at: ?u32, context: bool) ParseError![]const Entry {
+    return branchEntriesWithArtifacts(arena, text, at, context, null);
+}
+
+pub fn branchEntriesWithArtifacts(
+    arena: Allocator,
+    text: []const u8,
+    at: ?u32,
+    context: bool,
+    source: ?ArtifactSource,
+) ParseError![]const Entry {
     const file = try readLines(false, arena, text, null, at);
     var entries: std.ArrayList(Entry) = .empty;
     for (file.path) |record| {
-        if (try recordToMessage(arena, record)) |item| {
+        if (try recordToMessage(arena, record, source)) |item| {
             try entries.append(arena, .{ .id = item.id, .message = item.message });
         } else if (record == .compaction) {
             const r = record.compaction;
@@ -1112,6 +1152,7 @@ const HistoryToolResult = struct {
     call_id: []const u8,
     is_error: bool = false,
     parts: content.Body,
+    artifacts: []const ToolResult.PartArtifact = &.{},
 
     fn toToolResult(self: HistoryToolResult) ToolResult {
         return .{
@@ -1121,6 +1162,7 @@ const HistoryToolResult = struct {
             .call_id = self.call_id,
             .is_error = self.is_error,
             .parts = self.parts,
+            .artifacts = self.artifacts,
         };
     }
 };
@@ -1337,8 +1379,8 @@ pub fn parse(gpa: Allocator, text: []const u8) ParseError!Loaded {
 
 fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: bool) ParseError!Loaded {
     var reader: Io.Reader = .fixed(text);
-    const result = parseLinearReader(gpa, &reader, damage, load_meta) catch |err| switch (err) {
-        error.Branched => return parseBranched(gpa, text, damage, load_meta),
+    const result = parseLinearReader(gpa, &reader, damage, load_meta, null) catch |err| switch (err) {
+        error.Branched => return parseBranched(gpa, text, damage, load_meta, null),
         error.ReadFailed => unreachable,
         error.Invalid, error.UnsupportedVersion, error.OutOfMemory => |parse_err| return parse_err,
     };
@@ -1425,6 +1467,7 @@ fn parseLinearReader(
     reader: *Io.Reader,
     damage: ?*Damage,
     load_meta: bool,
+    source: ?ArtifactSource,
 ) (ParseError || error{ ReadFailed, Branched })!LinearResult {
     var line_scratch: Io.Writer.Allocating = .init(gpa);
     defer line_scratch.deinit();
@@ -1533,7 +1576,7 @@ fn parseLinearReader(
                 const prompt: provider.Prompt = .{
                     .text = record.text,
                     .from = record.from orelse "",
-                    .images = record.images,
+                    .images = try hydrateUserImagesArena(arena, source, record.images, record.artifacts),
                 };
                 try appendOwned(gpa, &history, record.id, .{ .user = prompt });
                 last_time_ms = @max(last_time_ms, record.time);
@@ -1598,7 +1641,7 @@ fn parseLinearReader(
                     }
                 }
                 trailing_answered += 1;
-                const model = try content.projectForModel(arena, raw.parts);
+                const model = try projectToolResultForModel(arena, source, raw.parts, raw.artifacts);
                 try appendOwned(gpa, &history, raw.id, .{ .tool_result = .{
                     .call_id = raw.call_id,
                     .text = model.text,
@@ -1821,7 +1864,13 @@ fn parseLinearReader(
     };
 }
 
-fn parseBranched(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: bool) ParseError!Loaded {
+fn parseBranched(
+    gpa: Allocator,
+    text: []const u8,
+    damage: ?*Damage,
+    load_meta: bool,
+    source: ?ArtifactSource,
+) ParseError!Loaded {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1858,7 +1907,7 @@ fn parseBranched(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: 
             .nested_call, .display => 0,
         };
         last_time_ms = @max(last_time_ms, entry_time);
-        if (try recordToMessage(arena, entry)) |item| {
+        if (try recordToMessage(arena, entry, source)) |item| {
             try appendOwned(gpa, &history, item.id, item.message);
             resume_run = false;
             jobs_view = &.{};
@@ -2192,7 +2241,7 @@ pub fn openAgent(
     const max_agent_id = comptime std.fmt.count("{d}", .{std.math.maxInt(u32)});
     var path_buffer: [id_len + "/agents/".len + max_agent_id + extension.len]u8 = undefined;
     const path = std.mem.print(&path_buffer, "{s}/agents/{d}" ++ extension, .{ session, agent_id }) catch unreachable;
-    return self.openPath(gpa, io, dir, path, damage, true);
+    return self.openPath(gpa, io, dir, path, session, damage, true);
 }
 
 /// Reads the parent agent id from a child agent's journal header without
@@ -2298,7 +2347,7 @@ pub fn open(self: *Journal, gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8,
     // Retry once if a concurrent compressSession finished between inflate and openPath.
     for (0..2) |attempt| {
         try inflateFile(gpa, io, dir, name);
-        const loaded = self.openPath(gpa, io, dir, name, damage, false) catch |err| {
+        const loaded = self.openPath(gpa, io, dir, name, name[0..id_len], damage, false) catch |err| {
             if (attempt == 0 and err == error.FileNotFound) continue;
             return err;
         };
@@ -2357,8 +2406,9 @@ pub fn trimFile(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8) !bool {
 }
 
 /// Deletes files under `<id>/artifacts/` that are no longer referenced by any
-/// `display` record or surviving `surface` in session `id`'s root or child
-/// journals. Returns 0 without deleting anything if any journal cannot be read.
+/// `display`, `user`, `tool_result`, or surviving `surface` record in session
+/// `id`'s root or child journals. Returns 0 without deleting anything if any
+/// journal cannot be read.
 pub fn pruneArtifacts(gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8) !usize {
     var name_buffer: [id_len + extension.len]u8 = undefined;
     const name = try fileName(&name_buffer, id);
@@ -2509,6 +2559,14 @@ fn collectArtifactsFromReader(
         }
         const meta = scanPrefixMeta(line) orelse try scanLineMeta(scratch, line);
         switch (meta.tag) {
+            .user, .tool_result => if (std.mem.find(u8, line, "\"artifacts\":[") != null) {
+                const Ref = struct { file: []const u8 = "" };
+                const Refs = struct { artifacts: []const Ref = &.{} };
+                const record = try parseLine(Refs, scratch, line);
+                for (record.artifacts) |art| {
+                    if (art.file.len > 0) try referenced.put(arena, try arena.dupe(u8, art.file), {});
+                }
+            },
             .display => {
                 const record = try parseLine(Display, scratch, line);
                 try addDisplayPartArtifacts(arena, record.parts, referenced);
@@ -2822,6 +2880,7 @@ fn openPath(
     io: Io,
     dir: Io.Dir,
     path: []const u8,
+    session_id: []const u8,
     damage: ?*Damage,
     load_meta: bool,
 ) !Loaded {
@@ -2834,12 +2893,13 @@ fn openPath(
     if ((try dir.statFile(io, path, .{})).inode != (try file.stat(io)).inode) return error.FileNotFound;
     var buffer: [65536]u8 = undefined;
     var reader = file.reader(io, &buffer);
-    const linear = parseLinearReader(gpa, &reader.interface, damage, load_meta) catch |err| switch (err) {
+    const source: ArtifactSource = .{ .io = io, .dir = dir, .session_id = session_id };
+    const linear = parseLinearReader(gpa, &reader.interface, damage, load_meta, source) catch |err| switch (err) {
         error.Branched => blk: {
             try reader.seekTo(0);
             const text = try reader.interface.allocRemaining(gpa, .limited(1 << 30));
             defer gpa.free(text);
-            const loaded = try parseBranched(gpa, text, damage, load_meta);
+            const loaded = try parseBranched(gpa, text, damage, load_meta, source);
             break :blk LinearResult{ .loaded = loaded, .truncated = loaded.valid_len != text.len };
         },
         else => |other| return other,
@@ -3324,15 +3384,216 @@ fn hasMime(entries: []const content.Bundle.Entry, mime: []const u8) bool {
     return false;
 }
 
+pub const ArtifactSource = struct {
+    io: Io,
+    dir: Io.Dir,
+    session_id: []const u8,
+};
+
+fn hydrateUserImagesArena(
+    arena: Allocator,
+    source: ?ArtifactSource,
+    inline_images: []const content.Image,
+    artifacts: []const Display.Artifact,
+) Allocator.Error![]const content.Image {
+    if (artifacts.len == 0) return inline_images;
+    const src = source orelse return inline_images;
+    var out: std.ArrayList(content.Image) = .empty;
+    for (inline_images) |img| try out.append(arena, img);
+    for (artifacts) |art| {
+        const raw = (try readArtifactOrNull(
+            arena,
+            src.io,
+            src.dir,
+            src.session_id,
+            art.file,
+            content.max_image_bytes,
+        )) orelse continue;
+        const b64_len = std.base64.standard.Encoder.calcSize(raw.len);
+        const b64 = try arena.alloc(u8, b64_len);
+        _ = std.base64.standard.Encoder.encode(b64, raw);
+        try out.append(arena, .{ .media_type = art.mime, .data = b64 });
+    }
+    return out.items;
+}
+
+fn projectToolResultForModel(
+    arena: Allocator,
+    source: ?ArtifactSource,
+    parts: content.Body,
+    artifacts: []const ToolResult.PartArtifact,
+) Allocator.Error!content.ModelView {
+    if (artifacts.len == 0) return content.projectForModel(arena, parts);
+    var text_out: std.ArrayList(u8) = .empty;
+    var images: std.ArrayList(content.Image) = .empty;
+    for (parts, 0..) |part, index| {
+        if (!part.audience.model()) continue;
+        const part_art: ?ToolResult.PartArtifact = for (artifacts) |art| {
+            if (art.part == index) break art;
+        } else null;
+        const single = try content.projectForModel(arena, (&part)[0..1]);
+        if (single.images.len > 0) {
+            try images.appendSlice(arena, single.images);
+        } else if (part_art) |art| {
+            if (source) |src| {
+                if (try readArtifactOrNull(
+                    arena,
+                    src.io,
+                    src.dir,
+                    src.session_id,
+                    art.file,
+                    content.max_image_bytes,
+                )) |raw| {
+                    const b64 = try arena.alloc(u8, std.base64.standard.Encoder.calcSize(raw.len));
+                    _ = std.base64.standard.Encoder.encode(b64, raw);
+                    try images.append(arena, .{ .media_type = art.mime, .data = b64 });
+                }
+            }
+        } else {
+            try text_out.appendSlice(arena, single.text);
+        }
+    }
+    return .{
+        .text = try text_out.toOwnedSlice(arena),
+        .images = try images.toOwnedSlice(arena),
+    };
+}
+
+/// Hydrates image artifacts on a `User` record into owned base64 `content.Image`s.
+pub fn hydrateUserImages(
+    gpa: Allocator,
+    io: ?Io,
+    dir: ?Io.Dir,
+    session_id: []const u8,
+    record: *const User,
+) Allocator.Error![]const content.Image {
+    if (record.artifacts.len == 0 or io == null or dir == null) {
+        return provider.dupeImages(gpa, record.images);
+    }
+    var out: std.ArrayList(content.Image) = .empty;
+    errdefer {
+        for (out.items) |img| {
+            gpa.free(img.media_type);
+            gpa.free(img.data);
+        }
+        out.deinit(gpa);
+    }
+    for (record.images) |img| {
+        const media_type = try gpa.dupe(u8, img.media_type);
+        errdefer gpa.free(media_type);
+        const data = try gpa.dupe(u8, img.data);
+        errdefer gpa.free(data);
+        try out.append(gpa, .{ .media_type = media_type, .data = data });
+    }
+    for (record.artifacts) |art| {
+        const raw = (try readArtifactOrNull(
+            gpa,
+            io.?, // lint-ignore: J011 -- guarded by `io == null` check above
+            dir.?, // lint-ignore: J011 -- guarded by `dir == null` check above
+            session_id,
+            art.file,
+            content.max_image_bytes,
+        )) orelse continue;
+        defer gpa.free(raw);
+        const media_type = try gpa.dupe(u8, art.mime);
+        errdefer gpa.free(media_type);
+        const b64 = try gpa.alloc(u8, std.base64.standard.Encoder.calcSize(raw.len));
+        errdefer gpa.free(b64);
+        _ = std.base64.standard.Encoder.encode(b64, raw);
+        try out.append(gpa, .{ .media_type = media_type, .data = b64 });
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+/// Hydrates image artifacts on a `ToolResult` record into a UI-ready body slice.
+pub fn hydrateToolResultParts(
+    gpa: Allocator,
+    io: ?Io,
+    dir: ?Io.Dir,
+    session_id: []const u8,
+    record: *const ToolResult,
+) Allocator.Error![]content.Part {
+    var parts: std.ArrayList(content.Part) = .empty;
+    errdefer {
+        for (parts.items) |p| deep.deinit(gpa, p);
+        parts.deinit(gpa);
+    }
+    for (record.parts, 0..) |part, index| {
+        if (!part.audience.ui()) continue;
+        var entries: std.ArrayList(content.Bundle.Entry) = .empty;
+        errdefer {
+            for (entries.items) |e| {
+                gpa.free(e.mime);
+                e.value.deinit(gpa);
+            }
+            entries.deinit(gpa);
+        }
+        for (part.bundle.entries) |entry| {
+            const mime = try gpa.dupe(u8, entry.mime);
+            errdefer gpa.free(mime);
+            const value = try entry.value.dupe(gpa);
+            errdefer value.deinit(gpa);
+            try entries.append(gpa, .{ .mime = mime, .value = value });
+        }
+        if (io != null and dir != null) {
+            for (record.artifacts) |art| {
+                if (art.part != index) continue;
+                const raw = (try readArtifactOrNull(
+                    gpa,
+                    io.?, // lint-ignore: J011 -- guarded by `io != null` check above
+                    dir.?, // lint-ignore: J011 -- guarded by `dir != null` check above
+                    session_id,
+                    art.file,
+                    content.max_image_bytes,
+                )) orelse continue;
+                defer gpa.free(raw);
+                const mime = try gpa.dupe(u8, art.mime);
+                errdefer gpa.free(mime);
+                const b64 = try gpa.alloc(u8, std.base64.standard.Encoder.calcSize(raw.len));
+                errdefer gpa.free(b64);
+                _ = std.base64.standard.Encoder.encode(b64, raw);
+                try entries.append(gpa, .{ .mime = mime, .value = .{ .text = b64 } });
+            }
+        }
+        if (entries.items.len == 0) {
+            entries.deinit(gpa);
+            continue;
+        }
+        try parts.ensureUnusedCapacity(gpa, 1);
+        const title = if (part.title) |t| try gpa.dupe(u8, t) else null;
+        errdefer if (title) |t| gpa.free(t);
+        const file = if (part.file) |f| try deep.dupe(gpa, f) else null;
+        errdefer if (file) |f| deep.deinit(gpa, f);
+        parts.appendAssumeCapacity(.{
+            .audience = .both,
+            .title = title,
+            .file = file,
+            .bundle = .{ .entries = try entries.toOwnedSlice(gpa) },
+        });
+    }
+    return parts.toOwnedSlice(gpa);
+}
+
 /// `time` is in Unix milliseconds.
 pub fn user(self: *Journal, prompt: provider.Prompt, time: i64) Error!u32 {
+    return self.userWithArtifacts(prompt, &.{}, time);
+}
+
+/// Appends a `user` prompt whose images may be externalized to `<session>/artifacts/`.
+pub fn userWithArtifacts(
+    self: *Journal,
+    prompt: provider.Prompt,
+    artifacts: []const Display.Artifact,
+    time: i64,
+) Error!u32 {
     return self.appendRecord(User{
         .id = self.next_id,
         .parent = self.leaf,
         .time = time,
         .text = prompt.text,
         .from = if (prompt.from.len > 0) prompt.from else null,
-        .images = prompt.images,
+        .images = if (artifacts.len > 0) &.{} else prompt.images,
+        .artifacts = artifacts,
     });
 }
 
@@ -3369,6 +3630,20 @@ pub fn toolResult(
     parts: content.Body,
     time: i64,
 ) Error!u32 {
+    return self.toolResultWithArtifacts(call_id, is_error, summary, parts, &.{}, time);
+}
+
+/// Records a tool result whose binary image entries may be externalized to
+/// `<session>/artifacts/`. `time` is in Unix milliseconds.
+pub fn toolResultWithArtifacts(
+    self: *Journal,
+    call_id: []const u8,
+    is_error: bool,
+    summary: content.Block,
+    parts: content.Body,
+    artifacts: []const ToolResult.PartArtifact,
+    time: i64,
+) Error!u32 {
     return self.appendRecord(ToolResult{
         .id = self.next_id,
         .parent = self.leaf,
@@ -3377,6 +3652,7 @@ pub fn toolResult(
         .is_error = is_error,
         .summary = summary,
         .parts = parts,
+        .artifacts = artifacts,
     });
 }
 
@@ -4849,6 +5125,118 @@ test "pruneArtifacts reads compressed child journals and aborts on corrupt child
     const removed = try pruneArtifacts(testing.allocator, io, tmp.dir, test_id);
     try testing.expectEqual(@as(usize, 0), removed);
     _ = try tmp.dir.statFile(io, test_id ++ "/artifacts/a4.html", .{});
+}
+
+test "user and tool_result image artifacts hydrate on open and survive pruneArtifacts" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const png_bytes = "\x89PNG\r\n\x1a\nimg";
+    var b64_buf: [64]u8 = undefined;
+    const png_b64 = std.base64.standard.Encoder.encode(&b64_buf, png_bytes);
+
+    var root: Journal = undefined;
+    try root.create(io, tmp.dir, test_id, "/work");
+    try writeArtifact(io, tmp.dir, test_id, "a1.png", png_bytes);
+    try writeArtifact(io, tmp.dir, test_id, "a2.png", png_bytes);
+    const user_arts = [_]Display.Artifact{.{ .mime = "image/png", .file = "a1.png", .bytes = png_bytes.len }};
+    _ = try root.userWithArtifacts(.{ .text = "see [image 1]" }, &user_arts, 1);
+    const call: provider.ToolCall = .{ .id = "c1", .name = "read", .args_json = "{}" };
+    _ = try root.assistant("fake/m", .{ .text = "", .tool_calls = &.{call} }, &.{null}, 2);
+    const parts = [_]content.Part{
+        .{ .audience = .model_only, .bundle = .{ .entries = &.{
+            .{ .mime = content.mime_plain, .value = .{ .text = "Read photo.png" } },
+        } } },
+        .{ .audience = .both, .bundle = .{ .entries = &.{
+            .{ .mime = content.mime_plain, .value = .{ .text = "UI-only caption" } },
+        } } },
+    };
+    const tr_arts = [_]ToolResult.PartArtifact{.{
+        .part = 1,
+        .mime = "image/png",
+        .file = "a2.png",
+        .bytes = png_bytes.len,
+    }};
+    _ = try root.toolResultWithArtifacts("c1", false, .{}, &parts, &tr_arts, 3);
+    root.close();
+
+    const raw_jsonl = try tmp.dir.readFileAlloc(io, test_id ++ extension, testing.allocator, .unlimited);
+    defer testing.allocator.free(raw_jsonl);
+    try testing.expect(std.mem.find(u8, raw_jsonl, png_b64) == null);
+
+    try testing.expectEqual(@as(usize, 0), try pruneArtifacts(testing.allocator, io, tmp.dir, test_id));
+    _ = try tmp.dir.statFile(io, test_id ++ "/artifacts/a1.png", .{});
+    _ = try tmp.dir.statFile(io, test_id ++ "/artifacts/a2.png", .{});
+
+    var reopened: Journal = undefined;
+    const loaded = try reopened.open(testing.allocator, io, tmp.dir, test_id, null);
+    defer loaded.deinit(testing.allocator);
+    reopened.close();
+    const msgs = loaded.history.items(.message);
+    try testing.expectEqual(@as(usize, 3), msgs.len);
+    try testing.expectEqual(@as(usize, 1), msgs[0].user.images.len);
+    try testing.expectEqualStrings("image/png", msgs[0].user.images[0].media_type);
+    try testing.expectEqualStrings(png_b64, msgs[0].user.images[0].data);
+    try testing.expectEqualStrings("Read photo.png", msgs[2].tool_result.text);
+    try testing.expectEqual(@as(usize, 1), msgs[2].tool_result.images.len);
+    try testing.expectEqualStrings("image/png", msgs[2].tool_result.images[0].media_type);
+    try testing.expectEqualStrings(png_b64, msgs[2].tool_result.images[0].data);
+}
+
+test "branched openPath hydrates image artifacts and missing artifacts skip empty parts" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const png_bytes = "\x89PNG\r\n\x1a\nbranch";
+    var b64_buf: [64]u8 = undefined;
+    const png_b64 = std.base64.standard.Encoder.encode(&b64_buf, png_bytes);
+
+    var j: Journal = undefined;
+    try j.create(io, tmp.dir, test_id, "/work");
+    try writeArtifact(io, tmp.dir, test_id, "a1.png", png_bytes);
+    const root_id = try j.user(.{ .text = "start" }, 1);
+    _ = try j.user(.{ .text = "dead branch" }, 2);
+    j.leaf = root_id;
+    _ = try j.userWithArtifacts(.{ .text = "active branch" }, &.{.{
+        .mime = "image/png",
+        .file = "a1.png",
+        .bytes = png_bytes.len,
+    }}, 3);
+    const call: provider.ToolCall = .{ .id = "c1", .name = "read", .args_json = "{}" };
+    _ = try j.assistant("fake/m", .{ .text = "", .tool_calls = &.{call} }, &.{null}, 4);
+    const tr_parts = [_]content.Part{.{ .audience = .both, .bundle = .{ .entries = &.{} } }};
+    const tr_arts = [_]ToolResult.PartArtifact{.{
+        .part = 0,
+        .mime = "image/png",
+        .file = "missing.png",
+        .bytes = 12,
+    }};
+    _ = try j.toolResultWithArtifacts("c1", false, .{}, &tr_parts, &tr_arts, 5);
+    j.close();
+
+    var reopened: Journal = undefined;
+    const loaded = try reopened.open(testing.allocator, io, tmp.dir, test_id, null);
+    defer loaded.deinit(testing.allocator);
+    reopened.close();
+    const msgs = loaded.history.items(.message);
+    try testing.expectEqual(@as(usize, 4), msgs.len);
+    try testing.expectEqual(@as(usize, 1), msgs[1].user.images.len);
+    try testing.expectEqualStrings(png_b64, msgs[1].user.images[0].data);
+    try testing.expectEqualStrings("", msgs[3].tool_result.text);
+    try testing.expectEqual(@as(usize, 0), msgs[3].tool_result.images.len);
+
+    const record: ToolResult = .{
+        .id = 4,
+        .parent = 3,
+        .time = 5,
+        .call_id = "c1",
+        .is_error = false,
+        .parts = &tr_parts,
+        .artifacts = &tr_arts,
+    };
+    const hydrated = try hydrateToolResultParts(testing.allocator, io, tmp.dir, test_id, &record);
+    defer content.deinitBody(testing.allocator, hydrated);
+    try testing.expectEqual(@as(usize, 0), hydrated.len);
 }
 
 test "title records keep the latest title, clear on empty, and defer until first message" {
