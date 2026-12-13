@@ -2313,9 +2313,282 @@ pub fn open(self: *Journal, gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8,
     return error.FileNotFound;
 }
 
+/// Trims session `id`'s root and child journals in place and prunes unreferenced
+/// artifact files, without compressing any file. Leaves the session unchanged
+/// when its root journal is in use.
+pub fn trimSession(gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8) !void {
+    var name_buffer: [id_len + extension.len]u8 = undefined;
+    const name = try fileName(&name_buffer, id);
+    const file = dir.openFile(io, name, .{ .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+        error.FileNotFound, error.WouldBlock => return,
+        else => return err,
+    };
+    defer file.close(io);
+    const stat = try file.stat(io);
+    const path_stat = dir.statFile(io, name, .{}) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    if (path_stat.inode != stat.inode) return;
+
+    const session = name[0..id_len];
+    var path_buffer: [id_len + "/agents".len]u8 = undefined;
+    try trimDir(gpa, io, dir, try std.mem.print(&path_buffer, "{s}/agents", .{session}), extension);
+    try trimLockedFile(gpa, io, dir, name, file, stat);
+    _ = try pruneArtifacts(gpa, io, dir, session);
+}
+
+/// Trims a single journal file in place, preserving its timestamps. Returns
+/// false when the file is missing or another process holds its lock.
+pub fn trimFile(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8) !bool {
+    const file = dir.openFile(io, path, .{ .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+        error.FileNotFound, error.WouldBlock => return false,
+        else => return err,
+    };
+    defer file.close(io);
+    const stat = try file.stat(io);
+    const path_stat = dir.statFile(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    if (path_stat.inode != stat.inode) return false;
+    try trimLockedFile(gpa, io, dir, path, file, stat);
+    return true;
+}
+
+/// Deletes files under `<id>/artifacts/` that are no longer referenced by any
+/// `display` record or surviving `surface` in session `id`'s root or child
+/// journals. Returns 0 without deleting anything if any journal cannot be read.
+pub fn pruneArtifacts(gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8) !usize {
+    var name_buffer: [id_len + extension.len]u8 = undefined;
+    const name = try fileName(&name_buffer, id);
+    const session = name[0..id_len];
+    var art_path_buf: [id_len + "/artifacts".len]u8 = undefined;
+    const art_path = try std.mem.print(&art_path_buf, "{s}/artifacts", .{session});
+    var art_dir = dir.openDir(io, art_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return 0,
+        else => return err,
+    };
+    defer art_dir.close(io);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var referenced: std.StringHashMapUnmanaged(void) = .empty;
+    const scanned = collectSessionArtifacts(gpa, arena, io, dir, session, &referenced) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return 0,
+    };
+    if (!scanned) return 0;
+
+    var stale: std.ArrayList([]u8) = .empty;
+    var entries = art_dir.iterate();
+    while (try entries.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        const base = if (std.mem.endsWith(u8, entry.name, ".gz"))
+            entry.name[0 .. entry.name.len - ".gz".len]
+        else
+            entry.name;
+        if (!referenced.contains(base)) try stale.append(arena, try arena.dupe(u8, entry.name));
+    }
+    var removed: usize = 0;
+    for (stale.items) |entry_name| {
+        art_dir.deleteFile(io, entry_name) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        removed += 1;
+    }
+    return removed;
+}
+
+fn collectSessionArtifacts(
+    gpa: Allocator,
+    arena: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    session: []const u8,
+    referenced: *std.StringHashMapUnmanaged(void),
+) !bool {
+    var root_buf: [id_len + compressed_extension.len]u8 = undefined;
+    const plain = try std.mem.print(&root_buf, "{s}" ++ extension, .{session});
+    if (!try collectJournalPathArtifacts(gpa, arena, io, dir, plain, false, referenced)) {
+        const gz = try std.mem.print(&root_buf, "{s}" ++ compressed_extension, .{session});
+        if (!try collectJournalPathArtifacts(gpa, arena, io, dir, gz, true, referenced)) return false;
+    }
+
+    var agents_buf: [id_len + "/agents".len]u8 = undefined;
+    const agents_path = try std.mem.print(&agents_buf, "{s}/agents", .{session});
+    var sub = dir.openDir(io, agents_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return true,
+        else => return err,
+    };
+    defer sub.close(io);
+    var entries = sub.iterate();
+    while (try entries.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (std.mem.endsWith(u8, entry.name, extension)) {
+            if (!try collectJournalPathArtifacts(gpa, arena, io, sub, entry.name, false, referenced)) return false;
+        } else if (std.mem.endsWith(u8, entry.name, compressed_extension)) {
+            const plain_name = entry.name[0 .. entry.name.len - ".gz".len];
+            if (sub.statFile(io, plain_name, .{})) |_| continue else |_| {}
+            if (!try collectJournalPathArtifacts(gpa, arena, io, sub, entry.name, true, referenced)) return false;
+        }
+    }
+    return true;
+}
+
+fn collectJournalPathArtifacts(
+    gpa: Allocator,
+    arena: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    path: []const u8,
+    compressed: bool,
+    referenced: *std.StringHashMapUnmanaged(void),
+) !bool {
+    const file = dir.openFile(io, path, .{ .mode = .read_only }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    defer file.close(io);
+    var read_buffer: [65536]u8 = undefined;
+    var file_reader = file.reader(io, &read_buffer);
+    if (!compressed) {
+        try collectArtifactsFromReader(gpa, arena, &file_reader.interface, referenced);
+        return true;
+    }
+    const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
+    defer gpa.free(window);
+    var decompress: std.compress.flate.Decompress = .init(&file_reader.interface, .gzip, window);
+    try collectArtifactsFromReader(gpa, arena, &decompress.reader, referenced);
+    return true;
+}
+
+fn readStreamedLine(
+    reader: *Io.Reader,
+    scratch: *Io.Writer.Allocating,
+) (error{ReadFailed} || Allocator.Error)!NextLine {
+    scratch.clearRetainingCapacity();
+    _ = reader.streamDelimiter(&scratch.writer, '\n') catch |err| switch (err) {
+        error.EndOfStream => return if (scratch.written().len > 0) .eof_truncated else .eof_clean,
+        error.WriteFailed => return error.OutOfMemory,
+        error.ReadFailed => return error.ReadFailed,
+    };
+    reader.toss(1);
+    const line = scratch.written();
+    if (!isCrashDamage(line)) return .{ .line = line };
+    return damagedLine(reader, line);
+}
+
+fn collectArtifactsFromReader(
+    gpa: Allocator,
+    arena: Allocator,
+    reader: *Io.Reader,
+    referenced: *std.StringHashMapUnmanaged(void),
+) !void {
+    var scratch_state: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    var line_scratch: Io.Writer.Allocating = .init(gpa);
+    defer line_scratch.deinit();
+
+    var loaded_surfaces: std.ArrayList(LoadedSurface) = .empty;
+    defer deinitLoadedSurfaces(gpa, &loaded_surfaces);
+    var saw_header = false;
+    while (true) {
+        defer _ = scratch_state.reset(.retain_capacity);
+        const line = switch (try readStreamedLine(reader, &line_scratch)) {
+            .line => |line| line,
+            .eof_clean, .eof_truncated => break,
+        };
+        if (!saw_header) {
+            try checkHeader(try parseLine(Header, scratch, line));
+            saw_header = true;
+            continue;
+        }
+        const meta = scanPrefixMeta(line) orelse try scanLineMeta(scratch, line);
+        switch (meta.tag) {
+            .display => {
+                const record = try parseLine(Display, scratch, line);
+                try addDisplayPartArtifacts(arena, record.parts, referenced);
+            },
+            .surface => {
+                const record = try parseLine(Surface, scratch, line);
+                try upsertLoadedSurface(gpa, &loaded_surfaces, record);
+            },
+            .surface_remove => {
+                const record = try parseLine(SurfaceRemove, scratch, line);
+                removeLoadedSurface(gpa, &loaded_surfaces, record.surface);
+            },
+            else => {},
+        }
+    }
+    if (!saw_header) return error.Invalid;
+    for (loaded_surfaces.items) |item| {
+        if (item.data_file.len > 0) try referenced.put(arena, try arena.dupe(u8, item.data_file), {});
+        try addDisplayPartArtifacts(arena, item.parts, referenced);
+    }
+}
+
+fn addDisplayPartArtifacts(
+    arena: Allocator,
+    parts: []const Display.Part,
+    referenced: *std.StringHashMapUnmanaged(void),
+) Allocator.Error!void {
+    for (parts) |part| {
+        for (part.artifacts) |art| {
+            if (art.file.len > 0) try referenced.put(arena, try arena.dupe(u8, art.file), {});
+        }
+    }
+}
+
+fn trimDir(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8, suffix: []const u8) !void {
+    var sub = dir.openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer sub.close(io);
+    var names = try collectMatchingNames(gpa, io, sub, suffix);
+    defer {
+        for (names.items) |name| gpa.free(name);
+        names.deinit(gpa);
+    }
+    for (names.items) |name| {
+        _ = trimFile(gpa, io, sub, name) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+    }
+}
+
+fn trimLockedFile(
+    gpa: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    path: []const u8,
+    file: Io.File,
+    stat: Io.File.Stat,
+) !void {
+    var atomic = try dir.createFileAtomic(io, path, .{ .permissions = private_file, .replace = true });
+    defer atomic.deinit(io);
+    var write_buffer: [65536]u8 = undefined;
+    var out = atomic.file.writer(io, &write_buffer);
+    try trim(gpa, io, file, &out.interface);
+    try out.interface.flush();
+    try atomic.file.setTimestamps(io, .{
+        .access_timestamp = .init(stat.atime),
+        .modify_timestamp = .{ .new = stat.mtime },
+    });
+    try atomic.file.sync(io);
+    try atomic.file.lock(io, .exclusive);
+    try atomic.replace(io);
+}
+
 /// Compresses session `id`'s journal, child agent journals, and spilled outputs
-/// for cold storage. Trims each journal first. Leaves the session unchanged
-/// when its journal is in use. `open` inflates the files again.
+/// for cold storage. Trims each journal and prunes unreferenced artifacts first.
+/// Leaves the session unchanged when its journal is in use. `open` inflates the
+/// files again.
 pub fn compressSession(gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8) !void {
     var name_buffer: [id_len + extension.len]u8 = undefined;
     const name = try fileName(&name_buffer, id);
@@ -2331,10 +2604,10 @@ pub fn compressSession(gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8) !voi
     };
     if (path_stat.inode != stat.inode) return;
 
-    // Compress child directories while holding the root session lock.
     var path_buffer: [id_len + "/artifacts".len]u8 = undefined;
     try compressDir(gpa, io, dir, try std.mem.print(&path_buffer, "{s}/agents", .{id}), extension, true);
     try compressDir(gpa, io, dir, try std.mem.print(&path_buffer, "{s}/output", .{id}), ".txt", false);
+    _ = try pruneArtifacts(gpa, io, dir, name[0..id_len]);
     try compressArtifactsDir(gpa, io, dir, try std.mem.print(&path_buffer, "{s}/artifacts", .{id}));
     try compressLockedFile(gpa, io, dir, name, file, stat, true);
 }
@@ -4482,6 +4755,100 @@ test "display records stay out of model history, preserve tool pairing, and comp
     try testing.expectEqualStrings("<h1>Diagram</h1>", hydrated[0].bundle.get(content.mime_html).?.text);
     try testing.expect(hydrated[0].bundle.get("image/png") != null);
     try testing.expectEqualStrings("Architecture diagram", hydrated[0].bundle.plain().?);
+}
+
+test "trimSession trims state and prunes dead surface artifacts without compressing" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+
+    var root: Journal = undefined;
+    try root.create(io, tmp.dir, test_id, "/work");
+    _ = try root.user(.{ .text = "hi" }, 1);
+    _ = try root.assistant("fake/m", .{
+        .text = "old",
+        .tool_calls = &.{},
+        .state = .{ .shape = .gemini, .model = "fake/m", .json = "{\"sig\":\"old\"}" },
+    }, &.{}, 2);
+    _ = try root.compaction("sum", 0, 100, 10, "fake/m", null);
+    try writeArtifact(io, tmp.dir, test_id, "a1.html", "<p>disp</p>");
+    try writeArtifact(io, tmp.dir, test_id, "a2.html", "<p>old-surf</p>");
+    try writeArtifact(io, tmp.dir, test_id, "a3.json", "{\"v\":1}");
+    try writeArtifact(io, tmp.dir, test_id, "a4.html", "<p>live-surf</p>");
+    try writeArtifact(io, tmp.dir, test_id, "a5.json", "{\"v\":2}");
+    try writeArtifact(io, tmp.dir, test_id, "a6.html", "<p>removed</p>");
+    try writeArtifact(io, tmp.dir, test_id, "a7.html", "<p>child-disp</p>");
+    _ = try root.display(&.{.{ .artifacts = &.{.{ .mime = content.mime_html, .file = "a1.html", .bytes = 11 }} }}, 3);
+    _ = try root.surface("dash", "", "Dash", &.{.{
+        .artifacts = &.{.{ .mime = content.mime_html, .file = "a2.html", .bytes = 15 }},
+    }}, "", "a3.json", &.{}, 4);
+    _ = try root.surface("dash", "", "Dash", &.{.{
+        .artifacts = &.{.{ .mime = content.mime_html, .file = "a4.html", .bytes = 16 }},
+    }}, "", "a5.json", &.{}, 5);
+    _ = try root.surface("temp", "", "Temp", &.{.{
+        .artifacts = &.{.{ .mime = content.mime_html, .file = "a6.html", .bytes = 14 }},
+    }}, "", "", &.{}, 6);
+    _ = try root.surfaceRemove("temp", 7);
+    root.close();
+
+    var child: Journal = undefined;
+    try child.createAgent(io, tmp.dir, test_id, 1, "/work", .{});
+    _ = try child.display(&.{.{ .artifacts = &.{.{ .mime = content.mime_html, .file = "a7.html", .bytes = 17 }} }}, 8);
+    child.close();
+
+    try trimSession(testing.allocator, io, tmp.dir, test_id);
+
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, test_id ++ compressed_extension, .{}));
+    _ = try tmp.dir.statFile(io, test_id ++ "/artifacts/a1.html", .{});
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, test_id ++ "/artifacts/a2.html", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, test_id ++ "/artifacts/a3.json", .{}));
+    _ = try tmp.dir.statFile(io, test_id ++ "/artifacts/a4.html", .{});
+    _ = try tmp.dir.statFile(io, test_id ++ "/artifacts/a5.json", .{});
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, test_id ++ "/artifacts/a6.html", .{}));
+    _ = try tmp.dir.statFile(io, test_id ++ "/artifacts/a7.html", .{});
+
+    const trimmed_text = try tmp.dir.readFileAlloc(io, test_id ++ extension, testing.allocator, .unlimited);
+    defer testing.allocator.free(trimmed_text);
+    try testing.expect(std.mem.find(u8, trimmed_text, "\"sig\":\"old\"") == null);
+}
+
+test "pruneArtifacts reads compressed child journals and aborts on corrupt child" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+
+    const big = try testing.allocator.alloc(u8, 80 * 1024);
+    defer testing.allocator.free(big);
+    @memset(big, 'x');
+
+    var root: Journal = undefined;
+    try root.create(io, tmp.dir, test_id, "/work");
+    _ = try root.user(.{ .text = big }, 1);
+    root.close();
+
+    var child: Journal = undefined;
+    try child.createAgent(io, tmp.dir, test_id, 1, "/work", .{});
+    _ = try child.user(.{ .text = big }, 1);
+    try writeArtifact(io, tmp.dir, test_id, "a1.html", "<p>keep</p>");
+    try writeArtifact(io, tmp.dir, test_id, "a2.html", "<p>dead</p>");
+    _ = try child.display(&.{.{ .artifacts = &.{.{ .mime = content.mime_html, .file = "a1.html", .bytes = 11 }} }}, 2);
+    child.close();
+
+    try compressSession(testing.allocator, io, tmp.dir, test_id);
+    _ = try tmp.dir.statFile(io, test_id ++ "/artifacts/a1.html.gz", .{});
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, test_id ++ "/artifacts/a2.html", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, test_id ++ "/artifacts/a2.html.gz", .{}));
+
+    try writeArtifact(io, tmp.dir, test_id, "a3.html", "<p>orphan</p>");
+    try testing.expectEqual(@as(usize, 1), try pruneArtifacts(testing.allocator, io, tmp.dir, test_id));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, test_id ++ "/artifacts/a3.html", .{}));
+    _ = try tmp.dir.statFile(io, test_id ++ "/artifacts/a1.html.gz", .{});
+
+    try writeArtifact(io, tmp.dir, test_id, "a4.html", "<p>orphan2</p>");
+    try tmp.dir.writeFile(io, .{ .sub_path = test_id ++ "/agents/2.jsonl.gz", .data = "\x1f\x8b\x08\x00bad" });
+    const removed = try pruneArtifacts(testing.allocator, io, tmp.dir, test_id);
+    try testing.expectEqual(@as(usize, 0), removed);
+    _ = try tmp.dir.statFile(io, test_id ++ "/artifacts/a4.html", .{});
 }
 
 test "title records keep the latest title, clear on empty, and defer until first message" {

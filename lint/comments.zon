@@ -39,7 +39,7 @@
         .{ .path = "sandbox/denials.zig", .lines = 4 },
         .{ .path = "sandbox/sandbox.zig", .lines = 11 },
         .{ .path = "sandbox/shims.zig", .lines = 4 },
-        .{ .path = "session/Journal.zig", .lines = 10 },
+        .{ .path = "session/Journal.zig", .lines = 9 },
         .{ .path = "session/Store.zig", .lines = 2 },
         .{ .path = "session/dirs.zig", .lines = 25 },
         .{ .path = "testing.zig", .lines = 2 },
