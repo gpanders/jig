@@ -19,7 +19,14 @@ Add `$PREFIX/bin` to `PATH`, or run `$PREFIX/bin/jig`.
 
 ## Start a session
 
-Configure a credential for a provider, then start Jig. For example, to use the built-in `workers-ai` provider:
+Configure a credential for a provider, then start Jig. The built-in `anthropic`, `openai`, and `google` providers read `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and `GEMINI_API_KEY`, so exporting one is enough:
+
+```sh
+export ANTHROPIC_API_KEY=...
+jig
+```
+
+Or store a credential with `jig auth login`. For example, to use the built-in `workers-ai` provider:
 
 ```sh
 jig auth login workers-ai

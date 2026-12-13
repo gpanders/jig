@@ -2,6 +2,8 @@
 
 const std = @import("std");
 const config = @import("config.zig");
+const models = @import("models.zig");
+const meter = @import("../protocol/meter.zig");
 const http_client = @import("../net/http.zig");
 
 const Allocator = std.mem.Allocator;
@@ -213,13 +215,28 @@ fn receive(
 }
 
 /// The models of a body in the OpenAI form, `{"data":[{"id":...}]}`, each
-/// with its id as its name. With `error.Invalid`, `reason` describes the problem.
+/// with its id as its name. Reads the limits and prices that some servers add.
+/// With `error.Invalid`, `reason` describes the problem.
 pub fn parseOpenAi(
     arena: Allocator,
     body: []const u8,
     reason: *[]const u8,
 ) error{ Invalid, OutOfMemory }![]const config.Model {
-    const Form = struct { data: []const struct { id: []const u8 } };
+    const Pricing = struct {
+        prompt: ?[]const u8 = null,
+        completion: ?[]const u8 = null,
+        input_cache_read: ?[]const u8 = null,
+        input_cache_write: ?[]const u8 = null,
+    };
+    const Item = struct {
+        id: []const u8,
+        context_length: ?u32 = null,
+        max_input_tokens: ?u32 = null,
+        max_tokens: ?u32 = null,
+        top_provider: ?struct { max_completion_tokens: ?u32 = null } = null,
+        pricing: ?Pricing = null,
+    };
+    const Form = struct { data: []const Item };
     const form = std.json.parseFromSliceLeaky(
         Form,
         arena,
@@ -233,8 +250,323 @@ pub fn parseOpenAi(
         },
     };
     const list = try arena.alloc(config.Model, form.data.len);
-    for (list, form.data) |*model, entry| model.* = .{ .name = entry.id, .id = entry.id };
+    for (list, form.data) |*model, entry| model.* = .{
+        .name = entry.id,
+        .id = entry.id,
+        .context_window = positive(entry.context_length) orelse positive(entry.max_input_tokens) orelse 0,
+        .max_output = positive(entry.max_tokens) orelse
+            if (entry.top_provider) |top| positive(top.max_completion_tokens) else null,
+        .cost = if (entry.pricing) |pricing| openAiCost(pricing) else null,
+    };
     return list;
+}
+
+fn positive(value: ?u32) ?u32 {
+    const count = value orelse return null;
+    return if (count > 0) count else null;
+}
+
+/// Prices in USD per million tokens of a per-token price, which is what
+/// OpenRouter sends. Null when no field is a finite non-negative number.
+fn openAiCost(pricing: anytype) ?meter.Cost {
+    const input = perMillion(pricing.prompt);
+    const output = perMillion(pricing.completion);
+    const cache_read = perMillion(pricing.input_cache_read);
+    const cache_write = perMillion(pricing.input_cache_write);
+    if (input == null and output == null and cache_read == null and cache_write == null) return null;
+    return .{
+        .input = input orelse 0,
+        .output = output orelse 0,
+        .cache_read = cache_read orelse 0,
+        .cache_write = cache_write orelse 0,
+    };
+}
+
+fn perMillion(text: ?[]const u8) ?f64 {
+    const given = text orelse return null;
+    const price = std.fmt.parseFloat(f64, given) catch return null;
+    if (!std.math.isFinite(price) or price < 0) return null;
+    return price * 1_000_000.0;
+}
+
+/// The models of a body in the Gemini form, `{"models":[{"name":...}]}`.
+/// Keeps the models that generate content, each with a url relative to the
+/// provider url. With `error.Invalid`, `reason` describes the problem.
+pub fn parseGemini(
+    arena: Allocator,
+    body: []const u8,
+    reason: *[]const u8,
+) error{ Invalid, OutOfMemory }![]const config.Model {
+    const Item = struct {
+        name: []const u8,
+        inputTokenLimit: ?u32 = null,
+        outputTokenLimit: ?u32 = null,
+        supportedGenerationMethods: ?[]const []const u8 = null,
+    };
+    const Form = struct { models: []const Item };
+    const form = std.json.parseFromSliceLeaky(
+        Form,
+        arena,
+        body,
+        .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            reason.* = "it is not a list of models in the Gemini form";
+            return error.Invalid;
+        },
+    };
+    var list: std.ArrayList(config.Model) = .empty;
+    for (form.models) |entry| {
+        const methods = entry.supportedGenerationMethods orelse continue;
+        if (!contains(methods, "generateContent")) continue;
+        const id = if (std.mem.startsWith(u8, entry.name, "models/")) entry.name[7..] else entry.name;
+        if (id.len == 0) continue;
+        try list.append(arena, .{
+            .name = id,
+            .id = id,
+            .url = try arena.print("./{s}:streamGenerateContent?alt=sse", .{id}),
+            .context_window = entry.inputTokenLimit orelse 0,
+            .max_output = positive(entry.outputTokenLimit),
+        });
+    }
+    return list.items;
+}
+
+fn contains(list: []const []const u8, wanted: []const u8) bool {
+    for (list) |item| if (std.mem.eql(u8, item, wanted)) return true;
+    return false;
+}
+
+/// Metadata of one model of a global catalog.
+pub const ModelMeta = struct {
+    provider: []const u8,
+    id: []const u8,
+    context_window: u32 = 0,
+    max_output: ?u32 = null,
+    cost: ?meter.Cost = null,
+    images: bool = false,
+    reasoning: bool = false,
+    levels: config.Levels = .{},
+    cache_ttl: ?u32 = null,
+    non_text_output: bool = false,
+};
+
+/// Metadata for models, by provider and model id.
+pub const Metadata = struct {
+    entries: []const ModelMeta = &.{},
+};
+
+/// The models of a body in the models.dev form, `{ "<provider>": { "models":
+/// { "<id>": ... } } }`. The raw document lives in a scratch arena that is
+/// freed before the return. With `error.Invalid`, `reason` describes the problem.
+pub fn parseModelsDev(
+    gpa: Allocator,
+    arena: Allocator,
+    body: []const u8,
+    reason: *[]const u8,
+) error{ Invalid, OutOfMemory }!Metadata {
+    const Limits = struct { context: ?u32 = null, output: ?u32 = null };
+    const Costs = struct { input: ?f64 = null, output: ?f64 = null, cache_read: ?f64 = null, cache_write: ?f64 = null };
+    const Modalities = struct { input: ?[]const []const u8 = null, output: ?[]const []const u8 = null };
+    const Item = struct {
+        limit: ?Limits = null,
+        cost: ?Costs = null,
+        modalities: ?Modalities = null,
+        reasoning: ?bool = null,
+    };
+    const Form = std.json.ArrayHashMap(struct { models: ?std.json.ArrayHashMap(Item) = null });
+    var scratch_state: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch_state.deinit();
+    const form = std.json.parseFromSliceLeaky(
+        Form,
+        scratch_state.allocator(),
+        body,
+        .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            reason.* = "it is not a list of models in the models.dev form";
+            return error.Invalid;
+        },
+    };
+    var entries: std.ArrayList(ModelMeta) = .empty;
+    for (form.map.keys(), form.map.values()) |provider, source| {
+        const listed = source.models orelse continue;
+        for (listed.map.keys(), listed.map.values()) |id, item| {
+            var meta: ModelMeta = .{
+                .provider = try arena.dupe(u8, provider),
+                .id = try arena.dupe(u8, id),
+            };
+            if (item.limit) |limit| {
+                meta.context_window = limit.context orelse 0;
+                meta.max_output = positive(limit.output);
+            }
+            if (item.cost) |cost| meta.cost = devCost(cost);
+            if (item.modalities) |modalities| {
+                meta.images = contains(modalities.input orelse &.{}, "image");
+                const output = modalities.output orelse &.{};
+                meta.non_text_output = output.len > 0 and !contains(output, "text");
+            }
+            meta.reasoning = item.reasoning orelse false;
+            try entries.append(arena, meta);
+        }
+    }
+    return .{ .entries = entries.items };
+}
+
+fn devCost(costs: anytype) ?meter.Cost {
+    const input = finite(costs.input);
+    const output = finite(costs.output);
+    if (input == null and output == null) return null;
+    return .{
+        .input = input orelse 0,
+        .output = output orelse 0,
+        .cache_read = finite(costs.cache_read) orelse 0,
+        .cache_write = finite(costs.cache_write) orelse 0,
+    };
+}
+
+fn finite(value: ?f64) ?f64 {
+    const given = value orelse return null;
+    return if (std.math.isFinite(given) and given >= 0) given else null;
+}
+
+/// The metadata of models that a custom catalog parse function made. A name
+/// with a `/` is `provider/id`; any other name takes its id.
+pub fn metadataFromModels(arena: Allocator, list: []const config.Model) error{OutOfMemory}!Metadata {
+    const entries = try arena.alloc(ModelMeta, list.len);
+    for (entries, list) |*meta, model| {
+        const split = std.mem.findScalar(u8, model.name, '/');
+        meta.* = .{
+            .provider = if (split) |at| model.name[0..at] else "",
+            .id = if (split) |at| model.name[at + 1 ..] else if (model.id.len > 0) model.id else model.name,
+            .context_window = model.context_window,
+            .max_output = model.max_output,
+            .cost = model.cost,
+            .images = model.images,
+            .reasoning = !levelsEmpty(model.levels),
+            .levels = model.levels,
+            .cache_ttl = model.cache_ttl,
+        };
+    }
+    return .{ .entries = entries };
+}
+
+/// `list` with each unset field of a model filled from `meta`. A remote model
+/// that the metadata calls non-text is left out. Without metadata, `list`.
+pub fn enrich(
+    arena: Allocator,
+    provider_name: []const u8,
+    provider_shape: models.Shape,
+    list: []const config.Model,
+    meta: Metadata,
+) error{OutOfMemory}![]const config.Model {
+    if (meta.entries.len == 0) return list;
+    var out: std.ArrayList(config.Model) = .empty;
+    try out.ensureTotalCapacity(arena, list.len);
+    for (list) |model| {
+        const matched = findMeta(meta, provider_name, model.id) orelse {
+            try out.append(arena, model);
+            continue;
+        };
+        if (model.remote and matched.non_text_output) continue;
+        try out.append(arena, mergeMeta(model, matched, provider_shape));
+    }
+    return out.items;
+}
+
+fn mergeMeta(model: config.Model, matched: *const ModelMeta, shape: models.Shape) config.Model {
+    var out = model;
+    if (out.cost == null) out.cost = matched.cost;
+    if (out.context_window == 0) out.context_window = matched.context_window;
+    if (out.max_output == null) out.max_output = matched.max_output;
+    if (!out.images) out.images = matched.images;
+    if (out.cache_ttl == null) out.cache_ttl = matched.cache_ttl;
+    if (levelsEmpty(out.levels)) out.levels = if (!levelsEmpty(matched.levels))
+        matched.levels
+    else if (matched.reasoning)
+        defaultLevels(shape)
+    else
+        .{};
+    return out;
+}
+
+fn defaultLevels(shape: models.Shape) config.Levels {
+    return switch (shape) {
+        .anthropic_messages => .{ .low = "low", .medium = "medium", .high = "high", .max = "max" },
+        .openai_responses => .{ .low = "low", .medium = "medium", .high = "high", .max = "xhigh" },
+        .gemini => .{ .low = "low", .medium = "medium", .high = "high" },
+        .chat_completions => .{},
+    };
+}
+
+fn levelsEmpty(levels: config.Levels) bool {
+    inline for (comptime @typeInfo(config.Levels).@"struct".field_names) |name| {
+        if (@field(levels, name) != null) return false;
+    }
+    return true;
+}
+
+const Hint = struct { provider: []const u8, bare: []const u8 };
+
+fn hintOf(model_id: []const u8) Hint {
+    const last = std.mem.findScalarLast(u8, model_id, '/') orelse
+        return .{ .provider = "", .bare = model_id };
+    const first = std.mem.findScalar(u8, model_id, '/') orelse last;
+    return .{
+        .provider = if (model_id[0] == '@') "" else model_id[0..first],
+        .bare = model_id[last + 1 ..],
+    };
+}
+
+fn sameProvider(candidate: []const u8, provider_name: []const u8, hint: Hint) bool {
+    if (std.mem.eql(u8, candidate, provider_name)) return true;
+    return hint.provider.len > 0 and std.mem.eql(u8, candidate, hint.provider);
+}
+
+fn exactId(entry: *const ModelMeta, model_id: []const u8, bare: []const u8) bool {
+    return std.mem.eql(u8, entry.id, model_id) or std.mem.eql(u8, entry.id, bare);
+}
+
+/// Whether two model ids name the same model, ignoring case and treating `.`
+/// and `-` as the same character.
+fn idsMatch(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |left, right| {
+        const x = if (left == '.') '-' else std.ascii.toLower(left);
+        const y = if (right == '.') '-' else std.ascii.toLower(right);
+        if (x != y) return false;
+    }
+    return true;
+}
+
+const preferred_providers = [_][]const u8{ "anthropic", "openai", "google" };
+
+/// The metadata that best fits the model `model_id` of `provider_name`.
+fn findMeta(meta: Metadata, provider_name: []const u8, model_id: []const u8) ?*const ModelMeta {
+    const hint = hintOf(model_id);
+    for (meta.entries) |*entry| {
+        if (sameProvider(entry.provider, provider_name, hint) and exactId(entry, model_id, hint.bare)) return entry;
+    }
+    for (meta.entries) |*entry| {
+        if (sameProvider(entry.provider, provider_name, hint) and idsMatch(entry.id, hint.bare)) return entry;
+    }
+    for (meta.entries) |*entry| {
+        if (entry.provider.len == 0 and exactId(entry, model_id, hint.bare)) return entry;
+    }
+    for (meta.entries) |*entry| {
+        if (entry.provider.len == 0 and idsMatch(entry.id, hint.bare)) return entry;
+    }
+    for (preferred_providers) |preferred| for (meta.entries) |*entry| {
+        if (std.mem.eql(u8, entry.provider, preferred) and std.mem.eql(u8, entry.id, hint.bare)) return entry;
+    };
+    for (meta.entries) |*entry| if (std.mem.eql(u8, entry.id, hint.bare)) return entry;
+    for (preferred_providers) |preferred| for (meta.entries) |*entry| {
+        if (std.mem.eql(u8, entry.provider, preferred) and idsMatch(entry.id, hint.bare)) return entry;
+    };
+    for (meta.entries) |*entry| if (idsMatch(entry.id, hint.bare)) return entry;
+    return null;
 }
 
 /// `static` and the models of `remote` whose names are not in `static`.
@@ -555,4 +887,195 @@ test "catalog fetch cancels promptly during stalled TLS handshake and stalled bo
         try testing.expectError(error.Canceled, result);
         try testing.expect(elapsed_ms < 1000);
     }
+}
+
+test "the Gemini catalog parser keeps models that generate content" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reason: []const u8 = "";
+    var body = ("{\"models\":[" ++
+        "{\"name\":\"models/gemini-4\",\"inputTokenLimit\":1048576,\"outputTokenLimit\":65536," ++
+        "\"supportedGenerationMethods\":[\"generateContent\",\"countTokens\"]}," ++
+        "{\"name\":\"models/embed\",\"supportedGenerationMethods\":[\"embedContent\"]}," ++
+        "{\"name\":\"models/plain\"}," ++
+        "{\"name\":\"models/zero\",\"outputTokenLimit\":0,\"supportedGenerationMethods\":[\"generateContent\"]}," ++
+        "{\"name\":\"models/\",\"supportedGenerationMethods\":[\"generateContent\"]}]}").*;
+    const list = try parseGemini(arena, &body, &reason);
+    @memset(&body, ' ');
+    try testing.expectEqual(2, list.len);
+    try testing.expectEqualStrings("gemini-4", list[0].name);
+    try testing.expectEqualStrings("gemini-4", list[0].id);
+    try testing.expectEqualStrings("./gemini-4:streamGenerateContent?alt=sse", list[0].url.?);
+    try testing.expectEqual(1_048_576, list[0].context_window);
+    try testing.expectEqual(@as(?u32, 65_536), list[0].max_output);
+    try testing.expectEqualStrings("zero", list[1].name);
+    try testing.expectEqual(0, list[1].context_window);
+    try testing.expectEqual(@as(?u32, null), list[1].max_output);
+    try testing.expectEqualStrings("./zero:streamGenerateContent?alt=sse", list[1].url.?);
+    try testing.expectError(error.Invalid, parseGemini(arena, "{\"data\":[]}", &reason));
+    try testing.expectEqualStrings("it is not a list of models in the Gemini form", reason);
+}
+
+test "the OpenAI catalog parser reads limits and OpenRouter prices when present" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reason: []const u8 = "";
+    const body =
+        \\{"data":[
+        \\  {"id":"a","context_length":200000,"max_tokens":8192},
+        \\  {"id":"b","max_input_tokens":100000,"top_provider":{"max_completion_tokens":4096}},
+        \\  {"id":"c","pricing":{"prompt":"0.000003","completion":"0.000015",
+        \\    "input_cache_read":"0.0000003","input_cache_write":"0.00000375"}},
+        \\  {"id":"d","context_length":0,"max_tokens":0,"pricing":{"prompt":"-1","completion":"NaN"}}
+        \\]}
+    ;
+    const list = try parseOpenAi(arena, body, &reason);
+    try testing.expectEqual(4, list.len);
+    try testing.expectEqual(200_000, list[0].context_window);
+    try testing.expectEqual(@as(?u32, 8192), list[0].max_output);
+    try testing.expectEqual(@as(?meter.Cost, null), list[0].cost);
+    try testing.expectEqual(100_000, list[1].context_window);
+    try testing.expectEqual(@as(?u32, 4096), list[1].max_output);
+    try testing.expectEqual(
+        meter.Cost{ .input = 3, .output = 15, .cache_read = 0.3, .cache_write = 3.75 },
+        list[2].cost.?,
+    );
+    try testing.expectEqual(0, list[3].context_window);
+    try testing.expectEqual(@as(?u32, null), list[3].max_output);
+    try testing.expectEqual(@as(?meter.Cost, null), list[3].cost);
+}
+
+test "the models.dev catalog parser extracts limits, prices and modalities" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reason: []const u8 = "";
+    const body =
+        \\{
+        \\  "alpha": {"models": {
+        \\    "big": {"limit": {"context": 200000, "output": 64000},
+        \\             "cost": {"input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75},
+        \\             "modalities": {"input": ["text", "image"], "output": ["text"]},
+        \\             "reasoning": true},
+        \\    "speech": {"modalities": {"input": ["text"], "output": ["audio"]}},
+        \\    "plain": {"cost": {"input": 1}}
+        \\  }},
+        \\  "beta": {"models": {"small": {"limit": {"context": 8000}}}}
+        \\}
+    ;
+    const meta = try parseModelsDev(testing.allocator, arena, body, &reason);
+    try testing.expectEqual(4, meta.entries.len);
+    const big = findMeta(meta, "alpha", "big").?;
+    try testing.expectEqual(200_000, big.context_window);
+    try testing.expectEqual(@as(?u32, 64_000), big.max_output);
+    try testing.expectEqual(
+        meter.Cost{ .input = 3, .output = 15, .cache_read = 0.3, .cache_write = 3.75 },
+        big.cost.?,
+    );
+    try testing.expect(big.images);
+    try testing.expect(!big.non_text_output);
+    try testing.expect(big.reasoning);
+    const speech = findMeta(meta, "alpha", "speech").?;
+    try testing.expect(speech.non_text_output);
+    try testing.expect(!speech.images);
+    try testing.expectEqual(@as(?u32, null), speech.max_output);
+    try testing.expectEqual(0, speech.context_window);
+    try testing.expectEqual(meter.Cost{ .input = 1 }, findMeta(meta, "alpha", "plain").?.cost.?);
+    try testing.expectEqual(8000, findMeta(meta, "beta", "small").?.context_window);
+    try testing.expectError(error.Invalid, parseModelsDev(testing.allocator, arena, "[]", &reason));
+    try testing.expectEqualStrings("it is not a list of models in the models.dev form", reason);
+}
+
+test "enrichment fills only unset fields and never overwrites explicit ones" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const meta: Metadata = .{ .entries = &.{
+        .{
+            .provider = "alpha",
+            .id = "big",
+            .context_window = 200_000,
+            .max_output = 64_000,
+            .cost = .{ .input = 3, .output = 15 },
+            .images = true,
+            .reasoning = true,
+            .cache_ttl = 60,
+        },
+        .{ .provider = "alpha", .id = "speech", .non_text_output = true },
+        .{ .provider = "alpha", .id = "claude-opus-5.5" },
+    } };
+    const list = [_]config.Model{
+        .{
+            .name = "big",
+            .id = "big",
+            .context_window = 1_000,
+            .max_output = 100,
+            .cost = .{ .input = 1 },
+            .images = true,
+        },
+        .{ .name = "new", .id = "new" },
+        .{ .name = "speech", .id = "speech", .remote = true },
+        .{ .name = "speech", .id = "speech" },
+        .{ .name = "opus", .id = "gateway/claude-opus-5-5" },
+    };
+    const out = try enrich(arena, "alpha", .anthropic_messages, &list, meta);
+    try testing.expectEqual(4, out.len);
+    try testing.expectEqual(1_000, out[0].context_window);
+    try testing.expectEqual(@as(?u32, 100), out[0].max_output);
+    try testing.expectEqual(meter.Cost{ .input = 1 }, out[0].cost.?);
+    try testing.expectEqual(@as(?u32, 60), out[0].cache_ttl);
+    try testing.expectEqualStrings("low", out[0].levels.low.?);
+    try testing.expectEqualStrings("max", out[0].levels.max.?);
+    try testing.expectEqualStrings("new", out[1].name);
+    try testing.expectEqual(@as(?meter.Cost, null), out[1].cost);
+    try testing.expectEqual(@as(?[]const u8, null), out[1].levels.low);
+    try testing.expectEqualStrings("speech", out[2].name);
+    try testing.expect(!out[2].remote);
+    try testing.expectEqualStrings("opus", out[3].name);
+    try testing.expectEqual(0, out[3].context_window);
+}
+
+test "enrichment matches prefixed ids, punctuation and preferred providers" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const meta: Metadata = .{ .entries = &.{
+        .{ .provider = "other", .id = "gpt-6", .context_window = 1 },
+        .{ .provider = "openai", .id = "gpt-6", .context_window = 2 },
+        .{ .provider = "anthropic", .id = "claude-opus-5.5", .context_window = 3 },
+    } };
+    const list = [_]config.Model{
+        .{ .name = "gpt", .id = "gpt-6" },
+        .{ .name = "opus", .id = "anthropic/claude-opus-5.5" },
+        .{ .name = "dotted", .id = "claude-opus-5-5" },
+        .{ .name = "cloud", .id = "@cf/meta/llama-3.3-70b-instruct-fp8-fast" },
+    };
+    const out = try enrich(arena, "gateway", .chat_completions, &list, meta);
+    try testing.expectEqual(2, out[0].context_window);
+    try testing.expectEqual(3, out[1].context_window);
+    try testing.expectEqual(3, out[2].context_window);
+    try testing.expectEqual(0, out[3].context_window);
+    const empty = try enrich(arena, "gateway", .chat_completions, &list, .{});
+    try testing.expectEqual(list[0..].ptr, empty.ptr);
+}
+
+test "metadata of parsed models keeps provider, id and reasoning" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const list = [_]config.Model{
+        .{ .name = "alpha/big", .id = "big", .context_window = 100, .levels = .{ .high = "high" } },
+        .{ .name = "small", .id = "s", .cache_ttl = 30 },
+    };
+    const meta = try metadataFromModels(arena, &list);
+    try testing.expectEqual(2, meta.entries.len);
+    try testing.expectEqualStrings("alpha", meta.entries[0].provider);
+    try testing.expectEqualStrings("big", meta.entries[0].id);
+    try testing.expect(meta.entries[0].reasoning);
+    try testing.expectEqualStrings("", meta.entries[1].provider);
+    try testing.expectEqualStrings("s", meta.entries[1].id);
+    try testing.expect(!meta.entries[1].reasoning);
+    try testing.expectEqual(@as(?u32, 30), meta.entries[1].cache_ttl);
 }

@@ -10,7 +10,7 @@ table.insert(jig.resources.context, "CLAUDE.md")
 jig.prompt.tests = "Run the tests before reporting a change as complete."
 ```
 
-Structured settings (`jig.resources`, `jig.providers`, `jig.auth`, `jig.mcp`, `jig.agents`, `jig.compaction`, `jig.limits`, `jig.lua`, and `jig.sandbox`) reject unknown fields. If a top-level setting is invalid, Jig reports a notice and reverts that setting to its default. An invalid `jig.sandbox` instead activates a sandbox with no user rules. Assigning `nil` clears table and list settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.resources` and its lists, `jig.agents`, `jig.prompt`) to empty. Assigning `nil` to `jig.limits` removes all limits. Assigning `nil` to `jig.compaction` or `jig.lua` resets it to its defaults.
+Structured settings (`jig.resources`, `jig.providers`, `jig.auth`, `jig.models.catalog`, `jig.mcp`, `jig.agents`, `jig.compaction`, `jig.limits`, `jig.lua`, and `jig.sandbox`) reject unknown fields. If a top-level setting is invalid, Jig reports a notice and reverts that setting to its default. An invalid `jig.sandbox` instead activates a sandbox with no user rules. Assigning `nil` clears table and list settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.resources` and its lists, `jig.agents`, `jig.prompt`) to empty. Assigning `nil` to `jig.limits` removes all limits. Assigning `nil` to `jig.compaction` or `jig.lua` resets it to its defaults. Assigning `nil` to `jig.models.catalog` disables model metadata.
 
 Place extensions in separate `.lua` modules and load them with `require`:
 
@@ -59,14 +59,17 @@ During a session, a callback reads its agent's selection from `ctx.model` and `c
 
 ## Providers
 
-Jig includes two built-in providers:
+Jig includes five built-in providers:
 
 | Provider | Credential variable | Endpoint variables |
 | --- | --- | --- |
+| `anthropic` | `ANTHROPIC_API_KEY` | |
+| `openai` | `OPENAI_API_KEY` | |
+| `google` | `GEMINI_API_KEY` | |
 | `cloudflare-ai-gateway` | `CLOUDFLARE_API_TOKEN` | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_GATEWAY_ID` (default: `default`) |
 | `workers-ai` | `CLOUDFLARE_API_TOKEN` | `CLOUDFLARE_ACCOUNT_ID` |
 
-Set the variables in the environment, or run `jig auth login <provider>` to store them with the credential.
+`anthropic`, `openai`, and `google` list their models from the provider's model endpoint, so Jig holds no model list or price for them. Set the variable in the environment, or run `jig auth login <provider>` to store the credential. A provider whose credential is unset stays unavailable and Jig reports nothing about it.
 
 Edit a built-in provider in `jig.providers`, remove it by setting it to `nil` (`jig.providers["workers-ai"] = nil`), or add a new provider:
 
@@ -144,7 +147,7 @@ Relative model URLs resolve against the provider URL. A URL starting with `/` re
 
 ### Catalogs
 
-Set `catalog.url` to load models from a remote endpoint. Relative URLs resolve against the provider `url`. By default, Jig parses the OpenAI `GET /models` response (`{ data = { { id = "..." } } }`) and uses each `id` as both model name and API ID.
+Set `catalog.url` to load models from a remote endpoint. Relative URLs resolve against the provider `url`. By default, Jig parses the OpenAI `GET /models` response (`{ data = { { id = "..." } } }`) and uses each `id` as both model name and API ID. For a provider with `shape = "gemini"`, the default reads `{ models = { { name = "models/<id>", ... } } }`, keeps the models that support `generateContent`, and sends each request to the model's `streamGenerateContent` endpoint. Both defaults read the limits and prices that some servers add.
 
 ```lua
 jig.providers["local-llm"] = {
@@ -175,6 +178,24 @@ Catalog rules:
 - If a provider sends a credential, custom headers, or a session header, Jig excludes catalog models whose resolved URL points to a different origin.
 - A model in `models` takes precedence over a catalog model with the same name.
 - Jig caches catalogs in `$XDG_CACHE_HOME/jig/catalogs` (default: `~/.cache/jig/catalogs`) and refreshes them in the background. Without a cached copy, the first prompt to a catalog model waits for the download.
+
+### Model metadata
+
+Many providers list model ids without their limits or prices. Jig fills those fields from a global catalog in `jig.models.catalog`, which defaults to `https://models.dev/api.json`:
+
+```lua
+jig.models.catalog = {
+  url = "https://models.dev/api.json",
+  headers = { ["x-key"] = "${METADATA_KEY}" },
+}
+jig.models.catalog = nil -- disable
+```
+
+Jig reads the models.dev form: providers by name, each with models by id, each with `limit.context`, `limit.output`, `cost.input`, `cost.output`, `cost.cache_read`, `cost.cache_write`, `modalities.input`, `modalities.output`, and `reasoning`. A custom `parse(doc)` returns models by name as in a [catalog](#catalogs). A name of the form `provider/id` sets the provider, and a name without a `/` matches any provider.
+
+The global catalog fills only missing fields: `cost`, `context_window`, `max_output`, `images`, `cache_ttl`, and `levels`. A value from a built-in provider, the provider's own catalog, or `init.lua` always wins. A model that the metadata marks as reasoning takes the default levels of its API shape. Jig leaves out a remote model whose metadata lists no text output, such as an embedding or speech model. A model that the metadata does not list stays available.
+
+Jig keeps a copy in `$XDG_CACHE_HOME/jig/catalogs/models-dev.json` with its ETag and refreshes it in the background. A fetch, timeout, or HTTP failure keeps the copy that Jig has and reports nothing. Jig asks for the global catalog only when at least one provider is usable, so a session without a credential makes no request. Jig reports an error only when a `parse` function of yours fails.
 
 ## Provider credentials
 

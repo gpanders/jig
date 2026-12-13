@@ -3,6 +3,7 @@
         .name = "workers-ai",
         .shape = .chat_completions,
         .url = "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/ai/v1/chat/completions",
+        .cache_ttl = 300,
         // Requests with the same value reach the instance that holds the prompt cache.
         .session_header = "x-session-affinity",
         .models = .{
@@ -110,6 +111,7 @@
         .name = "cloudflare-ai-gateway",
         .shape = .chat_completions,
         .url = "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/ai/v1/chat/completions",
+        .cache_ttl = 300,
         .session_header = "x-session-affinity",
         // Also for the Messages API, which would send the credential in x-api-key.
         .credential_header = .{ .name = "authorization", .scheme = "Bearer" },
@@ -157,5 +159,31 @@
                 .images = true,
             },
         },
+    },
+    .{
+        .name = "anthropic",
+        .shape = .anthropic_messages,
+        .url = "https://api.anthropic.com/v1/messages",
+        .cache_ttl = 300,
+        .catalog = .{
+            .url = "models",
+            .headers = .{
+                .{ .name = "anthropic-version", .value = "2026-10-21" },
+            },
+        },
+    },
+    .{
+        .name = "openai",
+        .shape = .openai_responses,
+        .url = "https://api.openai.com/v1/responses",
+        .cache_ttl = 300,
+        .catalog = .{ .url = "models" },
+    },
+    .{
+        .name = "google",
+        .shape = .gemini,
+        .url = "https://generativelanguage.googleapis.com/v1beta/models/",
+        .cache_ttl = 1200,
+        .catalog = .{ .url = "." },
     },
 }

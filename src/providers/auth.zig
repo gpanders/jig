@@ -25,6 +25,9 @@ pub const Source = struct {
 
 /// The sources that jig starts with.
 pub const default_sources = [_]Source{
+    .{ .provider = "anthropic", .env = "ANTHROPIC_API_KEY" },
+    .{ .provider = "openai", .env = "OPENAI_API_KEY" },
+    .{ .provider = "google", .env = "GEMINI_API_KEY" },
     .{ .provider = "workers-ai", .env = "CLOUDFLARE_API_TOKEN" },
     .{ .provider = "cloudflare-ai-gateway", .env = "CLOUDFLARE_API_TOKEN" },
 };
@@ -1712,4 +1715,20 @@ test "saveEntry and removeEntry preserve sibling entries and OAuth metadata" {
     const after = try load(arena, testing.io, path);
     try testing.expectEqual(1, after.map.count());
     try testing.expectEqualStrings("k1", after.map.get("acme").?.kind.key);
+}
+
+test "the default sources name the built-in providers and their variables" {
+    const expected = [_][2][]const u8{
+        .{ "anthropic", "ANTHROPIC_API_KEY" },
+        .{ "openai", "OPENAI_API_KEY" },
+        .{ "google", "GEMINI_API_KEY" },
+        .{ "workers-ai", "CLOUDFLARE_API_TOKEN" },
+        .{ "cloudflare-ai-gateway", "CLOUDFLARE_API_TOKEN" },
+    };
+    try testing.expectEqual(expected.len, default_sources.len);
+    for (default_sources, expected) |source, want| {
+        try testing.expectEqualStrings(want[0], source.provider);
+        try testing.expectEqualStrings(want[1], source.env.?);
+        try testing.expectEqual(null, source.command);
+    }
 }

@@ -35,9 +35,9 @@ pub const Model = struct {
     levels: Levels = .{},
     /// In tokens. Zero when unknown.
     context_window: u32 = 0,
-    /// The most tokens one reply may hold. The server default can be too
-    /// small for a tool call that writes a file.
-    max_output: u32 = 16 * 1024,
+    /// The most tokens one reply may hold. Null takes `default_max_output`,
+    /// since a server default can be too small for a tool call that writes a file.
+    max_output: ?u32 = null,
     compaction: models.CompactionLimits = .{},
     cost: ?meter.Cost = null,
     /// Prompt cache TTL in seconds. Null inherits the provider's `cache_ttl`.
@@ -126,6 +126,12 @@ pub const Input = struct {
 
 /// The name that jig keeps for its scripted provider.
 pub const fake_provider = "fake";
+
+/// The most tokens one reply may hold when a model sets no `max_output`.
+pub const default_max_output: u32 = 16 * 1024;
+
+/// Where jig finds metadata for models that their providers do not describe.
+pub const default_models_catalog: Catalog = .{ .url = "https://models.dev/api.json" };
 
 /// A provider that can be used.
 pub const Provider = struct {
@@ -229,7 +235,7 @@ pub fn build(
                 .responses = merge(models.ResponsesOptions, entry.responses, model.responses),
                 .anthropic = merge(models.AnthropicOptions, entry.anthropic, model.anthropic),
                 .context_window = model.context_window,
-                .max_output = model.max_output,
+                .max_output = model.max_output orelse default_max_output,
                 .compaction = model.compaction,
                 .cost = model.cost,
                 .cache_ttl = model.cache_ttl orelse entry.cache_ttl,
@@ -335,10 +341,29 @@ fn merge(comptime T: type, base: T, over: T) T {
     return merged;
 }
 
+/// The request for the global model catalog, with the variables of its url and
+/// headers expanded. It sends no credential.
+pub fn buildGlobalCatalog(
+    arena: Allocator,
+    source: Catalog,
+    env: *const Environ.Map,
+) ResolveError!Provider.CatalogRequest {
+    var missing: []const u8 = "";
+    const vars: Vars = .{ .env = env };
+    const url = httpUrl(try expandVars(arena, source.url, vars, &missing)) catch return error.BadUrl;
+    return .{
+        .url = url,
+        .credential = null,
+        .credential_header = null,
+        .headers = try expandHeaders(arena, source.headers, vars, &missing),
+        .parse = source.parse,
+    };
+}
+
 /// A model of a catalog that jig cannot use, by its place among the models.
 const LeftOut = struct { at: usize, reason: []const u8 };
 
-const ResolveError = error{
+pub const ResolveError = error{
     OutOfMemory,
     NotSet,
     BadUrl,
@@ -1436,4 +1461,139 @@ test "pending credential keeps provider usable, guards catalog URLs, and records
     const explicit = built.provider("explicit").?.catalog.?;
     try testing.expectEqual(null, explicit.credential);
     try testing.expectEqual(null, explicit.credential_header);
+}
+
+test "built-in providers set explicit cache ttl and resolved catalog urls" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&builtin_env);
+    defer fixture.deinit();
+    const credentials = builtin_credentials ++ [_]Credential{
+        .{ .provider = "anthropic", .token = "k" },
+        .{ .provider = "openai", .token = "k" },
+        .{ .provider = "google", .token = "k" },
+    };
+    const built = try fixture.build(.{ .credentials = &credentials });
+    try testing.expectEqual(0, built.notices.len);
+
+    const expected = [_]struct {
+        name: []const u8,
+        shape: models.Shape,
+        cache_ttl: u32,
+        catalog: []const u8,
+    }{
+        .{
+            .name = "anthropic",
+            .shape = .anthropic_messages,
+            .cache_ttl = 300,
+            .catalog = "https://api.anthropic.com/v1/models",
+        },
+        .{
+            .name = "openai",
+            .shape = .openai_responses,
+            .cache_ttl = 300,
+            .catalog = "https://api.openai.com/v1/models",
+        },
+        .{
+            .name = "google",
+            .shape = .gemini,
+            .cache_ttl = 1200,
+            .catalog = "https://generativelanguage.googleapis.com/v1beta/models/",
+        },
+    };
+    for (expected) |want| {
+        const entry = for (builtin_providers) |entry| {
+            if (std.mem.eql(u8, entry.name, want.name)) break entry;
+        } else unreachable;
+        try testing.expectEqual(want.shape, entry.shape);
+        try testing.expectEqual(@as(?u32, want.cache_ttl), entry.cache_ttl);
+        try testing.expectEqual(0, entry.models.len);
+        const provider = built.provider(want.name).?;
+        try testing.expectEqualStrings(want.catalog, provider.catalog.?.url);
+        try testing.expectEqualStrings("k", provider.token.?);
+    }
+    const anthropic = built.provider("anthropic").?.catalog.?;
+    try testing.expectEqualStrings("anthropic-version", anthropic.headers[0].name);
+    try testing.expectEqualStrings("2026-10-21", anthropic.headers[0].value);
+    try testing.expectEqualStrings("x-api-key", anthropic.credential.?.name);
+    try testing.expectEqualStrings("k", anthropic.credential.?.value);
+    try testing.expectEqualStrings("x-goog-api-key", built.provider("google").?.catalog.?.credential.?.name);
+    try testing.expectEqualStrings(
+        "authorization",
+        built.provider("openai").?.catalog.?.credential.?.name,
+    );
+
+    try testing.expectEqual(null, built.provider("workers-ai").?.catalog);
+    try testing.expectEqual(null, built.provider("cloudflare-ai-gateway").?.catalog);
+    try testing.expectEqual(
+        @as(?u32, 300),
+        built.models[models.indexOf(built.models, "workers-ai/deepseek-v4.1-flash").?].cache_ttl,
+    );
+    try testing.expectEqual(
+        @as(?u32, 300),
+        built.models[models.indexOf(built.models, "cloudflare-ai-gateway/qwen3.8-27b").?].cache_ttl,
+    );
+}
+
+test "a model of the google catalog resolves to its streaming endpoint" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{});
+    defer fixture.deinit();
+    var google = for (builtin_providers) |entry| {
+        if (std.mem.eql(u8, entry.name, "google")) break entry;
+    } else unreachable;
+    google.models = &.{.{ .name = "g", .id = "g", .url = "./g:streamGenerateContent?alt=sse" }};
+    const built = try fixture.build(.{
+        .providers = &.{google},
+        .credentials = &.{.{ .provider = "google", .token = "k" }},
+    });
+    try testing.expectEqual(0, built.notices.len);
+    try testing.expectEqualStrings(
+        "https://generativelanguage.googleapis.com/v1beta/models/g:streamGenerateContent?alt=sse",
+        built.models[0].url,
+    );
+    try testing.expectEqualStrings(
+        "https://generativelanguage.googleapis.com/v1beta/models/",
+        built.provider("google").?.catalog.?.url,
+    );
+}
+
+test "a model without max_output takes the default and an explicit one wins" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{});
+    defer fixture.deinit();
+    const built = try fixture.build(.{ .providers = &.{.{
+        .name = "local",
+        .url = "http://localhost/v1",
+        .models = &.{
+            .{ .name = "plain", .id = "plain" },
+            .{ .name = "explicit", .id = "explicit", .max_output = 16_384 },
+        },
+    }} });
+    try testing.expectEqual(0, built.notices.len);
+    try testing.expectEqual(default_max_output, built.models[0].max_output);
+    try testing.expectEqual(16_384, built.models[1].max_output);
+}
+
+test "the global catalog request expands its url and headers without a credential" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{.{ "BASE", "https://list.example" }});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const request = try buildGlobalCatalog(arena, .{
+        .url = "${BASE}/api.json",
+        .headers = &.{.{ .name = "x-list", .value = "all" }},
+    }, &fixture.env);
+    try testing.expectEqualStrings("https://list.example/api.json", request.url);
+    try testing.expectEqualStrings("x-list", request.headers[0].name);
+    try testing.expectEqualStrings("all", request.headers[0].value);
+    try testing.expectEqual(null, request.credential);
+    try testing.expectEqual(null, request.credential_header);
+    try testing.expectEqual(null, request.parse);
+    try testing.expectEqualStrings("https://models.dev/api.json", default_models_catalog.url);
+    const unset: Catalog = .{ .url = "${MISSING}/api.json" };
+    try testing.expectError(error.NotSet, buildGlobalCatalog(arena, unset, &fixture.env));
+    try testing.expectError(
+        error.BadUrl,
+        buildGlobalCatalog(arena, .{ .url = "ftp://list.example/api.json" }, &fixture.env),
+    );
 }

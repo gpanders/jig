@@ -1004,11 +1004,18 @@ pub const Host = struct {
         providers: []const config.ProviderEntry = &.{},
         /// Where the credential of each provider comes from.
         auth: []const auth.Source = &.{},
+        models: ModelsSettings = .{},
         compaction: compaction.Settings = .{},
         limits: agents.Limits = .{},
         lua: tools.lua.Limits = .{},
         /// The MCP servers, sorted by name.
         mcp: []const mcp.Server = &.{},
+    };
+
+    /// The settings of `jig.models`.
+    pub const ModelsSettings = struct {
+        /// Where metadata for missing model fields comes from. Null disables it.
+        catalog: ?config.Catalog = config.default_models_catalog,
     };
 
     /// Puts `defaults` on `jig`, so that `init.lua` can read and change them.
@@ -1040,6 +1047,17 @@ pub const Host = struct {
                 c.lua_rawset(state, -3);
             }
             c.lua_setfield(state, -2, "auth");
+            _ = c.lua_getfield(state, -1, "models");
+            if (c.lua_type(state, -1) == c.LUA_TTABLE) {
+                if (self.settings.models.catalog) |source| {
+                    pushCatalog(state, source);
+                    c.lua_setfield(state, -2, "catalog");
+                } else {
+                    c.lua_pushnil(state);
+                    c.lua_setfield(state, -2, "catalog");
+                }
+            }
+            c.lua_settop(state, -2);
             lua.push(state, self.settings.compaction);
             c.lua_setfield(state, -2, "compaction");
             lua.push(state, self.settings.limits);
@@ -1057,6 +1075,21 @@ pub const Host = struct {
                 lua.pushString(state, header.name);
                 lua.pushString(state, header.value);
                 c.lua_rawset(state, -3);
+            }
+        }
+
+        fn pushCatalog(state: State, source: config.Catalog) void {
+            c.lua_createtable(state, 0, 3);
+            setString(state, "url", source.url);
+            pushHeaders(state, source.headers);
+            c.lua_setfield(state, -2, "headers");
+            if (source.credential) {
+                c.lua_pushboolean(state, 1);
+                c.lua_setfield(state, -2, "credential");
+            }
+            if (source.parse) |parse| {
+                _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, parse);
+                c.lua_setfield(state, -2, "parse");
             }
         }
 
@@ -1088,19 +1121,8 @@ pub const Host = struct {
                     c.lua_rawset(state, -3);
                 }
                 c.lua_setfield(state, -2, "models");
-                if (entry.catalog) |catalog| {
-                    c.lua_createtable(state, 0, 3);
-                    setString(state, "url", catalog.url);
-                    pushHeaders(state, catalog.headers);
-                    c.lua_setfield(state, -2, "headers");
-                    if (catalog.credential) {
-                        c.lua_pushboolean(state, 1);
-                        c.lua_setfield(state, -2, "credential");
-                    }
-                    if (catalog.parse) |parse| {
-                        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, parse);
-                        c.lua_setfield(state, -2, "parse");
-                    }
+                if (entry.catalog) |source| {
+                    pushCatalog(state, source);
                     c.lua_setfield(state, -2, "catalog");
                 }
                 c.lua_rawset(state, -3);
@@ -1166,11 +1188,10 @@ pub const Host = struct {
             host.parse_refs.clearRetainingCapacity();
             const read = &self.read;
             // A ref that is not kept here stays held until the VM ends.
-            defer for (read.providers) |entry| if (entry.catalog) |catalog| if (catalog.parse) |ref| {
-                host.parse_refs.append(host.gpa, ref) catch |err| switch (err) {
-                    error.OutOfMemory => {},
-                };
-            };
+            defer {
+                for (read.providers) |entry| if (entry.catalog) |source| if (source.parse) |ref| keep(host, ref);
+                if (read.models.catalog) |source| if (source.parse) |ref| keep(host, ref);
+            }
             inline for (comptime @typeInfo(Settings).@"struct".field_names) |name| {
                 var request: SettingsRead(name) = .{ .arena = self.arena, .into = read };
                 vm.protect(SettingsRead(name), SettingsRead(name).body, &request) catch {
@@ -1183,6 +1204,12 @@ pub const Host = struct {
                     }
                 };
             }
+        }
+
+        fn keep(host: *Host, ref: c_int) void {
+            host.parse_refs.append(host.gpa, ref) catch |err| switch (err) {
+                error.OutOfMemory => {},
+            };
         }
     };
 
@@ -1214,6 +1241,11 @@ pub const Host = struct {
                         &.{}
                     else
                         readSources(state, self.arena, index),
+                    ModelsSettings => field.* = switch (kind) {
+                        c.LUA_TNIL => .{ .catalog = null },
+                        c.LUA_TTABLE => .{ .catalog = readCatalog(state, self.arena, index, who) },
+                        else => lua.raise(state, who ++ " must be a table", .{}),
+                    },
                     Resources => field.* = switch (kind) {
                         c.LUA_TNIL => .{},
                         c.LUA_TTABLE => readResources(state, self.arena, index),
@@ -1580,7 +1612,7 @@ pub const Host = struct {
             anthropic: models.AnthropicOptions = .{},
             levels: config.Levels = .{},
             context_window: u32 = 0,
-            max_output: u32 = (config.Model{ .name = "", .id = "" }).max_output,
+            max_output: ?u32 = null,
             compaction: models.CompactionLimits = .{},
             cost: ?meter.Cost = null,
             cache_ttl: ?u32 = null,
@@ -9307,7 +9339,7 @@ test "jig.providers seeds core defaults and lets Lua add, edit or remove entries
             \\  "chat_completions")
             \\local big = cloud.models.big
             \\assert(big.id == "vendor/big" and big.levels.high == "high" and big.levels.low == nil)
-            \\assert(big.context_window == 1048576 and big.cost.input == 0.3 and big.max_output > 0)
+            \\assert(big.context_window == 1048576 and big.cost.input == 0.3 and big.max_output == nil)
             \\assert(big.url == "big/chat" and cloud.chat_completions.include_usage == true and big.chat_completions
             \\  == nil)
             \\assert(big.shape == nil and cloud.models.old.shape == "anthropic_messages")
@@ -9466,6 +9498,53 @@ test "provider catalog parse function builds models and survives round trip" {
             );
             try testing.expectEqual(gw.catalog.?.parse.?, entry.catalog.?.parse.?);
         };
+    }
+}
+
+test "jig.models.catalog round-trips and keeps the functions of jig.models" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const arena = t.dir.arena();
+        try t.loadClean(
+            \\assert(jig.models.catalog.url == "https://models.dev/api.json")
+            \\assert(type(jig.models.text) == "function" and type(jig.models.list) == "function")
+            \\jig.models.catalog.url = "https://list.example/api.json"
+            \\jig.models.catalog.headers = { ["x-list"] = "all" }
+            \\jig.models.catalog.parse = function(doc) return {} end
+        );
+        const read = try t.host.readSettings(arena, .{});
+        try testing.expectEqual(0, t.host.notices.items.len);
+        try testing.expectEqualStrings("https://list.example/api.json", read.models.catalog.?.url);
+        try testing.expectEqualStrings("all", read.models.catalog.?.headers[0].value);
+        var reason: []const u8 = "";
+        const parsed = try t.host.parseCatalog(arena, read.models.catalog.?.parse.?, "{}", &reason);
+        try testing.expectEqual(0, parsed.len);
+        try testing.expectEqual(1, t.host.parse_refs.items.len);
+
+        try t.host.setSettings(read);
+        try t.loadClean(
+            "assert(jig.models.catalog.url == 'https://list.example/api.json' and " ++
+                "type(jig.models.catalog.parse) == 'function' and type(jig.models.text) == 'function')",
+        );
+        const again = try t.host.readSettings(arena, .{});
+        try testing.expectEqual(read.models.catalog.?.parse.?, again.models.catalog.?.parse.?);
+        try testing.expectEqual(1, t.host.parse_refs.items.len);
+
+        try t.loadClean("jig.models.catalog = nil");
+        const disabled = try t.host.readSettings(arena, .{});
+        try testing.expectEqual(null, disabled.models.catalog);
+        try testing.expectEqual(0, t.host.parse_refs.items.len);
+
+        try t.host.setSettings(.{});
+        try t.loadClean("jig.models.catalog = 'x'");
+        const refused = try t.host.readSettings(arena, .{});
+        try testing.expectStringStartsWith(t.lastNotice(), "jig.models.catalog must be a table");
+        try testing.expectEqualStrings("https://models.dev/api.json", refused.models.catalog.?.url);
     }
 }
 
@@ -13678,7 +13757,7 @@ test "the type definitions have an entry for every function of jig" {
             \\for _ in pairs(jig.platform) do count = count + 1 end
             \\assert(count == 2, count)
         , .{
-            functions.len + 13 + comptime @typeInfo(Host.Settings).@"struct".field_names.len - 1,
+            functions.len + 13 + comptime @typeInfo(Host.Settings).@"struct".field_names.len - 2,
             json_functions.len + 1,
             ui_functions.len + 1,
             ui_surfaces_functions.len,
@@ -13687,7 +13766,7 @@ test "the type definitions have an entry for every function of jig" {
             library.crypto_functions.len,
             library.time_functions.len,
             lua_store.functions.len,
-            models_functions.len,
+            models_functions.len + 1,
         }));
     }
 }

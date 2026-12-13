@@ -407,7 +407,7 @@ function jig.every(seconds, fn) end
 ---@field url string Catalog URL, resolved and expanded against the provider URL. Same-origin URLs receive the provider's headers and credentials.
 ---@field headers? table<string, string> Sent with the request, expanded as the headers of the provider.
 ---@field credential? boolean Send the provider's credential also to a URL at another origin. Default: false.
----@field parse? fun(doc: any): table<string, jig.Model> Makes the models of the decoded body. The default reads `{ data = { { id = ... } } }`, the form of OpenAI `GET /models`.
+---@field parse? fun(doc: any): table<string, jig.Model> Makes the models of the decoded body. The default reads the OpenAI `{ data = { { id = ... } } }` form, the Gemini `{ models = { ... } }` form for a `gemini` provider, and the models.dev form for `jig.models.catalog`.
 
 ---@class jig.SandboxPaths
 ---@field allow? string[] Path patterns to open.
@@ -1125,6 +1125,13 @@ function jig.fs.path.temp() end
 
 ---One-shot model calls and model catalog inspection.
 jig.models = {}
+
+---Where Jig finds metadata for models that their providers do not describe. Jig fills
+---missing `cost`, `context_window`, `max_output`, `images`, and `levels` from it, and
+---leaves every value that the provider or this file sets. Default: `{ url =
+---"https://models.dev/api.json" }`. Set to `nil` to disable.
+---@type jig.Catalog?
+jig.models.catalog = { url = "https://models.dev/api.json" }
 
 ---Runs a one-shot text completion without tools, agent history, or hooks.
 ---Yields while waiting so other Lua hooks or `jig.parallel` branches keep running.
