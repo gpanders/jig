@@ -77,9 +77,9 @@ Clients interact with a core through `attach`, `subscribe`, and `replay`:
 
 - `attach` registers an interactive UI. Its response holds the session snapshot. An attached UI can answer dialogs and run actions. Any client can restart or stop the core or stop a background job.
 - `subscribe` streams an agent's live events (status, actions, and future transcript messages). A client can subscribe to several agents. Pass `stream: false` to receive finished `reply` messages instead of streaming deltas and tool output. A client with any subscription also receives the session's events, such as notices, dialogs, and agent changes, once each.
-- `replay` sends an agent's past transcript framed by `replay_start` and `replay_end`, plus any active run state when `before` is omitted. Passing `stream: false` replays finished `reply` messages without tool output. Passing `limit` replays the latest window and sets `cursor` in `replay_end` when earlier history remains. Passing that cursor as `before` fetches the preceding page with `prepend: true` in `replay_start`.
+- `replay` sends an agent's past transcript framed by `replay_started` and `replay_ended`, plus any active run state when `before` is omitted. Passing `stream: false` replays finished `reply` messages without tool output. Passing `limit` replays the latest window and sets `cursor` in `replay_ended` when earlier history remains. Passing that cursor as `before` fetches the preceding page with `prepend: true` in `replay_started`.
 
-A UI can pipeline `attach`, `subscribe`, and `replay` in that order. Send `subscribe` before `replay` so the client misses no live events between the snapshot and the subscription. A `replay_start` with `prepend: false` replaces any earlier transcript items. A watch-only client subscribes (and optionally replays) without attaching.
+A UI can pipeline `attach`, `subscribe`, and `replay` in that order. Send `subscribe` before `replay` so the client misses no live events between the snapshot and the subscription. A `replay_started` with `prepend: false` replaces any earlier transcript items. A watch-only client subscribes (and optionally replays) without attaching.
 
 Core lifetime depends on how the core started:
 

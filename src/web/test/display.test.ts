@@ -130,12 +130,12 @@ test("Transcript handles live and replayed display items and breaks coalesced to
   assert.equal(transcript.items[2].kind, "tool");
 
   transcript.clear();
-  transcript.handle({ method: "replay_start", params: { prepend: false } });
+  transcript.handle({ method: "replay_started", params: { prepend: false } });
   transcript.handle({
     method: "display",
     params: { parts: [{ title: "Replayed", bundle: { "text/plain": "Body" } }], time: 5000 },
   });
-  transcript.handle({ method: "replay_end", params: { cursor: null } });
+  transcript.handle({ method: "replay_ended", params: { cursor: null } });
   assert.equal(transcript.items.length, 1);
   assert.ok(transcript.items[0] instanceof Display);
   assert.equal(transcript.items[0].time, 5000);
@@ -153,7 +153,7 @@ test("Transcript shows a whole reply's thinking and text, and an event after it 
   transcript.dispose();
 });
 
-test("Transcript updates a streaming tool_call in place and removes discarded calls on stream_discard", () => {
+test("Transcript updates a streaming tool_call in place and removes discarded calls on stream_discarded", () => {
   const transcript = new Transcript({ running: () => true, fetch: () => {} });
   transcript.handle({
     method: "tool_call",
@@ -196,7 +196,7 @@ test("Transcript updates a streaming tool_call in place and removes discarded ca
   assert.equal(transcript.items.length, 1);
   assert.equal(transcript.items[0].kind, "group");
 
-  transcript.handle({ method: "stream_discard", params: { text: 0, thinking: 0, calls: ["c2"] } });
+  transcript.handle({ method: "stream_discarded", params: { text: 0, thinking: 0, calls: ["c2"] } });
   assert.equal(transcript.items.length, 1);
   assert.equal(transcript.items[0].kind, "tool");
   if (transcript.items[0].kind === "tool") assert.equal(transcript.items[0].call.id, "c1");

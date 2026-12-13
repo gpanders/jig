@@ -97,6 +97,8 @@ export interface Subscription { agent: string; stream?: boolean }
 
 export interface ReplayRequest { agent?: string; before?: number | null; limit?: number | null; stream?: boolean }
 
+export interface AgentUpdate { agent: string; model?: string | null; level?: Level | null; title?: string | null; cwd?: string | null }
+
 export interface Reply { id: number; answer: Answer }
 
 export type Answer = { chosen: Array<Array<Choice>> } | { cancel: Record<string, never> };
@@ -150,18 +152,18 @@ export type LiveState = "working" | "idle" | "blocked" | "error";
 export interface LiveStatus { state: LiveState; activity: string | null }
 
 export interface Notifications {
-  replay_start: ReplayStart;
-  replay_end: ReplayEnd;
+  replay_started: ReplayStart;
+  replay_ended: ReplayEnd;
   resync: null;
   user_message: Prompt;
   queued_prompt: QueuedPrompt;
-  reply_start: { time: number };
+  reply_started: { time: number };
   text_delta: string;
   thinking_delta: string;
-  stream_discard: { text: number; thinking: number; calls: Array<string> };
+  stream_discarded: { text: number; thinking: number; calls: Array<string> };
   reply: { time: number; thinking: string; text: string };
   tool_call: { id: string; parent: string | null; name: string; summary: Block; body: Array<Part>; streaming: boolean };
-  tool_start: { call_id: string; started_ms: number; actions: Array<Available> };
+  tool_started: { call_id: string; started_ms: number; actions: Array<Available> };
   tool_output: { call_id: string; text: string };
   tool_progress: { call_id: string; text: string; display: Block };
   tool_result: { call_id: string; is_error: boolean; summary: Block; body: Array<Part>; time: number; elapsed_ms: number | null };
@@ -169,27 +171,27 @@ export interface Notifications {
   compaction: Compaction;
   event: { source: string; text: string; body: Array<Part> };
   display: Display;
-  surface_update: Surface;
-  surface_remove: SurfaceRemove;
+  surface_updated: Surface;
+  surface_removed: SurfaceRemove;
   session: { id: string; cwd: string };
   selection: Selection;
   models: Array<SessionChoice>;
   usage: UsageReport;
   actions: Array<Available>;
-  dialog_open: Dialog;
-  dialog_close: number;
-  agent_start: AgentSnapshot;
-  agent_update: AgentSnapshot;
-  job_start: Job;
-  job_end: { id: string; status: JobStatus; code: number | null; result: Array<Part>; ended_ms: number };
-  job_remove: string;
+  dialog_opened: Dialog;
+  dialog_closed: number;
+  agent_started: AgentSnapshot;
+  agent_updated: AgentSnapshot;
+  job_started: Job;
+  job_ended: { id: string; status: JobStatus; code: number | null; result: Array<Part>; ended_ms: number };
+  job_removed: string;
   vars: unknown;
-  prompt_start: { id: number; time: number };
+  prompt_started: { id: number; time: number };
   prompts_returned: { count: number; text: string; images: Array<Image> };
   ui_options: unknown;
   restart_pending: RestartPending;
   restarting: null;
-  run_action: { id: number; name: string; args: unknown };
+  action_run: { id: number; name: string; args: unknown };
   action_cancel: number;
 }
 
@@ -199,17 +201,14 @@ export interface Requests {
   subscribe: Subscription;
   unsubscribe: string;
   replay: ReplayRequest;
-  send_prompt: { agent: string; text: string; images?: Array<Image>; interrupt?: boolean };
-  send_event: { agents: Array<string>; source: string; text: string; interrupt?: boolean; run_if_idle?: boolean; visible?: boolean };
+  prompt_send: { agent: string; text: string; images?: Array<Image>; interrupt?: boolean };
+  event_send: { agents: Array<string>; source: string; text: string; interrupt?: boolean; run_if_idle?: boolean; visible?: boolean };
   interrupt: string;
-  set_model: { agent: string; model: string };
-  set_thinking: { agent: string; level: Level };
-  set_title: { agent: string; title: string };
-  run_action: { agent: string; name: string; call_id?: string; surface?: string; args?: unknown };
-  stop_job: { id: string };
+  agent_update: AgentUpdate;
+  action_run: { agent: string; name: string; call_id?: string; surface?: string; args?: unknown };
+  job_stop: { id: string };
   dialog_reply: Reply;
   action_reply: ActionReply;
-  change_dir: { agent: string; path: string };
   sandbox_run: SandboxRun;
   restart: RestartRequest;
   status: StatusRequest;
@@ -222,17 +221,14 @@ export interface Results {
   subscribe: null;
   unsubscribe: null;
   replay: null;
-  send_prompt: null;
-  send_event: null;
+  prompt_send: null;
+  event_send: null;
   interrupt: null;
-  set_model: null;
-  set_thinking: null;
-  set_title: null;
-  run_action: unknown;
-  stop_job: null;
+  agent_update: null;
+  action_run: unknown;
+  job_stop: null;
   dialog_reply: null;
   action_reply: null;
-  change_dir: null;
   sandbox_run: Checked;
   restart: RestartResult;
   status: Status;

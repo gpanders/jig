@@ -21,7 +21,7 @@ export type Kind = "request" | "response" | "error" | "message";
  * A line of a trace and its role. `method` is the request's method for a
  * response or an error. `request` is the index of the request that a
  * response belongs to. `repeats` is true for a message that repeats state
- * the UI already shows: `actions`, and an `agent_update` that neither starts
+ * the UI already shows: `actions`, and an `agent_updated` that neither starts
  * nor ends a run.
  */
 export type Step = Entry & { index: number; kind: Kind; method: string; request?: number; repeats: boolean };
@@ -65,10 +65,10 @@ export function steps(entries: Entry[]): Step[] {
 
     if (line.method !== undefined) {
       let repeats = line.method === "actions";
-      if (line.method === "agent_start" || line.method === "agent_update") {
+      if (line.method === "agent_started" || line.method === "agent_updated") {
         const { id, started_ms } = line.params as { id: string; started_ms?: number | null };
         const now = started_ms != null;
-        repeats = line.method === "agent_update" && running.get(id) === now;
+        repeats = line.method === "agent_updated" && running.get(id) === now;
         running.set(id, now);
       }
       return { ...entry, index, kind: "message", method: line.method, repeats };

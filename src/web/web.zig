@@ -1860,7 +1860,7 @@ test "web: built jig web serves default mode, auth checks, SSE, and in-place rel
     const padding = try arena.alloc(u8, 16 * 1024);
     @memset(padding, 'x');
     const large_rpc = try arena.print(
-        "{{\"id\":8,\"method\":\"send_prompt\",\"params\":{{\"agent\":\"{s}\",\"text\":\"{s}\"}}}}",
+        "{{\"id\":8,\"method\":\"prompt_send\",\"params\":{{\"agent\":\"{s}\",\"text\":\"{s}\"}}}}",
         .{ sid, padding },
     );
     const large_res = try rawHttp(arena, io, port, "POST", rpc_url, host, large_rpc);

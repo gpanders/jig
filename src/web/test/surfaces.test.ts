@@ -31,9 +31,9 @@ function makeWorkspace() {
   });
 }
 
-function surfaceMsg(overrides: Partial<Surface> & { id: string }): { method: "surface_update"; params: Surface } {
+function surfaceMsg(overrides: Partial<Surface> & { id: string }): { method: "surface_updated"; params: Surface } {
   return {
-    method: "surface_update",
+    method: "surface_updated",
     params: {
       id: overrides.id,
       agent: overrides.agent ?? "s1",
@@ -91,7 +91,7 @@ test("bundleView prefers richer entries over a file plain caption", () => {
   assert.match(codeView.html, /class="code-note">entry<\/span>/);
 });
 
-test("surface_update auto-opens one companion split, preserves focus, reuses surface pane, and respects close", () => {
+test("surface_updated auto-opens one companion split, preserves focus, reuses surface pane, and respects close", () => {
   const workspace = makeWorkspace();
   workspace.start("s1");
   const agentPane = workspace.focused!;
@@ -180,7 +180,7 @@ test("workspace showSurface switches current-tab surface pane in place or splits
   assert.equal(workspace.focused?.surface, "diff-demo");
 });
 
-test("surface_remove removes surface, closes panes, and returns last pane to root agent", () => {
+test("surface_removed removes surface, closes panes, and returns last pane to root agent", () => {
   const workspace = makeWorkspace();
   workspace.start("s1");
   const agentPane = workspace.focused!;
@@ -190,7 +190,7 @@ test("surface_remove removes surface, closes panes, and returns last pane to roo
   assert.equal(conn.surfaces.size, 1);
   assert.equal(workspace.panesOf().length, 2);
 
-  conn.handle({ method: "surface_remove", params: { id: "dash" } });
+  conn.handle({ method: "surface_removed", params: { id: "dash" } });
   assert.equal(conn.surfaces.size, 0);
   assert.equal(workspace.panesOf().length, 1);
   assert.equal(workspace.focused, agentPane);
@@ -201,7 +201,7 @@ test("surface_remove removes surface, closes panes, and returns last pane to roo
   assert.equal(workspace.panes.size, 1);
   assert.equal(workspace.focused, soloPane);
 
-  conn.handle({ method: "surface_remove", params: { id: "solo" } });
+  conn.handle({ method: "surface_removed", params: { id: "solo" } });
   assert.equal(conn.surfaces.size, 0);
   assert.equal(workspace.panes.size, 1);
   assert.equal(soloPane.surface, null);

@@ -141,7 +141,7 @@ export class Pane {
         return;
       }
       if (!rawText.trim() && images.length === 0) {
-        if (interrupt && this.feed.queued.length > 0) request("run_action", { agent, name: "send_now" });
+        if (interrupt && this.feed.queued.length > 0) request("action_run", { agent, name: "send_now" });
         return;
       }
       const text = rawText.trim() ? rawText : "";
@@ -149,7 +149,7 @@ export class Pane {
       this.prompt = "";
       this.attachments = [];
       request(
-        "send_prompt",
+        "prompt_send",
         { agent, text, ...(images.length > 0 && { images }), ...(interrupt && { interrupt }) },
         (_result, error) => {
           if (error) {
@@ -171,11 +171,11 @@ export class Pane {
 
   /** Runs one of the agent's actions. */
   run(name: string) {
-    this.connection.request("run_action", { agent: this.agent, name });
+    this.connection.request("action_run", { agent: this.agent, name });
   }
 
   /** Runs an action of the agent's running call `callId`. */
   runOnCall(name: string, callId: string) {
-    this.connection.request("run_action", { agent: this.agent, name, call_id: callId });
+    this.connection.request("action_run", { agent: this.agent, name, call_id: callId });
   }
 }

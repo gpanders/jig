@@ -1924,7 +1924,7 @@ const CatalogTest = struct {
         _ = self.link.requests().send(.{ .id = 0, .method = .{ .subscribe = .{ .agent = root } } });
         const rep = try testing.allocator.dupe(u8, self.core.id);
         _ = self.link.requests().send(.{ .id = 1, .method = .{ .replay = .{ .agent = rep } } });
-        try self.log.waitFor(.replay_end, 1);
+        try self.log.waitFor(.replay_ended, 1);
     }
 
     fn deinit(self: *CatalogTest) void {
@@ -2337,7 +2337,7 @@ fn shownRows(arena: std.mem.Allocator, io: std.Io, core: *Core, prompt: ?[]const
         while (!ended) {
             const event = try ui.loop.nextEvent();
             if (prompt == null) {
-                ended = event == .core and event.core.message == .replay_end;
+                ended = event == .core and event.core.message == .replay_ended;
             } else if (event == .core) {
                 if (helpers.runStateOf(event.core.message)) |now| switch (now.state) {
                     .running => running = true,

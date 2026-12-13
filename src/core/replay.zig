@@ -21,7 +21,7 @@ pub const Options = struct {
     dir: ?std.Io.Dir = null,
     session_id: []const u8 = "",
     page_bytes: usize = default_page_bytes,
-    /// Whether a reply comes as `reply_start` and deltas or as one `reply`.
+    /// Whether a reply comes as `reply_started` and deltas or as one `reply`.
     stream: bool = true,
 };
 
@@ -195,7 +195,7 @@ fn emitRecord(
         },
         .assistant => |*assistant| {
             if (options.stream) {
-                sink.send(.{ .reply_start = .{ .time = assistant.time } });
+                sink.send(.{ .reply_started = .{ .time = assistant.time } });
                 if (assistant.thinking.len > 0) sink.send(.{ .thinking_delta = try gpa.dupe(u8, assistant.thinking) });
                 if (assistant.text.len > 0) sink.send(.{ .text_delta = try gpa.dupe(u8, assistant.text) });
             } else {
@@ -492,10 +492,10 @@ test "messages paginates on turn boundaries without orphaning tool results" {
     const cursor1 = try messages(testing.allocator, arena, &file, null, 2, &page1);
     try testing.expectEqual(@as(?u64, 4), cursor1);
     try testing.expectEqual(@as(usize, 5), page1.items.items.len);
-    try testing.expectEqual(.reply_start, std.meta.activeTag(page1.items.items[0]));
+    try testing.expectEqual(.reply_started, std.meta.activeTag(page1.items.items[0]));
     try testing.expectEqual(.tool_call, std.meta.activeTag(page1.items.items[1]));
     try testing.expectEqual(.tool_result, std.meta.activeTag(page1.items.items[2]));
-    try testing.expectEqual(.reply_start, std.meta.activeTag(page1.items.items[3]));
+    try testing.expectEqual(.reply_started, std.meta.activeTag(page1.items.items[3]));
     try testing.expectEqual(.text_delta, std.meta.activeTag(page1.items.items[4]));
 
     var page2: Collector = .{ .gpa = testing.allocator };
@@ -575,7 +575,7 @@ test "fromText paginates large sessions without parsing records outside the page
     const cursor1 = try fromText(counting.allocator(), text.items, null, 2, .{}, &page1);
     try testing.expectEqual(@as(?u64, 238), cursor1);
     try testing.expectEqual(@as(usize, 4), page1.items.items.len);
-    try testing.expectEqual(.reply_start, std.meta.activeTag(page1.items.items[0]));
+    try testing.expectEqual(.reply_started, std.meta.activeTag(page1.items.items[0]));
     try testing.expectEqual(.text_delta, std.meta.activeTag(page1.items.items[1]));
     try testing.expectEqual(.tool_call, std.meta.activeTag(page1.items.items[2]));
     try testing.expectEqual(.tool_result, std.meta.activeTag(page1.items.items[3]));
@@ -619,7 +619,7 @@ test "fromText follows active branch with reordered keys and hides omitted calls
     try testing.expectEqual(@as(usize, 6), out.items.items.len);
     try testing.expectEqualStrings("root", out.items.items[0].user_message.text);
     try testing.expectEqualStrings("branch", out.items.items[1].user_message.text);
-    try testing.expectEqual(.reply_start, std.meta.activeTag(out.items.items[2]));
+    try testing.expectEqual(.reply_started, std.meta.activeTag(out.items.items[2]));
     try testing.expectEqualStrings("right", out.items.items[3].text_delta);
     try testing.expectEqualStrings("v1", out.items.items[4].tool_call.id);
     try testing.expectEqualStrings("v1", out.items.items[5].tool_result.call_id);

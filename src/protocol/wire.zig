@@ -1,6 +1,6 @@
 //! JSON-lines wire encoding for core-client IPC (one JSON object per line).
 //!
-//! Request: `{"id":1,"method":"send_prompt","params":{"agent":"id","text":"text"}}`.
+//! Request: `{"id":1,"method":"prompt_send","params":{"agent":"id","text":"text"}}`.
 //! Response: method result (`{"id":1,"result":null}` for void methods) or error
 //! (`{"id":1,"error":{"code":"refused","message":""}}`).
 //! Notification: `{"method":"text_delta","params":"text"}`.
@@ -40,7 +40,7 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
     try json.objectField("method");
     try json.write(@tagName(request.method));
     switch (request.method) {
-        .send_prompt => |prompt| {
+        .prompt_send => |prompt| {
             try json.objectField("params");
             try json.beginObject();
             try json.objectField("agent");
@@ -54,6 +54,29 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
             if (prompt.interrupt) {
                 try json.objectField("interrupt");
                 try json.write(true);
+            }
+            try json.endObject();
+        },
+        .agent_update => |upd| {
+            try json.objectField("params");
+            try json.beginObject();
+            try json.objectField("agent");
+            try json.write(upd.agent);
+            if (upd.model) |model| {
+                try json.objectField("model");
+                try json.write(model);
+            }
+            if (upd.level) |level| {
+                try json.objectField("level");
+                try json.write(level);
+            }
+            if (upd.title) |title| {
+                try json.objectField("title");
+                try json.write(title);
+            }
+            if (upd.cwd) |cwd| {
+                try json.objectField("cwd");
+                try json.write(cwd);
             }
             try json.endObject();
         },
@@ -326,10 +349,10 @@ const helpers = @import("../testing.zig");
 fn testMethodOf(_: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(Request.Method) {
     return switch (id) {
         1, 3, 7, 8 => .attach,
-        2 => .send_prompt,
+        2 => .prompt_send,
         12, 13 => .sandbox_run,
         17 => .status,
-        20, 21 => .run_action,
+        20, 21 => .action_run,
         std.math.maxInt(protocol.RequestId) => .interrupt,
         else => null,
     };
@@ -396,7 +419,7 @@ test "every message is one line and reads back as the same message" {
                 },
             },
         } } } } },
-        .{ .response = .{ .id = 2, .outcome = .{ .result = .send_prompt } } },
+        .{ .response = .{ .id = 2, .outcome = .{ .result = .prompt_send } } },
         .{ .response = .{ .id = 12, .outcome = .{ .result = .{ .sandbox_run = .{
             .verdict = .allow,
             .path = "/usr/bin/jj",
@@ -417,16 +440,16 @@ test "every message is one line and reads back as the same message" {
                 .jobs = 2,
             },
         } } } } },
-        .{ .response = .{ .id = 20, .outcome = .{ .result = .{ .run_action = .{} } } } },
-        .{ .response = .{ .id = 21, .outcome = .{ .result = .{ .run_action = .{ .text = "{\"count\":42}" } } } } },
+        .{ .response = .{ .id = 20, .outcome = .{ .result = .{ .action_run = .{} } } } },
+        .{ .response = .{ .id = 21, .outcome = .{ .result = .{ .action_run = .{ .text = "{\"count\":42}" } } } } },
         .{ .response = .{ .id = 3, .outcome = .{ .err = .{ .code = .already_attached } } } },
         .{ .response = .{ .id = 1, .outcome = .{ .err = .{ .code = .busy, .message = tricky } } } },
-        .{ .replay_start = .{} },
-        .{ .replay_start = .{ .prepend = true } },
+        .{ .replay_started = .{} },
+        .{ .replay_started = .{ .prepend = true } },
         .{ .user_message = .{ .text = tricky, .time = 1_794_000_000_000 } },
-        .{ .reply_start = .{ .time = 1_794_000_000_001 } },
-        .{ .replay_end = .{} },
-        .{ .replay_end = .{ .cursor = 42 } },
+        .{ .reply_started = .{ .time = 1_794_000_000_001 } },
+        .{ .replay_ended = .{} },
+        .{ .replay_ended = .{ .cursor = 42 } },
         .resync,
         .{ .response = .{ .id = std.math.maxInt(protocol.RequestId), .outcome = .{ .result = .interrupt } } },
         .{ .text_delta = tricky },
@@ -439,7 +462,7 @@ test "every message is one line and reads back as the same message" {
             .body = &.{.{ .bundle = block_bundle }},
         } },
         .{ .tool_call = .{ .id = "", .name = "", .summary = .{} } },
-        .{ .tool_start = .{
+        .{ .tool_started = .{
             .call_id = "call-1",
             .started_ms = 1_794_000_000_123,
             .actions = &.{
@@ -447,7 +470,7 @@ test "every message is one line and reads back as the same message" {
                 .{ .name = "bash.background", .label = "run in background" },
             },
         } },
-        .{ .tool_start = .{ .call_id = "call-2", .started_ms = 0, .actions = &.{} } },
+        .{ .tool_started = .{ .call_id = "call-2", .started_ms = 0, .actions = &.{} } },
         .{ .tool_output = .{ .call_id = "call-1", .text = "line 1\n" } },
         .{ .tool_result = .{
             .call_id = "call-1",
@@ -487,7 +510,7 @@ test "every message is one line and reads back as the same message" {
             }},
             .time = 1_794_000_000_999,
         } },
-        .{ .surface_update = .{
+        .{ .surface_updated = .{
             .id = "walkthrough",
             .agent = "s/1",
             .title = "src/core/Loop.zig",
@@ -510,7 +533,7 @@ test "every message is one line and reads back as the same message" {
             .version = 3,
             .updated_ms = 1_794_000_001_000,
         } },
-        .{ .surface_remove = .{ .id = "walkthrough" } },
+        .{ .surface_removed = .{ .id = "walkthrough" } },
         .{ .session = .{ .id = "20260102T030405-0123abcd", .cwd = "/work dir" } },
         .{ .session = .{ .id = "", .cwd = "/" } },
         .{ .selection = .{ .agent = "20260102T030405-0123abcd", .model = "kimi", .level = .off } },
@@ -522,8 +545,8 @@ test "every message is one line and reads back as the same message" {
             },
         },
         .{ .actions = &.{} },
-        .{ .dialog_open = .{ .id = 4, .questions = &.{.{ .text = block, .options = &.{.{ .label = "Yes" }} }} } },
-        .{ .dialog_open = .{ .id = 5, .questions = &.{
+        .{ .dialog_opened = .{ .id = 4, .questions = &.{.{ .text = block, .options = &.{.{ .label = "Yes" }} }} } },
+        .{ .dialog_opened = .{ .id = 5, .questions = &.{
             .{
                 .header = "Model",
                 .options = &.{ .{ .label = "a", .detail = "1" }, .{ .label = tricky } },
@@ -532,8 +555,8 @@ test "every message is one line and reads back as the same message" {
             },
             .{ .options = &.{.{ .label = "Name", .input = .{ .value = "x", .placeholder = tricky } }} },
         } } },
-        .{ .dialog_close = 4 },
-        .{ .agent_start = .{ .agent = .{
+        .{ .dialog_closed = 4 },
+        .{ .agent_started = .{ .agent = .{
             .id = "s/2",
             .parent = "s/1",
             .call = "s/1/b",
@@ -541,13 +564,13 @@ test "every message is one line and reads back as the same message" {
             .title = tricky,
             .cwd = tricky,
         } } },
-        .{ .agent_start = .{
+        .{ .agent_started = .{
             .agent = .{ .id = "s/1", .parent = "s", .call = "a", .name = "default", .title = "", .cwd = "/w" },
         } },
-        .{ .agent_update = .{
+        .{ .agent_updated = .{
             .agent = .{ .id = "s", .parent = "", .call = "", .name = "default", .title = tricky, .cwd = "/w" },
         } },
-        .{ .agent_update = .{
+        .{ .agent_updated = .{
             .agent = .{ .id = "s", .parent = "", .call = "", .name = "default", .title = "", .cwd = "/w" },
             .state = .{
                 .started_ms = 1_700_000_000_000,
@@ -563,11 +586,11 @@ test "every message is one line and reads back as the same message" {
                 .active_ms = 1_700_000_000_000,
             },
         } },
-        .{ .agent_update = .{
+        .{ .agent_updated = .{
             .agent = .{ .id = "s/1", .parent = "s", .call = "a", .name = "default", .title = "", .cwd = "/w" },
             .state = .{ .ended = .{ .reason = .failed, .time = 1_700_000_002_000, .@"error" = tricky } },
         } },
-        .{ .job_start = .{
+        .{ .job_started = .{
             .id = "s/1",
             .agent = "s",
             .call = "c1",
@@ -582,7 +605,7 @@ test "every message is one line and reads back as the same message" {
             .text = "compiling 4/10",
             .display = .{ .text = "compiling 4/10" },
         } },
-        .{ .job_end = .{
+        .{ .job_ended = .{
             .id = "s/1",
             .status = .exited,
             .code = 0,
@@ -594,11 +617,11 @@ test "every message is one line and reads back as the same message" {
             }},
             .ended_ms = 1_700_000_002_000,
         } },
-        .{ .job_remove = "s/1" },
-        .{ .stream_discard = .{ .text = 12, .thinking = 7, .calls = &.{"call-1"} } },
+        .{ .job_removed = "s/1" },
+        .{ .stream_discarded = .{ .text = 12, .thinking = 7, .calls = &.{"call-1"} } },
         .{ .reply = .{ .time = 1767225600000, .thinking = "hm", .text = "done" } },
-        .{ .prompt_start = .{ .id = 0, .time = -1 } },
-        .{ .prompt_start = .{ .id = 4_294_967_295, .time = 0 } },
+        .{ .prompt_started = .{ .id = 0, .time = -1 } },
+        .{ .prompt_started = .{ .id = 4_294_967_295, .time = 0 } },
         .{ .queued_prompt = .{ .id = 1, .text = "queued follow-up", .from = "s" } },
         .{ .queued_prompt = .{ .id = 2, .text = "x", .images = &.{.{ .media_type = "image/png", .data = "aGk=" }} } },
         .{ .event = .{ .source = "bash", .text = "job 1 ended" } },
@@ -608,7 +631,7 @@ test "every message is one line and reads back as the same message" {
         .{ .ui_options = .{ .text = "{\"theme\":\"day\"}" } },
         .{ .restart_pending = .{ .state = .waiting, .reason = "end of turn" } },
         .restarting,
-        .{ .run_action = .{ .id = 3, .name = "open_editor", .args = .{ .text = "{\"path\":\"init.lua\"}" } } },
+        .{ .action_run = .{ .id = 3, .name = "open_editor", .args = .{ .text = "{\"path\":\"init.lua\"}" } } },
         .{ .action_cancel = 4_294_967_295 },
     };
     const MessageTag = std.meta.Tag(Message);
@@ -655,7 +678,7 @@ test "options and action arguments are JSON values on the wire" {
     } } }));
     try testing.expect(std.mem.find(u8, attach, "\"options\":{\"a\":[1]}") != null);
     const action = try oneLine(try encodeRequest(arena, .{ .id = 2, .method = .{
-        .run_action = .{ .agent = "s", .name = "compact", .args = .{ .text = "{\"instructions\":\"short\"}" } },
+        .action_run = .{ .agent = "s", .name = "compact", .args = .{ .text = "{\"instructions\":\"short\"}" } },
     } }));
     try testing.expect(std.mem.find(u8, action, "\"args\":{\"instructions\":\"short\"}") != null);
     const attached = try oneLine(try encodeMessage(arena, .{ .response = .{
@@ -701,31 +724,31 @@ test "every request is one line and reads back as the same request" {
         .{ .id = 18, .method = .{ .restart = .{ .mode = .cancel } } },
         .{ .id = 16, .method = .stop },
         .{ .id = 1, .method = .detach },
-        .{ .id = 2, .method = .{ .send_prompt = .{ .agent = "20260102T030405-0123abcd", .text = tricky } } },
-        .{ .id = 3, .method = .{ .send_prompt = .{ .agent = "", .text = "", .interrupt = true } } },
-        .{ .id = 3, .method = .{ .send_event = .{
+        .{ .id = 2, .method = .{ .prompt_send = .{ .agent = "20260102T030405-0123abcd", .text = tricky } } },
+        .{ .id = 3, .method = .{ .prompt_send = .{ .agent = "", .text = "", .interrupt = true } } },
+        .{ .id = 3, .method = .{ .event_send = .{
             .agents = &.{ "20260102T030405-0123abcd", "20260102T030405-0123abcd/1" },
             .source = "watcher",
             .text = tricky,
             .interrupt = true,
             .run_if_idle = false,
         } } },
-        .{ .id = 3, .method = .{ .send_prompt = .{
+        .{ .id = 3, .method = .{ .prompt_send = .{
             .agent = "s",
             .text = "see",
             .images = &.{.{ .media_type = "image/png", .data = "aGk=" }},
         } } },
         .{ .id = 4, .method = .{ .interrupt = "call-1/b" } },
-        .{ .id = 5, .method = .{ .set_model = .{ .agent = "call-1", .model = "kimi-k2.6" } } },
+        .{ .id = 5, .method = .{ .agent_update = .{ .agent = "call-1", .model = "kimi-k2.6" } } },
         .{ .id = 5, .method = .{ .subscribe = .{ .agent = "20260102T030405-0123abcd" } } },
         .{ .id = 5, .method = .{ .unsubscribe = "" } },
         .{ .id = 6, .method = .{ .replay = .{ .agent = "20260102T030405-0123abcd" } } },
         .{ .id = 7, .method = .{ .replay = .{ .agent = "20260102T030405-0123abcd", .before = 120, .limit = 50 } } },
-        .{ .id = 15, .method = .{ .set_thinking = .{ .agent = "", .level = .high } } },
-        .{ .id = 23, .method = .{ .set_title = .{ .agent = "20260102T030405-0123abcd", .title = tricky } } },
+        .{ .id = 15, .method = .{ .agent_update = .{ .agent = "", .level = .high } } },
+        .{ .id = 23, .method = .{ .agent_update = .{ .agent = "20260102T030405-0123abcd", .title = tricky } } },
         .{
             .id = 20,
-            .method = .{ .run_action = .{
+            .method = .{ .action_run = .{
                 .agent = "20260102T030405-0123abcd/0",
                 .name = "compact",
                 .args = .{ .text = "{\"instructions\":\"short\"}" },
@@ -744,10 +767,10 @@ test "every request is one line and reads back as the same request" {
             .id = 11,
             .method = .{ .sandbox_run = .{ .command = "jj", .args = &.{ "log", tricky }, .cwd = "/work dir" } },
         },
-        .{ .id = 21, .method = .{ .change_dir = .{ .agent = "s", .path = "../work dir" } } },
+        .{ .id = 21, .method = .{ .agent_update = .{ .agent = "s", .cwd = "../work dir" } } },
         .{ .id = 22, .method = .{ .status = .{} } },
         .{ .id = 24, .method = .{ .status = .{ .agent = "20260102T030405-0123abcd" } } },
-        .{ .id = 23, .method = .{ .stop_job = .{ .id = "s/1" } } },
+        .{ .id = 23, .method = .{ .job_stop = .{ .id = "s/1" } } },
         .{ .id = std.math.maxInt(protocol.RequestId), .method = .{ .interrupt = "" } },
     };
     const MethodTag = std.meta.Tag(Request.Method);
@@ -768,8 +791,12 @@ test "the lines have the documented form" {
     const arena = arena_state.allocator();
 
     try testing.expectEqualStrings(
-        "{\"id\":1,\"method\":\"send_prompt\",\"params\":{\"agent\":\"s\",\"text\":\"hi\"}}\n",
-        try encodeRequest(arena, .{ .id = 1, .method = .{ .send_prompt = .{ .agent = "s", .text = "hi" } } }),
+        "{\"id\":1,\"method\":\"prompt_send\",\"params\":{\"agent\":\"s\",\"text\":\"hi\"}}\n",
+        try encodeRequest(arena, .{ .id = 1, .method = .{ .prompt_send = .{ .agent = "s", .text = "hi" } } }),
+    );
+    try testing.expectEqualStrings(
+        "{\"id\":1,\"method\":\"agent_update\",\"params\":{\"agent\":\"s\",\"title\":\"hi\"}}\n",
+        try encodeRequest(arena, .{ .id = 1, .method = .{ .agent_update = .{ .agent = "s", .title = "hi" } } }),
     );
     try testing.expectEqualStrings(
         "{\"id\":2,\"method\":\"interrupt\",\"params\":\"a\"}\n",
@@ -777,7 +804,7 @@ test "the lines have the documented form" {
     );
     try testing.expectEqualStrings(
         "{\"id\":1,\"result\":null}\n",
-        try encodeMessage(arena, .{ .response = .{ .id = 1, .outcome = .{ .result = .send_prompt } } }),
+        try encodeMessage(arena, .{ .response = .{ .id = 1, .outcome = .{ .result = .prompt_send } } }),
     );
     try testing.expectEqualStrings(
         "{\"id\":2,\"error\":{\"code\":\"refused\",\"message\":\"\"}}\n",
@@ -788,12 +815,12 @@ test "the lines have the documented form" {
         try encodeMessage(arena, .{ .text_delta = "hi" }),
     );
     try testing.expectEqualStrings(
-        "{\"method\":\"replay_end\",\"params\":{\"cursor\":null}}\n",
-        try encodeMessage(arena, .{ .replay_end = .{} }),
+        "{\"method\":\"replay_ended\",\"params\":{\"cursor\":null}}\n",
+        try encodeMessage(arena, .{ .replay_ended = .{} }),
     );
     try testing.expectEqualStrings(
-        "{\"method\":\"replay_end\",\"params\":{\"cursor\":42}}\n",
-        try encodeMessage(arena, .{ .replay_end = .{ .cursor = 42 } }),
+        "{\"method\":\"replay_ended\",\"params\":{\"cursor\":42}}\n",
+        try encodeMessage(arena, .{ .replay_ended = .{ .cursor = 42 } }),
     );
 }
 
@@ -888,8 +915,8 @@ test "a line that is not a message is invalid and leaks nothing" {
         "{\"method\":\"interrupt\"}",
         "{\"id\":1}",
         "{\"id\":1,\"method\":\"nope\"}",
-        "{\"id\":1,\"method\":\"send_prompt\"}",
-        "{\"id\":1,\"method\":\"send_prompt\",\"params\":{}}",
+        "{\"id\":1,\"method\":\"prompt_send\"}",
+        "{\"id\":1,\"method\":\"prompt_send\",\"params\":{}}",
         "{\"id\":1,\"method\":\"attach\"}",
         "{\"id\":1,\"method\":\"attach\",\"params\":{}}",
     };
@@ -945,8 +972,8 @@ const Waiting = struct {
     methods: [11]?std.meta.Tag(
         Request.Method,
     ) = .{
-        .send_prompt, .attach, .interrupt, .restart,     .restart,     .send_prompt,
-        .send_prompt, .attach, .restart,   .send_prompt, .send_prompt,
+        .prompt_send, .attach, .interrupt, .restart,     .restart,     .prompt_send,
+        .prompt_send, .attach, .restart,   .prompt_send, .prompt_send,
     },
 
     fn of(ctx: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(Request.Method) {
@@ -1003,9 +1030,9 @@ test "wire response settles request once and fails on unreadable result" {
 test "any line reads as a request that survives a round trip, or as an error" {
     try helpers.fuzzBytes(4096, readAnyRequest, &.{
         "{\"id\":1,\"method\":\"attach\",\"params\":{\"version\":1,\"name\":\"tui\"}}",
-        "{\"id\":2,\"method\":\"send_prompt\",\"params\":{\"agent\":\"s\",\"text\":\"hi\"}}",
+        "{\"id\":2,\"method\":\"prompt_send\",\"params\":{\"agent\":\"s\",\"text\":\"hi\"}}",
         "{\"id\":3,\"method\":\"restart\",\"params\":null}",
-        "{\"id\":4,\"method\":\"run_action\",\"params\":{\"agent\":\"s\",\"name\":\"tool.stop\",\"call_id\":\"c1\"}}",
+        "{\"id\":4,\"method\":\"action_run\",\"params\":{\"agent\":\"s\",\"name\":\"tool.stop\",\"call_id\":\"c1\"}}",
         "{\"id\":13,\"method\":\"dialog_reply\",\"params\":{\"id\":7,\"answer\":\"cancel\"}}",
         "{\"id\":14,\"method\":\"action_reply\",\"params\":{\"id\":3,\"result\":[1,\"a\"]}}",
         "{\"id\":22,\"method\":\"status\"}",
@@ -1030,7 +1057,7 @@ fn readAnyRequest(line: []const u8) anyerror!void {
 test "any line reads as a delivery or fails with Invalid" {
     try helpers.fuzzBytes(4096, readAnyDelivery, &.{
         "{\"method\":\"text_delta\",\"params\":\"hi\"}",
-        "{\"method\":\"agent_update\",\"params\":{\"id\":\"s/1\",\"ended\":{\"reason\":\"completed\",\"time\":1}}}",
+        "{\"method\":\"agent_updated\",\"params\":{\"id\":\"s/1\",\"ended\":{\"reason\":\"completed\",\"time\":1}}}",
         "{\"id\":1,\"result\":{}}",
         "{\"id\":2,\"error\":{\"code\":\"invalid\",\"message\":\"bad\"}}",
     });
@@ -1041,7 +1068,7 @@ fn readAnyDelivery(line: []const u8) anyerror!void {
         fn call(_: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(Request.Method) {
             return switch (id) {
                 1 => .status,
-                2 => .send_prompt,
+                2 => .prompt_send,
                 else => null,
             };
         }

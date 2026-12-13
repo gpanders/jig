@@ -325,12 +325,12 @@ pub fn isActionState(message: protocol.Message) bool {
 /// the queue and active actions.
 pub fn isState(message: protocol.Message) bool {
     return switch (message) {
-        .actions, .agent_update, .queued_prompt => true,
+        .actions, .agent_updated, .queued_prompt => true,
         else => false,
     };
 }
 
-/// Whether an agent runs, as its `agent_start` and `agent_update` report it.
+/// Whether an agent runs, as its `agent_started` and `agent_updated` report it.
 pub const State = enum { idle, running };
 
 /// An agent's id and its run state.
@@ -340,7 +340,7 @@ pub const AgentRunState = struct { agent: []const u8, state: State };
 /// that is not an agent message, and for an agent that has not run.
 pub fn runStateOf(message: protocol.Message) ?AgentRunState {
     const snapshot = switch (message) {
-        .agent_start, .agent_update => |snapshot| snapshot,
+        .agent_started, .agent_updated => |snapshot| snapshot,
         else => return null,
     };
     const state: State = if (snapshot.state.started_ms != null)

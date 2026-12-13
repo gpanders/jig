@@ -75,9 +75,9 @@ fn tuiRun(ctx: *Context) !void {
 
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    try core.deliver(.{ .replay_start = .{} });
+    try core.deliver(.{ .replay_started = .{} });
     _ = try replay.messages(gpa, arena_state.allocator(), &ctx.file, null, null, &core);
-    try core.deliver(.{ .replay_end = .{} });
+    try core.deliver(.{ .replay_ended = .{} });
     if (core.failure) |err| return err;
 
     var screen = try vaxis.Screen.init(gpa, .{ .rows = rows, .cols = cols, .x_pixel = 0, .y_pixel = 0 });

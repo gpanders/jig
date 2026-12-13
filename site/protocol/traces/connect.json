@@ -51,6 +51,7 @@
       }
      ],
      "jobs": [],
+     "surfaces": [],
      "usage": null
     }
    }
@@ -108,7 +109,7 @@
  {
   "from": "core",
   "line": {
-   "method": "replay_start",
+   "method": "replay_started",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
     "prepend": false
@@ -118,7 +119,7 @@
  {
   "from": "core",
   "line": {
-   "method": "replay_end",
+   "method": "replay_ended",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
     "cursor": null

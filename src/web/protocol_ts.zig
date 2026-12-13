@@ -315,7 +315,7 @@ test "a UI may leave out a field with a default, and the core sends every field"
     try write(&out.writer);
     const choice = "export interface Choice { index: number; text?: string | null }";
     try testing.expect(std.mem.find(u8, out.written(), choice) != null);
-    try testing.expect(std.mem.find(u8, out.written(), "  dialog_open: Dialog;\n") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "  dialog_opened: Dialog;\n") != null);
     const option = "export interface Option { label: string; detail: string; hint: string; input: Input | null }";
     try testing.expect(std.mem.find(u8, out.written(), option) != null);
 }

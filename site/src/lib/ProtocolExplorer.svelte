@@ -160,7 +160,7 @@
       </ol>
       <label class="every">
         <input type="checkbox" checked={everything} onchange={toggle} />
-        Show the {extra} <code>actions</code> and <code>agent_update</code> messages that repeat state
+        Show the {extra} <code>actions</code> and <code>agent_updated</code> messages that repeat state
       </label>
     </div>
 

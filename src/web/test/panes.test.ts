@@ -87,7 +87,7 @@ test("a prompt from another agent keeps its sender in the queue and the transcri
   connection.handle({ method: "user_message", params: { text: "earlier", from: "s", time: 1 }, agent: "s/1" });
   connection.handle({ method: "queued_prompt", params: { id: 1, text: "again", from: "s" }, agent: "s/1" });
   assert.deepEqual(child.feed.queued, [{ id: 1, text: "again", from: "s" }]);
-  connection.handle({ method: "prompt_start", params: { id: 1, time: 2 }, agent: "s/1" });
+  connection.handle({ method: "prompt_started", params: { id: 1, time: 2 }, agent: "s/1" });
   const senders = child.feed.transcript.items.map((item) => (item.kind === "user" ? item.from : item.kind));
   assert.deepEqual(senders, ["s", "s"]);
   assert.deepEqual(child.feed.queued, []);
@@ -123,7 +123,7 @@ test("a pane on a child agent starts with and follows that agent's selection", (
   assert.deepEqual(main.feed.selection, { model: "m", level: null });
   assert.deepEqual(child.feed.selection, { model: "n", level: "low" });
   connection.handle({
-    method: "agent_update",
+    method: "agent_updated",
     params: { id: "s/1", parent: "s/0", call: "c1", name: "child", title: "", model: "n", level: "high" },
   });
   assert.deepEqual(child.feed.selection, { model: "n", level: "high" });
@@ -135,14 +135,14 @@ test("an agent update sets the agent's run, its activity and how it ended", () =
   attach();
   const agent = { id: "s", parent: "", call: "", name: "main", title: "", cwd: "/", model: "m", level: null, calls: 1, active_ms: 5 };
   connection.handle({
-    method: "agent_update",
+    method: "agent_updated",
     params: { ...agent, started_ms: 5, ended: null, activity: { text: "Reading", progress: null }, retry: null },
   });
   assert.equal(connection.run("s").started_ms, 5);
   assert.equal(connection.run("s").activity?.text, "Reading");
   assert.equal(main.feed.running, true);
   connection.handle({
-    method: "agent_update",
+    method: "agent_updated",
     params: { ...agent, started_ms: null, ended: { reason: "failed", time: 6, error: "boom\nmore" }, activity: null, retry: null },
   });
   assert.equal(connection.run("s").activity, null);
@@ -171,7 +171,7 @@ test("a submit from a pane names its agent", async () => {
   attach();
   child.prompt = "hello";
   await child.submit(false);
-  assert.deepEqual(sent.at(-1), { method: "send_prompt", params: { agent: "s/1", text: "hello" } });
+  assert.deepEqual(sent.at(-1), { method: "prompt_send", params: { agent: "s/1", text: "hello" } });
   assert.equal(child.prompt, "");
 });
 
@@ -183,11 +183,11 @@ test("a prompt sends its images and shows them in the transcript", async () => {
   pane.attach(new File(["x"], "shot.png", { type: "image/png" }), async () => image);
   pane.prompt = "see";
   await pane.submit(false);
-  assert.deepEqual(sent.at(-1), { method: "send_prompt", params: { agent: "s", text: "see", images: [image] } });
+  assert.deepEqual(sent.at(-1), { method: "prompt_send", params: { agent: "s", text: "see", images: [image] } });
   assert.deepEqual(pane.attachments, []);
 
   connection.handle({ method: "queued_prompt", params: { id: 4, text: "see", from: "", images: [image] }, agent: "s" });
-  connection.handle({ method: "prompt_start", params: { id: 4, time: 1 }, agent: "s" });
+  connection.handle({ method: "prompt_started", params: { id: 4, time: 1 }, agent: "s" });
   const shown = pane.feed.transcript.items.at(-1);
   assert.equal(shown?.kind, "user");
   assert.deepEqual(shown?.kind === "user" && shown.images, [image]);
@@ -245,8 +245,8 @@ test("agentless prompts_returned restores text to the focused pane and disconnec
   connection.handle({ method: "prompts_returned", params: { count: 1, text: "returned text" } });
   assert.equal(main.prompt, "returned text");
 
-  connection.handle({ method: "dialog_open", params: { id: 1, agent: "s", activity: "Waiting for review", questions: [] } });
-  connection.handle({ method: "dialog_open", params: { id: 2, agent: "s", activity: "Waiting for input", questions: [] } });
+  connection.handle({ method: "dialog_opened", params: { id: 1, agent: "s", activity: "Waiting for review", questions: [] } });
+  connection.handle({ method: "dialog_opened", params: { id: 2, agent: "s", activity: "Waiting for input", questions: [] } });
   assert.equal(connection.dialogs.length, 2);
   assert.equal(connection.run("s").waiting, "Waiting for review");
   connection.disconnect();
@@ -269,7 +269,7 @@ test("pane.submit ignores concurrent submits and aborts if the pane switched age
   pane.show("s/1");
   finishEncode({ media_type: "image/png", data: "iVBO" });
   await Promise.all([first, second]);
-  assert.equal(sent.filter((call) => call.method === "send_prompt").length, 0);
+  assert.equal(sent.filter((call) => call.method === "prompt_send").length, 0);
 });
 
 test("prompts_returned restores returned images and failed submits keep attachments", async () => {
@@ -283,7 +283,7 @@ test("prompts_returned restores returned images and failed submits keep attachme
 
   pane.prompt = "   ";
   await pane.submit(false);
-  const idx = sent.findIndex((c) => c.method === "send_prompt");
+  const idx = sent.findIndex((c) => c.method === "prompt_send");
   assert.ok(idx >= 0);
   assert.equal((sent[idx].params as { text: string }).text, "");
   // Simulate failed submit; prompt and attachment should be restored.

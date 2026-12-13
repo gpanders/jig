@@ -26,7 +26,7 @@ A UI subscribes before it replays. A message that arrives between the two is the
 
 ## State, not changes
 
-Messages about an agent's state carry the full state. When an agent's title, model, or run state changes, the core sends a complete `agent_update`, not only the field that changed. A UI that attaches late, or that lost messages, does not need the history of changes to show the current state.
+Messages about an agent's state carry the full state. When an agent's title, model, or run state changes, the core sends a complete `agent_updated`, not only the field that changed. A UI that attaches late, or that lost messages, does not need the history of changes to show the current state.
 
 These messages go to every attached UI and to every client subscribed to the agent or one of its ancestors. A UI can show the whole tree without one subscription for each agent.
 

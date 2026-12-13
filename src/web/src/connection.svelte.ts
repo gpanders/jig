@@ -285,15 +285,15 @@ export class Connection {
         if (feed) feed.usage = message.params;
         break;
       }
-      case "dialog_open": this.#openDialog(message.params); break;
-      case "dialog_close": this.dialogs = this.dialogs.filter((dialog) => dialog.id !== message.params); break;
-      case "surface_update": {
+      case "dialog_opened": this.#openDialog(message.params); break;
+      case "dialog_closed": this.dialogs = this.dialogs.filter((dialog) => dialog.id !== message.params); break;
+      case "surface_updated": {
         const isNew = !this.surfaces.has(message.params.id);
         this.surfaces.set(message.params.id, message.params);
         this.host.onSurfaceUpdate?.(message.params, isNew);
         break;
       }
-      case "surface_remove": {
+      case "surface_removed": {
         this.surfaces.delete(message.params.id);
         this.host.onSurfaceRemove?.(message.params.id);
         break;
@@ -306,8 +306,8 @@ export class Connection {
         break;
       }
       case "restart_pending": this.restartPending = message.params; break;
-      case "agent_start":
-      case "agent_update": {
+      case "agent_started":
+      case "agent_updated": {
         const key = rootId(message.params.id);
         const known = this.agents.get(key);
         const wasRunning = this.runs.get(key)?.started_ms != null;
@@ -336,15 +336,15 @@ export class Connection {
         if (feed) feed.selection = this.#selectionOf(key);
         break;
       }
-      case "job_start": this.jobs.set(message.params.id, { ...message.params }); break;
-      case "job_end": {
+      case "job_started": this.jobs.set(message.params.id, { ...message.params }); break;
+      case "job_ended": {
         const job = this.jobs.get(message.params.id);
         if (job) this.jobs.set(job.id, { ...job, ...message.params, progress: "", display: { text: "", runs: [] } });
         break;
       }
-      case "job_remove": this.jobs.delete(message.params); break;
+      case "job_removed": this.jobs.delete(message.params); break;
       case "vars": listSessions(); break;
-      case "run_action": this.request("action_reply", { id: message.params.id, error: "unknown action" }); break;
+      case "action_run": this.request("action_reply", { id: message.params.id, error: "unknown action" }); break;
       case "action_cancel": break;
       default: console.warn("unknown message", message);
     }
@@ -353,13 +353,13 @@ export class Connection {
   /** Handles a message of the agent that `feed` shows. Returns false for a message of the session. */
   #handleFeed(feed: Feed, message: Notification): boolean {
     if (accepts(message)) {
-      if (message.method === "replay_start" && !message.params.prepend) feed.queued = [];
+      if (message.method === "replay_started" && !message.params.prepend) feed.queued = [];
       feed.transcript.handle(message);
       return true;
     }
     switch (message.method) {
       case "queued_prompt": feed.queued.push(message.params); break;
-      case "prompt_start": {
+      case "prompt_started": {
         const index = feed.queued.findIndex((prompt) => prompt.id === message.params.id);
         if (index < 0) break;
         const [prompt] = feed.queued.splice(index, 1);

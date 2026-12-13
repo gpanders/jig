@@ -101,7 +101,7 @@ test("notice with alert sends a browser notification and empty content skips the
   assert.equal(sent[1].body, "Alert body");
 });
 
-test("dialog_open and finished runs send browser notifications only while the page is hidden", () => {
+test("dialog_opened and finished runs send browser notifications only while the page is hidden", () => {
   const sent = installFakeNotification("granted");
   const panes: Pane[] = [];
   const conn = new Connection(() => Promise.resolve(null), {
@@ -111,7 +111,7 @@ test("dialog_open and finished runs send browser notifications only while the pa
   const pane = new Pane(conn, "s1");
   panes.push(pane);
   conn.handle({
-    method: "agent_start",
+    method: "agent_started",
     params: {
       id: "s1",
       parent: null,
@@ -133,14 +133,14 @@ test("dialog_open and finished runs send browser notifications only while the pa
 
   setHidden(false);
   conn.handle({
-    method: "dialog_open",
+    method: "dialog_opened",
     params: { id: 1, agent: "s1", activity: "Need approval", questions: [] },
   });
   assert.equal(sent.length, 0);
 
   setHidden(true);
   conn.handle({
-    method: "dialog_open",
+    method: "dialog_opened",
     params: { id: 2, agent: "s1", activity: "Approve deploy", questions: [] },
   });
   assert.equal(sent.length, 1);
@@ -148,7 +148,7 @@ test("dialog_open and finished runs send browser notifications only while the pa
   assert.equal(sent[0].body, "Approve deploy");
 
   conn.handle({
-    method: "agent_update",
+    method: "agent_updated",
     params: {
       id: "s1",
       parent: null,

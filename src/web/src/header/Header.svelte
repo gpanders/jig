@@ -99,7 +99,7 @@
       event.preventDefault();
       const next = input!.value.trim();
       app.renaming = false;
-      connection?.request("set_title", { agent, title: next });
+      connection?.request("agent_update", { agent, title: next });
     }
   }
 </script>

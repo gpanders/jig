@@ -60,12 +60,12 @@ pub const programs = [_]Program{
                 .expect = "\"result\":",
             },
             .{
-                .request = "{\"id\":3,\"method\":\"send_prompt\",\"params\":{\"agent\":\"SESSION\",\"text\":\"ping\"}}",
+                .request = "{\"id\":3,\"method\":\"prompt_send\",\"params\":{\"agent\":\"SESSION\",\"text\":\"ping\"}}",
                 .until = "{\"id\":3,",
                 .expect = "\"result\":",
             },
             .{
-                .until = "{\"method\":\"agent_update\"",
+                .until = "{\"method\":\"agent_updated\"",
                 .with = "\"ended\":{",
                 .expect = "\"reason\":\"completed\"",
             },
@@ -536,7 +536,7 @@ test "cpuNs sums user and system CPU time in nanoseconds" {
     try testing.expectEqual(1_750_000_000, cpuNs(.{ .rusage = usage }));
 }
 
-test "exchange rejects an error response to send_prompt instead of hanging" {
+test "exchange rejects an error response to prompt_send instead of hanging" {
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -555,7 +555,7 @@ test "exchange rejects an error response to send_prompt instead of hanging" {
     );
 }
 
-test "exchange waits for the agent_update that ends the turn" {
+test "exchange waits for the agent_updated that ends the turn" {
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -564,8 +564,8 @@ test "exchange waits for the agent_update that ends the turn" {
         "{\"id\":1,\"result\":{\"snapshot\":{\"session\":{\"id\":\"s1\"}}}}\n" ++
         "{\"id\":2,\"result\":{}}\n" ++
         "{\"id\":3,\"result\":{}}\n" ++
-        "{\"method\":\"agent_update\",\"params\":{\"id\":\"s1\",\"started_ms\":1}}\n" ++
-        "{\"method\":\"agent_update\",\"params\":{\"id\":\"s1\",\"ended\":{\"reason\":\"completed\",\"time\":2}}}\n";
+        "{\"method\":\"agent_updated\",\"params\":{\"id\":\"s1\",\"started_ms\":1}}\n" ++
+        "{\"method\":\"agent_updated\",\"params\":{\"id\":\"s1\",\"ended\":{\"reason\":\"completed\",\"time\":2}}}\n";
     var reader: Io.Reader = .fixed(response);
     var out: Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
@@ -578,7 +578,7 @@ test "exchange waits for the agent_update that ends the turn" {
     }
 }
 
-test "exchange rejects a failed ending agent_update" {
+test "exchange rejects a failed ending agent_updated" {
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -587,8 +587,8 @@ test "exchange rejects a failed ending agent_update" {
         "{\"id\":1,\"result\":{\"snapshot\":{\"session\":{\"id\":\"s1\"}}}}\n" ++
         "{\"id\":2,\"result\":{}}\n" ++
         "{\"id\":3,\"result\":{}}\n" ++
-        "{\"method\":\"agent_update\",\"params\":{\"id\":\"s1\",\"started_ms\":1}}\n" ++
-        "{\"method\":\"agent_update\",\"params\":{\"id\":\"s1\",\"ended\":{\"reason\":\"failed\",\"time\":2}}}\n";
+        "{\"method\":\"agent_updated\",\"params\":{\"id\":\"s1\",\"started_ms\":1}}\n" ++
+        "{\"method\":\"agent_updated\",\"params\":{\"id\":\"s1\",\"ended\":{\"reason\":\"failed\",\"time\":2}}}\n";
     var reader: Io.Reader = .fixed(response);
     var out: Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();

@@ -638,8 +638,8 @@ pub fn replayTurns(
                     },
                 }
             },
-            .replay_start => in_replay = true,
-            .replay_end => {
+            .replay_started => in_replay = true,
+            .replay_ended => {
                 if (got_response or in_replay) break;
             },
             else => {
@@ -756,23 +756,23 @@ pub const Tracker = struct {
     pub fn apply(self: *Tracker, delivery: protocol.Delivery) Allocator.Error!void {
         const delivery_agent = if (delivery.agent) |a| protocol.bareId(a) else "";
         switch (delivery.message) {
-            .agent_start => |snap| try self.upsertSnapshot(snap, true),
-            .agent_update => |snap| try self.upsertSnapshot(snap, true),
-            .job_start => |job| {
+            .agent_started => |snap| try self.upsertSnapshot(snap, true),
+            .agent_updated => |snap| try self.upsertSnapshot(snap, true),
+            .job_started => |job| {
                 if (job.status == null) {
                     try self.running_jobs.put(self.arena, try self.arena.dupe(u8, job.id), {});
                 }
             },
-            .job_end => |ev| {
+            .job_ended => |ev| {
                 _ = self.running_jobs.remove(ev.id);
             },
-            .job_remove => |id| {
+            .job_removed => |id| {
                 _ = self.running_jobs.remove(id);
             },
-            .dialog_open => |dialog| {
+            .dialog_opened => |dialog| {
                 try self.open_dialogs.put(self.arena, dialog.id, {});
             },
-            .dialog_close => |id| {
+            .dialog_closed => |id| {
                 _ = self.open_dialogs.remove(id);
             },
             .reply => |reply| {
@@ -781,7 +781,7 @@ pub const Tracker = struct {
                     try self.reply_buf.appendSlice(self.arena, reply.text);
                 }
             },
-            .prompt_start, .user_message, .tool_result => {
+            .prompt_started, .user_message, .tool_result => {
                 if (self.isTarget(delivery_agent)) {
                     self.reply_buf.clearRetainingCapacity();
                 }
@@ -791,7 +791,7 @@ pub const Tracker = struct {
                 self.running_jobs.clearRetainingCapacity();
                 self.reply_buf.clearRetainingCapacity();
             },
-            .replay_end => {
+            .replay_ended => {
                 if (self.isTarget(delivery_agent)) self.resyncing = false;
             },
             else => {},
@@ -966,7 +966,7 @@ pub fn startDetached(
         defer attached.deinit(gpa);
         const set_res = try conn.call(
             gpa,
-            .{ .set_title = .{ .agent = attached.snapshot.session.id, .title = title } },
+            .{ .agent_update = .{ .agent = attached.snapshot.session.id, .title = title } },
             default_rpc_timeout_ms,
         );
         owned.deinit(gpa, set_res);
@@ -1190,7 +1190,7 @@ test "Tracker tracks subtree quiescence, running jobs, dialogs, failures, and re
         .thinking = "",
         .text = "final answer",
     } } });
-    try tracker.apply(.{ .message = .{ .agent_update = .{
+    try tracker.apply(.{ .message = .{ .agent_updated = .{
         .agent = root_agent,
         .state = .{ .ended = .{ .reason = .completed, .time = 110 } },
     } } });
@@ -1200,18 +1200,18 @@ test "Tracker tracks subtree quiescence, running jobs, dialogs, failures, and re
     try testing.expectEqualStrings("final answer", idle_out.reply_text);
     try testing.expect(tracker.check(.quiescent, false) == null);
 
-    try tracker.apply(.{ .message = .{ .agent_update = .{
+    try tracker.apply(.{ .message = .{ .agent_updated = .{
         .agent = child_agent,
         .state = .{ .ended = .{ .reason = .completed, .time = 115 } },
     } } });
     try testing.expect(tracker.check(.quiescent, false) == null);
 
-    try tracker.apply(.{ .message = .{ .job_end = .{ .id = "s1/1", .status = .completed, .ended_ms = 120 } } });
+    try tracker.apply(.{ .message = .{ .job_ended = .{ .id = "s1/1", .status = .completed, .ended_ms = 120 } } });
     const q_out = tracker.check(.quiescent, false).?;
     try testing.expectEqual(WaitReason.quiescent, q_out.reason);
     try testing.expectEqual(@as(usize, 0), q_out.running_jobs);
 
-    try tracker.apply(.{ .message = .{ .dialog_open = .{
+    try tracker.apply(.{ .message = .{ .dialog_opened = .{
         .id = 7,
         .agent = "s1",
         .activity = "Approve?",
@@ -1219,8 +1219,8 @@ test "Tracker tracks subtree quiescence, running jobs, dialogs, failures, and re
     } } });
     try testing.expectEqual(WaitReason.dialog, tracker.check(.any, false).?.reason);
 
-    try tracker.apply(.{ .message = .{ .dialog_close = 7 } });
-    try tracker.apply(.{ .message = .{ .agent_update = .{
+    try tracker.apply(.{ .message = .{ .dialog_closed = 7 } });
+    try tracker.apply(.{ .message = .{ .agent_updated = .{
         .agent = root_agent,
         .state = .{ .ended = .{ .reason = .failed, .time = 130, .@"error" = "boom" } },
     } } });
@@ -1250,18 +1250,18 @@ test "after a resync, Tracker matches only once the target's replay ends, with t
     try tracker.apply(.{ .agent = "s1", .message = .{ .reply = .{ .time = 101, .thinking = "", .text = "early" } } });
 
     try tracker.apply(.{ .message = .resync });
-    try tracker.apply(.{ .message = .{ .agent_update = .{
+    try tracker.apply(.{ .message = .{ .agent_updated = .{
         .agent = root_agent,
         .state = .{ .ended = .{ .reason = .completed, .time = 110 } },
     } } });
     try testing.expect(tracker.check(.idle, true) == null);
     try testing.expect(tracker.check(.any, true) == null);
 
-    try tracker.apply(.{ .agent = "s1", .message = .{ .replay_start = .{ .prepend = false } } });
+    try tracker.apply(.{ .agent = "s1", .message = .{ .replay_started = .{ .prepend = false } } });
     try tracker.apply(.{ .agent = "s1", .message = .{ .reply = .{ .time = 101, .thinking = "", .text = "early" } } });
     try tracker.apply(.{ .agent = "s1", .message = .{ .reply = .{ .time = 105, .thinking = "", .text = "final" } } });
     try testing.expect(tracker.check(.idle, true) == null);
-    try tracker.apply(.{ .agent = "s1", .message = .{ .replay_end = .{} } });
+    try tracker.apply(.{ .agent = "s1", .message = .{ .replay_ended = .{} } });
 
     const outcome = tracker.check(.idle, true).?;
     try testing.expectEqual(WaitReason.idle, outcome.reason);
@@ -1287,7 +1287,7 @@ test "Tracker clears reply on user_message and counts new ended time across resy
     } };
     var tracker = try Tracker.init(arena, attached, "s1");
 
-    try tracker.apply(.{ .message = .{ .job_start = .{
+    try tracker.apply(.{ .message = .{ .job_started = .{
         .id = "s1/1",
         .agent = "s1",
         .call = "c1",
@@ -1298,14 +1298,14 @@ test "Tracker clears reply on user_message and counts new ended time across resy
     try testing.expectEqual(@as(usize, 1), tracker.running_jobs.count());
     try tracker.apply(.{ .message = .resync });
     try testing.expectEqual(@as(usize, 0), tracker.running_jobs.count());
-    try tracker.apply(.{ .message = .{ .agent_update = .{
+    try tracker.apply(.{ .message = .{ .agent_updated = .{
         .agent = root_agent,
         .state = .{ .ended = .{ .reason = .completed, .time = 200 } },
     } } });
-    try tracker.apply(.{ .agent = "s1", .message = .{ .replay_start = .{ .prepend = false } } });
+    try tracker.apply(.{ .agent = "s1", .message = .{ .replay_started = .{ .prepend = false } } });
     try tracker.apply(.{ .agent = "s1", .message = .{ .reply = .{ .time = 90, .thinking = "", .text = "prior" } } });
     try tracker.apply(.{ .agent = "s1", .message = .{ .user_message = .{ .text = "next", .time = 150 } } });
-    try tracker.apply(.{ .agent = "s1", .message = .{ .replay_end = .{} } });
+    try tracker.apply(.{ .agent = "s1", .message = .{ .replay_ended = .{} } });
 
     const outcome = tracker.check(.idle, true).?;
     try testing.expectEqual(WaitReason.idle, outcome.reason);

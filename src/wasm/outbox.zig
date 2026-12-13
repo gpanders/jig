@@ -79,7 +79,7 @@ fn message(kind: Kind) Message {
         .thinking => .{ .thinking_delta = dupe(word) },
         .tool_one => .{ .tool_output = .{ .call_id = dupe("1"), .text = dupe("line\n") } },
         .tool_two => .{ .tool_output = .{ .call_id = dupe("2"), .text = dupe("line\n") } },
-        .activity => .{ .agent_update = .{
+        .activity => .{ .agent_updated = .{
             .agent = .{
                 .id = dupe("s"),
                 .parent = dupe(""),
@@ -90,7 +90,7 @@ fn message(kind: Kind) Message {
             },
             .state = .{ .started_ms = 0, .activity = .{ .text = dupe(word) } },
         } },
-        .response => .{ .response = .{ .id = count, .outcome = .{ .result = .send_prompt } } },
+        .response => .{ .response = .{ .id = count, .outcome = .{ .result = .prompt_send } } },
         .resync => .resync,
     };
 }

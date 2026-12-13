@@ -1,4 +1,4 @@
 {"method":"attach","params":{"version":1,"name":"tui"}}
 {"method":"subscribe","params":{"agent":"SESSION"}}
 {"method":"replay","params":{"agent":"SESSION"}}
-{"until":"replay_end"}
+{"until":"replay_ended"}

@@ -185,8 +185,8 @@ fn state(arena: Allocator, io: Io, dir: []const u8) ![]const u8 {
             const method = message.object.get("method") orelse continue;
             const from = message.object.get("agent") orelse continue;
             if (method != .string or from != .string or !std.mem.eql(u8, from.string, id)) continue;
-            if (std.mem.eql(u8, method.string, "replay_start")) continue;
-            if (std.mem.eql(u8, method.string, "replay_end")) break;
+            if (std.mem.eql(u8, method.string, "replay_started")) continue;
+            if (std.mem.eql(u8, method.string, "replay_ended")) break;
             if (count > 0) try writer.writeAll(",");
             try writer.writeAll(line);
             count += 1;
@@ -258,7 +258,7 @@ fn readRecorded(
     const got = try connection.readLine(arena);
     try out.writer.print("{{\"from\":\"core\",\"line\":{s}}}\n", .{got});
     const method = methodOf(arena, got) orelse return got;
-    if (!std.mem.eql(u8, method, "agent_start") and !std.mem.eql(u8, method, "agent_update")) return got;
+    if (!std.mem.eql(u8, method, "agent_started") and !std.mem.eql(u8, method, "agent_updated")) return got;
     const message = std.json.parseFromSliceLeaky(Value, arena, got, .{}) catch return got;
     const params = message.object.get("params") orelse return got;
     if (params != .object) return got;
@@ -585,7 +585,7 @@ test "a driven core answers requests, runs a prompt, shows its transcript and st
 
     const session = try sessionOf(arena, io, dir);
     const submit = try arena.print(
-        "{{\"method\":\"send_prompt\",\"params\":{{\"agent\":\"{s}\",\"text\":\"ping\"}}}}",
+        "{{\"method\":\"prompt_send\",\"params\":{{\"agent\":\"{s}\",\"text\":\"ping\"}}}}",
         .{session},
     );
     const accepted = try send(arena, io, dir, submit);
@@ -611,7 +611,7 @@ test "a driven core answers requests, runs a prompt, shows its transcript and st
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = script, .data =
         \\{"method":"attach","params":{"version":1,"name":"recorder"}}
         \\{"method":"subscribe","params":{"agent":"SESSION"}}
-        \\{"method":"send_prompt","params":{"agent":"SESSION","text":"ping"}}
+        \\{"method":"prompt_send","params":{"agent":"SESSION","text":"ping"}}
         \\{"idle":"SESSION"}
     });
     const recorded = try record(arena, io, dir, script);

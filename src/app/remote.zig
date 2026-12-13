@@ -459,7 +459,7 @@ test "the core's end gives each request to the core in order" {
     var in: Io.Reader = .fixed(
         \\{"id":0,"method":"attach","params":{"version":1}}
         \\
-        \\{"id":1,"method":"send_prompt","params":{"agent":"s","text":"hi\nthere"}}
+        \\{"id":1,"method":"prompt_send","params":{"agent":"s","text":"hi\nthere"}}
         \\{"id":2,"method":"interrupt","params":"a"}
         \\
     );
@@ -469,7 +469,7 @@ test "the core's end gives each request to the core in order" {
     const got = requests.events.items;
     try testing.expectEqual(3, got.len);
     try testing.expectEqual(1, got[1].id);
-    try testing.expectEqualStrings("hi\nthere", got[1].method.send_prompt.text);
+    try testing.expectEqualStrings("hi\nthere", got[1].method.prompt_send.text);
     try testing.expectEqual(.interrupt, std.meta.activeTag(got[2].method));
     try testing.expectEqualStrings("", fixture.log.written());
 }
@@ -502,7 +502,7 @@ test "a request with a readable id but no valid method or params gets an error" 
     defer requests.deinit();
 
     var in: Io.Reader = .fixed(
-        \\{"id":3,"method":"send_prompt","params":5}
+        \\{"id":3,"method":"prompt_send","params":5}
         \\{"id":4,"method":"fly"}
         \\{"method":"interrupt"}
         \\
@@ -525,7 +525,7 @@ test "a line longer than the limit is reported and the next line still arrives" 
 
     fixture.end.max_line = "{\"id\":1,\"method\":\"interrupt\",\"params\":\"a\"}".len;
     var in: Io.Reader = .fixed(
-        \\{"id":0,"method":"send_prompt","params":"a prompt that is too long"}
+        \\{"id":0,"method":"prompt_send","params":"a prompt that is too long"}
         \\{"id":1,"method":"interrupt","params":"a"}
         \\
     );
@@ -611,11 +611,11 @@ test "the core's end writes each message as one line with its agent and frees it
     const sink = fixture.end.sink();
     const delta: Message = .{ .text_delta = try testing.allocator.dupe(u8, "a\nb") };
     try testing.expect(sink.send(.{ .agent = "s/1", .message = delta }));
-    try testing.expect(sink.send(.{ .message = .{ .replay_end = .{} } }));
+    try testing.expect(sink.send(.{ .message = .{ .replay_ended = .{} } }));
 
     try testing.expectEqualStrings(
         "{\"method\":\"text_delta\",\"agent\":\"s/1\",\"params\":\"a\\nb\"}\n" ++
-            "{\"method\":\"replay_end\",\"params\":{\"cursor\":null}}\n",
+            "{\"method\":\"replay_ended\",\"params\":{\"cursor\":null}}\n",
         fixture.out.written(),
     );
 }
@@ -629,7 +629,7 @@ test "the client's end writes each request as one line and frees it" {
     try testing.expect(
         end.sink().send(.{
             .id = 4,
-            .method = .{ .send_prompt = .{
+            .method = .{ .prompt_send = .{
                 .agent = try testing.allocator.dupe(u8, "s"),
                 .text = try testing.allocator.dupe(u8, "hi"),
             } },
@@ -637,7 +637,7 @@ test "the client's end writes each request as one line and frees it" {
     );
 
     try testing.expectEqualStrings(
-        "{\"id\":4,\"method\":\"send_prompt\",\"params\":{\"agent\":\"s\",\"text\":\"hi\"}}\n",
+        "{\"id\":4,\"method\":\"prompt_send\",\"params\":{\"agent\":\"s\",\"text\":\"hi\"}}\n",
         out.written(),
     );
 }
@@ -767,7 +767,7 @@ test "the client's end stops when the client refuses a message" {
     defer end.deinit();
 
     var in: Io.Reader = .fixed(
-        "{\"method\":\"text_delta\",\"params\":\"hi\"}\n{\"method\":\"replay_end\",\"params\":{\"cursor\":null}}\n",
+        "{\"method\":\"text_delta\",\"params\":\"hi\"}\n{\"method\":\"replay_ended\",\"params\":{\"cursor\":null}}\n",
     );
     try end.pump(&in, .{ .ctx = undefined, .sendFn = refuseMessage });
 
@@ -983,8 +983,8 @@ test "a second client reaches the core through its socket and gets the transcrip
     try testing.expect(client.sink().send(.{ .id = 7, .method = subscribe }));
     const replay: Request.Method = .{ .replay = .{ .agent = try testing.allocator.dupe(u8, root) } };
     try testing.expect(client.sink().send(.{ .id = 8, .method = replay }));
-    try watcher.waitFor(.replay_end, 1);
-    try testing.expect(core.send(.{ .id = 1, .method = .{ .send_prompt = .{
+    try watcher.waitFor(.replay_ended, 1);
+    try testing.expect(core.send(.{ .id = 1, .method = .{ .prompt_send = .{
         .agent = try testing.allocator.dupe(u8, root),
         .text = try testing.allocator.dupe(u8, "ping"),
     } } }));
@@ -993,7 +993,7 @@ test "a second client reaches the core through its socket and gets the transcrip
     stopped = true;
     try pumping.await(io);
 
-    try testing.expectEqual(1, watcher.count(.prompt_start));
+    try testing.expectEqual(1, watcher.count(.prompt_started));
     try testing.expectEqualStrings("pong", try watcher.text(arena));
 }
 
@@ -1120,7 +1120,7 @@ test "a core behind pipes answers an attach, runs a prompt and stops when its in
     const prompt = try testing.allocator.alloc(u8, 100_000);
     @memset(prompt, 'x');
     const agent = try testing.allocator.dupe(u8, session.id);
-    try testing.expect(core.send(.{ .id = 2, .method = .{ .send_prompt = .{ .agent = agent, .text = prompt } } }));
+    try testing.expect(core.send(.{ .id = 2, .method = .{ .prompt_send = .{ .agent = agent, .text = prompt } } }));
     try messages.waitForRunEnds(1);
     try testing.expectEqualStrings("pong", try messages.text(arena_state.allocator()));
     try testing.expectEqual(100_000, link.script.requests.items[0].messages[0].user.text.len);

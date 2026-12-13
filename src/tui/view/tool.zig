@@ -1270,7 +1270,7 @@ test "a running call renders stop and background icons and records action clicks
         .name = try testing.allocator.dupe(u8, "lua"),
         .summary = try .init(testing.allocator, &.{.{ .text = "run task" }}),
     } });
-    transcript.apply(.{ .tool_start = .{
+    transcript.apply(.{ .tool_started = .{
         .call_id = try testing.allocator.dupe(u8, "c1"),
         .started_ms = 10_000,
         .actions = &.{},

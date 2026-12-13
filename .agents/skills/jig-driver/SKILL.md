@@ -11,7 +11,7 @@ not read your config or sessions.
 
 ```sh
 zig build driver -- /tmp/check start
-zig build driver -- /tmp/check send '{"method":"send_prompt","params":{"agent":"SESSION","text":"ping"}}'
+zig build driver -- /tmp/check send '{"method":"prompt_send","params":{"agent":"SESSION","text":"ping"}}'
 zig build driver -- /tmp/check settle
 zig build driver -- /tmp/check state
 zig build driver -- /tmp/check screen 100x30

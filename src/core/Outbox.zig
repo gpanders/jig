@@ -383,13 +383,13 @@ fn canDrop(tag: std.meta.Tag(Message)) bool {
     return switch (tag) {
         .response,
         .prompts_returned,
-        .dialog_open,
-        .dialog_close,
-        .agent_start,
+        .dialog_opened,
+        .dialog_closed,
+        .agent_started,
         .ui_options,
         .restart_pending,
         .restarting,
-        .run_action,
+        .action_run,
         => false,
         else => true,
     };
@@ -518,13 +518,13 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
     defer reports.deinit();
     const outbox: *Outbox = try .create(testing.allocator, testing.io, log.deliveries(), 64, reports.report());
     defer outbox.destroy();
-    outbox.put(null, .{ .response = .{ .id = 1, .outcome = .{ .result = .send_prompt } } }, .limited);
+    outbox.put(null, .{ .response = .{ .id = 1, .outcome = .{ .result = .prompt_send } } }, .limited);
     outbox.put(null, .{ .notice = try protocol.Notice.initPlain(testing.allocator, .info, "dropped") }, .limited);
     outbox.put(null, .{ .prompts_returned = .{ .count = 1, .text = dupe("hi") } }, .limited);
     outbox.put(null, .{ .text_delta = dupe("a") }, .limited);
     outbox.put(null, .{ .text_delta = dupe(&@as([64]u8, @splat('b'))) }, .limited);
-    outbox.put(null, .{ .dialog_close = 3 }, .limited);
-    outbox.put(null, .{ .job_remove = dupe("dropped-job") }, .limited);
+    outbox.put(null, .{ .dialog_closed = 3 }, .limited);
+    outbox.put(null, .{ .job_removed = dupe("dropped-job") }, .limited);
     outbox.put(null, .{ .restart_pending = .{ .reason = dupe("busy") } }, .limited);
     outbox.put(null, .{ .text_delta = dupe("after") }, .limited);
     var writer = try testing.io.concurrent(write, .{outbox});
@@ -546,7 +546,7 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
     try testing.expectEqual(6, events.len);
     try testing.expect(events[0] == .response);
     try testing.expectEqualStrings("hi", events[1].prompts_returned.text);
-    try testing.expectEqual(3, events[2].dialog_close);
+    try testing.expectEqual(3, events[2].dialog_closed);
     try testing.expectEqualStrings("busy", events[3].restart_pending.reason);
     try testing.expect(events[4] == .resync);
     try testing.expectEqual(128, events[5].text_delta.len);
@@ -585,8 +585,8 @@ test "a client that refuses a message is reported gone once" {
     defer reports.deinit();
     const nowhere: ClientSink = .{ .ctx = undefined, .sendFn = refuse };
     const outbox: *Outbox = try .create(testing.allocator, testing.io, nowhere, 1 << 16, reports.report());
-    outbox.put(null, .{ .response = .{ .id = 1, .outcome = .{ .result = .send_prompt } } }, .limited);
-    outbox.put(null, .{ .replay_end = .{} }, .limited);
+    outbox.put(null, .{ .response = .{ .id = 1, .outcome = .{ .result = .prompt_send } } }, .limited);
+    outbox.put(null, .{ .replay_ended = .{} }, .limited);
     outbox.put(null, .{ .notice = try protocol.Notice.initPlain(testing.allocator, .info, "lost") }, .limited);
     outbox.close();
     outbox.write();
@@ -629,8 +629,8 @@ test "a message that the client needs and that cannot be queued abandons the cli
     defer reports.deinit();
     var failing: testing.FailingAllocator = undefined;
     const outbox = try createFailing(&failing, &log, &reports);
-    outbox.put(null, .{ .response = .{ .id = 1, .outcome = .{ .result = .send_prompt } } }, .limited);
-    outbox.put(null, .{ .replay_end = .{} }, .limited);
+    outbox.put(null, .{ .response = .{ .id = 1, .outcome = .{ .result = .prompt_send } } }, .limited);
+    outbox.put(null, .{ .replay_ended = .{} }, .limited);
     outbox.close();
     outbox.write();
     outbox.destroy();
@@ -659,7 +659,7 @@ test "a lost message makes the client stale when it can miss it and abandons it 
     outbox.lose(.text_delta);
     outbox.lose(.response);
     outbox.lose(.text_delta);
-    outbox.put(null, .{ .replay_end = .{} }, .limited);
+    outbox.put(null, .{ .replay_ended = .{} }, .limited);
     outbox.close();
     writer.await(testing.io);
     joined = true;
@@ -698,7 +698,7 @@ test "an outbox gives up on a client once what it cannot drop passes a hard limi
     defer outbox.destroy();
     var sent: u32 = 0;
     while (!outbox.gave_up and sent < 2_000) : (sent += 1) {
-        outbox.put(null, .{ .response = .{ .id = sent, .outcome = .{ .result = .send_prompt } } }, .limited);
+        outbox.put(null, .{ .response = .{ .id = sent, .outcome = .{ .result = .prompt_send } } }, .limited);
         outbox.put(null, .{ .user_message = .{ .text = dupe("a prompt from the replay"), .time = 0 } }, .exempt);
     }
     try testing.expect(outbox.gave_up);

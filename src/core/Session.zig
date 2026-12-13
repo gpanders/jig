@@ -1938,7 +1938,7 @@ pub fn buildNestedStart(
     call_actions: []const tools.Action,
 ) std.mem.Allocator.Error!protocol.Message {
     return deep.dupe(gpa, protocol.Message{
-        .tool_start = .{ .call_id = call_id, .started_ms = started_ms, .actions = call_actions },
+        .tool_started = .{ .call_id = call_id, .started_ms = started_ms, .actions = call_actions },
     });
 }
 
@@ -2327,7 +2327,7 @@ pub fn sendStart(self: *Session, stream: *const Stream, call: ToolCall) !void {
     const id = try self.wireId(call.id);
     const now = std.Io.Clock.real.now(core.io);
     const started_ms: i64 = @intCast(@divTrunc(now.nanoseconds, std.time.ns_per_ms));
-    self.send(.{ .tool_start = .{ .call_id = id, .started_ms = started_ms, .actions = offered } });
+    self.send(.{ .tool_started = .{ .call_id = id, .started_ms = started_ms, .actions = offered } });
 }
 
 fn recordUsage(self: *Session, model: *const models.Entry, name: []const u8, usage: provider.Usage) void {
@@ -2659,7 +2659,7 @@ fn discardStream(self: *Session, stream: *const Stream) void {
         discarded.deinit(gpa);
         return;
     };
-    self.send(.{ .stream_discard = .{
+    self.send(.{ .stream_discarded = .{
         .text = stream.text.items.len,
         .thinking = stream.thinking.items.len,
         .calls = calls,
@@ -2842,7 +2842,7 @@ pub const Stream = struct {
         }
         const time = self.session.clock();
         self.time = time;
-        self.session.send(.{ .reply_start = .{ .time = time } });
+        self.session.send(.{ .reply_started = .{ .time = time } });
     }
 
     fn onText(ctx: *anyopaque, delta: []const u8) void {
@@ -3020,7 +3020,7 @@ pub const Stream = struct {
             return;
         };
         ids[0] = wire_id;
-        self.session.send(.{ .stream_discard = .{ .calls = ids } });
+        self.session.send(.{ .stream_discarded = .{ .calls = ids } });
     }
 
     fn failOutOfMemory(self: *Stream) void {

@@ -90,7 +90,7 @@ test("disposing, clearing, or discarding calls cancels pending presentation time
 
     const discarded = call(t2, "c3");
     assert.equal(discarded.held, "hidden");
-    t2.handle({ method: "stream_discard", params: { text: 0, thinking: 0, calls: ["c3"] } });
+    t2.handle({ method: "stream_discarded", params: { text: 0, thinking: 0, calls: ["c3"] } });
     assert.equal(discarded.timer, undefined);
     mock.timers.tick(SHOW_DELAY_MS + 10);
     assert.equal(discarded.held, "hidden");
@@ -106,7 +106,7 @@ test("replayed and older paginated calls show immediately without scheduling tim
   const perf = mock.method(performance, "now", () => Date.now());
   try {
     const transcript = new Transcript({ running: () => true, fetch: () => {} });
-    transcript.handle({ method: "replay_start", params: { prepend: false } });
+    transcript.handle({ method: "replay_started", params: { prepend: false } });
     transcript.handle({
       method: "tool_call",
       params: { id: "done-replayed", parent: null, name: "read", summary: empty, body: [] },
@@ -119,7 +119,7 @@ test("replayed and older paginated calls show immediately without scheduling tim
       method: "tool_call",
       params: { id: "running-replayed", parent: null, name: "bash", summary: empty, body: [] },
     });
-    transcript.handle({ method: "replay_end", params: { cursor: null } });
+    transcript.handle({ method: "replay_ended", params: { cursor: null } });
 
     const doneTool = transcript.tools.get("done-replayed") as Tool;
     const runningTool = transcript.tools.get("running-replayed") as Tool;
@@ -136,12 +136,12 @@ test("replayed and older paginated calls show immediately without scheduling tim
     assert.equal(live.held, "hidden");
     assert.notEqual(live.timer, undefined);
 
-    transcript.handle({ method: "replay_start", params: { prepend: true } });
+    transcript.handle({ method: "replay_started", params: { prepend: true } });
     transcript.handle({
       method: "tool_call",
       params: { id: "older-call", parent: null, name: "read", summary: empty, body: [] },
     });
-    transcript.handle({ method: "replay_end", params: { cursor: null } });
+    transcript.handle({ method: "replay_ended", params: { cursor: null } });
     assert.equal(transcript.buildOlder(), true);
     const olderTool = transcript.tools.get("older-call") as Tool;
     assert.equal(olderTool.held, "none");

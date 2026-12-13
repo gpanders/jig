@@ -182,7 +182,7 @@
         label={feed.selection.model.split("/").pop() ?? ""}
         values={connection.models.map((choice) => choice.name)}
         value={feed.selection.model}
-        choose={(model) => request("set_model", { agent: pane.agent, model })}
+        choose={(model) => request("agent_update", { agent: pane.agent, model })}
       />
       {#if choices.length > 0}
         <Picker
@@ -191,7 +191,7 @@
           label={feed.selection.level ?? ""}
           values={choices}
           value={feed.selection.level ?? ""}
-          choose={(level) => request("set_thinking", { agent: pane.agent, level: level as Level })}
+          choose={(level) => request("agent_update", { agent: pane.agent, level: level as Level })}
         />
       {/if}
     {:else if feed.selection.model}

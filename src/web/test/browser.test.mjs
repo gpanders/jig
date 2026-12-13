@@ -721,7 +721,7 @@ test("live HTML surface updates JSON data without iframe reload and enforces all
   })()`);
   assert.deepEqual(lateAndUnsub, [2]);
 
-  // Allowlisted action round-trips through run_action and resolves with the returned JSON value.
+  // Allowlisted action round-trips through action_run and resolves with the returned JSON value.
   await evalFrame(`document.getElementById("btn-echo").click()`);
   await untilFrame(`document.getElementById("echo")?.textContent?.includes('"ok":true')`);
   const echoParsed = JSON.parse(await evalFrame(`document.getElementById("echo").textContent`));

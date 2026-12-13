@@ -72,11 +72,11 @@ unload_pending: bool = false,
 /// The worker tasks that the loop started (runs, jobs and UI attach).
 workers: Workers = .{},
 /// Tasks started by idle cache warming, kept separate from `workers` so
-/// waiting warm timers do not block `change_dir` or reload reclamation.
+/// waiting warm timers do not block `agent_update` (`cwd`) or reload reclamation.
 warm_workers: Workers = .{},
-/// The agent whose `change_directory` hooks for a UI `change_dir` run.
+/// The agent whose `change_directory` hooks for an `agent_update` (`cwd`) run.
 moving: ?*Node = null,
-/// Separate latch for UI `change_dir` hooks so interrupting a run does not cut them.
+/// Separate latch for `agent_update` (`cwd`) hooks so interrupting a run does not cut them.
 change_dir_abort: Latch = .{},
 /// The functions of actions that run.
 functions: u32 = 0,
@@ -115,7 +115,7 @@ pub const Reply = struct { id: protocol.RequestId, to: Peer };
 pub const max_open_actions = 64;
 
 const OpenAction = struct {
-    /// The id in `run_action`.
+    /// The id in `action_run`.
     id: u32,
     call: u32,
     serial: u32,
@@ -568,7 +568,7 @@ const Clients = struct {
                 const agent = if (audience == .transcript) subscription.agent else null;
                 if (wanted) self.sendBefore(gpa, &last, .{ .peer = subscription.peer, .agent = agent }, message);
             }
-            if (audience == .session and (message == .surface_update or message == .surface_remove)) {
+            if (audience == .session and (message == .surface_updated or message == .surface_removed)) {
                 for (self.uis.items) |ui| {
                     if (!self.hasAnySubscription(ui.peer.serial)) {
                         self.sendBefore(gpa, &last, .{ .peer = ui.peer, .agent = null }, message);
@@ -652,7 +652,7 @@ const Clients = struct {
         return sent;
     }
 
-    /// Filters a `tool_call`, `tool_result`, `job_start`, or `job_end` body in place for one peer.
+    /// Filters a `tool_call`, `tool_result`, `job_started`, or `job_ended` body in place for one peer.
     fn filterForPeer(self: *const Clients, gpa: Allocator, peer: Peer, message: protocol.Message) protocol.Message {
         var out = message;
         const accept = self.acceptOf(peer.serial);
@@ -667,12 +667,12 @@ const Clients = struct {
                 tools.content.deinitBody(gpa, result.body);
                 result.body = filtered;
             },
-            .job_start => |*job| {
+            .job_started => |*job| {
                 const filtered = tools.content.negotiateBody(gpa, job.result, accept) catch return out;
                 tools.content.deinitBody(gpa, job.result);
                 job.result = filtered;
             },
-            .job_end => |*ended| {
+            .job_ended => |*ended| {
                 const filtered = tools.content.negotiateBody(gpa, ended.result, accept) catch return out;
                 tools.content.deinitBody(gpa, ended.result);
                 ended.result = filtered;
@@ -687,7 +687,7 @@ const Clients = struct {
                 tools.content.deinitBody(gpa, disp.parts);
                 disp.parts = filtered;
             },
-            .surface_update => |*surf| {
+            .surface_updated => |*surf| {
                 const filtered = tools.content.negotiateBody(gpa, surf.parts, accept) catch return out;
                 tools.content.deinitBody(gpa, surf.parts);
                 surf.parts = filtered;
@@ -741,9 +741,9 @@ const Clients = struct {
             .tool_result => |*v| &v.body,
             .event => |*v| &v.body,
             .display => |*v| &v.parts,
-            .surface_update => |*v| &v.parts,
-            .job_start => |*v| &v.result,
-            .job_end => |*v| &v.result,
+            .surface_updated => |*v| &v.parts,
+            .job_started => |*v| &v.result,
+            .job_ended => |*v| &v.result,
             else => return copy,
         };
         const filtered = try tools.content.negotiateBody(gpa, body_ptr.*, accept);
@@ -795,7 +795,7 @@ const Clients = struct {
     fn receives(self: *const Clients, subscription: Subscription, message: protocol.Message) bool {
         if (subscription.stream) return true;
         return switch (message) {
-            .reply_start, .text_delta, .thinking_delta, .stream_discard, .tool_output, .tool_progress => false,
+            .reply_started, .text_delta, .thinking_delta, .stream_discarded, .tool_output, .tool_progress => false,
             .tool_call => |call| call.parent != null,
             .tool_result => !self.dropping,
             else => true,
@@ -806,16 +806,16 @@ const Clients = struct {
     /// subscribers get.
     fn forAgent(tag: std.meta.Tag(protocol.Message)) bool {
         return switch (tag) {
-            .replay_start,
-            .replay_end,
+            .replay_started,
+            .replay_ended,
             .user_message,
-            .reply_start,
+            .reply_started,
             .text_delta,
             .thinking_delta,
-            .stream_discard,
+            .stream_discarded,
             .reply,
             .tool_call,
-            .tool_start,
+            .tool_started,
             .tool_output,
             .tool_progress,
             .tool_result,
@@ -823,7 +823,7 @@ const Clients = struct {
             .display,
             .compaction,
             .queued_prompt,
-            .prompt_start,
+            .prompt_started,
             .prompts_returned,
             .actions,
             .usage,
@@ -1054,7 +1054,7 @@ const Calls = struct {
     fn start(
         self: *Calls,
         gpa: Allocator,
-        started: @FieldType(protocol.Message, "tool_start"),
+        started: @FieldType(protocol.Message, "tool_started"),
         fallback: *const Node,
     ) Allocator.Error!void {
         const id = try gpa.dupe(u8, started.call_id);
@@ -1417,7 +1417,7 @@ pub const Node = struct {
 };
 
 const Streaming = struct {
-    /// The time of the reply's `reply_start`.
+    /// The time of the reply's `reply_started`.
     time: ?i64 = null,
     thinking: std.ArrayList(u8) = .empty,
     text: std.ArrayList(u8) = .empty,
@@ -1647,7 +1647,7 @@ pub fn main(core: *Core, root: *Session) void {
         switch (next) {
             .message => |message| {
                 self.observe(self.rootAgent(), message);
-                const jobs_changed = message == .job_start or message == .job_end;
+                const jobs_changed = message == .job_started or message == .job_ended;
                 self.send(message);
                 if (jobs_changed) self.showStates();
             },
@@ -1751,7 +1751,7 @@ pub fn main(core: *Core, root: *Session) void {
                 self.functions -= 1;
                 if (ended.reply) |reply| {
                     switch (ended.outcome) {
-                        .ok => |json| self.answer(reply, .{ .run_action = .{ .text = json } }),
+                        .ok => |json| self.answer(reply, .{ .action_run = .{ .text = json } }),
                         .err => |msg| {
                             defer if (msg.len > 0) core.gpa.free(msg);
                             self.failMessage(reply, .action_failed, msg);
@@ -1902,10 +1902,10 @@ pub fn main(core: *Core, root: *Session) void {
                 if (!self.selectionUsable(target)) continue;
                 _ = self.startCompactWith(target, asked.instructions);
             },
-            .dialog_open => |open| self.openDialog(open.dialog, open.handler),
-            .dialog_close => |id| if (self.open_dialogs.index(id)) |index| {
+            .dialog_opened => |open| self.openDialog(open.dialog, open.handler),
+            .dialog_closed => |id| if (self.open_dialogs.index(id)) |index| {
                 _ = self.open_dialogs.remove(self.core.gpa, index);
-                self.send(.{ .dialog_close = id });
+                self.send(.{ .dialog_closed = id });
             },
             .jobs_changed => self.showStates(),
             .warm_fired => |fired| self.onWarmFired(fired.generation, fired.canceled),
@@ -2180,7 +2180,7 @@ fn setRetry(self: *Loop, agent: *Node, retry: ?protocol.Retry) void {
 }
 
 fn sendAgent(self: *Loop, agent: *const Node) void {
-    self.sendCopy(self.rootAgent(), .agent_update, snapshotOf(agent));
+    self.sendCopy(self.rootAgent(), .agent_updated, snapshotOf(agent));
 }
 
 /// Sends an update of each agent in the tree.
@@ -2371,7 +2371,7 @@ fn flushSurfaces(self: *Loop) void {
         switch (change) {
             .remove => |rem| {
                 if (rem.persist) self.journalSurfaceRemove(rem.id, rem.time);
-                self.send(.{ .surface_remove = .{ .id = rem.id } });
+                self.send(.{ .surface_removed = .{ .id = rem.id } });
             },
             .update => |upd| {
                 switch (upd.journal) {
@@ -2379,7 +2379,7 @@ fn flushSurfaces(self: *Loop) void {
                     .remove => self.journalSurfaceRemove(upd.surface.id, upd.surface.updated_ms),
                     .upsert => |j| self.journalSurfaceUpsert(upd.surface, j.parts, j.data, j.data_file),
                 }
-                self.send(.{ .surface_update = upd.surface });
+                self.send(.{ .surface_updated = upd.surface });
             },
         }
     }
@@ -2477,7 +2477,7 @@ fn sendSurfaces(self: *Loop) void {
     const items = self.core.surfaces.list(gpa) catch return;
     defer gpa.free(items);
     for (items) |item| {
-        self.send(.{ .surface_update = item });
+        self.send(.{ .surface_updated = item });
     }
 }
 
@@ -2582,14 +2582,14 @@ fn parseTreeNumber(session_id: []const u8, raw: []const u8) ?u32 {
 /// without locking.
 fn observe(self: *Loop, agent: *const Node, message: protocol.Message) void {
     switch (message) {
-        .tool_start => |start| {
+        .tool_started => |start| {
             self.calls.start(self.core.gpa, start, agent) catch return;
             self.publish();
         },
         .tool_output => |output| self.calls.show(self.core.gpa, output.call_id, output.text),
         .tool_result => |result| if (self.calls.end(self.core.gpa, result.call_id)) self.publish(),
-        .job_start => |job| self.calls.attachJob(self.core.gpa, job.call, job.id),
-        .job_end => |ended| self.calls.endJob(self.core.gpa, ended.id),
+        .job_started => |job| self.calls.attachJob(self.core.gpa, job.call, job.id),
+        .job_ended => |ended| self.calls.endJob(self.core.gpa, ended.id),
         else => {},
     }
 }
@@ -2645,8 +2645,8 @@ pub const keep_tw = tripwire.Module(enum { text_delta }, error{OutOfMemory});
 fn keep(self: *Loop, agent: *Node, message: protocol.Message) void {
     const gpa = self.core.gpa;
     const streaming = &agent.streaming;
-    if (message == .reply_start) {
-        streaming.time = message.reply_start.time;
+    if (message == .reply_started) {
+        streaming.time = message.reply_started.time;
         streaming.lost = false;
         return;
     }
@@ -2664,7 +2664,7 @@ fn keep(self: *Loop, agent: *Node, message: protocol.Message) void {
                 streaming.lost = true;
             };
         },
-        .stream_discard => |discard| {
+        .stream_discarded => |discard| {
             streaming.text.shrinkRetainingCapacity(streaming.text.items.len -| discard.text);
             streaming.thinking.shrinkRetainingCapacity(streaming.thinking.items.len -| discard.thinking);
             for (discard.calls) |id| {
@@ -2718,7 +2718,7 @@ fn openDialog(self: *Loop, dialog: dialogs.Dialog, handler: Core.DialogHandler) 
     show: {
         if (self.tree.stopping) break :show;
         self.open_dialogs.add(gpa, dialog, handler) catch break :show;
-        self.send(.{ .dialog_open = dialog });
+        self.send(.{ .dialog_opened = dialog });
         return;
     }
     const id = dialog.id;
@@ -2747,7 +2747,7 @@ fn cancelDialogs(self: *Loop) void {
             const id = open.dialog.id;
             open.dialog.deinit(self.core.gpa);
             self.deliver(open.handler, .{ .id = id, .answer = .cancel });
-            self.send(.{ .dialog_close = id });
+            self.send(.{ .dialog_closed = id });
         }
     }
     self.open_dialogs.open.clearRetainingCapacity();
@@ -3158,7 +3158,7 @@ fn dispatchUiAction(
         return self.deliverUiResult(handler, no_memory);
     };
     self.next_action +%= 1;
-    ui.peer.send(.{ .run_action = .{ .id = id, .name = owned_name, .args = .{ .text = owned_args } } }, .exempt);
+    ui.peer.send(.{ .action_run = .{ .id = id, .name = owned_name, .args = .{ .text = owned_args } } }, .exempt);
 }
 
 fn withError(result: Core.UiResult, message: []const u8) Core.UiResult {
@@ -3272,7 +3272,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
     };
 
     switch (request.method) {
-        .run_action, .dialog_reply, .action_reply => if (!self.clients.isAttached(incoming.from)) {
+        .action_run, .dialog_reply, .action_reply => if (!self.clients.isAttached(incoming.from)) {
             request.deinit(self.core.gpa);
             return self.fail(reply, .not_attached);
         },
@@ -3315,7 +3315,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             self.stop();
             self.core.end();
         },
-        .run_action => |action| {
+        .action_run => |action| {
             defer self.core.gpa.free(action.agent);
             defer self.core.gpa.free(action.name);
             defer self.core.gpa.free(action.call_id);
@@ -3334,7 +3334,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
                 action.args.text,
                 reply,
             )) {
-                .ran => self.answer(reply, .{ .run_action = .{} }),
+                .ran => self.answer(reply, .{ .action_run = .{} }),
                 .pending => {},
                 .busy => self.fail(reply, .busy),
                 .unknown => self.fail(reply, .unknown_action),
@@ -3357,32 +3357,26 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             };
             const handler = self.open_dialogs.remove(self.core.gpa, index);
             self.answer(reply, .dialog_reply);
-            self.send(.{ .dialog_close = dialog_reply.id });
+            self.send(.{ .dialog_closed = dialog_reply.id });
             self.deliver(handler, dialog_reply);
         },
-        .stop_job => |req| {
+        .job_stop => |req| {
             defer self.core.gpa.free(req.id);
             const num = parseTreeNumber(self.core.id, req.id) orelse return self.fail(reply, .invalid);
             switch (self.core.jobs.stopById(num)) {
                 .not_found => return self.fail(reply, .unknown_job),
-                .stopped, .not_running => self.answer(reply, .stop_job),
+                .stopped, .not_running => self.answer(reply, .job_stop),
             }
         },
-        .change_dir => |move| {
-            defer self.core.gpa.free(move.agent);
-            defer self.core.gpa.free(move.path);
-            self.changeDir(reply, move.agent, move.path);
-        },
-        // Only the shims ask, on the socket of the core.
         .sandbox_run => {
             request.deinit(self.core.gpa);
             self.fail(reply, .unsupported);
         },
-        .send_event => |sent| {
+        .event_send => |sent| {
             defer deep.deinit(self.core.gpa, sent);
             self.sendEvent(reply, sent);
         },
-        .send_prompt => |prompt| {
+        .prompt_send => |prompt| {
             defer self.core.gpa.free(prompt.agent);
             const queued: provider.Prompt = .{ .text = prompt.text, .images = prompt.images };
             if (validatePromptImages(prompt.images)) |reason| {
@@ -3402,19 +3396,9 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             if (!self.interrupt(agent)) agent.return_to = null;
             self.answer(reply, .interrupt);
         },
-        .set_model => |selected| {
-            defer self.core.gpa.free(selected.agent);
-            defer self.core.gpa.free(selected.model);
-            self.pick(reply, .set_model, selected.agent, selected.model, null);
-        },
-        .set_thinking => |selected| {
-            defer self.core.gpa.free(selected.agent);
-            self.pick(reply, .set_thinking, selected.agent, null, selected.level);
-        },
-        .set_title => |rename| {
-            defer self.core.gpa.free(rename.agent);
-            defer self.core.gpa.free(rename.title);
-            self.setTitle(reply, rename.agent, rename.title);
+        .agent_update => |upd| {
+            defer deep.deinit(self.core.gpa, upd);
+            self.updateAgent(reply, upd);
         },
     }
 }
@@ -4035,29 +4019,28 @@ fn keptIndex(
     return null;
 }
 
-/// Sets the title of `agent`, notifies UIs, persists if idle, and answers.
-fn setTitle(self: *Loop, reply: Reply, agent_id: []const u8, title: []const u8) void {
-    const node = self.agentWith(agent_id) orelse return self.fail(reply, .unknown_agent);
-    self.core.setTitleInPlace(agent_id, title) catch |err| return self.fail(reply, switch (err) {
-        error.UnknownAgent => .unknown_agent,
-        error.OutOfMemory => .busy,
-    });
-    self.syncTitle(node);
-    self.answer(reply, .set_title);
-}
-
+/// Copies the latest working directory onto `agent` and notifies UIs.
 fn syncCwd(self: *Loop, agent: *Node) void {
-    const gpa = self.core.gpa;
-    const latest = (self.core.cwdOf(agent.id, gpa) catch return) orelse return;
-    gpa.free(agent.cwd);
-    agent.cwd = latest;
+    self.refreshCwd(agent);
     self.sendAgent(agent);
     if (agent.parent() == null) self.sendSession();
 }
 
-/// Copies the latest session title onto `agent`, broadcasts `agent_update`,
+fn refreshCwd(self: *Loop, agent: *Node) void {
+    const gpa = self.core.gpa;
+    const latest = (self.core.cwdOf(agent.id, gpa) catch return) orelse return;
+    gpa.free(agent.cwd);
+    agent.cwd = latest;
+}
+
+/// Copies the latest session title onto `agent`, broadcasts `agent_updated`,
 /// and flushes the title to the journal if the loop currently holds the session.
 fn syncTitle(self: *Loop, agent: *Node) void {
+    self.refreshTitle(agent);
+    self.sendAgent(agent);
+}
+
+fn refreshTitle(self: *Loop, agent: *Node) void {
     const gpa = self.core.gpa;
     const latest = (self.core.titleOf(agent.id, gpa) catch return) orelse return;
     gpa.free(agent.title);
@@ -4066,30 +4049,9 @@ fn syncTitle(self: *Loop, agent: *Node) void {
         .owned => |session| session.flushTitle(),
         .borrowed => {},
     }
-    self.sendAgent(agent);
 }
 
-fn pick(
-    self: *Loop,
-    reply: Reply,
-    method: std.meta.Tag(Request.Method),
-    agent: []const u8,
-    model: ?[]const u8,
-    level: ?protocol.Level,
-) void {
-    const selected = self.core.pick(agent, model, level) catch |err| return self.fail(reply, switch (err) {
-        error.UnknownAgent => .unknown_agent,
-        error.UnknownModel, error.AmbiguousModel, error.ProviderUnavailable => .unknown_model,
-        error.NoModel => .no_model,
-    });
-    const target = if (agent.len == 0) self.core.id else protocol.bareId(agent);
-    if (std.mem.eql(u8, target, self.core.id)) self.disarmCacheWarm();
-    self.announce(target, selected);
-    self.wakeHeld();
-    self.answer(reply, .done(method));
-}
-
-fn announce(self: *Loop, agent: []const u8, selected: Core.Selection) void {
+fn sendSelection(self: *Loop, agent: []const u8, selected: Core.Selection) void {
     const index = selected.model orelse return;
     const gpa = self.core.gpa;
     const entry = &self.core.models[index];
@@ -4100,6 +4062,10 @@ fn announce(self: *Loop, agent: []const u8, selected: Core.Selection) void {
     };
     const level = if (models.reasons(entry)) selected.level else null;
     self.send(.{ .selection = .{ .agent = id, .model = model, .level = level } });
+}
+
+fn announce(self: *Loop, agent: []const u8, selected: Core.Selection) void {
+    self.sendSelection(agent, selected);
     const node = self.agentWith(agent) orelse return;
     self.sendAgent(node);
 }
@@ -4108,12 +4074,12 @@ fn announce(self: *Loop, agent: []const u8, selected: Core.Selection) void {
 /// `before` is null, its active run state.
 fn replay(self: *Loop, agent: *Node, before: ?u64, limit: ?u32, stream: bool) void {
     const prepend = before != null;
-    self.send(.{ .replay_start = .{ .prepend = prepend } });
+    self.send(.{ .replay_started = .{ .prepend = prepend } });
     const cursor: ?u64 = self.replayFile(agent, before, limit, stream) catch |err| blk: {
         self.cannotReplay(err);
         break :blk null;
     };
-    defer self.send(.{ .replay_end = .{ .cursor = cursor } });
+    defer self.send(.{ .replay_ended = .{ .cursor = cursor } });
     if (prepend) return;
     self.replayLiveState(agent, stream);
 }
@@ -4148,7 +4114,7 @@ fn replayLiveState(self: *Loop, agent: *Node, stream: bool) void {
     }
     const streaming = &agent.streaming;
     if (stream) {
-        if (streaming.time) |time| self.send(.{ .reply_start = .{ .time = time } });
+        if (streaming.time) |time| self.send(.{ .reply_started = .{ .time = time } });
         if (streaming.thinking.items.len > 0) {
             self.sendCopy(self.rootAgent(), .thinking_delta, streaming.thinking.items);
         }
@@ -4197,12 +4163,12 @@ fn replayLiveState(self: *Loop, agent: *Node, stream: bool) void {
                 const shown = nested.tool_call;
                 self.sendCopy(self.rootAgent(), .tool_call, shown);
             }
-            const start: @FieldType(protocol.Message, "tool_start") = .{
+            const start: @FieldType(protocol.Message, "tool_started") = .{
                 .call_id = call.id,
                 .started_ms = call.started_ms,
                 .actions = call.actions,
             };
-            self.sendCopy(self.rootAgent(), .tool_start, start);
+            self.sendCopy(self.rootAgent(), .tool_started, start);
             if (!stream or call.output.items.len == 0) continue;
             const output: @FieldType(protocol.Message, "tool_output") = .{ .call_id = call.id, .text = call.tail() };
             self.sendCopy(self.rootAgent(), .tool_output, output);
@@ -4371,8 +4337,8 @@ fn sendJobs(self: *Loop, peer: Peer) void {
     const gpa = self.core.gpa;
     if (self.describeJobs(self.clients.acceptOf(peer.serial))) |list| {
         defer gpa.free(list);
-        for (list) |job| self.send(.{ .job_start = job });
-    } else |_| self.lose(self.rootAgent(), .job_start);
+        for (list) |job| self.send(.{ .job_started = job });
+    } else |_| self.lose(self.rootAgent(), .job_started);
 }
 
 fn greet(self: *Loop, ui: Peer) void {
@@ -4497,7 +4463,7 @@ fn welcome(self: *Loop, peer: Peer) void {
         self.open_dialogs.open.lockPointers();
         defer self.open_dialogs.open.unlockPointers();
         for (self.open_dialogs.open.items) |open| {
-            self.sendCopy(self.rootAgent(), .dialog_open, open.dialog);
+            self.sendCopy(self.rootAgent(), .dialog_opened, open.dialog);
         }
     }
     if (!self.clients.isAttached(peer)) self.sendJobs(peer);
@@ -4598,8 +4564,8 @@ fn deliverWake(self: *Loop, given: Core.Wake) void {
         var removed: [16]u32 = undefined;
         for (self.core.jobs.markNotified(given.job_id, &removed)) |id| {
             if (gpa.print("{s}/{d}", .{ self.core.id, id })) |wire_id| {
-                self.send(.{ .job_remove = wire_id });
-            } else |_| self.lose(self.rootAgent(), .job_remove);
+                self.send(.{ .job_removed = wire_id });
+            } else |_| self.lose(self.rootAgent(), .job_removed);
         }
     }
     const pending: PendingEvent = .{ .event = given.event, .body = given.body, .job = given.job_id != 0 };
@@ -4616,7 +4582,7 @@ fn hasRunningJobs(self: *const Loop, agent: *const Node) bool {
 
 /// Delivers `sent`'s event to each specified agent, or to none when any target
 /// is unknown, stopping, or at the pending-event limit.
-fn sendEvent(self: *Loop, reply: Reply, sent: @FieldType(Request.Method, "send_event")) void {
+fn sendEvent(self: *Loop, reply: Reply, sent: @FieldType(Request.Method, "event_send")) void {
     if (sent.agents.len == 0 or sent.source.len == 0 or sent.text.len == 0) return self.fail(reply, .invalid);
     if (self.tree.stopping) return self.fail(reply, .busy);
     const gpa = self.core.gpa;
@@ -4649,7 +4615,7 @@ fn sendEvent(self: *Loop, reply: Reply, sent: @FieldType(Request.Method, "send_e
         });
         if (sent.interrupt and target.events.items.len > 0) _ = self.steer(target);
     }
-    self.answer(reply, .send_event);
+    self.answer(reply, .event_send);
 }
 
 /// The events that wait for `agent`, apart from job completions.
@@ -5089,7 +5055,7 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     session.out = child.directSink();
     assert(session.depth == self.tree.depth(child.number));
     if (self.restart_pending) setFact(child, .pause_for_restart);
-    self.send(.{ .agent_start = added });
+    self.send(.{ .agent_started = added });
     const sending: Core.Sending = .{
         .sender = parent.id,
         .to = &.{child.number},
@@ -5827,7 +5793,7 @@ fn continueCalls(self: *Loop, agent: *Node, step: Session.Batch.Step) ?Run.Event
     if (step == .run and batch.busy()) {
         assert(!session.abort.isSet());
         // An action that came after the last call ended is not for this one. Drop it
-        // before tool_start publishes this call's actions, so no new action is dropped.
+        // before tool_started publishes this call's actions, so no new action is dropped.
         var stale: [4]u8 = undefined;
         _ = session.call_actions.getUncancelable(core.io, &stale, 0) catch 0;
         // ziglint-ignore: Z026
@@ -6011,7 +5977,7 @@ fn submit(self: *Loop, reply: Reply, agent: *Node, prompt: provider.Prompt, inte
         prompt.deinit(self.core.gpa);
         return self.fail(reply, .refused);
     }
-    self.answer(reply, .send_prompt);
+    self.answer(reply, .prompt_send);
     self.prompted(agent);
     if (interrupt_now and agent.queued.items.len > 0) _ = self.steer(agent);
 }
@@ -6039,7 +6005,7 @@ fn enqueue(self: *Loop, agent: *Node, prompt: provider.Prompt) bool {
     return true;
 }
 
-/// Drains queued prompts (up to `Core.max_queued`) and sends `prompt_start`.
+/// Drains queued prompts (up to `Core.max_queued`) and sends `prompt_started`.
 fn takeQueued(self: *Loop, agent: *Node) Core.Prompts {
     if (agent.queued.items.len == 0) return .{};
     var taken: Core.Prompts = .{ .len = 0, .time = self.clock() };
@@ -6047,7 +6013,7 @@ fn takeQueued(self: *Loop, agent: *Node) Core.Prompts {
     taken.len = count;
     for (taken.buffer[0..count], agent.queued.items[0..count]) |*prompt, queued| {
         prompt.* = queued.prompt;
-        self.sendTo(agent, .{ .prompt_start = .{ .id = queued.id, .time = taken.time } });
+        self.sendTo(agent, .{ .prompt_started = .{ .id = queued.id, .time = taken.time } });
     }
     if (count == agent.queued.items.len) {
         agent.queued.clearRetainingCapacity();
@@ -6214,34 +6180,109 @@ fn canChangeDir(self: *Loop) bool {
         self.clients.pending.items.len == 0 and !self.isRestarting();
 }
 
-fn changeDir(self: *Loop, reply: Reply, agent_id: []const u8, path: []const u8) void {
+const PreparedCwd = struct {
+    session: *Session,
+    cwd: []u8,
+};
+
+fn prepareCwd(self: *Loop, reply: Reply, agent: *Node, path: []const u8) ?PreparedCwd {
     const core = self.core;
     const gpa = core.gpa;
-    const agent = self.agentWith(agent_id) orelse return self.fail(reply, .unknown_agent);
-    if (!self.canChangeDir()) return self.fail(reply, .busy);
+    if (!self.canChangeDir()) {
+        self.fail(reply, .busy);
+        return null;
+    }
     const session = switch (agent.session.state) {
         .owned => |s| s,
-        .borrowed => return self.fail(reply, .busy),
+        .borrowed => {
+            self.fail(reply, .busy);
+            return null;
+        },
     };
-    if (!self.load(agent)) return self.fail(reply, .busy);
+    if (!self.load(agent)) {
+        self.fail(reply, .busy);
+        return null;
+    }
     const cwd = std.Io.Dir.path.resolveAlloc(gpa, &.{ session.place.cwd, path }) catch {
-        return self.fail(reply, .busy);
+        self.fail(reply, .busy);
+        return null;
     };
-    defer gpa.free(cwd);
     var buffer: [256]u8 = undefined;
     const dir = std.Io.Dir.cwd().openDir(core.io, cwd, .{}) catch |err| {
+        gpa.free(cwd);
         const message = std.mem.print(&buffer, "{s}: {t}", .{ path, err }) catch "not a directory";
-        return self.failMessage(reply, .invalid, message);
+        self.failMessage(reply, .invalid, message);
+        return null;
     };
     dir.close(core.io);
-    const old = session.place.cwd;
-    session.enter(cwd) catch |err| {
-        const message = std.mem.print(&buffer, "{s}: {t}", .{ path, err }) catch "cannot change directory";
-        return self.failMessage(reply, .invalid, message);
-    };
-    self.syncCwd(agent);
-    if (agent.parent() == null) self.disarmCacheWarm();
-    self.answer(reply, .change_dir);
+    return .{ .session = session, .cwd = cwd };
+}
+
+fn updateAgent(self: *Loop, reply: Reply, req: protocol.AgentUpdate) void {
+    const core = self.core;
+    const agent = self.agentWith(req.agent) orelse return self.fail(reply, .unknown_agent);
+    const has_pick = req.model != null or req.level != null;
+    const picked = if (has_pick)
+        core.preparePick(agent.id, req.model, req.level) catch |err| return self.fail(reply, chooseErrorCode(err))
+    else
+        null;
+    var title_copy: ?[]u8 = if (req.title) |title|
+        core.gpa.dupe(u8, title) catch return self.fail(reply, .busy)
+    else
+        null;
+    defer if (title_copy) |copy| core.gpa.free(copy);
+    const prepared = if (req.cwd) |path| (self.prepareCwd(reply, agent, path) orelse return) else null;
+    defer if (prepared) |p| core.gpa.free(p.cwd);
+
+    var old_cwd: ?[]const u8 = null;
+    if (prepared) |p| {
+        old_cwd = p.session.place.cwd;
+        var buffer: [256]u8 = undefined;
+        p.session.enter(p.cwd) catch |err| {
+            const label = req.cwd orelse "";
+            const message = std.mem.print(&buffer, "{s}: {t}", .{ label, err }) catch "cannot change directory";
+            return self.failMessage(reply, .invalid, message);
+        };
+    }
+    if (title_copy != null or picked != null) {
+        core.commitAgentUpdate(agent.id, title_copy, picked);
+        title_copy = null;
+    }
+    if (req.title != null) self.refreshTitle(agent);
+    self.finishAgentUpdate(reply, agent, req, prepared, old_cwd, picked);
+}
+
+fn finishAgentUpdate(
+    self: *Loop,
+    reply: Reply,
+    agent: *Node,
+    req: protocol.AgentUpdate,
+    prepared: ?PreparedCwd,
+    old_cwd: ?[]const u8,
+    picked: ?Core.Selection,
+) void {
+    const is_root = agent.parent() == null;
+    if (prepared != null) {
+        self.refreshCwd(agent);
+        if (is_root) self.disarmCacheWarm();
+    }
+    if (picked) |selected| {
+        if (is_root) self.disarmCacheWarm();
+        self.sendSelection(agent.id, selected);
+        self.wakeHeld();
+    }
+    if (prepared != null or req.title != null or picked != null) {
+        self.sendAgent(agent);
+        if (prepared != null and is_root) self.sendSession();
+    }
+    self.answer(reply, .agent_update);
+    if (prepared) |p| {
+        if (old_cwd) |old| self.runChangeDirHooks(agent, p.session, old);
+    }
+}
+
+fn runChangeDirHooks(self: *Loop, agent: *Node, session: *Session, old: []const u8) void {
+    const core = self.core;
     if (!core.currentRegistry().hasChangeDirectory()) return;
     const change: DirectoryChange = .{ .old = old, .new = session.place.cwd };
     self.change_dir_abort.reset();
@@ -6252,8 +6293,16 @@ fn changeDir(self: *Loop, reply: Reply, agent_id: []const u8, path: []const u8) 
     };
 }
 
-/// Runs the `change_directory` hooks for an agent's move. Another `change_dir`
-/// cannot run until they end, so `change` stays valid.
+fn chooseErrorCode(err: Core.ChooseError) protocol.Response.Error.Code {
+    return switch (err) {
+        error.UnknownAgent => .unknown_agent,
+        error.UnknownModel, error.AmbiguousModel, error.ProviderUnavailable => .unknown_model,
+        error.NoModel => .no_model,
+    };
+}
+
+/// Runs the `change_directory` hooks for an agent's move. Another `cwd`
+/// update cannot run until they end, so `change` stays valid.
 fn workChangeDirectory(core: *Core, session: *Session, change: DirectoryChange, abort: *const Latch) void {
     core.currentRegistry().changeDirectory(session.metadata(), change, abort, session.notifier());
     core.events.putUncancelable(core.io, .worked) catch unreachable;
@@ -6318,7 +6367,7 @@ fn catchUp(self: *Loop, peer: Peer, agent: *Node, fresh: bool) void {
             var all = self.tree.iterate();
             while (all.next()) |each| {
                 if (each != agent and !isBelow(each, agent)) continue;
-                self.sendCopy(self.rootAgent(), .agent_start, snapshotOf(each));
+                self.sendCopy(self.rootAgent(), .agent_started, snapshotOf(each));
             }
         }
     }
@@ -6339,12 +6388,12 @@ fn handleReplay(self: *Loop, reply: Reply, req: *const protocol.ReplayRequest) v
     self.answer(reply, .replay);
     const before = self.clients.focus(reply.to, req.agent);
     defer self.clients.unfocus(before);
-    self.send(.{ .replay_start = .{ .prepend = req.before != null } });
+    self.send(.{ .replay_started = .{ .prepend = req.before != null } });
     const cursor: ?u64 = self.replayFromFile(file, req.before, req.limit, req.stream) catch |err| blk: {
         self.cannotReplay(err);
         break :blk null;
     };
-    self.send(.{ .replay_end = .{ .cursor = cursor } });
+    self.send(.{ .replay_ended = .{ .cursor = cursor } });
 }
 
 /// A new handle to the file of the child agent `id` of this tree. Null when

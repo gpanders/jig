@@ -210,7 +210,7 @@ pub const Transcript = struct {
     prepend_tool_count: usize = 0,
     /// Optional syntax highlighter owned by the TUI.
     languages: ?*syntax.Languages = null,
-    /// The time of the latest `reply_start`, in Unix milliseconds. The
+    /// The time of the latest `reply_started`, in Unix milliseconds. The
     /// reply's text and thinking items get it.
     reply_time: i64 = 0,
     /// Kind of the currently open streaming block, cleared at reply boundaries.
@@ -447,20 +447,20 @@ pub const Transcript = struct {
     pub fn apply(self: *Transcript, event: protocol.Message) void {
         self.generation +%= 1;
         switch (event) {
-            .reply_start => |reply| {
+            .reply_started => |reply| {
                 self.reply_time = reply.time;
                 self.open_kind = null;
                 self.release();
             },
             .reply => |reply| {
-                self.apply(.{ .reply_start = .{ .time = reply.time } });
+                self.apply(.{ .reply_started = .{ .time = reply.time } });
                 if (reply.thinking.len > 0) self.appendThinking(reply.thinking);
                 if (reply.text.len > 0) self.appendText(reply.text);
                 self.open_kind = null;
             },
             .text_delta => |text| self.appendText(text),
             .thinking_delta => |text| self.appendThinking(text),
-            .stream_discard => |discard| {
+            .stream_discarded => |discard| {
                 defer event.deinit(self.gpa);
                 self.discardStream(discard.text, discard.thinking, discard.calls);
             },
@@ -490,7 +490,7 @@ pub const Transcript = struct {
                 };
                 self.items.items[pos].tool.call_source = self.keepBody(call.body);
             },
-            .tool_start => |start| {
+            .tool_started => |start| {
                 const tool = self.findToolResult(start.call_id) orelse return event.deinit(self.gpa);
                 self.gpa.free(start.call_id);
                 freeActions(self.gpa, tool.actions);
@@ -591,26 +591,26 @@ pub const Transcript = struct {
             .usage,
             .vars,
             .actions,
-            .dialog_open,
-            .dialog_close,
-            .surface_update,
-            .surface_remove,
-            .agent_start,
-            .agent_update,
-            .job_start,
-            .job_end,
-            .job_remove,
-            .replay_start,
-            .replay_end,
+            .dialog_opened,
+            .dialog_closed,
+            .surface_updated,
+            .surface_removed,
+            .agent_started,
+            .agent_updated,
+            .job_started,
+            .job_ended,
+            .job_removed,
+            .replay_started,
+            .replay_ended,
             .resync,
             .user_message,
             .queued_prompt,
-            .prompt_start,
+            .prompt_started,
             .prompts_returned,
             .ui_options,
             .restart_pending,
             .restarting,
-            .run_action,
+            .action_run,
             .action_cancel,
             => event.deinit(self.gpa),
         }
@@ -1352,7 +1352,7 @@ pub const Transcript = struct {
     }
 
     /// Marks already-running replayed calls as visible so `present` does not
-    /// hide them behind the show delay after `replay_end`.
+    /// hide them behind the show delay after `replay_ended`.
     pub fn finishReplay(self: *Transcript, now_ms: i64) void {
         const settled = now_ms - ToolResult.show_delay_ms - ToolResult.min_running_ms;
         for (self.running_tools.items) |tool| {
@@ -1363,7 +1363,7 @@ pub const Transcript = struct {
     }
 
     /// Returns the running tool calls and the calls with a running background
-    /// job. Active foreground calls are ordered by `tool_start` arrival.
+    /// job. Active foreground calls are ordered by `tool_started` arrival.
     pub fn runningTools(self: *const Transcript) []const *ToolResult {
         return self.running_tools.items;
     }
@@ -1614,14 +1614,14 @@ test "a reply's items and a call's result keep the times that the core sent" {
     const gpa = testing.allocator;
     var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
-    transcript.apply(.{ .reply_start = .{ .time = 20 } });
+    transcript.apply(.{ .reply_started = .{ .time = 20 } });
     transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "hm") });
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "ok") });
     transcript.apply(try makeCall(gpa, "a"));
     var result = try makeResult(gpa, "a", "done", "", false);
     result.tool_result.time = 30;
     transcript.apply(result);
-    transcript.apply(.{ .reply_start = .{ .time = 40 } });
+    transcript.apply(.{ .reply_started = .{ .time = 40 } });
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "end") });
 
     const items = transcript.items.items;
@@ -1631,22 +1631,22 @@ test "a reply's items and a call's result keep the times that the core sent" {
     try testing.expectEqual(40, items[3].assistant.time);
 }
 
-test "consecutive replies separated only by reply_start stay distinct and flush held asides" {
+test "consecutive replies separated only by reply_started stay distinct and flush held asides" {
     const gpa = testing.allocator;
     var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
     transcript.setRunning(true);
 
-    transcript.apply(.{ .reply_start = .{ .time = 10 } });
+    transcript.apply(.{ .reply_started = .{ .time = 10 } });
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "first reply.") });
     transcript.apply(.{ .event = .{
         .source = try gpa.dupe(u8, "agent/spawn"),
         .text = try gpa.dupe(u8, "agent 4 finished"),
         .body = &.{},
     } });
-    transcript.apply(.{ .reply_start = .{ .time = 20 } });
+    transcript.apply(.{ .reply_started = .{ .time = 20 } });
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "second reply.") });
-    transcript.apply(.{ .reply_start = .{ .time = 30 } });
+    transcript.apply(.{ .reply_started = .{ .time = 30 } });
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "third reply.") });
     transcript.setRunning(false);
 
@@ -1988,7 +1988,7 @@ test "tool start keeps start time and actions until result or frees strings if u
     const actions = try gpa.alloc(protocol.Action, 1);
     actions[0] = .{ .name = try gpa.dupe(u8, "stop"), .label = try gpa.dupe(u8, "Stop") };
     transcript.apply(
-        .{ .tool_start = .{ .call_id = try gpa.dupe(u8, "call-1"), .started_ms = 1000, .actions = actions } },
+        .{ .tool_started = .{ .call_id = try gpa.dupe(u8, "call-1"), .started_ms = 1000, .actions = actions } },
     );
     const tool = transcript.items.items[0].tool;
     try testing.expectEqual(@as(?i64, 1000), tool.started_ms);
@@ -1999,7 +1999,7 @@ test "tool start keeps start time and actions until result or frees strings if u
 
     transcript.apply(
         .{
-            .tool_start = .{
+            .tool_started = .{
                 .call_id = try gpa.dupe(u8, "gone"),
                 .started_ms = 1,
                 .actions = try gpa.alloc(protocol.Action, 0),
@@ -2135,7 +2135,7 @@ test "a prompt keeps its PNG images as pictures" {
     try testing.expectEqualStrings(images.test_png, transcript.images.get(user.pictures[1].?.id).?);
 }
 
-test "stream_discard removes failed partial thinking and text without touching earlier items" {
+test "stream_discarded removes failed partial thinking and text without touching earlier items" {
     const gpa = testing.allocator;
     var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
@@ -2146,7 +2146,7 @@ test "stream_discard removes failed partial thinking and text without touching e
     transcript.apply(.{ .notice = try protocol.Notice.initPlain(gpa, .info, "mid-thought") });
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "half reply") });
     transcript.apply(.{ .notice = try protocol.Notice.initPlain(gpa, .info, "held") });
-    transcript.apply(.{ .stream_discard = .{ .text = "half reply".len, .thinking = "partial thought".len } });
+    transcript.apply(.{ .stream_discarded = .{ .text = "half reply".len, .thinking = "partial thought".len } });
     try testing.expectEqual(@as(usize, 3), transcript.items.items.len);
     try testing.expectEqualStrings("hello", transcript.items.items[0].user.prompt.text);
     try testing.expectEqualStrings("mid-thought", transcript.items.items[1].notice.text());
@@ -2566,7 +2566,7 @@ test "streaming tool_call updates in place when completed call arrives" {
     try testing.expectEqualStrings("", tool.progress);
 }
 
-test "stream_discard removes discarded streaming tool calls without leaking" {
+test "stream_discarded removes discarded streaming tool calls without leaking" {
     const gpa = testing.allocator;
     var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
@@ -2579,7 +2579,7 @@ test "stream_discard removes discarded streaming tool calls without leaking" {
     } });
     const ids = try gpa.alloc([]const u8, 1);
     ids[0] = try gpa.dupe(u8, "c1");
-    transcript.apply(.{ .stream_discard = .{ .calls = ids } });
+    transcript.apply(.{ .stream_discarded = .{ .calls = ids } });
     try testing.expectEqual(@as(usize, 0), transcript.items.items.len);
     try testing.expectEqual(@as(usize, 0), transcript.runningTools().len);
     try testing.expect(!transcript.hasCall("c1"));

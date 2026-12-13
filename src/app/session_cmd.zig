@@ -864,7 +864,7 @@ fn cmdSend(ctx: *Context, args: []const []const u8) !u8 {
     }
 
     const method: protocol.Request.Method = if (opts.event) |src|
-        .{ .send_event = .{
+        .{ .event_send = .{
             .agents = &.{opened.agent_id},
             .source = src,
             .text = text,
@@ -872,12 +872,12 @@ fn cmdSend(ctx: *Context, args: []const []const u8) !u8 {
             .run_if_idle = !opts.no_run,
         } }
     else
-        .{ .send_prompt = .{
+        .{ .prompt_send = .{
             .agent = opened.agent_id,
             .text = text,
             .interrupt = opts.interrupt,
         } };
-    const op_name: []const u8 = if (opts.event != null) "send_event" else "send_prompt";
+    const op_name: []const u8 = if (opts.event != null) "event_send" else "prompt_send";
     const res = opened.conn.callTracking(
         ctx.gpa,
         method,
@@ -1243,10 +1243,10 @@ fn cmdTitle(ctx: *Context, args: []const []const u8) !u8 {
     };
     defer opened.deinit(ctx.gpa);
 
-    const res = opened.conn.call(ctx.gpa, .{ .set_title = .{
+    const res = opened.conn.call(ctx.gpa, .{ .agent_update = .{
         .agent = opened.agent_id,
         .title = title,
-    } }, timeout_ms) catch |err| return reportCallError(ctx, opened.conn, "set_title", err);
+    } }, timeout_ms) catch |err| return reportCallError(ctx, opened.conn, "agent_update", err);
     owned.deinit(ctx.gpa, res);
 
     if (opts.json) {

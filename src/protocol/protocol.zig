@@ -99,7 +99,7 @@ pub const Surface = struct {
     /// without altering `parts`.
     data: Json = .{},
     /// Explicit allowlist of session action names that interactive content on
-    /// this surface may invoke via `run_action`. Empty by default.
+    /// this surface may invoke via `action_run`. Empty by default.
     actions: []const []const u8 = &.{},
     /// Monotonic revision counter for this surface, starting at 1.
     version: u64 = 1,
@@ -493,26 +493,23 @@ pub const Response = struct {
     };
 
     /// Per-method result payload. Void variants confirm completion (for
-    /// `send_prompt`, that the prompt is queued behind earlier prompts).
+    /// `prompt_send`, that the prompt is queued behind earlier prompts).
     pub const Result = union(std.meta.Tag(Request.Method)) {
         attach: Attached,
         detach,
         subscribe,
         unsubscribe,
         replay,
-        send_prompt,
-        send_event,
+        prompt_send,
+        event_send,
         interrupt,
-        set_model,
-        set_thinking,
-        set_title,
+        agent_update,
         /// Return value of an extension action encoded as JSON, or null for
         /// core actions and actions that return nothing.
-        run_action: Json,
-        stop_job,
+        action_run: Json,
+        job_stop,
         dialog_reply,
         action_reply,
-        change_dir,
         /// Verdict and optional profile for a shimmed command.
         sandbox_run: Checked,
         /// Outcome of a restart request: `restarting`, `reloaded`, `pending`
@@ -544,40 +541,40 @@ pub const Response = struct {
             incompatible,
             /// To `attach`: the client detached before the attach was done.
             detached,
-            /// To `run_action`, `dialog_reply` and `action_reply`: the
+            /// To `action_run`, `dialog_reply` and `action_reply`: the
             /// sender is not attached.
             not_attached,
-            /// To `send_prompt`: the core had no room for the prompt.
+            /// To `prompt_send`: the core had no room for the prompt.
             refused,
-            /// To `set_model`: no model with this name can be selected.
+            /// To `agent_update`: no model with this name can be selected.
             unknown_model,
-            /// To `send_prompt` and `set_thinking`: no model can be used yet.
+            /// To `prompt_send` and `agent_update`: no model can be used yet.
             no_model,
             /// To `restart`: the core cannot restart now, or the UI sent
-            /// more before the response. To `send_event`: an agent's event
-            /// list is full or the agent is stopping. To any method: the
-            /// core cannot take it now, for example when it is out of memory.
+            /// more before the response. To `event_send`: an agent's event
+            /// list is full or the agent is stopping. To `agent_update` with
+            /// `cwd`: the agent is not idle. To any method: the core cannot
+            /// take it now, for example when it is out of memory.
             busy,
             /// To `restart`: this core cannot restart.
             restart_failed,
-            /// To `run_action`: no action has this name, or it cannot run
+            /// To `action_run`: no action has this name, or it cannot run
             /// now. To `dialog_reply`: the dialog is not open. To
             /// `action_reply`: no action with this id waits for this
             /// connection.
             unknown_action,
-            /// To `run_action`: the extension action raised an error or was
+            /// To `action_run`: the extension action raised an error or was
             /// interrupted.
             action_failed,
-            /// To `subscribe`, `unsubscribe`, `replay`, `send_prompt`,
-            /// `send_event`, `interrupt`, `run_action`, `set_model`,
-            /// `set_thinking`, `set_title`, `change_dir` and `status`: no
-            /// agent of the session has this id.
+            /// To `subscribe`, `unsubscribe`, `replay`, `prompt_send`,
+            /// `event_send`, `interrupt`, `action_run`, `agent_update` and
+            /// `status`: no agent of the session has this id.
             unknown_agent,
-            /// To `stop_job`: no job of this session has this id.
+            /// To `job_stop`: no job of this session has this id.
             unknown_job,
             /// The method is not offered here.
             unsupported,
-            /// The params do not fit the method. To `change_dir`: the path
+            /// The params do not fit the method. To `agent_update`: `cwd`
             /// is not a directory.
             invalid,
             /// The client could not read the result. The core never sends it.
@@ -594,14 +591,14 @@ pub const Response = struct {
 pub const ReplayRequest = struct {
     /// Agent id to replay (`<session id>/<n>`, or `<session id>` for the root).
     agent: []const u8 = "",
-    /// Cursor from an earlier `replay_end` to fetch the preceding page.
+    /// Cursor from an earlier `replay_ended` to fetch the preceding page.
     /// Null replays through the latest history and any active run.
     before: ?u64 = null,
     /// Target number of history records to replay, extended back to an
     /// enclosing turn boundary so tool results stay paired with their calls.
     /// Null replays from the agent's first record.
     limit: ?u32 = null,
-    /// Whether replies come as `reply_start` and deltas. When false, each
+    /// Whether replies come as `reply_started` and deltas. When false, each
     /// completed reply comes as one `reply`, while in-progress streamed
     /// replies and `tool_output` are omitted.
     stream: bool = true,
@@ -611,20 +608,20 @@ pub const ReplayRequest = struct {
 pub const Subscription = struct {
     /// Agent id (`<session id>/<n>`, or `<session id>` for the root).
     agent: []const u8,
-    /// Whether the agent's replies come as `reply_start` and deltas, with
+    /// Whether the agent's replies come as `reply_started` and deltas, with
     /// `tool_output` and `tool_progress`. Otherwise each reply comes as one
     /// `reply` once the session records it, followed by its calls, and
     /// `tool_output` and `tool_progress` do not come.
     stream: bool = true,
 };
 
-/// Payload of `replay_start`.
+/// Payload of `replay_started`.
 pub const ReplayStart = struct {
     /// True when the replay carries an older page requested with `before`.
     prepend: bool = false,
 };
 
-/// Payload of `replay_end`.
+/// Payload of `replay_ended`.
 pub const ReplayEnd = struct {
     /// Pass as `before` to fetch the preceding page, or null when no earlier
     /// history remains.
@@ -812,8 +809,8 @@ pub const Message = union(enum) {
     /// `prepend` is false, any active run. Sent after the response to `replay`
     /// and after a resync. When `prepend` is false, the replay replaces any
     /// earlier transcript items.
-    replay_start: ReplayStart,
-    replay_end: ReplayEnd,
+    replay_started: ReplayStart,
+    replay_ended: ReplayEnd,
     /// Sent when the client fell behind and messages were dropped. Followed by
     /// full core state and a replay of the subscribed transcript. A client clears
     /// what it shows on receipt.
@@ -828,18 +825,18 @@ pub const Message = union(enum) {
     /// A reply starts. Comes before its first text, thinking or call.
     /// `time` is when the session recorded the reply, in Unix
     /// milliseconds.
-    reply_start: struct { time: i64 },
+    reply_started: struct { time: i64 },
     text_delta: []const u8,
     thinking_delta: []const u8,
     /// Discards trailing streamed bytes and uncommitted tool calls from a failed
     /// attempt that is about to be retried, or removes a streaming tool call
     /// when its partial or completed view hides it.
-    stream_discard: struct {
+    stream_discarded: struct {
         text: u64 = 0,
         thinking: u64 = 0,
         calls: []const []const u8 = &.{},
     },
-    /// A finished reply, sent in place of `reply_start` and its deltas to a
+    /// A finished reply, sent in place of `reply_started` and its deltas to a
     /// subscription or replay without `stream`. `time` is when the session
     /// recorded it. The reply's calls follow as `tool_call` messages.
     reply: struct { time: i64, thinking: []const u8, text: []const u8 },
@@ -866,14 +863,14 @@ pub const Message = union(enum) {
     /// A call started to run. `started_ms` is the wall-clock time, in
     /// Unix milliseconds. `actions` are the actions of the call while it
     /// runs, named `tool.action`. A replay holds one for each running call.
-    tool_start: struct { call_id: []const u8, started_ms: i64, actions: []const Action },
+    tool_started: struct { call_id: []const u8, started_ms: i64, actions: []const Action },
     /// Text that a running call printed, which follows the text of the
     /// earlier `tool_output` of the call. It ends at the end of a line.
     /// A client can drop it, since `tool_result` takes its place. A replay
     /// holds the end of the output of each running call in one message.
     tool_output: struct { call_id: []const u8, text: []const u8 },
     /// Live one-line progress reported by a running tool call (foreground or
-    /// background). Cleared when `tool_result` (foreground) or `job_end`
+    /// background). Cleared when `tool_result` (foreground) or `job_ended`
     /// (background) arrives. `display` holds styled spans from `render_progress`
     /// when defined, or is empty for default UI rendering.
     tool_progress: struct { call_id: []const u8, text: []const u8, display: Block = .{} },
@@ -904,12 +901,12 @@ pub const Message = union(enum) {
     display: Display,
     /// A session surface was created or updated. Broadcast to all attached
     /// clients. Never enters model history.
-    surface_update: Surface,
+    surface_updated: Surface,
     /// A session surface was removed or evicted. Broadcast to all attached
     /// clients.
-    surface_remove: SurfaceRemove,
+    surface_removed: SurfaceRemove,
     /// The root agent's working directory changed. Each agent's own
-    /// directory is in its `agent_update`.
+    /// directory is in its `agent_updated`.
     session: struct { id: []const u8, cwd: []const u8 },
     /// The model or the reasoning level changed. Requests that already
     /// run keep the selection they started with. Arrives before the
@@ -924,25 +921,25 @@ pub const Message = union(enum) {
     usage: UsageReport,
     /// Actions the subscribed agent can run now, replacing earlier ones.
     /// Sent on `subscribe`, on `resync`, and when they change. The
-    /// actions of running calls are in `tool_start`.
+    /// actions of running calls are in `tool_started`.
     actions: []const Available,
     /// A semantic dialog opens and requests one reply from the user. Sent
     /// to each subscriber, and again for each open dialog when a client
     /// first subscribes. A client ignores an id that is already open.
-    dialog_open: Dialog,
+    dialog_opened: Dialog,
     /// A dialog ended: it was answered, cancelled or closed. Sent to each
     /// subscriber. A client ignores an id that is not open.
-    dialog_close: u32,
+    dialog_closed: u32,
     /// An agent joined the tree. Agents stay in the tree for the life of
     /// the core. Sent to each subscriber.
-    agent_start: AgentSnapshot,
+    agent_started: AgentSnapshot,
     /// An agent's metadata or run state changed. Sent to each subscriber.
-    /// The update that starts a run comes before the run's `prompt_start`.
-    agent_update: AgentSnapshot,
+    /// The update that starts a run comes before the run's `prompt_started`.
+    agent_updated: AgentSnapshot,
     /// A background job started (or was re-activated). Sent to each subscriber.
-    job_start: Job,
+    job_started: Job,
     /// A background job ended. Sent to each subscriber.
-    job_end: struct {
+    job_ended: struct {
         id: []const u8,
         status: Job.Status,
         code: ?u32 = null,
@@ -950,14 +947,14 @@ pub const Message = union(enum) {
         ended_ms: i64,
     },
     /// A background job was removed from the job table (closed or reaped).
-    job_remove: []const u8,
+    job_removed: []const u8,
     /// Values that extensions published, by name, which take the place of
     /// the ones before. A null value removes one. Values not named stay.
     vars: Json,
     /// The queued prompt `id` left the subscribed agent's queue and entered
     /// the conversation. `time` is when the session recorded it, in Unix
     /// milliseconds.
-    prompt_start: struct { id: u32, time: i64 },
+    prompt_started: struct { id: u32, time: i64 },
     /// An interrupt took the first `count` prompts off the subscribed
     /// agent's queue. `text` joins the user's prompts among them in queue
     /// order with blank lines, and `images` holds their attached images.
@@ -975,8 +972,8 @@ pub const Message = union(enum) {
     /// Asks an attached UI to run one of its own actions (declared in
     /// `attach.actions`). The UI sends one `action_reply` with this `id`.
     /// Each UI gets its own id, and an id is never used again.
-    run_action: struct { id: u32, name: []const u8, args: Json = .{} },
-    /// The `run_action` with this id has no caller anymore. The UI can stop
+    action_run: struct { id: u32, name: []const u8, args: Json = .{} },
+    /// The `action_run` with this id has no caller anymore. The UI can stop
     /// it. A later `action_reply` with this id fails with `unknown_action`.
     action_cancel: u32,
 
@@ -985,7 +982,7 @@ pub const Message = union(enum) {
     }
 };
 
-/// A UI's reply to `run_action`.
+/// A UI's reply to `action_run`.
 pub const ActionReply = struct {
     id: u32,
     result: Json = .{},
@@ -1004,6 +1001,18 @@ pub const ActionReply = struct {
         }
         try json.endObject();
     }
+};
+
+/// Updates one or more mutable properties of an agent (`model`, `level`,
+/// `title`, `cwd`). Null fields stay unchanged; an empty `title` clears it.
+/// Changing `cwd` requires the agent to be idle; relative paths start at the
+/// agent's current working directory.
+pub const AgentUpdate = struct {
+    agent: []const u8,
+    model: ?[]const u8 = null,
+    level: ?Level = null,
+    title: ?[]const u8 = null,
+    cwd: ?[]const u8 = null,
 };
 
 /// A command that is about to run through its shim.
@@ -1058,7 +1067,7 @@ pub const Request = struct {
         /// The sender's other subscriptions stay.
         unsubscribe: []const u8,
         /// Replays an agent's past transcript messages, framed by
-        /// `replay_start` and `replay_end`. When `before` is null, replays the
+        /// `replay_started` and `replay_ended`. When `before` is null, replays the
         /// latest history (all of it if `limit` is null) and any active run. Send
         /// `subscribe` before `replay` so the client misses no live events
         /// between the snapshot and the subscription.
@@ -1069,7 +1078,7 @@ pub const Request = struct {
         /// notice and sends the prompt immediately in the same run.
         /// `images` go to the model with the text when the model reads
         /// images. Otherwise the model gets a note in their place.
-        send_prompt: struct {
+        prompt_send: struct {
             agent: []const u8,
             text: []const u8,
             images: []const ui_content.Image = &.{},
@@ -1083,7 +1092,7 @@ pub const Request = struct {
         /// running agent so that it reads the event at once. Refused as a
         /// whole, delivering to no agent, when any id is unknown or any
         /// agent's event list is full.
-        send_event: struct {
+        event_send: struct {
             agents: []const []const u8,
             source: []const u8,
             text: []const u8,
@@ -1095,24 +1104,19 @@ pub const Request = struct {
         /// the session's id. The agents and the jobs that it started keep
         /// running. Its queued prompts come back. Idempotent when not running.
         interrupt: []const u8,
-        /// Selects the model with this name for the agent with this id.
-        /// The name is `provider/name`, or the name alone when one provider
-        /// has it. The level is the one nearest to the level the user asked
-        /// for.
-        set_model: struct { agent: []const u8, model: []const u8 },
-        /// Requested reasoning level for the agent with this id. Clamped to
-        /// the nearest supported level and remembered across model
-        /// switches.
-        set_thinking: struct { agent: []const u8, level: Level },
-        /// Sets the title of the agent with this id. An empty title clears it.
-        set_title: struct { agent: []const u8, title: []const u8 },
+        /// Updates mutable properties (`model`, `level`, `title`, `cwd`) of
+        /// the agent with this id. `model` is `provider/name` or the name alone
+        /// when unique; `level` is clamped to the nearest supported level and
+        /// remembered across model switches; empty `title` clears the title;
+        /// `cwd` moves an idle agent to a new directory.
+        agent_update: AgentUpdate,
         /// Runs a named core, call, or extension action with optional
         /// arguments for the agent with this id. A call action, such as
         /// `tool.stop`, runs on the running call `call_id` and fails
-        /// without it. `tool_start` lists the actions of a call. When
+        /// without it. `tool_started` lists the actions of a call. When
         /// `surface` is set, the core verifies `name` is in that surface's
         /// `actions` allowlist.
-        run_action: struct {
+        action_run: struct {
             agent: []const u8,
             name: []const u8,
             call_id: []const u8 = "",
@@ -1120,16 +1124,13 @@ pub const Request = struct {
             args: Json = .{},
         },
         /// Stops the running background job with this `<session>/<n>` id.
-        stop_job: struct { id: []const u8 },
+        job_stop: struct { id: []const u8 },
         /// The user answered or cancelled an open dialog.
         dialog_reply: dialogs.Reply,
-        /// The outcome of the `run_action` with this id: a JSON `result`,
+        /// The outcome of the `action_run` with this id: a JSON `result`,
         /// or an `error` message. A null `result` is the result of an
         /// action that returns nothing.
         action_reply: ActionReply,
-        /// Moves the agent with this id to `path` while nothing runs. A
-        /// relative path starts at the agent's working directory.
-        change_dir: struct { agent: []const u8, path: []const u8 },
         /// Shim authorization request for a sandboxed command. May block
         /// waiting for user confirmation.
         sandbox_run: SandboxRun,
@@ -1176,9 +1177,9 @@ pub fn isToolName(shown: []const u8, name: []const u8) bool {
 pub fn showToolNames(gpa: std.mem.Allocator, message: *Message) void {
     switch (message.*) {
         .tool_call => |*call| showToolName(gpa, &call.name),
-        .tool_start => |*started| showActionNames(gpa, started.actions),
+        .tool_started => |*started| showActionNames(gpa, started.actions),
         .actions => |list| showActionNames(gpa, list),
-        .job_start => |*job| showToolName(gpa, &job.tool),
+        .job_started => |*job| showToolName(gpa, &job.tool),
         .event => |*event| showToolName(gpa, &event.source),
         .response => |*response| switch (response.outcome) {
             .result => |*result| switch (result.*) {

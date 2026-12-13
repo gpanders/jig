@@ -476,17 +476,17 @@ fn rootId(messages: *Messages) ![]const u8 {
 }
 
 /// A prompt for the root agent.
-fn promptFor(messages: *Messages, text: []const u8) !@FieldType(Request.Method, "send_prompt") {
+fn promptFor(messages: *Messages, text: []const u8) !@FieldType(Request.Method, "prompt_send") {
     const agent = try testing.allocator.dupe(u8, try rootId(messages));
     errdefer testing.allocator.free(agent);
     return .{ .agent = agent, .text = try testing.allocator.dupe(u8, text) };
 }
 
 /// Waits for the attach response, subscribes to and replays the root agent
-/// with ids outside the normal request sequence, and waits for `replay_end`.
+/// with ids outside the normal request sequence, and waits for `replay_ended`.
 fn subscribeRoot(core: protocol.Sink(Request, .blocking), messages: *Messages) !void {
     const id = try rootId(messages);
-    const ends = messages.count(.replay_end);
+    const ends = messages.count(.replay_ended);
     const sub: Request.Method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, id) } };
     try testing.expect(
         core.send(.{ .id = std.math.maxInt(protocol.RequestId) - 1, .method = sub }),
@@ -495,7 +495,7 @@ fn subscribeRoot(core: protocol.Sink(Request, .blocking), messages: *Messages) !
     try testing.expect(
         core.send(.{ .id = std.math.maxInt(protocol.RequestId), .method = rep }),
     );
-    try messages.waitFor(.replay_end, ends + 1);
+    try messages.waitFor(.replay_ended, ends + 1);
 }
 
 fn tailOf(text: []const u8) Tail {
@@ -778,7 +778,7 @@ const TestCore = struct {
         const core = self.child.?.sink();
         try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
         try subscribeRoot(core, &self.messages);
-        const method: Request.Method = .{ .send_prompt = try promptFor(&self.messages, prompt) };
+        const method: Request.Method = .{ .prompt_send = try promptFor(&self.messages, prompt) };
         try testing.expect(core.send(.{ .id = 1, .method = method }));
         try self.messages.waitForRunEnds(1);
     }
@@ -904,9 +904,9 @@ test "a second client finds a core by its session and gets its transcript throug
     defer client.deinit();
     try client.send(.{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, id) } });
     try client.send(.{ .replay = .{ .agent = try testing.allocator.dupe(u8, id) } });
-    try watcher.waitFor(.replay_end, 1);
+    try watcher.waitFor(.replay_ended, 1);
 
-    try testing.expect(core.send(.{ .id = 1, .method = .{ .send_prompt = try promptFor(&tc.messages, "ping") } }));
+    try testing.expect(core.send(.{ .id = 1, .method = .{ .prompt_send = try promptFor(&tc.messages, "ping") } }));
     try watcher.waitForRunEnds(1);
     try testing.expectEqualStrings("pong", try watcher.text(arena));
 }
@@ -933,8 +933,8 @@ test "a core spawned with a client runs for a UI on its socket after that client
 
     try client.send(.{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, id) } });
     try client.send(.{ .replay = .{ .agent = try testing.allocator.dupe(u8, id) } });
-    try watcher.waitFor(.replay_end, 1);
-    try client.send(.{ .send_prompt = .{
+    try watcher.waitFor(.replay_ended, 1);
+    try client.send(.{ .prompt_send = .{
         .agent = try testing.allocator.dupe(u8, id),
         .text = try testing.allocator.dupe(u8, "ping"),
     } });
@@ -990,8 +990,8 @@ test "Child.disconnect leaves a core running for another attached client" {
 
     try client.send(.{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, id) } });
     try client.send(.{ .replay = .{ .agent = try testing.allocator.dupe(u8, id) } });
-    try watcher.waitFor(.replay_end, 1);
-    try client.send(.{ .send_prompt = .{
+    try watcher.waitFor(.replay_ended, 1);
+    try client.send(.{ .prompt_send = .{
         .agent = try testing.allocator.dupe(u8, id),
         .text = try testing.allocator.dupe(u8, "ping"),
     } });
@@ -1251,7 +1251,7 @@ test "serve resumes automatically when journal ends with a restart record" {
     try testing.expect(child.sink().send(.{ .id = 1, .method = .{ .subscribe = .{ .agent = sub_id } } }));
     const rep_id = try testing.allocator.dupe(u8, root);
     try testing.expect(child.sink().send(.{ .id = 2, .method = .{ .replay = .{ .agent = rep_id } } }));
-    try messages.waitFor(.replay_end, 1);
+    try messages.waitFor(.replay_ended, 1);
 
     // Wait for the resumed turn's reply to be recorded in the journal (either before or after replay).
     const deadline = Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(5));
@@ -1442,7 +1442,7 @@ test "built jig starts without key, reports notice and refuses prompts" {
     );
     try testing.expect(
         core.send(
-            .{ .id = 1, .method = .{ .send_prompt = try promptFor(&messages, "ping") } },
+            .{ .id = 1, .method = .{ .prompt_send = try promptFor(&messages, "ping") } },
         ),
     );
     try messages.waitFor(.response, 4);
@@ -1580,7 +1580,7 @@ test "a core compresses its session file when it ends and a new core goes on wit
 
         try testing.expect(
             core.send(
-                .{ .id = 1, .method = .{ .send_prompt = try promptFor(&messages, "ping") } },
+                .{ .id = 1, .method = .{ .prompt_send = try promptFor(&messages, "ping") } },
             ),
         );
         try messages.waitForRunEnds(1);
@@ -1622,18 +1622,18 @@ test "the built jig restarts into a new core that goes on with the session and s
     try testing.expect(core.send(.{ .id = 4, .method = .{ .subscribe = .{ .agent = root } } }));
     const rep = try testing.allocator.dupe(u8, first.id);
     try testing.expect(core.send(.{ .id = 5, .method = .{ .replay = .{ .agent = rep } } }));
-    try tc.messages.waitFor(.replay_end, 2);
+    try tc.messages.waitFor(.replay_ended, 2);
     const after = tc.messages.events.items[before..];
     try testing.expectEqualStrings(first.id, after[0].response.outcome.result.attach.snapshot.session.id);
     try testing.expectEqualStrings("fake/fake", after[0].response.outcome.result.attach.snapshot.session.model);
     try testing.expectEqual(.response, std.meta.activeTag(after[1]));
     try testing.expectEqual(.response, std.meta.activeTag(after[2]));
-    try testing.expectEqual(.replay_start, std.meta.activeTag(after[3]));
+    try testing.expectEqual(.replay_started, std.meta.activeTag(after[3]));
     try testing.expectEqualStrings("ping", after[4].user_message.text);
-    try testing.expectEqual(.reply_start, std.meta.activeTag(after[5]));
+    try testing.expectEqual(.reply_started, std.meta.activeTag(after[5]));
     try testing.expectEqualStrings("pong", after[6].text_delta);
 
-    try testing.expect(core.send(.{ .id = 4, .method = .{ .send_prompt = try promptFor(&tc.messages, "ping") } }));
+    try testing.expect(core.send(.{ .id = 4, .method = .{ .prompt_send = try promptFor(&tc.messages, "ping") } }));
     try tc.messages.waitForRunEnds(2);
 }
 
@@ -1657,7 +1657,7 @@ test "built jig reports unusable provider while working with another" {
         "the provider hosted is not available: HOSTED_ACCOUNT is not set",
         tc.messages.events.items[2].notice.text(),
     );
-    try testing.expect(core.send(.{ .id = 1, .method = .{ .send_prompt = try promptFor(&tc.messages, "ping") } }));
+    try testing.expect(core.send(.{ .id = 1, .method = .{ .prompt_send = try promptFor(&tc.messages, "ping") } }));
     try tc.messages.waitForRunEnds(1);
     try testing.expectEqualStrings("pong", try tc.messages.text(tc.arena()));
 }
@@ -1723,7 +1723,7 @@ test "a core that restarts before the first prompt keeps the model that it start
         }
         try testing.expect(
             core.send(
-                .{ .id = 3, .method = .{ .send_prompt = try promptFor(&messages, "ping") } },
+                .{ .id = 3, .method = .{ .prompt_send = try promptFor(&messages, "ping") } },
             ),
         );
         try messages.waitForRunEnds(1);
@@ -1766,7 +1766,7 @@ test "built jig runs init.lua defaults, notices and hooks" {
     try testing.expectEqualStrings("loaded", tc.messages.events.items[3].notice.text());
     try testing.expectEqual(.info, tc.messages.events.items[3].notice.kind);
 
-    try testing.expect(core.send(.{ .id = 1, .method = .{ .send_prompt = try promptFor(&tc.messages, "tools") } }));
+    try testing.expect(core.send(.{ .id = 1, .method = .{ .prompt_send = try promptFor(&tc.messages, "tools") } }));
     try tc.messages.waitForRunEnds(1);
     tc.messages.collect();
     // The hook blocks every call, so the script of the fake model writes no file here.
@@ -1951,7 +1951,7 @@ test "built jig reloads in place without disrupting a running background job" {
     const core = tc.child.?.sink();
 
     try tc.attachAndRun("agent");
-    try tc.messages.waitFor(.job_start, 1);
+    try tc.messages.waitFor(.job_started, 1);
 
     try tc.writeInit("jig.vars.set('tag', 'after')\n");
     try testing.expect(core.send(.{ .id = 9, .method = .{ .restart = .{} } }));
@@ -1967,7 +1967,7 @@ test "built jig reloads in place without disrupting a running background job" {
             );
             saw_reloaded = true;
         },
-        .job_end => saw_job_end = true,
+        .job_ended => saw_job_end = true,
         else => {},
     };
     try testing.expect(saw_reloaded);
@@ -2204,7 +2204,7 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
     try subscribeRoot(core, &messages);
     try testing.expect(
         core.send(
-            .{ .id = 1, .method = .{ .send_prompt = try promptFor(&messages, script) } },
+            .{ .id = 1, .method = .{ .prompt_send = try promptFor(&messages, script) } },
         ),
     );
     try messages.waitForRunEnds(1);

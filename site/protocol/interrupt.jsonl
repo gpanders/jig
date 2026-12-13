@@ -1,7 +1,7 @@
 {"method":"attach","params":{"version":1,"name":"tui"}}
 {"method":"subscribe","params":{"agent":"SESSION"}}
-{"method":"send_prompt","params":{"agent":"SESSION","text":"sleep"}}
-{"until":"tool_start"}
-{"method":"send_prompt","params":{"agent":"SESSION","text":"ping"}}
+{"method":"prompt_send","params":{"agent":"SESSION","text":"sleep"}}
+{"until":"tool_started"}
+{"method":"prompt_send","params":{"agent":"SESSION","text":"ping"}}
 {"method":"interrupt","params":"SESSION"}
 {"idle":"SESSION"}

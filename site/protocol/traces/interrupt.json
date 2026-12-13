@@ -51,6 +51,7 @@
       }
      ],
      "jobs": [],
+     "surfaces": [],
      "usage": null
     }
    }
@@ -77,7 +78,7 @@
   "from": "ui",
   "line": {
    "id": 3,
-   "method": "send_prompt",
+   "method": "prompt_send",
    "params": {
     "agent": "20260101T120000-5e55a1d0",
     "text": "sleep"
@@ -155,7 +156,7 @@
  {
   "from": "core",
   "line": {
-   "method": "agent_update",
+   "method": "agent_updated",
    "params": {
     "id": "20260101T120000-5e55a1d0",
     "parent": "",
@@ -180,7 +181,7 @@
  {
   "from": "core",
   "line": {
-   "method": "prompt_start",
+   "method": "prompt_started",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
     "id": 0,
@@ -212,17 +213,17 @@
  {
   "from": "core",
   "line": {
-   "method": "reply_start",
+   "method": "reply_started",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "time": 1767268800008
+    "time": 1767268800009
    }
   }
  },
  {
   "from": "core",
   "line": {
-   "method": "agent_update",
+   "method": "agent_updated",
    "params": {
     "id": "20260101T120000-5e55a1d0",
     "parent": "",
@@ -268,18 +269,19 @@
        "text/plain": "sleep 60"
       }
      }
-    ]
+    ],
+    "streaming": false
    }
   }
  },
  {
   "from": "core",
   "line": {
-   "method": "tool_start",
+   "method": "tool_started",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
     "call_id": "call-sleep",
-    "started_ms": 1767268800011,
+    "started_ms": 1767268800012,
     "actions": [
      {
       "name": "tool.stop",
@@ -301,7 +303,7 @@
   "from": "ui",
   "line": {
    "id": 4,
-   "method": "send_prompt",
+   "method": "prompt_send",
    "params": {
     "agent": "20260101T120000-5e55a1d0",
     "text": "ping"
@@ -412,7 +414,7 @@
     "call_id": "call-sleep",
     "is_error": true,
     "summary": {
-     "text": "aborted after 0.00s",
+     "text": "aborted after 0.01s",
      "runs": [
       {
        "start": 0,
@@ -424,7 +426,7 @@
      ]
     },
     "body": [],
-    "time": 1767268800017,
+    "time": 1767268800025,
     "elapsed_ms": null
    }
   }
@@ -435,10 +437,13 @@
    "method": "notice",
    "params": {
     "kind": "warning",
-    "text": "interrupted",
+    "content": {
+     "text/plain": "interrupted"
+    },
     "agents": [
      "20260101T120000-5e55a1d0"
-    ]
+    ],
+    "alert": null
    }
   }
  },
@@ -472,7 +477,7 @@
  {
   "from": "core",
   "line": {
-   "method": "agent_update",
+   "method": "agent_updated",
    "params": {
     "id": "20260101T120000-5e55a1d0",
     "parent": "",
@@ -485,13 +490,13 @@
     "started_ms": null,
     "ended": {
      "reason": "interrupted",
-     "time": 1767268800022,
+     "time": 1767268800030,
      "error": null
     },
     "activity": null,
     "retry": null,
     "calls": 1,
-    "active_ms": 1767268800022
+    "active_ms": 1767268800030
    }
   }
  }

@@ -1355,7 +1355,7 @@ pub const Tui = struct {
                         self.outcome = .restart;
                         return false;
                     },
-                    .prompt_start => |started| for (feed.queued.items, 0..) |queued, index| {
+                    .prompt_started => |started| for (feed.queued.items, 0..) |queued, index| {
                         if (queued.id != started.id) continue;
                         _ = feed.queued.orderedRemove(index);
                         feed.transcript.release();
@@ -1393,7 +1393,7 @@ pub const Tui = struct {
                         self.outcome = .restart;
                         return false;
                     },
-                    .run_action => |action| {
+                    .action_run => |action| {
                         defer self.gpa.free(action.name);
                         defer self.gpa.free(action.args.text);
                         const known = std.meta.stringToEnum(UiAction, action.name) != null;
@@ -1419,7 +1419,7 @@ pub const Tui = struct {
                             .@"suspend", .passed, .handled => {},
                         }
                     },
-                    .replay_start => |rs| {
+                    .replay_started => |rs| {
                         if (rs.prepend) {
                             self.beginPrepend(feed);
                         } else {
@@ -1431,7 +1431,7 @@ pub const Tui = struct {
                         }
                         feed.replaying = true;
                     },
-                    .replay_end => |re| {
+                    .replay_ended => |re| {
                         feed.replaying = false;
                         feed.replay_cursor = re.cursor;
                         feed.loading_replay_id = null;
@@ -1470,7 +1470,7 @@ pub const Tui = struct {
                         defer self.gpa.free(json.text);
                         try self.useVars(json.text);
                     },
-                    .dialog_open => |dialog| {
+                    .dialog_opened => |dialog| {
                         const had_pending = self.keymap.pending_keys_len > 0;
                         self.cancelPendingKeys();
                         const id = dialog.id;
@@ -1479,13 +1479,13 @@ pub const Tui = struct {
                         try self.dialogs.setLabel(.core, id, label);
                         if (had_pending) try self.showChrome();
                     },
-                    .dialog_close => |id| self.dialogs.close(.core, id),
-                    .surface_update => |surf| try self.onSurfaceUpdate(surf),
-                    .surface_remove => |rem| try self.onSurfaceRemove(rem),
-                    .agent_start, .agent_update => |snapshot| try self.useAgent(snapshot),
-                    .job_start => |job| try self.onJobStart(job),
-                    .job_end => |ended| self.onJobEnd(ended),
-                    .job_remove => |id| self.onJobRemove(id),
+                    .dialog_closed => |id| self.dialogs.close(.core, id),
+                    .surface_updated => |surf| try self.onSurfaceUpdate(surf),
+                    .surface_removed => |rem| try self.onSurfaceRemove(rem),
+                    .agent_started, .agent_updated => |snapshot| try self.useAgent(snapshot),
+                    .job_started => |job| try self.onJobStart(job),
+                    .job_ended => |ended| self.onJobEnd(ended),
+                    .job_removed => |id| self.onJobRemove(id),
                     .actions => {
                         if (feed.available) |old| old.deinit(self.gpa);
                         feed.available = update;
@@ -1541,12 +1541,12 @@ pub const Tui = struct {
                         feed.transcript.apply(update);
                         if (updated_job and !feed.replaying) try self.showChrome();
                     },
-                    .reply_start => feed.transcript.apply(update),
+                    .reply_started => feed.transcript.apply(update),
                     .reply,
                     .text_delta,
                     .thinking_delta,
-                    .stream_discard,
-                    .tool_start,
+                    .stream_discarded,
+                    .tool_started,
                     .tool_output,
                     .tool_result,
                     .event,
@@ -1556,44 +1556,44 @@ pub const Tui = struct {
                         self.screen.last = null;
                         self.dropFrames(feed);
                         feed.transcript.apply(update);
-                        if (!feed.replaying and tag != .stream_discard and tag != .tool_start) {
+                        if (!feed.replaying and tag != .stream_discarded and tag != .tool_started) {
                             self.noteOutput(feed);
                         }
                     },
                 }
                 switch (tag) {
                     .tool_call,
-                    .tool_start,
+                    .tool_started,
                     .tool_result,
-                    .stream_discard,
-                    .replay_end,
+                    .stream_discarded,
+                    .replay_ended,
                     => if (!feed.replaying) try self.animate(),
-                    .agent_update => try self.animate(),
-                    .job_start,
-                    .job_end,
-                    .job_remove,
+                    .agent_updated => try self.animate(),
+                    .job_started,
+                    .job_ended,
+                    .job_removed,
                     => if (!self.pane.feed.replaying) try self.animate(),
                     else => {},
                 }
                 switch (tag) {
                     .usage,
-                    .tool_start,
+                    .tool_started,
                     .tool_result,
                     .queued_prompt,
                     .prompts_returned,
-                    .prompt_start,
+                    .prompt_started,
                     .actions,
-                    .replay_end,
+                    .replay_ended,
                     => if (!feed.replaying) try self.showChrome(),
                     .response,
                     .session,
                     .selection,
                     .models,
                     .vars,
-                    .agent_update,
-                    .job_start,
-                    .job_end,
-                    .job_remove,
+                    .agent_updated,
+                    .job_started,
+                    .job_ended,
+                    .job_removed,
                     .resync,
                     => if (!self.pane.feed.replaying) try self.showChrome(),
                     else => {},
@@ -1699,7 +1699,7 @@ pub const Tui = struct {
                     try self.useSnapshot(&rest);
                     for (self.workspace.feeds.items) |feed| if (feed.surface == null) try self.subscribe(feed);
                 },
-                .send_prompt => sent.prompt.?.deinit(self.gpa),
+                .prompt_send => sent.prompt.?.deinit(self.gpa),
                 .sandbox_run => |checked| checked.deinit(self.gpa),
                 .status => |reported| {
                     defer reported.deinit(self.gpa);
@@ -1729,20 +1729,17 @@ pub const Tui = struct {
                         },
                     }
                 },
-                .run_action => |json| if (json.text.len > 0) self.gpa.free(json.text),
+                .action_run => |json| if (json.text.len > 0) self.gpa.free(json.text),
                 .detach,
                 .subscribe,
-                .send_event,
+                .event_send,
                 .unsubscribe,
                 .replay,
                 .interrupt,
-                .set_model,
-                .set_thinking,
-                .set_title,
-                .stop_job,
+                .agent_update,
+                .job_stop,
                 .dialog_reply,
                 .action_reply,
-                .change_dir,
                 .stop,
                 => {},
             },
@@ -2420,7 +2417,7 @@ pub const Tui = struct {
             errdefer owned.deinit(self.gpa, kept_images);
             const copy = try self.gpa.dupe(u8, prompt);
             if (self.request(
-                .{ .send_prompt = .{
+                .{ .prompt_send = .{
                     .agent = agent,
                     .text = copy,
                     .images = attached,
@@ -3338,7 +3335,7 @@ pub const Tui = struct {
         };
     }
 
-    fn onJobEnd(self: *Tui, ended: @FieldType(protocol.Message, "job_end")) void {
+    fn onJobEnd(self: *Tui, ended: @FieldType(protocol.Message, "job_ended")) void {
         defer self.gpa.free(ended.id);
         self.jobs.lockPointers();
         defer self.jobs.unlockPointers();
@@ -3873,7 +3870,7 @@ pub const Tui = struct {
             try self.notify("Job already ended");
             return;
         }
-        try self.tryRequest(.{ .stop_job = .{ .id = try self.gpa.dupe(u8, job.id) } });
+        try self.tryRequest(.{ .job_stop = .{ .id = try self.gpa.dupe(u8, job.id) } });
     }
 
     fn cancelPendingKeys(self: *Tui) void {
@@ -4164,7 +4161,7 @@ pub const Tui = struct {
                     self.gpa.free(title);
                     return err;
                 };
-                if (!self.request(.{ .set_title = .{ .agent = agent, .title = title } }, null)) {
+                if (!self.request(.{ .agent_update = .{ .agent = agent, .title = title } }, null)) {
                     self.gpa.free(agent);
                     self.gpa.free(title);
                     try self.notify(busy);
@@ -4963,7 +4960,7 @@ pub const Tui = struct {
             const owned_call = try self.gpa.dupe(u8, call_id);
             errdefer self.gpa.free(owned_call);
             const owned_args = try self.gpa.dupe(u8, args_json);
-            if (self.request(.{ .run_action = .{
+            if (self.request(.{ .action_run = .{
                 .agent = agent,
                 .name = owned_name,
                 .call_id = owned_call,
@@ -5505,7 +5502,7 @@ pub const Tui = struct {
             self.gpa.free(agent);
             return err;
         };
-        if (self.canRequest() and self.request(.{ .set_model = .{ .agent = agent, .model = model } }, null)) return;
+        if (self.canRequest() and self.request(.{ .agent_update = .{ .agent = agent, .model = model } }, null)) return;
         self.gpa.free(agent);
         self.gpa.free(model);
         try self.notify(busy);
@@ -5515,7 +5512,7 @@ pub const Tui = struct {
     fn setThinking(self: *Tui, level: protocol.Level) !void {
         if (self.session == null) return;
         const agent = try self.gpa.dupe(u8, self.agentOf(self.pane.feed));
-        if (self.canRequest() and self.request(.{ .set_thinking = .{ .agent = agent, .level = level } }, null)) return;
+        if (self.canRequest() and self.request(.{ .agent_update = .{ .agent = agent, .level = level } }, null)) return;
         self.gpa.free(agent);
         try self.notify(busy);
     }
@@ -6649,7 +6646,7 @@ const Harness = struct {
         });
     }
 
-    /// Applies an `agent_update` with the agent's current metadata and
+    /// Applies an `agent_updated` with the agent's current metadata and
     /// the run state `state`.
     fn updateAgent(self: *Harness, id: []const u8, state: protocol.AgentState) !void {
         var agent: protocol.Agent = .{ .id = id, .parent = "", .call = "", .name = "default", .title = "", .cwd = "" };
@@ -6658,7 +6655,7 @@ const Harness = struct {
             if (std.mem.eql(u8, known.id, id)) agent = known;
         }
         const snapshot = try owned.dupe(testing.allocator, protocol.AgentSnapshot{ .agent = agent, .state = state });
-        try self.apply(.{ .agent_update = snapshot });
+        try self.apply(.{ .agent_updated = snapshot });
     }
 
     fn allow(self: *Harness, names: []const []const u8) !void {
@@ -6671,7 +6668,7 @@ const Harness = struct {
     fn ran(self: *Harness, arena: std.mem.Allocator) ![]const []const u8 {
         var names: std.ArrayList([]const u8) = .empty;
         for (self.sent.requests.items) |request| switch (request.method) {
-            .run_action => |action| try names.append(arena, action.name),
+            .action_run => |action| try names.append(arena, action.name),
             else => {},
         };
         return names.items;
@@ -6745,8 +6742,8 @@ const Harness = struct {
         self.answered += 1;
         const outcome: protocol.Response.Outcome = switch (reply) {
             .ok => .{
-                .result = if (sent.method == .run_action)
-                    .{ .run_action = .{} }
+                .result = if (sent.method == .action_run)
+                    .{ .action_run = .{} }
                 else
                     .done(sent.method),
             },
@@ -6762,10 +6759,10 @@ const Harness = struct {
 
     /// Checks the prompts submitted so far.
     fn expectSubmitted(self: *Harness, prompts: []const []const u8) !void {
-        try testing.expectEqual(prompts.len, self.sent.count(.send_prompt));
+        try testing.expectEqual(prompts.len, self.sent.count(.prompt_send));
         var index: usize = 0;
         for (self.sent.requests.items) |request| switch (request.method) {
-            .send_prompt => |submit| {
+            .prompt_send => |submit| {
                 try testing.expectEqualStrings(prompts[index], submit.text);
                 index += 1;
             },
@@ -6835,7 +6832,7 @@ test "esc interrupts active run and otherwise goes to editor" {
     defer harness.deinit();
 
     try harness.key(vaxis.Key.escape);
-    try testing.expectEqual(@as(usize, 0), harness.sent.count(.run_action));
+    try testing.expectEqual(@as(usize, 0), harness.sent.count(.action_run));
     try harness.allow(&.{"interrupt"});
     try harness.key(vaxis.Key.escape);
     try testing.expectEqualDeep(@as([]const []const u8, &.{"interrupt"}), try harness.ran(arena_state.allocator()));
@@ -6855,7 +6852,7 @@ test "esc clears a selection before it interrupts" {
 
     try harness.key(vaxis.Key.escape);
     try testing.expect(harness.tui.pane.view.selection == null);
-    try testing.expectEqual(@as(usize, 0), harness.sent.count(.run_action));
+    try testing.expectEqual(@as(usize, 0), harness.sent.count(.action_run));
     try harness.key(vaxis.Key.escape);
     try testing.expectEqualDeep(@as([]const []const u8, &.{"interrupt"}), try harness.ran(arena_state.allocator()));
 }
@@ -6873,7 +6870,7 @@ test "enter submits, modified enter inserts newline and page/ctrl+o reach view" 
     try testing.expectEqualStrings("a\n\nb", tui.pane.editor.slice());
     try harness.key(vaxis.Key.enter);
     try harness.expectSubmitted(&.{"a\n\nb"});
-    try testing.expect(!lastMethod(&harness).send_prompt.interrupt);
+    try testing.expect(!lastMethod(&harness).prompt_send.interrupt);
 }
 
 test "subscriptions beyond the core's inbox wait for a free slot" {
@@ -6973,7 +6970,7 @@ fn startAgentCall(harness: *Harness, activity: []const u8, calls: u32) !void {
         .name = try dupe("agent"),
         .summary = try .init(gpa, &.{.{ .text = "look" }}),
     } });
-    try harness.apply(.{ .agent_start = .{
+    try harness.apply(.{ .agent_started = .{
         .agent = .{
             .id = try dupe("s/1"),
             .parent = try dupe("s"),
@@ -7026,7 +7023,7 @@ test "an agent call row shows its agent's state, activity and calls as they chan
     try tui.draw(screen.win);
     try testing.expect(try screenHas(&screen, arena, "Reading src \u{b7} 1 call"));
 
-    try harness.apply(.{ .agent_update = .{
+    try harness.apply(.{ .agent_updated = .{
         .agent = .{
             .id = try dupe("s/1"),
             .parent = try dupe("s"),
@@ -7079,10 +7076,10 @@ test "a prompt from a child agent's pane is submitted to that agent" {
     try tui.pane.editor.insert("hi");
     try harness.key(vaxis.Key.enter);
     try harness.expectSubmitted(&.{"hi"});
-    try testing.expectEqualStrings("s/1", lastMethod(&harness).send_prompt.agent);
+    try testing.expectEqualStrings("s/1", lastMethod(&harness).prompt_send.agent);
 }
 
-test "prompt_start moves the queued prompt with its id into the transcript" {
+test "prompt_started moves the queued prompt with its id into the transcript" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
@@ -7090,7 +7087,7 @@ test "prompt_start moves the queued prompt with its id into the transcript" {
 
     try harness.apply(.{ .queued_prompt = .{ .id = 1, .text = try dupe("first") } });
     try harness.apply(.{ .queued_prompt = .{ .id = 2, .text = try dupe("second") } });
-    try harness.apply(.{ .prompt_start = .{ .id = 2, .time = 0 } });
+    try harness.apply(.{ .prompt_started = .{ .id = 2, .time = 0 } });
 
     try testing.expectEqual(1, tui.pane.feed.queued.items.len);
     try testing.expectEqualStrings("first", tui.pane.feed.queued.items[0].text);
@@ -7107,7 +7104,7 @@ test "the prompts in the transcript and the queue keep their images" {
     try harness.apply(.{ .user_message = .{ .text = try dupe("old"), .images = try dupeImages(), .time = 0 } });
     try harness.apply(.{ .queued_prompt = .{ .id = 1, .text = try dupe("new"), .images = try dupeImages() } });
     try testing.expectEqual(1, tui.pane.feed.queued.items[0].images.len);
-    try harness.apply(.{ .prompt_start = .{ .id = 1, .time = 0 } });
+    try harness.apply(.{ .prompt_started = .{ .id = 1, .time = 0 } });
     const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqual(@as(usize, 1), items[items.len - 1].user.image_count);
     try testing.expectEqual(@as(usize, 0), items[items.len - 1].user.prompt.images.len);
@@ -7132,7 +7129,7 @@ test "a pasted image path becomes a marker and its image goes with the prompt" {
 
     try harness.key(vaxis.Key.enter);
     try harness.expectSubmitted(&.{"see [image #1 png 1 KB]"});
-    const sent = lastMethod(&harness).send_prompt;
+    const sent = lastMethod(&harness).prompt_send;
     try testing.expectEqual(1, sent.images.len);
     try testing.expectEqualStrings("image/png", sent.images[0].media_type);
     try testing.expectEqualStrings("iVBORw0KGgo=", sent.images[0].data);
@@ -7167,7 +7164,7 @@ test "alt+enter submits with interrupt when editor has text, and triggers send_n
     try tui.pane.editor.insert("urgent");
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter, .mods = .{ .alt = true } } }));
     try harness.expectSubmitted(&.{"urgent"});
-    try testing.expect(lastMethod(&harness).send_prompt.interrupt);
+    try testing.expect(lastMethod(&harness).prompt_send.interrupt);
 
     // Empty editor falls through to the queued `send_now` action when available.
     try harness.allow(&.{"send_now"});
@@ -7204,11 +7201,11 @@ test "core bindings replace prior ones and the newest that can run sends its act
     try testing.expect(try tui.handle(ctrl('g')));
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.f5 } }));
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "mine.go", "mine.go" }), try harness.ran(arena));
-    try testing.expectEqualStrings("{\"n\":1}", lastMethod(&harness).run_action.args.text);
+    try testing.expectEqualStrings("{\"n\":1}", lastMethod(&harness).action_run.args.text);
 }
 
 fn dialogOpen(dialog: dialogs_ui.Dialog) !protocol.Message {
-    return .{ .dialog_open = try dialog.dupe(testing.allocator) };
+    return .{ .dialog_opened = try dialog.dupe(testing.allocator) };
 }
 
 /// A question that the user answers with text.
@@ -7333,7 +7330,7 @@ test "open modal dialogs block global bindings except allowlisted TUI actions" {
 
     // Global Lua binding and restart are blocked while the dialog is open.
     try testing.expect(try tui.handle(ctrl('g')));
-    try testing.expectEqual(0, harness.sent.count(.run_action));
+    try testing.expectEqual(0, harness.sent.count(.action_run));
     try testing.expect(try tui.handle(restart_key));
     try testing.expectEqual(0, harness.sent.count(.restart));
 
@@ -7360,7 +7357,7 @@ test "a paste routes to the open dialog and keeps only the first line" {
     try readTerminal(tui, &.{"\x1b[200~one\rtwo\x1b[201~"});
     try testing.expectEqualStrings("one", tui.dialogs.open.items[0].asked[0].texts[0].slice());
     try testing.expectEqualStrings("draft", tui.pane.editor.slice());
-    try harness.apply(.{ .dialog_close = 5 });
+    try harness.apply(.{ .dialog_closed = 5 });
 
     try harness.apply(try dialogOpen(.{
         .id = 6,
@@ -7370,7 +7367,7 @@ test "a paste routes to the open dialog and keeps only the first line" {
     const list = tui.dialogs.open.items[0].asked[0];
     try testing.expectEqual(@as(u32, 1), list.selected);
     try testing.expectEqualStrings("", list.filter.slice());
-    try harness.apply(.{ .dialog_close = 6 });
+    try harness.apply(.{ .dialog_closed = 6 });
     try testing.expect(tui.dialogs.isEmpty());
 }
 
@@ -7392,7 +7389,7 @@ test "ctrl+l opens the model picker, which sets the model it picks" {
     try testing.expectEqual(@as(u32, 0), tui.dialogs.open.items[0].asked[0].selected);
     try harness.key(vaxis.Key.down);
     try harness.key(vaxis.Key.enter);
-    try testing.expectEqualStrings("fake/b", lastMethod(&harness).set_model.model);
+    try testing.expectEqualStrings("fake/b", lastMethod(&harness).agent_update.model.?);
     try harness.respond(.ok);
     try testing.expect(tui.dialogs.isEmpty());
 
@@ -7408,7 +7405,7 @@ test "ctrl+l opens the model picker, which sets the model it picks" {
     // A core dialog on top of the picker closes by its id.
     try testing.expect(try tui.handle(ctrl('l')));
     try harness.apply(try dialogOpen(.{ .id = 9, .questions = textQuestion("") }));
-    try harness.apply(.{ .dialog_close = 9 });
+    try harness.apply(.{ .dialog_closed = 9 });
     try testing.expectEqual(dialog_view.Source.model_picker, tui.dialogs.focused().?.source);
     try harness.key(vaxis.Key.escape);
     try testing.expect(tui.dialogs.isEmpty());
@@ -7446,7 +7443,7 @@ test "Switch agent lists agents and switches the focused pane's feed" {
         try testing.expect(!std.mem.eql(u8, item.label, "Switch agent"));
     }
     try harness.key(vaxis.Key.escape);
-    try harness.apply(.{ .agent_start = .{
+    try harness.apply(.{ .agent_started = .{
         .agent = .{
             .id = try dupe("s"),
             .call = try dupe(""),
@@ -7457,7 +7454,7 @@ test "Switch agent lists agents and switches the focused pane's feed" {
         },
         .state = .{ .active_ms = 1_000 },
     } });
-    try harness.apply(.{ .agent_start = .{
+    try harness.apply(.{ .agent_started = .{
         .agent = .{
             .id = try dupe("s/1"),
             .call = try dupe("x"),
@@ -7468,7 +7465,7 @@ test "Switch agent lists agents and switches the focused pane's feed" {
         },
         .state = .{ .active_ms = 5_000 },
     } });
-    try harness.apply(.{ .agent_start = .{
+    try harness.apply(.{ .agent_started = .{
         .agent = .{
             .id = try dupe("s/2"),
             .call = try dupe("s/1/y"),
@@ -7604,12 +7601,12 @@ test "a pane's bar shows whether an idle agent has running jobs, and muted idle 
 
     try tui.openPane("s/1", .vertical);
     const one = tui.pane;
-    try harness.apply(.{ .job_start = try makeAgentJob(testing.allocator, "s/1", "s/7", "c1", "bash", "work", 10) });
+    try harness.apply(.{ .job_started = try makeAgentJob(testing.allocator, "s/1", "s/7", "c1", "bash", "work", 10) });
     const waiting = one.bar[1][one.bar[1].len - 1];
     try testing.expectEqualStrings("idle with jobs running", waiting.text);
     try testing.expectEqual(content.Role.normal, waiting.style.role);
 
-    try harness.apply(.{ .job_end = .{ .id = try dupe("s/7"), .status = .completed, .ended_ms = 20 } });
+    try harness.apply(.{ .job_ended = .{ .id = try dupe("s/7"), .status = .completed, .ended_ms = 20 } });
     const idle = one.bar[1][one.bar[1].len - 1];
     try testing.expectEqualStrings("idle", idle.text);
     try testing.expectEqual(content.Role.muted, idle.style.role);
@@ -7623,7 +7620,7 @@ fn splitHarness(io: std.Io, harness: *Harness) !void {
     harness.tui.height = 24;
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
     for ([_][]const u8{ "s/1", "s/2" }, [_][]const u8{ "one", "two" }) |id, title| {
-        try harness.apply(.{ .agent_start = .{
+        try harness.apply(.{ .agent_started = .{
             .agent = .{
                 .id = try dupe(id),
                 .call = try dupe(""),
@@ -8027,7 +8024,7 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     try testing.expect(saw_bg);
     try typeFilter(tui, "changed files");
     try harness.key(vaxis.Key.enter);
-    const custom_req = lastMethod(&harness).run_action;
+    const custom_req = lastMethod(&harness).action_run;
     try testing.expectEqualStrings("git.status", custom_req.name);
     try testing.expectEqualStrings("", custom_req.args.text);
     try harness.respond(.ok);
@@ -8035,7 +8032,7 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     try testing.expect(try tui.handle(palette_key));
     try typeFilter(tui, "bash sleep");
     try harness.key(vaxis.Key.enter);
-    try testing.expectEqualStrings("c1", lastMethod(&harness).run_action.call_id);
+    try testing.expectEqualStrings("c1", lastMethod(&harness).action_run.call_id);
     try harness.respond(.ok);
 
     // Compact with empty instructions sends compact with empty args.
@@ -8044,7 +8041,7 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     try harness.key(vaxis.Key.enter);
     try testing.expectEqual(dialog_view.Source.compact_input, tui.dialogs.focused().?.source);
     try harness.key(vaxis.Key.enter);
-    const compact_empty = lastMethod(&harness).run_action;
+    const compact_empty = lastMethod(&harness).action_run;
     try testing.expectEqualStrings("compact", compact_empty.name);
     try testing.expectEqualStrings("", compact_empty.args.text);
     try harness.respond(.ok);
@@ -8055,7 +8052,7 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     try harness.key(vaxis.Key.enter);
     try typeFilter(tui, "keep tests");
     try harness.key(vaxis.Key.enter);
-    const compact_custom = lastMethod(&harness).run_action;
+    const compact_custom = lastMethod(&harness).action_run;
     try testing.expectEqualStrings("compact", compact_custom.name);
     try testing.expectEqualStrings("{\"instructions\":\"keep tests\"}", compact_custom.args.text);
     try harness.respond(.ok);
@@ -8068,7 +8065,7 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     try testing.expectEqual(@as(u32, 1), tui.dialogs.top().?.asked[0].selected);
     try harness.key(vaxis.Key.down);
     try harness.key(vaxis.Key.enter);
-    try testing.expectEqual(protocol.Level.high, lastMethod(&harness).set_thinking.level);
+    try testing.expectEqual(protocol.Level.high, lastMethod(&harness).agent_update.level.?);
     try harness.respond(.ok);
 
     // New session returns the new_session outcome so the launcher spawns a fresh core.
@@ -8086,7 +8083,7 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     try testing.expect(try tui.handle(palette_key));
     try typeFilter(tui, "stop");
     try harness.key(vaxis.Key.enter);
-    try testing.expectEqualStrings("stop", lastMethod(&harness).run_action.name);
+    try testing.expectEqualStrings("stop", lastMethod(&harness).action_run.name);
 }
 
 test "resume session picker shows live status, rejects older-core locks, and switches cores" {
@@ -8476,7 +8473,7 @@ test "the footer shows the focused pane's agent with its model, cwd and usage" {
     const tui = harness.tui;
     try harness.setOptions("{\"footer\":[[\"$title\",\"$model\",\"$thinking\",\"$cwd\",\"(↑$usage.input)\"]]}");
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
-    try harness.apply(.{ .agent_start = .{
+    try harness.apply(.{ .agent_started = .{
         .agent = .{
             .id = try dupe("s"),
             .call = try dupe(""),
@@ -8488,7 +8485,7 @@ test "the footer shows the focused pane's agent with its model, cwd and usage" {
             .level = .high,
         },
     } });
-    try harness.apply(.{ .agent_start = .{
+    try harness.apply(.{ .agent_started = .{
         .agent = .{
             .id = try dupe("s/1"),
             .call = try dupe("c"),
@@ -8549,7 +8546,7 @@ test "action hints show inline on running tools, queued prompts, and background 
     const tool_actions = try testing.allocator.alloc(protocol.Action, 2);
     tool_actions[0] = .{ .name = try dupe("tool.stop"), .label = try dupe("Stop") };
     tool_actions[1] = .{ .name = try dupe("tool.background"), .label = try dupe("Run in background") };
-    try harness.apply(.{ .tool_start = .{
+    try harness.apply(.{ .tool_started = .{
         .call_id = try dupe("c1"),
         .started_ms = 1000,
         .actions = tool_actions,
@@ -8571,7 +8568,7 @@ test "action hints show inline on running tools, queued prompts, and background 
     } });
     const second_actions = try testing.allocator.alloc(protocol.Action, 1);
     second_actions[0] = .{ .name = try dupe("tool.stop"), .label = try dupe("Stop") };
-    try harness.apply(.{ .tool_start = .{
+    try harness.apply(.{ .tool_started = .{
         .call_id = try dupe("c2"),
         .started_ms = 1100,
         .actions = second_actions,
@@ -8611,7 +8608,7 @@ test "action hints show inline on running tools, queued prompts, and background 
     } });
     try testing.expectEqual(@as(usize, 0), harness.tui.pane.feed.transcript.items.items[0].tool.action_hints.len);
 
-    try harness.apply(.{ .job_start = .{
+    try harness.apply(.{ .job_started = .{
         .id = try dupe("s/1"),
         .agent = try dupe(harness.tui.agentOf(harness.tui.pane.feed)),
         .call = try dupe("c1"),
@@ -8707,13 +8704,13 @@ test "spinners redraw at the fastest active interval and stop when none show" {
     try testing.expectEqual(@as(?u16, null), animation.interval_ms);
 
     try harness.endRun();
-    try harness.apply(.{ .job_start = try makeJob(gpa, "s1/1", "call", "bash", "ls", 0) });
+    try harness.apply(.{ .job_started = try makeJob(gpa, "s1/1", "call", "bash", "ls", 0) });
     harness.tui.pane.view.job_rows = &.{};
     try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
     try harness.setOptions("{\"marks\":{\"background\":[\"a\\nb\",{\"spinner\":0.25}]}}");
     harness.tui.pane.view.job_rows = &.{};
     try testing.expectEqual(@as(?u16, 250), harness.tui.spinInterval());
-    try harness.apply(.{ .job_end = .{ .id = try dupe("s1/1"), .status = .completed, .ended_ms = 100 } });
+    try harness.apply(.{ .job_ended = .{ .id = try dupe("s1/1"), .status = .completed, .ended_ms = 100 } });
     harness.tui.pane.view.job_rows = &.{};
     try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
 }
@@ -8784,7 +8781,7 @@ test "spinInterval stays null while the only running call is hidden behind the s
     try testing.expect(harness.tui.screen.animation.interval_ms != null);
 }
 
-test "a running call from replay stays visible immediately after replay_end" {
+test "a running call from replay stays visible immediately after replay_ended" {
     var sim: helpers.Sim = undefined;
     try sim.init(.{});
     defer sim.deinit();
@@ -8796,13 +8793,13 @@ test "a running call from replay stays visible immediately after replay_end" {
     try harness.tui.timers.start(&harness.tui.loop.queue);
     const gpa = testing.allocator;
 
-    try harness.apply(.{ .replay_start = .{} });
+    try harness.apply(.{ .replay_started = .{} });
     try harness.apply(.{ .tool_call = .{
         .id = try dupe("replayed"),
         .name = try dupe("bash"),
         .summary = try .init(gpa, &.{.{ .text = "sleep 5" }}),
     } });
-    try harness.apply(.{ .replay_end = .{} });
+    try harness.apply(.{ .replay_ended = .{} });
 
     const tool = harness.tui.pane.feed.transcript.items.items[0].tool;
     try testing.expectEqual(transcripts.ToolResult.Held.none, tool.held);
@@ -8902,7 +8899,7 @@ test "a call that runs in a pane without the focus turns the spinner" {
         .name = try dupe("bash"),
         .summary = try .init(gpa, &.{.{ .text = "sleep 1" }}),
     } });
-    try harness.applyFor("s/1", .{ .tool_start = .{ .call_id = try dupe("c1"), .started_ms = 0, .actions = &.{} } });
+    try harness.applyFor("s/1", .{ .tool_started = .{ .call_id = try dupe("c1"), .started_ms = 0, .actions = &.{} } });
     try harness.showTools();
     try testing.expect(tui.spinInterval() != null);
 }
@@ -8925,32 +8922,30 @@ test "ctrl+t and ctrl+p cycle reasoning level and model with wraparound" {
     };
 
     try testing.expect(try tui.handle(ctrl('t')));
-    try testing.expectEqual(protocol.Level.high, last.of(&harness).set_thinking.level);
+    try testing.expectEqual(protocol.Level.high, last.of(&harness).agent_update.level.?);
     try harness.respond(.ok);
     try harness.apply(.{ .selection = .{ .agent = try dupe(""), .model = try dupe("fake/a"), .level = .high } });
     try testing.expect(try tui.handle(ctrl('t')));
-    try testing.expectEqual(protocol.Level.low, last.of(&harness).set_thinking.level);
+    try testing.expectEqual(protocol.Level.low, last.of(&harness).agent_update.level.?);
     try harness.respond(.ok);
 
     try testing.expect(try tui.handle(ctrl('p')));
-    try testing.expectEqualStrings("fake/b", last.of(&harness).set_model.model);
+    try testing.expectEqualStrings("fake/b", last.of(&harness).agent_update.model.?);
     try harness.respond(.ok);
     try harness.apply(.{ .selection = .{ .agent = try dupe(""), .model = try dupe("fake/b"), .level = null } });
-    // A model without reasoning has no level to step to.
     const sent = harness.sent.requests.items.len;
     try testing.expect(try tui.handle(ctrl('t')));
     try testing.expectEqual(sent, harness.sent.requests.items.len);
     try testing.expect(try tui.handle(ctrl('p')));
-    try testing.expectEqualStrings("fake/a", last.of(&harness).set_model.model);
+    try testing.expectEqualStrings("fake/a", last.of(&harness).agent_update.model.?);
     try harness.respond(.ok);
 
-    // A new list of models takes the place of the one of the session.
     const next = try gpa.alloc(protocol.Session.Choice, 2);
     next[0] = .{ .name = try dupe("fake/b") };
     next[1] = .{ .name = try dupe("fake/c") };
     try harness.apply(.{ .models = next });
     try testing.expect(try tui.handle(ctrl('p')));
-    try testing.expectEqualStrings("fake/c", last.of(&harness).set_model.model);
+    try testing.expectEqualStrings("fake/c", last.of(&harness).agent_update.model.?);
     try harness.respond(.ok);
 }
 
@@ -8968,7 +8963,7 @@ test "a child agent's selection shows in its pane, where ctrl+t steps from its l
     const root = tui.pane;
     try tui.openPane("s/1", .vertical);
     const child = tui.pane;
-    try harness.apply(.{ .agent_start = .{
+    try harness.apply(.{ .agent_started = .{
         .agent = .{
             .id = try dupe("s/1"),
             .call = try dupe("c"),
@@ -8987,9 +8982,9 @@ test "a child agent's selection shows in its pane, where ctrl+t steps from its l
     try testing.expectEqualStrings("model-b • high", child.feed.transcript.items.items[0].notice.text());
 
     try testing.expect(try tui.handle(ctrl('t')));
-    const sent = lastMethod(&harness).set_thinking;
+    const sent = lastMethod(&harness).agent_update;
     try testing.expectEqualStrings("s/1", sent.agent);
-    try testing.expectEqual(protocol.Level.low, sent.level);
+    try testing.expectEqual(protocol.Level.low, sent.level.?);
 }
 
 test "a dialog names the agent that asks once the session has child agents" {
@@ -8998,7 +8993,7 @@ test "a dialog names the agent that asks once the session has child agents" {
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
-    try harness.apply(.{ .agent_start = .{
+    try harness.apply(.{ .agent_started = .{
         .agent = .{
             .id = try dupe("s"),
             .call = try dupe(""),
@@ -9008,14 +9003,14 @@ test "a dialog names the agent that asks once the session has child agents" {
             .cwd = try dupe(""),
         },
     } });
-    try harness.apply(.{ .dialog_open = try (protocol.Dialog{
+    try harness.apply(.{ .dialog_opened = try (protocol.Dialog{
         .id = 1,
         .agent = "s",
         .questions = &.{.{ .header = "Allow?" }},
     }).dupe(testing.allocator) });
     try testing.expectEqualStrings("", tui.dialogs.top().?.label);
 
-    try harness.apply(.{ .agent_start = .{
+    try harness.apply(.{ .agent_started = .{
         .agent = .{
             .id = try dupe("s/1"),
             .call = try dupe("c"),
@@ -9025,7 +9020,7 @@ test "a dialog names the agent that asks once the session has child agents" {
             .cwd = try dupe(""),
         },
     } });
-    try harness.apply(.{ .dialog_open = try (protocol.Dialog{
+    try harness.apply(.{ .dialog_opened = try (protocol.Dialog{
         .id = 2,
         .agent = "s/1",
         .questions = &.{.{ .header = "Allow?" }},
@@ -9255,7 +9250,7 @@ test "a prompt submitted during a run waits below the transcript and then runs" 
     try harness.apply(.{ .queued_prompt = .{ .id = 3, .text = try dupe("first") } });
     try harness.respond(.ok);
     try harness.startRun();
-    try harness.apply(.{ .prompt_start = .{ .id = 3, .time = 0 } });
+    try harness.apply(.{ .prompt_started = .{ .id = 3, .time = 0 } });
     try harness.apply(.{ .text_delta = try dupe("one") });
     try tui.pane.editor.insert("second");
     try harness.key(vaxis.Key.enter);
@@ -9286,7 +9281,7 @@ test "a prompt submitted during a run waits below the transcript and then runs" 
     }
     try testing.expect(reply < line);
 
-    try harness.apply(.{ .prompt_start = .{ .id = 4, .time = 0 } });
+    try harness.apply(.{ .prompt_started = .{ .id = 4, .time = 0 } });
     try harness.apply(.{ .text_delta = try dupe("two") });
     try harness.endRun();
     try testing.expectEqual(@as(usize, 0), tui.pane.feed.queued.items.len);
@@ -9367,7 +9362,7 @@ test "an interrupt puts the returned prompts before the draft in the editor" {
     }
     try tui.pane.editor.insert("draft");
     try harness.key(vaxis.Key.escape);
-    try testing.expectEqual(@as(usize, 1), harness.sent.count(.run_action));
+    try testing.expectEqual(@as(usize, 1), harness.sent.count(.action_run));
     try harness.respond(.ok);
     try harness.apply(.{ .prompts_returned = .{ .count = 3, .text = try dupe("second\n\nthird") } });
 
@@ -9463,8 +9458,8 @@ test "full inbox refuses interrupt while preserving prompt and detach slot" {
     try harness.key(vaxis.Key.escape);
 
     try testing.expectEqualStrings("last", tui.pane.editor.slice());
-    try testing.expectEqual(protocol.inbox_capacity - 1, harness.sent.count(.send_prompt));
-    try testing.expectEqual(0, harness.sent.count(.run_action));
+    try testing.expectEqual(protocol.inbox_capacity - 1, harness.sent.count(.prompt_send));
+    try testing.expectEqual(0, harness.sent.count(.action_run));
     try testing.expectEqualStrings(
         "the agent is busy; try again",
         tui.pane.feed.transcript.items.items[0].notice.text(),
@@ -9549,9 +9544,9 @@ test "core exit shows stderr notice, restores queued prompts and stops spinner" 
     try testing.expectEqualStrings("next", tui.session.?.model);
     try testing.expectEqual(1, next.count(.subscribe));
     try testing.expectEqual(1, next.count(.replay));
-    try harness.apply(.{ .replay_start = .{} });
+    try harness.apply(.{ .replay_started = .{} });
     try harness.apply(.{ .user_message = .{ .text = try dupe("earlier"), .time = 0 } });
-    try harness.apply(.{ .replay_end = .{} });
+    try harness.apply(.{ .replay_ended = .{} });
     const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqual(3, items.len);
     try testing.expectEqualStrings("earlier", items[0].user.prompt.text);
@@ -9565,7 +9560,7 @@ test "a core that ends during a replay draws again" {
     try harness.init(testing.io);
     defer harness.deinit();
 
-    try harness.apply(.{ .replay_start = .{} });
+    try harness.apply(.{ .replay_started = .{} });
     try testing.expect(!try harness.tui.handle(.{ .core_ended = try dupe("") }));
 
     try testing.expect(harness.tui.needsFrame());
@@ -9815,11 +9810,11 @@ test "refused restart reports reason without exiting TUI" {
     try testing.expect(try tui.handle(restart_key));
     try tui.pane.editor.insert("later");
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
-    try testing.expectEqual(0, harness.sent.count(.send_prompt));
+    try testing.expectEqual(0, harness.sent.count(.prompt_send));
     try harness.respond(.{ .err = .busy });
     try testing.expectEqualStrings("the agent is busy; try again", items.items[items.items.len - 1].notice.text());
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
-    try testing.expectEqual(1, harness.sent.count(.send_prompt));
+    try testing.expectEqual(1, harness.sent.count(.prompt_send));
     try testing.expect(tui.outcome != .restart);
 }
 
@@ -9831,7 +9826,7 @@ test "an attach response shows the dialogs of the session" {
     try tui.attach(harness.sent.sink());
 
     const shown = try testing.allocator.alloc(protocol.Dialog, 1);
-    shown[0] = (try dialogOpen(.{ .id = 5, .questions = &.{.{ .options = &.{.{ .label = "one" }} }} })).dialog_open;
+    shown[0] = (try dialogOpen(.{ .id = 5, .questions = &.{.{ .options = &.{.{ .label = "one" }} }} })).dialog_opened;
     try harness.respond(.{ .attach = .{
         .snapshot = .{
             .session = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") },
@@ -9849,21 +9844,21 @@ test "a replay takes the place of the queue" {
     const tui = harness.tui;
     try harness.apply(.{ .queued_prompt = .{ .id = 7, .text = try dupe("old") } });
 
-    try harness.apply(.{ .replay_start = .{} });
+    try harness.apply(.{ .replay_started = .{} });
     try testing.expectEqual(0, tui.pane.feed.queued.items.len);
     try harness.apply(.{ .queued_prompt = .{ .id = 8, .text = try dupe("next") } });
-    try harness.apply(.{ .replay_end = .{} });
+    try harness.apply(.{ .replay_ended = .{} });
     try testing.expectEqual(1, tui.pane.feed.queued.items.len);
     try testing.expectEqualStrings("next", tui.pane.feed.queued.items[0].text);
 }
 
-test "a replay updates running tools' action hints only on replay_end" {
+test "a replay updates running tools' action hints only on replay_ended" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
     try harness.allow(&.{ "tool.stop", "interrupt" });
 
-    try harness.apply(.{ .replay_start = .{} });
+    try harness.apply(.{ .replay_started = .{} });
     try harness.apply(.{ .tool_call = .{
         .id = try dupe("c1"),
         .name = try dupe("bash"),
@@ -9871,7 +9866,7 @@ test "a replay updates running tools' action hints only on replay_end" {
     } });
     const tool_actions = try testing.allocator.alloc(protocol.Action, 1);
     tool_actions[0] = .{ .name = try dupe("tool.stop"), .label = try dupe("Stop") };
-    try harness.apply(.{ .tool_start = .{
+    try harness.apply(.{ .tool_started = .{
         .call_id = try dupe("c1"),
         .started_ms = 1000,
         .actions = tool_actions,
@@ -9879,7 +9874,7 @@ test "a replay updates running tools' action hints only on replay_end" {
     const tool = harness.tui.pane.feed.transcript.items.items[0].tool;
     try testing.expectEqual(0, tool.action_hints.len);
 
-    try harness.apply(.{ .replay_end = .{} });
+    try harness.apply(.{ .replay_ended = .{} });
     try testing.expectEqual(1, tool.action_hints.len);
     try testing.expectEqualStrings("tool.stop", tool.action_hints[0].name);
 }
@@ -9889,7 +9884,7 @@ test "resync mid-replay clears replaying and restores chrome updates" {
     try harness.init(testing.io);
     defer harness.deinit();
 
-    try harness.apply(.{ .replay_start = .{} });
+    try harness.apply(.{ .replay_started = .{} });
     try testing.expect(harness.tui.pane.feed.replaying);
 
     try harness.apply(.{ .resync = {} });
@@ -9916,11 +9911,11 @@ test "two running calls that offer the same action show it without a key" {
 
     const a2 = try testing.allocator.alloc(protocol.Action, 1);
     a2[0] = .{ .name = try dupe("tool.stop"), .label = try dupe("Stop") };
-    try harness.apply(.{ .tool_start = .{ .call_id = try dupe("c2"), .started_ms = 1000, .actions = a2 } });
+    try harness.apply(.{ .tool_started = .{ .call_id = try dupe("c2"), .started_ms = 1000, .actions = a2 } });
 
     const a1 = try testing.allocator.alloc(protocol.Action, 1);
     a1[0] = .{ .name = try dupe("tool.stop"), .label = try dupe("Stop") };
-    try harness.apply(.{ .tool_start = .{ .call_id = try dupe("c1"), .started_ms = 1100, .actions = a1 } });
+    try harness.apply(.{ .tool_started = .{ .call_id = try dupe("c1"), .started_ms = 1100, .actions = a1 } });
 
     const c1 = harness.tui.pane.feed.transcript.items.items[0].tool;
     const c2 = harness.tui.pane.feed.transcript.items.items[1].tool;
@@ -9928,7 +9923,7 @@ test "two running calls that offer the same action show it without a key" {
     try testing.expect(c2.action_hints.len == 1 and c2.action_hints[0].key.len == 0);
 }
 
-test "replay_start replaces pre-replay transcript items without dropping notices" {
+test "replay_started replaces pre-replay transcript items without dropping notices" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
@@ -9937,9 +9932,9 @@ test "replay_start replaces pre-replay transcript items without dropping notices
     try harness.apply(.{ .notice = try protocol.Notice.initPlain(testing.allocator, .warning, "startup warning") });
     try harness.apply(.{ .text_delta = try dupe("live before replay") });
 
-    try harness.apply(.{ .replay_start = .{} });
+    try harness.apply(.{ .replay_started = .{} });
     try harness.apply(.{ .text_delta = try dupe("live before replay") });
-    try harness.apply(.{ .replay_end = .{} });
+    try harness.apply(.{ .replay_ended = .{} });
 
     const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqual(@as(usize, 2), items.len);
@@ -9964,12 +9959,12 @@ test "subscribe requests a paginated replay and scrolling near the top loads ear
     try testing.expectEqual(@as(?u64, null), initial.before);
 
     // Deliver an initial page of 25 items with an earlier cursor.
-    try harness.apply(.{ .replay_start = .{} });
+    try harness.apply(.{ .replay_started = .{} });
     for (0..25) |i| {
         const msg = try testing.allocator.print("latest {d}", .{i});
         try harness.apply(.{ .user_message = .{ .text = msg, .time = @intCast(100 + i) } });
     }
-    try harness.apply(.{ .replay_end = .{ .cursor = 42 } });
+    try harness.apply(.{ .replay_ended = .{ .cursor = 42 } });
     try testing.expectEqual(@as(usize, 25), tui.pane.feed.transcript.items.items.len);
     try testing.expect(tui.pane.view.follow);
 
@@ -9989,11 +9984,11 @@ test "subscribe requests a paginated replay and scrolling near the top loads ear
     try testing.expectEqual(before_count + 1, harness.sent.count(.replay));
 
     // Deliver the earlier page; viewport scroll.top and focus shift by the prepended count.
-    try harness.apply(.{ .replay_start = .{ .prepend = true } });
+    try harness.apply(.{ .replay_started = .{ .prepend = true } });
     try harness.apply(.{ .user_message = .{ .text = try dupe("old 0"), .time = 1 } });
     try harness.apply(.{ .user_message = .{ .text = try dupe("old 1"), .time = 2 } });
     try harness.apply(.{ .text_delta = try dupe("old reply") });
-    try harness.apply(.{ .replay_end = .{ .cursor = null } });
+    try harness.apply(.{ .replay_ended = .{ .cursor = null } });
 
     const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqual(@as(usize, 28), items.len);
@@ -10020,9 +10015,9 @@ test "prepend replay preserves queued prompts and live transcript items" {
     try harness.apply(.{ .queued_prompt = .{ .id = 9, .text = try dupe("waiting") } });
     try harness.apply(.{ .user_message = .{ .text = try dupe("current"), .time = 50 } });
 
-    try harness.apply(.{ .replay_start = .{ .prepend = true } });
+    try harness.apply(.{ .replay_started = .{ .prepend = true } });
     try harness.apply(.{ .user_message = .{ .text = try dupe("earlier"), .time = 10 } });
-    try harness.apply(.{ .replay_end = .{ .cursor = 7 } });
+    try harness.apply(.{ .replay_ended = .{ .cursor = 7 } });
 
     try testing.expectEqual(@as(usize, 1), tui.pane.feed.queued.items.len);
     try testing.expectEqualStrings("waiting", tui.pane.feed.queued.items[0].text);
@@ -10043,7 +10038,7 @@ test "core ending during a prepend replay frees staged items cleanly" {
         .name = try dupe("bash"),
         .summary = try .init(testing.allocator, &.{.{ .text = "sleep 10" }}),
     } });
-    try harness.apply(.{ .replay_start = .{ .prepend = true } });
+    try harness.apply(.{ .replay_started = .{ .prepend = true } });
     try harness.apply(.{ .user_message = .{ .text = try dupe("partial earlier"), .time = 10 } });
 
     try testing.expect(!try tui.handle(.{ .core_ended = try dupe("") }));
@@ -10100,7 +10095,7 @@ test "a resync replay takes the place of the transcript and shows each prompt" {
     try harness.apply(.{ .text_delta = try dupe("old") });
 
     try harness.apply(.resync);
-    try harness.apply(.{ .replay_start = .{} });
+    try harness.apply(.{ .replay_started = .{} });
     try testing.expectEqual(0, tui.pane.feed.transcript.items.items.len);
     try harness.apply(.{ .user_message = .{ .text = try dupe("go"), .time = 10 } });
     try harness.apply(.{ .text_delta = try dupe("done") });
@@ -10108,7 +10103,7 @@ test "a resync replay takes the place of the transcript and shows each prompt" {
     try testing.expect(!tui.needsFrame());
     try harness.key(vaxis.Key.down);
     try testing.expect(!tui.needsFrame());
-    try harness.apply(.{ .replay_end = .{} });
+    try harness.apply(.{ .replay_ended = .{} });
     try testing.expect(tui.needsFrame());
 
     const items = tui.pane.feed.transcript.items.items;
@@ -10140,8 +10135,8 @@ test "a resync clears stale usage from the footer while later usage restores it"
     try testing.expect(tui.screen.footer_rows[0][0].len > 0);
 
     try harness.apply(.resync);
-    try harness.apply(.{ .replay_start = .{} });
-    try harness.apply(.{ .replay_end = .{} });
+    try harness.apply(.{ .replay_started = .{} });
+    try harness.apply(.{ .replay_ended = .{} });
     try testing.expectEqual(@as(usize, 0), tui.screen.footer_rows[0][0].len);
 
     var restored: meter.Used = .{};
@@ -10167,18 +10162,18 @@ test "a replay brings back the prompts that wait and the run that goes on" {
     try tui.pane.editor.insert("draft");
 
     try harness.apply(.resync);
-    try harness.apply(.{ .replay_start = .{} });
+    try harness.apply(.{ .replay_started = .{} });
     try harness.apply(.{ .user_message = .{ .text = try dupe("go"), .time = 0 } });
     try harness.apply(.{ .text_delta = try dupe("par") });
     try harness.apply(.{ .queued_prompt = .{ .id = 8, .text = try dupe("next") } });
     try harness.startRun();
-    try harness.apply(.{ .replay_end = .{} });
+    try harness.apply(.{ .replay_ended = .{} });
 
     try testing.expectEqual(1, tui.pane.feed.queued.items.len);
     try testing.expectEqualStrings("next", tui.pane.feed.queued.items[0].text);
     try testing.expect(tui.feedRun(tui.pane.feed).started_ms != null);
     try testing.expectEqualStrings("draft", tui.pane.editor.slice());
-    try harness.apply(.{ .prompt_start = .{ .id = 8, .time = 0 } });
+    try harness.apply(.{ .prompt_started = .{ .id = 8, .time = 0 } });
     const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqual(3, items.len);
     try testing.expectEqualStrings("next", items[2].user.prompt.text);
@@ -10197,8 +10192,8 @@ test "responses match requests by id out of order and ignore unknown ids" {
     const requests = harness.sent.requests.items;
 
     try harness.apply(.{ .response = .{ .id = requests[4].id, .outcome = .{ .err = .{ .code = .refused } } } });
-    try harness.apply(.{ .response = .{ .id = 999, .outcome = .{ .result = .send_prompt } } });
-    try harness.apply(.{ .response = .{ .id = requests[3].id, .outcome = .{ .result = .send_prompt } } });
+    try harness.apply(.{ .response = .{ .id = 999, .outcome = .{ .result = .prompt_send } } });
+    try harness.apply(.{ .response = .{ .id = requests[3].id, .outcome = .{ .result = .prompt_send } } });
 
     try testing.expectEqualStrings("b", tui.pane.editor.slice());
     try testing.expectEqual(0, tui.pane.feed.queued.items.len);
@@ -10426,9 +10421,11 @@ test "the TUI tells the terminal whether it works, waits for an answer, failed o
     ));
     try harness.key(vaxis.Key.escape);
 
-    try harness.apply(.{ .dialog_open = .{ .id = 1, .activity = try dupe("Waiting for review"), .questions = &.{} } });
+    try harness.apply(.{
+        .dialog_opened = .{ .id = 1, .activity = try dupe("Waiting for review"), .questions = &.{} },
+    });
     try testing.expect(Tui.sameStatus(tui.programStatus(), .{ .state = .blocked, .msg = "Waiting for review" }));
-    try harness.apply(.{ .dialog_close = 1 });
+    try harness.apply(.{ .dialog_closed = 1 });
     try testing.expectEqual(ProgramStatus.State.working, tui.programStatus().state);
 
     try harness.updateAgent(tui.rootId(), .{ .ended = .{
@@ -10567,14 +10564,13 @@ test "a retry shows a live countdown and clears when the retry ends" {
     try testing.expectEqual(@as(?[]const u8, null), tui.pane.view.retry_text);
 }
 
-test "tui.rename_session pre-fills the focused agent's title and sends set_title for it" {
+test "tui.rename_session pre-fills the focused agent's title and sends agent_update for it" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
 
-    // Seed root agent with an existing title.
-    try harness.apply(.{ .agent_update = .{
+    try harness.apply(.{ .agent_updated = .{
         .agent = .{
             .id = try testing.allocator.dupe(u8, tui.rootId()),
             .parent = try testing.allocator.dupe(u8, ""),
@@ -10590,34 +10586,30 @@ test "tui.rename_session pre-fills the focused agent's title and sends set_title
     try testing.expectEqual(dialog_view.Source.rename_session, tui.dialogs.focused().?.source);
     try testing.expectEqualStrings("Old title", tui.dialogs.top().?.dialog.questions[0].options[0].input.?.value);
 
-    // Esc cancels without sending set_title.
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.escape } }));
     try testing.expect(tui.dialogs.isEmpty());
-    try testing.expectEqual(@as(usize, 0), harness.sent.count(.set_title));
+    try testing.expectEqual(@as(usize, 0), harness.sent.count(.agent_update));
 
-    // Reopen, clear pre-filled title with Ctrl+U, type new title, and submit.
     try testing.expectEqual(.handled, try tui.runUiAction("rename_session", ""));
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'u', .mods = .{ .ctrl = true } } }));
     try typeFilter(tui, "New title");
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
     try testing.expect(tui.dialogs.isEmpty());
-    try testing.expectEqual(@as(usize, 1), harness.sent.count(.set_title));
-    const req = harness.sent.requests.items[harness.sent.requests.items.len - 1].method.set_title;
+    try testing.expectEqual(@as(usize, 1), harness.sent.count(.agent_update));
+    const req = harness.sent.requests.items[harness.sent.requests.items.len - 1].method.agent_update;
     try testing.expectEqualStrings(tui.rootId(), req.agent);
-    try testing.expectEqualStrings("New title", req.title);
+    try testing.expectEqualStrings("New title", req.title.?);
     try harness.respond(.ok);
 
-    // Submitting empty clears the title.
     try testing.expectEqual(.handled, try tui.runUiAction("rename_session", ""));
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'u', .mods = .{ .ctrl = true } } }));
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
-    const cleared = harness.sent.requests.items[harness.sent.requests.items.len - 1].method.set_title;
+    const cleared = harness.sent.requests.items[harness.sent.requests.items.len - 1].method.agent_update;
     try testing.expectEqualStrings(tui.rootId(), cleared.agent);
-    try testing.expectEqualStrings("", cleared.title);
+    try testing.expectEqualStrings("", cleared.title.?);
     try harness.respond(.ok);
 
-    // In a pane on a child agent, the dialog renames that agent.
-    try harness.apply(.{ .agent_start = .{
+    try harness.apply(.{ .agent_started = .{
         .agent = .{
             .id = try dupe("s/1"),
             .call = try dupe("c1"),
@@ -10632,9 +10624,9 @@ test "tui.rename_session pre-fills the focused agent's title and sends set_title
     try testing.expectEqualStrings("Agent title", tui.dialogs.top().?.dialog.questions[0].header);
     try testing.expectEqualStrings("look", tui.dialogs.top().?.dialog.questions[0].options[0].input.?.value);
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
-    const child = harness.sent.requests.items[harness.sent.requests.items.len - 1].method.set_title;
+    const child = harness.sent.requests.items[harness.sent.requests.items.len - 1].method.agent_update;
     try testing.expectEqualStrings("s/1", child.agent);
-    try testing.expectEqualStrings("look", child.title);
+    try testing.expectEqualStrings("look", child.title.?);
 }
 
 test "window title pushes, writes deduplicated OSC 2, respects empty option, and pops" {
@@ -10670,7 +10662,7 @@ test "window title pushes, writes deduplicated OSC 2, respects empty option, and
     try tui.writeWindowTitle(arena, &buf.writer, try tui.feedStatus(arena, tui.pane.feed));
     try testing.expectEqualStrings("", buf.written());
 
-    try harness.apply(.{ .agent_update = .{
+    try harness.apply(.{ .agent_updated = .{
         .agent = .{
             .id = try testing.allocator.dupe(u8, "sess-1"),
             .parent = try testing.allocator.dupe(u8, ""),
@@ -10685,7 +10677,7 @@ test "window title pushes, writes deduplicated OSC 2, respects empty option, and
     buf.clearRetainingCapacity();
 
     tui.options.window_title = "";
-    try harness.apply(.{ .agent_update = .{
+    try harness.apply(.{ .agent_updated = .{
         .agent = .{
             .id = try testing.allocator.dupe(u8, "sess-1"),
             .parent = try testing.allocator.dupe(u8, ""),
@@ -11394,7 +11386,7 @@ test "clicking not-tailing pill and tui.scroll_bottom jump back to live tailing"
 
     for (&[_][]const u8{ "one", "two", "three", "four", "five", "six" }) |msg| {
         try harness.apply(.{ .user_message = .{ .text = try testing.allocator.dupe(u8, msg), .time = 1 } });
-        try harness.apply(.{ .reply_start = .{ .time = 1 } });
+        try harness.apply(.{ .reply_started = .{ .time = 1 } });
         try harness.apply(.{ .text_delta = try testing.allocator.dupe(u8, msg) });
     }
     var screen: Fixture = undefined;
@@ -11467,20 +11459,20 @@ test "clicking not-tailing pill and tui.scroll_bottom jump back to live tailing"
     try testing.expect(tui.pane.view.follow);
 }
 
-test "core run_action message executes a TUI action with args and replies" {
+test "core action_run message executes a TUI action with args and replies" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
 
     try testing.expect(!harness.tui.pane.view.timestamps);
-    try testing.expect(try harness.tui.handle(.{ .core = .{ .message = .{ .run_action = .{
+    try testing.expect(try harness.tui.handle(.{ .core = .{ .message = .{ .action_run = .{
         .id = 1,
         .name = try testing.allocator.dupe(u8, "toggle_timestamps"),
     } } } }));
     try testing.expect(harness.tui.pane.view.timestamps);
     try testing.expectEqualDeep(protocol.ActionReply{ .id = 1 }, lastMethod(&harness).action_reply);
 
-    try testing.expect(try harness.tui.handle(.{ .core = .{ .message = .{ .run_action = .{
+    try testing.expect(try harness.tui.handle(.{ .core = .{ .message = .{ .action_run = .{
         .id = 2,
         .name = try testing.allocator.dupe(u8, "set_view"),
         .args = .{ .text = try testing.allocator.dupe(u8, "{\"thinking\":\"expanded\"}") },
@@ -11488,7 +11480,7 @@ test "core run_action message executes a TUI action with args and replies" {
     try testing.expectEqual(transcripts.ThinkingDisplay.expanded, harness.tui.pane.feed.transcript.thinking);
     try testing.expectEqual(2, lastMethod(&harness).action_reply.id);
 
-    try testing.expect(try harness.tui.handle(.{ .core = .{ .message = .{ .run_action = .{
+    try testing.expect(try harness.tui.handle(.{ .core = .{ .message = .{ .action_run = .{
         .id = 3,
         .name = try testing.allocator.dupe(u8, "missing"),
     } } } }));
@@ -11497,13 +11489,13 @@ test "core run_action message executes a TUI action with args and replies" {
     try testing.expectEqualStrings("unknown action", failed.@"error".?);
 
     try harness.tui.pane.editor.insert("hi");
-    try testing.expect(try harness.tui.handle(.{ .core = .{ .message = .{ .run_action = .{
+    try testing.expect(try harness.tui.handle(.{ .core = .{ .message = .{ .action_run = .{
         .id = 4,
         .name = try testing.allocator.dupe(u8, "submit"),
     } } } }));
     const sent = harness.sent.requests.items;
     try testing.expect(sent.len >= 2);
-    try testing.expect(sent[sent.len - 2].method == .send_prompt);
+    try testing.expect(sent[sent.len - 2].method == .prompt_send);
     try testing.expectEqualDeep(protocol.ActionReply{ .id = 4 }, sent[sent.len - 1].method.action_reply);
 }
 
@@ -11562,7 +11554,7 @@ test "tui.open_editor edits the prompt buffer and opens explicit file paths" {
     const args_json = try std.json.Stringify.valueAlloc(testing.allocator, .{ .path = "~/config.lua" }, .{});
     defer testing.allocator.free(args_json);
 
-    try testing.expect(try tui.handle(.{ .core = .{ .message = .{ .run_action = .{
+    try testing.expect(try tui.handle(.{ .core = .{ .message = .{ .action_run = .{
         .id = 101,
         .name = try testing.allocator.dupe(u8, "open_editor"),
         .args = .{ .text = try testing.allocator.dupe(u8, args_json) },
@@ -11628,7 +11620,7 @@ fn startCall(harness: *Harness, id: []const u8, name: []const u8, text: []const 
     } });
     const list = try testing.allocator.alloc(protocol.Action, offered.len);
     for (offered, list) |action, *dst| dst.* = .{ .name = try dupe(action), .label = try dupe(action) };
-    try harness.apply(.{ .tool_start = .{ .call_id = try dupe(id), .started_ms = 1000, .actions = list } });
+    try harness.apply(.{ .tool_started = .{ .call_id = try dupe(id), .started_ms = 1000, .actions = list } });
 }
 
 test "a call action key acts on the only running call that offers it" {
@@ -11645,11 +11637,11 @@ test "a call action key acts on the only running call that offers it" {
     try harness.tui.pane.editor.insert("X");
     try testing.expectEqualStrings("one Xtwo", harness.tui.pane.editor.slice());
     try testing.expect(try harness.tui.handle(stop_key));
-    try testing.expectEqual(@as(usize, 0), harness.sent.count(.run_action));
+    try testing.expectEqual(@as(usize, 0), harness.sent.count(.action_run));
 
     try startCall(&harness, "c1", "bash", "sleep 10", &.{ "tool.stop", "tool.background" });
     try testing.expect(try harness.tui.handle(background_key));
-    const sent = lastMethod(&harness).run_action;
+    const sent = lastMethod(&harness).action_run;
     try testing.expectEqualStrings("tool.background", sent.name);
     try testing.expectEqualStrings("c1", sent.call_id);
     try harness.respond(.ok);
@@ -11668,7 +11660,7 @@ test "a call action key that several running calls offer opens a picker of those
     try startCall(&harness, "c2", "read", "slow.txt", &.{"tool.stop"});
 
     try testing.expect(try tui.handle(stop_key));
-    try testing.expectEqual(@as(usize, 0), harness.sent.count(.run_action));
+    try testing.expectEqual(@as(usize, 0), harness.sent.count(.action_run));
     try testing.expectEqual(dialog_view.Source.command_palette, tui.dialogs.focused().?.source);
     const picked = tui.dialogs.top().?.dialog.questions[0].options;
     try testing.expectEqual(@as(usize, 3), picked.len);
@@ -11677,21 +11669,21 @@ test "a call action key that several running calls offer opens a picker of those
     try testing.expectEqualStrings("tool.stop \u{b7} all calls", picked[2].label);
     try harness.key(vaxis.Key.down);
     try harness.key(vaxis.Key.enter);
-    try testing.expectEqualStrings("c2", lastMethod(&harness).run_action.call_id);
+    try testing.expectEqualStrings("c2", lastMethod(&harness).action_run.call_id);
     try harness.respond(.ok);
 
     try testing.expect(try tui.handle(stop_key));
     try harness.key(vaxis.Key.down);
     try harness.key(vaxis.Key.down);
     try harness.key(vaxis.Key.enter);
-    try testing.expectEqual(@as(usize, 3), harness.sent.count(.run_action));
+    try testing.expectEqual(@as(usize, 3), harness.sent.count(.action_run));
     const requests = harness.sent.requests.items;
-    try testing.expectEqualStrings("c1", requests[requests.len - 2].method.run_action.call_id);
-    try testing.expectEqualStrings("c2", requests[requests.len - 1].method.run_action.call_id);
+    try testing.expectEqualStrings("c1", requests[requests.len - 2].method.action_run.call_id);
+    try testing.expectEqualStrings("c2", requests[requests.len - 1].method.action_run.call_id);
 
     try testing.expect(try tui.handle(background_key));
-    try testing.expectEqual(@as(usize, 4), harness.sent.count(.run_action));
-    try testing.expectEqualStrings("tool.background", lastMethod(&harness).run_action.name);
+    try testing.expectEqual(@as(usize, 4), harness.sent.count(.action_run));
+    try testing.expectEqualStrings("tool.background", lastMethod(&harness).action_run.name);
 }
 
 /// Shows a reply of two paragraphs and selects both.
@@ -11821,7 +11813,7 @@ test "copy_to_prompt with unknown arguments says so" {
     try testing.expectStringStartsWith(items[items.len - 1].notice.text(), "tui.copy_to_prompt takes");
 }
 
-test "mouse click after stream_discard before redraw skips stale frame surface" {
+test "mouse click after stream_discarded before redraw skips stale frame surface" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
@@ -11835,7 +11827,7 @@ test "mouse click after stream_discard before redraw skips stale frame surface" 
     try tui.draw(screen.win);
     try testing.expect(tui.pane.view.last != null);
 
-    try harness.apply(.{ .stream_discard = .{ .thinking = 5, .text = 7 } });
+    try harness.apply(.{ .stream_discarded = .{ .thinking = 5, .text = 7 } });
     try testing.expect(tui.pane.view.last == null);
     try testing.expectEqual(0, tui.pane.feed.transcript.items.items.len);
 
@@ -11986,13 +11978,13 @@ test "opening a dialog, resync, or session switch cancels a pending key sequence
     try testing.expectEqual(@as(u8, 1), tui.keymap.pending_keys_len);
     try harness.apply(try dialogOpen(.{ .id = 5, .questions = textQuestion("") }));
     try testing.expectEqual(@as(u8, 0), tui.keymap.pending_keys_len);
-    try harness.apply(.{ .dialog_close = 5 });
+    try harness.apply(.{ .dialog_closed = 5 });
 
     try testing.expect(try tui.handle(ctrl('s')));
     try testing.expectEqual(@as(u8, 1), tui.keymap.pending_keys_len);
-    try harness.apply(.{ .replay_start = .{} });
+    try harness.apply(.{ .replay_started = .{} });
     try testing.expectEqual(@as(u8, 0), tui.keymap.pending_keys_len);
-    try harness.apply(.{ .replay_end = .{} });
+    try harness.apply(.{ .replay_ended = .{} });
 
     try testing.expect(try tui.handle(ctrl('s')));
     try testing.expectEqual(@as(u8, 1), tui.keymap.pending_keys_len);
@@ -12467,8 +12459,8 @@ test "each pane's jobs strip lists the jobs that its agent started" {
 
     const old_ms = std.Io.Clock.real.now(testing.io).toMilliseconds() - 500;
     const gpa = testing.allocator;
-    try harness.apply(.{ .job_start = try makeAgentJob(gpa, "s", "s/7", "c1", "bash", "root work", old_ms) });
-    try harness.apply(.{ .job_start = try makeAgentJob(gpa, "s/1", "s/8", "c2", "bash", "child work", old_ms) });
+    try harness.apply(.{ .job_started = try makeAgentJob(gpa, "s", "s/7", "c1", "bash", "root work", old_ms) });
+    try harness.apply(.{ .job_started = try makeAgentJob(gpa, "s/1", "s/8", "c2", "bash", "child work", old_ms) });
     try testing.expectEqual(1, root.view.job_rows.len);
     const root_text = try row_view.plain(arena, root.view.job_rows[0].segments[0]);
     try testing.expect(std.mem.find(u8, root_text, "root work") != null);
@@ -12502,9 +12494,9 @@ test "a job marks its call row in the transcript of its agent, whichever pane ha
     try testing.expect(tui.pane != root);
 
     const gpa = testing.allocator;
-    try harness.apply(.{ .job_start = try makeAgentJob(gpa, "s", "s/7", "c1", "bash", "run server", now_ms) });
+    try harness.apply(.{ .job_started = try makeAgentJob(gpa, "s", "s/7", "c1", "bash", "run server", now_ms) });
     try testing.expect(root.feed.transcript.items.items[0].tool.job_running);
-    try harness.apply(.{ .job_end = .{
+    try harness.apply(.{ .job_ended = .{
         .id = try dupe("s/7"),
         .status = .exited,
         .code = 0,
@@ -12530,7 +12522,7 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
 
     const now_ms = std.Io.Clock.real.now(testing.io).toMilliseconds();
     // Fresh job (started now) is hidden until jobs_delay_ms has elapsed.
-    try harness.apply(.{ .job_start = try makeJob(testing.allocator, "s1/1", "c1", "bash", "sleep 10", now_ms) });
+    try harness.apply(.{ .job_started = try makeJob(testing.allocator, "s1/1", "c1", "bash", "sleep 10", now_ms) });
     try testing.expectEqual(@as(usize, 0), tui.pane.view.job_rows.len);
 
     // One revealed job renders directly as a single non-collapsible row.
@@ -12552,7 +12544,7 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
         .{ "s1/4", "c4" },
     }) |entry| {
         const job = try makeJob(testing.allocator, entry[0], entry[1], "bash", "work", now_ms - 500);
-        try harness.apply(.{ .job_start = job });
+        try harness.apply(.{ .job_started = job });
     }
     try testing.expectEqual(@as(usize, 1), tui.pane.view.job_rows.len);
     try testing.expect(tui.pane.view.job_rows[0].kind == .toggle);
@@ -12609,7 +12601,7 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
     _ = try tui.handle(.{ .mouse = .{ .col = 4, .row = y0, .button = .left, .mods = .{}, .type = .release } });
     try testing.expectEqual(@as(usize, 5), tui.pane.view.job_rows.len);
     for ([_][]const u8{ "s1/4", "s1/3", "s1/2" }) |id| {
-        try harness.apply(.{ .job_end = .{
+        try harness.apply(.{ .job_ended = .{
             .id = try testing.allocator.dupe(u8, id),
             .status = .exited,
             .code = 0,
@@ -12621,7 +12613,7 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
     const back0 = try row_view.plain(arena, tui.pane.view.job_rows[0].segments[0]);
     try testing.expect(std.mem.find(u8, back0, "#1") != null);
 
-    try harness.apply(.{ .job_start = try makeJob(testing.allocator, "s1/5", "c5", "bash", "work", now_ms - 500) });
+    try harness.apply(.{ .job_started = try makeJob(testing.allocator, "s1/5", "c5", "bash", "work", now_ms - 500) });
     try testing.expectEqual(@as(usize, 1), tui.pane.view.job_rows.len);
     try testing.expectEqualStrings(
         "\u{25cf} 2 background jobs running \u{25b8}",
@@ -12656,7 +12648,7 @@ test "tool_progress updates foreground tool row and background job strip and cle
         .name = try testing.allocator.dupe(u8, "lua"),
         .summary = .{ .text = try testing.allocator.dupe(u8, "poll") },
     } });
-    try harness.apply(.{ .tool_start = .{
+    try harness.apply(.{ .tool_started = .{
         .call_id = try testing.allocator.dupe(u8, "c-fg"),
         .started_ms = now_ms - 1000,
         .actions = &.{},
@@ -12676,9 +12668,9 @@ test "tool_progress updates foreground tool row and background job strip and cle
     try testing.expectEqualStrings("", tui.pane.feed.transcript.items.items[0].tool.progress);
     try testing.expectEqualStrings("", tui.pane.feed.transcript.items.items[0].tool.progress_display.text);
 
-    // Background job: tool_progress updates both default strip rendering and custom display, then clears on job_end.
+    // Background job: tool_progress updates both default strip rendering and custom display, then clears on job_ended.
     const bg_job = try makeJob(testing.allocator, "s1/1", "c-bg", "lua", "poll CI", now_ms - 5000);
-    try harness.apply(.{ .job_start = bg_job });
+    try harness.apply(.{ .job_started = bg_job });
     try harness.apply(.{ .tool_progress = .{
         .call_id = try testing.allocator.dupe(u8, "c-bg"),
         .text = try testing.allocator.dupe(u8, "waiting on build"),
@@ -12697,7 +12689,7 @@ test "tool_progress updates foreground tool row and background job strip and cle
     try testing.expect(std.mem.find(u8, custom_row, "poll CI") == null);
 
     // Ending the job clears live progress and display.
-    try harness.apply(.{ .job_end = .{
+    try harness.apply(.{ .job_ended = .{
         .id = try testing.allocator.dupe(u8, "s1/1"),
         .status = .completed,
         .ended_ms = now_ms,
@@ -12717,7 +12709,9 @@ test "core_ended clears job_rows so redrawing before reattach does not read free
     defer screen.deinit();
 
     const now_ms = std.Io.Clock.real.now(testing.io).toMilliseconds();
-    try harness.apply(.{ .job_start = try makeJob(testing.allocator, "s1/1", "c1", "bash", "sleep 10", now_ms - 500) });
+    try harness.apply(.{
+        .job_started = try makeJob(testing.allocator, "s1/1", "c1", "bash", "sleep 10", now_ms - 500),
+    });
     try testing.expectEqual(@as(usize, 1), tui.pane.view.job_rows.len);
 
     const alive = try tui.handle(.{ .core_ended = try testing.allocator.dupe(u8, "boom") });
@@ -12760,7 +12754,7 @@ test "showChrome output survives freeing jobs, available actions, vars, and conn
     };
     try harness.apply(.{ .actions = action_list });
     const now_ms = std.Io.Clock.real.now(testing.io).toMilliseconds();
-    try harness.apply(.{ .job_start = try makeJob(testing.allocator, "s1/1", "c1", "bash", "build", now_ms - 500) });
+    try harness.apply(.{ .job_started = try makeJob(testing.allocator, "s1/1", "c1", "bash", "build", now_ms - 500) });
 
     try testing.expect(try tui.handle(ctrl('s')));
     tui.keymap.hints_visible = true;
@@ -12810,12 +12804,12 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
         .summary = try content.Block.init(testing.allocator, &.{.{ .text = "run server" }}),
     } });
     const now_ms = std.Io.Clock.real.now(testing.io).toMilliseconds();
-    try harness.apply(.{ .tool_start = .{
+    try harness.apply(.{ .tool_started = .{
         .call_id = try testing.allocator.dupe(u8, "c1"),
         .started_ms = now_ms,
         .actions = &.{},
     } });
-    try harness.apply(.{ .job_start = try makeJob(testing.allocator, "s1/1", "c1", "bash", "run server", now_ms) });
+    try harness.apply(.{ .job_started = try makeJob(testing.allocator, "s1/1", "c1", "bash", "run server", now_ms) });
     try harness.apply(.{ .tool_result = .{
         .call_id = try testing.allocator.dupe(u8, "c1"),
         .is_error = false,
@@ -12831,8 +12825,8 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
     try testing.expectEqualStrings("listening on :8080\n", tui.pane.feed.transcript.items.items[1].tool.output.items);
 
     // Add a second job and end it immediately; jobs mode shows running first, then ended, with no debounce.
-    try harness.apply(.{ .job_start = try makeJob(testing.allocator, "s1/2", "c2", "bash", "quick check", now_ms) });
-    try harness.apply(.{ .job_end = .{
+    try harness.apply(.{ .job_started = try makeJob(testing.allocator, "s1/2", "c2", "bash", "quick check", now_ms) });
+    try harness.apply(.{ .job_ended = .{
         .id = try testing.allocator.dupe(u8, "s1/2"),
         .status = .exited,
         .code = 1,
@@ -12852,10 +12846,10 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
     try testing.expect(std.mem.find(u8, second_right, "exit 1") != null);
     try testing.expect(std.mem.find(u8, second_right, "Stop") == null);
 
-    // Pressing x on running job 1 sends stop_job.
+    // Pressing x on running job 1 sends job_stop.
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'x', .text = "x" } }));
     const sent = harness.sent.requests.last().?;
-    try testing.expectEqualStrings("s1/1", sent.method.stop_job.id);
+    try testing.expectEqualStrings("s1/1", sent.method.job_stop.id);
 
     // Moving down selects job 2, moving up returns to job 1, enter opens call row in transcript mode.
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'j', .text = "j" } }));
@@ -12869,7 +12863,7 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
     try testing.expectEqual(@as(?usize, 1), if (tui.pane.view.focus) |f| f.index else null);
 
     // Ending job 1 settles the call row status.
-    try harness.apply(.{ .job_end = .{
+    try harness.apply(.{ .job_ended = .{
         .id = try testing.allocator.dupe(u8, "s1/1"),
         .status = .stopped,
         .ended_ms = now_ms + 1000,
@@ -12878,8 +12872,8 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
     try testing.expect(!call.job_running);
     try testing.expectEqual(@as(?protocol.Job.Status, .stopped), call.job_status);
 
-    try harness.apply(.{ .job_remove = try testing.allocator.dupe(u8, "s1/1") });
-    try harness.apply(.{ .job_remove = try testing.allocator.dupe(u8, "s1/2") });
+    try harness.apply(.{ .job_removed = try testing.allocator.dupe(u8, "s1/1") });
+    try harness.apply(.{ .job_removed = try testing.allocator.dupe(u8, "s1/2") });
     try testing.expectEqual(@as(usize, 0), tui.jobs.items.len);
 }
 
@@ -12903,7 +12897,9 @@ test "job row stop and open buttons work via mouse outside jobs mode" {
         .name = try dupe("bash"),
         .summary = try content.Block.init(testing.allocator, &.{.{ .text = "sleep 10" }}),
     } });
-    try harness.apply(.{ .job_start = try makeJob(testing.allocator, "s1/1", "c1", "bash", "sleep 10", now_ms - 500) });
+    try harness.apply(.{
+        .job_started = try makeJob(testing.allocator, "s1/1", "c1", "bash", "sleep 10", now_ms - 500),
+    });
     try tui.draw(screen.win);
 
     var job_y: ?u16 = null;
@@ -12936,7 +12932,7 @@ test "job row stop and open buttons work via mouse outside jobs mode" {
 
     _ = try tui.handle(.{ .mouse = .{ .col = 77, .row = y0, .button = .left, .mods = .{}, .type = .press } });
     _ = try tui.handle(.{ .mouse = .{ .col = 77, .row = y0, .button = .left, .mods = .{}, .type = .release } });
-    try testing.expectEqualStrings("s1/1", harness.sent.requests.last().?.method.stop_job.id);
+    try testing.expectEqualStrings("s1/1", harness.sent.requests.last().?.method.job_stop.id);
 
     _ = try tui.handle(.{ .mouse = .{ .col = 74, .row = y0, .button = .left, .mods = .{}, .type = .press } });
     _ = try tui.handle(.{ .mouse = .{ .col = 74, .row = y0, .button = .left, .mods = .{}, .type = .release } });
@@ -12975,7 +12971,7 @@ test "tool action icon hover clears when the pointer moves away" {
         .label = try dupe("Background"),
         .description = try dupe("Background"),
     };
-    try harness.apply(.{ .tool_start = .{
+    try harness.apply(.{ .tool_started = .{
         .call_id = try dupe("c1"),
         .started_ms = now_ms - 5000,
         .actions = actions_slice,
@@ -13117,7 +13113,7 @@ test "zoom hides unfocused panes and jobs mode checks the focused pane's agent" 
     try testing.expect(!tui.shows(root));
     try testing.expect(tui.shows(child));
 
-    try harness.apply(.{ .job_start = .{
+    try harness.apply(.{ .job_started = .{
         .id = try dupe("s/j1"),
         .agent = try dupe("s"),
         .call = try dupe("c1"),
@@ -13142,7 +13138,7 @@ test "openAgentPicker falls back to agent name when title is empty" {
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
-    try harness.apply(.{ .agent_start = .{
+    try harness.apply(.{ .agent_started = .{
         .agent = .{
             .id = try dupe("s/1"),
             .parent = try dupe("s"),
@@ -13163,7 +13159,7 @@ test "openAgentPicker caps finished child agents and expands them on selection" 
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
-    try harness.apply(.{ .agent_start = .{
+    try harness.apply(.{ .agent_started = .{
         .agent = .{
             .id = try dupe("s"),
             .parent = try dupe(""),
@@ -13176,7 +13172,7 @@ test "openAgentPicker caps finished child agents and expands them on selection" 
     for (1..8) |n| {
         const id = try testing.allocator.print("s/{d}", .{n});
         const title = try testing.allocator.print("task {d}", .{n});
-        try harness.apply(.{ .agent_start = .{
+        try harness.apply(.{ .agent_started = .{
             .agent = .{
                 .id = id,
                 .parent = try dupe("s"),
@@ -13431,7 +13427,7 @@ test "info box blocks paste, wheel, and docked core dialog keys, and closes on d
     try testing.expect(!tui.info.isOpen());
 }
 
-test "surface_update opens a companion split, reuses it, and respects manual close" {
+test "surface_updated opens a companion split, reuses it, and respects manual close" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
@@ -13458,34 +13454,34 @@ test "surface_update opens a companion split, reuses it, and respects manual clo
         }
     }.build;
 
-    try harness.apply(.{ .surface_update = try makeSurface("walkthrough", "Loop.zig", "step 1", 1) });
+    try harness.apply(.{ .surface_updated = try makeSurface("walkthrough", "Loop.zig", "step 1", 1) });
     try testing.expectEqual(@as(usize, 2), tui.workspace.panes.items.len);
     try testing.expectEqual(agent_pane, tui.pane);
     const surf_pane = tui.workspace.firstPaneOnSurface("walkthrough") orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("walkthrough", surf_pane.feed.surface.?);
     try testing.expectEqual(@as(usize, 1), surf_pane.feed.transcript.items.items.len);
 
-    try harness.apply(.{ .surface_update = try makeSurface("walkthrough", "core.zig", "step 2", 2) });
+    try harness.apply(.{ .surface_updated = try makeSurface("walkthrough", "core.zig", "step 2", 2) });
     try testing.expectEqual(@as(usize, 2), tui.workspace.panes.items.len);
     try testing.expectEqualStrings("core.zig", tui.findSurface("walkthrough").?.title);
 
-    try harness.apply(.{ .surface_update = try makeSurface("diagram", "Arch", "boxes", 1) });
+    try harness.apply(.{ .surface_updated = try makeSurface("diagram", "Arch", "boxes", 1) });
     try testing.expectEqual(@as(usize, 2), tui.workspace.panes.items.len);
     try testing.expectEqualStrings("diagram", surf_pane.feed.surface.?);
 
-    try harness.apply(.{ .surface_update = try makeSurface("walkthrough", "core.zig v3", "step 3", 3) });
+    try harness.apply(.{ .surface_updated = try makeSurface("walkthrough", "core.zig v3", "step 3", 3) });
     try testing.expectEqual(@as(usize, 2), tui.workspace.panes.items.len);
     try testing.expectEqualStrings("diagram", surf_pane.feed.surface.?);
     try testing.expectEqualStrings("core.zig v3", tui.findSurface("walkthrough").?.title);
 
     try tui.closePane(surf_pane);
     try testing.expectEqual(@as(usize, 1), tui.workspace.panes.items.len);
-    try harness.apply(.{ .surface_update = try makeSurface("diagram", "Arch v2", "boxes 2", 2) });
+    try harness.apply(.{ .surface_updated = try makeSurface("diagram", "Arch v2", "boxes 2", 2) });
     try testing.expectEqual(@as(usize, 1), tui.workspace.panes.items.len);
-    try harness.apply(.{ .surface_update = try makeSurface("walkthrough", "core.zig v4", "step 4", 4) });
+    try harness.apply(.{ .surface_updated = try makeSurface("walkthrough", "core.zig v4", "step 4", 4) });
     try testing.expectEqual(@as(usize, 1), tui.workspace.panes.items.len);
 
-    try harness.apply(.{ .surface_update = try makeSurface("existing-board", "Board", "rows", 5) });
+    try harness.apply(.{ .surface_updated = try makeSurface("existing-board", "Board", "rows", 5) });
     try testing.expectEqual(@as(usize, 1), tui.workspace.panes.items.len);
     try testing.expectEqualStrings("Board", tui.findSurface("existing-board").?.title);
 
@@ -13508,7 +13504,7 @@ test "onSyntaxReady re-highlights open surface panes after grammars load" {
         .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "const x = 1;\n" } }} },
     }});
     errdefer content.deinitBody(testing.allocator, parts);
-    try harness.apply(.{ .surface_update = .{
+    try harness.apply(.{ .surface_updated = .{
         .id = try testing.allocator.dupe(u8, "walkthrough"),
         .agent = try testing.allocator.dupe(u8, "s1"),
         .title = try testing.allocator.dupe(u8, "demo.zig"),
@@ -13555,8 +13551,8 @@ test "tui.pick_surface opens surface picker and switches surface pane in place" 
         }
     }.build;
 
-    try harness.apply(.{ .surface_update = try makeSurface("walkthrough", "Loop.zig", "step 1", 1, 1000) });
-    try harness.apply(.{ .surface_update = try makeSurface("diff-demo", "Diff", "patch", 1, 2000) });
+    try harness.apply(.{ .surface_updated = try makeSurface("walkthrough", "Loop.zig", "step 1", 1, 1000) });
+    try harness.apply(.{ .surface_updated = try makeSurface("diff-demo", "Diff", "patch", 1, 2000) });
     try testing.expectEqual(@as(usize, 2), tui.workspace.panes.items.len);
     const surf_pane = tui.workspace.currentTabSurfacePane() orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("diff-demo", surf_pane.feed.surface.?);
@@ -13600,7 +13596,7 @@ test "surface panes do not show background jobs strip" {
     const parts = try content.dupeBody(testing.allocator, &.{.{
         .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "step 1" } }} },
     }});
-    try harness.apply(.{ .surface_update = .{
+    try harness.apply(.{ .surface_updated = .{
         .id = try testing.allocator.dupe(u8, "walkthrough"),
         .agent = try testing.allocator.dupe(u8, "s1"),
         .title = try testing.allocator.dupe(u8, "Loop.zig"),
@@ -13613,7 +13609,7 @@ test "surface panes do not show background jobs strip" {
     try testing.expect(transcript_pane != surf_pane);
 
     const now_ms = std.Io.Clock.real.now(testing.io).toMilliseconds();
-    try harness.apply(.{ .job_start = try makeJob(testing.allocator, "s1/1", "c1", "lua", "watcher", now_ms - 500) });
+    try harness.apply(.{ .job_started = try makeJob(testing.allocator, "s1/1", "c1", "lua", "watcher", now_ms - 500) });
     try tui.showChrome();
 
     try testing.expectEqual(@as(usize, 1), transcript_pane.view.job_rows.len);
@@ -13630,7 +13626,7 @@ test "surface panes do not show background jobs strip" {
     try testing.expectEqual(items_before, surf_pane.feed.transcript.items.items.len);
 }
 
-test "surface_remove drops surface, closes panes across tabs, and falls back to root on last pane" {
+test "surface_removed drops surface, closes panes across tabs, and falls back to root on last pane" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
@@ -13655,16 +13651,16 @@ test "surface_remove drops surface, closes panes across tabs, and falls back to 
         }
     }.call;
 
-    try harness.apply(.{ .surface_update = try makeSurface("dash", "Dashboard") });
+    try harness.apply(.{ .surface_updated = try makeSurface("dash", "Dashboard") });
     try testing.expectEqual(@as(usize, 1), tui.surfaces.items.len);
     try testing.expectEqual(@as(usize, 2), tui.workspace.panes.items.len);
 
-    try harness.apply(.{ .surface_remove = .{ .id = try testing.allocator.dupe(u8, "dash") } });
+    try harness.apply(.{ .surface_removed = .{ .id = try testing.allocator.dupe(u8, "dash") } });
     try testing.expectEqual(@as(usize, 0), tui.surfaces.items.len);
     try testing.expectEqual(@as(usize, 1), tui.workspace.panes.items.len);
     try testing.expect(tui.pane.feed.surface == null);
 
-    try harness.apply(.{ .surface_update = try makeSurface("solo", "Solo") });
+    try harness.apply(.{ .surface_updated = try makeSurface("solo", "Solo") });
     const solo_pane = tui.workspace.firstPaneOnSurface("solo") orelse return error.TestUnexpectedResult;
     const root_pane = tui.pane;
     try tui.closePane(root_pane);
@@ -13673,7 +13669,7 @@ test "surface_remove drops surface, closes panes across tabs, and falls back to 
     try testing.expectEqualStrings("solo", tui.pane.feed.surface.?);
 
     const before_sent = harness.sent.requests.items.len;
-    try harness.apply(.{ .surface_remove = .{ .id = try testing.allocator.dupe(u8, "solo") } });
+    try harness.apply(.{ .surface_removed = .{ .id = try testing.allocator.dupe(u8, "solo") } });
     try testing.expectEqual(@as(usize, 0), tui.surfaces.items.len);
     try testing.expectEqual(@as(usize, 1), tui.workspace.panes.items.len);
     try testing.expect(tui.pane.feed.surface == null);

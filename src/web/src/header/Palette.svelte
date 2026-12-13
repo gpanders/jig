@@ -150,14 +150,14 @@
       pick("Switch model", "Choose a model", () => connection.models.map((choice) => ({
         label: choice.name,
         hint: choice.name === feed.selection.model ? "current" : "",
-        run: () => request("set_model", { agent, model: choice.name }),
+        run: () => request("agent_update", { agent, model: choice.name }),
       })));
     }
     if (known && feed && choices.length > 1) {
       pick("Thinking level", "Choose a thinking level", () => choices.map((level) => ({
         label: level,
         hint: level === feed.selection.level ? "current" : "",
-        run: () => request("set_thinking", { agent, level }),
+        run: () => request("agent_update", { agent, level }),
       })));
     }
     add(sidebar.open ? "Hide sessions" : "Show sessions", () => showSidebar(!sidebar.open));

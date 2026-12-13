@@ -29,7 +29,7 @@
     const agent = surface.agent || pane.connection.root;
     return new Promise((resolve, reject) => {
       pane.connection.request(
-        "run_action",
+        "action_run",
         { agent, name, surface: surface.id, ...(args !== undefined && { args }) },
         (result, error) => {
           if (error) {

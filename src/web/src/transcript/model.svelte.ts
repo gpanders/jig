@@ -149,17 +149,17 @@ export type Item = User | Divider | Notice | Event | Display | Text | Tool | Gro
 // The messages that build the transcript. A replay keeps them and builds the
 // newest first, so a long session shows without building all of it.
 const METHODS = new Set<string>([
-  "user_message", "reply_start", "reply", "thinking_delta", "text_delta", "stream_discard",
-  "tool_call", "tool_start", "tool_output", "tool_progress", "tool_result", "notice", "event", "display", "compaction",
+  "user_message", "reply_started", "reply", "thinking_delta", "text_delta", "stream_discarded",
+  "tool_call", "tool_started", "tool_output", "tool_progress", "tool_result", "notice", "event", "display", "compaction",
 ]);
 
 type Built = Extract<Notification, {
   method:
-    | "user_message" | "reply_start" | "reply" | "thinking_delta" | "text_delta" | "stream_discard"
-    | "tool_call" | "tool_start" | "tool_output" | "tool_progress" | "tool_result" | "notice" | "event" | "display" | "compaction";
+    | "user_message" | "reply_started" | "reply" | "thinking_delta" | "text_delta" | "stream_discarded"
+    | "tool_call" | "tool_started" | "tool_output" | "tool_progress" | "tool_result" | "notice" | "event" | "display" | "compaction";
 }>;
 
-export type TranscriptMessage = Built | Extract<Notification, { method: "replay_start" | "replay_end" }>;
+export type TranscriptMessage = Built | Extract<Notification, { method: "replay_started" | "replay_ended" }>;
 
 // Display records requested per replay page.
 export const REPLAY_PAGE = 120;
@@ -206,7 +206,7 @@ class Builder {
 
   handle(message: Built) {
     switch (message.method) {
-      case "reply_start":
+      case "reply_started":
         this.#startReply(message.params.time);
         break;
       case "reply":
@@ -222,7 +222,7 @@ class Builder {
       }
       case "text_delta": this.delta("assistant", message.params); break;
       case "thinking_delta": this.delta("thinking", message.params); break;
-      case "stream_discard":
+      case "stream_discarded":
         this.discardCalls(message.params.calls ?? []);
         this.discard("assistant", message.params.text);
         this.discard("thinking", message.params.thinking);
@@ -230,7 +230,7 @@ class Builder {
         this.release();
         break;
       case "tool_call": this.call(message.params); break;
-      case "tool_start": this.start(message.params); break;
+      case "tool_started": this.start(message.params); break;
       case "tool_output": this.output(message.params.call_id, message.params.text); break;
       case "tool_progress": this.progress(message.params); break;
       case "tool_result": this.result(message.params); break;
@@ -392,7 +392,7 @@ class Builder {
     return group;
   }
 
-  start(start: Notifications["tool_start"]) {
+  start(start: Notifications["tool_started"]) {
     const tool = this.owner.tools.get(start.call_id);
     if (!tool) return;
     tool.state = "running";
@@ -435,7 +435,7 @@ class Builder {
 }
 
 export function accepts(message: Notification): message is TranscriptMessage {
-  return METHODS.has(message.method) || message.method === "replay_start" || message.method === "replay_end";
+  return METHODS.has(message.method) || message.method === "replay_started" || message.method === "replay_ended";
 }
 
 /** The job that runs the call `id` in the background, if any. */
@@ -526,8 +526,8 @@ export class Transcript {
   }
 
   handle(message: TranscriptMessage) {
-    if (message.method === "replay_start") return this.#replayStart(message.params.prepend);
-    if (message.method === "replay_end") return this.#replayEnd(message.params.cursor);
+    if (message.method === "replay_started") return this.#replayStart(message.params.prepend);
+    if (message.method === "replay_ended") return this.#replayEnd(message.params.cursor);
     if (this.#buffer) this.#buffer.push(message);
     else this.#main.handle(message);
   }
@@ -652,7 +652,7 @@ function chunkReplay(messages: Built[]): Chunk[] {
   let afterText = false;
   messages.forEach((message, index) => {
     const prompt = message.method === "user_message";
-    if (index > start && (prompt || (message.method === "reply_start" && afterText))) {
+    if (index > start && (prompt || (message.method === "reply_started" && afterText))) {
       chunks.push({ messages: messages.slice(start, index), latest: latestBefore });
       start = index;
       latestBefore = latestSeen;
@@ -668,8 +668,8 @@ function chunkReplay(messages: Built[]): Chunk[] {
 
 function messageTime(message: Built) {
   switch (message.method) {
-    case "tool_start": return message.params.started_ms;
-    case "user_message": case "reply_start": case "tool_result": case "display": return message.params.time;
+    case "tool_started": return message.params.started_ms;
+    case "user_message": case "reply_started": case "tool_result": case "display": return message.params.time;
     default: return 0;
   }
 }
