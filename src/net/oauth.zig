@@ -989,11 +989,16 @@ fn handleCallbackBody(gpa: Allocator, io: Io, stream: Io.net.Stream, slot: *Flow
         request.respond("Bad Request\n", .{ .status = .bad_request, .keep_alive = false }) catch {};
         return;
     }
-    const failed = params.err != null;
+    const failed = params.err != null or params.code == null;
     request.respond(if (failed) callback_failed_page else callback_complete_page, .{
         .status = if (failed) .bad_request else .ok,
         .keep_alive = false,
-        .extra_headers = &.{.{ .name = "content-type", .value = "text/html; charset=utf-8" }},
+        .extra_headers = &.{
+            .{ .name = "content-type", .value = "text/html; charset=utf-8" },
+            .{ .name = "cache-control", .value = "no-store" },
+            .{ .name = "content-security-policy", .value = "default-src 'none'; style-src 'unsafe-inline'" },
+            .{ .name = "x-content-type-options", .value = "nosniff" },
+        },
     }) catch {}; // ziglint-ignore: Z026 -- the browser may close the tab before the page is sent
     _ = slot.deliver(params);
 }
@@ -1521,6 +1526,7 @@ test "OAuth 2.1 DCR, PKCE S256, loopback callback, iss check, and refresh round-
 const LoopbackReply = struct {
     status: std.http.Status,
     content_type: []const u8,
+    cache_control: []const u8,
     body: []const u8,
 };
 
@@ -1533,9 +1539,16 @@ fn fetchLoopbackCallback(arena: Allocator, io: Io, url: []const u8) !LoopbackRep
     var resp = try req.receiveHead();
     const status = resp.head.status;
     const content_type = try arena.dupe(u8, resp.head.content_type orelse "");
+    var cache_control: []const u8 = "";
+    var headers = resp.head.iterateHeaders();
+    while (headers.next()) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "cache-control")) {
+            cache_control = try arena.dupe(u8, header.value);
+        }
+    }
     var transfer: [1024]u8 = undefined;
     const body = try resp.reader(&transfer).allocRemaining(arena, .limited(16 * 1024));
-    return .{ .status = status, .content_type = content_type, .body = body };
+    return .{ .status = status, .content_type = content_type, .cache_control = cache_control, .body = body };
 }
 
 test "loopback callback answers with the complete page or the failed page" {
@@ -1563,7 +1576,18 @@ test "loopback callback answers with the complete page or the failed page" {
     const failed = try denied_fetch.await(testing.io);
     try testing.expectEqual(std.http.Status.bad_request, failed.status);
     try testing.expectEqualStrings("text/html; charset=utf-8", failed.content_type);
+    try testing.expectEqualStrings("no-store", failed.cache_control);
     try testing.expectEqualStrings(callback_failed_page, failed.body);
+
+    var missing = try startLogin(testing.allocator, testing.io, &client, mcp_url, null, .{}, &diagnostics);
+    defer missing.deinit();
+    const missing_url = try arena.print("{s}?state={s}", .{ missing.redirect_uri, missing.state });
+    var missing_fetch = try testing.io.concurrent(fetchLoopbackCallback, .{ reply_arena, testing.io, missing_url });
+    defer _ = missing_fetch.cancel(testing.io) catch {}; // ziglint-ignore: Z026 -- the reply is checked after await
+    try testing.expectError(error.OAuth, missing.waitAndExchange(arena, 10_000, .fromSeconds(5), &diagnostics));
+    const missing_reply = try missing_fetch.await(testing.io);
+    try testing.expectEqual(std.http.Status.bad_request, missing_reply.status);
+    try testing.expectEqualStrings(callback_failed_page, missing_reply.body);
 
     var granted = try startLogin(testing.allocator, testing.io, &client, mcp_url, null, .{}, &diagnostics);
     defer granted.deinit();
@@ -1577,6 +1601,7 @@ test "loopback callback answers with the complete page or the failed page" {
     const complete = try granted_fetch.await(testing.io);
     try testing.expectEqual(std.http.Status.ok, complete.status);
     try testing.expectEqualStrings("text/html; charset=utf-8", complete.content_type);
+    try testing.expectEqualStrings("no-store", complete.cache_control);
     try testing.expectEqualStrings(callback_complete_page, complete.body);
 }
 

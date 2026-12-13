@@ -11,9 +11,9 @@
   :root { --bg: #151515; --card: #1f1f1f; --fg: #ececec; --muted: #9a9a9a; --line: #404040; --tone: #6fd08c; }
   .failed { --tone: #ff8a80; }
 }
-html, body { height: 100%; margin: 0; }
-body { display: grid; place-items: center; background: var(--bg); color: var(--fg); font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
-main { width: min(22rem, calc(100% - 2rem)); padding: 2rem 1.5rem 1.5rem; text-align: center; background: var(--card); border: 1px solid var(--line); border-radius: 14px; }
+html { height: 100%; }
+body { min-height: 100%; margin: 0; padding: 1rem 0; box-sizing: border-box; display: grid; place-items: center; background: var(--bg); color: var(--fg); font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { box-sizing: border-box; width: min(22rem, calc(100% - 2rem)); padding: 2rem 1.5rem 1.5rem; text-align: center; background: var(--card); border: 1px solid var(--line); border-radius: 14px; }
 svg { display: block; width: 7.5rem; height: 7.5rem; margin: 0 auto 1rem; overflow: visible; }
 .slot { fill: none; stroke: var(--line); stroke-width: 2; stroke-dasharray: 4 4; }
 .piece { fill: #f7a21b; stroke: #000; stroke-width: 4; stroke-linejoin: round; }
@@ -25,7 +25,7 @@ svg { display: block; width: 7.5rem; height: 7.5rem; margin: 0 auto 1rem; overfl
 .badge path { fill: none; stroke: var(--card); stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
 h1 { margin: 0 0 .25rem; font-size: 1.25rem; font-weight: 600; }
 p { margin: 0; color: var(--muted); }
-.by { margin-top: 1.25rem; font: .75rem ui-monospace, "SF Mono", Menlo, Consolas, monospace; opacity: .7; }
+.by { margin-top: 1.25rem; font: .75rem ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
 @media (prefers-reduced-motion: no-preference) {
   .drop { animation: drop .7s cubic-bezier(.3, 1.45, .5, 1) both; }
   .failed .drop { animation: miss 1.1s ease-out both; }
