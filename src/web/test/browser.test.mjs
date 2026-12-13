@@ -788,3 +788,89 @@ test("split dividers resize panes with mouse drag, persist across reload, and eq
     return Math.abs(w[0] - w[1]) < 4;
   })()`);
 });
+
+test("mobile header keeps title readable, surfaces menu in viewport, and pane header actions reachable", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, ${JSON.stringify('lua jig.ui.surfaces.set("surf-a", { title = "Long Surface Title Alpha With Extra Words", body = "alpha" }, { persist = true }); jig.ui.surfaces.set("surf-b", { title = "Long Surface Title Beta With Extra Words", body = "beta" }, { persist = true })')})`);
+  await until(`document.querySelector("header .surface-pill")?.textContent?.includes("(2)")`);
+
+  await evaluate(`document.querySelector("header .title").click()`);
+  await until(`document.querySelector("header .title-input")`);
+  await evaluate(`(() => {
+    const input = document.querySelector("header .title-input");
+    input.value = "Fix mobile web UI layout issues";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  })()`);
+  await until(`document.querySelector("header .title")?.textContent === "Fix mobile web UI layout issues"`);
+
+  await devtools.send("Emulation.setDeviceMetricsOverride", {
+    width: 390, height: 844, deviceScaleFactor: 2, mobile: true,
+  }, session);
+  try {
+    await until(`document.querySelector('header button[aria-label="More actions"]')`);
+    const titleRect = await evaluate(`(() => {
+      const r = document.querySelector("header .title").getBoundingClientRect();
+      return { left: r.left, right: r.right, width: r.width };
+    })()`);
+    assert.ok(titleRect.width >= 180, `expected readable mobile title width >= 180px, got ${titleRect.width}`);
+
+    await evaluate(`document.querySelector("header .surface-pill").click()`);
+    await until(`document.querySelector("header .surface-menu")`);
+    const menuRect = await evaluate(`(() => {
+      const r = document.querySelector("header .surface-menu").getBoundingClientRect();
+      return { left: r.left, right: r.right, width: r.width };
+    })()`);
+    assert.ok(menuRect.left >= 0, `expected surface menu left >= 0, got ${menuRect.left}`);
+    assert.ok(menuRect.right <= 390, `expected surface menu right <= 390, got ${menuRect.right}`);
+    assert.ok(menuRect.width >= 200, `expected surface menu width >= 200, got ${menuRect.width}`);
+
+    // Open a surface and check that PaneHeader's Close pane button stays within the mobile viewport.
+    await evaluate(`document.querySelector("header .surface-item").click()`);
+    await until(`document.querySelector(".pane .header button[aria-label='Close pane']")`);
+    const paneHeader = await evaluate(`(() => {
+      const close = document.querySelector(".pane .header button[aria-label='Close pane']").getBoundingClientRect();
+      const select = document.querySelector(".pane .header .surface-select")?.getBoundingClientRect() ?? null;
+      return {
+        closeRight: close.right,
+        closeWidth: close.width,
+        select: select ? { left: select.left, right: select.right } : null,
+      };
+    })()`);
+    assert.ok(paneHeader.select !== null, "expected .surface-select when 2 surfaces exist");
+    assert.ok(paneHeader.select.left >= 0 && paneHeader.select.right <= 390, `expected .surface-select within viewport, got ${JSON.stringify(paneHeader.select)}`);
+    assert.ok(paneHeader.closeRight <= 390, `expected Close pane right <= 390, got ${paneHeader.closeRight}`);
+    assert.ok(paneHeader.closeWidth >= 20, `expected Close pane visible, got width ${paneHeader.closeWidth}`);
+
+    // Secondary actions remain reachable via the mobile More menu and stay in viewport.
+    await evaluate(`document.querySelector('header button[aria-label="More actions"]').click()`);
+    await until(`document.querySelector("header .more-menu")`);
+    const moreRect = await evaluate(`(() => {
+      const r = document.querySelector("header .more-menu").getBoundingClientRect();
+      return { left: r.left, right: r.right };
+    })()`);
+    assert.ok(moreRect.left >= 0 && moreRect.right <= 390, `expected More menu within viewport, got ${JSON.stringify(moreRect)}`);
+
+    await evaluate(`document.querySelector('header .more-menu button[data-action="session-info"]').click()`);
+    await until(`document.querySelector("dialog.session-info[open]")`);
+    await evaluate(`document.querySelector('dialog.session-info button[aria-label="Close session info"]').click()`);
+    await until(`!document.querySelector("dialog.session-info[open]")`);
+
+    await evaluate(`document.querySelector('header button[aria-label="More actions"]').click()`);
+    await until(`document.querySelector("header .more-menu")`);
+    await evaluate(`document.querySelector('header .more-menu button[data-action="settings"]').click()`);
+    await until(`document.querySelector("#settings:popover-open")`);
+    const settingsRect = await evaluate(`(() => {
+      const r = document.querySelector("#settings").getBoundingClientRect();
+      return { left: r.left, right: r.right };
+    })()`);
+    assert.ok(settingsRect.left >= 0 && settingsRect.right <= 390, `expected Settings popover within viewport, got ${JSON.stringify(settingsRect)}`);
+    await evaluate(`document.querySelector("#settings").hidePopover()`);
+    await until(`!document.querySelector("#settings:popover-open")`);
+
+    // Close the surface pane back to the agent pane.
+    await evaluate(`document.querySelector(".pane .header button[aria-label='Close pane']").click()`);
+    await until(`!document.querySelector(".surface-view")`);
+  } finally {
+    await devtools.send("Emulation.clearDeviceMetricsOverride", {}, session);
+  }
+});

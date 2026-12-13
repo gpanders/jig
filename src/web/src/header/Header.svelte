@@ -19,19 +19,30 @@
   const anyBlocked = $derived(hasBlockedSession(sidebar.live, sidebar.liveOverrides));
   let input = $state<HTMLInputElement>();
   let surfacesOpen = $state(false);
+  let moreOpen = $state(false);
   let surfaceMenu = $state<HTMLDivElement>();
+  let moreMenu = $state<HTMLDivElement>();
 
   $effect(() => {
-    if (!surfacesOpen) return;
-    if (surfaceList.length === 0) {
+    if (!small.current) moreOpen = false;
+  });
+
+  $effect(() => {
+    if (!surfacesOpen && !moreOpen) return;
+    if (surfacesOpen && surfaceList.length === 0) {
       surfacesOpen = false;
-      return;
+      if (!moreOpen) return;
     }
     const onPointerDown = (event: PointerEvent) => {
-      if (surfaceMenu && !surfaceMenu.contains(event.target as Node)) surfacesOpen = false;
+      const target = event.target as Node;
+      if (surfacesOpen && surfaceMenu && !surfaceMenu.contains(target)) surfacesOpen = false;
+      if (moreOpen && moreMenu && !moreMenu.contains(target)) moreOpen = false;
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") surfacesOpen = false;
+      if (event.key === "Escape") {
+        surfacesOpen = false;
+        moreOpen = false;
+      }
     };
     window.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
@@ -56,6 +67,16 @@
 
   function rename() {
     if (surfaceId == null && connection?.session && connection.known(agent)) app.renaming = true;
+  }
+
+  function toggleSurfaces() {
+    moreOpen = false;
+    surfacesOpen = !surfacesOpen;
+  }
+
+  function toggleMore() {
+    surfacesOpen = false;
+    moreOpen = !moreOpen;
   }
 
   function pickSurface(id: string) {
@@ -100,7 +121,15 @@
     </button>
   {/if}
   {#if connection && agent !== connection.root}
-    <button class="crumb" title="Show the main agent" onclick={() => view(null)}>{connection.title(connection.root) || "Untitled"}</button>
+    {#if small.current}
+      <button class="icon-button" title="Show the main agent" aria-label="Show the main agent" onclick={() => view(null)}>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m15 6-6 6 6 6" />
+        </svg>
+      </button>
+    {:else}
+      <button class="crumb" title="Show the main agent" onclick={() => view(null)}>{connection.title(connection.root) || "Untitled"}</button>
+    {/if}
   {/if}
   {#if app.renaming}
     <input class="title-input" bind:this={input} placeholder={agent === connection?.root ? "Session title (empty clears)" : "Agent title (empty clears)"} onkeydown={keydown} onblur={() => (app.renaming = false)} />
@@ -120,10 +149,18 @@
         class:open={surfacesOpen}
         aria-haspopup="menu"
         aria-expanded={surfacesOpen}
+        aria-label={`Surfaces (${surfaceList.length})`}
         title={surfaceList.length === 1 ? `Show surface: ${surfaceList[0].title || surfaceList[0].id}` : `${surfaceList.length} surfaces in session`}
-        onclick={() => (surfacesOpen = !surfacesOpen)}
+        onclick={toggleSurfaces}
       >
-        Surfaces ({surfaceList.length})
+        {#if small.current}
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
+            <path d="m10 3 7 4-7 4-7-4 7-4Z" /><path d="m3 10 7 4 7-4" /><path d="m3 13.5 7 4 7-4" />
+          </svg>
+          <span>{surfaceList.length}</span>
+        {:else}
+          Surfaces ({surfaceList.length})
+        {/if}
       </button>
       {#if surfacesOpen}
         <div class="surface-menu" role="menu" aria-label="Session surfaces">
@@ -165,8 +202,8 @@
       {/if}
     </div>
   {/if}
-  {#if workspace.focused}
-    {#if !small.current}
+  {#if !small.current}
+    {#if workspace.focused}
       <button class="icon-button" title="Split right" aria-label="Split right" onclick={() => workspace.split("row")}>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
           <rect x="3" y="4" width="18" height="16" rx="2" /><path d="M12 4v16" />
@@ -177,39 +214,103 @@
           <rect x="3" y="4" width="18" height="16" rx="2" /><path d="M3 12h18" />
         </svg>
       </button>
+      <button class="icon-button" title="New tab" aria-label="New tab" onclick={() => workspace.newTab()}>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="16" rx="2" /><path d="M12 8.5v7M8.5 12h7" />
+        </svg>
+      </button>
     {/if}
-    <button class="icon-button" title="New tab" aria-label="New tab" onclick={() => workspace.newTab()}>
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
-        <rect x="3" y="4" width="18" height="16" rx="2" /><path d="M12 8.5v7M8.5 12h7" />
-      </svg>
-    </button>
-  {/if}
-  {#if connection?.session}
-    <button
-      class="icon-button"
-      title="Session info"
-      aria-label="Session info"
-      onclick={() => (app.sessionInfoOpen = true)}
-    >
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <circle cx="12" cy="12" r="9" />
-        <path d="M12 11v5" />
-        <circle cx="12" cy="8" r="0.6" fill="currentColor" />
-      </svg>
-    </button>
+    {#if connection?.session}
+      <button
+        class="icon-button"
+        title="Session info"
+        aria-label="Session info"
+        onclick={() => (app.sessionInfoOpen = true)}
+      >
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="9" />
+          <path d="M12 11v5" />
+          <circle cx="12" cy="8" r="0.6" fill="currentColor" />
+        </svg>
+      </button>
+    {/if}
   {/if}
   <button class="icon-button" title="Commands (Ctrl+K)" aria-label="Commands" onclick={() => (app.paletteOpen = true)}>
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m5 7 5 5-5 5M12 17h7" /></svg>
   </button>
-  <button class="icon-button" title="Settings" aria-label="Settings" popovertarget="settings">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z" /></svg>
-  </button>
+  {#if small.current}
+    <div class="more-picker" bind:this={moreMenu}>
+      <button
+        class="icon-button"
+        class:open={moreOpen}
+        aria-haspopup="menu"
+        aria-expanded={moreOpen}
+        title="More actions"
+        aria-label="More actions"
+        onclick={toggleMore}
+      >
+        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <circle cx="6" cy="12" r="1.7" /><circle cx="12" cy="12" r="1.7" /><circle cx="18" cy="12" r="1.7" />
+        </svg>
+      </button>
+      {#if moreOpen}
+        <div class="more-menu" role="menu" aria-label="More actions">
+          {#if connection?.session}
+            <button
+              class="menu-item"
+              role="menuitem"
+              data-action="session-info"
+              onclick={() => {
+                moreOpen = false;
+                app.sessionInfoOpen = true;
+              }}
+            >Session info</button>
+            {#if surfaceId == null && connection.known(agent)}
+              <button
+                class="menu-item"
+                role="menuitem"
+                data-action="rename"
+                onclick={() => {
+                  moreOpen = false;
+                  rename();
+                }}
+              >{agent === connection.root ? "Rename session" : "Rename agent"}</button>
+            {/if}
+          {/if}
+          {#if workspace.focused}
+            <button
+              class="menu-item"
+              role="menuitem"
+              data-action="new-tab"
+              onclick={() => {
+                moreOpen = false;
+                workspace.newTab();
+              }}
+            >New tab</button>
+          {/if}
+          <button
+            class="menu-item"
+            role="menuitem"
+            data-action="settings"
+            onclick={() => {
+              moreOpen = false;
+              app.settingsOpen = true;
+            }}
+          >Settings</button>
+        </div>
+      {/if}
+    </div>
+  {:else}
+    <button class="icon-button" title="Settings" aria-label="Settings" popovertarget="settings">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z" /></svg>
+    </button>
+  {/if}
 </header>
 
 <style>
-  header { display: flex; align-items: center; gap: 10px; padding: 8px 16px; font-size: var(--small); }
+  header { position: relative; display: flex; align-items: center; gap: 10px; padding: 8px 16px; font-size: var(--small); }
   header > * { white-space: nowrap; }
-  .sidebar-toggle { position: relative; }
+  .sidebar-toggle { position: relative; flex-shrink: 0; }
   .blocked-badge {
     position: absolute; top: 2px; right: 2px; width: 7px; height: 7px; border-radius: 50%;
     background: var(--warning-dot, var(--warning));
@@ -218,7 +319,7 @@
   }
   .grow { flex: 1; }
   .title {
-    border: 1px solid transparent; font-weight: 600; padding: 2px 6px;
+    border: 1px solid transparent; font-weight: 600; padding: 2px 6px; text-align: left;
     overflow: hidden; text-overflow: ellipsis; min-width: 0; max-width: 40ch;
   }
   .title.untitled { color: var(--muted); font-weight: 400; }
@@ -230,23 +331,26 @@
   }
   .crumb::after { content: " ›"; }
   .crumb:hover { color: var(--fg); }
-  .surface-picker { position: relative; }
+  .surface-picker, .more-picker { position: static; flex-shrink: 0; display: flex; align-items: center; }
   .surface-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     border: 1px solid var(--line);
     border-radius: 999px;
     padding: 2px 9px;
     font-size: var(--smaller);
     color: var(--accent);
     background: color-mix(in srgb, var(--accent) 10%, transparent);
+    font-variant-numeric: tabular-nums;
   }
+  .surface-pill svg { width: 15px; height: 15px; flex-shrink: 0; }
   .surface-pill:hover, .surface-pill.open { background: color-mix(in srgb, var(--accent) 18%, transparent); }
-  .surface-menu {
+  .surface-menu, .more-menu {
     position: absolute;
-    top: calc(100% + 6px);
-    right: 0;
+    top: calc(100% + 4px);
+    right: 12px;
     z-index: 40;
-    min-width: 240px;
-    max-width: 340px;
     max-height: 60vh;
     overflow-y: auto;
     display: flex;
@@ -259,6 +363,23 @@
     border-radius: 10px;
     box-shadow: 0 8px 24px rgb(0 0 0 / 16%);
   }
+  .surface-menu {
+    width: min(340px, calc(100% - 24px));
+  }
+  .more-menu {
+    min-width: 180px;
+    max-width: calc(100% - 24px);
+  }
+  .menu-item {
+    border: 0;
+    border-radius: 7px;
+    padding: 8px 10px;
+    text-align: left;
+    background: transparent;
+    font-size: var(--small);
+  }
+  .menu-item:hover { background: var(--soft); }
+  .icon-button.open { background: var(--soft); color: var(--fg); }
   .surface-row { display: flex; align-items: center; gap: 4px; }
   .surface-item {
     flex: 1;
@@ -299,4 +420,12 @@
     white-space: nowrap;
   }
   .surface-split { flex-shrink: 0; }
+  @media (max-width: 760px) {
+    header { gap: 4px; padding: 6px 10px; }
+    .grow { display: none; }
+    .title { flex: 1; max-width: none; padding: 4px 4px; }
+    .title-input { flex: 1; min-width: 0; width: 0; }
+    .surface-pill { padding: 4px 8px; gap: 4px; }
+    .surface-menu { left: 12px; right: 12px; width: auto; }
+  }
 </style>

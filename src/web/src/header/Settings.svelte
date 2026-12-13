@@ -77,7 +77,7 @@
 
 <style>
   [popover] {
-    position: fixed; inset: 46px 12px auto auto; margin: 0; width: 290px;
+    position: fixed; inset: 46px 12px auto auto; margin: 0; width: min(290px, calc(100vw - 24px));
     background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 10px; padding: 12px;
     box-shadow: 0 8px 24px rgb(0 0 0 / 12%); flex-direction: column; gap: 10px; font-size: var(--small);
   }
