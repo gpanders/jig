@@ -81,8 +81,9 @@ pub const Catalog = struct {
     headers: []const Header = &.{},
     /// Sends the provider credential also to a url at another origin.
     credential: bool = false,
-    /// A Lua function that makes models of the decoded body. Null reads the
-    /// OpenAI form `{"data":[{"id":...}]}`.
+    /// A Lua function that turns the decoded body into models. Null reads the
+    /// default form for the provider shape (OpenAI or Gemini), or `models.dev`
+    /// for the global catalog.
     parse: ?i32 = null,
 };
 
@@ -350,7 +351,7 @@ pub fn buildGlobalCatalog(
 ) ResolveError!Provider.CatalogRequest {
     var missing: []const u8 = "";
     const vars: Vars = .{ .env = env };
-    const url = httpUrl(try expandVars(arena, source.url, vars, &missing)) catch return error.BadUrl;
+    const url = try httpUrl(try expandVars(arena, source.url, vars, &missing));
     return .{
         .url = url,
         .credential = null,
@@ -1485,7 +1486,7 @@ test "built-in providers set explicit cache ttl and resolved catalog urls" {
             .name = "anthropic",
             .shape = .anthropic_messages,
             .cache_ttl = 300,
-            .catalog = "https://api.anthropic.com/v1/models",
+            .catalog = "https://api.anthropic.com/v1/models?limit=1000",
         },
         .{
             .name = "openai",
@@ -1497,7 +1498,7 @@ test "built-in providers set explicit cache ttl and resolved catalog urls" {
             .name = "google",
             .shape = .gemini,
             .cache_ttl = 1200,
-            .catalog = "https://generativelanguage.googleapis.com/v1beta/models/",
+            .catalog = "https://generativelanguage.googleapis.com/v1beta/models/?pageSize=1000",
         },
     };
     for (expected) |want| {
@@ -1552,7 +1553,7 @@ test "a model of the google catalog resolves to its streaming endpoint" {
         built.models[0].url,
     );
     try testing.expectEqualStrings(
-        "https://generativelanguage.googleapis.com/v1beta/models/",
+        "https://generativelanguage.googleapis.com/v1beta/models/?pageSize=1000",
         built.provider("google").?.catalog.?.url,
     );
 }

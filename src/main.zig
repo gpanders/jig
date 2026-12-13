@@ -643,7 +643,7 @@ pub fn main(init: std.process.Init) !void {
         .replacer = &replacer,
         .reloader = &reloader,
         .auth_commands = if (auth_commands.entries.len > 0) &auth_commands else null,
-        .catalogs = if (catalogs.states.len > 0) &catalogs else null,
+        .catalogs = if (catalogs.hasWork()) &catalogs else null,
         .models = entries,
         .model = started.model,
         .level = level,

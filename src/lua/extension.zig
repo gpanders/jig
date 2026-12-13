@@ -1187,7 +1187,6 @@ pub const Host = struct {
             for (host.parse_refs.items) |ref| c.luaL_unref(vm.state, c.LUA_REGISTRYINDEX, ref);
             host.parse_refs.clearRetainingCapacity();
             const read = &self.read;
-            // A ref that is not kept here stays held until the VM ends.
             defer {
                 for (read.providers) |entry| if (entry.catalog) |source| if (source.parse) |ref| keep(host, ref);
                 if (read.models.catalog) |source| if (source.parse) |ref| keep(host, ref);
@@ -1715,7 +1714,14 @@ pub const Host = struct {
             reason.* = std.fmt.comptimePrint("it is nested deeper than {d} levels", .{max_catalog_depth});
             return error.Invalid;
         }
-        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch |err| switch (err) {
+        var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch.deinit();
+        const value = std.json.parseFromSliceLeaky(
+            std.json.Value,
+            scratch.allocator(),
+            body,
+            .{},
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 reason.* = "it is not JSON";

@@ -166,7 +166,7 @@
         .url = "https://api.anthropic.com/v1/messages",
         .cache_ttl = 300,
         .catalog = .{
-            .url = "models",
+            .url = "models?limit=1000",
             .headers = .{
                 .{ .name = "anthropic-version", .value = "2026-10-21" },
             },
@@ -184,6 +184,6 @@
         .shape = .gemini,
         .url = "https://generativelanguage.googleapis.com/v1beta/models/",
         .cache_ttl = 1200,
-        .catalog = .{ .url = "." },
+        .catalog = .{ .url = "?pageSize=1000" },
     },
 }

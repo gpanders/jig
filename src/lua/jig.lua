@@ -1127,9 +1127,9 @@ function jig.fs.path.temp() end
 jig.models = {}
 
 ---Where Jig finds metadata for models that their providers do not describe. Jig fills
----missing `cost`, `context_window`, `max_output`, `images`, and `levels` from it, and
----leaves every value that the provider or this file sets. Default: `{ url =
----"https://models.dev/api.json" }`. Set to `nil` to disable.
+---missing `cost`, `context_window`, `max_output`, `images`, `levels`, and `cache_ttl`
+---from it, and leaves every value that the provider or `init.lua` sets. Default:
+---`{ url = "https://models.dev/api.json" }`. Set to `nil` to disable.
 ---@type jig.Catalog?
 jig.models.catalog = { url = "https://models.dev/api.json" }
 

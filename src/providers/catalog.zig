@@ -286,7 +286,9 @@ fn perMillion(text: ?[]const u8) ?f64 {
     const given = text orelse return null;
     const price = std.fmt.parseFloat(f64, given) catch return null;
     if (!std.math.isFinite(price) or price < 0) return null;
-    return price * 1_000_000.0;
+    const scaled = price * 1_000_000.0;
+    if (!std.math.isFinite(scaled)) return null;
+    return scaled;
 }
 
 /// The models of a body in the Gemini form, `{"models":[{"name":...}]}`.
@@ -471,7 +473,7 @@ pub fn enrich(
             continue;
         };
         if (model.remote and matched.non_text_output) continue;
-        try out.append(arena, mergeMeta(model, matched, provider_shape));
+        try out.append(arena, mergeMeta(model, matched, model.shape orelse provider_shape));
     }
     return out.items;
 }
@@ -543,30 +545,49 @@ fn idsMatch(a: []const u8, b: []const u8) bool {
 
 const preferred_providers = [_][]const u8{ "anthropic", "openai", "google" };
 
+fn fuzzyId(entry: *const ModelMeta, model_id: []const u8, bare: []const u8) bool {
+    return idsMatch(entry.id, model_id) or idsMatch(entry.id, bare);
+}
+
+fn preferredIndex(provider: []const u8) ?u8 {
+    for (preferred_providers, 0..) |preferred, idx| {
+        if (std.mem.eql(u8, provider, preferred)) return @intCast(idx);
+    }
+    return null;
+}
+
+fn metaRank(entry: *const ModelMeta, provider_name: []const u8, model_id: []const u8, hint: Hint) ?u8 {
+    if (sameProvider(entry.provider, provider_name, hint)) {
+        if (exactId(entry, model_id, hint.bare)) return 0;
+        if (fuzzyId(entry, model_id, hint.bare)) return 1;
+    }
+    if (entry.provider.len == 0) {
+        if (exactId(entry, model_id, hint.bare)) return 2;
+        if (fuzzyId(entry, model_id, hint.bare)) return 3;
+    }
+    if (std.mem.eql(u8, entry.id, hint.bare)) {
+        return if (preferredIndex(entry.provider)) |idx| 4 + idx else 7;
+    }
+    if (idsMatch(entry.id, hint.bare)) {
+        return if (preferredIndex(entry.provider)) |idx| 8 + idx else 11;
+    }
+    return null;
+}
+
 /// The metadata that best fits the model `model_id` of `provider_name`.
 fn findMeta(meta: Metadata, provider_name: []const u8, model_id: []const u8) ?*const ModelMeta {
     const hint = hintOf(model_id);
+    var best: ?*const ModelMeta = null;
+    var best_rank: u8 = std.math.maxInt(u8);
     for (meta.entries) |*entry| {
-        if (sameProvider(entry.provider, provider_name, hint) and exactId(entry, model_id, hint.bare)) return entry;
+        const rank = metaRank(entry, provider_name, model_id, hint) orelse continue;
+        if (rank == 0) return entry;
+        if (rank < best_rank) {
+            best = entry;
+            best_rank = rank;
+        }
     }
-    for (meta.entries) |*entry| {
-        if (sameProvider(entry.provider, provider_name, hint) and idsMatch(entry.id, hint.bare)) return entry;
-    }
-    for (meta.entries) |*entry| {
-        if (entry.provider.len == 0 and exactId(entry, model_id, hint.bare)) return entry;
-    }
-    for (meta.entries) |*entry| {
-        if (entry.provider.len == 0 and idsMatch(entry.id, hint.bare)) return entry;
-    }
-    for (preferred_providers) |preferred| for (meta.entries) |*entry| {
-        if (std.mem.eql(u8, entry.provider, preferred) and std.mem.eql(u8, entry.id, hint.bare)) return entry;
-    };
-    for (meta.entries) |*entry| if (std.mem.eql(u8, entry.id, hint.bare)) return entry;
-    for (preferred_providers) |preferred| for (meta.entries) |*entry| {
-        if (std.mem.eql(u8, entry.provider, preferred) and idsMatch(entry.id, hint.bare)) return entry;
-    };
-    for (meta.entries) |*entry| if (idsMatch(entry.id, hint.bare)) return entry;
-    return null;
+    return best;
 }
 
 /// `static` and the models of `remote` whose names are not in `static`.
@@ -928,11 +949,12 @@ test "the OpenAI catalog parser reads limits and OpenRouter prices when present"
         \\  {"id":"b","max_input_tokens":100000,"top_provider":{"max_completion_tokens":4096}},
         \\  {"id":"c","pricing":{"prompt":"0.000003","completion":"0.000015",
         \\    "input_cache_read":"0.0000003","input_cache_write":"0.00000375"}},
-        \\  {"id":"d","context_length":0,"max_tokens":0,"pricing":{"prompt":"-1","completion":"NaN"}}
+        \\  {"id":"d","context_length":0,"max_tokens":0,"pricing":{"prompt":"-1","completion":"NaN"}},
+        \\  {"id":"e","pricing":{"prompt":"1e308"}}
         \\]}
     ;
     const list = try parseOpenAi(arena, body, &reason);
-    try testing.expectEqual(4, list.len);
+    try testing.expectEqual(5, list.len);
     try testing.expectEqual(200_000, list[0].context_window);
     try testing.expectEqual(@as(?u32, 8192), list[0].max_output);
     try testing.expectEqual(@as(?meter.Cost, null), list[0].cost);
@@ -945,6 +967,7 @@ test "the OpenAI catalog parser reads limits and OpenRouter prices when present"
     try testing.expectEqual(0, list[3].context_window);
     try testing.expectEqual(@as(?u32, null), list[3].max_output);
     try testing.expectEqual(@as(?meter.Cost, null), list[3].cost);
+    try testing.expectEqual(@as(?meter.Cost, null), list[4].cost);
 }
 
 test "the models.dev catalog parser extracts limits, prices and modalities" {
@@ -1078,4 +1101,23 @@ test "metadata of parsed models keeps provider, id and reasoning" {
     try testing.expectEqualStrings("s", meta.entries[1].id);
     try testing.expect(!meta.entries[1].reasoning);
     try testing.expectEqual(@as(?u32, 30), meta.entries[1].cache_ttl);
+}
+
+test "enrichment uses a model's own shape and fuzzy-matches prefixed ids" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const meta: Metadata = .{ .entries = &.{
+        .{ .provider = "", .id = "vendor/model-4.5", .context_window = 50_000, .reasoning = true },
+        .{ .provider = "alpha", .id = "reasoner", .context_window = 100_000, .reasoning = true },
+    } };
+    const list = [_]config.Model{
+        .{ .name = "prefixed", .id = "vendor/model-4-5", .shape = .openai_responses },
+        .{ .name = "override", .id = "reasoner", .shape = .anthropic_messages },
+    };
+    const out = try enrich(arena, "alpha", .chat_completions, &list, meta);
+    try testing.expectEqual(50_000, out[0].context_window);
+    try testing.expectEqualStrings("xhigh", out[0].levels.max.?);
+    try testing.expectEqual(100_000, out[1].context_window);
+    try testing.expectEqualStrings("max", out[1].levels.max.?);
 }
