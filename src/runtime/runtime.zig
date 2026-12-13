@@ -170,7 +170,7 @@ pub const Socket = struct {
 
     pub fn listen(gpa: Allocator, io: Io, root: []const u8, options: Options) !*Socket {
         const path = try Io.Dir.path.join(gpa, &.{ root, socket_name });
-        defer gpa.free(path);
+        errdefer gpa.free(path);
         const address = try unixAddress(path);
         var server = try address.listen(io, .{});
         errdefer {
@@ -184,9 +184,7 @@ pub const Socket = struct {
     fn serve(gpa: Allocator, io: Io, server: net.Server, options: Options, path: []const u8) !*Socket {
         const self = try gpa.create(Socket);
         errdefer gpa.destroy(self);
-        const owned = try gpa.dupe(u8, path);
-        errdefer gpa.free(owned);
-        self.* = .{ .gpa = gpa, .io = io, .server = server, .options = options, .path = owned };
+        self.* = .{ .gpa = gpa, .io = io, .server = server, .options = options, .path = path };
         self.accepting = try io.concurrent(accept, .{self});
         return self;
     }
@@ -197,10 +195,19 @@ pub const Socket = struct {
             "Io.Threaded.netAcceptPosix starts its cancelable syscall once, outside the loop, " ++
                 "so canceling a blocked accept can hang when a connection arrives at the same time",
         );
-        if (self.stopped.swap(true, .acquire)) return;
-        self.wake();
+        if (self.stopped.swap(true, .acq_rel)) return;
+        const prev = self.io.swapCancelProtection(.blocked);
+        defer _ = self.io.swapCancelProtection(prev);
+        const stream: net.Stream = .{ .socket = self.server.socket };
+        // ziglint-ignore: Z026 -- listening sockets on Darwin and simulated Io return SocketUnconnected
+        stream.shutdown(self.io, .both) catch {};
+        var waker = self.io.concurrent(wake, .{self}) catch blk: {
+            self.wake();
+            break :blk null;
+        };
         if (self.accepting) |*task| task.cancel(self.io);
         self.server.deinit(self.io);
+        if (waker) |*task| task.cancel(self.io);
         self.answering.cancel(self.io);
     }
 
@@ -218,9 +225,9 @@ pub const Socket = struct {
     }
 
     fn accept(self: *Socket) void {
-        while (true) {
+        while (!self.stopped.load(.acquire)) {
             const stream = self.server.accept(self.io) catch |err| switch (err) {
-                error.Canceled => return,
+                error.Canceled, error.SocketNotListening => return,
                 else => continue,
             };
             if (self.stopped.load(.acquire)) {
@@ -809,6 +816,7 @@ test "stop ends the accept task while clients keep connecting" {
         io: Io,
         path: []const u8,
         done: *std.atomic.Value(bool),
+        connected: *Io.Event,
 
         const Self = @This();
 
@@ -816,12 +824,12 @@ test "stop ends the accept task while clients keep connecting" {
             while (!self.done.load(.acquire)) {
                 const address = unixAddress(self.path) catch return;
                 const stream = address.connect(self.io) catch continue;
+                self.connected.set(self.io);
                 stream.close(self.io);
             }
         }
     };
 
-    var done: std.atomic.Value(bool) = .init(false);
     for (0..16) |index| {
         const dir = try testing.allocator.print("{s}/{d}", .{ tmp.path(), index });
         defer testing.allocator.free(dir);
@@ -829,16 +837,20 @@ test "stop ends the accept task while clients keep connecting" {
         const path = try Io.Dir.path.join(testing.allocator, &.{ dir, socket_name });
         defer testing.allocator.free(path);
         const set = try Socket.listen(testing.allocator, io, dir, .{});
-        var connector: Connector = .{ .io = io, .path = path, .done = &done };
+        defer set.destroy();
+        var done: std.atomic.Value(bool) = .init(false);
+        var connected: Io.Event = .unset;
+        var connector: Connector = .{ .io = io, .path = path, .done = &done, .connected = &connected };
         var task = try io.concurrent(Connector.run, .{&connector});
-        try io.sleep(.fromMilliseconds(1), .awake);
+        defer {
+            done.store(true, .release);
+            set.stop();
+            task.await(io);
+        }
+        try connected.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
         const started = Io.Clock.awake.now(io);
         set.stop();
         const elapsed = started.untilNow(io, .awake);
-        set.destroy();
-        done.store(true, .release);
-        task.await(io);
-        done.store(false, .release);
         try testing.expect(elapsed.nanoseconds < 2 * std.time.ns_per_s);
     }
 }
