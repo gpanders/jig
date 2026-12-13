@@ -9011,6 +9011,22 @@ fn journalResumeRun(journal: *Journal) !bool {
     return loaded.resume_run;
 }
 
+/// Whether the latest restart record keeps the work of the root going: it
+/// resumes the run, or it resumes the job that waits for its child agent.
+/// Which of the two the core records depends on whether the child's result
+/// reached the root before the restart.
+fn journalResumesWork(journal: *Journal) !bool {
+    const bytes = try journal.snapshot(testing.allocator);
+    defer testing.allocator.free(bytes);
+    var loaded = try Journal.parse(testing.allocator, bytes);
+    defer loaded.deinit(testing.allocator);
+    if (loaded.resume_run) return true;
+    for (loaded.restart_jobs) |job| {
+        if (std.mem.eql(u8, job.tool, "agent__spawn")) return true;
+    }
+    return false;
+}
+
 test "restart during a reply latches until the turn finishes, then runs hook" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
@@ -9201,7 +9217,7 @@ test "restart while a child agent runs latches until the child finishes and logs
             .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
         );
         try testing.expect(restart.asked);
-        try testing.expect(try journalResumeRun(harness.core.root.journal.?));
+        try testing.expect(try journalResumesWork(harness.core.root.journal.?));
     }
 }
 
