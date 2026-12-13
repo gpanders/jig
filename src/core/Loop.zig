@@ -3368,6 +3368,13 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
                 .stopped, .not_running => self.answer(reply, .job_stop),
             }
         },
+        .surface_remove => |req| {
+            defer self.core.gpa.free(req.id);
+            if (req.id.len == 0) return self.fail(reply, .invalid);
+            const removed = self.core.removeSurfaceInPlace(req.id) catch return self.fail(reply, .busy);
+            if (removed) self.flushSurfaces();
+            self.answer(reply, .surface_remove);
+        },
         .sandbox_run => {
             request.deinit(self.core.gpa);
             self.fail(reply, .unsupported);

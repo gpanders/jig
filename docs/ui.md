@@ -126,4 +126,4 @@ jig.ui.surfaces.set("status", {
 })
 ```
 
-Removing a surface emits `surface_removed` so attached UIs close panes viewing it. Persisted and non-persisted surfaces each retain up to 64 live entries with separate LRU eviction.
+Removing a surface (via `jig.ui.surfaces.set(id, nil)` or the `surface_remove` request from a UI) emits `surface_removed` so attached UIs close panes viewing it. Persisted and non-persisted surfaces each retain up to 64 live entries with separate LRU eviction.

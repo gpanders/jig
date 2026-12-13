@@ -11,6 +11,7 @@ export const requests: Record<string, string> = {
   agent_update: "Update one or more properties of an agent: model, reasoning level, title, or working directory.",
   action_run: "Run a named action on an agent, such as compact, or stop on one running tool call by its id.",
   job_stop: "Stop a background job.",
+  surface_remove: "Remove a session surface by id.",
   dialog_reply: "Reply to or cancel a dialog, such as a permission question.",
   action_reply: "Return the result of a UI action that the core asked for, or the reason it failed.",
   sandbox_run: "Ask whether a command in the sandbox may run. The sandbox sends it, not a UI.",

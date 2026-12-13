@@ -207,6 +207,7 @@ export interface Requests {
   agent_update: AgentUpdate;
   action_run: { agent: string; name: string; call_id?: string; surface?: string; args?: unknown };
   job_stop: { id: string };
+  surface_remove: SurfaceRemove;
   dialog_reply: Reply;
   action_reply: ActionReply;
   sandbox_run: SandboxRun;
@@ -227,6 +228,7 @@ export interface Results {
   agent_update: null;
   action_run: unknown;
   job_stop: null;
+  surface_remove: null;
   dialog_reply: null;
   action_reply: null;
   sandbox_run: Checked;

@@ -254,6 +254,15 @@ fn commitSetLocked(self: *Surfaces, input: CommitInput) CommitError!?Changed {
 
 /// Removes surface `id` if present and queues a removal change. Returns whether it existed.
 pub fn remove(self: *Surfaces, id: []const u8, time: i64) Allocator.Error!bool {
+    return self.removeInternal(id, time, true);
+}
+
+/// Removes surface `id` if present and queues a removal change without invoking the notify callback.
+pub fn removeQuiet(self: *Surfaces, id: []const u8, time: i64) Allocator.Error!bool {
+    return self.removeInternal(id, time, false);
+}
+
+fn removeInternal(self: *Surfaces, id: []const u8, time: i64, notify: bool) Allocator.Error!bool {
     const result = blk: {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
@@ -269,7 +278,7 @@ pub fn remove(self: *Surfaces, id: []const u8, time: i64) Allocator.Error!bool {
             .time = time,
             .persist = was_persisted,
         } });
-        break :blk self.takeNotify();
+        break :blk if (notify) self.takeNotify() else null;
     };
     if (result) |cb| cb.notify(cb.ctx);
     return true;

@@ -508,6 +508,7 @@ pub const Response = struct {
         /// core actions and actions that return nothing.
         action_run: Json,
         job_stop,
+        surface_remove,
         dialog_reply,
         action_reply,
         /// Verdict and optional profile for a shimmed command.
@@ -575,7 +576,7 @@ pub const Response = struct {
             /// The method is not offered here.
             unsupported,
             /// The params do not fit the method. To `agent_update`: `cwd`
-            /// is not a directory.
+            /// is not a directory. To `surface_remove`: `id` is empty.
             invalid,
             /// The client could not read the result. The core never sends it.
             unreadable,
@@ -1125,6 +1126,10 @@ pub const Request = struct {
         },
         /// Stops the running background job with this `<session>/<n>` id.
         job_stop: struct { id: []const u8 },
+        /// Removes the session surface with `id` if present. Broadcasts
+        /// `surface_removed` to attached clients and journals the removal for
+        /// persisted surfaces. Idempotent when no surface has `id`.
+        surface_remove: SurfaceRemove,
         /// The user answered or cancelled an open dialog.
         dialog_reply: dialogs.Reply,
         /// The outcome of the `action_run` with this id: a JSON `result`,

@@ -1738,6 +1738,7 @@ pub const Tui = struct {
                 .interrupt,
                 .agent_update,
                 .job_stop,
+                .surface_remove,
                 .dialog_reply,
                 .action_reply,
                 .stop,

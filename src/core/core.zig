@@ -2316,6 +2316,12 @@ pub const Core = struct {
         return self.surfaces.remove(id, time);
     }
 
+    /// Removes surface `id` if present without posting a loop event. Returns whether it existed.
+    pub fn removeSurfaceInPlace(self: *Core, id: []const u8) std.mem.Allocator.Error!bool {
+        const time = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        return self.surfaces.removeQuiet(id, time);
+    }
+
     /// Returns an owned copy of surface `id`, or null when absent.
     pub fn getSurface(self: *Core, gpa: std.mem.Allocator, id: []const u8) std.mem.Allocator.Error!?protocol.Surface {
         return self.surfaces.get(gpa, id);
@@ -26714,5 +26720,69 @@ test "agent_update applies model, level, and title together and rejects invalid 
         const title = try harness.core.titleOf(harness.core.id, testing.allocator);
         defer if (title) |t| testing.allocator.free(t);
         try testing.expectEqualStrings("Unified update", title.?);
+    }
+}
+
+test "surface_remove request removes surfaces, broadcasts removal, persists, and is idempotent" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var tmp = try helpers.TempDir.init(io);
+        defer tmp.cleanup();
+        const sid = "20260102T030405-0123abcd";
+        const journal = try testing.allocator.create(Journal);
+        try journal.create(io, tmp.dir, sid, "/work");
+
+        {
+            var second: EventLog = .{ .io = io };
+            defer second.deinit();
+
+            var harness: Harness = undefined;
+            var options = testOptions(&.{});
+            options.session_id = sid;
+            options.journal = journal;
+            try harness.initOptions(io, &.{}, options);
+            defer harness.deinit();
+            harness.log.skip = helpers.isActionState;
+
+            try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
+            try second.waitFor(.response, 1);
+
+            const parts = [_]protocol.Part{.{
+                .bundle = .{ .entries = &.{.{ .mime = "text/plain", .value = .{ .text = "hello" } }} },
+            }};
+            try harness.core.setSurface(.{
+                .id = "dash",
+                .title = "Dashboard",
+                .parts = &parts,
+                .persist = true,
+            });
+            try harness.log.waitFor(.surface_updated, 1);
+            try second.waitFor(.surface_updated, 1);
+
+            try testing.expectEqual(
+                .invalid,
+                try harness.roundTrip(.{ .surface_remove = .{ .id = try testing.allocator.dupe(u8, "") } }),
+            );
+
+            try testing.expectEqual(
+                .ok,
+                try harness.roundTrip(.{ .surface_remove = .{ .id = try testing.allocator.dupe(u8, "dash") } }),
+            );
+            try harness.log.waitFor(.surface_removed, 1);
+            try second.waitFor(.surface_removed, 1);
+
+            try testing.expectEqual(
+                .ok,
+                try harness.roundTrip(.{ .surface_remove = .{ .id = try testing.allocator.dupe(u8, "dash") } }),
+            );
+            try testing.expectEqual(@as(usize, 1), harness.log.count(.surface_removed));
+        }
+
+        var reopened: Journal = undefined;
+        const loaded = try reopened.open(testing.allocator, io, tmp.dir, sid, null);
+        defer loaded.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 0), loaded.surfaces.len);
     }
 }

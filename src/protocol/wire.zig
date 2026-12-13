@@ -771,6 +771,7 @@ test "every request is one line and reads back as the same request" {
         .{ .id = 22, .method = .{ .status = .{} } },
         .{ .id = 24, .method = .{ .status = .{ .agent = "20260102T030405-0123abcd" } } },
         .{ .id = 23, .method = .{ .job_stop = .{ .id = "s/1" } } },
+        .{ .id = 25, .method = .{ .surface_remove = .{ .id = "walkthrough" } } },
         .{ .id = std.math.maxInt(protocol.RequestId), .method = .{ .interrupt = "" } },
     };
     const MethodTag = std.meta.Tag(Request.Method);
