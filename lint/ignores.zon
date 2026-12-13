@@ -17,7 +17,7 @@
         .{ .path = "lua/library.zig", .bare = 2 },
         .{ .path = "main.zig", .bare = 2 },
         .{ .path = "net/http.zig", .bare = 16 },
-        .{ .path = "net/oauth.zig", .bare = 9 },
+        .{ .path = "net/oauth.zig", .bare = 8 },
         .{ .path = "net/tls.zig", .bare = 2 },
         .{ .path = "providers/auth.zig", .bare = 5 },
         .{ .path = "providers/catalog.zig", .bare = 6 },

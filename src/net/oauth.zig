@@ -14,6 +14,8 @@ const max_metadata_bytes = 256 * 1024;
 const max_token_bytes = 256 * 1024;
 const callback_read_timeout: Io.Duration = .fromSeconds(5);
 const max_concurrent_callbacks: u32 = 16;
+const callback_complete_page = @embedFile("oauth_complete.html");
+const callback_failed_page = @embedFile("oauth_failed.html");
 
 pub const Diagnostics = http_client.Diagnostics;
 
@@ -987,15 +989,12 @@ fn handleCallbackBody(gpa: Allocator, io: Io, stream: Io.net.Stream, slot: *Flow
         request.respond("Bad Request\n", .{ .status = .bad_request, .keep_alive = false }) catch {};
         return;
     }
-    const html = if (params.err != null)
-        "<!doctype html><html><body><h3>Authentication failed.</h3><p>You can close this tab.</p></body></html>"
-    else
-        "<!doctype html><html><body><h3>Authentication complete.</h3><p>You can close this tab.</p></body></html>";
-    request.respond(html, .{
-        .status = if (params.err != null) .bad_request else .ok,
+    const failed = params.err != null;
+    request.respond(if (failed) callback_failed_page else callback_complete_page, .{
+        .status = if (failed) .bad_request else .ok,
         .keep_alive = false,
         .extra_headers = &.{.{ .name = "content-type", .value = "text/html; charset=utf-8" }},
-    }) catch {}; // ziglint-ignore: Z026
+    }) catch {}; // ziglint-ignore: Z026 -- the browser may close the tab before the page is sent
     _ = slot.deliver(params);
 }
 
@@ -1517,6 +1516,77 @@ test "OAuth 2.1 DCR, PKCE S256, loopback callback, iss check, and refresh round-
     const refreshed2 = try refresh(arena, &client, refreshed, 30_000, &diagnostics);
     try testing.expectEqualStrings("acc-3", refreshed2.access);
     try testing.expectEqualStrings("ref-2", refreshed2.refresh.?);
+}
+
+const LoopbackReply = struct {
+    status: std.http.Status,
+    content_type: []const u8,
+    body: []const u8,
+};
+
+fn fetchLoopbackCallback(arena: Allocator, io: Io, url: []const u8) !LoopbackReply {
+    var client: http_client.Client = .{ .allocator = testing.allocator, .io = io };
+    defer client.deinit();
+    var req = try client.request(.GET, try std.Uri.parse(url), .{});
+    defer req.deinit();
+    try req.sendBodiless();
+    var resp = try req.receiveHead();
+    const status = resp.head.status;
+    const content_type = try arena.dupe(u8, resp.head.content_type orelse "");
+    var transfer: [1024]u8 = undefined;
+    const body = try resp.reader(&transfer).allocRemaining(arena, .limited(16 * 1024));
+    return .{ .status = status, .content_type = content_type, .body = body };
+}
+
+test "loopback callback answers with the complete page or the failed page" {
+    var fake: FakeOAuthServer = undefined;
+    try fake.start(testing.io);
+    defer fake.deinit();
+
+    var client: http_client.Client = .{ .allocator = testing.allocator, .io = testing.io };
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reply_arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer reply_arena_state.deinit();
+    const reply_arena = reply_arena_state.allocator();
+    const mcp_url = try arena.print("{s}/mcp", .{fake.baseUrl()});
+    var diagnostics: Diagnostics = .{};
+
+    var denied = try startLogin(testing.allocator, testing.io, &client, mcp_url, null, .{}, &diagnostics);
+    defer denied.deinit();
+    const denied_url = try arena.print("{s}?error=access_denied&state={s}", .{ denied.redirect_uri, denied.state });
+    var denied_fetch = try testing.io.concurrent(fetchLoopbackCallback, .{ reply_arena, testing.io, denied_url });
+    defer _ = denied_fetch.cancel(testing.io) catch {}; // ziglint-ignore: Z026 -- the reply is checked after await
+    try testing.expectError(error.OAuth, denied.waitAndExchange(arena, 10_000, .fromSeconds(5), &diagnostics));
+    const failed = try denied_fetch.await(testing.io);
+    try testing.expectEqual(std.http.Status.bad_request, failed.status);
+    try testing.expectEqualStrings("text/html; charset=utf-8", failed.content_type);
+    try testing.expectEqualStrings(callback_failed_page, failed.body);
+
+    var granted = try startLogin(testing.allocator, testing.io, &client, mcp_url, null, .{}, &diagnostics);
+    defer granted.deinit();
+    const granted_url = try arena.print(
+        "{s}?code=code-123&state={s}&iss={s}",
+        .{ granted.redirect_uri, granted.state, fake.baseUrl() },
+    );
+    var granted_fetch = try testing.io.concurrent(fetchLoopbackCallback, .{ reply_arena, testing.io, granted_url });
+    defer _ = granted_fetch.cancel(testing.io) catch {}; // ziglint-ignore: Z026 -- the reply is checked after await
+    _ = try granted.waitAndExchange(arena, 10_000, .fromSeconds(5), &diagnostics);
+    const complete = try granted_fetch.await(testing.io);
+    try testing.expectEqual(std.http.Status.ok, complete.status);
+    try testing.expectEqualStrings("text/html; charset=utf-8", complete.content_type);
+    try testing.expectEqualStrings(callback_complete_page, complete.body);
+}
+
+test "callback pages are at most 4 KiB and load nothing from the network" {
+    for ([_][]const u8{ callback_complete_page, callback_failed_page }) |page| {
+        try testing.expect(page.len <= 4096);
+        for ([_][]const u8{ "://", "<script", "<link", "<img", "url(", "@import" }) |needle| {
+            try testing.expect(std.mem.find(u8, page, needle) == null);
+        }
+    }
 }
 
 test "OAuth 2.1 rejects foreign PRM resource, missing S256, and iss mismatch" {
