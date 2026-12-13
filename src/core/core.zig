@@ -123,6 +123,7 @@ pub const Core = struct {
     reload: ?Reload,
     compaction: compaction.Settings,
     cache_warm: cache.Settings,
+    idle_compress_s: u32,
     limits: agents.Limits,
     lua: tools.lua.Limits,
     store: Store,
@@ -348,6 +349,8 @@ pub const Core = struct {
         warm_fired: struct { generation: u64, canceled: bool },
         /// An idle cache-warming ping finished.
         warm_pinged: WarmResult,
+        /// The shared per-agent idle compression timer expired.
+        idle_compress_fired: struct { generation: u64 },
     };
 
     /// Shared cancel handle between the loop and one idle cache-warming worker.
@@ -699,6 +702,9 @@ pub const Core = struct {
         caller: ?actions.Caller = null,
         compaction: compaction.Settings = .{},
         cache_warm: cache.Settings = .{},
+        /// Seconds an agent must remain quiescent before its journal trims and compresses.
+        /// Set to 0 to disable live idle compression.
+        idle_compress_s: u32 = 300,
         limits: agents.Limits = .{},
         lua: tools.lua.Limits = .{},
         retry: RetryPolicy = .{},
@@ -929,6 +935,7 @@ pub const Core = struct {
             .sessions = sessions,
             .compaction = options.compaction,
             .cache_warm = options.cache_warm,
+            .idle_compress_s = options.idle_compress_s,
             .limits = options.limits,
             .lua = options.lua,
             .store = store,
@@ -2155,7 +2162,7 @@ pub const Core = struct {
             },
             .dialog_closed, .catalog, .models => {},
             .action_ended => |ended| ended.outcome.deinit(self.gpa),
-            .delivered, .stale, .marked, .worked, .warm_fired => {},
+            .delivered, .stale, .marked, .worked, .warm_fired, .idle_compress_fired => {},
             .warm_pinged => |res| res.deinit(self.gpa),
             .moved => |id| self.gpa.free(id),
             .disconnected => |closed| closed.forgotten.set(self.io),
@@ -2203,8 +2210,9 @@ pub const Core = struct {
 
     pub fn journalInfo(self: *Core, agent: []const u8, gpa: std.mem.Allocator) struct { path: []u8, bytes: ?u64 } {
         const dir = self.session_dir orelse return .{ .path = &.{}, .bytes = null };
-        var rel_buf: [Journal.id_len + "/agents/".len + 20 + Journal.extension.len]u8 = undefined;
-        const rel = if (agent.len == 0 or std.mem.eql(u8, agent, self.id))
+        const is_root = agent.len == 0 or std.mem.eql(u8, agent, self.id);
+        var rel_buf: [Journal.id_len + "/agents/".len + 20 + Journal.compressed_extension.len]u8 = undefined;
+        const plain_rel = if (is_root)
             std.mem.print(&rel_buf, "{s}" ++ Journal.extension, .{self.id}) catch
                 return .{ .path = &.{}, .bytes = null }
         else
@@ -2213,11 +2221,27 @@ pub const Core = struct {
                 protocol.agentNumber(agent),
             }) catch return .{ .path = &.{}, .bytes = null };
 
-        const st = dir.statFile(self.io, rel, .{}) catch return .{ .path = &.{}, .bytes = null };
+        const found: struct { rel: []const u8, size: u64 } = if (dir.statFile(self.io, plain_rel, .{})) |st|
+            .{ .rel = plain_rel, .size = st.size }
+        else |err| switch (err) {
+            error.FileNotFound => blk: {
+                const gz_rel = if (is_root)
+                    std.mem.print(&rel_buf, "{s}" ++ Journal.compressed_extension, .{self.id}) catch
+                        return .{ .path = &.{}, .bytes = null }
+                else
+                    std.mem.print(&rel_buf, "{s}/agents/{s}" ++ Journal.compressed_extension, .{
+                        self.id,
+                        protocol.agentNumber(agent),
+                    }) catch return .{ .path = &.{}, .bytes = null };
+                const st = dir.statFile(self.io, gz_rel, .{}) catch return .{ .path = &.{}, .bytes = null };
+                break :blk .{ .rel = gz_rel, .size = st.size };
+            },
+            else => return .{ .path = &.{}, .bytes = null },
+        };
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const len = dir.realPathFile(self.io, rel, &path_buf) catch return .{ .path = &.{}, .bytes = st.size };
-        const full = gpa.dupe(u8, path_buf[0..len]) catch return .{ .path = &.{}, .bytes = st.size };
-        return .{ .path = full, .bytes = st.size };
+        const len = dir.realPathFile(self.io, found.rel, &path_buf) catch return .{ .path = &.{}, .bytes = found.size };
+        const full = gpa.dupe(u8, path_buf[0..len]) catch return .{ .path = &.{}, .bytes = found.size };
+        return .{ .path = full, .bytes = found.size };
     }
 
     pub fn deinit(self: *Core) void {
@@ -3165,6 +3189,18 @@ pub const Core = struct {
         self.events.putUncancelable(self.io, .{ .warm_fired = .{
             .generation = generation,
             .canceled = canceled,
+        } }) catch unreachable;
+    }
+
+    pub fn idleCompressWaitWorker(self: *Core, generation: u64, wait_ns: u64, cancel: *WarmCancel) void {
+        defer cancel.release(self.gpa);
+        const timeout: std.Io.Timeout = .{ .duration = .{
+            .raw = .fromNanoseconds(@intCast(@min(wait_ns, std.math.maxInt(i64)))),
+            .clock = .awake,
+        } };
+        if (cancel.abort.wait(self.io, timeout)) return;
+        self.events.putUncancelable(self.io, .{ .idle_compress_fired = .{
+            .generation = generation,
         } }) catch unreachable;
     }
 
@@ -4828,6 +4864,7 @@ fn testOptions(providers: []const Core.NamedProvider) Core.Options {
         .cwd = "/work",
         .session_id = "s",
         .retry = .{ .base_delay_ms = 0, .jitter = false },
+        .idle_compress_s = 0,
     };
 }
 test "published values reach the UI as they change and in the attach snapshot" {
@@ -26970,5 +27007,245 @@ test "surface_remove request removes surfaces, broadcasts removal, persists, and
         const loaded = try reopened.open(testing.allocator, io, tmp.dir, sid, null);
         defer loaded.deinit(testing.allocator);
         try testing.expectEqual(@as(usize, 0), loaded.surfaces.len);
+    }
+}
+
+fn waitForFile(io: std.Io, dir: std.Io.Dir, path: []const u8) !void {
+    for (0..100) |_| {
+        if (dir.statFile(io, path, .{})) |_| return else |_| {}
+        try std.Io.sleep(io, .fromMilliseconds(50), .awake);
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn waitForStep(io: std.Io, script: *helpers.Scripted, step: usize) !helpers.Scripted.Request {
+    for (0..200) |_| {
+        if (script.answered(step)) |req| return req;
+        try std.Io.sleep(io, .fromMilliseconds(50), .awake);
+    }
+    return error.Timeout;
+}
+
+fn testIdleCompressRootAndChild(io: std.Io, unload: Core.Unload) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = try helpers.TempDir.init(io);
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "sessions");
+    const sessions_dir = try tmp.dir.openDir(io, "sessions", .{ .iterate = true });
+    defer sessions_dir.close(io);
+    const sid = "20260102T030405-0123abcd";
+    const child_id = sid ++ "/1";
+
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(io, sessions_dir, sid, "/work");
+
+    try sessions_dir.createDirPath(io, sid ++ "/output");
+    try sessions_dir.writeFile(io, .{ .sub_path = sid ++ "/output/spill.txt", .data = "spilled tool output\n" });
+    try sessions_dir.createDirPath(io, sid ++ "/artifacts");
+    try sessions_dir.writeFile(io, .{ .sub_path = sid ++ "/artifacts/dead.txt", .data = "unreferenced artifact\n" });
+    try sessions_dir.writeFile(io, .{ .sub_path = sid ++ "/artifacts/live.html", .data = "<h1>keep</h1>\n" });
+    const disp_parts = [_]Journal.Display.Part{.{
+        .artifacts = &.{.{ .mime = tools.content.mime_html, .file = "live.html", .bytes = 14 }},
+    }};
+    _ = try journal.display(&disp_parts, 1);
+    const big_event = try arena.alloc(u8, 80 * 1024);
+    @memset(big_event, 'z');
+    _ = try journal.event("test", big_event, &.{}, false);
+
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.session_id = sid;
+    options.session_dir = sessions_dir;
+    options.journal = journal;
+    options.unload_quiescent = unload;
+    options.idle_compress_s = 300;
+
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{
+        .{
+            .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"worker\",\"prompt\":\"first task\"}")},
+            .finish = .tool_calls,
+            .prompt = "start",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "start" },
+        .{ .text = &.{"child done"}, .prompt = "first task", .hold = true },
+        .{ .text = &.{"all done"}, .prompt = "start" },
+        .{
+            .calls = &.{toolCall("m", "agent__message", "{\"to\":1,\"text\":\"wake up\"}")},
+            .finish = .tool_calls,
+            .prompt = "start",
+        },
+        .{ .text = &.{"messaged"}, .prompt = "start" },
+        .{ .text = &.{"child awake"}, .prompt = "first task", .hold = true },
+        .{ .text = &.{"resumed"}, .prompt = "start" },
+    }, options);
+    defer harness.deinit();
+
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .prompt_send = .{
+        .agent = try testing.allocator.dupe(u8, sid),
+        .text = try testing.allocator.dupe(u8, "start"),
+    } }));
+    _ = try waitForStep(io, &harness.script, 1);
+    harness.script.release();
+    try harness.script.waitForCount(4);
+    try harness.waitIdle(child_id);
+    try harness.waitIdle(sid);
+
+    _ = try sessions_dir.statFile(io, sid ++ ".jsonl", .{});
+    _ = try sessions_dir.statFile(io, sid ++ "/agents/1.jsonl", .{});
+
+    try std.Io.sleep(io, .fromSeconds(295), .awake);
+    _ = try harness.roundTrip(.{ .status = .{} });
+    _ = try sessions_dir.statFile(io, sid ++ ".jsonl", .{});
+    _ = try sessions_dir.statFile(io, sid ++ "/agents/1.jsonl", .{});
+
+    try std.Io.sleep(io, .fromSeconds(10), .awake);
+    try waitForFile(io, sessions_dir, sid ++ ".jsonl.gz");
+    try waitForFile(io, sessions_dir, sid ++ "/agents/1.jsonl.gz");
+    try waitForFile(io, sessions_dir, sid ++ "/artifacts/live.html.gz");
+
+    try testing.expectError(error.FileNotFound, sessions_dir.statFile(io, sid ++ ".jsonl", .{}));
+    try testing.expectError(error.FileNotFound, sessions_dir.statFile(io, sid ++ "/agents/1.jsonl", .{}));
+    _ = try sessions_dir.statFile(io, sid ++ "/output/spill.txt", .{});
+    try testing.expectError(error.FileNotFound, sessions_dir.statFile(io, sid ++ "/output/spill.txt.gz", .{}));
+    try testing.expectError(error.FileNotFound, sessions_dir.statFile(io, sid ++ "/artifacts/dead.txt", .{}));
+
+    const root_info = harness.core.journalInfo(sid, testing.allocator);
+    defer testing.allocator.free(root_info.path);
+    try testing.expectStringEndsWith(root_info.path, ".jsonl.gz");
+    try testing.expect((root_info.bytes orelse 0) > 0);
+
+    const child_hist = (try harness.core.readHistory(arena, child_id, null, false)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 2), child_hist.len);
+
+    var root_replay: EventLog = .{ .io = io };
+    defer root_replay.deinit();
+    try harness.sendFrom(root_replay.deliveries(), .{ .replay = .{ .agent = try testing.allocator.dupe(u8, sid) } });
+    try root_replay.waitFor(.replay_ended, 1);
+    var root_users: usize = 0;
+    for (root_replay.events.items) |ev| if (ev == .user_message) {
+        root_users += 1;
+    };
+    try testing.expectEqual(@as(usize, 1), root_users);
+
+    var child_replay: EventLog = .{ .io = io };
+    defer child_replay.deinit();
+    try harness.sendFrom(child_replay.deliveries(), .{
+        .replay = .{ .agent = try testing.allocator.dupe(u8, child_id) },
+    });
+    try child_replay.waitFor(.replay_ended, 1);
+    var child_users: usize = 0;
+    for (child_replay.events.items) |ev| if (ev == .user_message) {
+        child_users += 1;
+    };
+    try testing.expectEqual(@as(usize, 1), child_users);
+
+    try testing.expectError(error.FileNotFound, sessions_dir.statFile(io, sid ++ ".jsonl", .{}));
+    try testing.expectError(error.FileNotFound, sessions_dir.statFile(io, sid ++ "/agents/1.jsonl", .{}));
+
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .prompt_send = .{
+        .agent = try testing.allocator.dupe(u8, sid),
+        .text = try testing.allocator.dupe(u8, "resume"),
+    } }));
+    _ = try waitForStep(io, &harness.script, 5);
+    harness.script.release();
+    try harness.script.waitForCount(8);
+    try harness.waitIdle(child_id);
+    try harness.waitIdle(sid);
+
+    _ = try sessions_dir.statFile(io, sid ++ ".jsonl", .{});
+    _ = try sessions_dir.statFile(io, sid ++ "/agents/1.jsonl", .{});
+    try testing.expectError(error.FileNotFound, sessions_dir.statFile(io, sid ++ ".jsonl.gz", .{}));
+    try testing.expectError(error.FileNotFound, sessions_dir.statFile(io, sid ++ "/agents/1.jsonl.gz", .{}));
+
+    const answered = harness.script.answered(6) orelse return error.TestUnexpectedResult;
+    const child_msgs = answered.messages;
+    try testing.expectEqualStrings("wake up", child_msgs[child_msgs.len - 1].user.text);
+}
+
+test "idle compression trims and compresses root and child, replays gz, and inflates on resume" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        try testIdleCompressRootAndChild(io, .immediately);
+        try testIdleCompressRootAndChild(io, .never);
+    }
+}
+
+test "idle compression pauses while root cache warming is active and arms once warming stops" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var tmp = try helpers.TempDir.init(io);
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "sessions");
+        const sessions_dir = try tmp.dir.openDir(io, "sessions", .{ .iterate = true });
+        defer sessions_dir.close(io);
+        const sid = "20260102T030405-fedc9876";
+
+        const journal = try testing.allocator.create(Journal);
+        try journal.create(io, sessions_dir, sid, "/work");
+
+        const warm_model = [_]models.Entry{.{
+            .name = "opus",
+            .id = "claude-opus",
+            .provider = "fake",
+            .shape = .anthropic_messages,
+            .max_output = 4096,
+            .context_window = 200_000,
+            .cost = .{ .input = 5.0, .output = 25.0, .cache_read = 0.5, .cache_write = 6.25 },
+            .cache_ttl = 300,
+        }};
+        var options = testOptions(&.{});
+        options.models = &warm_model;
+        options.model = 0;
+        options.session_id = sid;
+        options.session_dir = sessions_dir;
+        options.journal = journal;
+        options.idle_compress_s = 300;
+        options.cache_warm = .{ .enabled = true, .max_idle_s = 600, .min_tokens = 4096 };
+
+        const steps = [_]helpers.Scripted.Step{
+            .{ .text = &.{"hello"}, .usage = .{ .input = 10, .output = 5, .cache_write = 50_000 } },
+            .{ .text = &.{"."}, .usage = .{ .input = 1, .output = 1, .cache_read = 50_000 } },
+            .{ .text = &.{"."}, .usage = .{ .input = 1, .output = 1, .cache_read = 50_000 } },
+        };
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &steps, options);
+        defer harness.deinit();
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .prompt_send = .{
+            .agent = try testing.allocator.dupe(u8, sid),
+            .text = try testing.allocator.dupe(u8, "hi"),
+        } }));
+        try harness.log.waitForRunEnds(1);
+
+        try std.Io.sleep(io, .fromSeconds(270), .awake);
+        try harness.script.waitForCount(2);
+        try std.Io.sleep(io, .fromSeconds(60), .awake);
+        _ = try harness.roundTrip(.{ .status = .{} });
+        _ = try sessions_dir.statFile(io, sid ++ ".jsonl", .{});
+        try testing.expectError(error.FileNotFound, sessions_dir.statFile(io, sid ++ ".jsonl.gz", .{}));
+
+        try std.Io.sleep(io, .fromSeconds(210), .awake);
+        try harness.script.waitForCount(3);
+        try std.Io.sleep(io, .fromSeconds(10), .awake);
+        _ = try harness.roundTrip(.{ .status = .{} });
+        _ = try sessions_dir.statFile(io, sid ++ ".jsonl", .{});
+
+        try std.Io.sleep(io, .fromSeconds(280), .awake);
+        _ = try harness.roundTrip(.{ .status = .{} });
+        _ = try sessions_dir.statFile(io, sid ++ ".jsonl", .{});
+
+        try std.Io.sleep(io, .fromSeconds(30), .awake);
+        try waitForFile(io, sessions_dir, sid ++ ".jsonl.gz");
+        try testing.expectError(error.FileNotFound, sessions_dir.statFile(io, sid ++ ".jsonl", .{}));
     }
 }

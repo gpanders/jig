@@ -49,6 +49,12 @@ const Storage = union(enum) {
         file: Io.File,
         writer: Io.File.Writer,
     },
+    compressed: struct {
+        gpa: Allocator,
+        dir: Io.Dir,
+        path: []u8,
+        file: Io.File,
+    },
 };
 
 const Pending = struct {
@@ -2241,7 +2247,32 @@ pub fn openAgent(
     const max_agent_id = comptime std.fmt.count("{d}", .{std.math.maxInt(u32)});
     var path_buffer: [id_len + "/agents/".len + max_agent_id + extension.len]u8 = undefined;
     const path = std.mem.print(&path_buffer, "{s}/agents/{d}" ++ extension, .{ session, agent_id }) catch unreachable;
-    return self.openPath(gpa, io, dir, path, session, damage, true);
+    for (0..2) |attempt| {
+        try inflateFile(gpa, io, dir, path);
+        return self.openPath(gpa, io, dir, path, session, damage, true) catch |err| {
+            if (attempt == 0 and err == error.FileNotFound) continue;
+            return err;
+        };
+    }
+    return error.FileNotFound;
+}
+
+fn parseAgentFileName(name: []const u8) ?u32 {
+    const stem = if (std.mem.endsWith(u8, name, extension))
+        name[0 .. name.len - extension.len]
+    else if (std.mem.endsWith(u8, name, compressed_extension))
+        name[0 .. name.len - compressed_extension.len]
+    else
+        return null;
+    const number = std.fmt.parseInt(u32, stem, 10) catch return null;
+    return if (number == 0) null else number;
+}
+
+fn parseAgentParentLine(arena: Allocator, raw: []const u8) !?[]const u8 {
+    const line = if (raw.len > 0 and raw[raw.len - 1] == '\n') raw[0 .. raw.len - 1] else raw;
+    const header = try parseLine(Header, arena, line);
+    try checkHeader(header);
+    return if (header.parent) |p| try arena.dupe(u8, p) else null;
 }
 
 /// Reads the parent agent id from a child agent's journal header without
@@ -2257,21 +2288,41 @@ pub fn readAgentParent(
     var name_buffer: [id_len + extension.len]u8 = undefined;
     const session = (try fileName(&name_buffer, session_id))[0..id_len];
     const max_agent_id = comptime std.fmt.count("{d}", .{std.math.maxInt(u32)});
-    var path_buffer: [id_len + "/agents/".len + max_agent_id + extension.len]u8 = undefined;
+    var path_buffer: [id_len + "/agents/".len + max_agent_id + compressed_extension.len]u8 = undefined;
     const path = std.mem.print(&path_buffer, "{s}/agents/{d}" ++ extension, .{ session, agent_id }) catch unreachable;
-    const file = try dir.openFile(io, path, .{ .lock = .shared, .lock_nonblocking = true });
-    defer file.close(io);
-    var buffer: [4096]u8 = undefined;
-    var reader = file.reader(io, &buffer);
-    const raw = reader.interface.takeDelimiterInclusive('\n') catch return error.InvalidHeader;
-    const line = if (raw.len > 0 and raw[raw.len - 1] == '\n') raw[0 .. raw.len - 1] else raw;
-    const header = try parseLine(Header, arena, line);
-    try checkHeader(header);
-    return if (header.parent) |p| try arena.dupe(u8, p) else null;
+    const plain: ?Io.File = dir.openFile(
+        io,
+        path,
+        .{ .lock = .shared, .lock_nonblocking = true },
+    ) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    if (plain) |file| {
+        defer file.close(io);
+        var buffer: [4096]u8 = undefined;
+        var reader = file.reader(io, &buffer);
+        const raw = reader.interface.takeDelimiterInclusive('\n') catch return error.InvalidHeader;
+        return parseAgentParentLine(arena, raw);
+    }
+    const gz_path = std.mem.print(
+        &path_buffer,
+        "{s}/agents/{d}" ++ compressed_extension,
+        .{ session, agent_id },
+    ) catch unreachable;
+    const gz_file = try dir.openFile(io, gz_path, .{ .lock = .shared, .lock_nonblocking = true });
+    defer gz_file.close(io);
+    var read_buffer: [4096]u8 = undefined;
+    var file_reader = gz_file.reader(io, &read_buffer);
+    const window = try arena.alloc(u8, std.compress.flate.max_window_len);
+    var decompress: std.compress.flate.Decompress = .init(&file_reader.interface, .gzip, window);
+    var line_out: Io.Writer.Allocating = .init(arena);
+    _ = decompress.reader.streamDelimiterLimit(&line_out.writer, '\n', .limited(64 * 1024)) catch
+        return error.InvalidHeader;
+    if (decompress.reader.seek == decompress.reader.end) return error.InvalidHeader;
+    return parseAgentParentLine(arena, line_out.written());
 }
 
-/// Returns the highest numeric child agent journal in `<session_id>/agents/`, or
-/// 0 when no child agent journals exist.
 /// Returns sorted child agent numbers saved in `<session_id>/agents/`.
 pub fn agentNumbers(gpa: Allocator, io: Io, dir: Io.Dir, session_id: []const u8) Allocator.Error![]u32 {
     var name_buffer: [id_len + extension.len]u8 = undefined;
@@ -2285,16 +2336,22 @@ pub fn agentNumbers(gpa: Allocator, io: Io, dir: Io.Dir, session_id: []const u8)
     var iter = sub.iterate();
     while (iter.next(io) catch null) |entry| {
         if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.name, extension)) continue;
-        const stem = entry.name[0 .. entry.name.len - extension.len];
-        const number = std.fmt.parseInt(u32, stem, 10) catch continue;
-        if (number == 0) continue;
+        const number = parseAgentFileName(entry.name) orelse continue;
         try numbers.append(gpa, number);
     }
     std.sort.heap(u32, numbers.items, {}, std.sort.asc(u32));
+    var unique: usize = 0;
+    for (numbers.items) |n| {
+        if (unique > 0 and numbers.items[unique - 1] == n) continue;
+        numbers.items[unique] = n;
+        unique += 1;
+    }
+    numbers.shrinkRetainingCapacity(unique);
     return numbers.toOwnedSlice(gpa);
 }
 
+/// Returns the highest numeric child agent journal in `<session_id>/agents/`, or
+/// 0 when no child agent journals exist.
 pub fn maxAgentNumber(io: Io, dir: Io.Dir, session_id: []const u8) u32 {
     var name_buffer: [id_len + extension.len]u8 = undefined;
     const session = (fileName(&name_buffer, session_id) catch return 0)[0..id_len];
@@ -2306,9 +2363,7 @@ pub fn maxAgentNumber(io: Io, dir: Io.Dir, session_id: []const u8) u32 {
     var iter = sub.iterate();
     while (iter.next(io) catch null) |entry| {
         if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.name, extension)) continue;
-        const stem = entry.name[0 .. entry.name.len - extension.len];
-        const number = std.fmt.parseInt(u32, stem, 10) catch continue;
+        const number = parseAgentFileName(entry.name) orelse continue;
         if (number > highest) highest = number;
     }
     return highest;
@@ -2643,6 +2698,33 @@ fn trimLockedFile(
     try atomic.replace(io);
 }
 
+/// Trims and compresses a single closed child agent journal (`<id>/agents/<agent_id>.jsonl`).
+pub fn compressAgentFile(gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8, agent_id: u32) !bool {
+    var name_buffer: [id_len + extension.len]u8 = undefined;
+    const session = (try fileName(&name_buffer, id))[0..id_len];
+    const max_agent_id = comptime std.fmt.count("{d}", .{std.math.maxInt(u32)});
+    var path_buffer: [id_len + "/agents/".len + max_agent_id + extension.len]u8 = undefined;
+    const path = std.mem.print(&path_buffer, "{s}/agents/{d}" ++ extension, .{ session, agent_id }) catch unreachable;
+    return compressFile(gpa, io, dir, path, true);
+}
+
+/// Compresses compressible `artifacts/*` files for session `id` while keeping
+/// live `output/*.txt` paths readable. Call only when the whole session is quiescent.
+pub fn compressIdleArtifacts(gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8) !void {
+    var name_buffer: [id_len + extension.len]u8 = undefined;
+    const session = (try fileName(&name_buffer, id))[0..id_len];
+    var path_buffer: [id_len + "/artifacts".len]u8 = undefined;
+    try compressArtifactsDir(gpa, io, dir, try std.mem.print(&path_buffer, "{s}/artifacts", .{session}));
+}
+
+fn compressSessionCompanions(gpa: Allocator, io: Io, dir: Io.Dir, session: []const u8) !void {
+    var path_buffer: [id_len + "/artifacts".len]u8 = undefined;
+    try compressDir(gpa, io, dir, try std.mem.print(&path_buffer, "{s}/agents", .{session}), extension, true);
+    try compressDir(gpa, io, dir, try std.mem.print(&path_buffer, "{s}/output", .{session}), ".txt", false);
+    _ = try pruneArtifacts(gpa, io, dir, session);
+    try compressArtifactsDir(gpa, io, dir, try std.mem.print(&path_buffer, "{s}/artifacts", .{session}));
+}
+
 /// Compresses session `id`'s journal, child agent journals, and spilled outputs
 /// for cold storage. Trims each journal and prunes unreferenced artifacts first.
 /// Leaves the session unchanged when its journal is in use. `open` inflates the
@@ -2650,24 +2732,45 @@ fn trimLockedFile(
 pub fn compressSession(gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8) !void {
     var name_buffer: [id_len + extension.len]u8 = undefined;
     const name = try fileName(&name_buffer, id);
-    const file = dir.openFile(io, name, .{ .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+    const session = name[0..id_len];
+    const plain_file: ?Io.File = dir.openFile(io, name, .{
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+    }) catch |err| switch (err) {
+        error.FileNotFound => null,
+        error.WouldBlock => return,
+        else => return err,
+    };
+    if (plain_file) |file| {
+        defer file.close(io);
+        const stat = try file.stat(io);
+        const path_stat = dir.statFile(io, name, .{}) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        if (path_stat.inode != stat.inode) return;
+        try compressSessionCompanions(gpa, io, dir, session);
+        try compressLockedFile(gpa, io, dir, name, file, stat, true);
+        return;
+    }
+
+    var gz_buf: [id_len + compressed_extension.len]u8 = undefined;
+    const gz_name = try std.mem.print(&gz_buf, "{s}" ++ compressed_extension, .{session});
+    const gz_file = dir.openFile(io, gz_name, .{
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+    }) catch |err| switch (err) {
         error.FileNotFound, error.WouldBlock => return,
         else => return err,
     };
-    defer file.close(io);
-    const stat = try file.stat(io);
-    const path_stat = dir.statFile(io, name, .{}) catch |err| switch (err) {
+    defer gz_file.close(io);
+    const stat = try gz_file.stat(io);
+    const path_stat = dir.statFile(io, gz_name, .{}) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
     if (path_stat.inode != stat.inode) return;
-
-    var path_buffer: [id_len + "/artifacts".len]u8 = undefined;
-    try compressDir(gpa, io, dir, try std.mem.print(&path_buffer, "{s}/agents", .{id}), extension, true);
-    try compressDir(gpa, io, dir, try std.mem.print(&path_buffer, "{s}/output", .{id}), ".txt", false);
-    _ = try pruneArtifacts(gpa, io, dir, name[0..id_len]);
-    try compressArtifactsDir(gpa, io, dir, try std.mem.print(&path_buffer, "{s}/artifacts", .{id}));
-    try compressLockedFile(gpa, io, dir, name, file, stat, true);
+    try compressSessionCompanions(gpa, io, dir, session);
 }
 
 fn isAlreadyCompressedArtifact(name: []const u8) bool {
@@ -2943,59 +3046,70 @@ fn begin(self: *Journal, io: Io, file: Io.File, offset: u64, leaf: ?u32) void {
     self.storage.open.writer.pos = offset;
 }
 
+/// Decompresses a gzip file into memory without modifying disk.
+pub fn readGzipFile(gpa: Allocator, io: Io, file: Io.File) ![]u8 {
+    var read_buffer: [65536]u8 = undefined;
+    var reader = file.reader(io, &read_buffer);
+    const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
+    defer gpa.free(window);
+    var decompress: std.compress.flate.Decompress = .init(&reader.interface, .gzip, window);
+    return decompress.reader.allocRemaining(gpa, .limited(1 << 30));
+}
+
 /// The text of the journal as it is now. The caller owns it. Another task
 /// can call this while the task of the journal writes; the text then
 /// ends with the last record that was written whole, or inside the next.
 pub fn snapshot(self: *Journal, gpa: Allocator) ![]u8 {
-    const file: Io.File = blk: {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
-        switch (self.storage) {
-            .closed => return gpa.dupe(u8, ""),
-            .memory => |*mem| return gpa.dupe(u8, mem.writer.written()),
-            .pending => |*pending| {
-                var out: Io.Writer.Allocating = .init(gpa);
-                errdefer out.deinit();
-                try writeLine(&out.writer, Header{
-                    .type = "session",
-                    .version = version,
-                    .id = &pending.id,
-                    .cwd = pending.cwd,
+    self.lock.lockUncancelable(self.io);
+    defer self.lock.unlock(self.io);
+    switch (self.storage) {
+        .closed => return gpa.dupe(u8, ""),
+        .memory => |*mem| return gpa.dupe(u8, mem.writer.written()),
+        .pending => |*pending| {
+            var out: Io.Writer.Allocating = .init(gpa);
+            errdefer out.deinit();
+            try writeLine(&out.writer, Header{
+                .type = "session",
+                .version = version,
+                .id = &pending.id,
+                .cwd = pending.cwd,
+                .time = pending.time,
+            });
+            var next_id: u32 = 0;
+            var leaf: ?u32 = null;
+            if (pending.title) |t| {
+                try writeLine(
+                    &out.writer,
+                    Title{ .id = next_id, .parent = leaf, .time = pending.time, .title = t },
+                );
+                leaf = next_id;
+                next_id += 1;
+            }
+            var it = pending.vars.iterator();
+            while (it.next()) |entry| {
+                try writeLine(&out.writer, Var{
+                    .id = next_id,
+                    .parent = leaf,
                     .time = pending.time,
+                    .name = entry.key_ptr.*,
+                    .value = .{ .text = entry.value_ptr.* },
                 });
-                var next_id: u32 = 0;
-                var leaf: ?u32 = null;
-                if (pending.title) |t| {
-                    try writeLine(
-                        &out.writer,
-                        Title{ .id = next_id, .parent = leaf, .time = pending.time, .title = t },
-                    );
-                    leaf = next_id;
-                    next_id += 1;
-                }
-                var it = pending.vars.iterator();
-                while (it.next()) |entry| {
-                    try writeLine(&out.writer, Var{
-                        .id = next_id,
-                        .parent = leaf,
-                        .time = pending.time,
-                        .name = entry.key_ptr.*,
-                        .value = .{ .text = entry.value_ptr.* },
-                    });
-                    leaf = next_id;
-                    next_id += 1;
-                }
-                return out.toOwnedSlice();
-            },
-            .open => |open_file| break :blk open_file.file,
-        }
-    };
-    var buffer: [4096]u8 = undefined;
-    var reader = file.reader(self.io, &buffer);
-    return reader.interface.allocRemaining(gpa, .limited(1 << 30));
+                leaf = next_id;
+                next_id += 1;
+            }
+            return out.toOwnedSlice();
+        },
+        .open => |open_file| {
+            var buffer: [4096]u8 = undefined;
+            var reader = open_file.file.reader(self.io, &buffer);
+            return reader.interface.allocRemaining(gpa, .limited(1 << 30));
+        },
+        .compressed => |comp| return readGzipFile(gpa, self.io, comp.file),
+    }
 }
 
-/// The open backing file of this journal, or null for closed, in-memory, or pending journals.
+/// The open backing file of this journal, or null for closed, in-memory, pending,
+/// or compressed journals.
 pub fn openFile(self: *Journal) ?Io.File {
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
@@ -3005,8 +3119,13 @@ pub fn openFile(self: *Journal) ?Io.File {
     };
 }
 
-/// Whether a session file has been created on disk for this journal.
+/// Whether a session file has been created on disk for this journal (plain or compressed).
 pub fn hasFile(self: *const Journal) bool {
+    return self.storage == .open or self.storage == .compressed;
+}
+
+/// Whether this journal currently holds an uncompressed `.jsonl` file on disk.
+pub fn isPlainFile(self: *const Journal) bool {
     return self.storage == .open;
 }
 
@@ -3015,12 +3134,157 @@ pub fn isPending(self: *const Journal) bool {
     return self.storage == .pending;
 }
 
+const LockedStaging = struct {
+    file: Io.File,
+    path: []const u8,
+};
+
+fn createLockedStaging(io: Io, dir: Io.Dir, base_path: []const u8, buf: []u8) !LockedStaging {
+    for (0..16) |_| {
+        var bytes: [8]u8 = undefined;
+        io.random(&bytes);
+        const hex = std.fmt.bytesToHex(bytes, .lower);
+        const tmp_path = try std.mem.print(buf, "{s}.tmp.{s}", .{ base_path, &hex });
+        const file = dir.createFile(io, tmp_path, .{
+            .exclusive = true,
+            .read = true,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+            .permissions = private_file,
+        }) catch |err| switch (err) {
+            error.PathAlreadyExists => continue,
+            else => return err,
+        };
+        return .{ .file = file, .path = tmp_path };
+    }
+    return error.PathAlreadyExists;
+}
+
+/// Trims and gzips an open backing `.jsonl` file into `<path>.gz` in place,
+/// transferring the exclusive file lock onto the `.gz` handle without releasing
+/// ownership of the session. Returns false when not currently backed by a plain file.
+pub fn compressInPlace(self: *Journal, gpa: Allocator, dir: Io.Dir, path: []const u8) !bool {
+    if (write_guard_enabled) {
+        std.debug.assert(!self.write_active.swap(true, .acq_rel));
+    }
+    defer if (write_guard_enabled) {
+        self.write_active.store(false, .release);
+    };
+    const open_file = switch (self.storage) {
+        .open => |open_f| open_f.file,
+        else => return false,
+    };
+    const stat = try open_file.stat(self.io);
+    var gz_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const gz_path = try std.mem.print(&gz_buffer, "{s}.gz", .{path});
+    var tmp_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const staged = try createLockedStaging(self.io, dir, gz_path, &tmp_buffer);
+    var committed = false;
+    errdefer if (!committed) {
+        staged.file.close(self.io);
+        // ziglint-ignore: Z026 -- best-effort staging file cleanup on error
+        dir.deleteFile(self.io, staged.path) catch {};
+    };
+    var write_buffer: [65536]u8 = undefined;
+    var out = staged.file.writer(self.io, &write_buffer);
+    const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
+    defer gpa.free(window);
+    const compress = try gpa.create(std.compress.flate.Compress);
+    defer gpa.destroy(compress);
+    compress.* = try .init(&out.interface, window, .gzip, .default);
+    try trim(gpa, self.io, open_file, &compress.writer);
+    try compress.finish();
+    try out.interface.flush();
+    try staged.file.setTimestamps(self.io, .{
+        .access_timestamp = .init(stat.atime),
+        .modify_timestamp = .{ .new = stat.mtime },
+    });
+    try staged.file.sync(self.io);
+    const owned_path = try gpa.dupe(u8, path);
+    errdefer gpa.free(owned_path);
+
+    try Io.Dir.rename(dir, staged.path, dir, gz_path, self.io);
+    committed = true;
+    // ziglint-ignore: Z026 -- best-effort directory sync after atomic rename
+    syncParents(self.io, dir, gz_path) catch {};
+
+    {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        self.storage = .{ .compressed = .{
+            .gpa = gpa,
+            .dir = dir,
+            .path = owned_path,
+            .file = staged.file,
+        } };
+        // ziglint-ignore: Z026 -- best-effort old plain file cleanup after locked gz rename
+        dir.deleteFile(self.io, path) catch {};
+        open_file.close(self.io);
+    }
+    return true;
+}
+
+fn inflateCompressed(self: *Journal) Error!void {
+    const comp = switch (self.storage) {
+        .compressed => |c| c,
+        else => return,
+    };
+    const stat = comp.file.stat(self.io) catch return error.WriteFailed;
+    var gz_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const gz_path = std.mem.print(&gz_buffer, "{s}.gz", .{comp.path}) catch return error.WriteFailed;
+    var tmp_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const staged = createLockedStaging(self.io, comp.dir, comp.path, &tmp_buffer) catch return error.WriteFailed;
+    var committed = false;
+    errdefer if (!committed) {
+        staged.file.close(self.io);
+        // ziglint-ignore: Z026 -- best-effort staging file cleanup on error
+        comp.dir.deleteFile(self.io, staged.path) catch {};
+    };
+    var write_buffer: [65536]u8 = undefined;
+    var out = staged.file.writer(self.io, &write_buffer);
+    var read_buffer: [65536]u8 = undefined;
+    var in = comp.file.reader(self.io, &read_buffer);
+    const window = comp.gpa.alloc(u8, std.compress.flate.max_window_len) catch return error.WriteFailed;
+    defer comp.gpa.free(window);
+    var decompress: std.compress.flate.Decompress = .init(&in.interface, .gzip, window);
+    const written = decompress.reader.streamRemaining(&out.interface) catch return error.WriteFailed;
+    out.interface.flush() catch return error.WriteFailed;
+    staged.file.setTimestamps(self.io, .{
+        .access_timestamp = .init(stat.atime),
+        .modify_timestamp = .{ .new = stat.mtime },
+    }) catch return error.WriteFailed;
+    staged.file.sync(self.io) catch return error.WriteFailed;
+
+    Io.Dir.rename(comp.dir, staged.path, comp.dir, comp.path, self.io) catch return error.WriteFailed;
+    committed = true;
+    // ziglint-ignore: Z026 -- best-effort directory sync after atomic rename
+    syncParents(self.io, comp.dir, comp.path) catch {};
+
+    {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        self.storage = .{ .open = .{ .file = staged.file, .writer = undefined } };
+        self.storage.open.writer = staged.file.writer(self.io, &self.buffer);
+        self.storage.open.writer.pos = written;
+        // ziglint-ignore: Z026 -- best-effort old gz cleanup after locked plain rename
+        comp.dir.deleteFile(self.io, gz_path) catch {};
+        comp.file.close(self.io);
+    }
+    comp.gpa.free(comp.path);
+}
+
 pub fn close(self: *Journal) void {
+    self.lock.lockUncancelable(self.io);
+    defer self.lock.unlock(self.io);
     switch (self.storage) {
         .closed => return,
         .memory => |*mem| mem.writer.deinit(),
         .pending => |*pending| pending.deinit(),
         .open => |open_file| open_file.file.close(self.io),
+        .compressed => |comp| {
+            comp.file.close(self.io);
+            comp.gpa.free(comp.path);
+        },
     }
     self.storage = .closed;
 }
@@ -3799,6 +4063,7 @@ fn appendRecord(self: *Journal, value: anytype) Error!u32 {
         self.write_active.store(false, .release);
     };
     if (self.storage == .pending) try self.materialize();
+    if (self.storage == .compressed) try self.inflateCompressed();
     var record = value;
     record.id = self.next_id;
     record.parent = self.leaf;
@@ -3899,7 +4164,7 @@ fn write(self: *Journal, value: anytype) Error!void {
             try writeLine(&open_file.writer.interface, value);
             open_file.file.sync(self.io) catch return error.WriteFailed;
         },
-        .closed, .pending => return error.WriteFailed,
+        .closed, .pending, .compressed => return error.WriteFailed,
     }
 }
 
@@ -5239,6 +5504,93 @@ test "branched openPath hydrates image artifacts and missing artifacts skip empt
     try testing.expectEqual(@as(usize, 0), hydrated.len);
 }
 
+test "compressInPlace trims, keeps lock on gz, snapshots without inflating, and inflates on write" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+
+    var journal: Journal = undefined;
+    try journal.create(io, tmp.dir, test_id, "/work");
+    defer journal.close();
+    _ = try journal.user(.{ .text = "first" }, 1);
+    _ = try journal.assistant("fake/m", .{
+        .text = "old",
+        .tool_calls = &.{},
+        .state = .{ .shape = .gemini, .model = "fake/m", .json = "{\"sig\":\"gone\"}" },
+    }, &.{}, 2);
+    _ = try journal.compaction("sum", 0, 100, 10, "fake/m", null);
+
+    try testing.expect(try journal.compressInPlace(testing.allocator, tmp.dir, test_id ++ extension));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, test_id ++ extension, .{}));
+    _ = try tmp.dir.statFile(io, test_id ++ compressed_extension, .{});
+    try testing.expect(journal.hasFile());
+    try testing.expect(!journal.isPlainFile());
+
+    var rival: Journal = undefined;
+    try testing.expectError(error.WouldBlock, rival.open(testing.allocator, io, tmp.dir, test_id, null));
+
+    const snap = try journal.snapshot(testing.allocator);
+    defer testing.allocator.free(snap);
+    try testing.expect(std.mem.find(u8, snap, "\"first\"") != null);
+    try testing.expect(std.mem.find(u8, snap, "\"sig\":\"gone\"") == null);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, test_id ++ extension, .{}));
+
+    const next_id = try journal.user(.{ .text = "after-wake" }, 3);
+    try testing.expectEqual(@as(u32, 3), next_id);
+    try testing.expect(journal.isPlainFile());
+    _ = try tmp.dir.statFile(io, test_id ++ extension, .{});
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, test_id ++ compressed_extension, .{}));
+    try testing.expectError(error.WouldBlock, rival.open(testing.allocator, io, tmp.dir, test_id, null));
+
+    journal.close();
+    var reopened: Journal = undefined;
+    const loaded = try reopened.open(testing.allocator, io, tmp.dir, test_id, null);
+    defer loaded.deinit(testing.allocator);
+    reopened.close();
+    const msgs = loaded.history.items(.message);
+    try testing.expectEqual(@as(usize, 2), msgs.len);
+    try testing.expectEqualStrings("sum", msgs[0].summary);
+    try testing.expectEqualStrings("after-wake", msgs[1].user.text);
+}
+
+test "compressSession still compresses companion outputs when root is already gz" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+
+    var journal: Journal = undefined;
+    try journal.create(io, tmp.dir, test_id, "/work");
+    _ = try journal.user(.{ .text = "hi" }, 1);
+    try testing.expect(try journal.compressInPlace(testing.allocator, tmp.dir, test_id ++ extension));
+    journal.close();
+
+    try tmp.dir.createDirPath(io, test_id ++ "/output");
+    try tmp.dir.writeFile(io, .{ .sub_path = test_id ++ "/output/c1.txt", .data = "spilled\n" });
+    try compressSession(testing.allocator, io, tmp.dir, test_id);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, test_id ++ "/output/c1.txt", .{}));
+    _ = try tmp.dir.statFile(io, test_id ++ "/output/c1.txt.gz", .{});
+}
+
+test "agentNumbers, maxAgentNumber, and readAgentParent handle compressed child journals" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+
+    var child: Journal = undefined;
+    try child.createAgent(io, tmp.dir, test_id, 2, "/work", .{ .parent = test_id });
+    _ = try child.user(.{ .text = "task" }, 1);
+    child.close();
+    try testing.expect(try compressAgentFile(testing.allocator, io, tmp.dir, test_id, 2));
+
+    const nums = try agentNumbers(testing.allocator, io, tmp.dir, test_id);
+    defer testing.allocator.free(nums);
+    try testing.expectEqualSlices(u32, &.{2}, nums);
+    try testing.expectEqual(@as(u32, 2), maxAgentNumber(io, tmp.dir, test_id));
+    const parent = try readAgentParent(arena_state.allocator(), io, tmp.dir, test_id, 2);
+    try testing.expectEqualStrings(test_id, parent.?);
+}
 test "title records keep the latest title, clear on empty, and defer until first message" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

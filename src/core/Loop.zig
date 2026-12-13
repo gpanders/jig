@@ -74,6 +74,9 @@ workers: Workers = .{},
 /// Tasks started by idle cache warming, kept separate from `workers` so
 /// waiting warm timers do not block `agent_update` (`cwd`) or reload reclamation.
 warm_workers: Workers = .{},
+/// Wait task group for per-agent quiescent idle compression, kept separate from
+/// `workers` so waiting timers do not block restart safe points or reload reclamation.
+idle_group: std.Io.Group = .init,
 /// The agent whose `change_directory` hooks for an `agent_update` (`cwd`) run.
 moving: ?*Node = null,
 /// Separate latch for `agent_update` (`cwd`) hooks so interrupting a run does not cut them.
@@ -92,6 +95,13 @@ open_actions: std.ArrayList(OpenAction) = .empty,
 next_action: u32 = 1,
 catalog: Core.CatalogState = .idle,
 warmer: CacheWarmer = .{},
+idle_timer: IdleTimer = .{},
+
+const IdleTimer = struct {
+    generation: u64 = 0,
+    due_ns: i96 = 0,
+    cancel: ?*Core.WarmCancel = null,
+};
 
 const CacheWarmer = struct {
     generation: u64 = 0,
@@ -1283,6 +1293,8 @@ pub const Node = struct {
     /// Its history, for a replay. Null for the root, whose journal
     /// changes with the session.
     journal: ?*Journal = null,
+    /// Awake timestamp when this agent becomes eligible for idle compression, or 0 when unarmed.
+    idle_compress_due_ns: i96 = 0,
     /// Display records emitted while a worker holds `session`, flushed on `restore`.
     pending_displays: std.ArrayList(PendingDisplay) = .empty,
     /// Pending interrupt kind set while a worker holds `session`, or null.
@@ -1629,6 +1641,7 @@ pub fn main(core: *Core, root: *Session) void {
     defer actions.freeList(core.gpa, root_agent.published);
     _ = self.refreshCustomActions();
     self.publish();
+    self.syncAllIdleCompress();
     while (self.shouldContinue()) {
         self.unloadQuiescent();
         self.maybeReclaimReload();
@@ -1671,6 +1684,7 @@ pub fn main(core: *Core, root: *Session) void {
                     .owned => |session| {
                         session.recordDisplay(disp.parts, disp.message.display.time);
                         Journal.freeDisplayParts(core.gpa, disp.parts);
+                        self.syncIdleCompress(target);
                     },
                     .borrowed => {
                         target.pending_displays.append(core.gpa, .{
@@ -1765,7 +1779,10 @@ pub fn main(core: *Core, root: *Session) void {
             .delivered => self.deliveries -= 1,
             .moved => |id| {
                 defer core.gpa.free(id);
-                if (self.agentWith(id)) |agent| self.syncCwd(agent);
+                if (self.agentWith(id)) |agent| {
+                    self.syncCwd(agent);
+                    self.syncIdleCompress(agent);
+                }
             },
             .worked => {
                 self.workers.ended();
@@ -1806,7 +1823,10 @@ pub fn main(core: *Core, root: *Session) void {
             },
             .titled => |agent_id| {
                 defer core.gpa.free(agent_id);
-                if (self.agentWith(agent_id)) |agent| self.syncTitle(agent);
+                if (self.agentWith(agent_id)) |agent| {
+                    self.syncTitle(agent);
+                    self.syncIdleCompress(agent);
+                }
             },
             .actions_changed => {
                 if (self.refreshCustomActions()) self.publishForced();
@@ -1814,9 +1834,13 @@ pub fn main(core: *Core, root: *Session) void {
             .job_safe_wait => self.maybeSignalRestartYield(),
             .published => if (core.currentVars()) |vars| {
                 core.flushPersistedVars();
+                self.syncIdleCompress(self.rootAgent());
                 if (vars.changes(core.gpa) catch null) |text| self.send(.{ .vars = .{ .text = text } });
             },
-            .surfaces_changed => self.flushSurfaces(),
+            .surfaces_changed => {
+                self.flushSurfaces();
+                self.syncIdleCompress(self.rootAgent());
+            },
             .resume_run => |resume_root| {
                 if (!self.tree.stopping) {
                     const head = self.rootAgent();
@@ -1913,11 +1937,16 @@ pub fn main(core: *Core, root: *Session) void {
                 defer pinged.deinit(core.gpa);
                 self.onWarmPinged(pinged);
             },
+            .idle_compress_fired => |fired| self.onIdleCompressFired(fired.generation),
         }
         if (self.restart_pending) self.tryPendingRestart();
     }
     self.disarmCacheWarm();
+    self.disarmIdleCompress();
     self.warm_workers.await(core.io);
+    self.idle_group.await(core.io) catch |err| switch (err) {
+        error.Canceled => unreachable,
+    };
     self.workers.await(core.io);
     self.flushSurfaces();
     assert(!self.anyRuns());
@@ -1946,6 +1975,7 @@ fn shouldContinue(self: *Loop) bool {
     if (!self.ending) return true;
     self.failUiActions(true);
     if (self.warmer.cancel != null) self.disarmCacheWarm();
+    if (self.idle_timer.cancel != null) self.disarmIdleCompress();
     if (self.anyRuns() or self.functions > 0 or self.deliveries > 0 or
         !self.workers.idle() or !self.warm_workers.idle())
     {
@@ -3372,7 +3402,10 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             defer self.core.gpa.free(req.id);
             if (req.id.len == 0) return self.fail(reply, .invalid);
             const removed = self.core.removeSurfaceInPlace(req.id) catch return self.fail(reply, .busy);
-            if (removed) self.flushSurfaces();
+            if (removed) {
+                self.flushSurfaces();
+                self.syncIdleCompress(self.rootAgent());
+            }
             self.answer(reply, .surface_remove);
         },
         .sandbox_run => {
@@ -3490,6 +3523,7 @@ fn handleRestart(self: *Loop, reply: Reply, req: protocol.RestartRequest) void {
 fn handleRestartExec(self: *Loop, reply: Reply, force: bool) void {
     if (self.core.restart == null) return self.fail(reply, .restart_failed);
     self.disarmCacheWarm();
+    self.disarmIdleCompress();
     if (self.atRestartSafePoint(force or self.restart_forced)) {
         self.beginRestart(reply);
         return;
@@ -3844,7 +3878,11 @@ fn restart(self: *Loop) void {
         self.recordRestartJournals();
     }
     self.disarmCacheWarm();
+    self.disarmIdleCompress();
     self.warm_workers.await(self.core.io);
+    self.idle_group.await(self.core.io) catch |err| switch (err) {
+        error.Canceled => unreachable,
+    };
     const err = replace.run(replace.ctx, kept, model, current.wanted);
     self.clearRestartState(false);
     self.sendNotice(.err, std.mem.print(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
@@ -3906,6 +3944,7 @@ fn clearRestartState(self: *Loop, resume_paused: bool) void {
         agent.resume_on_restart = false;
         self.advanceAgent(agent, .{ .unpause = resume_paused });
     }
+    self.syncAllIdleCompress();
 }
 
 fn selection(self: *Loop) Core.Selection {
@@ -4214,9 +4253,15 @@ fn replayFile(self: *Loop, agent: *const Node, before: ?u64, limit: ?u32, stream
     defer span.end();
     switch (agent.session.state) {
         .owned => |session| if (!session.loaded) {
-            const file = self.agentFile(agent.id) orelse return null;
-            defer file.close(self.core.io);
-            return try self.replayFromFile(file, before, limit, stream);
+            if (self.agentFile(agent.id)) |file| {
+                defer file.close(self.core.io);
+                return try self.replayFromFile(file, before, limit, stream);
+            }
+            const gz_file = self.agentGzipFile(agent.id) orelse return null;
+            defer gz_file.close(self.core.io);
+            const text = try Journal.readGzipFile(self.core.gpa, self.core.io, gz_file);
+            defer self.core.gpa.free(text);
+            return try self.replayText(text, before, limit, stream);
         },
         .borrowed => {},
     }
@@ -4668,6 +4713,7 @@ fn flushQuietEvents(self: *Loop, agent: *Node) void {
         return;
     };
     if (agent.parent() != null and agent.machine().quiescent()) self.unload_pending = true;
+    self.syncIdleCompress(agent);
 }
 
 fn showEvent(self: *Loop, agent: *Node, pending: PendingEvent) void {
@@ -5382,6 +5428,7 @@ fn advanceAgent(self: *Loop, agent: *Node, initial: Agent.Event) void {
         self.tree.handle(agent.number, .{ .jobs_running = false }, &out);
         assert(self.executeAgent(agent, out.items) == null);
     }
+    self.syncIdleCompress(agent);
     self.showState(agent);
 }
 
@@ -5961,6 +6008,7 @@ fn startCompactWith(self: *Loop, agent: *Node, instructions_in: []const u8) bool
         .instructions = instructions,
     };
     setFact(agent, .compaction_started);
+    self.syncIdleCompress(agent);
     self.startActivity(agent);
     self.showState(agent);
     if (self.runCommand(agent, .{ .compact = .manual })) |event| self.compacted(agent, event);
@@ -6283,6 +6331,7 @@ fn finishAgentUpdate(
         if (prepared != null and is_root) self.sendSession();
     }
     self.answer(reply, .agent_update);
+    self.syncIdleCompress(agent);
     if (prepared) |p| {
         if (old_cwd) |old| self.runChangeDirHooks(agent, p.session, old);
     }
@@ -6414,6 +6463,15 @@ fn agentFile(self: *Loop, id: []const u8) ?std.Io.File {
     return dir.openFile(self.core.io, path, .{ .mode = .read_only }) catch null;
 }
 
+fn agentGzipFile(self: *Loop, id: []const u8) ?std.Io.File {
+    const core = self.core;
+    const dir = core.session_dir orelse return null;
+    const number = parseTreeNumber(core.id, id) orelse return null;
+    var path_buf: [Journal.id_len + 36]u8 = undefined;
+    const path = std.mem.print(&path_buf, "{s}/agents/{d}.jsonl.gz", .{ core.id, number }) catch return null;
+    return dir.openFile(self.core.io, path, .{ .mode = .read_only }) catch null;
+}
+
 fn sendNotice(self: *Loop, kind: Notice.Kind, text: []const u8) void {
     const notice = Notice.initPlain(self.core.gpa, kind, text) catch return self.lose(self.rootAgent(), .notice);
     self.send(.{ .notice = notice });
@@ -6455,6 +6513,7 @@ fn disarmCacheWarm(self: *Loop) void {
     self.warmer.phase = .idle;
     self.warmer.reason = null;
     self.warmer.next_fire_ns = 0;
+    self.syncIdleCompress(self.rootAgent());
 }
 
 fn cacheInfo(self: *Loop, agent: *const Node) ?protocol.CacheInfo {
@@ -6544,12 +6603,14 @@ fn scheduleCacheWarm(self: *Loop) void {
             self.warmer.phase = .stopped;
             self.warmer.reason = why;
             self.warmer.next_fire_ns = 0;
+            self.syncIdleCompress(self.rootAgent());
             return;
         },
         .unavailable => |why| {
             self.warmer.phase = .unavailable;
             self.warmer.reason = why;
             self.warmer.next_fire_ns = 0;
+            self.syncIdleCompress(self.rootAgent());
             return;
         },
     };
@@ -6570,6 +6631,7 @@ fn scheduleCacheWarm(self: *Loop) void {
     self.warmer.reason = null;
     self.warmer.next_fire_ns = std.Io.Clock.awake.now(core.io).nanoseconds +
         @as(i96, wait_s) * std.time.ns_per_s;
+    self.syncIdleCompress(self.rootAgent());
 }
 
 fn onWarmFired(self: *Loop, generation: u64, canceled: bool) void {
@@ -6610,10 +6672,12 @@ fn onWarmFired(self: *Loop, generation: u64, canceled: bool) void {
         .stopped => |why| {
             self.warmer.phase = .stopped;
             self.warmer.reason = why;
+            self.syncIdleCompress(self.rootAgent());
         },
         .unavailable => |why| {
             self.warmer.phase = .unavailable;
             self.warmer.reason = why;
+            self.syncIdleCompress(self.rootAgent());
         },
     }
 }
@@ -6678,16 +6742,19 @@ fn onWarmPinged(self: *Loop, result: Core.WarmResult) void {
     if (result.failed) {
         self.warmer.phase = .stopped;
         self.warmer.reason = .failed;
+        self.syncIdleCompress(self.rootAgent());
         return;
     }
     const usage = result.usage orelse {
         self.warmer.phase = .stopped;
         self.warmer.reason = .cache_miss;
+        self.syncIdleCompress(self.rootAgent());
         return;
     };
     if (!cache.cacheStayedWarm(self.warmer.prefix_tokens, usage)) {
         self.warmer.phase = .stopped;
         self.warmer.reason = .cache_miss;
+        self.syncIdleCompress(self.rootAgent());
         return;
     }
     if (result.cost) |prices| {
@@ -6695,6 +6762,174 @@ fn onWarmPinged(self: *Loop, result: Core.WarmResult) void {
         if (std.math.isFinite(ping_usd) and ping_usd > 0) self.warmer.spent_usd += ping_usd;
     }
     self.scheduleCacheWarm();
+}
+
+fn clearIdleCancel(self: *Loop) void {
+    if (self.idle_timer.cancel) |cancel| {
+        cancel.release(self.core.gpa);
+        self.idle_timer.cancel = null;
+    }
+}
+
+fn disarmIdleCompress(self: *Loop) void {
+    self.idle_timer.generation +%= 1;
+    self.idle_timer.due_ns = 0;
+    if (self.idle_timer.cancel) |cancel| {
+        cancel.cancel(self.core.io);
+        cancel.release(self.core.gpa);
+        self.idle_timer.cancel = null;
+    }
+}
+
+fn agentHasPlainJournal(self: *const Loop, agent: *const Node) bool {
+    const core = self.core;
+    const dir = core.session_dir orelse return false;
+    if (agent.parent() == null) {
+        return if (core.root.journal) |journal| journal.isPlainFile() else false;
+    }
+    if (agent.journal) |journal| {
+        if (journal.hasFile()) return journal.isPlainFile();
+    }
+    var path_buf: [Journal.id_len + 32]u8 = undefined;
+    const path = std.mem.print(&path_buf, "{s}/agents/{d}.jsonl", .{ core.id, agent.number }) catch return false;
+    _ = dir.statFile(core.io, path, .{}) catch return false;
+    return true;
+}
+
+fn canIdleCompress(self: *const Loop, agent: *const Node) bool {
+    if (self.core.idle_compress_s == 0) return false;
+    if (self.ending or self.restart_pending or self.tree.stopping) return false;
+    if (self.core.session_dir == null) return false;
+    if (agent.session.state != .owned) return false;
+    if (!agent.machine().quiescent() or agent.compacting) return false;
+    if (agent.parent() == null and (self.warmer.phase == .waiting or self.warmer.phase == .pinging)) {
+        return false;
+    }
+    return self.agentHasPlainJournal(agent);
+}
+
+fn updateAgentIdleDue(self: *const Loop, agent: *Node, now_ns: i96) void {
+    if (self.canIdleCompress(agent)) {
+        if (agent.idle_compress_due_ns == 0) {
+            agent.idle_compress_due_ns = now_ns +
+                @as(i96, self.core.idle_compress_s) * std.time.ns_per_s;
+        }
+    } else {
+        agent.idle_compress_due_ns = 0;
+    }
+}
+
+fn syncIdleCompress(self: *Loop, agent: *Node) void {
+    const now_ns = std.Io.Clock.awake.now(self.core.io).nanoseconds;
+    self.updateAgentIdleDue(agent, now_ns);
+    self.rescheduleIdleCompress();
+}
+
+fn syncAllIdleCompress(self: *Loop) void {
+    const now_ns = std.Io.Clock.awake.now(self.core.io).nanoseconds;
+    var all = self.tree.iterate();
+    while (all.next()) |agent| self.updateAgentIdleDue(agent, now_ns);
+    self.rescheduleIdleCompress();
+}
+
+fn rescheduleIdleCompress(self: *Loop) void {
+    if (self.ending or self.restart_pending or self.tree.stopping or self.core.idle_compress_s == 0) {
+        self.disarmIdleCompress();
+        return;
+    }
+    var earliest_ns: i96 = 0;
+    var all = self.tree.iterate();
+    while (all.next()) |agent| {
+        const due = agent.idle_compress_due_ns;
+        if (due != 0 and (earliest_ns == 0 or due < earliest_ns)) {
+            earliest_ns = due;
+        }
+    }
+    if (earliest_ns == 0) {
+        self.disarmIdleCompress();
+        return;
+    }
+    if (self.idle_timer.cancel != null and self.idle_timer.due_ns == earliest_ns) return;
+    self.disarmIdleCompress();
+    const core = self.core;
+    const now_ns = std.Io.Clock.awake.now(core.io).nanoseconds;
+    const rem_ns: u64 = if (earliest_ns > now_ns) @intCast(earliest_ns - now_ns) else 0;
+    const cancel = Core.WarmCancel.create(core.gpa) catch return;
+    self.idle_group.concurrent(core.io, Core.idleCompressWaitWorker, .{
+        core,
+        self.idle_timer.generation,
+        rem_ns,
+        cancel,
+    }) catch {
+        cancel.release(core.gpa);
+        cancel.release(core.gpa);
+        return;
+    };
+    self.idle_timer.cancel = cancel;
+    self.idle_timer.due_ns = earliest_ns;
+}
+
+fn allQuiescent(self: *Loop) bool {
+    if (self.core.jobs.running() != 0) return false;
+    if (self.functions != 0 or !self.workers.idle() or self.deliveries != 0) return false;
+    if (self.clients.pending.items.len != 0) return false;
+    var all = self.tree.iterate();
+    while (all.next()) |agent| {
+        if (agent.session.state != .owned) return false;
+        if (!agent.machine().quiescent() or agent.compacting) return false;
+        if (agent.pending_displays.items.len != 0) return false;
+    }
+    return true;
+}
+
+fn compressAgentJournal(self: *Loop, agent: *Node) bool {
+    const core = self.core;
+    const dir = core.session_dir orelse return false;
+    if (agent.parent() == null) {
+        const journal = core.root.journal orelse return false;
+        var path_buf: [Journal.id_len + Journal.extension.len]u8 = undefined;
+        const path = std.mem.print(&path_buf, "{s}" ++ Journal.extension, .{core.id}) catch return false;
+        return journal.compressInPlace(core.gpa, dir, path) catch false;
+    }
+    if (agent.journal) |journal| {
+        if (journal.isPlainFile()) {
+            var path_buf: [Journal.id_len + 32]u8 = undefined;
+            const path = std.mem.print(
+                &path_buf,
+                "{s}/agents/{d}" ++ Journal.extension,
+                .{ core.id, agent.number },
+            ) catch return false;
+            return journal.compressInPlace(core.gpa, dir, path) catch false;
+        }
+    }
+    return Journal.compressAgentFile(core.gpa, core.io, dir, core.id, agent.number) catch false;
+}
+
+fn onIdleCompressFired(self: *Loop, generation: u64) void {
+    if (generation != self.idle_timer.generation) return;
+    self.clearIdleCancel();
+    self.idle_timer.due_ns = 0;
+    if (self.ending or self.restart_pending or self.tree.stopping) return;
+
+    if (self.allQuiescent()) self.flushSurfaces();
+    const now_ns = std.Io.Clock.awake.now(self.core.io).nanoseconds;
+    var compressed_any = false;
+    var all = self.tree.iterate();
+    while (all.next()) |agent| {
+        if (agent.idle_compress_due_ns == 0 or agent.idle_compress_due_ns > now_ns) continue;
+        agent.idle_compress_due_ns = 0;
+        if (!self.canIdleCompress(agent)) continue;
+        if (self.compressAgentJournal(agent)) compressed_any = true;
+    }
+    if (compressed_any and self.allQuiescent()) {
+        if (self.core.session_dir) |dir| {
+            // ziglint-ignore: Z026 -- best-effort idle artifact pruning
+            _ = Journal.pruneArtifacts(self.core.gpa, self.core.io, dir, self.core.id) catch {};
+            // ziglint-ignore: Z026 -- best-effort idle artifact compression
+            Journal.compressIdleArtifacts(self.core.gpa, self.core.io, dir, self.core.id) catch {};
+        }
+    }
+    self.rescheduleIdleCompress();
 }
 
 const testing = std.testing;

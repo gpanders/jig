@@ -6,7 +6,7 @@ A session must outlive its process. The user can quit and resume later, jig can 
 
 Each agent has a journal: a file of JSON lines. Each line is one record, such as a prompt, a reply, a tool result, or a change of model. A record names its parent record, so the records form a tree. The active conversation is the path from the latest record back to the first.
 
-jig only appends to a journal. It never changes or removes a line while the session runs, so a new write never rewrites a record that is already on disk.
+During active turns, jig only appends to a journal. A new write never modifies a record that is already on disk.
 
 Some records are for UIs only. A tool call made inside a `lua` script, or an image shown with the `display` tool, is in the journal so that a UI can replay it. It is never sent to the model.
 
@@ -26,7 +26,7 @@ To replay, jig scans the journal once and records where each record of the activ
 
 A quiescent child agent can release its conversation from memory (section 4). The journal holds it, and jig reads it back when the child receives more work.
 
-When a core exits, it compresses the session's files and removes provider state that no future request can use, such as replies from before the latest compaction.
+After an agent remains quiescent for 5 minutes (and is not cache-warming), jig trims obsolete provider state and compresses its journal to `.jsonl.gz` in place while keeping the exclusive session lock. Replays read the compressed file directly, and the next write inflates it on demand. When a core exits, it also compresses spilled output files and any remaining plain journals for cold storage.
 
 ## Restart
 

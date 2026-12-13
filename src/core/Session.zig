@@ -724,13 +724,26 @@ fn snapshotUnloadedEntries(
     context: bool,
 ) ![]const Journal.Entry {
     const dir = self.core.session_dir orelse return &.{};
-    var path_buf: [Journal.id_len + 32]u8 = undefined;
+    var path_buf: [Journal.id_len + 36]u8 = undefined;
     const path = std.mem.print(&path_buf, "{s}/agents/{d}.jsonl", .{ self.core.id, self.number }) catch return &.{};
-    const file = dir.openFile(self.core.io, path, .{ .mode = .read_only }) catch return &.{};
-    defer file.close(self.core.io);
-    var buffer: [4096]u8 = undefined;
-    var reader = file.reader(self.core.io, &buffer);
-    const text = try reader.interface.allocRemaining(scratch, .limited(1 << 30));
+    const text = if (dir.openFile(self.core.io, path, .{ .mode = .read_only })) |file| blk: {
+        defer file.close(self.core.io);
+        var buffer: [4096]u8 = undefined;
+        var reader = file.reader(self.core.io, &buffer);
+        break :blk try reader.interface.allocRemaining(scratch, .limited(1 << 30));
+    } else |err| switch (err) {
+        error.FileNotFound => blk: {
+            const gz_path = std.mem.print(
+                &path_buf,
+                "{s}/agents/{d}.jsonl.gz",
+                .{ self.core.id, self.number },
+            ) catch return &.{};
+            const gz_file = dir.openFile(self.core.io, gz_path, .{ .mode = .read_only }) catch return &.{};
+            defer gz_file.close(self.core.io);
+            break :blk Journal.readGzipFile(scratch, self.core.io, gz_file) catch return &.{};
+        },
+        else => return &.{},
+    };
     return Journal.branchEntriesWithArtifacts(scratch, text, at, context, self.artifactSource());
 }
 
