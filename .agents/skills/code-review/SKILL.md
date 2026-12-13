@@ -46,7 +46,7 @@ Prefer unified general concepts over special cases. If two code paths handle sim
 Evaluate the design itself, not only the implementation, against `AGENTS.md` and the architecture guide in `site/content/`:
 
 - **Core design goals**: small resource footprint, cross-platform interfaces, extensibility through Lua, and a UI-agnostic core that depends only on the protocol (works cleanly for TUI, web UI, and headless clients).
-- **Protocol and wire format**: minimal, orthogonal requests, responses, and messages. Keep `protocol.version` at 1 while jig is v0. Do not add v0 backward-compatibility paths. Check that `src/web/src/protocol.ts` matches `src/protocol/protocol.zig`.
+- **Protocol and wire format**: minimal, orthogonal requests, responses, and messages. Keep `protocol.version` at 1 while jig is v0. Do not add v0 backward-compatibility paths. Check the generated core and proxy declarations in `src/web/generated/` against their wire formats.
 - **Architecture and module boundaries**: check layer rules in `lint/config.zon`, ownership boundaries (`Core`, `Loop`, `Session`, `Jobs`, `extension.Host`, `app/serve`), and parity across the agent tree.
 - **Extension and tool interfaces**: check Lua API naming (lowercase without underscores for functions, `snake_case` for events/hooks and protocol/JSON fields), general composable primitives rather than tool-specific flags or opt-ins, and whether new surface area is truly necessary.
 - **User-facing model**: prefer one clear user-facing concept over fragmented commands or modes.

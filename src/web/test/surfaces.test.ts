@@ -18,7 +18,7 @@ const { Connection } = await import("../src/connection.svelte.ts");
 const { dialogsForPane } = await import("../src/dialog/scope.ts");
 const { bundleView } = await import("../src/render.ts");
 const { Workspace } = await import("../src/workspace.svelte.ts");
-import type { Surface } from "../src/protocol.ts";
+import type { Surface } from "$protocol";
 
 function makeWorkspace() {
   return new Workspace({

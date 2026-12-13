@@ -1,5 +1,5 @@
 import { rootId } from "../ids.ts";
-import type { Dialog } from "../protocol.ts";
+import type { Dialog } from "$protocol";
 
 export interface DialogPane {
   id: number;

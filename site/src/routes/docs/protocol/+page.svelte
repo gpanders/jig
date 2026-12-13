@@ -1,91 +1,103 @@
 <script lang="ts">
-  import facts from "$facts";
+  import docs from "$docs";
   import ProtocolExplorer from "#lib/ProtocolExplorer.svelte";
-  import * as notes from "#lib/protocol-notes.ts";
+  import schema from "$protocol";
 
-  const grouped = notes.groups.map((group) => ({
-    group,
-    messages: facts.protocol.messages.filter((m) => notes.messages[m.name]?.group === group),
-  }));
+  type Field = { name: string; doc: string; kind: string; optional: boolean; target: string; fields: Field[] };
+  const guide = docs.pages.find((page) => page.slug === "protocol")!;
+  const results = new Map(schema.results.map((item) => [item.name, item]));
+  const sections = [
+    { title: "Requests", items: schema.requests },
+    { title: "Messages", items: schema.messages },
+    { title: "Types", items: schema.types },
+    { title: "Errors", items: schema.errors },
+  ];
 </script>
 
 <svelte:head>
   <title>Protocol · jig</title>
 </svelte:head>
 
-<article class="prose">
-  <h1>Protocol</h1>
-  <p>
-    jig runs in two parts. The <strong>core</strong> holds the session: the agents, their conversations with the model
-    and their tool calls. A <strong>UI</strong>, such as the terminal UI or the web UI, draws the session and sends what
-    the user types. The two talk over one connection, usually a Unix socket, and several UIs can connect to the same
-    core at once.
-  </p>
-  <p>Each line on the connection is one JSON object. There are three kinds of line:</p>
-  <ul>
-    <li>
-      A <strong>request</strong> goes from a UI to the core. It has an <code>id</code>, a <code>method</code> and
-      <code>params</code>.
-    </li>
-    <li>
-      A <strong>response</strong> goes back to the UI that sent the request. It has the same <code>id</code> and either a
-      <code>result</code> or an <code>error</code>. Every request gets exactly one response.
-    </li>
-    <li>
-      A <strong>message</strong> goes from the core to the UIs without a request, when something happens: the model
-      streams text, a tool starts, a run ends. It has a <code>method</code> and <code>params</code>, and usually the
-      <code>agent</code> it concerns.
-    </li>
-  </ul>
-  <p>
-    A UI first <code>attach</code>es to join the session. Then it <code>subscribe</code>s to the agents it shows, and
-    receives their messages from then on. The scenarios below are real traffic, recorded from a jig core that runs
-    on a fake model. Step through one, and select a line to read what it means.
-  </p>
-</article>
+{#snippet description(text: string)}
+  {#each text.split("`") as part, index}
+    {#if index % 2}<code>{part}</code>{:else}{part}{/if}
+  {/each}
+{/snippet}
 
+{#snippet shape(item: Field)}
+  {#if item.kind === "reference"}
+    <a href="#Types-{item.target}"><code>{item.target}</code></a>
+  {:else if item.kind === "nullable"}
+    {@render shape(item.fields[0])} or <code>null</code>
+  {:else if item.kind === "array" || item.kind === "map"}
+    {item.kind === "array" ? "array of" : "object with string keys and values of type"} {@render shape(item.fields[0])}
+  {:else if item.kind === "flattened"}
+    One object with all fields from
+    {#each item.fields as field, i}{i ? " and " : ""}{@render shape(field)}{/each}
+  {:else if item.kind === "enumeration"}
+    {#each item.fields as field, i}
+      {i ? ", " : ""}<code>"{field.name}"</code>
+    {/each}
+    {#each item.fields.filter((f) => f.doc) as field}
+      <div><code>{field.name}</code> {@render description(field.doc)}</div>
+    {/each}
+  {:else if item.kind === "object" || item.kind === "variant"}
+    {item.kind === "variant" ? "Object with exactly one of these keys" : "Object"}
+    <dl>
+      {#each item.fields as field (field.name)}
+        <dt><code>{field.name}{field.optional ? "?" : ""}</code>
+          {#if field.kind === "none"}<code>{"{}"}</code>{:else}{@render shape(field)}{/if}
+        </dt>
+        <dd>{@render description(field.doc)}</dd>
+      {/each}
+    </dl>
+  {:else if item.kind === "number"}
+    <code>number</code> ({item.target})
+  {:else}
+    <code>{item.kind === "json" ? "any JSON value" : item.kind}</code>
+  {/if}
+{/snippet}
+
+<article class="prose">
+  {@html guide.html}
+  <h2>Example conversations</h2>
+  <p>Step through recorded traffic from a core with a fake model. Select a line to inspect its JSON.</p>
+</article>
 <ProtocolExplorer />
 
 <article class="prose reference">
-  <h2>Requests</h2>
-  <dl>
-    {#each facts.protocol.requests as request (request.name)}
-      <dt><code>{request.name}</code></dt>
-      <dd>{notes.requests[request.name]}</dd>
+  <h2>Wire reference</h2>
+  <p>
+    A question mark marks a field you can omit. Use <code>null</code> only where the type permits it.
+    Numeric types use <code>u</code> for unsigned integers, <code>i</code> for signed integers and
+    <code>f</code> for floating point. The number gives the width in bits.
+  </p>
+  <nav>{#each sections as section}<a href="#{section.title}">{section.title}</a>{/each}</nav>
+  {#each sections as { title, items } (title)}
+    <h2 id={title}>{title}</h2>
+    <nav>{#each items as item}<a href="#{title}-{item.name}"><code>{item.name}</code></a>{/each}</nav>
+    {#each items as item (item.name)}
+      <h3 id="{title}-{item.name}"><code>{item.name}</code></h3>
+      {#if item.doc}<p>{@render description(item.doc)}</p>{/if}
+      {#if title === "Types"}
+        {@render shape(item)}
+      {:else if title !== "Errors"}
+        <strong>Params</strong>
+        {#if item.kind === "none"}Omit <code>params</code>.{:else}{@render shape(item)}{/if}
+        {#if title === "Requests"}
+          {@const result = results.get(item.name)!}
+          <p><strong>Result</strong> {#if result.kind === "none"}<code>null</code>{:else}{@render shape(result)}{/if}</p>
+          <p>{@render description(result.doc)}</p>
+        {/if}
+      {/if}
     {/each}
-  </dl>
-
-  <h2>Messages</h2>
-  {#each grouped as { group, messages } (group)}
-    <h3>{group}</h3>
-    <dl>
-      {#each messages as message (message.name)}
-        <dt><code>{message.name}</code></dt>
-        <dd>{notes.messages[message.name].text}</dd>
-      {/each}
-    </dl>
   {/each}
-
-  <h2>Errors</h2>
-  <p>A response with an <code>error</code> holds one of these codes and a message for the user.</p>
-  <dl>
-    {#each facts.protocol.errors as error (error.name)}
-      <dt><code>{error.name}</code></dt>
-      <dd>{notes.errors[error.name]}</dd>
-    {/each}
-  </dl>
 </article>
 
 <style>
-  .reference {
-    margin-top: 3rem;
-  }
-
-  dt {
-    margin-top: 0.6rem;
-  }
-
-  dd {
-    margin: 0.1rem 0 0 1rem;
-  }
+  .reference { margin-top: 3rem; overflow-wrap: anywhere; }
+  nav { display: flex; flex-wrap: wrap; gap: 0.4rem 1rem; }
+  dt { margin-top: 0.6rem; }
+  dd { margin: 0.1rem 0 0 1rem; }
+  h3 { border-top: 1px solid color-mix(in srgb, currentColor 15%, transparent); padding-top: 1rem; }
 </style>

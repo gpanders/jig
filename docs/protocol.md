@@ -1,0 +1,100 @@
+# Protocol
+
+A Jig core runs a session. A client can display the conversation, send prompts and respond to dialogs. Several clients can use the same core.
+
+## Connect to a core
+
+Start a standalone core with `jig serve` or connect to a running session. Use a Unix stream socket at `<runtime>/<session id>/sock`. The adjacent `pid` file contains the core's decimal process ID. A directory can remain after a crash. Check that the socket accepts a connection.
+
+Use the core's environment to find the runtime directory.
+
+- On Linux, use `$XDG_RUNTIME_DIR/jig`. If the variable is empty or unset, use `/tmp/jig-<uid>` with your numeric user ID.
+- On macOS, resolve symlinks in `$TMPDIR` and append `/jig`. If the variable is empty or unset, use the per-user temporary directory from `getconf DARWIN_USER_TEMP_DIR`. If the resolved directory is `/private/tmp` or `/tmp`, append `/jig-<uid>` instead.
+
+You can also start `jig serve --stdio`. Write requests to its standard input and read standard output.
+
+## Read and write lines
+
+Write one UTF-8 JSON object per line. End each line with a newline and flush it. Buffer partial lines across reads. Ignore unknown fields.
+
+On a Unix socket, the first request must fit within 1 MiB including the newline. The core closes the connection if the first line exceeds the limit.
+
+- A request has an unsigned 32-bit `id`, a `method` and, when needed, `params`. Choose a different ID for each outstanding request on the connection.
+- Each valid request receives one response with the same `id` and either `result` or `error`. Match responses by ID. A successful command can return `null`. On failure, use `error.code` to decide how to proceed. Display `error.message` if it is nonempty.
+- A message has a `method` and no top-level `id`. It can include `params` and an `agent` ID. Messages can arrive before a response. Process them while waiting for any request to finish.
+
+## Attach and load the conversation
+
+Send these requests in order. Wait for each response before sending the next request.
+
+1. Register the UI. Always send the protocol version.
+
+   ```json
+   {"id":1,"method":"attach","params":{"version":1,"name":"example"}}
+   ```
+
+   On `incompatible`, the UI remains unattached. Stop and use a compatible client. On success, initialize the UI from `result.snapshot`. Use `result.snapshot.session.id` as the root agent ID. Replace `SESSION` below with this string.
+
+2. Subscribe to future changes before requesting history. Otherwise you can miss messages between the replay and the subscription.
+
+   ```json
+   {"id":2,"method":"subscribe","params":{"agent":"SESSION","stream":true}}
+   ```
+
+3. Request the transcript. The response confirms acceptance. Keep reading until `replay_ended` for this agent.
+
+   ```json
+   {"id":3,"method":"replay","params":{"agent":"SESSION","stream":true}}
+   ```
+
+   With `stream:true`, replay uses the same `reply_started`, `text_delta` and `thinking_delta` messages as live streaming. At `replay_started`, replace the transcript unless `params.prepend` is true. In that case, collect the page and insert it before the existing transcript in arrival order. To load a page at a time, set `limit` on the first request. Pass a non-null `replay_ended.params.cursor` as `before` on the next request. A null cursor means you have reached the beginning.
+
+## Send a prompt and stream the reply
+
+For a first test, use an idle root agent with no queued prompts. Send this line after replay ends.
+
+```json
+{"id":4,"method":"prompt_send","params":{"agent":"SESSION","text":"ping"}}
+```
+
+The response `{"id":4,"result":null}` confirms acceptance. Keep reading. A prompt can wait in the queue. Match `queued_prompt` to `prompt_started` by `params.id`. This ID is separate from the request ID.
+
+For messages with `agent` equal to the root ID, start a new reply at `reply_started`. Append each `text_delta.params` string without adding spaces or newlines. Keep `thinking_delta` separate. For example, a fake model sends this line.
+
+```json
+{"method":"text_delta","agent":"SESSION","params":"pong"}
+```
+
+On `stream_discarded`, remove the specified trailing byte counts from the UTF-8 buffers and discard the listed calls. A tool call can follow the text. Match tool updates and results by call ID. A single run can include several replies. Each new `reply_started` begins a separate reply. With `stream:false`, use the complete `reply` messages instead.
+
+**Use run state to detect completion.** For `agent_updated`, match `params.id` to the root ID. This session-wide message can omit the top-level `agent`. Wait for a non-null `params.started_ms`, then for it to become null. Check `params.ended.reason` for `completed`, `interrupted`, `failed` or `paused`. There is no separate end marker for a streamed reply. A dialog or a retry can pause output during a run.
+
+## Handle dialogs and UI actions
+
+Track open dialogs by ID. Start with the snapshot and apply `dialog_opened` and `dialog_closed`. Ignore duplicate opens and closes. Another UI can answer first. Remove a closed dialog even if the user is still editing it.
+
+For dialog 7 with one question, select the first option like this. Include one list per question in order. Option indices start at zero. Include `text` for typed input.
+
+```json
+{"id":5,"method":"dialog_reply","params":{"id":7,"answer":{"chosen":[[{"index":0}]]}}}
+```
+
+To cancel, use `{"cancel":{}}` as the answer. If you advertise actions in `attach.actions`, handle incoming `action_run` messages. Return the action's `params.id` inside a new request. Send a JSON result or an error string. Stop work on `action_cancel`.
+
+```json
+{"id":6,"method":"action_reply","params":{"id":9,"result":null}}
+```
+
+## Track jobs and recover state
+
+Track jobs by job ID separately from agents. Update the table on `job_started` and `job_ended`. Remove entries on `job_removed`. Jobs can continue after the agent stops. To stop a job, send `job_stop` with its ID in `params.id`.
+
+The core sends `resync` after it drops messages. Clear transcripts, queues and partial replies for subscribed agents. Rebuild them from the replays. An attached UI also receives agent, surface, job and session updates. Keep the current UI options. To refresh the open dialogs, send `status` with `{"dialogs":true}` as its params. Keep outstanding request IDs until their responses arrive or the connection closes.
+
+## Watch or disconnect
+
+A watch-only client can skip `attach`. Use the session ID from the socket directory or `status` result at `result.session.id`. Subscribe and replay as above. Leave dialogs and UI actions to attached UIs.
+
+To leave, send `{"id":7,"method":"detach"}` if attached. Close the connection after the response. On EOF, fail outstanding requests. Their effects may already have occurred. Reconnect and reload state before deciding whether to retry.
+
+A standalone core continues after clients disconnect. A core started with `--stdio` exits when its last client disconnects. Use `stop` only to shut down the core for everyone.

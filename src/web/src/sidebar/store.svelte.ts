@@ -1,6 +1,7 @@
 import { SvelteSet } from "svelte/reactivity";
 import { type AgentRun, idleRun } from "../live.ts";
-import type { Agent, LiveState, LiveStatus, SessionEntry } from "../protocol.ts";
+import type { Agent } from "$protocol";
+import type { LiveState, LiveStatus, SessionEntry } from "$proxy";
 
 const token = new URLSearchParams(location.search).get("token") ?? "";
 const COLLAPSED_KEY = "jig.web.collapsedProjects";

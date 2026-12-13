@@ -1,6 +1,6 @@
 import { agentNumber, rootId } from "../ids.ts";
 import type { AgentRun } from "../live.ts";
-import type { Agent } from "../protocol.ts";
+import type { Agent } from "$protocol";
 
 export const MAX_FINISHED_AGENTS = 5;
 

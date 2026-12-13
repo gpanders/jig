@@ -1,8 +1,8 @@
-import type { Notifications, Requests, Results } from "./protocol.ts";
+import type { ErrorCode, Notifications, Requests, Results } from "$protocol";
 import { token } from "./state.svelte.ts";
 
 export interface RpcError {
-  code: string;
+  code: ErrorCode | (string & {});
   message?: string;
 }
 

@@ -1,5 +1,5 @@
 import { tick, untrack } from "svelte";
-import type { Available, Block, Bundle, Compaction, Image, Job, Notifications, Part } from "../protocol.ts";
+import type { Available, Block, Bundle, Compaction, Image, Job, Notifications, Part } from "$protocol";
 import type { Notification } from "../rpc.ts";
 import { app } from "../state.svelte.ts";
 import { formatElapsed } from "../time.svelte.ts";

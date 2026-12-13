@@ -12,7 +12,9 @@ const Block = content.Block;
 
 /// One answer the user can choose.
 pub const Option = struct {
+    /// Option name.
     label: []const u8,
+    /// Additional explanation.
     detail: []const u8 = "",
     /// Optional right-aligned secondary badge or shortcut (e.g. `ctrl+m`).
     hint: []const u8 = "",
@@ -20,15 +22,21 @@ pub const Option = struct {
     input: ?Input = null,
 };
 
+/// Editable text for an option.
 pub const Input = struct {
+    /// Initial text.
     value: []const u8 = "",
+    /// Hint for an empty field.
     placeholder: []const u8 = "",
 };
 
+/// One prompt with a list of options.
 pub const Question = struct {
     /// A short name for the question, such as for a tab.
     header: []const u8 = "",
+    /// Question prompt.
     text: Block = .{},
+    /// Choices in display order.
     options: []const Option = &.{},
     /// Whether the user can choose more than one option.
     multiple: bool = false,
@@ -46,6 +54,7 @@ pub const Dialog = struct {
     /// What the asking agent shows while it waits for the answer, such as
     /// "Waiting for permission". The core always sets it.
     activity: []const u8 = "",
+    /// Questions in answer order.
     questions: []const Question,
 
     pub fn dupe(self: Dialog, gpa: Allocator) Allocator.Error!Dialog {
@@ -60,13 +69,17 @@ pub const Dialog = struct {
 /// A chosen option. `text` holds what the user typed for an option with
 /// `input`.
 pub const Choice = struct {
+    /// Zero-based option index within the question.
     index: u32,
+    /// User input for an editable option.
     text: ?[]const u8 = null,
 };
 
+/// An object with either `chosen` or `cancel`.
 pub const Answer = union(enum) {
     /// The choices for each question, in order.
     chosen: []const []const Choice,
+    /// Cancel the entire dialog.
     cancel,
 
     /// The first choice for the first question, or null when there is none.
@@ -88,7 +101,9 @@ pub const Answer = union(enum) {
 
 /// User answer or cancellation for an open dialog.
 pub const Reply = struct {
+    /// Open dialog id.
     id: u32,
+    /// Selections or cancellation.
     answer: Answer,
 
     pub fn dupe(self: Reply, gpa: Allocator) Allocator.Error!Reply {

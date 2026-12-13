@@ -51,7 +51,9 @@ pub const Json = struct {
 /// refused for room and `detach` always fits.
 pub const inbox_capacity = 16;
 
+/// A message for the user with optional notification text.
 pub const Notice = struct {
+    /// Severity level.
     kind: Kind,
     /// MIME-bundled content of the notice, negotiated via `attach.accept`.
     /// Empty omits the notice from the transcript.
@@ -62,10 +64,14 @@ pub const Notice = struct {
     /// Optional plain-text OS/terminal notification payload.
     alert: ?Alert = null,
 
+    /// Notice severity.
     pub const Kind = enum { err, warning, info };
 
+    /// A notification outside the transcript.
     pub const Alert = struct {
+        /// Optional notification title.
         title: ?[]const u8 = null,
+        /// Notification text.
         body: []const u8,
     };
 
@@ -80,6 +86,7 @@ pub const Notice = struct {
 
 /// User-facing visual or rich content displayed inline in the transcript.
 pub const Display = struct {
+    /// Parts in display order.
     parts: Body = &.{},
     /// Unix milliseconds.
     time: i64,
@@ -123,8 +130,11 @@ pub const SurfaceRemove = struct {
 
 /// Conversation history was compacted.
 pub const Compaction = struct {
+    /// Token count before compaction.
     tokens_before: u64,
+    /// Token count after compaction.
     tokens_after: u64,
+    /// Duration in milliseconds.
     elapsed_ms: ?u64 = null,
 };
 
@@ -141,6 +151,7 @@ pub const Used = meter.Used;
 pub const UsageReport = struct {
     /// The model of the request, as `provider/name`.
     model: []const u8,
+    /// Token counts for the request.
     request: Usage,
     /// By model, also those of the agents below it.
     session: Used,
@@ -156,6 +167,7 @@ pub const UsageReport = struct {
 
 /// Current core activity, such as "Working" during a run.
 pub const Activity = struct {
+    /// Current activity label.
     text: []const u8,
     /// In percent, when it is known.
     progress: ?u8 = null,
@@ -186,7 +198,6 @@ pub const Level = enum { off, low, medium, high, max };
 pub const default_level: Level = .medium;
 pub const Action = Available;
 pub const Dialog = dialogs.Dialog;
-/// An action of the core that can run now.
 pub const Available = actions.Available;
 pub const UiAction = actions.UiAction;
 
@@ -194,6 +205,7 @@ pub const UiAction = actions.UiAction;
 pub const Selection = struct {
     /// The id of the agent.
     agent: []const u8,
+    /// Selected model name.
     model: []const u8,
     /// How much the model reasons. Null for a model without reasoning.
     level: ?Level,
@@ -201,6 +213,7 @@ pub const Selection = struct {
 
 /// Decision for a sandboxed command check: allow with profile or deny.
 pub const Checked = struct {
+    /// Whether the command may run.
     verdict: Verdict,
     /// The real program.
     path: []const u8 = "",
@@ -211,6 +224,7 @@ pub const Checked = struct {
     /// `NAME=value`: the variables that the command gets besides the caller's.
     env: []const []const u8 = &.{},
 
+    /// Permission to execute a command.
     pub const Verdict = enum { allow, deny };
 
     pub fn deinit(self: Checked, gpa: std.mem.Allocator) void {
@@ -218,6 +232,7 @@ pub const Checked = struct {
     }
 };
 
+/// Root agent settings and available models.
 pub const Session = struct {
     /// The session id, which is the root agent's id. A recorded session's
     /// file has this name.
@@ -227,6 +242,7 @@ pub const Session = struct {
     model: []const u8,
     /// How much the model reasons. Null for a model without reasoning.
     level: ?Level = null,
+    /// Root working directory.
     cwd: []const u8,
     /// The models that can be selected, in order.
     models: []const Choice = &.{},
@@ -234,6 +250,7 @@ pub const Session = struct {
     /// are none.
     vars: Json = .{},
 
+    /// A selectable model and its supported reasoning levels.
     pub const Choice = struct {
         /// `provider/name`.
         name: []const u8,
@@ -294,13 +311,16 @@ pub const AgentState = struct {
     /// Unix milliseconds when the agent was last active. 0 when unknown.
     active_ms: i64 = 0,
 
+    /// Outcome of the last run.
     pub const Ended = struct {
+        /// Final run state.
         reason: Reason,
         /// When the run ended, in Unix milliseconds.
         time: i64,
         /// The first error of the run. Null when the run had none.
         @"error": ?[]const u8 = null,
 
+        /// Reason the run ended.
         pub const Reason = enum {
             completed,
             interrupted,
@@ -317,7 +337,9 @@ pub const AgentState = struct {
 /// An agent and its run state. The wire carries the fields of both in one
 /// object.
 pub const AgentSnapshot = struct {
+    /// Agent metadata.
     agent: Agent,
+    /// Current run state.
     state: AgentState = .{},
 
     comptime {
@@ -396,13 +418,14 @@ pub const Job = struct {
     started_ms: i64,
     /// Terminal state, or null while running.
     status: ?Job.Status = null,
-    /// Exit code or signal number when `status` is `.exited` or `.signal`.
+    /// Exit code or signal number when `status` is `exited` or `signal`.
     code: ?u32 = null,
     /// Rendered final result body once ended.
     result: Body = &.{},
     /// Unix milliseconds when the job ended, or null while running.
     ended_ms: ?i64 = null,
 
+    /// Final job state.
     pub const Status = enum { completed, failed, stopped, exited, signal };
 
     pub fn deinit(self: Job, gpa: std.mem.Allocator) void {
@@ -416,6 +439,7 @@ pub const Attached = struct {
     /// The options of the UI, after the `ui_attach` hooks. Empty when the
     /// UI sent none.
     options: Json = .{},
+    /// Session state at attachment.
     snapshot: Snapshot,
 
     pub fn deinit(self: Attached, gpa: std.mem.Allocator) void {
@@ -426,6 +450,7 @@ pub const Attached = struct {
 /// The state of a session at the time of a response. The messages that
 /// follow the response change it.
 pub const Snapshot = struct {
+    /// Current session metadata.
     session: Session,
     /// The open dialogs, oldest first.
     dialogs: []const Dialog = &.{},
@@ -467,13 +492,21 @@ pub const StatusRequest = struct {
 
 /// The result of `status`.
 pub const Status = struct {
+    /// Session summary.
     session: SessionInfo,
+    /// Selected agent details.
     details: ?AgentDetails = null,
+    /// Agent tree with run states.
     agents: ?[]const AgentSnapshot = null,
+    /// Background jobs.
     jobs: ?[]const Job = null,
+    /// Open dialogs.
     dialogs: ?[]const Dialog = null,
+    /// Selectable models.
     models: ?[]const Session.Choice = null,
+    /// Token usage and costs.
     usage: ?UsageReport = null,
+    /// Session variables.
     vars: ?Json = null,
 
     pub fn deinit(self: Status, gpa: std.mem.Allocator) void {
@@ -487,6 +520,7 @@ pub const Response = struct {
     id: RequestId,
     outcome: Outcome,
 
+    /// The request result or error.
     pub const Outcome = union(enum) {
         result: Result,
         err: Error,
@@ -495,28 +529,43 @@ pub const Response = struct {
     /// Per-method result payload. Void variants confirm completion (for
     /// `prompt_send`, that the prompt is queued behind earlier prompts).
     pub const Result = union(std.meta.Tag(Request.Method)) {
+        /// Initial UI options and session snapshot.
         attach: Attached,
+        /// The UI detached.
         detach,
+        /// The subscription is active.
         subscribe,
+        /// The subscription ended.
         unsubscribe,
+        /// The core accepted the replay. Wait for `replay_ended` before using the transcript.
         replay,
+        /// The core accepted the prompt. It can still be queued.
         prompt_send,
+        /// The core accepted the event for all target agents.
         event_send,
+        /// The core processed the interrupt request.
         interrupt,
+        /// The core applied the agent update.
         agent_update,
         /// Return value of an extension action encoded as JSON, or null for
         /// core actions and actions that return nothing.
         action_run: Json,
+        /// The core accepted the stop request. Track completion with `job_ended`.
         job_stop,
+        /// The surface is absent.
         surface_remove,
+        /// The core processed the dialog reply.
         dialog_reply,
+        /// The core processed the UI action reply.
         action_reply,
         /// Verdict and optional profile for a shimmed command.
         sandbox_run: Checked,
         /// Outcome of a restart request: `restarting`, `reloaded`, `pending`
         /// (with `reason`), or `cancelled`.
         restart: RestartResult,
+        /// Session state and the requested details.
         status: Status,
+        /// The core accepted the shutdown request.
         stop,
 
         /// The result of a method that returns nothing.
@@ -631,6 +680,7 @@ pub const ReplayEnd = struct {
 
 /// Parameters for `restart`.
 pub const RestartRequest = struct {
+    /// How to handle active work during a restart.
     pub const Mode = enum {
         /// Reload in place when unchanged, or wait for the next safe point to exec.
         auto,
@@ -640,11 +690,13 @@ pub const RestartRequest = struct {
         cancel,
     };
 
+    /// Restart policy. Defaults to `auto`.
     mode: Mode = .auto,
 };
 
 /// Result of `restart`.
 pub const RestartResult = struct {
+    /// How the core handled the restart.
     pub const Outcome = enum {
         /// The core is replacing itself with the binary on disk now.
         restarting,
@@ -656,24 +708,34 @@ pub const RestartResult = struct {
         reloaded,
     };
 
+    /// Result of the restart request.
     outcome: Outcome = .restarting,
-    /// Why the restart is waiting when `outcome` is `.pending`.
+    /// Why the restart is waiting when `outcome` is `pending`.
     reason: []const u8 = "",
 };
 
 /// Payload of `restart_pending`.
 pub const RestartPending = struct {
+    /// Progress of a pending restart.
     pub const State = enum { none, waiting, forcing };
 
+    /// Current restart state.
     state: State = .none,
+    /// Reason for the delay.
     reason: []const u8 = "",
 };
 
+/// Summary of the running session.
 pub const SessionInfo = struct {
+    /// Session id.
     id: []const u8 = "",
+    /// Root working directory.
     cwd: []const u8 = "",
+    /// Session title.
     title: []const u8 = "",
+    /// Short transcript preview.
     preview: []const u8 = "",
+    /// Overall session state.
     state: State = .idle,
     /// The activity of a running agent, the activity of the oldest open
     /// dialog, or the error of a failed run. Empty when there is none.
@@ -681,6 +743,7 @@ pub const SessionInfo = struct {
     /// Number of running background jobs in the session.
     jobs: u32 = 0,
 
+    /// Session state across all agents.
     pub const State = enum {
         /// No agent runs.
         idle,
@@ -699,15 +762,17 @@ pub const SessionInfo = struct {
 
 /// Prompt cache status for the root session.
 pub const CacheInfo = struct {
+    /// Idle cache warming status.
     warming: CacheWarmingInfo = .{},
 };
 
 /// Status of idle prompt cache warming for the root session.
 pub const CacheWarmingInfo = struct {
+    /// Current warming state.
     state: State = .idle,
     /// Derived interval between warm pings in seconds, when warming can run.
     interval_s: ?u32 = null,
-    /// Seconds until the next scheduled ping while `state == .waiting`.
+    /// Seconds until the next scheduled ping while `state` is `waiting`.
     next_in_s: ?u32 = null,
     /// Total warm pings completed in this session.
     pings: u32 = 0,
@@ -716,8 +781,10 @@ pub const CacheWarmingInfo = struct {
     /// Why warming is stopped or unavailable, when applicable.
     reason: ?Reason = null,
 
+    /// Current cache warming phase.
     pub const State = enum { idle, waiting, pinging, stopped, unavailable };
 
+    /// Reason cache warming stopped or is unavailable.
     pub const Reason = enum {
         break_even,
         max_idle,
@@ -731,28 +798,51 @@ pub const CacheWarmingInfo = struct {
     };
 };
 
+/// Agent settings, process information and activity counts.
 pub const AgentDetails = struct {
+    /// Session id.
     id: []const u8 = "",
+    /// Agent id.
     agent: []const u8 = "",
+    /// Agent name.
     agent_name: []const u8 = "",
+    /// Agent title.
     title: []const u8 = "",
+    /// Working directory.
     cwd: []const u8 = "",
+    /// Session journal path.
     journal_path: []const u8 = "",
+    /// Journal size in bytes when available.
     journal_bytes: ?u64 = null,
+    /// Core socket path.
     socket_path: []const u8 = "",
+    /// Core process id.
     pid: u32 = 0,
+    /// Selected model.
     model: []const u8 = "",
+    /// Reasoning level.
     level: ?Level = null,
+    /// Attached UI count.
     clients: u32 = 0,
+    /// Agent count including the root.
     agents: u32 = 0,
+    /// Running agent count.
     active_agents: u32 = 0,
+    /// Running job count.
     running_jobs: u32 = 0,
+    /// Total job count.
     total_jobs: u32 = 0,
+    /// User message count.
     user_messages: u32 = 0,
+    /// Assistant message count.
     assistant_messages: u32 = 0,
+    /// Tool call count.
     tool_calls: u32 = 0,
+    /// Tool result count.
     tool_results: u32 = 0,
+    /// Compaction count.
     compactions: u32 = 0,
+    /// Root prompt cache status when available.
     cache: ?CacheInfo = null,
 
     pub fn deinit(self: AgentDetails, gpa: std.mem.Allocator) void {
@@ -762,9 +852,11 @@ pub const AgentDetails = struct {
 
 /// A user's prompt and the time it was recorded.
 pub const Prompt = struct {
+    /// Prompt text.
     text: []const u8,
     /// The id of the agent that sent the prompt, or empty for the user.
     from: []const u8 = "",
+    /// Attached images.
     images: []const ui_content.Image = &.{},
     /// Unix milliseconds.
     time: i64,
@@ -782,9 +874,11 @@ pub fn agentNumber(id: []const u8) []const u8 {
 pub const QueuedPrompt = struct {
     /// Identifies the prompt while it is queued. Unique within a core.
     id: u32,
+    /// Prompt text.
     text: []const u8,
     /// The id of the agent that sent the prompt, or empty for the user.
     from: []const u8 = "",
+    /// Attached images.
     images: []const ui_content.Image = &.{},
 };
 
@@ -805,16 +899,17 @@ pub const Delivery = struct {
 
 /// A message that the core sends without a request.
 pub const Message = union(enum) {
+    /// A request result or error with the original request id. Uses the response envelope.
     response: Response,
     /// Begins replaying an agent's transcript: earlier conversation and, when
     /// `prepend` is false, any active run. Sent after the response to `replay`
     /// and after a resync. When `prepend` is false, the replay replaces any
     /// earlier transcript items.
     replay_started: ReplayStart,
+    /// Ends the replay for this agent. The cursor identifies the preceding page.
     replay_ended: ReplayEnd,
-    /// Sent when the client fell behind and messages were dropped. Followed by
-    /// full core state and a replay of the subscribed transcript. A client clears
-    /// what it shows on receipt.
+    /// The core dropped messages for this client. The core replays each
+    /// subscribed agent's transcript and sends state updates.
     resync,
     /// User prompt replayed from the session, or a prompt that a hook
     /// added. `time` is when the session recorded it, in Unix
@@ -826,23 +921,39 @@ pub const Message = union(enum) {
     /// A reply starts. Comes before its first text, thinking or call.
     /// `time` is when the session recorded the reply, in Unix
     /// milliseconds.
-    reply_started: struct { time: i64 },
+    reply_started: struct {
+        /// Reply timestamp in Unix milliseconds.
+        time: i64,
+    },
+    /// Append this text to the current reply.
     text_delta: []const u8,
+    /// Append this text to the current reply's reasoning.
     thinking_delta: []const u8,
     /// Discards trailing streamed bytes and uncommitted tool calls from a failed
     /// attempt that is about to be retried, or removes a streaming tool call
     /// when its partial or completed view hides it.
     stream_discarded: struct {
+        /// Trailing UTF-8 bytes to remove from the reply.
         text: u64 = 0,
+        /// Trailing UTF-8 bytes to remove from reasoning.
         thinking: u64 = 0,
+        /// Tool call ids to discard.
         calls: []const []const u8 = &.{},
     },
     /// A finished reply, sent in place of `reply_started` and its deltas to a
     /// subscription or replay without `stream`. `time` is when the session
     /// recorded it. The reply's calls follow as `tool_call` messages.
-    reply: struct { time: i64, thinking: []const u8, text: []const u8 },
+    reply: struct {
+        /// Reply timestamp in Unix milliseconds.
+        time: i64,
+        /// Complete reasoning text.
+        thinking: []const u8,
+        /// Complete reply text.
+        text: []const u8,
+    },
     /// Tool call initiated by the model, with rendered display arguments.
     tool_call: struct {
+        /// Call id for subsequent updates and results.
         id: []const u8,
         /// The call that this call runs inside, such as a call that a Lua
         /// script makes. Null for a call that the agent's model makes.
@@ -864,27 +975,52 @@ pub const Message = union(enum) {
     /// A call started to run. `started_ms` is the wall-clock time, in
     /// Unix milliseconds. `actions` are the actions of the call while it
     /// runs, named `tool.action`. A replay holds one for each running call.
-    tool_started: struct { call_id: []const u8, started_ms: i64, actions: []const Action },
+    tool_started: struct {
+        /// Tool call id.
+        call_id: []const u8,
+        /// Start time in Unix milliseconds.
+        started_ms: i64,
+        /// Actions available during execution.
+        actions: []const Action,
+    },
     /// Text that a running call printed, which follows the text of the
     /// earlier `tool_output` of the call. It ends at the end of a line.
     /// A client can drop it, since `tool_result` takes its place. A replay
     /// holds the end of the output of each running call in one message.
-    tool_output: struct { call_id: []const u8, text: []const u8 },
+    tool_output: struct {
+        /// Tool call id.
+        call_id: []const u8,
+        /// Output to append.
+        text: []const u8,
+    },
     /// Live one-line progress reported by a running tool call (foreground or
     /// background). Cleared when `tool_result` (foreground) or `job_ended`
     /// (background) arrives. `display` holds styled spans from `render_progress`
     /// when defined, or is empty for default UI rendering.
-    tool_progress: struct { call_id: []const u8, text: []const u8, display: Block = .{} },
+    tool_progress: struct {
+        /// Tool call id.
+        call_id: []const u8,
+        /// Current progress label.
+        text: []const u8,
+        /// Styled progress label or an empty block for default rendering.
+        display: Block = .{},
+    },
     /// Completed tool call. `summary` is the collapsed one-line label;
     /// `body` holds the MIME-bundled parts shown when open. `time` is when the
     /// session recorded the result, in Unix milliseconds. `elapsed_ms` is the
     /// call duration in milliseconds when recorded.
     tool_result: struct {
+        /// Tool call id.
         call_id: []const u8,
+        /// True for a failed call.
         is_error: bool,
+        /// Collapsed result label.
         summary: Block,
+        /// Expanded result parts.
         body: Body = &.{},
+        /// Result timestamp in Unix milliseconds.
         time: i64,
+        /// Call duration in milliseconds when available.
         elapsed_ms: ?u64 = null,
     },
     /// A line for the user. A notice that lists agents goes to each
@@ -896,7 +1032,14 @@ pub const Message = union(enum) {
     compaction: Compaction,
     /// Something happened outside the conversation. The model gets it as an event, not as a prompt.
     /// `body` holds optional MIME-bundled parts for rich rendering in UIs.
-    event: struct { source: []const u8, text: []const u8, body: Body = &.{} },
+    event: struct {
+        /// Event source label.
+        source: []const u8,
+        /// Event text.
+        text: []const u8,
+        /// Additional display parts.
+        body: Body = &.{},
+    },
     /// User-facing visual or rich content displayed inline in the transcript.
     /// Never enters model history.
     display: Display,
@@ -908,7 +1051,12 @@ pub const Message = union(enum) {
     surface_removed: SurfaceRemove,
     /// The root agent's working directory changed. Each agent's own
     /// directory is in its `agent_updated`.
-    session: struct { id: []const u8, cwd: []const u8 },
+    session: struct {
+        /// Session id.
+        id: []const u8,
+        /// New working directory.
+        cwd: []const u8,
+    },
     /// The model or the reasoning level changed. Requests that already
     /// run keep the selection they started with. Arrives before the
     /// response to the request that changed it.
@@ -941,10 +1089,15 @@ pub const Message = union(enum) {
     job_started: Job,
     /// A background job ended. Sent to each subscriber.
     job_ended: struct {
+        /// Background job id.
         id: []const u8,
+        /// Final job state.
         status: Job.Status,
+        /// Exit code or signal number when applicable.
         code: ?u32 = null,
+        /// Result parts.
         result: Body = &.{},
+        /// End time in Unix milliseconds.
         ended_ms: i64,
     },
     /// A background job was removed from the job table (closed or reaped).
@@ -955,17 +1108,29 @@ pub const Message = union(enum) {
     /// The queued prompt `id` left the subscribed agent's queue and entered
     /// the conversation. `time` is when the session recorded it, in Unix
     /// milliseconds.
-    prompt_started: struct { id: u32, time: i64 },
+    prompt_started: struct {
+        /// Queued prompt id.
+        id: u32,
+        /// Recording time in Unix milliseconds.
+        time: i64,
+    },
     /// An interrupt took the first `count` prompts off the subscribed
     /// agent's queue. `text` joins the user's prompts among them in queue
     /// order with blank lines, and `images` holds their attached images.
     /// A `count` of 0 after an attach returns prompts interrupted while no
     /// UI was attached.
-    prompts_returned: struct { count: u32, text: []const u8, images: []const ui_content.Image = &.{} },
+    prompts_returned: struct {
+        /// Number of prompts removed from the queue.
+        count: u32,
+        /// Returned user prompts separated by blank lines.
+        text: []const u8,
+        /// Images from the returned prompts.
+        images: []const ui_content.Image = &.{},
+    },
     /// Refreshed UI options after an in-place reload re-ran `ui_attach` hooks.
     ui_options: Json,
     /// A restart is latched and waiting or forcing, or the latch was cleared
-    /// (`state = .none`). Sent to every attached UI.
+    /// (`state` is `none`). Sent to every attached UI.
     restart_pending: RestartPending,
     /// The core is replacing itself with the binary on disk now. Attached UIs
     /// detach and re-attach on the same connection.
@@ -973,7 +1138,14 @@ pub const Message = union(enum) {
     /// Asks an attached UI to run one of its own actions (declared in
     /// `attach.actions`). The UI sends one `action_reply` with this `id`.
     /// Each UI gets its own id, and an id is never used again.
-    action_run: struct { id: u32, name: []const u8, args: Json = .{} },
+    action_run: struct {
+        /// UI action id to return in `action_reply`.
+        id: u32,
+        /// Registered UI action name.
+        name: []const u8,
+        /// JSON arguments.
+        args: Json = .{},
+    },
     /// The `action_run` with this id has no caller anymore. The UI can stop
     /// it. A later `action_reply` with this id fails with `unknown_action`.
     action_cancel: u32,
@@ -985,8 +1157,11 @@ pub const Message = union(enum) {
 
 /// A UI's reply to `action_run`.
 pub const ActionReply = struct {
+    /// Id from the UI action message.
     id: u32,
+    /// JSON return value on success.
     result: Json = .{},
+    /// Failure message instead of a result.
     @"error": ?[]const u8 = null,
 
     pub fn jsonStringify(self: ActionReply, json: *std.json.Stringify) std.Io.Writer.Error!void {
@@ -1009,15 +1184,21 @@ pub const ActionReply = struct {
 /// Changing `cwd` requires the agent to be idle; relative paths start at the
 /// agent's current working directory.
 pub const AgentUpdate = struct {
+    /// Target agent id.
     agent: []const u8,
+    /// New model name.
     model: ?[]const u8 = null,
+    /// Requested reasoning level.
     level: ?Level = null,
+    /// New title or an empty string to clear it.
     title: ?[]const u8 = null,
+    /// New working directory.
     cwd: ?[]const u8 = null,
 };
 
 /// A command that is about to run through its shim.
 pub const SandboxRun = struct {
+    /// Command name.
     command: []const u8,
     /// The arguments after the name.
     args: []const []const u8 = &.{},
@@ -1036,21 +1217,20 @@ pub const Request = struct {
         /// Registers a UI with the core. An attached UI can answer dialogs
         /// and receive UI options, restart notices, and UI actions. Like any
         /// client, it receives live agent messages only while subscribed.
-        /// `version` is the sender's protocol version. `name` names the UI.
-        /// `options` holds the UI's default options, modified by
-        /// `ui_attach` hooks. `actions` lists UI-handled actions and their
-        /// default keys, bound as `name:action`. `accept` lists MIME types
-        /// the UI understands in tool bodies, in preference order. Each part
-        /// keeps the first matching entry. A part with no matching entry
-        /// gets `text/plain`, made from its other entries when it has none.
-        /// An image keeps its `text/plain` caption.
-        /// The request owns its strings and slices.
+        /// The core selects the first matching MIME type in `accept` for each part.
+        /// If none match, the core supplies `text/plain`. Images keep their captions.
         attach: struct {
+            /// Required on the wire. Must match the core's protocol version.
             version: u32 = version,
+            /// UI name used in `name:action`.
             name: []const u8 = "",
+            /// Default UI options before attach hooks run.
             options: Json = .{},
+            /// Actions this UI can execute.
             actions: []const UiAction = &.{},
+            /// Supported MIME types in order of preference.
             accept: []const []const u8 = &.{},
+            /// Dotted option paths where arbitrary keys are valid. The first default entry defines the value shape.
             option_maps: []const []const u8 = &.{},
         },
         /// When the sender is attached, the response is the last message
@@ -1080,9 +1260,13 @@ pub const Request = struct {
         /// `images` go to the model with the text when the model reads
         /// images. Otherwise the model gets a note in their place.
         prompt_send: struct {
+            /// Target agent id.
             agent: []const u8,
+            /// Prompt text.
             text: []const u8,
+            /// Attached images in display order.
             images: []const ui_content.Image = &.{},
+            /// Interrupt the current turn before delivery. Defaults to false.
             interrupt: bool = false,
         },
         /// Delivers an event to each agent in `agents`. The model receives
@@ -1094,11 +1278,17 @@ pub const Request = struct {
         /// whole, delivering to no agent, when any id is unknown or any
         /// agent's event list is full.
         event_send: struct {
+            /// Target agent ids.
             agents: []const []const u8,
+            /// Event source label.
             source: []const u8,
+            /// Event text.
             text: []const u8,
+            /// Interrupt the current turn. Defaults to false.
             interrupt: bool = false,
+            /// Start idle agents. Defaults to true.
             run_if_idle: bool = true,
+            /// Show the event in the transcript. Defaults to true.
             visible: bool = true,
         },
         /// Ends the run of the agent with this id. The root agent's id is
@@ -1108,7 +1298,7 @@ pub const Request = struct {
         /// Updates mutable properties (`model`, `level`, `title`, `cwd`) of
         /// the agent with this id. `model` is `provider/name` or the name alone
         /// when unique; `level` is clamped to the nearest supported level and
-        /// remembered across model switches; empty `title` clears the title;
+        /// retained across model switches; empty `title` clears the title;
         /// `cwd` moves an idle agent to a new directory.
         agent_update: AgentUpdate,
         /// Runs a named core, call, or extension action with optional
@@ -1118,14 +1308,22 @@ pub const Request = struct {
         /// `surface` is set, the core verifies `name` is in that surface's
         /// `actions` allowlist.
         action_run: struct {
+            /// Target agent id.
             agent: []const u8,
+            /// Action name.
             name: []const u8,
+            /// Running tool call id for a call action.
             call_id: []const u8 = "",
+            /// Surface id for a surface action.
             surface: []const u8 = "",
+            /// JSON arguments.
             args: Json = .{},
         },
         /// Stops the running background job with this `<session>/<n>` id.
-        job_stop: struct { id: []const u8 },
+        job_stop: struct {
+            /// Background job id.
+            id: []const u8,
+        },
         /// Removes the session surface with `id` if present. Broadcasts
         /// `surface_removed` to attached clients and journals the removal for
         /// persisted surfaces. Idempotent when no surface has `id`.
@@ -1148,8 +1346,9 @@ pub const Request = struct {
         restart: RestartRequest,
         /// Reports the session's state. Optional boolean flags select
         /// additional fields (`details`, `agents`, `jobs`, `dialogs`,
-        /// `models`, `usage`). Job bodies are plain text unless attached.
+        /// `models`, `usage`, `vars`). Job bodies are plain text unless attached.
         status: StatusRequest,
+        /// Shuts down the core for all clients.
         stop,
     };
 

@@ -2,18 +2,35 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { scenarios, steps, type Entry, type Protocol } from "../src/lib/protocol.ts";
-import * as notes from "../src/lib/protocol-notes.ts";
+import schema from "../generated/protocol.json" with { type: "json" };
+import facts from "../generated/facts.json" with { type: "json" };
 
-const facts = JSON.parse(readFileSync(new URL("../../zig-out/review/facts.json", import.meta.url), "utf8"));
 const protocol: Protocol = facts.protocol;
 const traces = new URL("../protocol/traces/", import.meta.url);
 const names = (variants: { name: string }[]) => variants.map((v) => v.name).sort();
 
-test("the descriptions name exactly the protocol's requests, messages and errors", () => {
-  assert.deepEqual(Object.keys(notes.requests).sort(), names(protocol.requests));
-  assert.deepEqual(Object.keys(notes.messages).sort(), names(protocol.messages));
-  assert.deepEqual(Object.keys(notes.errors).sort(), names(protocol.errors));
-  for (const { group } of Object.values(notes.messages)) assert.ok(notes.groups.includes(group), group);
+test("the reference documents every wire method, result and error", () => {
+  for (const key of ["requests", "results", "messages", "errors"] as const) {
+    assert.deepEqual(names(schema[key]), names(protocol[key]).filter((name) => name !== "response"));
+  }
+  for (const item of schema.errors) assert.ok(item.doc, item.name);
+  type Field = { kind: string; target: string; fields: Field[] };
+  const types = new Set(names(schema.types));
+  for (const item of [...schema.types, ...schema.requests, ...schema.messages, ...schema.results]) {
+    assert.ok(item.doc, item.name);
+    for (const field of item.fields) {
+      if (field.name && item.kind !== "enumeration") assert.ok(field.doc, `${item.name}.${field.name}`);
+    }
+    const pending: Field[] = [item];
+    while (pending.length) {
+      const field = pending.pop()!;
+      if (field.kind === "reference") assert.ok(types.has(field.target), field.target);
+      pending.push(...field.fields);
+    }
+  }
+  const attach = schema.requests.find((r) => r.name === "attach")!;
+  assert.equal(attach.fields.find((f) => f.name === "version")?.optional, false);
+  assert.ok(attach.fields.find((f) => f.name === "option_maps")?.doc);
 });
 
 test("each scenario has a trace", () => {
@@ -31,7 +48,7 @@ test("each request in a trace gets exactly one response, after the request", () 
       assert.ok(responses[0].index > step.index);
     }
 
-    for (const step of all.filter((s) => s.kind === "message")) assert.ok(step.method in notes.messages, step.method);
+    for (const step of all.filter((s) => s.kind === "message")) assert.ok(schema.messages.some((m) => m.name === step.method), step.method);
   }
 });
 

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { Disk, holds, operations } from "../src/lib/journal.ts";
 
-const module = new WebAssembly.Module(readFileSync(new URL("../../zig-out/review/journal.wasm", import.meta.url)));
+const module = new WebAssembly.Module(readFileSync(new URL("../generated/journal.wasm", import.meta.url)));
 const all = 1_000_000;
 
 test("without a crash the journal keeps every prompt", () => {

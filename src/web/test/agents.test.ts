@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { type AgentRun, idleRun } from "../src/live.ts";
-import type { Agent } from "../src/protocol.ts";
+import type { Agent } from "$protocol";
 import {
   MAX_FINISHED_AGENTS,
   partitionAgents,

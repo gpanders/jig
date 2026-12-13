@@ -2,7 +2,7 @@
   import Block from "../Block.svelte";
   import { usePane } from "../context.ts";
   import { rootId } from "../ids.ts";
-  import type { Job } from "../protocol.ts";
+  import type { Job } from "$protocol";
   import { formatElapsed, ticker } from "../time.svelte.ts";
 
   const pane = usePane();

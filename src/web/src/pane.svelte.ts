@@ -1,7 +1,7 @@
 import type { Connection } from "./connection.svelte.ts";
 import type { Feed } from "./feed.svelte.ts";
 import { rootId } from "./ids.ts";
-import type { Image } from "./protocol.ts";
+import type { Image } from "$protocol";
 
 export interface Attachment {
   id: number;

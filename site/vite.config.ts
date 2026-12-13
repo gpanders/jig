@@ -28,7 +28,8 @@ function currentCommit() {
 
 const base = "/docs";
 const commit = currentCommit();
-const facts = resolve(process.env.JIG_FACTS ?? "../zig-out/review/facts.json");
+const facts = resolve(process.env.JIG_FACTS ?? "generated/facts.json");
+const protocol = resolve("generated/protocol.json");
 const wasm = resolve(facts, "../agent.wasm");
 const content = resolve("content");
 const source = resolve("../src");
@@ -157,6 +158,7 @@ export default defineConfig({
   define: { __COMMIT__: JSON.stringify(commit) },
   resolve: {
     alias: [
+      { find: "$protocol", replacement: protocol },
       { find: "$facts", replacement: facts },
       { find: /^\$agentWasm/, replacement: wasm },
       { find: /^\$outboxWasm/, replacement: resolve(facts, "../outbox.wasm") },

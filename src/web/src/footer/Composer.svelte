@@ -1,6 +1,6 @@
 <script lang="ts">
   import { usePane } from "../context.ts";
-  import type { Level } from "../protocol.ts";
+  import type { Level } from "$protocol";
   import { app, levels, shortPath } from "../state.svelte.ts";
   import { workspace } from "../stream.ts";
   import Picker from "./Picker.svelte";

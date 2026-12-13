@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { explore, group, layout, Machine, node, normal, record, type Play } from "../src/lib/machine.ts";
 import * as notes from "../src/lib/notes.ts";
 
-const module = new WebAssembly.Module(readFileSync(new URL("../../zig-out/review/agent.wasm", import.meta.url)));
+const module = new WebAssembly.Module(readFileSync(new URL("../generated/agent.wasm", import.meta.url)));
 
 function run(machine: Machine, steps: [string, string[]][]) {
   for (const [label, commands] of steps) {

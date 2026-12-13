@@ -1,4 +1,4 @@
-import type { Usage } from "./protocol.ts";
+import type { Usage } from "$protocol";
 
 /** Adds up the usage of every model. */
 export function sumUsage(session: Record<string, Usage>): Usage {

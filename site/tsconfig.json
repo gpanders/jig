@@ -2,6 +2,7 @@
   "extends": "$app/tsconfig",
   "include": ["src", "test", "*"],
   "compilerOptions": {
+    "paths": { "$protocol": ["./generated/protocol.json"] },
     "types": ["$app/types", "node"],
     "allowImportingTsExtensions": true
   }

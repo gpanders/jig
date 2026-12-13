@@ -3,10 +3,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "vite build",
-    "check": "svelte-check --fail-on-warnings",
-    "test": "node -C browser --disable-warning=ExperimentalWarning --import ./test/hooks.mjs --test 'test/*.test.*'"
+    "dev": "(cd ../.. && zig build protocol) && vite",
+    "build": "(cd ../.. && zig build protocol) && vite build",
+    "check": "(cd ../.. && zig build protocol) && svelte-check --fail-on-warnings",
+    "test": "(cd ../.. && zig build protocol) && node -C browser --disable-warning=ExperimentalWarning --import ./test/hooks.mjs --test 'test/*.test.*'"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.0.0",

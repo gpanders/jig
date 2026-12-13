@@ -1,7 +1,7 @@
 <script lang="ts">
   import Block from "../Block.svelte";
   import type { Connection } from "../connection.svelte.ts";
-  import type { Answer, Choice, Dialog, Option, Question } from "../protocol.ts";
+  import type { Answer, Choice, Dialog, Option, Question } from "$protocol";
 
   let { dialog, connection, from = "" }: { dialog: Dialog; connection: Connection; from?: string } = $props();
 

@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { Outbox } from "../src/lib/outbox.ts";
 
 const module = new WebAssembly.Module(
-  readFileSync(new URL("../../zig-out/review/outbox.wasm", import.meta.url)),
+  readFileSync(new URL("../generated/outbox.wasm", import.meta.url)),
 );
 
 test("deltas of one kind merge into one queued message", () => {

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { rootId } from "../ids.ts";
   import { agentState, liveOf, liveTitles, stateLabel } from "../live.ts";
-  import type { LiveState, SessionEntry } from "../protocol.ts";
+  import type { LiveState, SessionEntry } from "$proxy";
   import { app, small } from "../state.svelte.ts";
   import { MAX_FINISHED_AGENTS, partitionAgents, visibleFinishedAgents, type AgentRow } from "./agents.ts";
   import {

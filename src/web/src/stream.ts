@@ -1,7 +1,7 @@
 import { Connection } from "./connection.svelte.ts";
 import type { PaneHost } from "./connection.svelte.ts";
 import { sessionOf } from "./ids.ts";
-import type { Attached, Requests } from "./protocol.ts";
+import type { Attached, Requests } from "$protocol";
 import { ATTACH_ID, Rpc } from "./rpc.ts";
 import type { Notification, Response, RpcError } from "./rpc.ts";
 import { listSessions, narrow, sidebar, unloadSessionApi } from "./sidebar/store.svelte.ts";

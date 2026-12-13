@@ -1,5 +1,5 @@
 import { SvelteMap } from "svelte/reactivity";
-import type { Available, Level, QueuedPrompt, UsageReport } from "./protocol.ts";
+import type { Available, Level, QueuedPrompt, UsageReport } from "$protocol";
 import { Transcript } from "./transcript/model.svelte.ts";
 
 /** What one subscribed agent shows: its transcript, queue, actions, selection and usage. */

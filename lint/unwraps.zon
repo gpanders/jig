@@ -78,7 +78,6 @@
         .{ .path = "tui/view/transcript.zig", .unwraps = 4 },
         .{ .path = "wasm/outbox.zig", .unwraps = 3 },
         .{ .path = "web/Cores.zig", .unwraps = 4 },
-        .{ .path = "web/protocol_ts.zig", .unwraps = 1 },
         .{ .path = "web/web.zig", .unwraps = 2 },
     },
 }

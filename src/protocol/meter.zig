@@ -33,9 +33,13 @@ pub const Usage = struct {
 
 /// Prices in USD per million tokens.
 pub const Cost = struct {
+    /// Uncached input price.
     input: f64 = 0,
+    /// Output price.
     output: f64 = 0,
+    /// Cache read price.
     cache_read: f64 = 0,
+    /// Cache write price.
     cache_write: f64 = 0,
 };
 
@@ -70,6 +74,7 @@ pub fn totalOf(used: Used) Usage {
 
 /// What the use of some models costs.
 pub const Spent = struct {
+    /// Total cost in USD for priced models.
     usd: f64 = 0,
     /// The models without a price, whose use `usd` leaves out.
     unpriced: u32 = 0,

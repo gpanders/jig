@@ -1,4 +1,5 @@
-import type { Agent, LiveState, LiveStatus, Retry } from "./protocol.ts";
+import type { Agent, Retry } from "$protocol";
+import type { LiveState, LiveStatus } from "$proxy";
 
 export const liveTitles: Record<LiveState, string> = {
   working: "Working",

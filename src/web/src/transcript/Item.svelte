@@ -1,7 +1,7 @@
 <script lang="ts">
   import Block from "../Block.svelte";
   import { linkifyParts } from "../links.ts";
-  import type { Block as ProtocolBlock } from "../protocol.ts";
+  import type { Block as ProtocolBlock } from "$protocol";
   import { app } from "../state.svelte.ts";
   import Body from "./Body.svelte";
   import Markdown from "./Markdown.svelte";

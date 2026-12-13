@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { Block } from "./protocol.ts";
+  import type { Block } from "$protocol";
 
   let { block }: { block: Block } = $props();
 

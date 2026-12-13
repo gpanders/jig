@@ -10,11 +10,11 @@ pnpm = "12"
 bench = "zig build bench"
 fuzz = "zig build test --fuzz -Dfuzz"
 lint-approve = "bs build lint-approve"
+protocol = "zig build protocol"
 review-facts = "bs build review-facts"
 # bs does not support WebAssembly targets.
 wasm = "zig build wasm"
 evidence = "scripts/evidence.sh"
-web-types = { run = "bs build test -Dtest-filter='protocol types match'", env = { JIG_WRITE_PROTOCOL_TS = "1" } }
 
 [tasks.build]
 depends = ["web-deps"]
@@ -30,7 +30,7 @@ depends = ["web-deps"]
 run = "zig build test -Dtsan --test-timeout 120s"
 
 [tasks.lint]
-depends = ["web-deps", "site-deps"]
+depends = ["web-deps", "site-deps", "protocol", "review-facts"]
 run = ["bs build lint", "pnpm --dir src/web run check", "pnpm --dir site run check"]
 
 [tasks.web-deps]
@@ -43,7 +43,7 @@ outputs = ["node_modules/.pnpm/lock.yaml"]
 [tasks.web-dev]
 depends = ["web-deps"]
 dir = "src/web"
-run = "pnpm exec vite"
+run = "pnpm run dev"
 
 [tasks.fmt-check]
 run = "zig fmt --check build.zig bench.zig src bench lint test"
@@ -66,7 +66,7 @@ outputs = ["node_modules/.pnpm/lock.yaml"]
 
 # Builds the review site and serves it as its Worker does.
 [tasks.site]
-depends = ["site-deps", "review-facts", "wasm"]
+depends = ["site-deps", "protocol", "review-facts", "wasm"]
 dir = "site"
 run = ["pnpm run build", "pnpm exec wrangler dev"]
 
@@ -75,7 +75,7 @@ dir = "site"
 run = "node protocol/record.ts"
 
 [tasks.test-site]
-depends = ["site-deps", "review-facts", "wasm"]
+depends = ["site-deps", "protocol", "review-facts", "wasm"]
 run = "pnpm --dir site run test"
 
 # Runs each benchmark under Cachegrind and writes the counts for JIG_COMMIT to zig-out/bench.json.
@@ -88,6 +88,6 @@ run = [
 ]
 
 [tasks.site-deploy]
-depends = ["site-deps", "review-facts", "wasm"]
+depends = ["site-deps", "protocol", "review-facts", "wasm"]
 dir = "site"
 run = ["pnpm run build", "pnpm exec wrangler deploy"]

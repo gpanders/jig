@@ -13,6 +13,7 @@ pub const Ended = @import("Ended.zig");
 
 const Allocator = std.mem.Allocator;
 
+/// An action of the core that can run now.
 pub const Available = struct {
     /// Action name (e.g. `interrupt` or `tool.background`).
     name: []const u8,
@@ -20,6 +21,7 @@ pub const Available = struct {
     label: []const u8,
     /// Optional longer description shown in pickers and palettes.
     description: []const u8 = "",
+    /// Where the action was registered.
     source: Source = .core,
 
     /// Where an action comes from.
@@ -139,6 +141,7 @@ pub fn freeList(gpa: Allocator, list: []const Available) void {
 
 /// Action handled locally by a UI.
 pub const UiAction = struct {
+    /// Action name without the UI prefix.
     name: []const u8,
 };
 

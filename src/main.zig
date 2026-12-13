@@ -729,6 +729,7 @@ test {
     _ = @import("lua/lua.zig");
     _ = @import("lua/LuaActor.zig");
     _ = @import("providers/models.zig");
+    _ = @import("codegen.zig");
     _ = @import("protocol/protocol.zig");
     _ = @import("providers/provider.zig");
     _ = @import("providers/strict.zig");
@@ -747,7 +748,6 @@ test {
     _ = @import("session/list.zig");
     _ = @import("web/web.zig");
     _ = @import("web/Bridge.zig");
-    _ = @import("web/protocol_ts.zig");
     _ = @import("providers/http.zig");
     _ = @import("providers/net_test.zig");
     _ = @import("providers/fake.zig");

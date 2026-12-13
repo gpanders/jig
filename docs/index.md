@@ -12,6 +12,7 @@ This documentation explains how to install, use, configure, and extend Jig. Star
 | [User interface](ui.md) | Styled text, UI options, and dialogs. |
 | [Terminal UI](tui.md) | Sessions, default keys, the transcript, terminal status, options, templates, themes, and syntax highlighting. |
 | [Web UI](web.md) | `jig web`, the sidebar, panes and tabs, serving another web UI, and the HTTP API. |
+| [Protocol](protocol.md) | Connect a client to a core, replay a conversation and stream replies. |
 | [Sandbox](sandbox.md) | File access rules, environment filtering, network limits, and per-command policies. |
 | [Changing Jig with Jig](changing-jig.md) | Editing and verifying a configuration from a running session. |
 

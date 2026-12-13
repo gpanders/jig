@@ -83,7 +83,7 @@ export class Workspace {
     return pane;
   }
 
-  #handleSurfaceUpdate(connection: Connection, surface: import("./protocol.ts").Surface, isNew: boolean) {
+  #handleSurfaceUpdate(connection: Connection, surface: import("$protocol").Surface, isNew: boolean) {
     const sid = connection.root;
     if (!sid || !isNew || surface.version > 1) return;
     for (const pane of this.panes.values()) {

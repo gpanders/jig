@@ -1,8 +1,7 @@
 <script lang="ts">
   import { onDestroy, tick, untrack } from "svelte";
-  import facts from "$facts";
+  import schema from "$protocol";
   import { recipient, scenarios, steps, type Entry, type Step } from "./protocol.ts";
-  import * as notes from "./protocol-notes.ts";
   import Icon from "./Icon.svelte";
 
   let { scenario: initial = "prompt", inline = false }: { scenario?: string; inline?: boolean } = $props();
@@ -89,15 +88,8 @@
     return "";
   }
 
-  function detail(s: Step) {
-    if (s.kind === "request") return notes.requests[s.method] ?? "";
-    if (s.kind === "error") return notes.errors[s.line.error?.code ?? ""] ?? "";
-    if (s.kind === "response") return `The response to request ${s.line.id}, ${s.method}. ${s.line.result === null ? "The request succeeded and has no result." : "It holds the request's result."}`;
-    return notes.messages[s.method]?.text ?? "";
-  }
-
   function source(s: Step) {
-    const list = s.kind === "request" ? facts.protocol.requests : s.kind === "message" ? facts.protocol.messages : s.kind === "response" ? facts.protocol.results : facts.protocol.errors;
+    const list = s.kind === "request" ? schema.requests : s.kind === "message" ? schema.messages : s.kind === "response" ? schema.results : schema.errors;
     const key = s.kind === "error" ? s.line.error?.code : s.method;
     return list.find((v) => v.name === key)?.doc ?? "";
   }
@@ -168,18 +160,10 @@
       <aside class="detail">
         <p class="direction">{heading(step)}</p>
         <h3><code>{step.kind === "error" ? step.line.error?.code : step.method}</code></h3>
-        <p>{detail(step)}</p>
+        <p>{source(step)}</p>
         <dl>
           <dt>Received by</dt>
           <dd>{recipient(step)}</dd>
-          {#if step.kind === "message"}
-            <dt>Group</dt>
-            <dd>{notes.messages[step.method]?.group}</dd>
-          {/if}
-          {#if source(step)}
-            <dt>Source documentation</dt>
-            <dd class="doc">{source(step)}</dd>
-          {/if}
         </dl>
         <p class="wire">The line on the connection:</p>
         <pre>{JSON.stringify(step.line, null, 2)}</pre>
@@ -418,10 +402,6 @@
 
   dd {
     margin: 0 0 0.5rem;
-  }
-
-  .doc {
-    font-size: 0.9rem;
   }
 
   pre {

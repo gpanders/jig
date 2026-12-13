@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { Tree, type View } from "../src/lib/tree.ts";
 
 const module = new WebAssembly.Module(
-  readFileSync(new URL("../../zig-out/review/tree.wasm", import.meta.url)),
+  readFileSync(new URL("../generated/tree.wasm", import.meta.url)),
 );
 
 function agent(view: View, number: number) {

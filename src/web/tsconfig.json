@@ -4,6 +4,10 @@
     "module": "esnext",
     "moduleResolution": "bundler",
     "lib": ["es2023", "dom", "dom.iterable"],
+    "paths": {
+      "$protocol": ["./generated/protocol.ts"],
+      "$proxy": ["./generated/proxy.ts"]
+    },
     "types": ["svelte", "vite/client"],
     "strict": true,
     "noEmit": true,

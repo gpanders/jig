@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { AgentDetails, CacheWarmingInfo, CacheWarmingInfoReason, Usage, UsageReport } from "../protocol.ts";
+  import type { AgentDetails, CacheWarmingInfo, CacheWarmingInfoReason, Usage, UsageReport } from "$protocol";
   import { app } from "../state.svelte.ts";
   import { workspace } from "../stream.ts";
   import { cacheHit, sumUsage } from "../usage.ts";

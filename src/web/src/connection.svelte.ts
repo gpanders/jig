@@ -3,7 +3,7 @@ import { Feed } from "./feed.svelte.ts";
 import { rootId } from "./ids.ts";
 import { type AgentRun, idleRun } from "./live.ts";
 import type { Pane } from "./pane.svelte.ts";
-import type { Agent, AgentSnapshot, Attached, Dialog, Job, Level, RestartPending, Session, SessionChoice, Surface } from "./protocol.ts";
+import type { Agent, AgentSnapshot, Attached, Dialog, Job, Level, RestartPending, Session, SessionChoice, Surface } from "$protocol";
 import type { Notification, Request } from "./rpc.ts";
 import { isPageHidden, sendBrowserNotification } from "./notifications.ts";
 import { expandProject, listSessions, sessionProject, sidebar } from "./sidebar/store.svelte.ts";
@@ -380,7 +380,7 @@ export class Connection {
   }
 
   // Returned prompts go back to the focused pane's prompt box when it shows the agent.
-  #returnPrompts(agent: string, text: string, images: import("./protocol.ts").Image[] = []) {
+  #returnPrompts(agent: string, text: string, images: import("$protocol").Image[] = []) {
     const focused = this.host.focused();
     const pane = focused && !focused.surface && focused.agent === agent
       ? focused

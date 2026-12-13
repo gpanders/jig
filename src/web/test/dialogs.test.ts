@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { dialogsForPane, type DialogPane } from "../src/dialog/scope.ts";
-import type { Dialog } from "../src/protocol.ts";
+import type { Dialog } from "$protocol";
 
 function dialog(id: number, agent: string): Dialog {
   return { id, agent, questions: [] };

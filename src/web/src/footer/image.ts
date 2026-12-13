@@ -1,4 +1,4 @@
-import type { Image } from "../protocol.ts";
+import type { Image } from "$protocol";
 
 const DIRECT_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 const EXT_TO_MIME: Record<string, string> = {

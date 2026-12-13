@@ -1,4 +1,4 @@
-import type { Block, File, FileHighlight } from "./protocol.ts";
+import type { Block, File, FileHighlight } from "$protocol";
 
 const LANGUAGE_ALIASES: Record<string, string> = {
   sh: "bash", shell: "bash", zsh: "bash", bash: "bash",

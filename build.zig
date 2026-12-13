@@ -55,8 +55,9 @@ pub fn build(b: *std.Build) void {
     const mbedtls_build = addMbedtls(b, target, optimize);
     const ts_build = addTreeSitter(b, target, optimize);
 
+    const protocol = addProtocol(b);
     const bundle_web_ui = b.option(bool, "web-ui", "Embed the bundled web UI, which needs Node.js") orelse true;
-    const web_ui = if (bundle_web_ui) addWebUi(b) else noWebUi(b);
+    const web_ui = if (bundle_web_ui) addWebUi(b, protocol) else noWebUi(b);
 
     const build_options = b.addOptions();
     build_options.addOption(bool, "trace", trace);
@@ -307,7 +308,12 @@ pub fn build(b: *std.Build) void {
     });
     const review_step = b.step("review-facts", "Write facts about the source for review");
     review_step.dependOn(&install_review.step);
+    const facts = b.addUpdateSourceFiles();
+    facts.addCopyFileToSource(review_dir.path(b, "facts.json"), "site/generated/facts.json");
+    review_step.dependOn(&facts.step);
     const wasm_step = b.step("wasm", "Build the WebAssembly modules of the review site");
+    const modules = b.addUpdateSourceFiles();
+    wasm_step.dependOn(&modules.step);
     const WasmModule = enum { agent, journal, outbox, tree };
     for ([_]WasmModule{ .agent, .journal, .outbox, .tree }) |module| {
         const wasm_target = b.resolveTargetQuery(.{
@@ -331,6 +337,7 @@ pub fn build(b: *std.Build) void {
         const wasm = b.addExecutable(.{ .name = @tagName(module), .root_module = root });
         wasm.entry = .disabled;
         wasm.rdynamic = true;
+        modules.addCopyFileToSource(wasm.getEmittedBin(), b.fmt("site/generated/{t}.wasm", .{module}));
         const name = b.fmt("review/{t}.wasm", .{module});
         wasm_step.dependOn(&b.addInstallFileWithDir(wasm.getEmittedBin(), .prefix, name).step);
     }
@@ -349,12 +356,46 @@ fn configureTestRun(
     for ([_][]const u8{ "docs", "examples" }) |dir| addFileInputs(b, step, dir);
 }
 
+const ProtocolBuild = struct {
+    step: *std.Build.Step,
+    protocol_ts: std.Build.LazyPath,
+    proxy_ts: std.Build.LazyPath,
+};
+
+fn addProtocol(b: *std.Build) ProtocolBuild {
+    const module = b.createModule(.{
+        .root_source_file = b.path("src/codegen.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const run = b.addRunArtifact(b.addExecutable(.{ .name = "codegen", .root_module = module }));
+    const output = run.addOutputDirectoryArg2("protocol", .{});
+    const protocol_ts = output.path(b, "protocol.ts");
+    const proxy_ts = output.path(b, "proxy.ts");
+    const generated = b.addUpdateSourceFiles();
+    generated.addCopyFileToSource(protocol_ts, "src/web/generated/protocol.ts");
+    generated.addCopyFileToSource(proxy_ts, "src/web/generated/proxy.ts");
+    generated.addCopyFileToSource(output.path(b, "protocol.json"), "site/generated/protocol.json");
+    const install = b.addInstallDirectory(.{
+        .source_dir = output,
+        .install_dir = .prefix,
+        .install_subdir = "protocol",
+    });
+    const step = b.step("protocol", "Generate protocol declarations and documentation");
+    step.dependOn(&install.step);
+    step.dependOn(&generated.step);
+    return .{ .step = step, .protocol_ts = protocol_ts, .proxy_ts = proxy_ts };
+}
+
 /// Builds the web UI with Vite and returns its manifest. Node.js must be on PATH.
-fn addWebUi(b: *std.Build) std.Build.LazyPath {
+fn addWebUi(b: *std.Build, protocol: ProtocolBuild) std.Build.LazyPath {
     const run = b.addSystemCommand(&.{"node"});
+    run.step.dependOn(protocol.step);
     run.addFileArg(b.path("src/web/build.mjs"));
     const out = run.addOutputDirectoryArg2("web-ui", .{});
     for ([_][]const u8{ "src/web/src", "src/web/public" }) |dir| addFileInputs(b, run, dir);
+    run.addFileInput(protocol.protocol_ts);
+    run.addFileInput(protocol.proxy_ts);
     for ([_][]const u8{
         "index.html",     "docs.html",        "package.json",  "pnpm-lock.yaml",
         "vite.config.js", "svelte.config.js", "tsconfig.json",
@@ -419,7 +460,9 @@ fn addFileInputs(b: *std.Build, run: *std.Build.Step.Run, dir: []const u8) void 
     while (walker.next(io) catch null) |entry| {
         const path = b.path(b.pathJoin(&.{ dir, entry.path }));
         switch (entry.kind) {
-            .directory => if (!std.mem.eql(u8, entry.basename, "node_modules")) {
+            .directory => if (!std.mem.eql(u8, entry.basename, "node_modules") and
+                !std.mem.eql(u8, entry.basename, "generated"))
+            {
                 b.dependOnDirectoryContents(path);
                 // ziglint-ignore: Z026 -- unreadable directories are skipped
                 walker.enter(io, entry) catch {};

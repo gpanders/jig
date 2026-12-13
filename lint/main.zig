@@ -11,7 +11,17 @@ const test_io = @import("test_io.zig");
 const ignores = @import("ignores.zig");
 const unwraps = @import("unwraps.zig");
 
-const checkers = .{ imports, comments, words, catches, paths, platform, test_io, ignores, unwraps };
+const checkers = .{
+    imports,
+    comments,
+    words,
+    catches,
+    paths,
+    platform,
+    test_io,
+    ignores,
+    unwraps,
+};
 
 const Config = config: {
     var names: [checkers.len][]const u8 = undefined;

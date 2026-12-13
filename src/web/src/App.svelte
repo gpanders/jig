@@ -7,7 +7,7 @@
   import Settings from "./header/Settings.svelte";
   import { rootId } from "./ids.ts";
   import { idleRun } from "./live.ts";
-  import type { LiveStatus } from "./protocol.ts";
+  import type { LiveStatus } from "$proxy";
   import Sidebar from "./sidebar/Sidebar.svelte";
   import { connectSidebar, narrow, sidebar } from "./sidebar/store.svelte.ts";
   import Split from "./Split.svelte";

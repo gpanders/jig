@@ -1,5 +1,5 @@
 import { MediaQuery } from "svelte/reactivity";
-import type { Level, SessionChoice } from "./protocol.ts";
+import type { Level, SessionChoice } from "$protocol";
 import { narrow } from "./sidebar/store.svelte.ts";
 
 export const token = new URLSearchParams(location.search).get("token") ?? "";

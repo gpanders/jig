@@ -2,7 +2,7 @@
   import { tick } from "svelte";
   import { agentNumber, rootId } from "../ids.ts";
   import { agentHint } from "../live.ts";
-  import type { Agent } from "../protocol.ts";
+  import type { Agent } from "$protocol";
   import { MAX_FINISHED_AGENTS, partitionPickerAgents } from "../sidebar/agents.ts";
   import {
     archiveSession,

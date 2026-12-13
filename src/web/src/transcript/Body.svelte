@@ -1,6 +1,6 @@
 <script lang="ts">
   import Block from "../Block.svelte";
-  import type { Part } from "../protocol.ts";
+  import type { Part } from "$protocol";
   import { bundleView } from "../render.ts";
   import ArtifactFrame from "./ArtifactFrame.svelte";
 

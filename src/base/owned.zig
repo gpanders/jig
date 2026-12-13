@@ -167,7 +167,7 @@ fn isPlain(comptime T: type) bool {
     };
 }
 
-fn mapValue(comptime T: type) ?type {
+pub fn mapValue(comptime T: type) ?type {
     if (@typeInfo(T) != .@"struct" or !@hasField(T, "map")) return null;
     const Value = @FieldType(@FieldType(T, "map").KV, "value");
     return if (T == std.json.ArrayHashMap(Value)) Value else null;

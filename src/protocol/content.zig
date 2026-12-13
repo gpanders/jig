@@ -40,8 +40,11 @@ pub const Role = enum {
 /// background, the width, the wrapping and the placement. A field that is
 /// missing in JSON has its default value.
 pub const Style = struct {
+    /// Use bold text. Defaults to false.
     bold: bool = false,
+    /// Use italic text. Defaults to false.
     italic: bool = false,
+    /// Semantic color role. Defaults to `normal`.
     role: Role = .normal,
     /// Text at the start of a line that is not content, such as a line
     /// number. Wrapped lines align after it. Selection leaves it out.
@@ -112,11 +115,16 @@ pub fn cut(bytes: []const u8, limit: usize) usize {
 /// step. The text is valid UTF-8 and breaks lines with `\n` only. An empty
 /// block draws nothing.
 pub const Block = struct {
+    /// UTF-8 text.
     text: []const u8 = "",
+    /// Styled ranges in the text.
     runs: []const Run = &.{},
 
+    /// A styled byte range in the block.
     pub const Run = struct {
+        /// Zero-based byte offset.
         start: u32,
+        /// Length in bytes.
         len: u32,
         /// A style that is missing in JSON is the default style.
         style: Style = .{},
@@ -228,6 +236,7 @@ pub const File = struct {
     /// Highlighted line ranges and optional notes.
     highlights: []const Highlight = &.{},
 
+    /// A range of lines to emphasize.
     pub const Highlight = struct {
         /// 1-based starting line number.
         start: u32,
@@ -527,10 +536,13 @@ pub const Audience = enum {
 
 /// One part of a tool call or result body: optional title plus MIME bundle.
 pub const Part = struct {
+    /// Optional heading.
     title: ?[]const u8 = null,
+    /// Recipients. Defaults to both the model and the UI.
     audience: Audience = .both,
     /// Set when the part shows a file on disk.
     file: ?File = null,
+    /// Content by MIME type.
     bundle: Bundle = .{},
 
     pub fn jsonStringify(self: Part, json: *std.json.Stringify) std.Io.Writer.Error!void {
