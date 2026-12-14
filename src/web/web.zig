@@ -7,6 +7,7 @@ const Bridge = @import("Bridge.zig");
 const Cores = @import("Cores.zig");
 const browser = @import("../base/browser.zig");
 const cli = @import("../base/cli.zig");
+const workaround = @import("../base/workaround.zig");
 const web_ui = @import("web_ui");
 const session_dirs = @import("../session/dirs.zig");
 const runtime = @import("../runtime/runtime.zig");
@@ -1307,14 +1308,32 @@ fn dirNameLess(_: void, a: []const u8, b: []const u8) bool {
 }
 
 const GzipStream = struct {
-    comp: std.compress.flate.Compress,
+    const Slot = Io.Writer.Error!std.compress.flate.Compress;
+
+    slot: Slot,
+    comp: *std.compress.flate.Compress,
     buf: [std.compress.flate.max_window_len]u8,
 };
 
+noinline fn initGzipSlot(slot: *GzipStream.Slot, target: *Io.Writer, buf: []u8) void {
+    slot.* = .init(target, buf, .gzip, .fastest);
+}
+
+noinline fn unwrapGzipSlot(slot: *GzipStream.Slot) Io.Writer.Error!*std.compress.flate.Compress {
+    return if (slot.*) |*comp| comp else |err| err;
+}
+
+/// Starts a gzip stream for SSE responses, separating `flate.Compress.init`
+/// and error-union unwrapping into `noinline` frames to keep caller stacks small.
 fn initGzipStream(gpa: Allocator, target: *Io.Writer) !*GzipStream {
+    comptime workaround.recheckAfter(
+        "0.17.1",
+        "std.compress.flate.Compress.init copies ~225 KiB through the stack in debug builds",
+    );
     const gz = try gpa.create(GzipStream);
     errdefer gpa.destroy(gz);
-    gz.comp = try std.compress.flate.Compress.init(target, &gz.buf, .gzip, .fastest);
+    initGzipSlot(&gz.slot, target, &gz.buf);
+    gz.comp = try unwrapGzipSlot(&gz.slot);
     return gz;
 }
 

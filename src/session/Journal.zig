@@ -16,6 +16,7 @@ const meter = @import("../protocol/meter.zig");
 const provider = @import("../providers/provider.zig");
 const trace = @import("../base/trace.zig");
 const tripwire = @import("../base/tripwire.zig");
+const workaround = @import("../base/workaround.zig");
 const formatPreview = @import("dirs.zig").formatPreview;
 const Message = provider.Message;
 
@@ -2876,21 +2877,22 @@ fn compressLockedFile(
     const gz_path = try std.mem.print(&gz_buffer, "{s}.gz", .{path});
     var atomic = try dir.createFileAtomic(io, gz_path, .{ .permissions = private_file, .replace = true });
     defer atomic.deinit(io);
-    var write_buffer: [65536]u8 = undefined;
-    var out = atomic.file.writer(io, &write_buffer);
+    const write_buffer = try gpa.alloc(u8, 65536);
+    defer gpa.free(write_buffer);
+    var out = atomic.file.writer(io, write_buffer);
     const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
     defer gpa.free(window);
-    const compress = try gpa.create(std.compress.flate.Compress);
-    defer gpa.destroy(compress);
-    compress.* = try .init(&out.interface, window, .gzip, .default);
+    const gzip = try Gzip.start(gpa, &out.interface, window);
+    defer gzip.deinit(gpa);
     if (trimmed) {
-        try trim(gpa, io, file, &compress.writer);
+        try trim(gpa, io, file, &gzip.compress.writer);
     } else {
-        var read_buffer: [65536]u8 = undefined;
-        var reader = file.reader(io, &read_buffer);
-        _ = try reader.interface.streamRemaining(&compress.writer);
+        const read_buffer = try gpa.alloc(u8, 65536);
+        defer gpa.free(read_buffer);
+        var reader = file.reader(io, read_buffer);
+        _ = try reader.interface.streamRemaining(&gzip.compress.writer);
     }
-    try compress.finish();
+    try gzip.compress.finish();
     try out.interface.flush();
     try atomic.file.setTimestamps(io, .{
         .access_timestamp = .init(stat.atime),
@@ -3160,6 +3162,38 @@ fn createLockedStaging(io: Io, dir: Io.Dir, base_path: []const u8, buf: []u8) !L
     return error.PathAlreadyExists;
 }
 
+/// Heap-owned gzip compressor that separates `flate.Compress.init` and error-union
+/// unwrapping into `noinline` frames so callers stay small and peak stack stays bounded.
+const Gzip = struct {
+    const Slot = Io.Writer.Error!std.compress.flate.Compress;
+
+    slot: *Slot,
+    compress: *std.compress.flate.Compress,
+
+    fn start(gpa: Allocator, out: *Io.Writer, window: []u8) (Allocator.Error || Io.Writer.Error)!Gzip {
+        comptime workaround.recheckAfter(
+            "0.17.1",
+            "std.compress.flate.Compress.init copies ~225 KiB through the stack in debug builds",
+        );
+        const slot = try gpa.create(Slot);
+        errdefer gpa.destroy(slot);
+        initSlot(slot, out, window);
+        return .{ .slot = slot, .compress = try unwrapSlot(slot) };
+    }
+
+    fn deinit(self: Gzip, gpa: Allocator) void {
+        gpa.destroy(self.slot);
+    }
+
+    noinline fn initSlot(slot: *Slot, out: *Io.Writer, window: []u8) void {
+        slot.* = .init(out, window, .gzip, .default);
+    }
+
+    noinline fn unwrapSlot(slot: *Slot) Io.Writer.Error!*std.compress.flate.Compress {
+        return if (slot.*) |*compress| compress else |err| err;
+    }
+};
+
 /// Trims and gzips an open backing `.jsonl` file into `<path>.gz` in place,
 /// transferring the exclusive file lock onto the `.gz` handle without releasing
 /// ownership of the session. Returns false when not currently backed by a plain file.
@@ -3185,15 +3219,15 @@ pub fn compressInPlace(self: *Journal, gpa: Allocator, dir: Io.Dir, path: []cons
         // ziglint-ignore: Z026 -- best-effort staging file cleanup on error
         dir.deleteFile(self.io, staged.path) catch {};
     };
-    var write_buffer: [65536]u8 = undefined;
-    var out = staged.file.writer(self.io, &write_buffer);
+    const write_buffer = try gpa.alloc(u8, 65536);
+    defer gpa.free(write_buffer);
+    var out = staged.file.writer(self.io, write_buffer);
     const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
     defer gpa.free(window);
-    const compress = try gpa.create(std.compress.flate.Compress);
-    defer gpa.destroy(compress);
-    compress.* = try .init(&out.interface, window, .gzip, .default);
-    try trim(gpa, self.io, open_file, &compress.writer);
-    try compress.finish();
+    const gzip = try Gzip.start(gpa, &out.interface, window);
+    defer gzip.deinit(gpa);
+    try trim(gpa, self.io, open_file, &gzip.compress.writer);
+    try gzip.compress.finish();
     try out.interface.flush();
     try staged.file.setTimestamps(self.io, .{
         .access_timestamp = .init(stat.atime),
