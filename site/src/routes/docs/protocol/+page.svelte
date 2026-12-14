@@ -1,4 +1,6 @@
 <script lang="ts">
+  import SidebarPage from "#lib/SidebarPage.svelte";
+  import { guideGroups } from "#lib/nav.ts";
   import docs from "$docs";
   import ProtocolExplorer from "#lib/ProtocolExplorer.svelte";
   import schema from "$protocol";
@@ -71,39 +73,41 @@
   {/if}
 {/snippet}
 
-<article class="prose">
-  {@html guide.html}
-  <h2>Example conversations</h2>
-  <p>Step through recorded traffic from a core with a fake model. Select a line to inspect its JSON.</p>
-</article>
-<ProtocolExplorer />
+<SidebarPage groups={guideGroups("protocol")}>
+  <article class="prose">
+    {@html guide.html}
+    <h2>Example conversations</h2>
+    <p>Step through recorded traffic from a core with a fake model. Select a line to inspect its JSON.</p>
+  </article>
+  <ProtocolExplorer />
 
-<article class="prose reference">
-  <h2>Wire reference</h2>
-  <p>
-    A question mark marks a field you can omit. Use <code>null</code> only where the type permits it.
-  </p>
-  <nav>{#each sections as section}<a href="#{section.title}">{section.title}</a>{/each}</nav>
-  {#each sections as { title, items } (title)}
-    <h2 id={title}>{title}</h2>
-    <nav>{#each items as item}<a href="#{title}-{item.name}"><code>{item.name}</code></a>{/each}</nav>
-    {#each items as item (item.name)}
-      <h3 id="{title}-{item.name}"><code>{item.name}</code></h3>
-      {#if item.doc}<p>{@render description(item.doc)}</p>{/if}
-      {#if title === "Types"}
-        {@render shape(item)}
-      {:else if title !== "Errors"}
-        <strong>Params</strong>
-        {#if item.kind === "none"}Omit <code>params</code>.{:else}{@render shape(item)}{/if}
-        {#if title === "Requests"}
-          {@const result = results.get(item.name)!}
-          <p><strong>Result</strong> {#if result.kind === "none"}<code>null</code>{:else}{@render shape(result)}{/if}</p>
-          <p>{@render description(result.doc)}</p>
+  <article class="prose reference">
+    <h2>Wire reference</h2>
+    <p>
+      A question mark marks a field you can omit. Use <code>null</code> only where the type permits it.
+    </p>
+    <nav>{#each sections as section}<a href="#{section.title}">{section.title}</a>{/each}</nav>
+    {#each sections as { title, items } (title)}
+      <h2 id={title}>{title}</h2>
+      <nav>{#each items as item}<a href="#{title}-{item.name}"><code>{item.name}</code></a>{/each}</nav>
+      {#each items as item (item.name)}
+        <h3 id="{title}-{item.name}"><code>{item.name}</code></h3>
+        {#if item.doc}<p>{@render description(item.doc)}</p>{/if}
+        {#if title === "Types"}
+          {@render shape(item)}
+        {:else if title !== "Errors"}
+          <strong>Params</strong>
+          {#if item.kind === "none"}Omit <code>params</code>.{:else}{@render shape(item)}{/if}
+          {#if title === "Requests"}
+            {@const result = results.get(item.name)!}
+            <p><strong>Result</strong> {#if result.kind === "none"}<code>null</code>{:else}{@render shape(result)}{/if}</p>
+            <p>{@render description(result.doc)}</p>
+          {/if}
         {/if}
-      {/if}
+      {/each}
     {/each}
-  {/each}
-</article>
+  </article>
+</SidebarPage>
 
 <style>
   .reference { margin-top: 3rem; overflow-wrap: anywhere; }

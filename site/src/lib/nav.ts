@@ -20,7 +20,10 @@ export function docsGroups(current: string): Group[] {
   ];
 }
 
-/** The sidebar of the architecture guide, with `current` the slug of the section shown, or "" for the guide's index. */
+/**
+ * The sidebar of the architecture guide, with `current` the slug of the section shown, "" for the guide's index, or
+ * `map`, `machine` or `protocol` for an explorer.
+ */
 export function guideGroups(current: string): Group[] {
   return [
     {
@@ -37,9 +40,9 @@ export function guideGroups(current: string): Group[] {
     {
       label: "Explorers",
       items: [
-        { href: resolve("/docs/map"), title: "Module map" },
-        { href: resolve("/docs/machine"), title: "State machine" },
-        { href: resolve("/docs/protocol"), title: "Protocol" },
+        { href: resolve("/docs/map"), title: "Module map", current: current === "map" },
+        { href: resolve("/docs/machine"), title: "State machine", current: current === "machine" },
+        { href: resolve("/docs/protocol"), title: "Protocol", current: current === "protocol" },
       ],
     },
   ];
