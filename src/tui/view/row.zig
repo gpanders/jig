@@ -6,7 +6,9 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const content = @import("../../protocol/content.zig");
+const tui_icons = @import("../icons.zig");
 const ui_spinner = @import("../spinner.zig");
+const keycaps = @import("keycaps.zig");
 const Theme = @import("theme.zig").Theme;
 const themes = @import("theme.zig");
 const styleOf = @import("text.zig").styleOf;
@@ -57,6 +59,8 @@ pub const Frame = struct {
     now_ms: i64 = 0,
     /// Terminal RGB palette for smooth color pulsing.
     palette: *const ui_spinner.Palette = &.{},
+    /// Optional icon cache for macOS vector key glyphs in `.hint` spans.
+    icons: ?*tui_icons.Icons = null,
     /// The look of the fill and of the segments that bring no color.
     style: vaxis.Style = .{},
 };
@@ -64,6 +68,7 @@ pub const Frame = struct {
 const Piece = struct {
     text: []const vaxis.Segment,
     width: u16,
+    spans: []const keycaps.Span = &.{},
 };
 
 /// Lays out `segments` across `width` cells: 1 segment left-aligned, 2 at the
@@ -84,7 +89,7 @@ pub fn row(
     var pieces: std.ArrayList(Piece) = try .initCapacity(arena, segments.len);
     var total: usize = 0;
     for (segments) |segment| {
-        const piece = try pieceOf(ctx, theme, segment, frame.now_ms, frame.palette, frame.style);
+        const piece = try pieceOf(ctx, theme, segment, frame);
         pieces.appendAssumeCapacity(piece);
         total += piece.width;
     }
@@ -99,9 +104,11 @@ pub fn row(
     for (pieces.items, 0..) |piece, index| {
         const shown: u16 = @min(piece.width, width);
         if (shown > 0) {
+            var drawn = try draw(ctx, piece.text, shown);
+            keycaps.applySpans(&drawn, 0, 0, shown, piece.spans);
             children.appendAssumeCapacity(.{
                 .origin = .{ .row = 0, .col = @intCast(col) },
-                .surface = try draw(ctx, piece.text, shown),
+                .surface = drawn,
             });
         }
         // The room that is left goes between the segments, and what does not divide goes to the first ones.
@@ -139,12 +146,10 @@ fn pieceOf(
     ctx: vxfw.DrawContext,
     theme: *const Theme,
     segment: Segment,
-    now_ms: i64,
-    palette: *const ui_spinner.Palette,
-    base: vaxis.Style,
+    frame: Frame,
 ) std.mem.Allocator.Error!Piece {
-    // A spinner can take two segments: its frame, and the room it pads.
     var text: std.ArrayList(vaxis.Segment) = try .initCapacity(ctx.arena, 2 * segment.len);
+    var key_spans: std.ArrayList(keycaps.Span) = .empty;
     var width: usize = 0;
     for (segment) |span| {
         const over: vaxis.Style = if (span.resolved) |direct|
@@ -153,12 +158,11 @@ fn pieceOf(
             .bold = span.style.bold,
             .italic = span.style.italic,
         } else styleOf(theme, span.style);
-        const style = merge(base, over);
+        const style = merge(frame.style, over);
         switch (span.animation) {
             .frames => |interval_ms| {
                 const frames = span.text;
-                const shown = ui_spinner.frameAt(frames, interval_ms, now_ms);
-                // Each frame takes the room of the widest, so the text after it stays put.
+                const shown = ui_spinner.frameAt(frames, interval_ms, frame.now_ms);
                 var widest: usize = 0;
                 var each = std.mem.splitScalar(u8, frames, '\n');
                 while (each.next()) |one| widest = @max(widest, ctx.stringWidth(one));
@@ -171,18 +175,41 @@ fn pieceOf(
             .none, .pulse => {},
         }
         const rendered_style = switch (span.animation) {
-            .pulse => |period_ms| ui_spinner.pulseStyle(style, period_ms, now_ms, palette),
+            .pulse => |period_ms| ui_spinner.pulseStyle(style, period_ms, frame.now_ms, frame.palette),
             .none, .frames => style,
         };
         const whole = span.text;
         const line = whole[0 .. std.mem.findScalar(u8, whole, '\n') orelse whole.len];
         if (line.len > 0) {
+            if (span.style.role == .hint and span.animation == .none) {
+                if (try keycaps.renderHintLine(
+                    ctx.arena,
+                    ctx,
+                    line,
+                    frame.icons,
+                    rendered_style,
+                    frame.palette,
+                )) |rendered| {
+                    const base: u16 = @intCast(@min(width, std.math.maxInt(u16)));
+                    for (rendered.spans) |item| {
+                        try key_spans.append(ctx.arena, .{ .col = base +| item.col, .placed = item.placed });
+                    }
+                    text.appendAssumeCapacity(.{ .text = rendered.text, .style = rendered_style });
+                    width += rendered.width;
+                    if (line.len < whole.len) break;
+                    continue;
+                }
+            }
             text.appendAssumeCapacity(.{ .text = line, .style = rendered_style });
             width += ctx.stringWidth(line);
         }
         if (line.len < whole.len) break;
     }
-    return .{ .text = text.items, .width = @intCast(@min(width, std.math.maxInt(u16))) };
+    return .{
+        .text = text.items,
+        .width = @intCast(@min(width, std.math.maxInt(u16))),
+        .spans = key_spans.items,
+    };
 }
 
 const testing = std.testing;

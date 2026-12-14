@@ -17,6 +17,7 @@ const transcripts = @import("../transcript.zig");
 const tui_options = @import("../options.zig");
 const ui_spinner = @import("../spinner.zig");
 const ui_icons = @import("../icons.zig");
+const keycaps = @import("keycaps.zig");
 const Look = tui_options.Look;
 const layout = @import("../layout.zig");
 
@@ -322,6 +323,7 @@ fn drawPaneBar(
         .pad = 1,
         .now_ms = pane.view.builder.now_ms,
         .palette = self.palette,
+        .icons = self.icons,
         .style = style,
     });
     if (!show_controls) return text_surf;
@@ -419,6 +421,8 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
 
     var docked: ?vxfw.Surface = null;
     if (self.dialogs) |set| {
+        set.icons = self.icons;
+        set.palette = self.palette;
         const max_dock_h: u16 = @min(@max(bounds.height / 2, 8), bounds.height -| 2);
         docked = try set.drawDocked(ctx, self.widget(), &self.theme, self.look.cursor, bounds.width, max_dock_h);
     }
@@ -506,7 +510,7 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
                 &self.theme,
                 size.width,
                 self.footer_rows[index],
-                .{ .now_ms = now_ms, .palette = self.palette, .style = self.theme.footer },
+                .{ .now_ms = now_ms, .palette = self.palette, .icons = self.icons, .style = self.theme.footer },
             ),
         });
     }
@@ -539,6 +543,61 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
 /// Draws a compact non-modal overlay that ends above row `max_rows` and
 /// lists the next keys of a pending sequence or the bindings of the active
 /// mode.
+const KeyHintsLayout = struct {
+    num_cols: usize,
+    rows: usize,
+    shown_count: usize,
+    key_ws: [3]u16,
+    col_ws: [3]u16,
+    total_inner: u16,
+};
+
+fn layoutKeyHints(
+    self: *const Screen,
+    ctx: vxfw.DrawContext,
+    rendered_keys: []const ?keycaps.Rendered,
+    total_width: u16,
+    max_col_rows: usize,
+) KeyHintsLayout {
+    const max_cols: usize = 3;
+    var num_cols: usize = @min((self.key_hints.len + max_col_rows - 1) / max_col_rows, max_cols);
+    var res: KeyHintsLayout = .{
+        .num_cols = 0,
+        .rows = 0,
+        .shown_count = 0,
+        .key_ws = .{ 0, 0, 0 },
+        .col_ws = .{ 0, 0, 0 },
+        .total_inner = 0,
+    };
+    while (num_cols > 0) : (num_cols -= 1) {
+        res.num_cols = num_cols;
+        res.rows = @min((self.key_hints.len + num_cols - 1) / num_cols, max_col_rows);
+        res.shown_count = @min(self.key_hints.len, res.rows * num_cols);
+        res.key_ws = .{ 0, 0, 0 };
+        res.col_ws = .{ 0, 0, 0 };
+        for (0..num_cols) |c| {
+            const start = c * res.rows;
+            const end = @min(start + res.rows, res.shown_count);
+            var kw: u16 = 0;
+            var lw: u16 = 0;
+            for (self.key_hints[start..end], start..) |entry, idx| {
+                const w: u16 = if (rendered_keys[idx]) |rk| rk.width else @intCast(ctx.stringWidth(entry.key));
+                kw = @max(kw, w);
+                lw = @max(lw, @as(u16, @intCast(ctx.stringWidth(entry.label))));
+            }
+            res.key_ws[c] = kw;
+            res.col_ws[c] = kw + 2 + lw;
+        }
+        res.total_inner = 0;
+        for (0..num_cols) |c| {
+            if (c > 0) res.total_inner += 3;
+            res.total_inner += res.col_ws[c];
+        }
+        if (num_cols == 1 or res.total_inner + 4 <= total_width) break;
+    }
+    return res;
+}
+
 fn drawKeyHints(
     self: *Screen,
     ctx: vxfw.DrawContext,
@@ -548,58 +607,56 @@ fn drawKeyHints(
     if (total_width < 8 or max_rows < 3 or self.key_hints.len == 0) return null;
     const max_col_rows: usize = max_rows - 2;
     if (max_col_rows == 0) return null;
-    const max_cols: usize = 3;
-    var num_cols: usize = @min((self.key_hints.len + max_col_rows - 1) / max_col_rows, max_cols);
-    var key_ws: [max_cols]u16 = .{ 0, 0, 0 };
-    var col_ws: [max_cols]u16 = .{ 0, 0, 0 };
-    var rows: usize = 0;
-    var shown_count: usize = 0;
-    var total_inner: u16 = 0;
-    while (num_cols > 0) : (num_cols -= 1) {
-        rows = @min((self.key_hints.len + num_cols - 1) / num_cols, max_col_rows);
-        shown_count = @min(self.key_hints.len, rows * num_cols);
-        key_ws = .{ 0, 0, 0 };
-        col_ws = .{ 0, 0, 0 };
-        for (0..num_cols) |c| {
-            const start = c * rows;
-            const end = @min(start + rows, shown_count);
-            var kw: u16 = 0;
-            var lw: u16 = 0;
-            for (self.key_hints[start..end]) |entry| {
-                kw = @max(kw, @as(u16, @intCast(ctx.stringWidth(entry.key))));
-                lw = @max(lw, @as(u16, @intCast(ctx.stringWidth(entry.label))));
-            }
-            key_ws[c] = kw;
-            col_ws[c] = kw + 2 + lw;
-        }
-        total_inner = 0;
-        for (0..num_cols) |c| {
-            if (c > 0) total_inner += 3;
-            total_inner += col_ws[c];
-        }
-        if (num_cols == 1 or total_inner + 4 <= total_width) break;
+    const arena = ctx.arena;
+    const rendered_keys = try arena.alloc(?keycaps.Rendered, self.key_hints.len);
+    for (self.key_hints, 0..) |entry, idx| {
+        rendered_keys[idx] = try keycaps.renderKey(
+            arena,
+            ctx,
+            entry.key,
+            self.icons,
+            self.theme.focus,
+            self.palette,
+        );
     }
-    const title_w: u16 = @intCast(ctx.stringWidth(self.key_hints_prefix));
-    const box_w = @min(total_width, @max(total_inner, title_w + 2) + 4);
-    const box_h: u16 = @intCast(rows + 2);
-    var box = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = box_w, .height = box_h });
-    const border_style = self.theme.border;
+    const title_rendered = try keycaps.renderKey(
+        arena,
+        ctx,
+        self.key_hints_prefix,
+        self.icons,
+        self.theme.role(.hint),
+        self.palette,
+    );
+    const title_text = if (title_rendered) |tr| tr.text else self.key_hints_prefix;
+    const grid = self.layoutKeyHints(ctx, rendered_keys, total_width, max_col_rows);
+    const title_w: u16 = if (title_rendered) |tr| tr.width else @intCast(ctx.stringWidth(self.key_hints_prefix));
+    const box_w = @min(total_width, @max(grid.total_inner, title_w + 2) + 4);
+    const box_h: u16 = @intCast(grid.rows + 2);
+    var box = try vxfw.Surface.init(arena, self.widget(), .{ .width = box_w, .height = box_h });
     @memset(box.buffer, .{ .char = .{ .grapheme = " ", .width = 1 } });
-    writePopupBorders(&box, ctx, self.key_hints_prefix, border_style, self.theme.role(.hint));
+    writePopupBorders(&box, ctx, title_text, self.theme.border, self.theme.role(.hint));
+    if (title_rendered) |tr| {
+        if (box_w > 4) keycaps.applySpans(&box, 2, 0, box_w - 2, tr.spans);
+    }
     const inner_max = box_w - 2;
     var col_x: u16 = 2;
-    for (0..num_cols) |c| {
-        const start = c * rows;
-        const end = @min(start + rows, shown_count);
-        const col_limit = @min(col_x + col_ws[c], inner_max);
-        for (self.key_hints[start..end], 0..) |entry, r_idx| {
+    for (0..grid.num_cols) |c| {
+        const start = c * grid.rows;
+        const end = @min(start + grid.rows, grid.shown_count);
+        const col_limit = @min(col_x + grid.col_ws[c], inner_max);
+        for (self.key_hints[start..end], 0.., start..) |entry, r_idx, idx| {
             const row: u16 = @intCast(r_idx + 1);
-            view_text.writeClipped(&box, ctx, col_x, row, col_limit, entry.key, self.theme.focus);
-            const label_col: u16 = @min(col_x + key_ws[c] + 2, col_limit);
+            if (rendered_keys[idx]) |rk| {
+                view_text.writeClipped(&box, ctx, col_x, row, col_limit, rk.text, self.theme.focus);
+                keycaps.applySpans(&box, col_x, row, col_limit, rk.spans);
+            } else {
+                view_text.writeClipped(&box, ctx, col_x, row, col_limit, entry.key, self.theme.focus);
+            }
+            const label_col: u16 = @min(col_x + grid.key_ws[c] + 2, col_limit);
             const label_style: vaxis.Style = if (entry.more) self.theme.role(.muted) else .{};
             view_text.writeClipped(&box, ctx, label_col, row, col_limit, entry.label, label_style);
         }
-        col_x = @min(col_x + col_ws[c] + 3, inner_max);
+        col_x = @min(col_x + grid.col_ws[c] + 3, inner_max);
     }
     return .{
         .origin = .{ .row = @intCast(max_rows - box_h), .col = @intCast(total_width - box_w) },

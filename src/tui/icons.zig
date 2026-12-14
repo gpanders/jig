@@ -424,6 +424,42 @@ const builtins = std.StaticStringMap([]const u8).initComptime(.{
         "<svg viewBox=\"0 0 24 24\" fill=\"currentColor\">" ++
             "<rect x=\"0\" y=\"11\" width=\"24\" height=\"1.8\"/></svg>",
     },
+    .{ "key-ctrl", "M5 14.5L12 7.5L19 14.5" },
+    .{ "key-alt", "M3.5 7H8.5L15.5 17H20.5M14 7H20.5" },
+    .{ "key-shift", "M12 4L4.5 12H9V19.5H15V12H19.5Z" },
+    .{ "key-cmd", "M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3" },
+    .{ "key-enter", "M19 6v5a4 4 0 0 1-4 4H5M9.5 10.5L5 15L9.5 19.5" },
+    .{
+        "key-esc",
+        svg24(
+            "<path d=\"M12 4a8 8 0 1 1-8 8\"/>" ++
+                "<path d=\"M4.5 4.5L11.5 11.5M4.5 9.5V4.5H9.5\"/>",
+        ),
+    },
+    .{ "key-tab", "M4 12H16M11.5 7.5L16 12L11.5 16.5M20 6V18" },
+    .{
+        "key-backspace",
+        svg24(
+            "<path d=\"M21 6H9.5L4 12L9.5 18H21Z\"/>" ++
+                "<path d=\"M12.5 9.5L17.5 14.5M17.5 9.5L12.5 14.5\"/>",
+        ),
+    },
+    .{
+        "key-delete",
+        svg24(
+            "<path d=\"M3 6H14.5L20 12L14.5 18H3Z\"/>" ++
+                "<path d=\"M6.5 9.5L11.5 14.5M11.5 9.5L6.5 14.5\"/>",
+        ),
+    },
+    .{ "key-up", "M12 19V5M6.5 10.5L12 5L17.5 10.5" },
+    .{ "key-down", "M12 5V19M6.5 13.5L12 19L17.5 13.5" },
+    .{ "key-left", "M19 12H5M10.5 6.5L5 12L10.5 17.5" },
+    .{ "key-right", "M5 12H19M13.5 6.5L19 12L13.5 17.5" },
+    .{ "key-pageup", "M12 19V5M6.5 10.5L12 5L17.5 10.5M8 14.5H16M8 18.5H16" },
+    .{ "key-pagedown", "M12 5V19M6.5 13.5L12 19L17.5 13.5M8 5.5H16M8 9.5H16" },
+    .{ "key-home", "M18 18L6 6M6 15V6H15" },
+    .{ "key-end", "M6 6L18 18M18 9V18H9" },
+    .{ "key-space", "M4 13V17H20V13" },
 });
 
 fn effectiveCell(cell: vxfw.Size) vxfw.Size {

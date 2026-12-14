@@ -682,6 +682,7 @@ pub const View = struct {
             .pad = 1,
             .now_ms = self.builder.now_ms,
             .palette = self.builder.palette,
+            .icons = self.builder.icons,
             .style = self.theme.editor_border,
         };
 
@@ -719,7 +720,10 @@ pub const View = struct {
                 const row_segments = try ctx.arena.dupe(row_view.Segment, &.{ left, right });
                 try children.append(ctx.arena, .{
                     .origin = .{ .row = @intCast(row), .col = 0 },
-                    .surface = try row_view.row(ctx, self.widget(), &self.theme, content_w, row_segments, .{}),
+                    .surface = try row_view.row(ctx, self.widget(), &self.theme, content_w, row_segments, .{
+                        .palette = self.builder.palette,
+                        .icons = self.builder.icons,
+                    }),
                 });
             } else {
                 const segments = try ctx.arena.dupe(vaxis.Segment, &.{
@@ -758,7 +762,7 @@ pub const View = struct {
                 &self.theme,
                 row_w,
                 job_row.segments,
-                .{ .now_ms = self.builder.now_ms, .palette = self.builder.palette },
+                .{ .now_ms = self.builder.now_ms, .palette = self.builder.palette, .icons = self.builder.icons },
             );
             const row_hovered = if (self.job_hover) |hover| hover.row == idx else false;
             if (row_hovered) try self.highlightJobRow(ctx.arena, owner, &row_surface);

@@ -13,6 +13,7 @@ const Theme = @import("theme.zig").Theme;
 const themes = @import("theme.zig");
 const tui_icons = @import("../icons.zig");
 const ui_spinner = @import("../spinner.zig");
+const keycaps = @import("keycaps.zig");
 const transcripts = @import("../transcript.zig");
 const Look = @import("../options.zig").Look;
 const Memo = @import("Memo.zig");
@@ -907,6 +908,8 @@ const Header = struct {
             width: usize,
             action_index: usize,
             icon: ?tui_icons.Placement = null,
+            key_offset: usize = 0,
+            key_spans: []const keycaps.Span = &.{},
         };
         var action_hits: std.ArrayList(ActionHit) = .empty;
         if (tool.showsRunning()) {
@@ -968,22 +971,29 @@ const Header = struct {
                         null
                 else
                     null;
+                const rendered_key = if (hint.key.len > 0)
+                    try keycaps.renderKey(arena, ctx, hint.key, self.icons, style, self.palette)
+                else
+                    null;
+                const key_display = if (rendered_key) |rk| rk.text else hint.key;
+                const key_spans: []const keycaps.Span = if (rendered_key) |rk| rk.spans else &.{};
+                var key_offset: usize = 0;
                 const chip_text: []const u8 = if (action_icon != null)
-                    if (hint.key.len > 0)
-                        try arena.print("   {s}", .{hint.key})
-                    else
-                        "  "
+                    if (hint.key.len > 0) blk: {
+                        key_offset = 3;
+                        break :blk try arena.print("   {s}", .{key_display});
+                    } else "  "
                 else switch (kind) {
-                    .stop => if (hint.key.len > 0)
-                        try arena.print("\u{25a0} {s}", .{hint.key})
-                    else
-                        "\u{25a0}",
-                    .background => if (hint.key.len > 0)
-                        try arena.print("\u{2198} {s}", .{hint.key})
-                    else
-                        "\u{2198}",
+                    .stop => if (hint.key.len > 0) blk: {
+                        key_offset = 2;
+                        break :blk try arena.print("\u{25a0} {s}", .{key_display});
+                    } else "\u{25a0}",
+                    .background => if (hint.key.len > 0) blk: {
+                        key_offset = 2;
+                        break :blk try arena.print("\u{2198} {s}", .{key_display});
+                    } else "\u{2198}",
                     .other => if (hint.key.len > 0)
-                        try arena.print("{s} {s}", .{ hint.key, hint.label })
+                        try arena.print("{s} {s}", .{ key_display, hint.label })
                     else
                         hint.label,
                 };
@@ -993,6 +1003,8 @@ const Header = struct {
                     .width = ctx.stringWidth(chip_text),
                     .action_index = action_index,
                     .icon = action_icon,
+                    .key_offset = key_offset,
+                    .key_spans = key_spans,
                 });
             }
             if (tool.started_ms) |started_ms| {
@@ -1159,13 +1171,17 @@ const Header = struct {
         }
         if (drew_summary) {
             for (action_hits.items) |hit| {
-                const placed = hit.icon orelse continue;
                 const start_col = summary_col + hit.offset;
-                if (start_col + placed.cols <= row.buffer.len) {
-                    row.buffer[start_col].image = .{
-                        .img_id = placed.id,
-                        .options = .{ .size = .{ .rows = placed.rows, .cols = placed.cols } },
-                    };
+                if (hit.icon) |placed| {
+                    if (start_col + placed.cols <= row.buffer.len) {
+                        row.buffer[start_col].image = .{
+                            .img_id = placed.id,
+                            .options = .{ .size = .{ .rows = placed.rows, .cols = placed.cols } },
+                        };
+                    }
+                }
+                if (hit.key_spans.len > 0) {
+                    keycaps.applySpans(&row, @intCast(start_col + hit.key_offset), 0, width, hit.key_spans);
                 }
             }
         }
@@ -1492,7 +1508,10 @@ test "a running call renders stop and background icons and records action clicks
 
     const svg_row = try rowText(arena, drawn_svg, 0);
     try testing.expectEqualStrings(
-        "lua  run task     alt+x \u{b7}    alt+b \u{b7} 3s",
+        if (keycaps.native_macos)
+            "lua  run task       X \u{b7}      B \u{b7} 3s"
+        else
+            "lua  run task     alt+x \u{b7}    alt+b \u{b7} 3s",
         svg_row,
     );
     const base_buf = drawn_svg.children[0].surface.buffer;
@@ -1501,6 +1520,10 @@ test "a running call renders stop and background icons and records action clicks
     try testing.expect(base_buf[stop_col].image != null);
     try testing.expect(base_buf[bg_col].image != null);
     try testing.expect(base_buf[stop_col].image.?.img_id != base_buf[bg_col].image.?.img_id);
+    if (keycaps.native_macos) {
+        try testing.expect(base_buf[stop_col + 3].image != null);
+        try testing.expect(base_buf[bg_col + 3].image != null);
+    }
 }
 
 test "a call too long for its row ends in an ellipsis and keeps the summary" {

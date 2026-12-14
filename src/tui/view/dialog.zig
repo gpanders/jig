@@ -11,6 +11,7 @@ const tui_icons = @import("../icons.zig");
 const ui_spinner = @import("../spinner.zig");
 const dialogs = @import("../../protocol/dialog.zig");
 const content = @import("../../protocol/content.zig");
+const keycaps = @import("keycaps.zig");
 const themes = @import("theme.zig");
 const Theme = themes.Theme;
 const view_text = @import("text.zig");
@@ -1050,10 +1051,16 @@ const Drawer = struct {
         const hint_match: vaxis.Style = themes.merge(hint_base, self.theme.match);
 
         const show_hint = option.hint.len > 0 and hint_col_w > 0;
-        const hint_w: u16 = if (show_hint)
-            @intCast(@min(self.ctx.stringWidth(option.hint), hint_col_w))
+        const hint_icons = if (self.dialogs) |set| set.icons else null;
+        const hint_palette: *const ui_spinner.Palette = if (self.dialogs) |set| set.palette else &.{};
+        const rendered_hint: ?keycaps.Rendered = if (show_hint and filter.len == 0)
+            try keycaps.renderKey(arena, self.ctx, option.hint, hint_icons, hint_base, hint_palette)
         else
-            0;
+            null;
+        const hint_w: u16 = if (show_hint) blk: {
+            const raw_w = if (rendered_hint) |rh| rh.width else self.ctx.stringWidth(option.hint);
+            break :blk @intCast(@min(raw_w, hint_col_w));
+        } else 0;
         const left_w: u16 = if (hint_col_w > 0) width - hint_col_w - 2 else width;
 
         var left_segs: std.ArrayList(vaxis.Segment) = .empty;
@@ -1090,7 +1097,11 @@ const Drawer = struct {
 
         if (show_hint) {
             var hint_segs: std.ArrayList(vaxis.Segment) = .empty;
-            try appendHighlighted(arena, &hint_segs, option.hint, filter, hint_base, hint_match);
+            if (rendered_hint) |rh| {
+                try hint_segs.append(arena, .{ .text = rh.text, .style = hint_base });
+            } else {
+                try appendHighlighted(arena, &hint_segs, option.hint, filter, hint_base, hint_match);
+            }
             const right_rich = try arena.create(vxfw.RichText);
             right_rich.* = .{
                 .text = try self.clip(hint_segs.items, hint_w),
@@ -1098,10 +1109,11 @@ const Drawer = struct {
                 .overflow = .clip,
                 .width_basis = .parent,
             };
-            const right_drawn = try right_rich.widget().draw(self.ctx.withConstraints(
+            var right_drawn = try right_rich.widget().draw(self.ctx.withConstraints(
                 .{ .width = hint_w, .height = 1 },
                 .{ .width = hint_w, .height = 1 },
             ));
+            if (rendered_hint) |rh| keycaps.applySpans(&right_drawn, 0, 0, hint_w, rh.spans);
             if (selected) {
                 for (right_drawn.buffer) |*cell| {
                     if (has_bg) cell.style.bg = self.theme.selected.bg else cell.style.reverse = true;
@@ -1144,7 +1156,6 @@ const Drawer = struct {
     }
 
     fn modalHintLine(self: *Drawer, width: u16) Allocator.Error!vxfw.Surface {
-        const arena = self.ctx.arena;
         const question = self.open.question();
         const text = if (question.options.len == 0)
             "Enter continue \u{00b7} Esc close"
@@ -1154,7 +1165,21 @@ const Drawer = struct {
             "\u{2191}/\u{2193} move \u{00b7} Space toggle \u{00b7} Enter confirm \u{00b7} Esc close"
         else
             "\u{2191}/\u{2193} move \u{00b7} Enter select \u{00b7} Esc close";
-        const seg = try arena.dupe(vaxis.Segment, &.{.{ .text = text, .style = self.theme.role(.hint) }});
+        return self.renderHintText(text, width);
+    }
+
+    fn renderHintText(self: *Drawer, text: []const u8, width: u16) Allocator.Error!vxfw.Surface {
+        const arena = self.ctx.arena;
+        const hint_style = self.theme.role(.hint);
+        const hint_icons = if (self.dialogs) |set| set.icons else null;
+        const hint_palette: *const ui_spinner.Palette = if (self.dialogs) |set| set.palette else &.{};
+        if (try keycaps.renderHintLine(arena, self.ctx, text, hint_icons, hint_style, hint_palette)) |rendered| {
+            const seg = try arena.dupe(vaxis.Segment, &.{.{ .text = rendered.text, .style = hint_style }});
+            var drawn = try self.line(seg, width);
+            keycaps.applySpans(&drawn, 0, 0, width, rendered.spans);
+            return drawn;
+        }
+        const seg = try arena.dupe(vaxis.Segment, &.{.{ .text = text, .style = hint_style }});
         return self.line(seg, width);
     }
 
@@ -1382,8 +1407,7 @@ const Drawer = struct {
                 .{tabs_hint},
             );
         };
-        const seg = try arena.dupe(vaxis.Segment, &.{.{ .text = text, .style = self.theme.role(.hint) }});
-        return self.line(seg, width);
+        return self.renderHintText(text, width);
     }
 
     fn dockedList(
