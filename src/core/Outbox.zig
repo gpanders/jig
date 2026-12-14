@@ -6,7 +6,8 @@
 //! same-call tool output deltas coalesce in place. When queued bytes exceed
 //! `limit_bytes`, the outbox discards droppable messages until the writer
 //! catches up and requests a full state resync. Responses, returned prompts,
-//! dialog, agent start, UI option, restart, and UI action messages are kept.
+//! dialog messages, surface removals, agent starts, UI options, restarts,
+//! and UI actions are kept.
 //! A `resync` message marks the client current again.
 //! When everything queued exceeds `hard_factor` times `limit_bytes`, the outbox
 //! frees it all and sets `gave_up`, so a client that never reads stays bounded.
@@ -377,14 +378,14 @@ fn textOf(message: *Message) ?*[]const u8 {
     };
 }
 
-/// Responses, returned prompts, dialog, agent start, UI option, restart, and
-/// UI action messages cannot be reconstructed during resync.
+/// Resync can replace only some messages.
 fn canDrop(tag: std.meta.Tag(Message)) bool {
     return switch (tag) {
         .response,
         .prompts_returned,
         .dialog_opened,
         .dialog_closed,
+        .surface_removed,
         .agent_started,
         .ui_options,
         .restart_pending,
@@ -525,6 +526,7 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
     outbox.put(null, .{ .text_delta = dupe(&@as([64]u8, @splat('b'))) }, .limited);
     outbox.put(null, .{ .dialog_closed = 3 }, .limited);
     outbox.put(null, .{ .job_removed = dupe("dropped-job") }, .limited);
+    outbox.put(null, .{ .surface_removed = dupe("gone") }, .limited);
     outbox.put(null, .{ .restart_pending = .{ .waiting = dupe("busy") } }, .limited);
     outbox.put(null, .{ .text_delta = dupe("after") }, .limited);
     var writer = try testing.io.concurrent(write, .{outbox});
@@ -543,13 +545,14 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
 
     log.collect();
     const events = log.events.items;
-    try testing.expectEqual(6, events.len);
+    try testing.expectEqual(7, events.len);
     try testing.expect(events[0] == .response);
     try testing.expectEqualStrings("hi", events[1].prompts_returned.text);
     try testing.expectEqual(3, events[2].dialog_closed);
-    try testing.expectEqualStrings("busy", events[3].restart_pending.waiting);
-    try testing.expect(events[4] == .resync);
-    try testing.expectEqual(128, events[5].text_delta.len);
+    try testing.expectEqualStrings("gone", events[3].surface_removed);
+    try testing.expectEqualStrings("busy", events[4].restart_pending.waiting);
+    try testing.expect(events[5] == .resync);
+    try testing.expectEqual(128, events[6].text_delta.len);
     try testing.expectEqualSlices(News, &.{.stale}, reports.news.items);
 }
 

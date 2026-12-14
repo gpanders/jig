@@ -978,8 +978,9 @@ pub const Message = union(enum) {
     /// A session surface was created or updated. Broadcast to all attached
     /// clients. Never enters model history.
     surface_updated: Surface,
-    /// A session surface was removed or evicted. Broadcast to all attached
-    /// clients.
+    /// A session surface was removed or evicted. Broadcast to attached UIs
+    /// and subscribers. Kept across outbox overflows when the core drops
+    /// other updates.
     surface_removed: []const u8,
     /// The root agent's working directory changed. Each agent's own
     /// directory is in its `agent_updated`.
