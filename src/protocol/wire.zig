@@ -40,46 +40,6 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
     try json.objectField("method");
     try json.write(@tagName(request.method));
     switch (request.method) {
-        .prompt_send => |prompt| {
-            try json.objectField("params");
-            try json.beginObject();
-            try json.objectField("agent");
-            try json.write(prompt.agent);
-            try json.objectField("text");
-            try json.write(prompt.text);
-            if (prompt.images.len > 0) {
-                try json.objectField("images");
-                try json.write(prompt.images);
-            }
-            if (prompt.interrupt) {
-                try json.objectField("interrupt");
-                try json.write(true);
-            }
-            try json.endObject();
-        },
-        .agent_update => |upd| {
-            try json.objectField("params");
-            try json.beginObject();
-            try json.objectField("agent");
-            try json.write(upd.agent);
-            if (upd.model) |model| {
-                try json.objectField("model");
-                try json.write(model);
-            }
-            if (upd.level) |level| {
-                try json.objectField("level");
-                try json.write(level);
-            }
-            if (upd.title) |title| {
-                try json.objectField("title");
-                try json.write(title);
-            }
-            if (upd.cwd) |cwd| {
-                try json.objectField("cwd");
-                try json.write(cwd);
-            }
-            try json.endObject();
-        },
         inline else => |payload| if (@TypeOf(payload) != void) {
             try json.objectField("params");
             try json.write(payload);
@@ -108,11 +68,6 @@ pub fn readRequest(
         envelope.method orelse return error.Invalid,
     ) orelse return error.Invalid;
     const method: Request.Method = switch (tag) {
-        .attach => attach: {
-            if (envelope.params != .object or envelope.params.object.get("version") == null) return error.Invalid;
-            const Payload = @FieldType(Request.Method, "attach");
-            break :attach .{ .attach = try owned.dupe(gpa, try fromValue(Payload, arena, envelope.params)) };
-        },
         inline else => |known| blk: {
             const Payload = @FieldType(Request.Method, @tagName(known));
             if (Payload == void) break :blk @unionInit(Request.Method, @tagName(known), {});
@@ -713,9 +668,7 @@ test "every request is one line and reads back as the same request" {
             .name = "tui",
             .options = .{ .text = tricky_json },
             .actions = &.{
-                .{ .name = "suspend" },
-                .{ .name = tricky },
-                .{ .name = "page_up" },
+                "suspend", tricky, "page_up",
             },
             .accept = &.{ "text/x-lua", "text/x-diff" },
         } } },
@@ -792,11 +745,13 @@ test "the lines have the documented form" {
     const arena = arena_state.allocator();
 
     try testing.expectEqualStrings(
-        "{\"id\":1,\"method\":\"prompt_send\",\"params\":{\"agent\":\"s\",\"text\":\"hi\"}}\n",
+        "{\"id\":1,\"method\":\"prompt_send\",\"params\":{\"agent\":\"s\"," ++
+            "\"text\":\"hi\",\"images\":[],\"interrupt\":false}}\n",
         try encodeRequest(arena, .{ .id = 1, .method = .{ .prompt_send = .{ .agent = "s", .text = "hi" } } }),
     );
     try testing.expectEqualStrings(
-        "{\"id\":1,\"method\":\"agent_update\",\"params\":{\"agent\":\"s\",\"title\":\"hi\"}}\n",
+        "{\"id\":1,\"method\":\"agent_update\",\"params\":{\"agent\":\"s\"," ++
+            "\"model\":null,\"level\":null,\"title\":\"hi\",\"cwd\":null}}\n",
         try encodeRequest(arena, .{ .id = 1, .method = .{ .agent_update = .{ .agent = "s", .title = "hi" } } }),
     );
     try testing.expectEqualStrings(

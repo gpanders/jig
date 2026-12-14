@@ -643,7 +643,10 @@ fn stopLiveSocket(gpa: Allocator, io: Io, socket_path: []const u8) error{ NotLoa
 
     var write_buf: [256]u8 = undefined;
     var writer = stream.writer(io, &write_buf);
-    wire.writeRequest(&writer.interface, .{ .id = 1, .method = .{ .attach = .{ .name = "web" } } }) catch
+    wire.writeRequest(&writer.interface, .{ .id = 1, .method = .{ .attach = .{
+        .version = protocol.version,
+        .name = "web",
+    } } }) catch
         return error.Failed;
     writer.interface.flush() catch return error.Failed;
 

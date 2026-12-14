@@ -223,7 +223,6 @@ fn Reader(comptime names: []const NamedType, comptime received: []const type) ty
                     item.optional = comptime info.field_attrs[i].defaultValue(info.field_types[i]) != null and
                         (std.mem.findScalar(type, &omit_defaults, T) != null or
                             std.mem.findScalar(type, received, T) == null) and
-                        !(T == @FieldType(protocol.Request.Method, "attach") and std.mem.eql(u8, name, "version")) and
                         !(T == content.Part and std.mem.eql(u8, name, "bundle"));
                 }
                 try result.append(self.arena, item);

@@ -1776,6 +1776,7 @@ pub const Tui = struct {
         const options = try std.json.Stringify.valueAlloc(self.gpa, tui_options.Options{}, .{});
         defer self.gpa.free(options);
         const method = try owned.dupe(self.gpa, protocol.Request.Method{ .attach = .{
+            .version = protocol.version,
             .name = tui_options.name,
             .options = .{ .text = options },
             .actions = &own_actions,
@@ -9750,10 +9751,10 @@ test "TUI attaches with default options and renders with core-returned options" 
         try std.json.Stringify.valueAlloc(tui.look_arena.allocator(), tui_options.Options{}, .{}),
         attach.options.text,
     );
-    try testing.expectEqualStrings("quit", attach.actions[0].name);
-    try testing.expectEqualStrings("clear_prompt", attach.actions[1].name);
+    try testing.expectEqualStrings("quit", attach.actions[0]);
+    try testing.expectEqualStrings("clear_prompt", attach.actions[1]);
     const has_suspend = for (attach.actions) |action| {
-        if (std.mem.eql(u8, action.name, "suspend")) break true;
+        if (std.mem.eql(u8, action, "suspend")) break true;
     } else false;
     try testing.expect(has_suspend);
 
@@ -11573,7 +11574,7 @@ test "tui.open_editor edits the prompt buffer and opens explicit file paths" {
 
     // open_editor is advertised in attach.actions and bound to ctrl+s>e.
     const has_open_editor = for (own_actions) |action| {
-        if (std.mem.eql(u8, action.name, "open_editor")) break true;
+        if (std.mem.eql(u8, action, "open_editor")) break true;
     } else false;
     try testing.expect(has_open_editor);
 }

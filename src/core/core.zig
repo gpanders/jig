@@ -534,7 +534,7 @@ pub const Core = struct {
         arena: ?*std.heap.ArenaAllocator,
         name: []const u8 = "",
         options: []const u8 = "",
-        actions: []const actions.UiAction = &.{},
+        actions: []const []const u8 = &.{},
         notes: []const Notice = &.{},
 
         pub fn deinit(self: Attached, gpa: std.mem.Allocator) void {
@@ -608,13 +608,13 @@ pub const Core = struct {
         seq: u32,
         name: []const u8,
         options: []const u8,
-        actions: []const actions.UiAction,
+        actions: []const []const u8,
         option_maps: []const []const u8 = &.{},
 
         pub fn deinit(self: Attach, gpa: std.mem.Allocator) void {
             gpa.free(self.name);
             gpa.free(self.options);
-            actions.freeUiActions(gpa, self.actions);
+            owned_mem.deinit(gpa, self.actions);
             for (self.option_maps) |path| gpa.free(path);
             gpa.free(self.option_maps);
         }
@@ -3137,7 +3137,7 @@ pub const Core = struct {
             .arena = arena,
             .name = notes.arena.dupe(u8, name) catch "",
             .options = notes.arena.dupe(u8, options) catch "",
-            .actions = actions.dupeUiActions(notes.arena, attach.actions) catch &.{},
+            .actions = owned_mem.dupe(notes.arena, attach.actions) catch &.{},
             .notes = notes.list.items,
         };
     }
@@ -5129,7 +5129,7 @@ test "a UI receives a run's activity, and a UI that subscribes later receives it
 
         try harness.send(.detach);
         try harness.log.waitFor(.response, harness.log.count(.response) + 1);
-        try harness.sendFrom(next.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(next.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try next.waitFor(.response, 1);
         try harness.subscribeFrom(next.deliveries());
         try next.waitFor(.replay_ended, 1);
@@ -5167,7 +5167,7 @@ test "a UI that attaches later gets the selection and the usage of the session" 
 
         try harness.send(.detach);
         try harness.log.waitFor(.response, harness.log.count(.response) + 1);
-        try harness.sendFrom(next.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(next.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try next.waitFor(.response, 1);
         const attached = next.events.items[0].response.outcome.result.attach;
         try testing.expectEqualStrings("fake/narrow", attached.snapshot.session.model);
@@ -5255,7 +5255,7 @@ const Harness = struct {
         errdefer self.core.deinit();
         errdefer self.closeLinks();
         try self.core.start();
-        try self.send(.{ .attach = .{} });
+        try self.send(.{ .attach = .{ .version = protocol.version } });
         try self.subscribeFrom(self.log.deliveries());
         // The attach response is the first message; its own test checks it.
         try self.log.waitFor(.replay_ended, 1);
@@ -5334,7 +5334,9 @@ const Harness = struct {
         try self.log.waitFor(.response, self.log.count(.response) + 1);
         try self.sendFrom(
             log.deliveries(),
-            .{ .attach = .{ .options = .{ .text = try testing.allocator.dupe(u8, options) } } },
+            .{ .attach = .{ .version = protocol.version, .options = .{
+                .text = try testing.allocator.dupe(u8, options),
+            } } },
         );
         try log.waitFor(.response, 1);
         for (log.events.items) |event| if (event == .response) return event.response.outcome;
@@ -5499,7 +5501,7 @@ const Harness = struct {
 
     /// Attaches the log again and subscribes it to the root agent.
     fn attachAgain(self: *Harness) !void {
-        try testing.expectEqual(.ok, try self.roundTrip(.{ .attach = .{} }));
+        try testing.expectEqual(.ok, try self.roundTrip(.{ .attach = .{ .version = protocol.version } }));
         const ends = self.log.count(.replay_ended);
         try self.subscribeFrom(self.log.deliveries());
         try self.log.waitFor(.replay_ended, ends + 1);
@@ -5773,7 +5775,7 @@ test "attach holds each agent's run state, and a replay starts with the actions 
         try harness.log.waitFor(.response, 2);
         try testing.expectEqual(.ok, try harness.roundTrip(.detach));
 
-        try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try second.waitFor(.response, 1);
         const root = attachedRun(&second, harness.core.id).?;
         try testing.expect(root.started_ms != null);
@@ -5814,7 +5816,9 @@ test "attach answers with the model and the working directory" {
         const link = try core.connect(log.deliveries(), null);
         defer link.close();
 
-        try testing.expect(link.requests().send(.{ .id = 7, .method = .{ .attach = .{} } }));
+        try testing.expect(link.requests().send(.{ .id = 7, .method = .{ .attach = .{
+            .version = protocol.version,
+        } } }));
 
         try log.waitFor(.response, 1);
         const response = log.events.items[0].response;
@@ -5852,7 +5856,9 @@ test "an attach with another protocol version is answered incompatible and does 
             log.events.items[0].response,
         );
 
-        try testing.expect(link.requests().send(.{ .id = 4, .method = .{ .attach = .{} } }));
+        try testing.expect(link.requests().send(.{ .id = 4, .method = .{ .attach = .{
+            .version = protocol.version,
+        } } }));
         try log.waitFor(.response, 2);
         const attached = log.events.items[1].response.outcome.result.attach;
         try testing.expectEqualStrings("fake/model", attached.snapshot.session.model);
@@ -5996,6 +6002,7 @@ test "attach applies ui_attach hooks and warns on unknown options" {
         try harness.send(.detach);
         try harness.log.waitFor(.response, harness.log.count(.response) + 1);
         try harness.sendFrom(next.deliveries(), .{ .attach = .{
+            .version = protocol.version,
             .name = try testing.allocator.dupe(u8, "tui"),
             .options = .{ .text = try testing.allocator.dupe(u8, "{\"cursor\":{\"blink\":true}}") },
         } });
@@ -6052,6 +6059,7 @@ test "core stays responsive during ui_attach hooks and delivers queued events af
         try harness.send(.detach);
         try harness.log.waitFor(.response, harness.log.count(.response) + 1);
         try harness.sendFrom(next.deliveries(), .{ .attach = .{
+            .version = protocol.version,
             .name = try testing.allocator.dupe(u8, "tui"),
             .options = .{ .text = try testing.allocator.dupe(u8, "{\"cursor\":{\"blink\":true}}") },
         } });
@@ -6099,7 +6107,7 @@ test "detaching during attach fails attach, answers pending requests, allows nex
         try harness.send(.detach);
         try harness.log.waitFor(.response, harness.log.count(.response) + 1);
         try harness.sendFrom(gone.deliveries(), .{
-            .attach = .{ .options = .{ .text = try testing.allocator.dupe(u8, "{}") } },
+            .attach = .{ .version = protocol.version, .options = .{ .text = try testing.allocator.dupe(u8, "{}") } },
         });
         gate.entered.waitUncancelable(io);
         try harness.sendFrom(gone.deliveries(), try harness.interruptRoot());
@@ -6121,7 +6129,7 @@ test "detaching during attach fails attach, answers pending requests, allows nex
 
         gate.open.set(io);
         try harness.sendFrom(next.deliveries(), .{
-            .attach = .{ .options = .{ .text = try testing.allocator.dupe(u8, "{}") } },
+            .attach = .{ .version = protocol.version, .options = .{ .text = try testing.allocator.dupe(u8, "{}") } },
         });
         try next.waitFor(.response, 1);
         try testing.expect(next.events.items[0].response.outcome == .result);
@@ -6158,7 +6166,7 @@ const Valve = struct {
     fn attach(self: *Valve, harness: *Harness) !void {
         try testing.expectEqual(.ok, try harness.roundTrip(.detach));
         self.open.set(self.io);
-        try harness.sendFrom(self.sink(), .{ .attach = .{} });
+        try harness.sendFrom(self.sink(), .{ .attach = .{ .version = protocol.version } });
         try harness.subscribeFrom(self.sink());
         try self.log.waitFor(.replay_ended, 1);
         self.open.reset();
@@ -6428,7 +6436,7 @@ test "a UI that sends requests and never reads is hung up, and another UI can at
         }
         try hung.ran.waitTimeout(io, within);
         try harness.unlink(valve.sink());
-        try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{} }));
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{ .version = protocol.version } }));
     }
 }
 
@@ -6465,14 +6473,14 @@ test "a UI that subscribes to a long transcript and never reads is hung up" {
         try ended.wait();
         _ = try harness.linkWith(valve.sink(), hung.hangup());
         valve.open.set(io);
-        try harness.sendFrom(valve.sink(), .{ .attach = .{} });
+        try harness.sendFrom(valve.sink(), .{ .attach = .{ .version = protocol.version } });
         try shut.waitFor(.response, 1);
         valve.open.reset();
 
         try harness.subscribeFrom(valve.sink());
         try hung.ran.waitTimeout(io, within);
         try harness.unlink(valve.sink());
-        try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{} }));
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{ .version = protocol.version } }));
     }
 }
 
@@ -6502,7 +6510,7 @@ test "a UI whose ui_attach hooks run gets the notices of meanwhile when it subsc
 
         try testing.expectEqual(.ok, try harness.roundTrip(.detach));
         try harness.sendFrom(next.deliveries(), .{
-            .attach = .{ .options = .{ .text = try testing.allocator.dupe(u8, "{}") } },
+            .attach = .{ .version = protocol.version, .options = .{ .text = try testing.allocator.dupe(u8, "{}") } },
         });
         gate.entered.waitUncancelable(io);
         for (0..3) |_| harness.core.notifier().send(harness.core, .info, "meanwhile");
@@ -6592,13 +6600,13 @@ test "agent resumes earlier history and usage on next request" {
         defer harness.deinit();
 
         try harness.send(.detach);
-        try harness.sendFrom(replayed.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(replayed.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try replayed.waitFor(.response, 1);
         const resumed = replayed.events.items[0].response.outcome.result.attach.snapshot.usage.?;
         try testing.expectEqual(provider.Usage{ .input = 60, .output = 5 }, resumed.request);
         try testing.expectEqual(65, resumed.context_tokens);
         try harness.sendFrom(replayed.deliveries(), .detach);
-        try harness.send(.{ .attach = .{} });
+        try harness.send(.{ .attach = .{ .version = protocol.version } });
         try harness.subscribeFrom(harness.log.deliveries());
 
         try harness.run("two");
@@ -6707,7 +6715,9 @@ test "the attach response carries the id of the session" {
         const link = try core.connect(log.deliveries(), null);
         defer link.close();
 
-        try testing.expect(link.requests().send(.{ .id = 7, .method = .{ .attach = .{} } }));
+        try testing.expect(link.requests().send(.{ .id = 7, .method = .{ .attach = .{
+            .version = protocol.version,
+        } } }));
         try log.waitFor(.response, 1);
         const attached = log.events.items[0].response.outcome.result.attach;
         try testing.expectEqualStrings(session_id, attached.snapshot.session.id);
@@ -6787,7 +6797,7 @@ test "an attach that asks for a replay gets the conversation of the session agai
         };
 
         try harness.send(.detach);
-        try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try harness.subscribeFrom(second.deliveries());
         try second.waitFor(.replay_ended, 1);
 
@@ -6884,7 +6894,7 @@ test "lua tool nested calls emit parent tool_call events, replay from journal, a
         try testing.expectEqualStrings("1│ from nested read\n", next_messages[2].tool_result.text);
 
         try harness.send(.detach);
-        try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try harness.subscribeFrom(second.deliveries());
         try second.waitFor(.replay_ended, 1);
 
@@ -7115,7 +7125,7 @@ test "a UI gets the transcript of an agent only while it subscribes, after a rep
         defer harness.deinit();
         try testing.expectEqual(.ok, try harness.roundTrip(.detach));
 
-        try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try harness.sendFrom(second.deliveries(), try harness.rootPrompt("first"));
         try second.waitFor(.response, 2);
         try harness.waitIdle(harness.core.id);
@@ -8116,7 +8126,7 @@ fn expectSameWhenAttached(io: std.Io, tag: std.meta.Tag(protocol.Message), count
 
     try harness.submit("go");
     try harness.log.waitFor(tag, count);
-    try testing.expectEqual(.ok, try harness.roundTripOn(&late, .{ .attach = .{} }));
+    try testing.expectEqual(.ok, try harness.roundTripOn(&late, .{ .attach = .{ .version = protocol.version } }));
     try harness.subscribeFrom(late.deliveries());
     try late.waitFor(.replay_ended, 1);
     harness.script.release();
@@ -8163,7 +8173,7 @@ test "a session without a file replays its conversation" {
         try harness.run("go");
 
         try testing.expectEqual(.ok, try harness.roundTrip(.detach));
-        try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try harness.subscribeFrom(second.deliveries());
         try second.waitFor(.replay_ended, 1);
         try testing.expectEqual(1, second.count(.user_message));
@@ -8207,7 +8217,7 @@ test "an attach during a streaming reply replays the reply so far" {
         try harness.submit("go");
         try harness.log.waitFor(.tool_call, 1);
         try harness.send(.detach);
-        try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try harness.subscribeFrom(second.deliveries());
         try second.waitFor(.replay_ended, 1);
         harness.script.release();
@@ -8281,7 +8291,7 @@ test "an attach during a call gets the call, its start and its output so far, th
         held.entered.waitUncancelable(io);
         try harness.log.waitFor(.tool_output, 1);
         try harness.send(.detach);
-        try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try harness.subscribeFrom(second.deliveries());
         try second.waitFor(.replay_ended, 1);
         held.open.set(io);
@@ -8349,7 +8359,7 @@ test "a replay leaves out the running calls of child agents" {
         try harness.submit("go");
         held.entered.waitUncancelable(io);
         try harness.send(.detach);
-        try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try harness.subscribeFrom(second.deliveries());
         try second.waitFor(.replay_ended, 1);
 
@@ -8391,7 +8401,7 @@ test "an attach after a failed stream does not replay partial deltas" {
 
         try harness.run("go");
         try harness.send(.detach);
-        try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try harness.subscribeFrom(second.deliveries());
         try second.waitFor(.replay_ended, 1);
 
@@ -8443,7 +8453,7 @@ test "an attach while a wake event waits in held replays the event" {
         harness.core.raise("", "bg", "job 1 ended");
         try harness.log.waitFor(.event, 1);
         try harness.send(.detach);
-        try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try harness.subscribeFrom(second.deliveries());
         try second.waitFor(.replay_ended, 1);
         held.open.set(io);
@@ -8499,7 +8509,7 @@ test "an attach after a steered prompt started replays the prompt once" {
         held.open.set(io);
         try harness.log.waitFor(.prompt_started, 2);
         try harness.send(.detach);
-        try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try harness.subscribeFrom(second.deliveries());
         try second.waitFor(.replay_ended, 1);
         harness.script.release();
@@ -8540,7 +8550,7 @@ test "a call that the session file holds without how it was shown replays with i
         try harness.initOptions(io, &.{}, options);
         defer harness.deinit();
         try harness.send(.detach);
-        try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try harness.subscribeFrom(second.deliveries());
         try second.waitFor(.replay_ended, 1);
 
@@ -8578,7 +8588,7 @@ test "a replay gives each prompt, reply and result the time in its record" {
         try harness.initOptions(io, &.{}, options);
         defer harness.deinit();
         try harness.send(.detach);
-        try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try harness.subscribeFrom(second.deliveries());
         try second.waitFor(.replay_ended, 1);
 
@@ -8705,7 +8715,7 @@ test "hidden tool calls reach model and session but not UI live or on replay" {
         try testing.expectEqual(1, quiet);
 
         try harness.send(.detach);
-        try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try harness.subscribeFrom(second.deliveries());
         try second.waitFor(.replay_ended, 1);
         try testing.expectEqualSlices(
@@ -11207,7 +11217,7 @@ test "a restart whose answer the UI refused is cancelled when the UI's connectio
         try harness.initOptions(io, &.{}, options);
         defer harness.deinit();
         try testing.expectEqual(.ok, try harness.roundTrip(.detach));
-        try harness.sendFrom(refuser.sink(), .{ .attach = .{} });
+        try harness.sendFrom(refuser.sink(), .{ .attach = .{ .version = protocol.version } });
         try log.waitFor(.response, 1);
 
         refuser.refusing.store(true, .release);
@@ -11367,7 +11377,7 @@ test "a core that ends alone runs while a second client is connected and ends wh
         try harness.initOptions(io, &.{}, options);
         defer harness.deinit();
 
-        try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try second.waitFor(.response, 1);
         try harness.unlink(harness.log.deliveries());
         try testing.expect(!harness.core.ending.isSet());
@@ -11387,7 +11397,7 @@ test "a core started without a client runs after its last UI detaches until a st
 
         try testing.expectEqual(.ok, try harness.roundTrip(.detach));
         try harness.unlink(harness.log.deliveries());
-        try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{} }));
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{ .version = protocol.version } }));
         try testing.expect(!harness.core.ending.isSet());
         try testing.expectEqual(.ok, try harness.roundTrip(.stop));
         try harness.core.ending.waitTimeout(io, ending_timeout);
@@ -11457,7 +11467,7 @@ test "a second UI attaches while the first stays attached, and both get the sess
         try harness.init(io, &.{.{ .text = &.{"pong"} }});
         defer harness.deinit();
 
-        try testing.expectEqual(.ok, try harness.roundTripOn(&second, .{ .attach = .{} }));
+        try testing.expectEqual(.ok, try harness.roundTripOn(&second, .{ .attach = .{ .version = protocol.version } }));
         try harness.subscribeFrom(second.deliveries());
         try second.waitFor(.replay_ended, 1);
         try harness.run("ping");
@@ -11466,7 +11476,9 @@ test "a second UI attaches while the first stays attached, and both get the sess
         try second.waitFor(.text_delta, 1);
         try testing.expectEqualStrings("pong", try second.text(arena_state.allocator()));
 
-        try testing.expectEqual(.already_attached, try harness.roundTripOn(&second, .{ .attach = .{} }));
+        try testing.expectEqual(.already_attached, try harness.roundTripOn(&second, .{ .attach = .{
+            .version = protocol.version,
+        } }));
     }
 }
 
@@ -11488,7 +11500,7 @@ test "detach is the last message on a sink while the run continues for the next 
         try harness.log.waitFor(.text_delta, 1);
         try harness.send(.detach);
         try harness.log.waitFor(.response, 2);
-        try harness.sendFrom(next.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(next.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try next.waitFor(.response, 1);
         try harness.subscribeFrom(next.deliveries());
         try next.waitFor(.replay_ended, 1);
@@ -12395,8 +12407,9 @@ const UiResults = struct {
 /// Attaches the client of `log` as the UI `name` that declares `action`.
 fn attachWithAction(harness: *Harness, log: *EventLog, name: []const u8, action: []const u8) !void {
     try testing.expectEqual(.ok, try harness.roundTripOn(log, .{ .attach = .{
+        .version = protocol.version,
         .name = try testing.allocator.dupe(u8, name),
-        .actions = try actions.dupeUiActions(testing.allocator, &.{.{ .name = action }}),
+        .actions = try owned_mem.dupe(testing.allocator, @as([]const []const u8, &.{action})),
     } }));
 }
 
@@ -13536,12 +13549,18 @@ test "ui-scoped extension actions filter per attached UI and reject mismatched a
         try harness.initOptions(io, &.{}, options);
         defer harness.deinit();
 
-        try harness.sendFrom(tui_log.deliveries(), .{ .attach = .{ .name = try testing.allocator.dupe(u8, "tui") } });
+        try harness.sendFrom(tui_log.deliveries(), .{ .attach = .{
+            .version = protocol.version,
+            .name = try testing.allocator.dupe(u8, "tui"),
+        } });
         try tui_log.waitFor(.response, 1);
         try harness.subscribeFrom(tui_log.deliveries());
         try tui_log.waitFor(.replay_ended, 1);
 
-        try harness.sendFrom(web_log.deliveries(), .{ .attach = .{ .name = try testing.allocator.dupe(u8, "web") } });
+        try harness.sendFrom(web_log.deliveries(), .{ .attach = .{
+            .version = protocol.version,
+            .name = try testing.allocator.dupe(u8, "web"),
+        } });
         try web_log.waitFor(.response, 1);
         try harness.subscribeFrom(web_log.deliveries());
         try web_log.waitFor(.replay_ended, 1);
@@ -13641,6 +13660,7 @@ test "runUiAction routes to matching attached UIs and targets invoking peer" {
         try attachWithAction(&harness, &tui1, "tui", "open_editor");
         try attachWithAction(&harness, &tui2, "tui", "open_editor");
         try harness.sendFrom(web.deliveries(), .{ .attach = .{
+            .version = protocol.version,
             .name = try testing.allocator.dupe(u8, "web"),
         } });
         try web.waitFor(.response, 1);
@@ -13871,7 +13891,7 @@ test "a dialog stays open while no UI is attached and opens again in the next UI
         try testing.expectEqual(.ok, try harness.roundTrip(.detach));
         const late: dialogs.Reply = .{ .id = open, .answer = pick(0) };
         try testing.expectEqual(.not_attached, try harness.roundTrip(try replying(late)));
-        try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{} }));
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{ .version = protocol.version } }));
         try testing.expectEqual(.ok, try harness.roundTrip(try replying(late)));
         try testing.expectEqual(open, (try received.waitFor(2)).id);
     }
@@ -14063,7 +14083,7 @@ test "a UI receives actions when it subscribes" {
         defer harness.deinit();
         try harness.send(.detach);
         try harness.log.waitFor(.response, 1);
-        try harness.sendFrom(log.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(log.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try log.waitFor(.response, 1);
         try harness.subscribeFrom(log.deliveries());
         try log.waitFor(.actions, 1);
@@ -15130,7 +15150,7 @@ test "a core notice goes to every subscriber, attached or not, and to no UI with
         defer idle.deinit();
         try harness.subscribeFrom(watcher.deliveries());
         try watcher.waitFor(.replay_ended, 1);
-        try testing.expectEqual(.ok, try harness.roundTripOn(&idle, .{ .attach = .{} }));
+        try testing.expectEqual(.ok, try harness.roundTripOn(&idle, .{ .attach = .{ .version = protocol.version } }));
 
         harness.log.collect();
         const seen = harness.log.count(.notice);
@@ -17642,7 +17662,9 @@ test "stop action returns queued prompt text only to the sending UI" {
         defer other_log.deinit();
         const other = try harness.core.connect(other_log.deliveries(), null);
         defer other.close();
-        try testing.expect(other.requests().send(.{ .id = 1, .method = .{ .attach = .{} } }));
+        try testing.expect(other.requests().send(.{ .id = 1, .method = .{ .attach = .{
+            .version = protocol.version,
+        } } }));
         try testing.expect(other.requests().send(.{
             .id = 2,
             .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, "s") } },
@@ -18580,7 +18602,7 @@ test "background jobs emit lifecycle messages, attach snapshots, replay tails, a
     try harness.log.waitFor(.tool_output, 1);
     try harness.log.waitForRunEnds(1);
 
-    try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
+    try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version } });
     try second.waitFor(.response, 1);
     const attached = second.events.items[0].response.outcome.result.attach;
     try testing.expectEqual(@as(usize, 1), attached.snapshot.jobs.len);
@@ -18945,7 +18967,7 @@ test "background jobs use the tool call summary for generic tools and bash, and 
     const accept = try testing.allocator.alloc([]const u8, 2);
     accept[0] = try testing.allocator.dupe(u8, tools.content.mime_diff);
     accept[1] = try testing.allocator.dupe(u8, tools.content.mime_markdown);
-    try harness.sendFrom(second.deliveries(), .{ .attach = .{ .accept = accept } });
+    try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version, .accept = accept } });
     try second.waitFor(.response, 1);
     try harness.sendFrom(second.deliveries(), .{ .subscribe = .{
         .agent = try testing.allocator.dupe(u8, harness.core.id),
@@ -19448,7 +19470,7 @@ test "after a restart, the child agents of the session's files are in the tree, 
         }, options);
         defer harness.deinit();
 
-        try harness.sendFrom(listing.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(listing.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try listing.waitFor(.response, 1);
         const listed = try attachedAgents(arena, &listing);
         for (listed, 0..) |*agent, idx| {
@@ -19617,7 +19639,7 @@ test "UIs learn when an agent joins the tree, and it stays after its work ends" 
 
         try harness.submit("go");
         try harness.script.waitForCount(5);
-        try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try second.waitFor(.response, 1);
         try harness.subscribeFrom(second.deliveries());
         const listed = try attachedAgents(arena, &second);
@@ -19685,7 +19707,7 @@ test "UIs learn when an agent joins the tree, and it stays after its work ends" 
 
         var third: EventLog = .{ .io = io };
         defer third.deinit();
-        try harness.sendFrom(third.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(third.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try third.waitFor(.response, 1);
         const kept = third.events.items[0].response.outcome.result.attach.snapshot.agents;
         try testing.expectEqual(3, kept.len);
@@ -19716,7 +19738,7 @@ test "agent_update updates an agent's title for every UI, updates status, persis
             defer harness.deinit();
             harness.log.skip = helpers.isActionState;
 
-            try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
+            try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version } });
             try second.waitFor(.response, 1);
             try harness.subscribeFrom(second.deliveries());
             const attached = second.events.items[0].response.outcome.result.attach;
@@ -20918,7 +20940,7 @@ test "subscribing after a detached interrupt delivers the notice once and return
         try harness.interrupt();
         try harness.waitIdle(harness.core.id);
 
-        try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try harness.subscribeFrom(second.deliveries());
         try second.waitFor(.replay_ended, 1);
 
@@ -21157,7 +21179,7 @@ test "attach reports model catalog and reasoning level, and selection validates 
 
         try harness.send(.detach);
         try harness.log.waitFor(.response, 1);
-        try harness.sendFrom(log.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(log.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try log.waitFor(.response, 1);
 
         const session = log.events.items[0].response.outcome.result.attach.snapshot.session;
@@ -21201,7 +21223,7 @@ test "attach reports model catalog and reasoning level, and selection validates 
             );
             try expectSelection(&harness, "fake/wide", level);
         }
-        try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try harness.sendFrom(second.deliveries(), .{ .subscribe = .{
             .agent = try testing.allocator.dupe(u8, "s/0"),
         } });
@@ -22244,7 +22266,7 @@ test "tool activity text reaches current and attaching UIs without persisting ac
 
         try harness.send(.detach);
         try harness.log.waitFor(.response, harness.log.count(.response) + 1);
-        try harness.sendFrom(next.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(next.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try next.waitFor(.response, 1);
         try testing.expectEqualStrings("Working", attachedRun(&next, harness.core.id).?.activity.?.text);
         try harness.subscribeFrom(next.deliveries());
@@ -22308,7 +22330,7 @@ test "a UI that attaches during a run gets the activity, and a repeated activity
 
         try harness.send(.detach);
         try harness.log.waitFor(.response, harness.log.count(.response) + 1);
-        try harness.sendFrom(next.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(next.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try next.waitFor(.response, 1);
         try testing.expectEqualStrings("Reading tests", attachedRun(&next, harness.core.id).?.activity.?.text);
         try harness.subscribeFrom(next.deliveries());
@@ -23857,7 +23879,10 @@ test "attach accept lists filter tool bodies per connection on live messages and
         const accept_a = try testing.allocator.alloc([]const u8, 2);
         accept_a[0] = try testing.allocator.dupe(u8, tools.content.mime_diff);
         accept_a[1] = try testing.allocator.dupe(u8, "image/*");
-        try testing.expect(link_a.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = accept_a } } }));
+        try testing.expect(link_a.requests().send(.{ .id = 0, .method = .{ .attach = .{
+            .version = protocol.version,
+            .accept = accept_a,
+        } } }));
         try testing.expect(
             link_a.requests().send(.{ .id = 1, .method = .{ .subscribe = .{
                 .agent = try testing.allocator.dupe(u8, core.id),
@@ -23869,7 +23894,9 @@ test "attach accept lists filter tool bodies per connection on live messages and
         }));
         try log_a.waitFor(.replay_ended, 1);
 
-        try testing.expect(link_b.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+        try testing.expect(link_b.requests().send(.{ .id = 0, .method = .{ .attach = .{
+            .version = protocol.version,
+        } } }));
         try testing.expect(
             link_b.requests().send(.{ .id = 1, .method = .{ .subscribe = .{
                 .agent = try testing.allocator.dupe(u8, core.id),
@@ -23950,7 +23977,10 @@ test "attach accept lists filter tool bodies per connection on live messages and
         const accept_ra = try testing.allocator.alloc([]const u8, 2);
         accept_ra[0] = try testing.allocator.dupe(u8, tools.content.mime_diff);
         accept_ra[1] = try testing.allocator.dupe(u8, "image/*");
-        try testing.expect(link_ra.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = accept_ra } } }));
+        try testing.expect(link_ra.requests().send(.{ .id = 0, .method = .{ .attach = .{
+            .version = protocol.version,
+            .accept = accept_ra,
+        } } }));
         try testing.expect(
             link_ra.requests().send(.{ .id = 1, .method = .{ .subscribe = .{
                 .agent = try testing.allocator.dupe(u8, core.id),
@@ -24018,7 +24048,7 @@ test "replay paginates with before and limit and sets prepend and cursor" {
 
         var viewer: EventLog = .{ .io = io, .skip = helpers.isState };
         defer viewer.deinit();
-        try harness.sendFrom(viewer.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(viewer.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try harness.sendFrom(viewer.deliveries(), .{ .subscribe = .{
             .agent = try testing.allocator.dupe(u8, harness.core.id),
         } });
@@ -24134,7 +24164,10 @@ test "display tool saves artifacts, runs converters, negotiates per UI, and repl
         defer web_link.close();
         const web_accept = try testing.allocator.alloc([]const u8, 1);
         web_accept[0] = try testing.allocator.dupe(u8, tools.content.mime_html);
-        try testing.expect(web_link.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = web_accept } } }));
+        try testing.expect(web_link.requests().send(.{ .id = 0, .method = .{ .attach = .{
+            .version = protocol.version,
+            .accept = web_accept,
+        } } }));
         try testing.expect(web_link.requests().send(.{
             .id = 1,
             .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
@@ -24147,7 +24180,10 @@ test "display tool saves artifacts, runs converters, negotiates per UI, and repl
         const tui_accept = try testing.allocator.alloc([]const u8, 2);
         tui_accept[0] = try testing.allocator.dupe(u8, "text/*");
         tui_accept[1] = try testing.allocator.dupe(u8, "image/png");
-        try testing.expect(tui_link.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = tui_accept } } }));
+        try testing.expect(tui_link.requests().send(.{ .id = 0, .method = .{ .attach = .{
+            .version = protocol.version,
+            .accept = tui_accept,
+        } } }));
         try testing.expect(tui_link.requests().send(.{
             .id = 1,
             .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
@@ -24187,7 +24223,10 @@ test "display tool saves artifacts, runs converters, negotiates per UI, and repl
         const raccept = try testing.allocator.alloc([]const u8, 2);
         raccept[0] = try testing.allocator.dupe(u8, "text/*");
         raccept[1] = try testing.allocator.dupe(u8, "image/png");
-        try testing.expect(rlink.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = raccept } } }));
+        try testing.expect(rlink.requests().send(.{ .id = 0, .method = .{ .attach = .{
+            .version = protocol.version,
+            .accept = raccept,
+        } } }));
         try testing.expect(rlink.requests().send(.{
             .id = 1,
             .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
@@ -24280,7 +24319,10 @@ test "prompt and tool_result images externalize to artifacts and hydrate on repl
     const raccept = try testing.allocator.alloc([]const u8, 2);
     raccept[0] = try testing.allocator.dupe(u8, "text/*");
     raccept[1] = try testing.allocator.dupe(u8, "image/png");
-    try testing.expect(rlink.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = raccept } } }));
+    try testing.expect(rlink.requests().send(.{ .id = 0, .method = .{ .attach = .{
+        .version = protocol.version,
+        .accept = raccept,
+    } } }));
     try testing.expect(rlink.requests().send(.{
         .id = 1,
         .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
@@ -24358,7 +24400,10 @@ test "display with surface broadcasts surface_updated, snapshots on attach, and 
         const ui_accept = try testing.allocator.alloc([]const u8, 2);
         ui_accept[0] = try testing.allocator.dupe(u8, tools.content.mime_diff);
         ui_accept[1] = try testing.allocator.dupe(u8, tools.content.mime_markdown);
-        try testing.expect(ui_link.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = ui_accept } } }));
+        try testing.expect(ui_link.requests().send(.{ .id = 0, .method = .{ .attach = .{
+            .version = protocol.version,
+            .accept = ui_accept,
+        } } }));
         try ui_log.waitFor(.response, 1);
 
         try harness.run("walk me through");
@@ -24398,7 +24443,7 @@ test "display with surface broadcasts surface_updated, snapshots on attach, and 
         next_accept[0] = try testing.allocator.dupe(u8, tools.content.mime_markdown);
         try testing.expect(next_link.requests().send(.{
             .id = 0,
-            .method = .{ .attach = .{ .accept = next_accept } },
+            .method = .{ .attach = .{ .version = protocol.version, .accept = next_accept } },
         }));
         try next.waitFor(.response, 1);
         next.collect();
@@ -24434,7 +24479,10 @@ test "display with surface broadcasts surface_updated, snapshots on attach, and 
     defer rlink.close();
     const raccept = try testing.allocator.alloc([]const u8, 1);
     raccept[0] = try testing.allocator.dupe(u8, tools.content.mime_markdown);
-    try testing.expect(rlink.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = raccept } } }));
+    try testing.expect(rlink.requests().send(.{ .id = 0, .method = .{ .attach = .{
+        .version = protocol.version,
+        .accept = raccept,
+    } } }));
     try restored.waitFor(.response, 1);
     restored.collect();
     const attach2 = restored.events.items[0].response.outcome.result.attach;
@@ -24550,7 +24598,7 @@ test "jig.ui.surfaces.set with data and actions persists, negotiates json, and e
         web_accept[1] = try testing.allocator.dupe(u8, "application/json");
         try testing.expect(web_link.requests().send(.{
             .id = 0,
-            .method = .{ .attach = .{ .accept = web_accept } },
+            .method = .{ .attach = .{ .version = protocol.version, .accept = web_accept } },
         }));
         try web_log.waitFor(.response, 1);
 
@@ -24558,7 +24606,9 @@ test "jig.ui.surfaces.set with data and actions persists, negotiates json, and e
         defer plain_log.deinit();
         const plain_link = try harness.core.connect(plain_log.deliveries(), null);
         defer plain_link.close();
-        try testing.expect(plain_link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+        try testing.expect(plain_link.requests().send(.{ .id = 0, .method = .{ .attach = .{
+            .version = protocol.version,
+        } } }));
         try plain_log.waitFor(.response, 1);
 
         try harness.run("open dashboard");
@@ -24645,7 +24695,10 @@ test "jig.ui.surfaces.set with data and actions persists, negotiates json, and e
     const raccept = try testing.allocator.alloc([]const u8, 2);
     raccept[0] = try testing.allocator.dupe(u8, tools.content.mime_html);
     raccept[1] = try testing.allocator.dupe(u8, "application/json");
-    try testing.expect(rlink.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = raccept } } }));
+    try testing.expect(rlink.requests().send(.{ .id = 0, .method = .{ .attach = .{
+        .version = protocol.version,
+        .accept = raccept,
+    } } }));
     try restored.waitFor(.response, 1);
     restored.collect();
     const snap = restored.events.items[0].response.outcome.result.attach.snapshot.surfaces[0];
@@ -24689,7 +24742,10 @@ test "non-persisted surfaces skip disk, persisted surfaces reuse body artifacts,
         const accept = try testing.allocator.alloc([]const u8, 2);
         accept[0] = try testing.allocator.dupe(u8, tools.content.mime_html);
         accept[1] = try testing.allocator.dupe(u8, tools.content.mime_plain);
-        try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = accept } } }));
+        try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{
+            .version = protocol.version,
+            .accept = accept,
+        } } }));
         try ui_log.waitFor(.response, 1);
 
         try harness.core.setSurface(.{
@@ -24738,7 +24794,9 @@ test "non-persisted surfaces skip disk, persisted surfaces reuse body artifacts,
         defer late_log.deinit();
         const late = try harness.core.connect(late_log.deliveries(), null);
         defer late.close();
-        try testing.expect(late.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+        try testing.expect(late.requests().send(.{ .id = 0, .method = .{ .attach = .{
+            .version = protocol.version,
+        } } }));
         try late_log.waitFor(.response, 1);
         late_log.collect();
         const snap_surfs = late_log.events.items[0].response.outcome.result.attach.snapshot.surfaces;
@@ -24877,7 +24935,9 @@ test "concurrent jig.parallel display calls record cleanly without races" {
             defer viewer.deinit();
             const link = try core.connect(viewer.deliveries(), null);
             defer link.close();
-            try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+            try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{
+                .version = protocol.version,
+            } } }));
             try testing.expect(link.requests().send(.{
                 .id = 1,
                 .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
@@ -24967,7 +25027,10 @@ test "background lua script can call jig.tools.display for inline and surface up
             const accept = try testing.allocator.alloc([]const u8, 2);
             accept[0] = try testing.allocator.dupe(u8, tools.content.mime_markdown);
             accept[1] = try testing.allocator.dupe(u8, tools.content.mime_plain);
-            try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = accept } } }));
+            try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{
+                .version = protocol.version,
+                .accept = accept,
+            } } }));
             try testing.expect(link.requests().send(.{
                 .id = 1,
                 .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
@@ -25251,7 +25314,10 @@ test "lua tool jig.ui.surfaces and jig.ui.dialog work end-to-end" {
     const accept = try testing.allocator.alloc([]const u8, 2);
     accept[0] = try testing.allocator.dupe(u8, tools.content.mime_html);
     accept[1] = try testing.allocator.dupe(u8, "application/json");
-    try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = accept } } }));
+    try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{
+        .version = protocol.version,
+        .accept = accept,
+    } } }));
     try testing.expect(link.requests().send(.{
         .id = 1,
         .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
@@ -25328,7 +25394,7 @@ test "concurrent jig.ui.surfaces and background dialog wait drain safely across 
     var ui_log: EventLog = .{ .io = io, .skip = helpers.isState };
     defer ui_log.deinit();
     const link = try core.connect(ui_log.deliveries(), null);
-    try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{ .version = protocol.version } } }));
     try testing.expect(link.requests().send(.{
         .id = 1,
         .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
@@ -26269,7 +26335,7 @@ test "mid-stream attach replays an in-progress streaming tool call and its progr
         try harness.submit("go");
         try harness.log.waitFor(.tool_progress, 1);
 
-        try harness.sendFrom(late.deliveries(), .{ .attach = .{} });
+        try harness.sendFrom(late.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try harness.subscribeFrom(late.deliveries());
         try late.waitFor(.replay_ended, 1);
 
@@ -26969,7 +27035,7 @@ test "surface_remove request removes surfaces, broadcasts removal, persists, and
             defer harness.deinit();
             harness.log.skip = helpers.isActionState;
 
-            try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
+            try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version } });
             try second.waitFor(.response, 1);
 
             const parts = [_]protocol.Part{.{

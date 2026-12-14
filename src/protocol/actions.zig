@@ -139,20 +139,6 @@ pub fn freeList(gpa: Allocator, list: []const Available) void {
     owned.deinit(gpa, list);
 }
 
-/// Action handled locally by a UI.
-pub const UiAction = struct {
-    /// Action name without the UI prefix.
-    name: []const u8,
-};
-
-pub fn dupeUiActions(gpa: Allocator, list: []const UiAction) Allocator.Error![]const UiAction {
-    return owned.dupe(gpa, list);
-}
-
-pub fn freeUiActions(gpa: Allocator, list: []const UiAction) void {
-    owned.deinit(gpa, list);
-}
-
 pub const interrupt: Available = .{ .name = "interrupt", .label = "Interrupt", .description = "Stop the active run" };
 /// Ends the run and stops the jobs of the agent.
 pub const stop: Available = .{ .name = "stop", .label = "Stop", .description = "Stop the agent and its jobs" };

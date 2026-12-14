@@ -199,7 +199,6 @@ pub const default_level: Level = .medium;
 pub const Action = Available;
 pub const Dialog = dialogs.Dialog;
 pub const Available = actions.Available;
-pub const UiAction = actions.UiAction;
 
 /// The model that answers an agent's next request.
 pub const Selection = struct {
@@ -1221,13 +1220,13 @@ pub const Request = struct {
         /// If none match, the core supplies `text/plain`. Images keep their captions.
         attach: struct {
             /// Required on the wire. Must match the core's protocol version.
-            version: u32 = version,
+            version: u32,
             /// UI name used in `name:action`.
             name: []const u8 = "",
             /// Default UI options before attach hooks run.
             options: Json = .{},
             /// Actions this UI can execute.
-            actions: []const UiAction = &.{},
+            actions: []const []const u8 = &.{},
             /// Supported MIME types in order of preference.
             accept: []const []const u8 = &.{},
             /// Dotted option paths where arbitrary keys are valid. The first default entry defines the value shape.

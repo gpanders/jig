@@ -776,7 +776,7 @@ const TestCore = struct {
 
     fn attachAndRun(self: *TestCore, prompt: []const u8) !void {
         const core = self.child.?.sink();
-        try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
+        try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .version = protocol.version } } }));
         try subscribeRoot(core, &self.messages);
         const method: Request.Method = .{ .prompt_send = try promptFor(&self.messages, prompt) };
         try testing.expect(core.send(.{ .id = 1, .method = method }));
@@ -895,7 +895,7 @@ test "a second client finds a core by its session and gets its transcript throug
     defer watcher.deinit();
     try tc.start(&.{ "serve", "--stdio", "--no-init", "--model", "fake" });
     const core = tc.child.?.sink();
-    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .version = protocol.version } } }));
     const id = try arena.dupe(u8, try rootId(&tc.messages));
 
     const parent = try runtime.runtimeParent(arena, testing.io, &tc.environ);
@@ -920,14 +920,14 @@ test "a core spawned with a client runs for a UI on its socket after that client
     defer watcher.deinit();
     try tc.start(&.{ "serve", "--stdio", "--no-init", "--model", "fake" });
     const core = tc.child.?.sink();
-    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .version = protocol.version } } }));
     const id = try arena.dupe(u8, try rootId(&tc.messages));
 
     var client: SocketClient = undefined;
     try client.init(testing.io, try socketOf(arena, testing.io, &tc.environ, id), &watcher);
     var connected = true;
     defer if (connected) client.deinit();
-    try client.send(.{ .attach = .{} });
+    try client.send(.{ .attach = .{ .version = protocol.version } });
     try watcher.waitFor(.response, 1);
     tc.child.?.hangUp();
 
@@ -975,13 +975,13 @@ test "Child.disconnect leaves a core running for another attached client" {
     var disconnected = false;
     defer if (!disconnected) child.stop();
     const pid = child.process.id.?;
-    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{ .version = protocol.version } } }));
     const id = try arena.dupe(u8, try rootId(&messages));
 
     var client: SocketClient = undefined;
     try client.init(testing.io, try socketOf(arena, testing.io, &environ, id), &watcher);
     defer client.deinit();
-    try client.send(.{ .attach = .{} });
+    try client.send(.{ .attach = .{ .version = protocol.version } });
     try watcher.waitFor(.response, 1);
 
     // Disconnect without killing or sending stop; the core keeps serving `client`.
@@ -1042,7 +1042,7 @@ test "the built jig serve runs without a client until a stop" {
         var client: SocketClient = undefined;
         try client.init(testing.io, path, &first);
         defer client.deinit();
-        try client.send(.{ .attach = .{} });
+        try client.send(.{ .attach = .{ .version = protocol.version } });
         try first.waitFor(.response, 1);
         try client.send(.detach);
         try first.waitFor(.response, 2);
@@ -1050,7 +1050,7 @@ test "the built jig serve runs without a client until a stop" {
     var client: SocketClient = undefined;
     try client.init(testing.io, path, &second);
     defer client.deinit();
-    try client.send(.{ .attach = .{} });
+    try client.send(.{ .attach = .{ .version = protocol.version } });
     try second.waitFor(.response, 1);
     try testing.expect(!ending.happened.isSet());
     try client.send(.stop);
@@ -1192,7 +1192,7 @@ test "resuming a saved session with title and usage exits with no allocator leak
         ending.sink(),
     );
     defer child.stop();
-    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{ .version = protocol.version } } }));
     _ = try rootId(&messages);
     child.hangUp();
 
@@ -1245,7 +1245,7 @@ test "serve resumes automatically when journal ends with a restart record" {
         ending.sink(),
     );
     defer child.stop();
-    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{ .version = protocol.version } } }));
     const root = try rootId(&messages);
     const sub_id = try testing.allocator.dupe(u8, root);
     try testing.expect(child.sink().send(.{ .id = 1, .method = .{ .subscribe = .{ .agent = sub_id } } }));
@@ -1310,7 +1310,7 @@ test "adopted core answers requests and stop reaps its PID" {
     defer if (!stopped) child.stop();
     child.claim(0);
     try testing.expectEqual(@as(?std.process.Child.Id, null), child.process.id);
-    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{ .version = protocol.version } } }));
     const sid = try rootId(&messages);
     const root = try runtime.rootPath(arena_state.allocator(), testing.io, &environ, sid);
     const file_pid = runtime.readPid(testing.io, root).?;
@@ -1357,7 +1357,7 @@ fn checkAdopt(io: Io, dir: []const u8) !void {
 
     const stream = try address.connect(io);
     const child = try Child.adopt(testing.allocator, io, stream, null, messages.deliveries(), ending.sink());
-    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{ .version = protocol.version } } }));
     try testing.expectEqualStrings("s1", try rootId(&messages));
     child.stop();
     try serving.await(io);
@@ -1428,7 +1428,7 @@ test "built jig starts without key, reports notice and refuses prompts" {
     defer child.stop();
     const core = child.sink();
 
-    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .version = protocol.version } } }));
     try subscribeRoot(core, &messages);
     try testing.expectEqualStrings("", messages.events.items[0].response.outcome.result.attach.snapshot.session.model);
     try testing.expectEqualStrings(
@@ -1566,7 +1566,7 @@ test "a core compresses its session file when it ends and a new core goes on wit
         defer child.stop();
 
         const core = child.sink();
-        try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
+        try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .version = protocol.version } } }));
         try messages.waitFor(.response, 1);
         const session = messages.events.items[0].response.outcome.result.attach.snapshot.session;
         try testing.expectEqual(Journal.id_len, session.id.len);
@@ -1617,7 +1617,7 @@ test "the built jig restarts into a new core that goes on with the session and s
         tc.messages.events.items[before - 1].response,
     );
 
-    try testing.expect(core.send(.{ .id = 3, .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 3, .method = .{ .attach = .{ .version = protocol.version } } }));
     const root = try testing.allocator.dupe(u8, first.id);
     try testing.expect(core.send(.{ .id = 4, .method = .{ .subscribe = .{ .agent = root } } }));
     const rep = try testing.allocator.dupe(u8, first.id);
@@ -1647,7 +1647,7 @@ test "built jig reports unusable provider while working with another" {
     try tc.start(&.{ "serve", "--stdio", "--no-session", "--model", "fake" });
     const core = tc.child.?.sink();
 
-    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .version = protocol.version } } }));
     try subscribeRoot(core, &tc.messages);
     try testing.expectEqualStrings(
         "fake/fake",
@@ -1697,7 +1697,7 @@ test "a core that restarts before the first prompt keeps the model that it start
         defer child.stop();
         const core = child.sink();
 
-        try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
+        try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .version = protocol.version } } }));
         // A core without a session file restarts only without its conversation.
         try testing.expect(core.send(.{ .id = 1, .method = .{ .restart = .{ .mode = .force } } }));
         try messages.waitFor(.response, 2);
@@ -1708,7 +1708,7 @@ test "a core that restarts before the first prompt keeps the model that it start
             messages.events.items[before - 1].response,
         );
 
-        try testing.expect(core.send(.{ .id = 2, .method = .{ .attach = .{} } }));
+        try testing.expect(core.send(.{ .id = 2, .method = .{ .attach = .{ .version = protocol.version } } }));
         try messages.waitFor(.response, 3);
         messages.collect();
         try testing.expectEqualStrings(
@@ -1756,7 +1756,7 @@ test "built jig runs init.lua defaults, notices and hooks" {
     try tc.start(&.{ "serve", "--stdio", "--no-session" });
     const core = tc.child.?.sink();
 
-    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .version = protocol.version } } }));
     try subscribeRoot(core, &tc.messages);
     try testing.expectEqualStrings(
         "fake/fake",
@@ -1872,7 +1872,7 @@ test "built jig runs the ui_attach hooks on the options of a UI" {
         );
         defer child.stop();
         const options = try testing.allocator.dupe(u8, "{\"footer\":[[\"default\"]]}");
-        const method: Request.Method = .{ .attach = .{ .options = .{ .text = options } } };
+        const method: Request.Method = .{ .attach = .{ .version = protocol.version, .options = .{ .text = options } } };
         const attach: Request = .{ .id = 0, .method = method };
         try testing.expect(child.sink().send(attach));
         try messages.waitFor(.response, 1);
@@ -1897,6 +1897,7 @@ test "built jig reloads init.lua and ui_attach options in place when binary is u
     const core = tc.child.?.sink();
 
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{
+        .version = protocol.version,
         .name = try testing.allocator.dupe(u8, "tui"),
         .options = .{ .text = try testing.allocator.dupe(u8, "{\"phase\":\"default\"}") },
     } } }));
@@ -2003,7 +2004,7 @@ test "built jig falls back to exec restart when binary on disk is replaced" {
     defer child.stop();
     const core = child.sink();
 
-    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .version = protocol.version } } }));
     try messages.waitFor(.response, 1);
 
     try dir.rename("program", dir, "old-program", io);
@@ -2064,7 +2065,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     );
     defer child.stop();
     const core = child.sink();
-    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .version = protocol.version } } }));
     const sid = try arena.dupe(u8, try rootId(&messages));
 
     const root = try arena.print("{s}/jig/{s}", .{ rt, sid });
@@ -2090,7 +2091,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
         messages.events.items[messages.events.items.len - 1].response,
     );
     // The new core answers the attach once it is ready.
-    try testing.expect(core.send(.{ .id = 2, .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 2, .method = .{ .attach = .{ .version = protocol.version } } }));
     try messages.waitFor(.response, 3);
     const sid2 = try arena.dupe(
         u8,
@@ -2109,7 +2110,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
         protocol.Response{ .id = 3, .outcome = .{ .result = .{ .restart = .{} } } },
         messages.events.items[messages.events.items.len - 1].response,
     );
-    try testing.expect(core.send(.{ .id = 4, .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 4, .method = .{ .attach = .{ .version = protocol.version } } }));
     try messages.waitFor(.response, 5);
     const sid3 = try arena.dupe(
         u8,
@@ -2188,7 +2189,7 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
     );
     defer child.stop();
     const core = child.sink();
-    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .version = protocol.version } } }));
     const touch_path = (try shims.find(arena, io, environ.get("PATH") orelse "", "touch", null)).?;
     const mkdir_path = (try shims.find(arena, io, environ.get("PATH") orelse "", "mkdir", null)).?;
     const script = try arena.print(

@@ -16,6 +16,7 @@ test("the core and proxy export separate TypeScript declarations", () => {
   }
   assert.match(core, /text\?: string \| null;/);
   assert.match(core, /input: Input \| null;/);
+  assert.match(core, /actions\?: Array<string>;/);
   assert.match(core, /dialog_opened: Dialog;/);
   assert.match(core, /\/\*\* [^\n]+ \*\/\n  text_delta: string;/);
 });

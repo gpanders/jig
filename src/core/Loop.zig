@@ -181,7 +181,7 @@ const Clients = struct {
         /// Priority-ordered MIME types accepted by this UI in tool bodies (`text/plain` is the fallback). Owned.
         accept: []const []const u8 = &.{},
         /// UI actions declared in `attach.actions`. Owned.
-        actions: []const actions.UiAction = &.{},
+        actions: []const []const u8 = &.{},
         /// Default options JSON from `attach.options.text` for live reload. Owned.
         raw_options: []const u8 = "",
         /// Option map paths from `attach.option_maps` for live reload. Owned.
@@ -191,7 +191,7 @@ const Clients = struct {
 
         fn hasAction(self: Ui, name: []const u8) bool {
             for (self.actions) |entry| {
-                if (std.mem.eql(u8, entry.name, name)) return true;
+                if (std.mem.eql(u8, entry, name)) return true;
             }
             return false;
         }
@@ -199,7 +199,7 @@ const Clients = struct {
         fn deinit(self: Ui, gpa: Allocator) void {
             gpa.free(self.name);
             freeAccept(gpa, self.accept);
-            actions.freeUiActions(gpa, self.actions);
+            deep.deinit(gpa, self.actions);
             gpa.free(self.raw_options);
             freeAccept(gpa, self.option_maps);
             freeNotes(gpa, self.notes);
@@ -241,7 +241,7 @@ const Clients = struct {
         /// Owned until moved into `Ui` or freed on cancel/drop.
         accept: []const []const u8 = &.{},
         /// UI actions declared in `attach.actions`. Owned until moved into `Ui`.
-        actions: []const actions.UiAction = &.{},
+        actions: []const []const u8 = &.{},
         /// Default options JSON from `attach.options.text`. Owned until moved into `Ui`.
         raw_options: []const u8 = "",
         /// Option map paths from `attach.option_maps`. Owned until moved into `Ui`.
@@ -250,7 +250,7 @@ const Clients = struct {
         fn deinit(self: PendingAttach, gpa: Allocator) void {
             gpa.free(self.name);
             freeAccept(gpa, self.accept);
-            actions.freeUiActions(gpa, self.actions);
+            deep.deinit(gpa, self.actions);
             gpa.free(self.raw_options);
             freeAccept(gpa, self.option_maps);
         }
@@ -340,14 +340,14 @@ const Clients = struct {
         peer: Peer,
         name: []const u8,
         accept: []const []const u8,
-        ui_actions: []const actions.UiAction,
+        ui_actions: []const []const u8,
         raw_options: []const u8,
         option_maps: []const []const u8,
     ) Allocator.Error!u32 {
         const owned_name = try gpa.dupe(u8, name);
         errdefer gpa.free(owned_name);
-        const owned_actions = try actions.dupeUiActions(gpa, ui_actions);
-        errdefer actions.freeUiActions(gpa, owned_actions);
+        const owned_actions = try deep.dupe(gpa, ui_actions);
+        errdefer deep.deinit(gpa, owned_actions);
         const owned_options = try gpa.dupe(u8, raw_options);
         errdefer gpa.free(owned_options);
         const owned_maps = try gpa.alloc([]const u8, option_maps.len);
@@ -3261,22 +3261,11 @@ fn syncAttachedUis(self: *Loop) void {
             freeAttachedSlice(gpa, entries[0..made], entries);
             return;
         };
-        const acts = gpa.alloc([]const u8, ui.actions.len) catch {
+        const acts = deep.dupe(gpa, ui.actions) catch {
             gpa.free(name);
             freeAttachedSlice(gpa, entries[0..made], entries);
             return;
         };
-        var act_made: usize = 0;
-        for (ui.actions, acts) |act, *dst| {
-            dst.* = gpa.dupe(u8, act.name) catch {
-                for (acts[0..act_made]) |s| gpa.free(s);
-                gpa.free(acts);
-                gpa.free(name);
-                freeAttachedSlice(gpa, entries[0..made], entries);
-                return;
-            };
-            act_made += 1;
-        }
         entries[made] = .{ .serial = ui.peer.serial, .name = name, .actions = acts };
         made += 1;
     }

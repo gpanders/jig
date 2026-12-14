@@ -637,7 +637,8 @@ test "the client's end writes each request as one line and frees it" {
     );
 
     try testing.expectEqualStrings(
-        "{\"id\":4,\"method\":\"prompt_send\",\"params\":{\"agent\":\"s\",\"text\":\"hi\"}}\n",
+        "{\"id\":4,\"method\":\"prompt_send\",\"params\":{\"agent\":\"s\",\"text\":\"hi\"," ++
+            "\"images\":[],\"interrupt\":false}}\n",
         out.written(),
     );
 }
@@ -953,7 +954,7 @@ test "a second client reaches the core through its socket and gets the transcrip
     defer link.deinit();
     try link.pump(messages.deliveries());
     const core = link.client_end.sink();
-    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .version = protocol.version } } }));
     try messages.waitFor(.response, 1);
     const root = try arena.dupe(u8, messages.events.items[0].response.outcome.result.attach.snapshot.session.id);
 
@@ -1006,7 +1007,7 @@ test "after a restart that the core refuses, the core's end reads on" {
     try link.pump(messages.deliveries());
 
     const core = link.client_end.sink();
-    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .version = protocol.version } } }));
     try messages.waitFor(.response, 1);
     const attached = messages.events.items[0].response.outcome.result.attach;
     const root = try testing.allocator.dupe(u8, attached.snapshot.session.id);
@@ -1106,7 +1107,7 @@ test "a core behind pipes answers an attach, runs a prompt and stops when its in
     try link.pump(messages.deliveries());
 
     const core = link.client_end.sink();
-    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .version = protocol.version } } }));
     try messages.waitFor(.response, 1);
     const session = messages.events.items[0].response.outcome.result.attach.snapshot.session;
     try testing.expectEqualStrings("fake/model", session.model);
