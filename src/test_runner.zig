@@ -27,6 +27,14 @@ const test_backing: std.mem.Allocator = .{
     },
 };
 
+/// Frames of the stack trace that `std.testing.allocator` records for each
+/// allocation. A ThreadSanitizer build records none, which halves its run
+/// time. A plain test run shows where a leaked allocation was made.
+const stack_trace_frames: usize = if (builtin.sanitize_thread)
+    0
+else
+    (std.heap.SafeAllocator.Options{}).stack_trace_frames;
+
 /// The `Io` for stack traces. Its futex waits block cancellation.
 ///
 /// Workaround for a Zig bug on macOS. `std.debug.SelfInfo.MachO.findModule`
@@ -172,6 +180,7 @@ fn mainServer(init: std.process.Init.Minimal, shard: Shard) !void {
                 testing.allocator_instance = .init(test_backing, .{
                     .canary = 0xc3a701ba,
                     .check_write_after_free = true,
+                    .stack_trace_frames = stack_trace_frames,
                 });
                 testing.io_instance = .init(testing.allocator, .{
                     .argv0 = .init(init.args),
@@ -303,6 +312,7 @@ fn mainTerminal(init: std.process.Init.Minimal, shard: Shard) void {
         testing.allocator_instance = .init(test_backing, .{
             .canary = 0xc3a701ba,
             .check_write_after_free = true,
+            .stack_trace_frames = stack_trace_frames,
         });
         testing.io_instance = .init(testing.allocator, .{
             .argv0 = .init(init.args),
@@ -427,6 +437,7 @@ var fuzz_runner: if (builtin.fuzz) struct {
         testing.allocator_instance = .init(test_backing, .{
             .canary = 0xc3a701ba,
             .check_write_after_free = true,
+            .stack_trace_frames = stack_trace_frames,
         });
         defer if (testing.allocator_instance.deinit() != 0) std.process.exit(1);
         is_fuzz_test = false;
@@ -531,6 +542,7 @@ pub fn fuzz(
             testing.allocator_instance = .init(test_backing, .{
                 .canary = 0xcacce5e0,
                 .check_write_after_free = true,
+                .stack_trace_frames = stack_trace_frames,
             });
             defer if (testing.allocator_instance.deinit() != 0) std.process.exit(1);
             log_err_count = 0;
