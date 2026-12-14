@@ -3364,10 +3364,10 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             const index = self.openActionIndex(action_reply.id) orelse return self.fail(reply, .unknown_action);
             if (self.open_actions.items[index].serial != reply.to.serial) return self.fail(reply, .unknown_action);
             self.answer(reply, .action_reply);
-            self.finishUiAction(index, if (action_reply.@"error") |message|
-                .{ .err = message }
-            else
-                .{ .result = action_reply.result.text });
+            self.finishUiAction(index, if (action_reply.outcome) |outcome| switch (outcome) {
+                .@"error" => |message| .{ .err = message },
+                .result => |value| .{ .result = if (value.text.len == 0) "null" else value.text },
+            } else .{ .result = "" });
         },
         .dialog_reply => |dialog_reply| {
             const index = self.open_dialogs.index(dialog_reply.id) orelse {

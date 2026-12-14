@@ -1101,24 +1101,16 @@ pub const Message = union(enum) {
 pub const ActionReply = struct {
     /// Id from the UI action message.
     id: u32,
-    /// JSON return value on success.
-    result: Json = .{},
-    /// Failure message instead of a result.
-    @"error": ?[]const u8 = null,
+    /// Omit or set to null for success without a return value.
+    outcome: ?Outcome = null,
 
-    pub fn jsonStringify(self: ActionReply, json: *std.json.Stringify) std.Io.Writer.Error!void {
-        try json.beginObject();
-        try json.objectField("id");
-        try json.write(self.id);
-        if (self.@"error") |message| {
-            try json.objectField("error");
-            try json.write(message);
-        } else if (self.result.text.len > 0) {
-            try json.objectField("result");
-            try json.write(self.result);
-        }
-        try json.endObject();
-    }
+    /// A UI action returns a JSON value or an error message.
+    pub const Outcome = union(enum) {
+        /// JSON return value, including null.
+        result: Json,
+        /// Failure message.
+        @"error": []const u8,
+    };
 };
 
 /// Updates one or more mutable properties of an agent (`model`, `level`,
@@ -1269,9 +1261,8 @@ pub const Request = struct {
         surface_remove: []const u8,
         /// The user answered or cancelled an open dialog.
         dialog_reply: dialogs.Reply,
-        /// The outcome of the `action_run` with this id: a JSON `result`,
-        /// or an `error` message. A null `result` is the result of an
-        /// action that returns nothing.
+        /// Completes the UI action with this id. Omit `outcome` or set it to
+        /// null for success without a value.
         action_reply: ActionReply,
         /// Shim authorization request for a sandboxed command. May block
         /// waiting for user confirmation.

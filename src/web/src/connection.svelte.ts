@@ -345,7 +345,7 @@ export class Connection {
       }
       case "job_removed": this.jobs.delete(message.params); break;
       case "vars": listSessions(); break;
-      case "action_run": this.request("action_reply", { id: message.params.id, error: "unknown action" }); break;
+      case "action_run": this.request("action_reply", { id: message.params.id, outcome: { error: "unknown action" } }); break;
       case "action_cancel": break;
       default: console.warn("unknown message", message);
     }

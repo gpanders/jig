@@ -13710,7 +13710,7 @@ test "a UI action's result or error reaches the caller once" {
         const asked = lastRunAction(&tui).id;
         try testing.expectEqual(.ok, try harness.roundTripOn(&tui, .{ .action_reply = .{
             .id = asked,
-            .result = .{ .text = try testing.allocator.dupe(u8, "{\"line\":4}") },
+            .outcome = .{ .result = .{ .text = try testing.allocator.dupe(u8, "{\"line\":4}") } },
         } }));
         const got = try results.waitFor(1);
         try testing.expectEqual(first.id, got.call);
@@ -13723,12 +13723,22 @@ test "a UI action's result or error reaches the caller once" {
         try tui.waitFor(.action_run, 2);
         try testing.expectEqual(.ok, try harness.roundTripOn(&tui, .{ .action_reply = .{
             .id = lastRunAction(&tui).id,
-            .@"error" = try testing.allocator.dupe(u8, "no window"),
+            .outcome = .{ .@"error" = try testing.allocator.dupe(u8, "no window") },
         } }));
         const failed = try results.waitFor(2);
         try testing.expectEqual(second.id, failed.call);
         try testing.expectEqualStrings("no window", failed.outcome.err);
-        try testing.expectEqual(2, results.count());
+
+        const third = harness.core.runUiAction(null, "tui", "cursor", "", results.handler()).?;
+        try tui.waitFor(.action_run, 3);
+        try testing.expectEqual(.ok, try harness.roundTripOn(&tui, .{ .action_reply = .{
+            .id = lastRunAction(&tui).id,
+            .outcome = .{ .result = .{} },
+        } }));
+        const empty_json = try results.waitFor(3);
+        try testing.expectEqual(third.id, empty_json.call);
+        try testing.expectEqualStrings("null", empty_json.outcome.result);
+        try testing.expectEqual(3, results.count());
     }
 }
 

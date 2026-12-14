@@ -657,6 +657,17 @@ test "options and action arguments are JSON values on the wire" {
     try testing.expectEqualStrings("{\"a\":[1]}", read.method.attach.options.text);
 }
 
+test "an action result can be null but cannot also be an error" {
+    const request = try readRequest(testing.allocator,
+        \\{"id":1,"method":"action_reply","params":{"id":2,"outcome":{"result":null}}}
+    );
+    defer request.deinit(testing.allocator);
+    try testing.expect(request.method.action_reply.outcome.? == .result);
+    try testing.expectError(error.Invalid, readRequest(testing.allocator,
+        \\{"id":1,"method":"action_reply","params":{"id":2,"outcome":{"result":null,"error":"failed"}}}
+    ));
+}
+
 test "every request is one line and reads back as the same request" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -713,8 +724,10 @@ test "every request is one line and reads back as the same request" {
             &.{.{ .index = 0, .text = tricky }},
         } } } } },
         .{ .id = 13, .method = .{ .dialog_reply = .{ .id = 7, .answer = .cancel } } },
-        .{ .id = 14, .method = .{ .action_reply = .{ .id = 3, .result = .{ .text = "{\"line\":4}" } } } },
-        .{ .id = 16, .method = .{ .action_reply = .{ .id = 4, .@"error" = tricky } } },
+        .{ .id = 14, .method = .{ .action_reply = .{ .id = 3, .outcome = .{
+            .result = .{ .text = "{\"line\":4}" },
+        } } } },
+        .{ .id = 16, .method = .{ .action_reply = .{ .id = 4, .outcome = .{ .@"error" = tricky } } } },
         .{ .id = 17, .method = .{ .action_reply = .{ .id = 5 } } },
         .{
             .id = 11,
@@ -990,7 +1003,7 @@ test "any line reads as a request that survives a round trip, or as an error" {
         "{\"id\":3,\"method\":\"restart\",\"params\":null}",
         "{\"id\":4,\"method\":\"action_run\",\"params\":{\"agent\":\"s\",\"name\":\"tool.stop\",\"call_id\":\"c1\"}}",
         "{\"id\":13,\"method\":\"dialog_reply\",\"params\":{\"id\":7,\"answer\":\"cancel\"}}",
-        "{\"id\":14,\"method\":\"action_reply\",\"params\":{\"id\":3,\"result\":[1,\"a\"]}}",
+        "{\"id\":14,\"method\":\"action_reply\",\"params\":{\"id\":3,\"outcome\":{\"result\":[1,\"a\"]}}}",
         "{\"id\":22,\"method\":\"status\"}",
     });
 }

@@ -1400,7 +1400,9 @@ pub const Tui = struct {
                         const outcome = try self.runUiAction(action.name, action.args.text);
                         if (outcome == .@"suspend") try self.suspendProcess();
                         try self.enqueue(.{ .action_reply = if (!known)
-                            .{ .id = action.id, .@"error" = try self.gpa.dupe(u8, "unknown action") }
+                            .{ .id = action.id, .outcome = .{
+                                .@"error" = try self.gpa.dupe(u8, "unknown action"),
+                            } }
                         else
                             .{ .id = action.id } });
                         switch (outcome) {
@@ -11488,7 +11490,7 @@ test "core action_run message executes a TUI action with args and replies" {
     } } } }));
     const failed = lastMethod(&harness).action_reply;
     try testing.expectEqual(3, failed.id);
-    try testing.expectEqualStrings("unknown action", failed.@"error".?);
+    try testing.expectEqualStrings("unknown action", failed.outcome.?.@"error");
 
     try harness.tui.pane.editor.insert("hi");
     try testing.expect(try harness.tui.handle(.{ .core = .{ .message = .{ .action_run = .{

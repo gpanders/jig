@@ -709,7 +709,7 @@ function jig.ui.dialog(dialog) end
 ---@class jig.UiResult One UI's outcome of a UI action.
 ---@field ui integer The id of the UI.
 ---@field name string The name of the UI.
----@field result? any The decoded JSON value that the action returned. Nil for an action that returns nothing.
+---@field result? any The decoded JSON value that the action returned. Nil when the action returns nothing or JSON null.
 ---@field error? string Set when the action failed, or when the UI detached or the core stopped before it replied.
 
 ---@class jig.UiCall A running UI action.

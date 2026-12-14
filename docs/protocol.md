@@ -79,10 +79,10 @@ For dialog 7 with one question, select the first option like this. Include one l
 {"id":5,"method":"dialog_reply","params":{"id":7,"answer":{"chosen":[[{"index":0}]]}}}
 ```
 
-To cancel, use `{"cancel":{}}` as the answer. If you advertise actions in `attach.actions`, handle incoming `action_run` messages. Return the action's `params.id` inside a new request. Send a JSON result or an error string. Stop work on `action_cancel`.
+To cancel, use `{"cancel":{}}` as the answer. If you advertise actions in `attach.actions`, handle incoming `action_run` messages. Return the action's `params.id` inside a new request. Set `outcome` to an object with either `result` or `error`. Omit `outcome` or set it to `null` for success without a value. Stop work on `action_cancel`.
 
 ```json
-{"id":6,"method":"action_reply","params":{"id":9,"result":null}}
+{"id":6,"method":"action_reply","params":{"id":9,"outcome":{"result":null}}}
 ```
 
 ## Track jobs and recover state
