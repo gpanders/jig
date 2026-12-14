@@ -33,6 +33,40 @@ jig.tool {
 | `rendercall` | No | Function `rendercall(ctx, args)` that formats the call in the UI. |
 | `renderresult` | No | Function `renderresult(ctx, result)` that formats the result in the UI. |
 
+## Register a tool namespace
+
+Use `jig.tool.namespace` to register related tools together. Use a local name for each tool.
+
+```lua
+jig.tool.namespace {
+  name = "documents",
+  description = "Read the project's guide and change log.",
+  visibility = "lua",
+  tools = {
+    {
+      name = "guide",
+      execute = function(ctx)
+        return ctx.tools.read.execute { path = "README.md" }
+      end,
+    },
+    {
+      name = "changes",
+      execute = function(ctx)
+        return ctx.tools.read.execute { path = "CHANGELOG.md" }
+      end,
+    },
+  },
+}
+```
+
+A model script calls `jig.tools.documents.guide {}`. An extension calls `ctx.tools.documents.guide.execute {}` or reads the definition from `jig.tools.documents.guide`. Use brackets for names such as `jig.tools.documents["release-notes"]`.
+
+Use the dotted string `"documents.guide"` in `extends`, agent tool lists, catalog queries and hooks. For example, set `event.tools["documents.guide"] = nil` in a `turn_start` hook to remove the tool for one turn.
+
+Register each namespace once. Its name cannot match a standalone tool. Member names must be unique within the group. Reserve dots and double underscores for Jig. A namespace name cannot end in an underscore. A member can override the namespace's `visibility`. Jig includes up to 4 KiB of the shared `description` once in the system prompt.
+
+By default, the `lua` tool lists signatures for all tools callable from scripts. Set `collapse = true` on a namespace to list only its name and tool count. Scripts can still inspect each signature with `jig.catalog.describe("documents.guide")`.
+
 ## Arguments, failures, and results
 
 `parameters` defines a JSON Schema object. Because Lua tables have no key order, jig serializes each object schema's `properties` keys in `required` order first, then remaining keys in alphabetical order. `execute` receives `ctx` and the decoded `args` table:
@@ -209,6 +243,8 @@ Visibility and fallback rules:
 
 ## Built-in tools
 
+The table uses the names sent to the model for direct calls. For example, the model calls `agent__spawn` directly. A Lua script calls `jig.tools.agent.spawn(args)`. Hooks and agent tool lists use `"agent.spawn"`.
+
 Jig registers fifteen built-in tools before `init.lua` runs:
 
 | Tool | Purpose | Actions | `result` fields |
@@ -251,7 +287,7 @@ Set `extends = "<name>"` to extend an existing registered tool. Every omitted fi
 
 Registering a tool with an existing `name` and no `extends` replaces that tool from scratch without inheriting fields or renderers.
 
-`jig.tools[name]` returns fresh copies of `{ name, description, prompt, parameters, result, actions, read_only, visibility, background, annotations }` for any registered tool (including `agent__spawn` and connected MCP tools), or `nil` if unregistered. `result` is the tool's result JSON Schema, or `nil` when the tool has none. `annotations` holds semantic hints when known (`title`, `read_only`, `destructive`, `idempotent`, `open_world`, populated from MCP `annotations` or `read_only`). `jig.tools` is read-only and cannot be iterated with `pairs`.
+`jig.tools[name]` returns fresh copies of `{ name, description, prompt, parameters, result, actions, read_only, visibility, background, annotations }` for any registered tool (including `agent.spawn` and connected MCP tools), or `nil` if unregistered. `result` is the tool's result JSON Schema, or `nil` when the tool has none. `annotations` holds semantic hints when known (`title`, `read_only`, `destructive`, `idempotent`, `open_world`, populated from MCP `annotations` or `read_only`). `jig.tools` is read-only and cannot be iterated with `pairs`.
 
 ```lua
 local bash = jig.tools.bash
@@ -283,9 +319,9 @@ See `examples/tools/described_bash.lua` and `examples/tools/strict_bash.lua` for
 You can also extend an MCP tool to highlight a code argument when its server does not set `contentMediaType` in its input schema:
 
 ```lua
-if jig.tools.sandbox__run then
+if jig.tools.sandbox.run then
   jig.tool {
-    extends = "sandbox__run",
+    extends = "sandbox.run",
     rendercall = function(_, args)
       return args.description or "", { { bundle = { ["text/javascript"] = args.code or "" } } }
     end,
@@ -346,7 +382,7 @@ jig.on("turn_start", function(_, event)
   if event.tools.edit and event.tools.write then
     event.prompt.notes = "Keep notes in NOTES.md."
   end
-  event.tools.job__stop = nil
+  event.tools["job.stop"] = nil
 end)
 ```
 

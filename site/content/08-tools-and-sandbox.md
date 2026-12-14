@@ -35,7 +35,11 @@ Steps make background work survive a restart (section 7). A job in the middle of
 
 ## Visibility
 
-A tool can be shown to the model directly, only through the `lua` tool, or hidden from both until an extension exposes it. A tool that is visible only through `lua` costs nothing in each request, because the model does not receive its schema. The model can still find it and call it from a script. MCP tools default to this, so a server with fifty tools does not fill the context.
+A tool can be available to the model directly, through Lua, or both. An extension can also hide a tool until discovery. The `lua` tool lists the signatures available to scripts, including tools with Lua-only visibility.
+
+Group related tools with `jig.tool.namespace`. A script calls `jig.tools.documents.search(args)`. An extension calls `ctx.tools.documents.search.execute(args)`.
+
+For a large namespace, set `collapse = true` to show only its name and tool count. Scripts can look up individual signatures with `jig.catalog.describe("documents.search")`. MCP servers use this compact form by default.
 
 ## The sandbox
 

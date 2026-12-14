@@ -1277,6 +1277,30 @@ pub const Request = struct {
     }
 };
 
+pub fn dottedToolName(arena: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error![]const u8 {
+    const i = std.mem.find(u8, name, "__") orelse return name;
+    return arena.print("{s}.{s}", .{ name[0..i], name[i + 2 ..] });
+}
+
+pub fn internalToolName(arena: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error![]const u8 {
+    const i = std.mem.findScalar(u8, name, '.') orelse return name;
+    return arena.print("{s}__{s}", .{ name[0..i], name[i + 1 ..] });
+}
+
+test "tool names round trip across the Lua boundary" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][2][]const u8{
+        .{ "read", "read" },
+        .{ "my_docs__find-all", "my_docs.find-all" },
+        .{ "docs___list", "docs._list" },
+        .{ "docs__find__all", "docs.find__all" },
+    }) |pair| {
+        try std.testing.expectEqualStrings(pair[1], try dottedToolName(arena.allocator(), pair[0]));
+        try std.testing.expectEqualStrings(pair[0], try internalToolName(arena.allocator(), pair[1]));
+    }
+}
+
 /// The protocol's name of a tool, or of a tool action named
 /// `<tool>.<action>`. A namespaced tool's name has the form
 /// `namespace/tool`: the first `__` of the tool's own name becomes `/`.

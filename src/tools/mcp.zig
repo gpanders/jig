@@ -75,6 +75,7 @@ pub const Server = struct {
     tools: ?[]const []const u8 = null,
     /// Where this server's tools are offered to the model.
     visibility: tools.Visibility = .lua,
+    collapse: bool = true,
     /// Short summary of what this server provides. Overrides `initialize` `instructions`.
     description: ?[]const u8 = null,
 };
@@ -184,7 +185,21 @@ pub const Servers = struct {
 
     /// The tools of the servers, for a registry.
     pub fn dynamic(self: *Servers) registry.Dynamic {
-        return .{ .ctx = self, .list = list, .settle = settle };
+        return .{ .ctx = self, .list = list, .settle = settle, .lookup = lookup };
+    }
+
+    fn lookup(ctx: *anyopaque, name: []const u8, match: registry.Dynamic.Match) ?*const Tool {
+        const self: *Servers = @ptrCast(@alignCast(ctx));
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        for (self.connections) |*connection| {
+            if (connection.state != .ready or connection.tools.len == 0) continue;
+            switch (match) {
+                .exact => if (connection.by_name.get(name)) |tool| return tool,
+                .namespace => if (std.mem.eql(u8, connection.prefix, name)) return &connection.tools[0],
+            }
+        }
+        return null;
     }
 
     fn list(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const *const Tool {
@@ -706,6 +721,7 @@ const Connection = struct {
     stdio: ?StdioClient = null,
     keep: ?[]const []const u8 = null,
     visibility: tools.Visibility = .lua,
+    collapse: bool = true,
     description: ?[]const u8 = null,
     /// Why the config cannot be used, before it connects.
     problem: ?[]const u8 = null,
@@ -723,6 +739,8 @@ const Connection = struct {
     refresh_failed: bool = false,
     version: []const u8 = protocol_version,
     tools: []Tool = &.{},
+    by_name: std.StringHashMapUnmanaged(*const Tool) = .empty,
+    prefix: []const u8,
     remotes: []Remote = &.{},
     next_id: std.atomic.Value(u64) = .init(1),
 
@@ -733,7 +751,9 @@ const Connection = struct {
             .owner = owner,
             .arena_state = .init(owner.gpa),
             .name = undefined,
+            .prefix = undefined,
             .visibility = server.visibility,
+            .collapse = server.collapse,
             .client = .{ .allocator = owner.gpa, .io = owner.io },
         };
         errdefer self.arena_state.deinit();
@@ -742,6 +762,7 @@ const Connection = struct {
             self.client.ssl_cert_file = try arena.dupe(u8, path);
         };
         self.name = try arena.dupe(u8, server.name);
+        self.prefix = try namespace(arena, server.name);
         if (server.description) |desc| {
             const trimmed = std.mem.trim(u8, desc, " \t\r\n");
             if (trimmed.len > 0) self.description = try arena.dupe(u8, trimmed);
@@ -1150,7 +1171,12 @@ const Connection = struct {
         }
         self.tools = found.items;
         self.remotes = remotes.items;
-        for (self.tools, self.remotes) |*tool, *remote| tool.ctx = remote;
+        try self.by_name.ensureTotalCapacity(arena, @intCast(self.tools.len));
+        for (self.tools, self.remotes) |*tool, *remote| {
+            tool.ctx = remote;
+            const entry = self.by_name.getOrPutAssumeCapacity(tool.name);
+            if (!entry.found_existing) entry.value_ptr.* = tool;
+        }
     }
 
     /// The tool for an item of `tools/list`, or null when it is not kept or
@@ -1183,6 +1209,7 @@ const Connection = struct {
                 .visibility = self.visibility,
                 .background = !tools.schema.declaresBackgroundValue(schema),
                 .namespace_description = self.description,
+                .collapse = self.collapse,
                 .execute = call,
             },
             .remote = .{ .connection = self, .name = try arena.dupe(u8, name.string) },
@@ -1894,13 +1921,21 @@ const Remote = struct {
     name: []const u8,
 };
 
-/// Formats an MCP tool name as `server__tool`, replacing disallowed characters
-/// with `_` and truncating to 64 characters.
-pub fn toolName(arena: Allocator, server: []const u8, tool: []const u8) Allocator.Error![]const u8 {
-    const name = try arena.print("{s}__{s}", .{ server, tool });
+pub fn namespace(arena: Allocator, server: []const u8) Allocator.Error![]const u8 {
+    const name = try arena.dupe(u8, server);
+    sanitize(name);
+    return name;
+}
+
+fn sanitize(name: []u8) void {
     for (name) |*byte| {
         if (!std.ascii.isAlphanumeric(byte.*) and byte.* != '_' and byte.* != '-') byte.* = '_';
     }
+}
+
+pub fn toolName(arena: Allocator, server: []const u8, tool: []const u8) Allocator.Error![]const u8 {
+    const name = try arena.print("{s}__{s}", .{ server, tool });
+    sanitize(name);
     return name[0..@min(name.len, 64)];
 }
 
@@ -2396,6 +2431,17 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
     const arena = arena_state.allocator();
     const listed = try servers.dynamic().list(servers, arena);
     try testing.expectEqual(2, listed.len);
+    var live = registry.Registry.empty;
+    live.dynamic = servers.dynamic();
+    live.dynamic.?.list = struct {
+        fn unavailable(_: *anyopaque, _: Allocator) Allocator.Error![]const *const Tool {
+            return error.OutOfMemory;
+        }
+    }.unavailable;
+    try testing.expect(live.hasNamespace("work"));
+    try testing.expect(!live.hasNamespace("wor"));
+    try testing.expectEqual(listed[0], live.find("work__search").?);
+    try testing.expectEqual(null, live.find("work__missing"));
     try testing.expectEqualStrings("work__search", listed[0].name);
     try testing.expectEqualStrings("Finds things.", listed[0].description);
     try testing.expectEqualStrings(
@@ -2404,6 +2450,7 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
     );
     try testing.expectEqualStrings("", listed[1].result_json);
     try testing.expectEqual(tools.Visibility.lua, listed[0].visibility);
+    try testing.expect(listed[0].collapse);
     try testing.expectEqualStrings(
         "{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}",
         listed[0].parameters_json,
@@ -2491,6 +2538,7 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
                 .headers = &.{.{ .name = "authorization", .value = "Bearer tok" }},
             } },
             .visibility = .both,
+            .collapse = false,
             .description = "Configured summary.",
         }},
         &env,
@@ -2503,6 +2551,7 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
     try testing.expectEqual(3, both_listed.len);
     for (both_listed) |tool| {
         try testing.expectEqual(tools.Visibility.both, tool.visibility);
+        try testing.expect(!tool.collapse);
         try testing.expectEqualStrings("Configured summary.", tool.namespace_description.?);
     }
 }

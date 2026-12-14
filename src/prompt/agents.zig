@@ -268,7 +268,7 @@ fn toolList(arena: Allocator, text: []const u8) Allocator.Error![]const []const 
     var parts = std.mem.tokenizeScalar(u8, inner, ',');
     while (parts.next()) |part| {
         const name = std.mem.trim(u8, part, " \"'");
-        if (name.len > 0) try names.append(arena, name);
+        if (name.len > 0) try names.append(arena, try protocol.internalToolName(arena, name));
     }
     return names.items;
 }
@@ -379,7 +379,7 @@ test "an agent file gives its name, description, tools, model, level and prompt"
         \\---
         \\name: reviewer
         \\description: Reviews a change.
-        \\tools: [read, "bash"]
+        \\tools: [read, "bash", agent.spawn]
         \\model: openai/gpt-5
         \\thinking: high
         \\---
@@ -388,7 +388,8 @@ test "an agent file gives its name, description, tools, model, level and prompt"
     , "file", "/a/reviewer.md", &notices);
     try testing.expectEqualStrings("reviewer", definition.name);
     try testing.expectEqualStrings("Reviews a change.", definition.description);
-    try testing.expectEqual(2, definition.tools.?.len);
+    try testing.expectEqual(3, definition.tools.?.len);
+    try testing.expectEqualStrings("agent__spawn", definition.tools.?[2]);
     try testing.expectEqualStrings("read", definition.tools.?[0]);
     try testing.expectEqualStrings("bash", definition.tools.?[1]);
     try testing.expectEqualStrings("openai/gpt-5", definition.model.?);

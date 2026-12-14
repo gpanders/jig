@@ -81,7 +81,6 @@ pub fn bootstrapHost(
     });
     try lua_host.setSettings(defaults);
     try lua_host.loadSource(source, "@init.lua");
-    lua_host.freezeRegistration();
     return lua_host;
 }
 
@@ -138,7 +137,7 @@ pub fn loadSettings(
     );
     defer lua_host.destroy();
 
-    const settings = try lua_host.readSettings(arena, defaults);
+    const settings = try lua_host.finishInit(arena, defaults);
     for (lua_host.notices.items) |notice| {
         try problems.writeAll(notice.text);
         try problems.writeByte('\n');
@@ -906,7 +905,7 @@ pub const Reloader = struct {
                 source,
             );
             gen.host = lua_host;
-            settings = try lua_host.readSettings(arena, self.defaults);
+            settings = try lua_host.finishInit(arena, self.defaults);
         }
         gen.registry = builder.registry();
         if (self.servers) |found| gen.registry.dynamic = found.dynamic();
@@ -3074,6 +3073,33 @@ test "resolveShims collects resolved executable paths for shimmed commands and s
     try testing.expectEqualStrings(try std.Io.Dir.path.join(arena, &.{ ro2, "allowed_cmd" }), resolved.blocked_exec[1]);
     try testing.expectEqualStrings(try std.Io.Dir.path.join(arena, &.{ ro1, "denied_cmd" }), resolved.blocked_exec[2]);
     try testing.expectEqual(@as(usize, 2), problems.items.len);
+}
+
+test "loadSettings skips MCP namespaces that conflict with registered tools" {
+    var temp = try tools.TestDir.init(testing.io);
+    defer temp.deinit();
+    const arena = temp.arena();
+    _ = try temp.write("cfg/jig/init.lua",
+        \\local server = { command = { "example" } }
+        \\jig.mcp.read = server
+        \\jig.mcp["local docs"] = server
+        \\jig.mcp.job = server
+        \\jig.mcp.good = server
+        \\jig.mcp["bad__name"] = server
+        \\jig.mcp["good_"] = server
+        \\jig.tool { name = "local_docs", execute = function() end }
+    );
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("XDG_CONFIG_HOME", try std.Io.Dir.path.join(arena, &.{ temp.root, "cfg" }));
+    try env.put("HOME", temp.root);
+    var err: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer err.deinit();
+    const settings = try loadSettings(testing.allocator, arena, testing.io, &env, temp.root, &err.writer);
+    try testing.expectEqual(1, settings.mcp.len);
+    try testing.expectEqualStrings("good", settings.mcp[0].name);
+    for ([_][]const u8{ "read", "local docs", "job", "bad__name", "good_", "rename" }) |name| {
+        try testing.expect(std.mem.find(u8, err.written(), name) != null);
+    }
 }
 
 test "loadSettings runs init.lua with jig.paths available" {

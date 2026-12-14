@@ -3303,7 +3303,7 @@ pub const Core = struct {
                         try arena.dupe(u8, s)
                     else
                         null,
-                    .visibility, .background => @field(copy, field_name) = @field(def, field_name),
+                    .visibility, .background, .collapse => @field(copy, field_name) = @field(def, field_name),
                 }
             }
             out.putAssumeCapacity(try arena.dupe(u8, name), copy);
@@ -6990,8 +6990,7 @@ test "tool visibility filters direct tools and turn_start hides removed tools fr
             if (std.mem.eql(u8, name, "lua")) cm_desc = desc;
         }
         try testing.expect(cm_desc != null);
-        try testing.expect(std.mem.find(u8, cm_desc.?, "jig.tools.cm_tool") == null);
-        try testing.expect(std.mem.find(u8, cm_desc.?, "- cm_tool\n") != null);
+        try testing.expect(std.mem.find(u8, cm_desc.?, "function jig.tools.cm_tool") != null);
         try testing.expect(std.mem.find(u8, cm_desc.?, "jig.tools.deferred_tool") == null);
         try testing.expect(std.mem.find(u8, cm_desc.?, "jig.tools.bash") == null);
         try testing.expect(std.mem.find(u8, cm_desc.?, "jig.tools.cd") == null);
@@ -9980,7 +9979,7 @@ test "background lua job waiting in job__wait yields on restart once child pause
                 .calls = &.{toolCall(
                     "call-waiter",
                     "lua",
-                    "{\"script\":\"jig.tools.job__wait({ id = 1, timeout = 60 })\",\"background\":true}",
+                    "{\"script\":\"jig.tools.job.wait({ id = 1, timeout = 60 })\",\"background\":true}",
                 )},
                 .finish = .tool_calls,
                 .prompt = "go",
@@ -10009,7 +10008,7 @@ test "background lua job waiting in job__wait yields on restart once child pause
         try testing.expect(restart.asked);
         try testing.expect(harness.script.answered(4) == null);
         const snap = try harness.core.root.journal.?.snapshot(arena);
-        const expected = "Background job #2 (lua: jig.tools.job__wait({ id = 1, timeout = 60 }), " ++
+        const expected = "Background job #2 (lua: jig.tools.job.wait({ id = 1, timeout = 60 }), " ++
             "call call-waiter) stopped at a safe point (job__wait) for restart.";
         try testing.expect(std.mem.find(u8, snap, expected) != null);
     }
@@ -15939,12 +15938,12 @@ test "a lua script with background = false runs agent__spawn and agent__message 
         options.session_dir = sessions_dir;
 
         const lua_script =
-            \\local info1, err1, reply1 = jig.tools.agent__spawn({
+            \\local info1, err1, reply1 = jig.tools.agent.spawn({
             \\  title = "step one", prompt = "first", background = false,
             \\})
             \\assert(err1 == nil, tostring(err1))
             \\assert(info1.number == 1 and info1.job == nil)
-            \\local _, err2, reply2 = jig.tools.agent__message({
+            \\local _, err2, reply2 = jig.tools.agent.message({
             \\  to = info1.number, text = "second", background = false,
             \\})
             \\assert(err2 == nil, tostring(err2))
@@ -15997,7 +15996,7 @@ test "a lua script call of agent__spawn starts a parent-owned job that wakes the
         options.registry = &registry;
 
         const lua_script =
-            \\local info, err, text = jig.tools.agent__spawn({
+            \\local info, err, text = jig.tools.agent.spawn({
             \\  title = "bg task", prompt = "look",
             \\})
             \\assert(err == nil, tostring(err))
@@ -16052,7 +16051,7 @@ test "background lua nests its tool calls under the lua call and not its child a
         options.cwd = dir.root;
 
         const lua_script =
-            \\local res, err = jig.tools.agent__spawn({ title = "worker", prompt = "read note" })
+            \\local res, err = jig.tools.agent.spawn({ title = "worker", prompt = "read note" })
             \\assert(err == nil, tostring(err))
             \\return res
         ;
@@ -16142,7 +16141,7 @@ test "a root replay during background lua shows the nested agent call and not th
         options.session_dir = dir.tmp.dir;
 
         const lua_script =
-            \\local res, err = jig.tools.agent__spawn({ title = "worker", prompt = "read note" })
+            \\local res, err = jig.tools.agent.spawn({ title = "worker", prompt = "read note" })
             \\assert(err == nil, tostring(err))
             \\return res
         ;
@@ -16245,7 +16244,7 @@ test "a root replay while a detached agent from lua runs shows its nested call a
         options.session_dir = dir.tmp.dir;
 
         const lua_script =
-            \\local res, err = jig.tools.agent__spawn({ title = "worker", prompt = "read note", background = true })
+            \\local res, err = jig.tools.agent.spawn({ title = "worker", prompt = "read note", background = true })
             \\assert(err == nil, tostring(err))
             \\return res
         ;

@@ -3,6 +3,7 @@
 const std = @import("std");
 const Latch = @import("../base/Latch.zig");
 const trace = @import("../base/trace.zig");
+const protocol = @import("../protocol/protocol.zig");
 
 pub const c = @import("lua_c");
 
@@ -10,6 +11,34 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 pub const State = *c.lua_State;
+
+pub fn dottedToolNames(arena: Allocator, names: []const []const u8) Allocator.Error![]const []const u8 {
+    const result = try arena.alloc([]const u8, names.len);
+    for (names, result) |name, *out| out.* = try protocol.dottedToolName(arena, name);
+    return result;
+}
+
+pub fn setTool(state: State, name: []const u8) void {
+    pushString(state, name);
+    c.lua_pushvalue(state, -2);
+    c.lua_rawset(state, -4);
+    if (std.mem.findScalar(u8, name, '.')) |i| {
+        pushString(state, name[0..i]);
+        if (c.lua_rawget(state, -3) == c.LUA_TNIL) {
+            c.lua_settop(state, -2);
+            c.lua_createtable(state, 0, 1);
+            pushString(state, name[0..i]);
+            c.lua_pushvalue(state, -2);
+            c.lua_rawset(state, -5);
+        }
+        if (c.lua_type(state, -1) != c.LUA_TTABLE) raise(state, "tool namespace conflict: {s}", .{name});
+        pushString(state, name[i + 1 ..]);
+        c.lua_pushvalue(state, -3);
+        c.lua_rawset(state, -3);
+        c.lua_settop(state, -2);
+    }
+    c.lua_settop(state, -2);
+}
 
 pub const Error = error{
     /// Error string is left on top of the stack.

@@ -297,7 +297,7 @@ pub fn main(init: std.process.Init) !void {
             source,
         );
         host = lua_host;
-        settings = try lua_host.readSettings(arena, defaults);
+        settings = try lua_host.finishInit(arena, defaults);
     }
     var registry = builder.registry();
     if (host) |lua_host| lua_host.tool_registry = &registry;

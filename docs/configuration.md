@@ -231,7 +231,11 @@ SSL_CERT_FILE="$HOME/certs/gateway.pem" jig
 
 ## MCP servers
 
-Configure Model Context Protocol (MCP) servers in `jig.mcp`. Jig supports HTTP and HTTPS servers (with OAuth 2.1) and local stdio servers. A tool named `search` on server `work` is registered as `work__search`. Lua, hooks and agent definitions use that name. The TUI and the web UI show it as `work/search`. Characters outside `A-Z`, `a-z`, `0-9`, `_`, and `-` become `_`. Names are truncated to 64 characters. Jig parses MCP tool `annotations` (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) and exposes them on `jig.tools[name]`. Consecutive MCP tool calls with `readOnlyHint = true` run concurrently. A tool call from Lua returns the tool's `structuredContent` as its result. The Lua stubs describe that result from the tool's `outputSchema`. MCP tools default to `lua` visibility so they are called through the `lua` tool without adding their full schemas to direct tool calls.
+Configure Model Context Protocol (MCP) servers in `jig.mcp`. Jig supports HTTP and HTTPS servers (with OAuth 2.1) and local stdio servers. Lua scripts call `jig.tools.work.search` for the `search` tool on server `work`. Use `"work.search"` in hooks and Lua agent settings. The TUI and the web UI show it as `work/search`. Characters outside `A-Z`, `a-z`, `0-9`, `_`, and `-` become `_`. Names are truncated to 64 characters. Jig parses MCP tool `annotations` (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) and exposes them on `jig.tools[name]`. Consecutive MCP tool calls with `readOnlyHint = true` run concurrently. A tool call from Lua returns the tool's `structuredContent` as its result. The Lua stubs describe that result from the tool's `outputSchema`. MCP tools default to `lua` visibility so they are called through the `lua` tool without adding their full schemas to direct tool calls.
+
+Each MCP server needs a unique tool namespace. After replacing unsupported characters with underscores, the server name must fit in 61 bytes. It cannot end in an underscore or contain two consecutive underscores. If the name conflicts with a registered tool or namespace, Jig skips that server and reports a notice. Rename its key in `jig.mcp` to resolve the conflict. If two server names normalize to the same namespace, the first in alphabetical order wins.
+
+By default, the `lua` tool lists each MCP namespace and its tool count. Set `collapse = false` on an HTTP or stdio server to include each callable tool's Lua signature. This setting leaves visibility unchanged.
 
 ### HTTP servers and OAuth 2.1
 
@@ -379,7 +383,7 @@ Read the diff and the affected files. List bugs with file names and line numbers
 
 - `name` defaults to the filename without `.md`.
 - `description` states when the model should use the child agent. It is required, either in the file or in `jig.agents`. Jig leaves out an agent without one and reports a notice.
-- `tools` accepts a comma-separated list or YAML list of registered tool names. A list of only `+name` and `-name` entries changes the tools that the agent would otherwise get: `+name` adds a tool and `-name` removes one. For example, `tools: -agent__spawn` selects the parent agent's tools without `agent__spawn`. A list with any plain name replaces them. Its `+name` and `-name` entries then apply in order.
+- `tools` accepts a comma-separated list or YAML list of registered tool names. A list of only `+name` and `-name` entries changes the tools that the agent would otherwise get: `+name` adds a tool and `-name` removes one. For example, `tools: -agent.spawn` selects the parent agent's tools without `agent.spawn`. A list with any plain name replaces them. Its `+name` and `-name` entries then apply in order.
 - `model` and `thinking` set the model and level. If a specified `model` is unavailable, the `agent__spawn` call fails.
 - The Markdown body replaces Jig's base prompt for that child agent.
 
@@ -392,7 +396,7 @@ The `agent__spawn` tool puts a short text before each task. The text states that
 `jig.agents` sets agents by name in `init.lua`. `jig.agents.default` starts as an empty table, so Lua can set fields on it directly or assign a new table. It accepts the same fields as a Markdown file, with `tools` as a list and `prompt` in place of the body. A field in `jig.agents` overrides that field in the agent's file or in the built-in agent. A `tools` list of only `+name` and `-name` entries changes the file's list instead. A name with no file adds an agent, which needs a `description`.
 
 ```lua
-jig.agents.default = { tools = { "read", "bash", "agent__spawn", "agent__message", "agent__interrupt" } }
+jig.agents.default = { tools = { "read", "bash", "agent.spawn", "agent.message", "agent.interrupt" } }
 jig.agents.reviewer = {
   description = "Review a change for bugs.",
   tools = { "read", "bash" },

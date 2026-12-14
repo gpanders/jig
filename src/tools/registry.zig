@@ -13,6 +13,9 @@ const Latch = @import("../base/Latch.zig");
 /// Dynamic tool provider (e.g. MCP servers). Returned tools must live as long
 /// as the registry.
 pub const Dynamic = struct {
+    pub const Match = enum { exact, namespace };
+
+    lookup: ?*const fn (*anyopaque, []const u8, Match) ?*const Tool = null,
     ctx: *anyopaque,
     list: *const fn (ctx: *anyopaque, arena: Allocator) Allocator.Error![]const *const Tool,
     /// Waits for pending dynamic tools until ready, `timeout` expires, or `abort` is set.
@@ -222,13 +225,29 @@ pub const Registry = struct {
 
     pub fn find(self: *const Registry, name: []const u8) ?*const Tool {
         if (self.tools.get(name)) |tool| return tool;
+        return self.findDynamic(name, .exact);
+    }
+
+    pub fn hasNamespace(self: *const Registry, name: []const u8) bool {
+        if (self.tools.contains(name)) return false;
+        for (self.tools.keys()) |key| if (memberOf(key, name)) return true;
+        return self.findDynamic(name, .namespace) != null;
+    }
+
+    fn memberOf(key: []const u8, name: []const u8) bool {
+        return std.mem.startsWith(u8, key, name) and std.mem.startsWith(u8, key[name.len..], "__");
+    }
+
+    fn findDynamic(self: *const Registry, name: []const u8, match: Dynamic.Match) ?*const Tool {
         const more = self.dynamic orelse return null;
+        if (more.lookup) |lookup| return lookup(more.ctx, name, match);
         var buffer: [16 * 1024]u8 = undefined;
         var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
         const listed = more.list(more.ctx, fixed.allocator()) catch return null;
-        for (listed) |tool| {
-            if (std.mem.eql(u8, tool.name, name)) return tool;
-        }
+        for (listed) |tool| switch (match) {
+            .exact => if (std.mem.eql(u8, tool.name, name)) return tool,
+            .namespace => if (memberOf(tool.name, name)) return tool,
+        };
         return null;
     }
 

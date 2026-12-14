@@ -100,7 +100,7 @@ pub const definition = .{
         "Combine tool calls in Lua. Run independent calls with jig.parallel. Return only the results you need.",
         "For long workflows use background=true and timeout=0.",
         "Use jig.time.sleep(seconds) for interruptible waits without spending tool calls.",
-        "Save checkpoints and helper source in jig.store. Reload with load(jig.store.get(key), \"=helper\", \"t\")().",
+        "Save checkpoints and helper source in jig.store. Reload with load(jig.store.get(key), \"=\" .. key, \"t\")().",
         "Use jig.models.text for stateless classification, summarization or extraction.",
     },
     .visibility = .direct,
@@ -144,8 +144,7 @@ pub fn renderResult(arena: Allocator, text: []const u8, _: Data) Allocator.Error
     };
 }
 
-/// Builds the `lua` tool description with LuaLS signatures for `.both`
-/// tools and a namespace summary for `.lua`-only tools.
+/// Lists Lua signatures and summaries for collapsed namespaces.
 pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     const mem_text = try tools.sizeText(arena, limits.memory);
@@ -220,56 +219,41 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
         .{ mem_text, limits.calls, limits.model_calls, store_text, out_text, limits.output_lines },
     );
 
-    const UnlistedEntry = struct {
-        name: []const u8,
-        /// Non-zero for a `<namespace>__<tool>` group; 0 for a standalone tool.
-        count: usize,
-    };
-    var namespaces: std.array_hash_map.String(usize) = .empty;
-    var unlisted: std.ArrayList(UnlistedEntry) = .empty;
+    var namespaces: std.array_hash_map.String(u32) = .empty;
     var result_types = try collectResultTypes(arena, offered);
 
     for (offered.keys(), offered.values()) |name, def| {
         if (!def.visibility.inLua()) continue;
-        if (def.visibility.inDirect()) {
-            try appendToolSignature(arena, name, def, &out, &result_types);
+        if (!def.collapse) {
+            try appendToolSignature(arena, try protocol.dottedToolName(arena, name), def, &out, &result_types);
             continue;
         }
-        if (std.mem.find(u8, name, "__")) |sep| {
-            if (sep > 0) {
-                const ns = name[0..sep];
-                const gop = try namespaces.getOrPut(arena, ns);
-                if (gop.found_existing) {
-                    unlisted.items[gop.value_ptr.*].count += 1;
-                } else {
-                    gop.value_ptr.* = unlisted.items.len;
-                    try unlisted.append(arena, .{ .name = ns, .count = 1 });
-                }
-                continue;
-            }
-        }
-        try unlisted.append(arena, .{ .name = name, .count = 0 });
+        const sep = std.mem.find(u8, name, "__") orelse continue;
+        const entry = try namespaces.getOrPut(arena, name[0..sep]);
+        if (!entry.found_existing) entry.value_ptr.* = 0;
+        entry.value_ptr.* += 1;
     }
     try out.appendSlice(arena, "```");
 
-    if (unlisted.items.len > 0) {
-        std.sort.heap(UnlistedEntry, unlisted.items, {}, struct {
-            fn lessThan(_: void, a: UnlistedEntry, b: UnlistedEntry) bool {
-                return std.mem.order(u8, a.name, b.name) == .lt;
+    if (namespaces.count() > 0) {
+        const Order = struct {
+            names: []const []const u8,
+
+            const Self = @This();
+
+            pub fn lessThan(self: Self, a: usize, b: usize) bool {
+                return std.mem.lessThan(u8, self.names[a], self.names[b]);
             }
-        }.lessThan);
+        };
+        namespaces.sortUnstable(Order{ .names = namespaces.keys() });
         try out.appendSlice(
             arena,
             "\n\nAdditional tools available via `jig.tools` (use `jig.catalog.search` or `jig.catalog.list` " ++
                 "before calling):\n",
         );
-        for (unlisted.items) |entry| {
-            if (entry.count > 0) {
-                const noun = if (entry.count == 1) "tool" else "tools";
-                try out.print(arena, "- {s} ({d} {s})\n", .{ entry.name, entry.count, noun });
-            } else {
-                try out.print(arena, "- {s}\n", .{entry.name});
-            }
+        for (namespaces.keys(), namespaces.values()) |name, count| {
+            const noun = if (count == 1) "tool" else "tools";
+            try out.print(arena, "- {s} ({d} {s})\n", .{ name, count, noun });
         }
     }
     return out.items;
@@ -290,7 +274,7 @@ const ResultTypes = struct {
 fn collectResultTypes(arena: Allocator, offered: tools.Set) Allocator.Error!ResultTypes {
     var result_types: ResultTypes = .{};
     for (offered.values()) |def| {
-        if (!def.visibility.inLua() or !def.visibility.inDirect() or def.result_json.len == 0) continue;
+        if (!def.visibility.inLua() or def.collapse or def.result_json.len == 0) continue;
         const full = try formatResultType(arena, def.result_json);
         if (full.len < 64) continue;
         const entry = try result_types.counts.getOrPut(arena, full);
@@ -344,13 +328,22 @@ fn appendToolSignature(
     } else {
         try out.appendSlice(arena, "---@return any result, string? err, string? text\n");
     }
-    if (isLuaIdentifier(name)) {
-        try out.print(arena, "function jig.tools.{s}(args) end\n", .{name});
-    } else {
-        try out.appendSlice(arena, "jig.tools[");
-        try writeQuoted(arena, name, out);
-        try out.appendSlice(arena, "] = function(args) end\n");
+    var parts = std.mem.splitScalar(u8, name, '.');
+    while (parts.next()) |part| {
+        if (!isLuaIdentifier(part)) break;
+    } else return out.print(arena, "function jig.tools.{s}(args) end\n", .{name});
+    try out.appendSlice(arena, "jig.tools");
+    parts.reset();
+    while (parts.next()) |part| {
+        if (isLuaIdentifier(part)) {
+            try out.print(arena, ".{s}", .{part});
+        } else {
+            try out.append(arena, '[');
+            try writeQuoted(arena, part, out);
+            try out.append(arena, ']');
+        }
     }
+    try out.appendSlice(arena, " = function(args) end\n");
 }
 
 /// Returns the type expression for tool `name`'s result, emitting a shared
@@ -950,7 +943,8 @@ const Runner = struct {
     streamed: bool = false,
     last_byte_newline: bool = true,
     nested: std.ArrayList(tools.NestedCall) = .empty,
-    offered_tools: []const *const tools.Tool = &.{},
+    offered_tools: []const Offered = &.{},
+    script: []const u8,
     call_seq: u32 = 0,
     calls_made: u32 = 0,
     model_calls_made: u32 = 0,
@@ -1077,11 +1071,10 @@ const Runner = struct {
 
         lua.c.lua_createtable(state, 0, @intCast(self.offered_tools.len));
         for (self.offered_tools) |tool| {
-            lua.pushString(state, tool.name);
             lua.c.lua_pushlightuserdata(state, self);
-            lua.pushString(state, tool.name);
+            lua.pushString(state, tool.target.name);
             lua.c.lua_pushcclosure(state, luaToolCall, 2);
-            lua.c.lua_rawset(state, -3);
+            lua.setTool(state, tool.name);
         }
         lua.c.lua_setfield(state, -2, "tools");
 
@@ -1577,7 +1570,10 @@ const Runner = struct {
                 .description = def.description,
                 .model = def.model,
                 .thinking = def.thinking,
-                .tools = def.tools,
+                .tools = if (def.tools) |names|
+                    lua.dottedToolNames(self.scratch.allocator(), names) catch lua.outOfMemory(state)
+                else
+                    null,
             });
             lua.c.lua_rawseti(state, -2, @intCast(idx));
         }
@@ -1602,7 +1598,7 @@ const Runner = struct {
         const listed = listed_res catch return lua.outOfMemory(state);
         lua.createArray(state, listed.len);
         for (listed, 1..) |summary, idx| {
-            library.pushJobInfo(state, summary, null);
+            library.pushJobInfo(state, self.scratch.allocator(), summary, null);
             lua.c.lua_rawseti(state, -2, @intCast(idx));
         }
         return 1;
@@ -2113,9 +2109,9 @@ const Runner = struct {
         }
     };
 
-    fn findOffered(self: *const Runner, name: []const u8) ?*const tools.Tool {
-        const index = std.sort.binarySearch(*const tools.Tool, self.offered_tools, name, struct {
-            fn cmp(key: []const u8, tool: *const tools.Tool) std.math.Order {
+    fn findOffered(self: *const Runner, name: []const u8) ?Offered {
+        const index = std.sort.binarySearch(Offered, self.offered_tools, name, struct {
+            fn cmp(key: []const u8, tool: Offered) std.math.Order {
                 return std.mem.order(u8, key, tool.name);
             }
         }.cmp) orelse return null;
@@ -2142,14 +2138,14 @@ const Runner = struct {
         for (self.offered_tools) |tool| {
             if (prefix.len > 0 and !std.mem.startsWith(u8, tool.name, prefix)) continue;
             out_idx += 1;
-            const params_json = tool.luaParameters(scratch_alloc) catch return lua.outOfMemory(state);
+            const params_json = tool.target.luaParameters(scratch_alloc) catch return lua.outOfMemory(state);
             const param_info = rootParamType(scratch_alloc, params_json) catch ParamInfo{
                 .type_text = "table",
                 .optional = true,
             };
             lua.push(state, .{
                 .name = tool.name,
-                .description = summaryParagraph(tool.description, &summary_buf) orelse "",
+                .description = summaryParagraph(tool.target.description, &summary_buf) orelse "",
                 .signature = param_info.type_text,
             });
             lua.c.lua_rawseti(state, -2, out_idx);
@@ -2173,7 +2169,7 @@ const Runner = struct {
         _ = self.scratch.reset(.retain_capacity);
         const scratch_alloc = self.scratch.allocator();
 
-        const def = tool.definition(scratch_alloc) catch return lua.outOfMemory(state);
+        const def = tool.target.definition(scratch_alloc) catch return lua.outOfMemory(state);
         const params_json = luaParametersJson(def);
         var sig_buf: std.ArrayList(u8) = .empty;
         appendToolSignature(scratch_alloc, tool.name, def, &sig_buf, null) catch return lua.outOfMemory(state);
@@ -2196,11 +2192,11 @@ const Runner = struct {
 
         lua.push(state, .{
             .name = tool.name,
-            .description = tool.description,
+            .description = tool.target.description,
             .signature = sig,
             .parameters = params,
             .result = result_schema,
-            .read_only = tool.isReadOnly(),
+            .read_only = tool.target.isReadOnly(),
         });
         return 1;
     }
@@ -2249,7 +2245,7 @@ const Runner = struct {
         lua.markArray(state, -1);
         if (tokens.len == 0) return 1;
 
-        const Hit = struct { tool: *const tools.Tool, score: u32 };
+        const Hit = struct { tool: Offered, score: u32 };
         var hits: [max_search_limit]Hit = undefined;
         var hit_len: usize = 0;
         for (self.offered_tools) |tool| {
@@ -2274,14 +2270,14 @@ const Runner = struct {
         const scratch_alloc = self.scratch.allocator();
         var summary_buf: [max_doc_summary_bytes + 3]u8 = undefined;
         for (hits[0..hit_len], 1..) |hit, idx| {
-            const params_json = hit.tool.luaParameters(scratch_alloc) catch return lua.outOfMemory(state);
+            const params_json = hit.tool.target.luaParameters(scratch_alloc) catch return lua.outOfMemory(state);
             const param_info = rootParamType(scratch_alloc, params_json) catch ParamInfo{
                 .type_text = "table",
                 .optional = true,
             };
             lua.push(state, .{
                 .name = hit.tool.name,
-                .description = summaryParagraph(hit.tool.description, &summary_buf) orelse "",
+                .description = summaryParagraph(hit.tool.target.description, &summary_buf) orelse "",
                 .signature = param_info.type_text,
             });
             lua.c.lua_rawseti(state, -2, @intCast(idx));
@@ -2634,14 +2630,14 @@ fn tokenNameScore(name: []const u8, token: []const u8) u32 {
     return best;
 }
 
-fn scoreTool(tool: *const tools.Tool, trimmed_query: []const u8, tokens: []const []const u8) u32 {
+fn scoreTool(tool: Offered, trimmed_query: []const u8, tokens: []const []const u8) u32 {
     var score: u32 = 0;
     if (std.ascii.findIgnoreCase(tool.name, trimmed_query) != null) score += 100;
-    if (std.ascii.findIgnoreCase(tool.description, trimmed_query) != null) score += 40;
+    if (std.ascii.findIgnoreCase(tool.target.description, trimmed_query) != null) score += 40;
     var all_matched = true;
     for (tokens) |token| {
         const name_pts = tokenNameScore(tool.name, token);
-        const desc_pts: u32 = if (std.ascii.findIgnoreCase(tool.description, token) != null) 8 else 0;
+        const desc_pts: u32 = if (std.ascii.findIgnoreCase(tool.target.description, token) != null) 8 else 0;
         if (name_pts == 0 and desc_pts == 0) {
             all_matched = false;
         } else {
@@ -2652,23 +2648,28 @@ fn scoreTool(tool: *const tools.Tool, trimmed_query: []const u8, tokens: []const
     return score;
 }
 
+const Offered = struct {
+    name: []const u8,
+    target: *const tools.Tool,
+};
+
 fn collectOfferedTools(
     arena: Allocator,
     scratch_gpa: Allocator,
     ctx: tools.Context,
-) Allocator.Error![]const *const tools.Tool {
+) Allocator.Error![]const Offered {
     const available = (if (ctx.runtime) |rt| rt.tools else null) orelse return &.{};
     var scratch: std.heap.ArenaAllocator = .init(scratch_gpa);
     defer scratch.deinit();
     const defs = try available.registry.definitions(scratch.allocator());
-    var list: std.ArrayList(*const tools.Tool) = .empty;
+    var list: std.ArrayList(Offered) = .empty;
     for (defs.keys()) |name| {
         const tool = available.find(name) orelse continue;
         if (!tool.visibility.inLua()) continue;
-        try list.append(arena, tool);
+        try list.append(arena, .{ .name = try protocol.dottedToolName(arena, name), .target = tool });
     }
-    std.sort.heap(*const tools.Tool, list.items, {}, struct {
-        fn lessThan(_: void, a: *const tools.Tool, b: *const tools.Tool) bool {
+    std.sort.heap(Offered, list.items, {}, struct {
+        fn lessThan(_: void, a: Offered, b: Offered) bool {
             return std.mem.order(u8, a.name, b.name) == .lt;
         }
     }.lessThan);
@@ -2812,6 +2813,7 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
         .scratch = .init(backing_gpa),
         .vm = vm,
         .limits = limits,
+        .script = args.script.value,
         .offered_tools = try collectOfferedTools(arena, backing_gpa, run_ctx),
     };
     defer runner.scratch.deinit();
@@ -2832,8 +2834,7 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
     };
     defer vm.release(thread);
 
-    const script = args.script.value;
-    if (lua.c.luaL_loadbufferx(thread.state, script.ptr, script.len, "=script", "t") != lua.c.LUA_OK) {
+    if (lua.c.luaL_loadbufferx(thread.state, runner.script.ptr, runner.script.len, "=script", "t") != lua.c.LUA_OK) {
         const msg = try arena.dupe(u8, lua.string(thread.state, -1) orelse "syntax error");
         return .{ .text = msg, .is_error = true };
     }
@@ -3096,25 +3097,50 @@ fn isValidationError(text: []const u8) bool {
         std.mem.find(u8, text, "MCP error -32602") != null;
 }
 
+fn missingToolName(script: []const u8, message: []const u8, field: []const u8) []const u8 {
+    if (!std.mem.startsWith(u8, message, "script:")) return field;
+    const location = message["script:".len..];
+    const end = std.mem.findScalar(u8, location, ':') orelse return field;
+    const number = std.fmt.parseInt(u32, location[0..end], 10) catch return field;
+    var lines = std.mem.splitScalar(u8, script, '\n');
+    for (1..@max(1, number)) |_| _ = lines.next() orelse return field;
+    const line = lines.next() orelse return field;
+    var calls = std.mem.splitSequence(u8, line, "jig.tools.");
+    _ = calls.first();
+    var candidate: ?[]const u8 = null;
+    while (calls.next()) |call| {
+        const dot = std.mem.findScalar(u8, call, '.') orelse continue;
+        if (!isLuaIdentifier(call[0..dot])) continue;
+        const member = call[dot + 1 ..];
+        if (!std.mem.startsWith(u8, member, field)) continue;
+        const suffix = std.mem.trimStart(u8, member[field.len..], " \t");
+        if (suffix.len == 0 or (suffix[0] != '(' and suffix[0] != '{')) continue;
+        if (candidate != null) return field;
+        candidate = call[0 .. dot + 1 + field.len];
+    }
+    return candidate orelse field;
+}
+
 fn suggestUnknownTool(
     arena: Allocator,
-    offered: []const *const tools.Tool,
+    offered: []const Offered,
+    script: []const u8,
     message: []const u8,
 ) Allocator.Error![]const u8 {
     const marker = "attempt to call a nil value (field '";
     const start_idx = std.mem.find(u8, message, marker) orelse return message;
     const rest = message[start_idx + marker.len ..];
     const end_idx = std.mem.findScalar(u8, rest, '\'') orelse return message;
-    const missing = rest[0..end_idx];
+    const missing = missingToolName(script, message, rest[0..end_idx]);
     if (missing.len == 0 or offered.len == 0) return message;
 
-    const ns_prefix: []const u8 = if (std.mem.find(u8, missing, "__")) |sep| missing[0 .. sep + 2] else "";
+    const ns_prefix: []const u8 = if (std.mem.findScalar(u8, missing, '.')) |sep| missing[0 .. sep + 1] else "";
     var token_buf: [max_search_tokens][]const u8 = undefined;
     const tokens = tokenizeQuery(missing, &token_buf);
     if (tokens.len == 0) return message;
 
     const max_suggestions = 5;
-    const Hit = struct { tool: *const tools.Tool, score: u32 };
+    const Hit = struct { tool: Offered, score: u32 };
     var hits: [max_suggestions]Hit = undefined;
     var hit_len: usize = 0;
     for (offered) |tool| {
@@ -3172,7 +3198,7 @@ fn yieldScriptForRestart(runner: *Runner) Allocator.Error!Output {
 }
 
 fn failScript(vm: *lua.Vm, runner: *Runner, thread: lua.State, message: []const u8) Allocator.Error!Output {
-    const detailed = try suggestUnknownTool(runner.arena, runner.offered_tools, message);
+    const detailed = try suggestUnknownTool(runner.arena, runner.offered_tools, runner.script, message);
     if (runner.ctx.call.background and runner.ctx.call.output != null) {
         const err_only = try formatError(vm, runner.arena, "", detailed, thread);
         if (runner.streamed and !runner.last_byte_newline) runner.emitStream("\n");
@@ -4304,31 +4330,28 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
         ) != null,
     );
     try testing.expect(std.mem.find(u8, desc, "---Search items.") == null);
-    // Lua-only tools are listed by name/count only (never inlined or described).
-    try testing.expect(std.mem.find(u8, desc, "function jig.tools.cm_only") == null);
-    try testing.expect(std.mem.find(u8, desc, "jig.tools.docs__search") == null);
-    try testing.expect(std.mem.find(u8, desc, "jig.tools.tickets__get") == null);
-    try testing.expect(std.mem.find(u8, desc, "- cm_only\n") != null);
-    try testing.expect(std.mem.find(u8, desc, "Lua only.") == null);
-    try testing.expect(std.mem.find(u8, desc, "- docs (2 tools)\n") != null);
+    try testing.expect(std.mem.find(u8, desc, "function jig.tools.cm_only") != null);
+    try testing.expect(std.mem.find(u8, desc, "function jig.tools.docs.search") != null);
+    try testing.expect(std.mem.find(u8, desc, "function jig.tools.tickets.get") != null);
     try testing.expect(std.mem.find(u8, desc, "Product documentation") == null);
-    try testing.expect(std.mem.find(u8, desc, "- tickets (1 tool)\n") != null);
     try testing.expect(std.mem.find(u8, desc, "```ts") == null);
     try testing.expect(std.mem.find(u8, desc, "jig.tools.later") == null);
     try testing.expect(std.mem.find(u8, desc, "jig.tools.lua") == null);
 
     var many: tools.Set = .empty;
-    for (0..60) |i| {
+    for (0..300) |i| {
         const tool_name = try arena.print("portal__tool_{d}", .{i});
         try many.put(arena, tool_name, .{
+            .collapse = true,
             .description = "Long description that should not appear inline.",
             .parameters_json = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\"}}}",
             .visibility = .lua,
         });
     }
+    try many.put(arena, "alpha__one", many.values()[0]);
     const many_desc = try describe(arena, many, .{});
-    try testing.expect(std.mem.find(u8, many_desc, "- portal (60 tools)") != null);
-    try testing.expect(std.mem.find(u8, many_desc, "portal__tool_0") == null);
+    try testing.expect(std.mem.find(u8, many_desc, "- alpha (1 tool)\n- portal (300 tools)") != null);
+    try testing.expect(std.mem.find(u8, many_desc, "portal.tool_0") == null);
     try testing.expect(many_desc.len < 3800);
 }
 
@@ -4345,10 +4368,10 @@ test "lua tool description lists lua-eligible built-in tools and stays compact" 
         "jig.tools.write",
         "jig.tools.edit",
         "jig.tools.bash",
-        "jig.tools.job__status",
-        "jig.tools.job__output",
-        "jig.tools.job__wait",
-        "jig.tools.job__stop",
+        "jig.tools.job.status",
+        "jig.tools.job.output",
+        "jig.tools.job.wait",
+        "jig.tools.job.stop",
         "jig.tools.display",
     }) |name| {
         try testing.expect(std.mem.find(u8, desc, name) != null);
@@ -4367,7 +4390,7 @@ test "lua tool description lists lua-eligible built-in tools and stays compact" 
     try testing.expect(std.mem.find(
         u8,
         desc,
-        "---@return jig.result.bash? result, string? err, string? text\nfunction jig.tools.job__wait(args) end",
+        "---@return jig.result.bash? result, string? err, string? text\nfunction jig.tools.job.wait(args) end",
     ) != null);
     try testing.expect(std.mem.find(u8, desc, "---@alias jig.result.read ") == null);
 
@@ -4469,8 +4492,8 @@ test "catalog discovers, describes, lists, and filters lua-only tools" {
         \\  if i > 1 then assert(all[i - 1].name < item.name) end
         \\  seen[item.name] = item.description
         \\end
-        \\assert(seen["tracker__get_ticket"] == "Fetch one issue ticket by ID.")
-        \\assert(seen["docs__search"] == "Search handbook pages by keyword.")
+        \\assert(seen["tracker.get_ticket"] == "Fetch one issue ticket by ID.")
+        \\assert(seen["docs.search"] == "Search handbook pages by keyword.")
         \\assert(seen["read"] ~= nil)
         \\assert(seen["cd"] == nil)
         \\assert(seen["lua"] == nil)
@@ -4480,35 +4503,35 @@ test "catalog discovers, describes, lists, and filters lua-only tools" {
         \\-- jig.catalog.list(prefix) filters by prefix.
         \\local tracker_only = jig.catalog.list("tracker")
         \\assert(#tracker_only == 2)
-        \\assert(tracker_only[1].name == "tracker__get_ticket")
-        \\assert(tracker_only[2].name == "tracker__update_ticket")
-        \\local exact_prefix = jig.catalog.list("docs__")
-        \\assert(#exact_prefix == 1 and exact_prefix[1].name == "docs__search")
+        \\assert(tracker_only[1].name == "tracker.get_ticket")
+        \\assert(tracker_only[2].name == "tracker.update_ticket")
+        \\local exact_prefix = jig.catalog.list("docs.")
+        \\assert(#exact_prefix == 1 and exact_prefix[1].name == "docs.search")
         \\
         \\-- jig.catalog.search ranks matching tools and supports prefix and limit.
         \\local hits = jig.catalog.search("get ticket")
         \\assert(#hits >= 2)
-        \\assert(hits[1].name == "tracker__get_ticket")
+        \\assert(hits[1].name == "tracker.get_ticket")
         \\assert(hits[1].description == "Fetch one issue ticket by ID.")
         \\assert(hits[1].signature:find("id: string") ~= nil)
-        \\local limited = jig.catalog.search("ticket", { limit = 1, prefix = "tracker__" })
-        \\assert(#limited == 1 and limited[1].name == "tracker__get_ticket")
+        \\local limited = jig.catalog.search("ticket", { limit = 1, prefix = "tracker." })
+        \\assert(#limited == 1 and limited[1].name == "tracker.get_ticket")
         \\assert(#jig.catalog.search("   ") == 0)
         \\assert(#jig.catalog.search("deferred") == 0)
         \\assert(#jig.catalog.search("blocked") == 0)
         \\
         \\-- jig.catalog.describe returns full metadata, LuaLS signature, and decoded JSON Schema.
-        \\local info = jig.catalog.describe("tracker__get_ticket")
+        \\local info = jig.catalog.describe("tracker.get_ticket")
         \\assert(info ~= nil)
-        \\assert(info.name == "tracker__get_ticket")
+        \\assert(info.name == "tracker.get_ticket")
         \\assert(info.description == "Fetch one issue ticket by ID.\n\nReturns full metadata.")
         \\assert(info.read_only == true)
-        \\assert(info.signature:find("function jig.tools.tracker__get_ticket") ~= nil)
+        \\assert(info.signature:find("function jig.tools.tracker.get_ticket") ~= nil)
         \\assert(info.parameters.properties.id.type == "string")
         \\assert(info.parameters.required[1] == "id")
         \\assert(info.result.properties.title.type == "string")
         \\assert(info.result.required[1] == "id")
-        \\local update_info = jig.catalog.describe("tracker__update_ticket")
+        \\local update_info = jig.catalog.describe("tracker.update_ticket")
         \\assert(update_info.read_only == false)
         \\assert(update_info.result == nil)
         \\assert(jig.catalog.describe("cd") == nil)
@@ -4523,11 +4546,11 @@ test "catalog discovers, describes, lists, and filters lua-only tools" {
         \\assert(not pcall(jig.catalog.list, 42))
         \\
         \\-- jig.catalog.list includes compact parameter signatures alongside name and description.
-        \\local listed = jig.catalog.list("tracker__")
+        \\local listed = jig.catalog.list("tracker.")
         \\assert(#listed == 2)
-        \\assert(listed[1].name == "tracker__get_ticket" and listed[1].signature:find("id: string") ~= nil)
+        \\assert(listed[1].name == "tracker.get_ticket" and listed[1].signature:find("id: string") ~= nil)
         \\assert(listed[1].signature:find("background%?: boolean") ~= nil)
-        \\assert(listed[2].name == "tracker__update_ticket")
+        \\assert(listed[2].name == "tracker.update_ticket")
         \\assert(listed[2].signature == "{ id: string, background?: boolean }")
         \\assert(hits[1].signature:find("background%?: boolean") ~= nil)
         \\local bash_listed = jig.catalog.list("bash")
@@ -4537,7 +4560,9 @@ test "catalog discovers, describes, lists, and filters lua-only tools" {
         \\assert(bash_hits[1].signature:find("background%?: boolean") ~= nil)
         \\
         \\-- Discovered tool can be called directly in the same script.
-        \\local text, err = jig.tools[hits[1].name]({ id = "T-42" })
+        \\assert(jig.tools.tracker__get_ticket == nil)
+        \\assert(jig.tools.tracker.get_ticket == jig.tools[hits[1].name])
+        \\local text, err = jig.tools.tracker.get_ticket({ id = "T-42" })
         \\assert(err == nil)
         \\return text
     ;
@@ -4548,13 +4573,13 @@ test "catalog discovers, describes, lists, and filters lua-only tools" {
 
     const bad_call = try std.json.Stringify.valueAlloc(
         arena,
-        .{ .script = "assert(jig.tools.tracker__get_issue == nil)\njig.tools.tracker__get_issue({ id = 'T-1' })" },
+        .{ .script = "assert(jig.tools.tracker.get_issue == nil)\njig.tools.tracker.get_issue({ id = 'T-1' })" },
         .{},
     );
     const bad_res = registry.call(ctx, arena, "lua", bad_call);
     try testing.expect(bad_res.is_error);
-    try testing.expect(std.mem.find(u8, bad_res.text, "hint: unknown tool 'tracker__get_issue'; similar:") != null);
-    try testing.expect(std.mem.find(u8, bad_res.text, "tracker__get_ticket") != null);
+    try testing.expect(std.mem.find(u8, bad_res.text, "hint: unknown tool 'tracker.get_issue'; similar:") != null);
+    try testing.expect(std.mem.find(u8, bad_res.text, "tracker.get_ticket") != null);
 }
 
 test "nested tool validation errors include expected parameter signature" {
@@ -4584,7 +4609,7 @@ test "nested tool validation errors include expected parameter signature" {
     ctx.runtime = .{ .tools = .{ .registry = &registry } };
 
     const script =
-        \\local text, err = jig.tools.notes__get_record({ id = "R-1" })
+        \\local text, err = jig.tools.notes.get_record({ id = "R-1" })
         \\assert(text == nil and err ~= nil)
         \\assert(err:find("Input validation error", 1, true) ~= nil)
         \\assert(err:find("expected args:", 1, true) ~= nil)
@@ -4744,7 +4769,7 @@ test "a lua script call of a tool whose background defaults to true runs as a jo
         \\local started, err = jig.tools.always_bg({ msg = "later" })
         \\assert(err == nil, tostring(err))
         \\assert(started.job == 1, "expected job id")
-        \\local _, werr, waited = jig.tools.job__wait({ id = started.job })
+        \\local _, werr, waited = jig.tools.job.wait({ id = started.job })
         \\assert(werr == nil, tostring(werr))
         \\return waited
         ,

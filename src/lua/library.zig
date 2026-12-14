@@ -1501,13 +1501,18 @@ pub fn pushUsage(state: State, status: ui_status.Status) void {
 }
 
 /// Pushes a background job summary table onto the Lua stack.
-pub fn pushJobInfo(state: State, summary: tools.Jobs.Summary, output: ?[]const u8) void {
+pub fn pushJobInfo(
+    state: State,
+    arena: std.mem.Allocator,
+    summary: tools.Jobs.Summary,
+    output: ?[]const u8,
+) void {
     const status_name: []const u8 = if (summary.status) |ended| @tagName(ended) else "running";
     const code: ?u32 = if (summary.status) |ended| (if (ended == .exited) ended.exited else null) else null;
     const signal: ?u32 = if (summary.status) |ended| (if (ended == .signal) ended.signal else null) else null;
     lua.push(state, .{
         .id = summary.id,
-        .tool = summary.tool,
+        .tool = protocol.dottedToolName(arena, summary.tool) catch outOfMemory(state),
         .label = summary.label,
         .progress = summary.progress,
         .running = summary.status == null,
@@ -1627,6 +1632,7 @@ pub fn filterHistory(
     branch: []const Journal.Snapshot,
     opts: HistoryOptions,
 ) std.mem.Allocator.Error![]const KeptHistoryEntry {
+    const filter = if (opts.tool) |name| try protocol.internalToolName(arena, name) else null;
     var call_names: std.StringHashMapUnmanaged([]const u8) = .empty;
     var kept: std.ArrayList(KeptHistoryEntry) = .empty;
     for (branch, 0..) |entry, branch_index| {
@@ -1637,7 +1643,7 @@ pub fn filterHistory(
         }
         const tag = std.meta.activeTag(entry.body);
         if (!opts.kinds.contains(tag)) continue;
-        if (opts.tool) |wanted| {
+        if (filter) |wanted| {
             const matched = switch (entry.body) {
                 .assistant => |reply| blk: {
                     for (reply.calls) |call| if (std.mem.eql(u8, call.name, wanted)) break :blk true;
@@ -1747,7 +1753,7 @@ pub fn pushHistoryEntry(state: State, arena: std.mem.Allocator, entry: Journal.S
             c.lua_setfield(state, -2, "text");
         },
         .event => |ev| {
-            lua.pushString(state, ev.source);
+            lua.pushString(state, protocol.dottedToolName(arena, ev.source) catch outOfMemory(state));
             c.lua_setfield(state, -2, "source");
             lua.pushString(state, ev.text);
             c.lua_setfield(state, -2, "text");
@@ -1764,7 +1770,7 @@ pub fn pushHistoryEntry(state: State, arena: std.mem.Allocator, entry: Journal.S
                 c.lua_createtable(state, 0, 3);
                 lua.pushString(state, call.id);
                 c.lua_setfield(state, -2, "id");
-                lua.pushString(state, call.name);
+                lua.pushString(state, protocol.dottedToolName(arena, call.name) catch outOfMemory(state));
                 c.lua_setfield(state, -2, "name");
                 if (std.json.parseFromSliceLeaky(std.json.Value, arena, call.args_json, .{})) |args| {
                     lua.pushJson(state, args);

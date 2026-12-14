@@ -42,6 +42,7 @@ pub const ToolDefinition = struct {
     background: bool = false,
     /// Optional summary of the tool's namespace (the prefix before `__`).
     namespace_description: ?[]const u8 = null,
+    collapse: bool = false,
 };
 
 pub const ToolSet = std.array_hash_map.String(ToolDefinition);

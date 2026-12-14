@@ -46,7 +46,6 @@ pub const types = @embedFile("jig.lua");
 
 /// The functions of the `jig` table.
 pub const functions = .{
-    .{ "tool", tool },
     .{ "action", registerAction },
     .{ "converter", registerConverter },
     .{ "on", on },
@@ -736,6 +735,35 @@ pub const Host = struct {
         return try get(self.core.ctx, arena, agent) orelse .{};
     }
 
+    pub fn finishInit(self: *Host, arena: Allocator, defaults: Settings) Allocator.Error!Settings {
+        const builder = self.builder orelse unreachable;
+        const registered_tools = builder.registry();
+        self.freezeRegistration();
+        var settings = try self.readSettings(arena, defaults);
+        if (settings.mcp.len == 0) return settings;
+
+        var names: std.StringHashMapUnmanaged(void) = .empty;
+        var accepted: std.ArrayList(mcp.Server) = .empty;
+        for (settings.mcp) |server| {
+            const name = try mcp.namespace(arena, server.name);
+            const problem: []const u8 = if (name.len == 0 or name.len > 61 or name[name.len - 1] == '_' or
+                std.mem.find(u8, name, "__") != null)
+                "invalid tool namespace"
+            else if (registered_tools.find(name) != null or registered_tools.hasNamespace(name) or
+                (try names.getOrPut(arena, name)).found_existing)
+                "tool or namespace already registered"
+            else {
+                try accepted.append(arena, server);
+                continue;
+            };
+            try self.note(.err, "Skipping MCP server '{s}': {s} '{s}'. Please rename it in jig.mcp.", .{
+                server.name, problem, name,
+            });
+        }
+        settings.mcp = accepted.items;
+        return settings;
+    }
+
     /// Ends Lua tool and hook registration. Call before the core uses the registry.
     pub fn freezeRegistration(self: *Host) void {
         self.builder = null;
@@ -835,6 +863,12 @@ pub const Host = struct {
         const state = vm.state;
         c.lua_createtable(state, 0, functions.len + 1);
         registerFunctions(state, self, functions);
+        c.lua_createtable(state, 0, 1);
+        registerFunctions(state, self, .{.{ "namespace", toolNamespace }});
+        c.lua_createtable(state, 0, 1);
+        registerFunctions(state, self, .{.{ "__call", tool }});
+        _ = c.lua_setmetatable(state, -2);
+        c.lua_setfield(state, -2, "tool");
         lua.pushJsonTable(state);
         c.lua_setfield(state, -2, "json");
         c.lua_createtable(state, 0, ui_functions.len + 1);
@@ -1329,6 +1363,11 @@ pub const Host = struct {
             const kind = c.lua_getfield(state, agent, "tools");
             if (kind != c.LUA_TNIL) settings.tools = readList(state, arena, c.lua_gettop(state), kind) orelse
                 lua.raise(state, "{s}.tools must be a list of strings", .{who});
+            if (settings.tools) |items| {
+                const keys = arena.alloc([]const u8, items.len) catch outOfMemory(state);
+                for (items, keys) |item, *key| key.* = protocol.internalToolName(arena, item) catch outOfMemory(state);
+                settings.tools = keys;
+            }
             c.lua_settop(state, agent);
             named.append(arena, .{ .name = name, .settings = settings }) catch outOfMemory(state);
         }
@@ -1460,6 +1499,7 @@ pub const Host = struct {
             sandbox: ?std.json.Value = null,
             tools: ?[]const []const u8 = null,
             visibility: ?[]const u8 = null,
+            collapse: bool = true,
             description: ?[]const u8 = null,
         };
 
@@ -1499,6 +1539,7 @@ pub const Host = struct {
                     } },
                     .tools = fields.tools,
                     .visibility = visibility,
+                    .collapse = fields.collapse,
                     .description = fields.description,
                 }) catch outOfMemory(state);
             } else if (fields.url) |url| {
@@ -1519,6 +1560,7 @@ pub const Host = struct {
                     } },
                     .tools = fields.tools,
                     .visibility = visibility,
+                    .collapse = fields.collapse,
                     .description = fields.description,
                 }) catch outOfMemory(state);
             } else {
@@ -2583,19 +2625,88 @@ const LuaTool = struct {
     render_progress: ?c_int,
 };
 
+const Namespace = struct {
+    name: []const u8,
+    description: ?[]const u8,
+    visibility: ?[]const u8,
+    collapse: bool,
+};
+
+fn hasNamespace(host: *Host, name: []const u8) bool {
+    if (host.tool_registry) |made| return made.hasNamespace(name);
+    const builder = host.builder orelse return false;
+    return builder.registry().hasNamespace(name);
+}
+
+fn checkToolName(state: State, name: []const u8) void {
+    if (name.len == 0 or std.mem.findScalar(u8, name, '.') != null or std.mem.find(u8, name, "__") != null)
+        lua.raise(state, "jig.tool: invalid name '{s}'", .{name});
+}
+
+fn toolNamespace(raw: ?State) callconv(.c) c_int {
+    const state = raw orelse unreachable;
+    const host = Host.of(state);
+    const arena = host.kept.allocator();
+    const who = "jig.tool.namespace";
+    const builder = host.builder orelse lua.raise(state, who ++ ": only available during init", .{});
+    c.luaL_checktype(state, 1, c.LUA_TTABLE);
+    const ns: Namespace = .{
+        .name = stringField(state, arena, 1, who, "name", true) orelse unreachable,
+        .description = stringField(state, arena, 1, who, "description", false),
+        .visibility = stringField(state, arena, 1, who, "visibility", false),
+        .collapse = boolField(state, 1, who, "collapse") orelse false,
+    };
+    checkToolName(state, ns.name);
+    if (ns.name[ns.name.len - 1] == '_') lua.raise(state, who ++ ": name cannot end in underscore", .{});
+    if (host.registered(ns.name) != null or hasNamespace(host, ns.name))
+        lua.raise(state, who ++ ": '{s}' is already registered", .{ns.name});
+    if (c.lua_getfield(state, 1, "tools") != c.LUA_TTABLE or c.lua_rawlen(state, -1) == 0)
+        lua.raise(state, who ++ ": tools must be a nonempty list", .{});
+    const at = c.lua_gettop(state);
+    const scratch = host.jobArena();
+    const members = scratch.alloc(tools.Tool, c.lua_rawlen(state, at)) catch outOfMemory(state);
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (members, 0..) |*member, i| {
+        if (c.lua_rawgeti(state, at, @intCast(i + 1)) != c.LUA_TTABLE)
+            lua.raise(state, who ++ ": expected a tool definition", .{});
+        c.lua_insert(state, 1);
+        member.* = readTool(state, &ns);
+        const entry = seen.getOrPut(scratch, member.name) catch outOfMemory(state);
+        if (entry.found_existing) lua.raise(state, who ++ ": duplicate tool name", .{});
+        c.lua_remove(state, 1);
+        c.lua_settop(state, at);
+    }
+    for (members) |member| builder.register(member) catch outOfMemory(state);
+    return 0;
+}
+
 fn tool(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
+    const state = state_or_null orelse unreachable;
+    c.lua_remove(state, 1);
+    const builder = Host.of(state).builder orelse lua.raise(state, "jig.tool: only available during init", .{});
+    builder.register(readTool(state, null)) catch outOfMemory(state);
+    return 0;
+}
+
+fn readTool(state: State, ns: ?*const Namespace) tools.Tool {
     const host = Host.of(state);
     const who = "jig.tool";
-    const builder = host.builder orelse lua.raise(state, who ++ ": only available during init", .{});
     const arena = host.kept.allocator();
     c.luaL_checktype(state, 1, c.LUA_TTABLE);
 
     const base: ?*const tools.Tool = if (stringField(state, arena, 1, who, "extends", false)) |extends_name|
-        host.registered(extends_name) orelse lua.raise(state, who ++ ": unknown tool '{s}'", .{extends_name})
+        host.registered(protocol.internalToolName(arena, extends_name) catch outOfMemory(state)) orelse
+            lua.raise(state, who ++ ": unknown tool '{s}'", .{extends_name})
     else
         null;
-    const name = stringField(state, arena, 1, who, "name", base == null) orelse base.?.name;
+    const local = stringField(state, arena, 1, who, "name", ns != null or base == null);
+    const name = if (local) |member| blk: {
+        checkToolName(state, member);
+        if (ns) |group| break :blk arena.print("{s}__{s}", .{ group.name, member }) catch outOfMemory(state);
+        if (hasNamespace(host, member)) lua.raise(state, who ++ ": '{s}' is a namespace", .{member});
+        break :blk member;
+    } else (base orelse unreachable).name;
+    const inherited = if (local == null) base else null;
     const description = stringField(state, arena, 1, who, "description", false) orelse
         if (base) |b| b.description else "";
     var prompt_ref: ?c_int = null;
@@ -2666,6 +2777,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
     };
     const visibility: tools.Visibility = blk: {
         const raw = stringField(state, arena, 1, who, "visibility", false) orelse
+            (if (ns) |group| group.visibility else null) orelse
             break :blk if (base) |b| b.visibility else .both;
         break :blk std.meta.stringToEnum(tools.Visibility, raw) orelse lua.raise(
             state,
@@ -2692,7 +2804,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         .render_result = functionField(state, 1, who, "renderresult", false),
         .render_progress = render_progress,
     };
-    builder.register(.{
+    return .{
         .name = name,
         .description = description,
         .parameters_json = parameters,
@@ -2707,7 +2819,10 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         .concurrent = if (base) |b| b.concurrent else false,
         .visibility = visibility,
         .background = background,
-        .namespace_description = if (base) |b| b.namespace_description else null,
+        .namespace_description = if (ns) |group|
+            group.description
+        else if (inherited) |b| b.namespace_description else null,
+        .collapse = if (ns) |group| group.collapse else if (inherited) |b| b.collapse else false,
         .ctx = kept,
         .execute = runTool,
         .@"continue" = if (kept.@"continue" != null or
@@ -2717,8 +2832,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
             showProgress
         else
             null,
-    }) catch outOfMemory(state);
-    return 0;
+    };
 }
 
 const ToolRun = struct {
@@ -3206,18 +3320,19 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     c.lua_setfield(state, -2, "jobs");
     bindContextMethods(state, host, run);
     const agent_id = run.agent_id orelse return;
-    if (@constCast(host).job()) |work| if (work.agent == null) {
+    if (host.job()) |work| if (work.agent == null) {
         work.agent = work.scratch.allocator().dupe(u8, agent_id) catch outOfMemory(state);
     };
     lua.pushString(state, agent_id);
     c.lua_rawsetp(state, -2, &ctx_agent_key);
+    const arena = @constCast(host).jobArena();
     const title = if (host.core.title) |get_title|
-        get_title(host.core.ctx, @constCast(host).jobArena(), agent_id)
+        get_title(host.core.ctx, arena, agent_id)
     else
         "";
     setString(state, "title", title);
     if (run.agent) |agent| {
-        pushAgent(state, agent, run);
+        pushAgent(state, arena, agent, run);
         c.lua_setfield(state, -2, "agent");
     }
     setAgentClosure(state, host, agent_id, ctxAfter, "after");
@@ -3905,7 +4020,7 @@ fn ctxJobsList(state_or_null: ?State) callconv(.c) c_int {
     const listed = listed_res catch outOfMemory(state);
     lua.createArray(state, listed.len);
     for (listed, 1..) |summary, index| {
-        library.pushJobInfo(state, summary, null);
+        library.pushJobInfo(state, host.jobArena(), summary, null);
         c.lua_rawseti(state, -2, @intCast(index));
     }
     return 1;
@@ -3934,19 +4049,19 @@ fn ctxJobsGet(state_or_null: ?State) callconv(.c) c_int {
         c.lua_pushnil(state);
         return 1;
     };
-    library.pushJobInfo(state, found.summary, found.output);
+    library.pushJobInfo(state, host.jobArena(), found.summary, found.output);
     return 1;
 }
 
 /// Pushes a new table with the fields of `agent`.
-fn pushAgent(state: State, agent: *const agents.Definition, run: tools.Context.Metadata) void {
+fn pushAgent(state: State, arena: Allocator, agent: *const agents.Definition, run: tools.Context.Metadata) void {
     lua.push(state, .{
         .id = run.agent_id,
         .parent = run.parent,
         .name = agent.name,
         .description = agent.description,
-        .tools = agent.tools,
-        .without = agent.without,
+        .tools = if (agent.tools) |items| lua.dottedToolNames(arena, items) catch outOfMemory(state) else null,
+        .without = lua.dottedToolNames(arena, agent.without) catch outOfMemory(state),
         .model = agent.model,
         .thinking = agent.thinking,
     });
@@ -4018,6 +4133,30 @@ fn methodOf(state: State) struct { *const tools.Tool, Method } {
     return .{ target, @fromBackingInt(@intCast(c.lua_tointegerx(state, c.lua_upvalueindex(4), null))) };
 }
 
+fn pushMissing(state: State) ?[]const u8 {
+    c.lua_pushnil(state);
+    return null;
+}
+
+fn lookupName(state: State, host: *Host, comptime lookup: c.lua_CFunction, comptime count: c_int) ?[]const u8 {
+    const key = lua.string(state, 2) orelse return pushMissing(state);
+    const arena = host.jobArena();
+    if (lua.string(state, c.lua_upvalueindex(count + 1))) |prefix|
+        return arena.print("{s}__{s}", .{ prefix, key }) catch outOfMemory(state);
+    if (std.mem.findScalar(u8, key, '.') != null)
+        return protocol.internalToolName(arena, key) catch outOfMemory(state);
+    if (std.mem.find(u8, key, "__") != null) return pushMissing(state);
+    if (!hasNamespace(host, key)) return key;
+    c.lua_createtable(state, 0, 0);
+    c.lua_createtable(state, 0, 1);
+    inline for (1..count + 1) |i| c.lua_pushvalue(state, c.lua_upvalueindex(@as(c_int, i)));
+    c.lua_pushvalue(state, 2);
+    c.lua_pushcclosure(state, lookup, count + 1);
+    c.lua_setfield(state, -2, "__index");
+    _ = c.lua_setmetatable(state, -2);
+    return null;
+}
+
 /// `ctx.tools.<name>`: the methods of the tool `name` when the call may use
 /// it, else nil. The name of the tool itself returns the tool that it took
 /// the place of, whose `execute` runs as part of the same call, without the
@@ -4028,8 +4167,8 @@ fn findTool(state_or_null: ?State) callconv(.c) c_int {
     const own: *const tools.Tool = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(2)).?));
     const own_base = if (luaTool(own)) |lt| lt.base else null;
     const method = c.lua_tointegerx(state, c.lua_upvalueindex(3), null);
+    const name = lookupName(state, host, findTool, 3) orelse return 1;
     const found = found: {
-        const name = lua.string(state, 2) orelse break :found null;
         if (std.mem.eql(u8, name, own.name)) break :found own.previous;
         if (own_base) |base| if (std.mem.eql(u8, name, base.name)) break :found base;
         break :found host.usable(name);
@@ -4226,14 +4365,15 @@ fn renderToolResult(state_or_null: ?State) callconv(.c) c_int {
 fn describeTool(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
-    const found = if (lua.string(state, 2)) |name| host.registered(name) else null;
+    const name = lookupName(state, host, describeTool, 1) orelse return 1;
+    const found = host.registered(name);
     const described = found orelse {
         c.lua_pushnil(state);
         return 1;
     };
     const parameters = jsonOrNull(state, host.jobArena(), described.parameters_json);
     lua.push(state, .{
-        .name = described.name,
+        .name = protocol.dottedToolName(host.jobArena(), described.name) catch outOfMemory(state),
         .description = described.description,
         .prompt = described.prompt,
         .actions = described.actions,
@@ -4500,9 +4640,7 @@ const PromptBuild = struct {
                 .visibility = def.visibility,
                 .background = def.background,
             });
-            lua.pushString(state, name);
-            c.lua_insert(state, -2);
-            c.lua_settable(state, -3);
+            lua.setTool(state, protocol.dottedToolName(self.arena, name) catch outOfMemory(state));
         }
         c.lua_setfield(state, -2, "tools");
         c.lua_callk(state, 1, 1, 0, null);
@@ -4964,7 +5102,7 @@ fn pushCalls(state: State, host: *Host, agent: []const u8) void {
         c.lua_createtable(state, 0, 3);
         lua.pushString(state, call.id);
         c.lua_setfield(state, -2, "id");
-        lua.pushString(state, call.name);
+        lua.pushString(state, protocol.dottedToolName(arena, call.name) catch outOfMemory(state));
         c.lua_setfield(state, -2, "name");
         pushActionTree(state, host, agent, call.id, call.actions);
         c.lua_setfield(state, -2, "actions");
@@ -5885,7 +6023,7 @@ fn setString(state: State, comptime key: [:0]const u8, text: []const u8) void {
 
 fn pushCall(state: State, arena: Allocator, call: registry.Call) void {
     c.lua_createtable(state, 0, 2);
-    setString(state, "name", call.name);
+    setString(state, "name", protocol.dottedToolName(arena, call.name) catch outOfMemory(state));
     // Arguments that are not JSON stay away, and the hook gets a call without them.
     if (std.json.parseFromSliceLeaky(std.json.Value, arena, call.args_json, .{})) |args| {
         lua.pushJson(state, args);
@@ -5924,6 +6062,11 @@ const BeforeState = struct {
         initial_params_json: ?[]const u8 = null,
         prompt_touched: bool = false,
     };
+
+    fn toolIndex(self: *BeforeState, state: State, name: []const u8) ?usize {
+        if (std.mem.findScalar(u8, name, '.') == null and std.mem.find(u8, name, "__") != null) return null;
+        return self.prompt.tools.getIndex(protocol.internalToolName(self.arena, name) catch outOfMemory(state));
+    }
 
     fn detach(self: *BeforeState) void {
         if (self.box) |box| {
@@ -6096,7 +6239,7 @@ fn beforeToolsIndex(state_or_null: ?State) callconv(.c) c_int {
     const box = lookupBefore(BeforeBox, state, 1) orelse return 0;
     const before = box.state orelse return 0;
     const name = lua.string(state, 2) orelse return 0;
-    const index = before.prompt.tools.getIndex(name) orelse return 0;
+    const index = before.toolIndex(state, name) orelse return 0;
     const slot = &before.slots[index];
     if (slot.removed or slot.exposed) return 0;
     _ = c.lua_rawgetp(state, c.LUA_REGISTRYINDEX, &before_state_key);
@@ -6118,7 +6261,7 @@ fn beforeToolsNewIndex(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     if (lookupBefore(BeforeBox, state, 1)) |box| if (box.state) |before| {
         before.tools_dirty = true;
-        if (lua.string(state, 2)) |name| if (before.prompt.tools.getIndex(name)) |index| {
+        if (lua.string(state, 2)) |name| if (before.toolIndex(state, name)) |index| {
             const slot = &before.slots[index];
             if (c.lua_type(state, 3) == c.LUA_TNIL) {
                 slot.removed = true;
@@ -6146,7 +6289,7 @@ fn beforeToolsPairs(state_or_null: ?State) callconv(.c) c_int {
         for (offered.keys(), 0..) |name, index| {
             const slot = &before.slots[index];
             if (slot.removed or slot.exposed) continue;
-            lua.pushString(state, name);
+            lua.pushString(state, protocol.dottedToolName(before.arena, name) catch outOfMemory(state));
             pushLazyToolEntry(state, before, box_idx, index);
             c.lua_rawset(state, 1);
             slot.exposed = true;
@@ -6370,7 +6513,8 @@ const HookRun = struct {
         c.lua_pushnil(state);
         while (c.lua_next(state, list) != 0) : (c.lua_settop(state, -2)) {
             const name = if (c.lua_type(state, -2) == c.LUA_TSTRING) lua.string(state, -2).? else "";
-            if (!offered.contains(name)) lua.raise(state, "event.tools.{s} is not a tool of the request", .{name});
+            if (before.toolIndex(state, name) == null)
+                lua.raise(state, "event.tools.{s} is not a tool of the request", .{name});
         }
         var kept: tools.Set = .empty;
         for (offered.keys(), offered.values(), 0..) |offered_name, definition, index| {
@@ -6382,7 +6526,7 @@ const HookRun = struct {
                 }
                 if (slot.removed) continue;
             }
-            lua.pushString(state, offered_name);
+            lua.pushString(state, protocol.dottedToolName(self.arena, offered_name) catch outOfMemory(state));
             const kind = c.lua_rawget(state, list);
             defer c.lua_settop(state, list);
             if (kind == c.LUA_TNIL) continue;
@@ -8081,7 +8225,7 @@ test "jig.tools returns a fresh schema copy on each access" {
     try t.load("jig.tool { name = \"bad\", read_only = \"yes\", execute = function() return \"\" end }");
     try testing.expectEqualStrings("init.lua:1: jig.tool: read_only must be a boolean", t.lastNotice());
 
-    try t.builder.register(.{
+    var remote: tools.Tool = .{
         .name = "mcp__search",
         .description = "Searches.",
         .parameters_json = "{}",
@@ -8093,9 +8237,20 @@ test "jig.tools returns a fresh schema copy on each access" {
             .open_world = false,
         },
         .execute = noopTool,
-    });
+    };
+    const Provider = struct {
+        fn list(ptr: *anyopaque, arena: Allocator) Allocator.Error![]const *const tools.Tool {
+            const target: *tools.Tool = @ptrCast(@alignCast(ptr));
+            return arena.dupe(*const tools.Tool, &.{target});
+        }
+        fn settle(_: *anyopaque, _: *Latch, _: Io.Duration) void {}
+    };
+    t.made = t.builder.registry();
+    t.made.dynamic = .{ .ctx = &remote, .list = Provider.list, .settle = Provider.settle };
+    t.host.tool_registry = &t.made;
+    defer t.host.tool_registry = null;
     try t.loadClean(
-        \\local info = jig.tools.mcp__search
+        \\local info = jig.tools.mcp.search
         \\assert(info.read_only == true)
         \\assert(info.annotations.title == "Search")
         \\assert(info.annotations.read_only == true)
@@ -8909,16 +9064,17 @@ test "turn_start parameter edits update lua_parameters_json and strip lua-only p
         defer t.deinit();
         try t.loadClean(
             \\jig.on("turn_start", function(_, event)
-            \\  event.tools.agent__spawn.parameters.properties.extra = { type = "string" }
-            \\  event.tools.agent__message.parameters = {
+            \\  assert(event.tools.agent__spawn == nil)
+            \\  event.tools["agent.spawn"].parameters.properties.extra = { type = "string" }
+            \\  event.tools["agent.message"].parameters = {
             \\    type = "object",
             \\    properties = { to = { type = "integer" } },
             \\  }
             \\  event.tools.read.parameters.properties.secret = { type = "string", visibility = "lua" }
             \\end)
             \\jig.on("turn_start", function(_, event)
-            \\  assert(event.tools.agent__spawn.parameters.properties.extra.type == "string")
-            \\  assert(event.tools.agent__spawn.parameters.properties.background.default == true)
+            \\  assert(event.tools["agent.spawn"].parameters.properties.extra.type == "string")
+            \\  assert(event.tools["agent.spawn"].parameters.properties.background.default == true)
             \\  assert(event.tools.read.parameters.properties.secret.visibility == "lua")
             \\  event.tools.read.parameters.properties.visible = { type = "boolean" }
             \\end)
@@ -9925,7 +10081,7 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
         try t.loadClean(
             \\assert(next(jig.mcp) == nil)
             \\jig.mcp.work = { url = "http://localhost:8800/mcp", headers = { authorization = "Bearer ${WORK_TOKEN}" },
-            \\  tools = { "search" }, visibility = "both", description = "Work tools" }
+            \\  tools = { "search" }, visibility = "both", collapse = false, description = "Work tools" }
             \\jig.mcp.docs = { url = "https://example.com/mcp", oauth = { client_id = "cid", client_secret = "${SEC}",
             \\  scopes = { "read", "write" } } }
             \\jig.mcp.gh = { command = { "github-mcp-server", "stdio" }, env = { GITHUB_TOKEN = "${GH}" },
@@ -9933,6 +10089,8 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
         );
         const read = try t.host.readSettings(arena, .{});
         try testing.expectEqual(3, read.mcp.len);
+        try testing.expect(read.mcp[0].collapse);
+        try testing.expect(!read.mcp[2].collapse);
         try testing.expectEqualStrings("docs", read.mcp[0].name);
         try testing.expectEqual(null, read.mcp[0].tools);
         try testing.expectEqual(null, read.mcp[0].description);
@@ -9991,7 +10149,7 @@ test "jig.agents reads agents by name" {
             \\assert(type(jig.agents.default) == "table" and next(jig.agents.default) == nil)
             \\jig.agents.default.model = "local/default"
             \\jig.agents.default.thinking = "medium"
-            \\jig.agents.reviewer = { description = "Reviews.", tools = { "read" }, thinking = "high" }
+            \\jig.agents.reviewer = { description = "Reviews.", tools = { "read", "job.wait" }, thinking = "high" }
             \\jig.agents.helper = { model = "local/qwen" }
             \\jig.agents.silent = { description = "Says nothing.", tools = {} }
         );
@@ -10010,6 +10168,7 @@ test "jig.agents reads agents by name" {
         try testing.expectEqualStrings("reviewer", reviewer.name);
         try testing.expectEqualStrings("Reviews.", reviewer.settings.description.?);
         try testing.expectEqualStrings("read", reviewer.settings.tools.?[0]);
+        try testing.expectEqualStrings("job__wait", reviewer.settings.tools.?[1]);
         try testing.expectEqual(protocol.Level.high, reviewer.settings.thinking.?);
 
         try t.loadClean("jig.agents.default = { model = 'local/replaced' }");
@@ -11215,6 +11374,54 @@ test "jig.tool two-level extends inherits continue and runs derived renderresult
     }
 }
 
+test "tool namespace registers members and delegates through ctx.tools" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+    try t.loadClean(
+        \\jig.tool.namespace {
+        \\  name = "documents", description = "Project files", visibility = "lua",
+        \\  tools = {
+        \\    { name = "search", execute = function() return "found" end },
+        \\    { name = "list", visibility = "both", execute = function(ctx)
+        \\        local _, err, text = ctx.tools.documents.search.execute({})
+        \\        assert(not err, err)
+        \\        return text
+        \\    end },
+        \\  },
+        \\}
+        \\jig.tool.namespace {
+        \\  name = "work", collapse = true,
+        \\  tools = { { name = "find-all", extends = "documents.search" } },
+        \\}
+        \\assert(jig.tools.work["find-all"].name == "work.find-all")
+        \\assert(jig.tools.documents.search.name == "documents.search")
+        \\assert(jig.tools.documents__search == nil)
+        \\assert(not pcall(jig.tool, { name = "a.b", execute = function() end }))
+        \\assert(not pcall(jig.tool, { name = "a__b", execute = function() end }))
+        \\assert(not pcall(jig.tool, { name = "documents", execute = function() end }))
+        \\assert(not pcall(jig.tool.namespace, { name = "read", tools = { { name = "a", extends = "read" } } }))
+        \\assert(not pcall(jig.tool.namespace, { name = "bad", tools = {
+        \\  { name = "one", extends = "read" }, { name = "one", extends = "read" },
+        \\} }))
+        \\assert(jig.tools.bad == nil)
+        \\jig.on("tool_call", function(_, call)
+        \\  if call.name ~= "documents.search" and call.name ~= "documents.list" then return "wrong name" end
+        \\end)
+        \\jig.tool { extends = "documents.search", description = "Search" }
+    );
+    const made = t.builder.registry();
+    const search = made.find("documents__search").?;
+    try testing.expect(!search.collapse);
+    try testing.expect(made.find("work__find-all").?.collapse);
+    try testing.expectEqualStrings("Project files", search.namespace_description.?);
+    try testing.expectEqual(tools.Visibility.lua, search.visibility);
+    try testing.expectEqual(tools.Visibility.both, made.find("documents__list").?.visibility);
+    const result = t.call("documents__list", "{}");
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("found", result.text);
+}
+
 test "jig.tool extends inherits all omitted fields, supports derived names, and rejects unknown base" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
@@ -11263,7 +11470,7 @@ test "jig.tool extends inherits all omitted fields, supports derived names, and 
             \\jig.tool { name = "more_steps", extends = "steps" }
             \\-- Extend MCP-like tool in place, overriding only rendercall (no name/execute/description/parameters).
             \\jig.tool {
-            \\  extends = "svc__run",
+            \\  extends = "svc.run",
             \\  rendercall = function(_, args) return "run:" .. (args.code or "") end,
             \\}
             \\-- Extend built-in read with a new name and omit execute, overriding renderresult.
@@ -11274,7 +11481,7 @@ test "jig.tool extends inherits all omitted fields, supports derived names, and 
             \\}
             \\-- Extend built-in agent in place without touching prompt: inherits prompt_for, concurrent, background.
             \\jig.tool {
-            \\  extends = "agent__spawn",
+            \\  extends = "agent.spawn",
             \\  description = "Custom agent.",
             \\}
             \\jig.tool {
@@ -13788,6 +13995,7 @@ test "the type definitions have an entry for every function of jig" {
         try testing.expect(std.mem.find(u8, types, "\njig.paths = ") != null);
         try testing.expect(std.mem.find(u8, types, "\njig.platform = ") != null);
         try testing.expect(std.mem.find(u8, types, "\n---@field actions? ") != null);
+        try testing.expect(std.mem.find(u8, types, "\nfunction jig.tool.namespace(") != null);
         try testing.expect(std.mem.find(u8, types, "\njig.tools = ") != null);
         inline for (comptime @typeInfo(Host.Settings).@"struct".field_names) |name| {
             try testing.expect(std.mem.find(u8, types, "\njig." ++ name ++ " = ") != null);
@@ -13832,7 +14040,7 @@ test "the type definitions have an entry for every function of jig" {
             \\for _ in pairs(jig.platform) do count = count + 1 end
             \\assert(count == 2, count)
         , .{
-            functions.len + 13 + comptime @typeInfo(Host.Settings).@"struct".field_names.len - 2,
+            functions.len + 14 + comptime @typeInfo(Host.Settings).@"struct".field_names.len - 2,
             json_functions.len + 1,
             ui_functions.len + 1,
             ui_surfaces_functions.len,
@@ -14372,7 +14580,7 @@ test "ctx.history filters by kind and tool, slices by position or id, omits imag
         };
 
         const calls_read = [_]provider.ToolCall{.{ .id = "c1", .name = "read", .args_json = "{\"path\":\"a.png\"}" }};
-        const calls_bash = [_]provider.ToolCall{.{ .id = "c2", .name = "bash", .args_json = "{\"command\":\"ls\"}" }};
+        const calls_docs = [_]provider.ToolCall{.{ .id = "c2", .name = "docs__list", .args_json = "{}" }};
         const imgs = [_]Journal.Snapshot.Image{.{ .media_type = "image/png", .bytes = 1234 }};
         const entries = [_]Journal.Snapshot{
             .{ .id = 1, .body = .{ .user = .{ .text = "first" } } },
@@ -14380,7 +14588,7 @@ test "ctx.history filters by kind and tool, slices by position or id, omits imag
             .{ .id = 4, .body = .{ .tool_result = .{ .call_id = "c1", .text = "a.png: image/png", .images = &imgs } } },
             .{ .id = 5, .body = .{ .summary = "earlier summary" } },
             .{ .id = 6, .body = .{ .user = .{ .text = "second" } } },
-            .{ .id = 7, .body = .{ .assistant = .{ .text = "", .thinking = "", .calls = &calls_bash } } },
+            .{ .id = 7, .body = .{ .assistant = .{ .text = "", .thinking = "", .calls = &calls_docs } } },
             .{ .id = 8, .body = .{ .tool_result = .{ .call_id = "c2", .text = "ok", .images = &.{} } } },
             .{ .id = 9, .body = .{ .event = .{ .source = "agent__spawn", .text = "done" } } },
         };
@@ -14399,8 +14607,10 @@ test "ctx.history filters by kind and tool, slices by position or id, omits imag
             \\  local img = all[3].images[1]
             \\  assert(#all[3].images == 1 and img.media_type == "image/png" and img.bytes == 1234 and img.data == nil)
             \\  assert(all[4].kind == "summary" and all[4].text == "earlier summary")
+            \\  assert(all[6].calls[1].name == "docs.list")
+            \\  assert(#ctx.history({ tool = "docs.list" }) == 2)
             \\  assert(all[7].images == nil)
-            \\  assert(all[8].kind == "event" and all[8].source == "agent__spawn" and all[8].text == "done")
+            \\  assert(all[8].kind == "event" and all[8].source == "agent.spawn" and all[8].text == "done")
             \\
             \\  -- Kind filter and positions count after filter (positive and negative).
             \\  local u, un = ctx.history({ kind = "user", from = -1 })
@@ -16962,7 +17172,7 @@ test "Lua ctx permissions table, self-wait refusal, a hook's message, action sto
     }
 }
 
-test "extension tool calling ctx.tools.job__wait unwinds cleanly on restart yield" {
+test "extension tool calling ctx.tools.job.wait unwinds cleanly on restart yield" {
     var t: TestHost = undefined;
     try t.init(testing.io, .{});
     defer t.deinit();
@@ -16974,7 +17184,7 @@ test "extension tool calling ctx.tools.job__wait unwinds cleanly on restart yiel
         \\  description = "waits on a job",
         \\  parameters = { type = "object", properties = {} },
         \\  execute = function(ctx)
-        \\    ctx.tools.job__wait.execute({ id = 1, timeout = 30 })
+        \\    ctx.tools.job.wait.execute({ id = 1, timeout = 30 })
         \\    after_wait = true
         \\    return "done"
         \\  end,

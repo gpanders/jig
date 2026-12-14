@@ -698,6 +698,7 @@ pub const Tool = struct {
     visibility: Visibility = .both,
     /// Optional summary of the tool's namespace (the prefix before `__`).
     namespace_description: ?[]const u8 = null,
+    collapse: bool = false,
     /// The tool that this one took the place of. A registry sets it.
     previous: ?*const Tool = null,
     /// Runs the next step of a call from the JSON state that the step before
@@ -856,6 +857,7 @@ pub const Tool = struct {
             .visibility = self.visibility,
             .background = self.background,
             .namespace_description = self.namespace_description,
+            .collapse = self.collapse,
         };
     }
 };

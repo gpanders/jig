@@ -206,10 +206,10 @@ const guidelines: []const []const u8 = &.{
 };
 
 pub const lua_guideline =
-    "For multi-agent loops in Lua, pass `background = false` to `jig.tools.agent__spawn` and " ++
-    "`jig.tools.agent__message` to wait for the child's reply in the third return value. " ++
+    "For multi-agent loops in Lua, pass `background = false` to `jig.tools.agent.spawn` and " ++
+    "`jig.tools.agent.message` to wait for the child's reply in the third return value. " ++
     "Address the child with `to = result.number` from spawn. Otherwise wait on `result.job` with " ++
-    "`jig.tools.job__wait`.";
+    "`jig.tools.job.wait`.";
 
 pub const message_tool_name = "agent__message";
 

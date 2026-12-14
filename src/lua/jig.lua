@@ -118,7 +118,7 @@ jig = {}
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" The thinking level that its definition sets or takes from its parent agent.
 
 ---@class jig.RenderContext: jig.Context
----@field tools table<string, jig.ToolMethods> Tools callable in this scope, by name. Unavailable tools are nil. The tool's own name refers to the tool it replaced.
+---@field tools table<string, jig.ToolMethods|table<string, jig.ToolMethods>> Tools callable in this scope, by name. Unavailable tools are nil. The tool's own name refers to the tool it replaced.
 
 ---@class jig.CallRenderContext: jig.RenderContext
 ---@field partial boolean True while the model is still streaming arguments and `args` holds only decoded top-level partial fields.
@@ -159,7 +159,7 @@ jig = {}
 ---@field background boolean Whether calls of the tool can run as background jobs.
 
 ---@class jig.PromptContext Context passed to a dynamic `prompt(ctx)` function on `jig.tool`.
----@field tools table<string, jig.PromptTool> Tools offered on this turn, keyed by name.
+---@field tools table<string, jig.PromptTool|table<string, jig.PromptTool>> Tools offered on this turn, keyed by name.
 
 ---@class jig.Tool
 ---@field extends? string Existing registered tool to extend. Omitted fields inherit from that tool (including `name`, `description`, `prompt`, `parameters`, `result`, `actions`, `read_only`, `visibility`, `background`, `execute`, `rendercall`, `renderresult`, and `renderprogress`). `continue` is inherited only when `execute` is.
@@ -178,9 +178,20 @@ jig = {}
 ---@field renderresult? fun(ctx: jig.RenderContext, result: { result: any, text: string }): jig.Segment?, jig.Body? Formats a tool result for UIs. Returns a one-line summary of the result and a body. A plain string summary uses the muted role. Runs even when `execute` returns `nil, err`, so check the type of `result.result` before indexing it. When `extends` is set and `renderresult` is omitted, inherits the extended tool's `renderresult`. Otherwise, the body is the result text.
 ---@field renderprogress? fun(ctx: jig.RenderContext, info: { summary: string, progress: string }): jig.Segment? Formats live progress for a running call. Receives `{ summary, progress }` and returns a one-line segment or `nil` for default UI rendering. Inherited when `extends` is set and `renderprogress` is omitted.
 
----Registers a tool for the model. Only available during init.
----@param tool jig.Tool
-function jig.tool(tool) end
+---@class jig.ToolNamespace
+---@field name string Namespace name.
+---@field description? string Shared instructions for the model.
+---@field visibility? jig.ToolVisibility Default visibility for members.
+---@field collapse? boolean Summarize this namespace in the Lua tool description. Defaults to false.
+---@field tools jig.Tool[] Each member requires a local name.
+
+---@class jig.ToolRegistration
+---@overload fun(tool: jig.Tool)
+jig.tool = {}
+
+---Register a group of tools during init.
+---@param namespace jig.ToolNamespace
+function jig.tool.namespace(namespace) end
 
 ---System prompt section: a string, or a table with array lines and named
 ---subsections. Top-level sections render as `<section>` tags and nested
@@ -477,7 +488,7 @@ jig.resources.skills = {}
 ---@field description? string When to use the agent. An agent other than `default` needs one, here or in its file.
 
 ---@class jig.Agents: { [string]: jig.Agent }
----@field default jig.DefaultAgent The root agent and the `agent__spawn` tool's default.
+---@field default jig.DefaultAgent The root agent and the `agent.spawn` tool's default.
 
 ---Agents by name. A field here overrides that field in the agent's Markdown
 ---file or in the built-in agent. A name with no file adds an agent. An
@@ -488,7 +499,7 @@ jig.resources.skills = {}
 jig.agents = { default = {} }
 
 ---@class jig.Limits
----@field depth? integer How many levels of agents the root agent can have below it. An agent at this depth does not get the `agent__spawn` tool. `0` turns off all `agent__*` tools; `nil` removes the limit.
+---@field depth? integer How many levels of agents the root agent can have below it. An agent at this depth does not get the `agent.spawn` tool. `0` turns off all `agent.*` tools; `nil` removes the limit.
 ---@field agents? integer Maximum active (non-quiescent) child agents in the session tree. `nil` removes the limit.
 ---@field jobs? integer Maximum running background jobs across the session. `nil` removes the limit.
 
@@ -533,7 +544,7 @@ jig.compaction = { auto = true, reserve = 16384, keep_recent = 20000 }
 ---@field client_secret? string OAuth client secret. Expands `${NAME}`.
 ---@field scopes? string[] OAuth scopes to request instead of server-advertised defaults.
 
----@class jig.McpServer Model Context Protocol server over HTTP or stdio. Tools are named `<server>__<tool>`.
+---@class jig.McpServer Model Context Protocol server over HTTP or stdio. Tools are named `<server>.<tool>`.
 ---@field url? string HTTP/HTTPS endpoint URL. Mutually exclusive with `command`. Expands `${NAME}`.
 ---@field headers? table<string, string> Extra HTTP headers for HTTP servers. Values expand `${NAME}`. An explicit `Authorization` header disables OAuth.
 ---@field oauth? jig.McpOAuth OAuth 2.1 overrides for HTTP servers.
@@ -542,6 +553,7 @@ jig.compaction = { auto = true, reserve = 16384, keep_recent = 20000 }
 ---@field cwd? string Working directory for a stdio server. Relative paths resolve from the session working directory. Defaults to the session working directory.
 ---@field sandbox? boolean|jig.SandboxRules Sandbox override for a stdio server when `jig.sandbox` is active. Defaults to the agent sandbox. `false` disables sandboxing.
 ---@field tools? string[] Raw server tool names to expose. Default exposes all tools.
+---@field collapse? boolean Summarize the namespace in the Lua tool description. Defaults to true.
 ---@field visibility? "both"|"direct"|"lua"|"deferred" Where this server's tools are offered. Defaults to `"lua"`.
 ---@field description? string Short summary of what this server provides. Overrides the server's `initialize` `instructions`.
 
@@ -819,7 +831,7 @@ jig.platform.arch = ""
 
 ---Registered tools (built-in and custom) keyed by name, or nil if missing.
 ---Each access returns a fresh copy safe to mutate.
----@type table<string, jig.ToolInfo>
+---@type table<string, jig.ToolInfo|table<string, jig.ToolInfo>>
 jig.tools = {}
 
 jig.json = {}
