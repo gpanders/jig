@@ -24,7 +24,7 @@ rm -rf /tmp/check
   union in `src/protocol/protocol.zig` for the requests.
 - `settle` fails with `Timeout` when an agent is still running after the
   deadline, for example when a dialog waits for an answer.
-- `state` prints `{"agents":[{"agent":...,"messages":[...]}]}`. Each
+- `state` prints `{"agents":[{"agent":...,"state":...,"messages":[...]}]}`. Each
   message is a protocol message from a replay of that agent.
 - `screen [COLSxROWS [TEXT]]` attaches the TUI to the core in a
   pseudo-terminal, waits until the screen stops changing, and prints it

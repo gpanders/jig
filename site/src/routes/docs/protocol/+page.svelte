@@ -31,9 +31,6 @@
     {@render shape(item.fields[0])} or <code>null</code>
   {:else if item.kind === "array" || item.kind === "map"}
     {item.kind === "array" ? "array of" : "object with string keys and values of type"} {@render shape(item.fields[0])}
-  {:else if item.kind === "flattened"}
-    One object with all fields from
-    {#each item.fields as field, i}{i ? " and " : ""}{@render shape(field)}{/each}
   {:else if item.kind === "enumeration"}
     {#each item.fields as field, i}
       {i ? ", " : ""}<code>"{field.name}"</code>

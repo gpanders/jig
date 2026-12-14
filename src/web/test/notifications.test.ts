@@ -113,21 +113,8 @@ test("dialog_opened and finished runs send browser notifications only while the 
   conn.handle({
     method: "agent_started",
     params: {
-      id: "s1",
-      parent: null,
-      call: "",
-      name: "default",
-      title: "Fix deploy",
-      cwd: "/repo",
-      model: "m",
-      level: null,
-      started_ms: 1000,
-      waiting: null,
-      activity: null,
-      retry: null,
-      ended: null,
-      jobs: 0,
-      queued: 0,
+      agent: { id: "s1", parent: "", call: "", name: "default", title: "Fix deploy", cwd: "/repo", model: "m", level: null },
+      state: { started_ms: 1000, ended: null, activity: null, retry: null, calls: 0, active_ms: 0 },
     },
   });
 
@@ -150,21 +137,8 @@ test("dialog_opened and finished runs send browser notifications only while the 
   conn.handle({
     method: "agent_updated",
     params: {
-      id: "s1",
-      parent: null,
-      call: "",
-      name: "default",
-      title: "Fix deploy",
-      cwd: "/repo",
-      model: "m",
-      level: null,
-      started_ms: null,
-      waiting: null,
-      activity: null,
-      retry: null,
-      ended: { reason: "completed", time: 2000, error: "" },
-      jobs: 0,
-      queued: 0,
+      agent: { id: "s1", parent: "", call: "", name: "default", title: "Fix deploy", cwd: "/repo", model: "m", level: null },
+      state: { started_ms: null, ended: { reason: "completed", time: 2000, error: "" }, activity: null, retry: null, calls: 0, active_ms: 0 },
     },
   });
   assert.equal(sent.length, 2);

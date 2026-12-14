@@ -134,7 +134,7 @@ export class Connection {
   }
 
   /** Applies an agent's metadata and run state. */
-  #useAgent({ started_ms, ended, activity, retry, calls: _calls, active_ms: _active, ...agent }: AgentSnapshot) {
+  #useAgent({ agent, state: { started_ms, ended, activity, retry } }: AgentSnapshot) {
     this.agents.set(rootId(agent.id), agent);
     this.#updateRun(agent.id, {
       started_ms,
@@ -308,14 +308,15 @@ export class Connection {
       case "restart_pending": this.restartPending = message.params; break;
       case "agent_started":
       case "agent_updated": {
-        const key = rootId(message.params.id);
+        const { agent, state } = message.params;
+        const key = rootId(agent.id);
         const known = this.agents.get(key);
         const wasRunning = this.runs.get(key)?.started_ms != null;
         this.#useAgent(message.params);
-        const running = message.params.started_ms != null;
+        const running = state.started_ms != null;
         if (running && !wasRunning) this.line = null;
-        if (wasRunning && !running && !message.params.parent && isPageHidden()) {
-          const ended = message.params.ended;
+        if (wasRunning && !running && !agent.parent && isPageHidden()) {
+          const ended = state.ended;
           if (ended?.reason === "failed") {
             sendBrowserNotification(
               this.#titleFor(key),
@@ -330,8 +331,8 @@ export class Connection {
             );
           }
         }
-        const changed = !known || known.title !== message.params.title || (wasRunning && !running);
-        if (!message.params.parent && changed) listSessions();
+        const changed = !known || known.title !== agent.title || (wasRunning && !running);
+        if (!agent.parent && changed) listSessions();
         const feed = this.feeds.get(key);
         if (feed) feed.selection = this.#selectionOf(key);
         break;

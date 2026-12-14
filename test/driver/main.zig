@@ -169,8 +169,12 @@ fn state(arena: Allocator, io: Io, dir: []const u8) ![]const u8 {
     try writer.writeAll("{\"agents\":[");
     for (connection.agents, 0..) |agent, index| {
         if (index > 0) try writer.writeAll(",");
-        const id = agent.object.get("id").?.string;
-        try writer.print("{{\"agent\":{f},\"messages\":[", .{std.json.fmt(agent, .{})});
+        const metadata = agent.object.get("agent") orelse return error.InvalidReply;
+        const id = (metadata.object.get("id") orelse return error.InvalidReply).string;
+        const run = agent.object.get("state") orelse return error.InvalidReply;
+        try writer.print("{{\"agent\":{f},\"state\":{f},\"messages\":[", .{
+            std.json.fmt(metadata, .{}), std.json.fmt(run, .{}),
+        });
         const replay = try arena.print(
             "\"method\":\"replay\",\"params\":{{\"agent\":{f}}}}}",
             .{std.json.fmt(id, .{})},
@@ -262,9 +266,12 @@ fn readRecorded(
     const message = std.json.parseFromSliceLeaky(Value, arena, got, .{}) catch return got;
     const params = message.object.get("params") orelse return got;
     if (params != .object) return got;
-    const id = params.object.get("id") orelse return got;
+    const metadata = params.object.get("agent") orelse return got;
+    const run = params.object.get("state") orelse return got;
+    if (metadata != .object or run != .object) return got;
+    const id = metadata.object.get("id") orelse return got;
     if (id != .string) return got;
-    const started = params.object.get("started_ms") orelse Value.null;
+    const started = run.object.get("started_ms") orelse Value.null;
     try running.put(arena, id.string, started != .null);
     return got;
 }
@@ -596,6 +603,7 @@ test "a driven core answers requests, runs a prompt, shows its transcript and st
     const parsed = try std.json.parseFromSliceLeaky(Value, arena, transcript, .{});
     const agents = parsed.object.get("agents").?.array.items;
     try testing.expectEqual(1, agents.len);
+    try testing.expect(agents[0].object.contains("state"));
     try testing.expectEqualStrings(session, agents[0].object.get("agent").?.object.get("id").?.string);
     try testing.expect(std.mem.find(u8, transcript, "\"text\":\"ping\"") != null);
     try testing.expect(std.mem.find(u8, transcript, "\"pong\"") != null);

@@ -66,8 +66,9 @@ export function steps(entries: Entry[]): Step[] {
     if (line.method !== undefined) {
       let repeats = line.method === "actions";
       if (line.method === "agent_started" || line.method === "agent_updated") {
-        const { id, started_ms } = line.params as { id: string; started_ms?: number | null };
-        const now = started_ms != null;
+        const { agent, state } = line.params as { agent: { id: string }; state: { started_ms: number | null } };
+        const { id } = agent;
+        const now = state.started_ms != null;
         repeats = line.method === "agent_updated" && running.get(id) === now;
         running.set(id, now);
       }

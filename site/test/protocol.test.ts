@@ -53,9 +53,9 @@ test("each request in a trace gets exactly one response, after the request", () 
 });
 
 test("an agent_updated repeats state unless it starts or ends a run, and actions always repeat state", () => {
-  const update = (started_ms: number | null) => ({ from: "core" as const, line: { method: "agent_updated", params: { id: "s", started_ms } } });
+  const update = (started_ms: number | null) => ({ from: "core" as const, line: { method: "agent_updated", params: { agent: { id: "s" }, state: { started_ms } } } });
   const all = steps([
-    { from: "core", line: { method: "agent_started", params: { id: "s", started_ms: null } } },
+    { from: "core", line: { method: "agent_started", params: { agent: { id: "s" }, state: { started_ms: null } } } },
     update(1),
     update(1),
     { from: "core", line: { method: "actions", params: [] } },

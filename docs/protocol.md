@@ -67,7 +67,7 @@ For messages with `agent` equal to the root ID, start a new reply at `reply_star
 
 On `stream_discarded`, remove the specified trailing byte counts from the UTF-8 buffers and discard the listed calls. A tool call can follow the text. Match tool updates and results by call ID. A single run can include several replies. Each new `reply_started` begins a separate reply. With `stream:false`, use the complete `reply` messages instead.
 
-**Use run state to detect completion.** For `agent_updated`, match `params.id` to the root ID. This session-wide message can omit the top-level `agent`. Wait for a non-null `params.started_ms`, then for it to become null. Check `params.ended.reason` for `completed`, `interrupted`, `failed` or `paused`. There is no separate end marker for a streamed reply. A dialog or a retry can pause output during a run.
+**Use run state to detect completion.** For `agent_updated`, match `params.agent.id` to the root ID. This session-wide message can omit the top-level `agent`. Wait for a non-null `params.state.started_ms`, then for it to become null. Check `params.state.ended.reason` for `completed`, `interrupted`, `failed` or `paused`. There is no separate end marker for a streamed reply. A dialog or a retry can pause output during a run.
 
 ## Handle dialogs and UI actions
 

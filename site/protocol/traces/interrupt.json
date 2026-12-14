@@ -34,20 +34,24 @@
      "dialogs": [],
      "agents": [
       {
-       "id": "20260101T120000-5e55a1d0",
-       "parent": "",
-       "call": "",
-       "name": "default",
-       "title": "",
-       "cwd": "/home/ada/project",
-       "model": "fake/fake",
-       "level": null,
-       "started_ms": null,
-       "ended": null,
-       "activity": null,
-       "retry": null,
-       "calls": 0,
-       "active_ms": 0
+       "agent": {
+        "id": "20260101T120000-5e55a1d0",
+        "parent": "",
+        "call": "",
+        "name": "default",
+        "title": "",
+        "cwd": "/home/ada/project",
+        "model": "fake/fake",
+        "level": null
+       },
+       "state": {
+        "started_ms": null,
+        "ended": null,
+        "activity": null,
+        "retry": null,
+        "calls": 0,
+        "active_ms": 0
+       }
       }
      ],
      "jobs": [],
@@ -158,23 +162,27 @@
   "line": {
    "method": "agent_updated",
    "params": {
-    "id": "20260101T120000-5e55a1d0",
-    "parent": "",
-    "call": "",
-    "name": "default",
-    "title": "",
-    "cwd": "/home/ada/project",
-    "model": "fake/fake",
-    "level": null,
-    "started_ms": 1767268800000,
-    "ended": null,
-    "activity": {
-     "text": "Working",
-     "progress": null
+    "agent": {
+     "id": "20260101T120000-5e55a1d0",
+     "parent": "",
+     "call": "",
+     "name": "default",
+     "title": "",
+     "cwd": "/home/ada/project",
+     "model": "fake/fake",
+     "level": null
     },
-    "retry": null,
-    "calls": 0,
-    "active_ms": 1767268800000
+    "state": {
+     "started_ms": 1767268800000,
+     "ended": null,
+     "activity": {
+      "text": "Working",
+      "progress": null
+     },
+     "retry": null,
+     "calls": 0,
+     "active_ms": 1767268800000
+    }
    }
   }
  },
@@ -216,7 +224,7 @@
    "method": "reply_started",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "time": 1767268800009
+    "time": 1767268800008
    }
   }
  },
@@ -225,23 +233,27 @@
   "line": {
    "method": "agent_updated",
    "params": {
-    "id": "20260101T120000-5e55a1d0",
-    "parent": "",
-    "call": "",
-    "name": "default",
-    "title": "",
-    "cwd": "/home/ada/project",
-    "model": "fake/fake",
-    "level": null,
-    "started_ms": 1767268800000,
-    "ended": null,
-    "activity": {
-     "text": "Working",
-     "progress": null
+    "agent": {
+     "id": "20260101T120000-5e55a1d0",
+     "parent": "",
+     "call": "",
+     "name": "default",
+     "title": "",
+     "cwd": "/home/ada/project",
+     "model": "fake/fake",
+     "level": null
     },
-    "retry": null,
-    "calls": 1,
-    "active_ms": 1767268800000
+    "state": {
+     "started_ms": 1767268800000,
+     "ended": null,
+     "activity": {
+      "text": "Working",
+      "progress": null
+     },
+     "retry": null,
+     "calls": 1,
+     "active_ms": 1767268800000
+    }
    }
   }
  },
@@ -281,7 +293,7 @@
    "agent": "20260101T120000-5e55a1d0",
    "params": {
     "call_id": "call-sleep",
-    "started_ms": 1767268800012,
+    "started_ms": 1767268800010,
     "actions": [
      {
       "name": "tool.stop",
@@ -414,7 +426,7 @@
     "call_id": "call-sleep",
     "is_error": true,
     "summary": {
-     "text": "aborted after 0.01s",
+     "text": "aborted after 0.00s",
      "runs": [
       {
        "start": 0,
@@ -426,7 +438,7 @@
      ]
     },
     "body": [],
-    "time": 1767268800025,
+    "time": 1767268800014,
     "elapsed_ms": null
    }
   }
@@ -479,24 +491,28 @@
   "line": {
    "method": "agent_updated",
    "params": {
-    "id": "20260101T120000-5e55a1d0",
-    "parent": "",
-    "call": "",
-    "name": "default",
-    "title": "",
-    "cwd": "/home/ada/project",
-    "model": "fake/fake",
-    "level": null,
-    "started_ms": null,
-    "ended": {
-     "reason": "interrupted",
-     "time": 1767268800030,
-     "error": null
+    "agent": {
+     "id": "20260101T120000-5e55a1d0",
+     "parent": "",
+     "call": "",
+     "name": "default",
+     "title": "",
+     "cwd": "/home/ada/project",
+     "model": "fake/fake",
+     "level": null
     },
-    "activity": null,
-    "retry": null,
-    "calls": 1,
-    "active_ms": 1767268800030
+    "state": {
+     "started_ms": null,
+     "ended": {
+      "reason": "interrupted",
+      "time": 1767268800019,
+      "error": null
+     },
+     "activity": null,
+     "retry": null,
+     "calls": 1,
+     "active_ms": 1767268800019
+    }
    }
   }
  }

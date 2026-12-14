@@ -30,7 +30,6 @@ pub const Node = struct {
         object,
         enumeration,
         variant,
-        flattened,
         reference,
         string,
         number,

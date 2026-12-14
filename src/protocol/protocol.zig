@@ -327,63 +327,12 @@ pub const AgentState = struct {
     }
 };
 
-/// An agent and its run state. The wire carries the fields of both in one
-/// object.
+/// An agent and its current run state.
 pub const AgentSnapshot = struct {
     /// Agent metadata.
     agent: Agent,
     /// Current run state.
     state: AgentState = .{},
-
-    comptime {
-        for (@typeInfo(AgentState).@"struct".field_names) |name| {
-            std.debug.assert(!@hasField(Agent, name));
-        }
-    }
-
-    pub fn jsonStringify(self: AgentSnapshot, json: *std.json.Stringify) std.Io.Writer.Error!void {
-        try json.beginObject();
-        try writeFields(json, self.agent);
-        try writeFields(json, self.state);
-        try json.endObject();
-    }
-
-    fn writeFields(json: *std.json.Stringify, value: anytype) std.Io.Writer.Error!void {
-        inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |name| {
-            const field = @field(value, name);
-            const skip = @typeInfo(@TypeOf(field)) == .optional and field == null and
-                !json.options.emit_null_optional_fields;
-            if (!skip) {
-                try json.objectField(name);
-                try json.write(field);
-            }
-        }
-    }
-
-    pub fn jsonParse(
-        arena: std.mem.Allocator,
-        source: anytype,
-        options: std.json.ParseOptions,
-    ) std.json.ParseError(@TypeOf(source.*))!AgentSnapshot {
-        const value = try std.json.innerParse(std.json.Value, arena, source, options);
-        return jsonParseFromValue(arena, value, options) catch |err| switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => error.UnexpectedToken,
-        };
-    }
-
-    pub fn jsonParseFromValue(
-        arena: std.mem.Allocator,
-        value: std.json.Value,
-        options: std.json.ParseOptions,
-    ) std.json.ParseFromValueError!AgentSnapshot {
-        var shared = options;
-        shared.ignore_unknown_fields = true;
-        return .{
-            .agent = try std.json.innerParseFromValue(Agent, arena, value, shared),
-            .state = try std.json.innerParseFromValue(AgentState, arena, value, shared),
-        };
-    }
 
     pub fn deinit(self: AgentSnapshot, gpa: std.mem.Allocator) void {
         owned.deinit(gpa, self);
@@ -1519,7 +1468,7 @@ test "the tail of output starts at a line, or inside a line longer than the tail
     try testing.expectEqualStrings("xxé\n", long[outputTail(long, 5)..]);
 }
 
-test "an agent snapshot is one JSON object that holds the agent's fields and its run state" {
+test "an agent snapshot pairs metadata with run state" {
     const snapshot: AgentSnapshot = .{
         .agent = .{ .id = "s/1", .parent = "s", .call = "c", .name = "n", .title = "t", .cwd = "/w" },
         .state = .{
@@ -1532,9 +1481,9 @@ test "an agent snapshot is one JSON object that holds the agent's fields and its
     const text = try std.json.Stringify.valueAlloc(testing.allocator, snapshot, options);
     defer testing.allocator.free(text);
     try testing.expectEqualStrings(
-        \\{"id":"s/1","parent":"s","call":"c","name":"n","title":"t","cwd":"/w","model":"",
+        \\{"agent":{"id":"s/1","parent":"s","call":"c","name":"n","title":"t","cwd":"/w","model":""},"state":{
     ++
-        \\"ended":{"reason":"failed","time":7,"error":"boom"},"activity":{"text":"Reading"},"calls":2,"active_ms":0}
+        \\"ended":{"reason":"failed","time":7,"error":"boom"},"activity":{"text":"Reading"},"calls":2,"active_ms":0}}
     , text);
 
     const parsed = try std.json.parseFromSlice(AgentSnapshot, testing.allocator, text, .{});

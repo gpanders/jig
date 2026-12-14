@@ -34,20 +34,24 @@
      "dialogs": [],
      "agents": [
       {
-       "id": "20260101T120000-5e55a1d0",
-       "parent": "",
-       "call": "",
-       "name": "default",
-       "title": "",
-       "cwd": "/home/ada/project",
-       "model": "fake/fake",
-       "level": null,
-       "started_ms": null,
-       "ended": null,
-       "activity": null,
-       "retry": null,
-       "calls": 0,
-       "active_ms": 0
+       "agent": {
+        "id": "20260101T120000-5e55a1d0",
+        "parent": "",
+        "call": "",
+        "name": "default",
+        "title": "",
+        "cwd": "/home/ada/project",
+        "model": "fake/fake",
+        "level": null
+       },
+       "state": {
+        "started_ms": null,
+        "ended": null,
+        "activity": null,
+        "retry": null,
+        "calls": 0,
+        "active_ms": 0
+       }
       }
      ],
      "jobs": [],

@@ -64,8 +64,8 @@ fn expression(w: *Writer, item: *const Node, indent: u32) Writer.Error!void {
             try expression(w, &item.fields[0], indent);
             try w.writeAll(">");
         },
-        .enumeration, .flattened, .variant => for (item.fields, 0..) |*field, i| {
-            if (i > 0) try w.writeAll(if (item.kind == .flattened) " & " else " | ");
+        .enumeration, .variant => for (item.fields, 0..) |*field, i| {
+            if (i > 0) try w.writeAll(" | ");
             if (item.kind == .variant) try w.print("{{ {s}: ", .{field.name});
             if (field.kind == .none) try w.writeAll("Record<string, never>") else try expression(w, field, indent);
             if (item.kind == .variant) try w.writeAll(" }");

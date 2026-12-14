@@ -1013,7 +1013,7 @@ fn readAnyRequest(line: []const u8) anyerror!void {
 test "any line reads as a delivery or fails with Invalid" {
     try helpers.fuzzBytes(4096, readAnyDelivery, &.{
         "{\"method\":\"text_delta\",\"params\":\"hi\"}",
-        "{\"method\":\"agent_updated\",\"params\":{\"id\":\"s/1\",\"ended\":{\"reason\":\"completed\",\"time\":1}}}",
+        "{\"method\":\"agent_updated\",\"params\":{\"agent\":{\"id\":\"s/1\"},\"state\":{\"ended\":null}}}",
         "{\"id\":1,\"result\":{}}",
         "{\"id\":2,\"error\":{\"code\":\"invalid\",\"message\":\"bad\"}}",
     });

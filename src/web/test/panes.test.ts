@@ -25,15 +25,15 @@ function setup() {
     panes.push(pane);
     return pane;
   };
-  const idle = { started_ms: null, ended: null, activity: null, retry: null };
+  const idle = { calls: 0, active_ms: 0, started_ms: null, ended: null, activity: null, retry: null };
   const attach = (states: AgentSnapshot[] = []) => connection.attached({
     options: {},
     snapshot: {
       session: { id: "s", model: "m", level: null, cwd: "/", models: [], vars: null },
       dialogs: [],
       agents: states.length > 0 ? states : [
-        { id: "s/0", parent: "", call: "", name: "main", title: "", model: "m", level: null, ...idle },
-        { id: "s/1", parent: "s/0", call: "c1", name: "child", title: "", model: "n", level: "low", ...idle },
+        { agent: { id: "s/0", parent: "", call: "", name: "main", title: "", model: "m", level: null, cwd: "/" }, state: idle },
+        { agent: { id: "s/1", parent: "s/0", call: "c1", name: "child", title: "", model: "n", level: "low", cwd: "/" }, state: idle },
       ],
       jobs: [],
       usage: null,
@@ -48,12 +48,12 @@ test("a pane follows the run state that the attach result holds for its agent", 
   const child = open("s/1");
   attach([
     {
-      id: "s", parent: "", call: "", name: "main", title: "", cwd: "/", model: "m", level: null, calls: 0, active_ms: 0,
-      started_ms: null, ended: { reason: "failed", time: 3, error: "boom\nmore" }, activity: null, retry: null,
+      agent: { id: "s", parent: "", call: "", name: "main", title: "", cwd: "/", model: "m", level: null },
+      state: { calls: 0, active_ms: 0, started_ms: null, ended: { reason: "failed", time: 3, error: "boom\nmore" }, activity: null, retry: null },
     },
     {
-      id: "s/1", parent: "s", call: "c1", name: "child", title: "", cwd: "/", model: "n", level: null, calls: 0, active_ms: 0,
-      started_ms: 5, ended: null, activity: { text: "Reading", progress: null }, retry: null,
+      agent: { id: "s/1", parent: "s", call: "c1", name: "child", title: "", cwd: "/", model: "n", level: null },
+      state: { calls: 0, active_ms: 0, started_ms: 5, ended: null, activity: { text: "Reading", progress: null }, retry: null },
     },
   ]);
   assert.equal(main.feed.running, false);
@@ -125,7 +125,7 @@ test("a pane on a child agent starts with and follows that agent's selection", (
   assert.deepEqual(child.feed.selection, { model: "n", level: "low" });
   connection.handle({
     method: "agent_updated",
-    params: { id: "s/1", parent: "s/0", call: "c1", name: "child", title: "", model: "n", level: "high" },
+    params: { agent: { id: "s/1", parent: "s/0", call: "c1", name: "child", title: "", model: "n", level: "high", cwd: "/" }, state: { started_ms: null, ended: null, activity: null, retry: null, calls: 0, active_ms: 0 } },
   });
   assert.deepEqual(child.feed.selection, { model: "n", level: "high" });
 });
@@ -134,17 +134,17 @@ test("an agent update sets the agent's run, its activity and how it ended", () =
   const { connection, open, attach } = setup();
   const main = open("s");
   attach();
-  const agent = { id: "s", parent: "", call: "", name: "main", title: "", cwd: "/", model: "m", level: null, calls: 1, active_ms: 5 };
+  const agent = { id: "s", parent: "", call: "", name: "main", title: "", cwd: "/", model: "m", level: null };
   connection.handle({
     method: "agent_updated",
-    params: { ...agent, started_ms: 5, ended: null, activity: { text: "Reading", progress: null }, retry: null },
+    params: { agent, state: { calls: 1, active_ms: 5, started_ms: 5, ended: null, activity: { text: "Reading", progress: null }, retry: null } },
   });
   assert.equal(connection.run("s").started_ms, 5);
   assert.equal(connection.run("s").activity?.text, "Reading");
   assert.equal(main.feed.running, true);
   connection.handle({
     method: "agent_updated",
-    params: { ...agent, started_ms: null, ended: { reason: "failed", time: 6, error: "boom\nmore" }, activity: null, retry: null },
+    params: { agent, state: { calls: 1, active_ms: 5, started_ms: null, ended: { reason: "failed", time: 6, error: "boom\nmore" }, activity: null, retry: null } },
   });
   assert.equal(connection.run("s").activity, null);
   assert.equal(connection.run("s").failure, "boom");

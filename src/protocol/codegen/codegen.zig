@@ -125,7 +125,7 @@ pub fn fromTypes(comptime named: []const NamedType, arena: Allocator) ![]const N
 fn custom(comptime T: type) bool {
     if (T == content.Bundle or T == content.Audience) return true;
     if (std.mem.findScalar(type, &omit_defaults, T) != null) return false;
-    if (T == protocol.AgentSnapshot or mapValue(T) != null) return false;
+    if (mapValue(T) != null) return false;
     if (std.meta.hasFn(T, "jsonStringify")) @compileError("missing encoding for " ++ @typeName(T));
     return false;
 }
@@ -263,7 +263,7 @@ fn Reader(comptime names: []const NamedType, comptime received: []const type) ty
                 .@"enum" => .{ .kind = .enumeration, .fields = try self.members(T, key) },
                 .@"union" => .{ .kind = .variant, .fields = try self.members(T, key) },
                 .@"struct" => .{
-                    .kind = if (T == protocol.AgentSnapshot) .flattened else .object,
+                    .kind = .object,
                     .fields = try self.members(T, key),
                 },
                 else => @compileError(@typeName(T)),
