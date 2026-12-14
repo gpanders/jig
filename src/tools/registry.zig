@@ -234,7 +234,7 @@ pub const Registry = struct {
         return self.findDynamic(name, .namespace) != null;
     }
 
-    fn memberOf(key: []const u8, name: []const u8) bool {
+    pub fn memberOf(key: []const u8, name: []const u8) bool {
         return std.mem.startsWith(u8, key, name) and std.mem.startsWith(u8, key[name.len..], "__");
     }
 

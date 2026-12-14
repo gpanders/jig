@@ -331,6 +331,17 @@ pub const Host = struct {
         return self.registered(name);
     }
 
+    fn usableNamespace(self: *const Host, arena: Allocator, name: []const u8) bool {
+        const work = self.job() orelse return false;
+        if (work.running) |running| {
+            const rt = running.ctx.runtime orelse return false;
+            return (rt.tools orelse return false).hasNamespace(arena, name);
+        }
+        const rendering = work.rendering orelse return false;
+        if (rendering.ctx.tools) |limited| return limited.hasNamespace(arena, name);
+        return hasNamespace(self, name);
+    }
+
     /// Optional callbacks into the running agent core. `CoreHooks.from` binds
     /// a live `Core`; tests fill only the callbacks they exercise.
     pub const CoreHooks = struct {
@@ -2636,7 +2647,7 @@ const Namespace = struct {
     icon: ?[]const u8,
 };
 
-fn hasNamespace(host: *Host, name: []const u8) bool {
+fn hasNamespace(host: *const Host, name: []const u8) bool {
     if (host.tool_registry) |made| return made.hasNamespace(name);
     const builder = host.builder orelse return false;
     return builder.registry().hasNamespace(name);
@@ -4157,7 +4168,14 @@ fn pushMissing(state: State) ?[]const u8 {
     return null;
 }
 
-fn lookupName(state: State, host: *Host, comptime lookup: c.lua_CFunction, comptime count: c_int) ?[]const u8 {
+fn lookupName(
+    state: State,
+    host: *Host,
+    comptime lookup: c.lua_CFunction,
+    comptime count: c_int,
+    own: ?*const tools.Tool,
+    own_base: ?*const tools.Tool,
+) ?[]const u8 {
     const key = lua.string(state, 2) orelse return pushMissing(state);
     const arena = host.jobArena();
     if (lua.string(state, c.lua_upvalueindex(count + 1))) |prefix|
@@ -4165,7 +4183,13 @@ fn lookupName(state: State, host: *Host, comptime lookup: c.lua_CFunction, compt
     if (std.mem.findScalar(u8, key, '.') != null)
         return protocol.internalToolName(arena, key) catch outOfMemory(state);
     if (std.mem.find(u8, key, "__") != null) return pushMissing(state);
-    if (!hasNamespace(host, key)) return key;
+    const has_ns = if (own) |tool_ptr|
+        (tool_ptr.previous != null and registry.Registry.memberOf(tool_ptr.name, key)) or
+            (if (own_base) |base| registry.Registry.memberOf(base.name, key) else false) or
+            host.usableNamespace(arena, key)
+    else
+        hasNamespace(host, key);
+    if (!has_ns) return key;
     c.lua_createtable(state, 0, 0);
     c.lua_createtable(state, 0, 1);
     inline for (1..count + 1) |i| c.lua_pushvalue(state, c.lua_upvalueindex(@as(c_int, i)));
@@ -4186,7 +4210,7 @@ fn findTool(state_or_null: ?State) callconv(.c) c_int {
     const own: *const tools.Tool = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(2)).?));
     const own_base = if (luaTool(own)) |lt| lt.base else null;
     const method = c.lua_tointegerx(state, c.lua_upvalueindex(3), null);
-    const name = lookupName(state, host, findTool, 3) orelse return 1;
+    const name = lookupName(state, host, findTool, 3, own, own_base) orelse return 1;
     const found = found: {
         if (std.mem.eql(u8, name, own.name)) break :found own.previous;
         if (own_base) |base| if (std.mem.eql(u8, name, base.name)) break :found base;
@@ -4384,7 +4408,7 @@ fn renderToolResult(state_or_null: ?State) callconv(.c) c_int {
 fn describeTool(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
-    const name = lookupName(state, host, describeTool, 1) orelse return 1;
+    const name = lookupName(state, host, describeTool, 1, null, null) orelse return 1;
     const found = host.registered(name);
     const described = found orelse {
         c.lua_pushnil(state);
@@ -11513,6 +11537,108 @@ test "tool namespace registers members and delegates through ctx.tools" {
     const result = t.call("documents__list", "{}");
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("found", result.text);
+}
+
+test "ctx.tools hides namespaces without usable tools while keeping extends and replacement access" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+    try t.loadClean(
+        \\jig.tool.namespace {
+        \\  name = "documents",
+        \\  tools = {
+        \\    { name = "search", execute = function() return "base" end },
+        \\    { name = "list", execute = function() return "listed" end },
+        \\  },
+        \\}
+        \\jig.tool {
+        \\  name = "probe",
+        \\  execute = function(ctx)
+        \\    local parts = {
+        \\      "docs=" .. tostring(ctx.tools.documents ~= nil),
+        \\      "remote=" .. tostring(ctx.tools.remote ~= nil),
+        \\      "read=" .. tostring(ctx.tools.read ~= nil),
+        \\    }
+        \\    if ctx.tools.documents then
+        \\      parts[#parts + 1] = "search=" .. tostring(ctx.tools.documents.search ~= nil)
+        \\      parts[#parts + 1] = "list=" .. tostring(ctx.tools.documents.list ~= nil)
+        \\    end
+        \\    if ctx.tools.remote then
+        \\      parts[#parts + 1] = "ping=" .. tostring(ctx.tools.remote.ping ~= nil)
+        \\    end
+        \\    return table.concat(parts, ",")
+        \\  end,
+        \\}
+        \\jig.tool {
+        \\  name = "wrapper",
+        \\  extends = "documents.search",
+        \\  execute = function(ctx)
+        \\    assert(ctx.tools.documents ~= nil)
+        \\    local _, err, text = ctx.tools.documents.search.execute({})
+        \\    assert(not err, err)
+        \\    return "wrapped:" .. text
+        \\  end,
+        \\}
+        \\jig.tool {
+        \\  extends = "documents.search",
+        \\  execute = function(ctx)
+        \\    assert(ctx.tools.documents ~= nil)
+        \\    local _, err, text = ctx.tools.documents.search.execute({})
+        \\    assert(not err, err)
+        \\    return "replaced:" .. text
+        \\  end,
+        \\}
+    );
+    var remote: tools.Tool = .{
+        .name = "remote__ping",
+        .description = "Pings.",
+        .parameters_json = "{}",
+        .execute = noopTool,
+    };
+    const Provider = struct {
+        fn list(ptr: *anyopaque, arena: Allocator) Allocator.Error![]const *const tools.Tool {
+            const target: *tools.Tool = @ptrCast(@alignCast(ptr));
+            return arena.dupe(*const tools.Tool, &.{target});
+        }
+        fn settle(_: *anyopaque, _: *Latch, _: Io.Duration) void {}
+    };
+    t.made = t.builder.registry();
+    t.made.dynamic = .{ .ctx = &remote, .list = Provider.list, .settle = Provider.settle };
+    t.host.tool_registry = &t.made;
+    defer t.host.tool_registry = null;
+
+    const AllowNone = struct {
+        fn allows(_: ?*const anyopaque, name: []const u8) bool {
+            return std.mem.eql(u8, name, "read") or std.mem.eql(u8, name, "probe") or
+                std.mem.eql(u8, name, "wrapper");
+        }
+    };
+    const AllowSome = struct {
+        fn allows(_: ?*const anyopaque, name: []const u8) bool {
+            return std.mem.eql(u8, name, "probe") or std.mem.eql(u8, name, "documents__search") or
+                std.mem.eql(u8, name, "remote__ping");
+        }
+    };
+
+    var restricted_ctx = t.dir.context();
+    restricted_ctx.runtime = .{ .tools = .{ .registry = &t.made, .allows = AllowNone.allows } };
+    const none_res = t.made.call(restricted_ctx, t.dir.arena(), "probe", "{}");
+    try testing.expect(!none_res.is_error);
+    try testing.expectEqualStrings("docs=false,remote=false,read=true", none_res.text);
+
+    const wrap_res = t.made.call(restricted_ctx, t.dir.arena(), "wrapper", "{}");
+    try testing.expect(!wrap_res.is_error);
+    try testing.expectEqualStrings("wrapped:base", wrap_res.text);
+
+    const repl_res = t.made.call(restricted_ctx, t.dir.arena(), "documents__search", "{}");
+    try testing.expect(!repl_res.is_error);
+    try testing.expectEqualStrings("replaced:base", repl_res.text);
+
+    var partial_ctx = t.dir.context();
+    partial_ctx.runtime = .{ .tools = .{ .registry = &t.made, .allows = AllowSome.allows } };
+    const some_res = t.made.call(partial_ctx, t.dir.arena(), "probe", "{}");
+    try testing.expect(!some_res.is_error);
+    try testing.expectEqualStrings("docs=true,remote=true,read=false,search=true,list=false,ping=true", some_res.text);
 }
 
 test "jig.tool extends inherits all omitted fields, supports derived names, and rejects unknown base" {

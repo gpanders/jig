@@ -436,6 +436,21 @@ pub const Tools = struct {
         if (self.allows) |allows| if (!allows(self.ctx, name)) return null;
         return self.registry.find(name);
     }
+
+    /// Whether the call may run at least one tool in namespace `name`.
+    pub fn hasNamespace(self: Tools, arena: Allocator, name: []const u8) bool {
+        if (!self.registry.hasNamespace(name)) return false;
+        const allows = self.allows orelse return true;
+        for (self.registry.tools.keys()) |key| {
+            if (Registry.memberOf(key, name) and allows(self.ctx, key)) return true;
+        }
+        const more = self.registry.dynamic orelse return false;
+        const listed = more.list(more.ctx, arena) catch return false;
+        for (listed) |tool| {
+            if (Registry.memberOf(tool.name, name) and allows(self.ctx, tool.name)) return true;
+        }
+        return false;
+    }
 };
 
 /// Interactive actions requested for a running call, identified by index in

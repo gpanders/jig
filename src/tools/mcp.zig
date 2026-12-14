@@ -1178,6 +1178,7 @@ const Connection = struct {
         }
         self.tools = found.items;
         self.remotes = remotes.items;
+        self.by_name = .empty;
         try self.by_name.ensureTotalCapacity(arena, @intCast(self.tools.len));
         for (self.tools, self.remotes) |*tool, *remote| {
             tool.ctx = remote;
