@@ -13,7 +13,11 @@ fn write(w: *Writer, schema: *const ir.Schema) Writer.Error!void {
     if (schema.types.len != 0) try w.writeByte('\n');
     try declare(w, &.{ .name = "ErrorCode", .kind = .enumeration, .fields = schema.errors });
     try w.writeByte('\n');
-    try writeDeclarations(w, &schema.envelopes());
+    try writeDeclarations(w, &.{
+        .{ .name = "Notifications", .kind = .object, .fields = schema.messages },
+        .{ .name = "Requests", .kind = .object, .fields = schema.requests },
+        .{ .name = "Results", .kind = .object, .fields = schema.results },
+    });
 }
 
 pub fn writeDeclarations(w: *Writer, declarations: []const Node) Writer.Error!void {

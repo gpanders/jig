@@ -250,7 +250,16 @@ fn Reader(comptime names: []const NamedType, comptime received: []const type) ty
             return switch (@typeInfo(T)) {
                 .void => .{ .kind = .none },
                 .bool => .{ .kind = .boolean },
-                .int, .float, .comptime_int, .comptime_float => .{ .kind = .number, .target = @typeName(T) },
+                .int => |info| .{ .kind = .number, .number = .{
+                    .integer = true,
+                    .signed = info.signedness == .signed,
+                    .bits = info.bits,
+                } },
+                .float => |info| .{ .kind = .number, .number = .{
+                    .integer = false,
+                    .signed = true,
+                    .bits = info.bits,
+                } },
                 .optional => |info| .{ .kind = .nullable, .fields = try self.child(info.child, key) },
                 .pointer => |info| blk: {
                     if (info.size != .slice) @compileError(@typeName(T));

@@ -729,7 +729,8 @@ test {
     _ = @import("lua/lua.zig");
     _ = @import("lua/LuaActor.zig");
     _ = @import("providers/models.zig");
-    _ = @import("codegen.zig");
+    _ = @import("protocol/codegen.zig");
+    _ = @import("web/codegen.zig");
     _ = @import("protocol/protocol.zig");
     _ = @import("providers/provider.zig");
     _ = @import("providers/strict.zig");

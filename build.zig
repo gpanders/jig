@@ -362,29 +362,41 @@ const ProtocolBuild = struct {
     proxy_ts: std.Build.LazyPath,
 };
 
-fn addProtocol(b: *std.Build) ProtocolBuild {
+fn generator(b: *std.Build, comptime name: []const u8) *std.Build.Step.Run {
     const module = b.createModule(.{
-        .root_source_file = b.path("src/codegen.zig"),
+        .root_source_file = b.path("src/generate_" ++ name ++ ".zig"),
         .target = b.graph.host,
         .optimize = .Debug,
     });
-    const run = b.addRunArtifact(b.addExecutable(.{ .name = "codegen", .root_module = module }));
-    const output = run.addOutputDirectoryArg2("protocol", .{});
+    return b.addRunArtifact(b.addExecutable(.{ .name = "generate-" ++ name, .root_module = module }));
+}
+
+fn addProtocol(b: *std.Build) ProtocolBuild {
+    const output = generator(b, "protocol").addOutputDirectoryArg2("protocol", .{});
     const protocol_ts = output.path(b, "protocol.ts");
-    const proxy_ts = output.path(b, "proxy.ts");
+    const bindings = b.step("protocol-bindings", "Generate core protocol bindings and documentation");
     const generated = b.addUpdateSourceFiles();
     generated.addCopyFileToSource(protocol_ts, "src/web/generated/protocol.ts");
-    generated.addCopyFileToSource(proxy_ts, "src/web/generated/proxy.ts");
     generated.addCopyFileToSource(output.path(b, "protocol.json"), "site/generated/protocol.json");
     const install = b.addInstallDirectory(.{
         .source_dir = output,
         .install_dir = .prefix,
         .install_subdir = "protocol",
     });
+    bindings.dependOn(&install.step);
+    bindings.dependOn(&generated.step);
+
+    const proxy = generator(b, "proxy").addOutputFileArg2("proxy.ts", .{});
+    const proxy_types = b.step("proxy-types", "Generate web proxy declarations");
+    const web = b.addUpdateSourceFiles();
+    web.addCopyFileToSource(proxy, "src/web/generated/proxy.ts");
+    proxy_types.dependOn(&web.step);
+    proxy_types.dependOn(&b.addInstallFile(proxy, "protocol/proxy.ts").step);
+
     const step = b.step("protocol", "Generate protocol declarations and documentation");
-    step.dependOn(&install.step);
-    step.dependOn(&generated.step);
-    return .{ .step = step, .protocol_ts = protocol_ts, .proxy_ts = proxy_ts };
+    step.dependOn(bindings);
+    step.dependOn(proxy_types);
+    return .{ .step = step, .protocol_ts = protocol_ts, .proxy_ts = proxy };
 }
 
 /// Builds the web UI with Vite and returns its manifest. Node.js must be on PATH.

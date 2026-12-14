@@ -1,7 +1,7 @@
 .{
     .imports = .{
         .root = "src",
-        .skip = .{ "codegen.zig", "main.zig", "testing.zig", "testing/Sim.zig", "testing/GuardAllocator.zig", "test_runner.zig", "test_timing.zig", "wasm.zig" },
+        .skip = .{ "generate_protocol.zig", "generate_proxy.zig", "main.zig", "testing.zig", "testing/Sim.zig", "testing/GuardAllocator.zig", "test_runner.zig", "test_timing.zig", "wasm.zig" },
         .modules = .{
             .{ .name = "base" },
             .{ .name = "protocol", .may_import = .{"base"} },

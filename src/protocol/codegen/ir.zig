@@ -13,14 +13,6 @@ pub const Schema = struct {
     messages: []const Node,
     errors: []const Node,
     types: []const Node,
-
-    pub fn envelopes(self: *const Schema) [3]Node {
-        return .{
-            .{ .name = "Notifications", .kind = .object, .fields = self.messages },
-            .{ .name = "Requests", .kind = .object, .fields = self.requests },
-            .{ .name = "Results", .kind = .object, .fields = self.results },
-        };
-    }
 };
 
 pub const Node = struct {
@@ -42,6 +34,17 @@ pub const Node = struct {
         literal,
     },
     target: Text = "",
+    /// The range of a `number` node.
+    number: ?Number = null,
     optional: bool = false,
     fields: []const Node = &.{},
+};
+
+/// The values that a JSON number can hold.
+pub const Number = struct {
+    /// Whether the number is an integer rather than a floating-point number.
+    integer: bool,
+    /// Whether the number can be negative.
+    signed: bool,
+    bits: u16,
 };

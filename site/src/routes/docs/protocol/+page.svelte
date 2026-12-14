@@ -3,7 +3,23 @@
   import ProtocolExplorer from "#lib/ProtocolExplorer.svelte";
   import schema from "$protocol";
 
-  type Field = { name: string; doc: string; kind: string; optional: boolean; target: string; fields: Field[] };
+  type NumberRange = { integer: boolean; signed: boolean; bits: number };
+  type Field = {
+    name: string;
+    doc: string;
+    kind: string;
+    optional: boolean;
+    target: string;
+    number: NumberRange | null;
+    fields: Field[];
+  };
+
+  function numberRange(number: NumberRange | null): string {
+    if (!number) return "";
+    if (!number.integer) return `${number.bits}-bit floating point`;
+    return `${number.signed ? "signed" : "unsigned"} ${number.bits}-bit integer`;
+  }
+
   const guide = docs.pages.find((page) => page.slug === "protocol")!;
   const results = new Map(schema.results.map((item) => [item.name, item]));
   const sections = [
@@ -49,7 +65,7 @@
       {/each}
     </dl>
   {:else if item.kind === "number"}
-    <code>number</code> ({item.target})
+    <code>number</code> ({numberRange(item.number)})
   {:else}
     <code>{item.kind === "json" ? "any JSON value" : item.kind}</code>
   {/if}
@@ -66,8 +82,6 @@
   <h2>Wire reference</h2>
   <p>
     A question mark marks a field you can omit. Use <code>null</code> only where the type permits it.
-    Numeric types use <code>u</code> for unsigned integers, <code>i</code> for signed integers and
-    <code>f</code> for floating point. The number gives the width in bits.
   </p>
   <nav>{#each sections as section}<a href="#{section.title}">{section.title}</a>{/each}</nav>
   {#each sections as { title, items } (title)}
