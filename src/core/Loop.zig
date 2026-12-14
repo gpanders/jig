@@ -2354,8 +2354,8 @@ fn sessionDetails(self: *Loop, agent: *const Node) protocol.AgentDetails {
     }
 
     return .{
-        .id = id,
-        .agent = agent_id,
+        .session_id = id,
+        .agent_id = agent_id,
         .agent_name = agent_name,
         .title = title,
         .cwd = cwd,

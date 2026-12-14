@@ -732,9 +732,9 @@ pub const CacheWarmingInfo = struct {
 /// Agent settings, process information and activity counts.
 pub const AgentDetails = struct {
     /// Session id.
-    id: []const u8 = "",
+    session_id: []const u8 = "",
     /// Agent id.
-    agent: []const u8 = "",
+    agent_id: []const u8 = "",
     /// Agent name.
     agent_name: []const u8 = "",
     /// Agent title.

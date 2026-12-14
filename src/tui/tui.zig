@@ -5153,17 +5153,17 @@ pub const Tui = struct {
 
         try fields.append(arena, .{
             .label = "Session:",
-            .value = details.id,
-            .copy = .{ .name = "session ID", .value = details.id },
+            .value = details.session_id,
+            .copy = .{ .name = "session ID", .value = details.session_id },
         });
-        if (details.agent.len > 0 and !std.mem.eql(u8, details.agent, details.id)) {
+        if (details.agent_id.len > 0 and !std.mem.eql(u8, details.agent_id, details.session_id)) {
             try fields.append(arena, .{
                 .label = "Agent:",
                 .value = if (details.agent_name.len > 0)
-                    try arena.print("{s} ({s})", .{ details.agent, details.agent_name })
+                    try arena.print("{s} ({s})", .{ details.agent_id, details.agent_name })
                 else
-                    details.agent,
-                .copy = .{ .name = "agent ID", .value = details.agent },
+                    details.agent_id,
+                .copy = .{ .name = "agent ID", .value = details.agent_id },
             });
         }
         if (details.title.len > 0) try fields.append(arena, .{ .label = "Title:", .value = details.title });
@@ -13292,8 +13292,8 @@ test "tui.session_info requests the agent's status and shows its details with co
     try harness.apply(.{ .response = .{
         .id = req.id,
         .outcome = .{ .result = .{ .status = .{ .session = .{}, .details = .{
-            .id = try dupe("s1"),
-            .agent = try dupe("s1"),
+            .session_id = try dupe("s1"),
+            .agent_id = try dupe("s1"),
             .title = try dupe("Demo"),
             .cwd = try dupe("/tmp/work"),
             .journal_path = try dupe("/tmp/s1.jsonl"),

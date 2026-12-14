@@ -183,15 +183,15 @@
       <dl class="fields">
         <dt>Session</dt>
         <dd class="copyable">
-          <code class="mono">{details.id}</code>
-          <button type="button" class="copy" onclick={() => copy("id", details!.id)}>
+          <code class="mono">{details.session_id}</code>
+          <button type="button" class="copy" onclick={() => copy("id", details!.session_id)}>
             {copied === "id" ? "Copied" : "Copy"}
           </button>
         </dd>
 
-        {#if details.agent && details.agent !== details.id}
+        {#if details.agent_id && details.agent_id !== details.session_id}
           <dt>Agent</dt>
-          <dd class="mono">{details.agent}{#if details.agent_name} ({details.agent_name}){/if}</dd>
+          <dd class="mono">{details.agent_id}{#if details.agent_name} ({details.agent_name}){/if}</dd>
         {/if}
 
         {#if details.title}

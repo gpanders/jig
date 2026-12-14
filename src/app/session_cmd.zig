@@ -696,9 +696,9 @@ fn cmdInspect(ctx: *Context, args: []const []const u8) !u8 {
         return exit_ok;
     }
     try ctx.stdout.print("session:  {s} (pid {d})\nagent:    {s}\nmodel:    {s}\ncwd:      {s}\n", .{
-        details.id,
+        details.session_id,
         details.pid,
-        details.agent,
+        details.agent_id,
         details.model,
         details.cwd,
     });

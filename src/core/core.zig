@@ -7793,7 +7793,8 @@ test "status returns only the optional fields requested" {
         try probe.waitFor(.response, 2);
         const partial = probe.events.items[1].response.outcome.result.status;
         try testing.expect(partial.details != null);
-        try testing.expectEqualStrings(harness.core.id, partial.details.?.agent);
+        try testing.expectEqualStrings(harness.core.id, partial.details.?.session_id);
+        try testing.expectEqualStrings(harness.core.id, partial.details.?.agent_id);
         try testing.expect(partial.models != null);
         try testing.expect(partial.agents == null);
         try testing.expect(partial.jobs == null);
