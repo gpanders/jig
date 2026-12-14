@@ -3045,3 +3045,120 @@ test "a call highlights its body the first time it shows open" {
     try testing.expectEqualStrings(source, call.call_expanded.text);
     try testing.expect(std.mem.findScalar(?syntax.Kind, call.call_tokens, .keyword) != null);
 }
+
+test "drawing an open call twice while a grammar loads keeps first surface cells valid" {
+    if (helpers.grammars_dir.len == 0) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var languages = try syntax.Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+    defer languages.deinit();
+    const Signaler = struct {
+        const Self = @This();
+        io: std.Io,
+        event: std.Io.Event = .unset,
+
+        fn onReady(ctx: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.event.set(self.io);
+        }
+    };
+    var signaler: Signaler = .{ .io = testing.io };
+    languages.enableAsync(.{ .ctx = &signaler, .call = Signaler.onReady });
+
+    var owned: transcripts.Transcript = .init(testing.allocator);
+    defer owned.deinit();
+    owned.languages = &languages;
+    const call_src = "local alpha = 1";
+    const result_src = "return alpha + 2";
+    const call_body = [_]ui_content.Part{try ui_content.textPart(arena, "text/x-lua", call_src)};
+    const result_body = [_]ui_content.Part{try ui_content.textPart(arena, "text/x-lua", result_src)};
+    owned.apply(.{ .tool_call = try wire.own(@FieldType(protocol.Message, "tool_call"), testing.allocator, .{
+        .id = "call",
+        .name = "lua",
+        .summary = .{ .text = "lua" },
+        .body = &call_body,
+    }) });
+    owned.apply(.{ .tool_result = try wire.own(@FieldType(protocol.Message, "tool_result"), testing.allocator, .{
+        .call_id = "call",
+        .summary = .{ .text = "ok" },
+        .body = &result_body,
+        .is_error = false,
+        .time = 1,
+    }) });
+    const call = owned.items.items[0].tool;
+    call.open = true;
+
+    var memo_a: Memo = .init(testing.allocator);
+    defer memo_a.deinit();
+    var memo_b: Memo = .init(testing.allocator);
+    defer memo_b.deinit();
+
+    const item_a: Item = .{ .transcript = &owned, .index = 0, .separator = false, .memo = &memo_a };
+    const item_b: Item = .{ .transcript = &owned, .index = 0, .separator = false, .memo = &memo_b };
+
+    const surface_a = try item_a.widget().draw(context(arena, 40));
+    try testing.expect(languages.hasLoading());
+    const call_ptr = call.call_expanded.text.ptr;
+    const result_ptr = call.expanded.text.ptr;
+
+    _ = try item_b.widget().draw(context(arena, 40));
+    try testing.expectEqual(call_ptr, call.call_expanded.text.ptr);
+    try testing.expectEqual(result_ptr, call.expanded.text.ptr);
+
+    var drawn_a: std.ArrayList(u8) = .empty;
+    for (0..surface_a.size.height) |row| {
+        try drawn_a.appendSlice(arena, try rowOf(arena, surface_a, @intCast(row)));
+        try drawn_a.append(arena, '\n');
+    }
+    try testing.expect(std.mem.find(u8, drawn_a.items, call_src) != null);
+    try testing.expect(std.mem.find(u8, drawn_a.items, result_src) != null);
+
+    try signaler.event.wait(testing.io);
+    try testing.expect(languages.drainReady());
+
+    _ = try item_a.widget().draw(context(arena, 40));
+    try testing.expect(std.mem.findScalar(?syntax.Kind, call.call_tokens, .keyword) != null);
+    try testing.expect(std.mem.findScalar(?syntax.Kind, call.tokens, .keyword) != null);
+    try testing.expectEqual(@as(usize, 0), call.call_source.len);
+    try testing.expectEqual(@as(usize, 0), call.source.len);
+}
+
+test "tool_result arriving after call highlight still renders result body" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var languages = try syntax.Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+    defer languages.deinit();
+    var owned: transcripts.Transcript = .init(testing.allocator);
+    defer owned.deinit();
+    owned.languages = &languages;
+    const call_body = [_]ui_content.Part{try ui_content.textPart(arena, "text/plain", "call body")};
+    owned.apply(.{ .tool_call = try wire.own(@FieldType(protocol.Message, "tool_call"), testing.allocator, .{
+        .id = "call",
+        .name = "bash",
+        .summary = .{ .text = "echo hi" },
+        .body = &call_body,
+    }) });
+    const call = owned.items.items[0].tool;
+    call.open = true;
+
+    const item: Item = .{ .transcript = &owned, .index = 0, .separator = false };
+    _ = try item.widget().draw(context(arena, 40));
+    try testing.expectEqualStrings("call body", call.call_expanded.text);
+
+    const result_body = [_]ui_content.Part{try ui_content.textPart(arena, "text/plain", "result body")};
+    owned.apply(.{ .tool_result = try wire.own(@FieldType(protocol.Message, "tool_result"), testing.allocator, .{
+        .call_id = "call",
+        .summary = .{ .text = "ok" },
+        .body = &result_body,
+        .is_error = false,
+        .time = 1,
+    }) });
+    _ = try item.widget().draw(context(arena, 40));
+    try testing.expectEqualStrings("result body", call.expanded.text);
+}

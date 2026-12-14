@@ -305,6 +305,7 @@ pub const Languages = struct {
     ready_lock: Io.Mutex = .init,
     completed: std.ArrayList(Completed) = .empty,
     in_flight: usize = 0,
+    generation: u32 = 0,
     shutting_down: bool = false,
 
     /// Creates a highlighter searching `dirs` in order for `<dir>/<lang>/parser.{dylib,so}`
@@ -367,6 +368,7 @@ pub const Languages = struct {
                 assert(slot.* == .loading);
                 slot.* = item.entry;
                 self.in_flight -= 1;
+                self.generation +%= 1;
                 if (item.entry == .loaded) any_loaded = true;
             } else {
                 var owned = item.entry;

@@ -575,7 +575,7 @@ const Region = struct {
                 .width_method = scope.memo.width_method,
                 .texts = texts,
                 .held = if (part == .result) self.body.tool.held else .none,
-                .revision = if (part == .result) self.body.tool.revision else 0,
+                .revision = self.body.tool.revision,
             },
             ctx,
             width,

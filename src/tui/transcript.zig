@@ -73,6 +73,8 @@ pub const ToolResult = struct {
     /// when the call first shows open.
     call_source: ui_content.Body = &.{},
     source: ui_content.Body = &.{},
+    /// Grammar generation at which pending sources were last rendered.
+    highlight_gen: ?u32 = null,
     /// When `Transcript.present` first saw the call, on the awake clock.
     seen_ms: ?i64 = null,
     /// When `Transcript.present` first saw the call's result.
@@ -545,6 +547,7 @@ pub const Transcript = struct {
                 tool.pictures = self.pictures(result.body) catch &.{};
                 ui_content.deinitBody(self.gpa, tool.source);
                 tool.source = self.keepBody(result.body);
+                tool.highlight_gen = null;
                 tool.expanded = .{};
                 tool.tokens = &.{};
                 tool.markdown = false;
@@ -701,10 +704,23 @@ pub const Transcript = struct {
     /// items keep their place, so a view can call it while it draws.
     pub fn highlight(self: *Transcript, index: usize) void {
         const tool = self.items.items[index].tool;
+        if (tool.call_source.len == 0 and tool.source.len == 0) return;
+        const gen: u32 = if (self.languages) |langs| langs.generation else 0;
+        if (tool.highlight_gen == gen) return;
         const waiting = if (self.languages) |langs| langs.hasLoading() else false;
-        if (tool.call_source.len > 0) {
-            const rendered = body_view.render(self.gpa, self.languages, tool.call_source) catch return;
-            const still_loading = waiting or (if (self.languages) |langs| langs.hasLoading() else false);
+        const call_rendered: ?body_view.Rendered = if (tool.call_source.len > 0)
+            body_view.render(self.gpa, self.languages, tool.call_source) catch return
+        else
+            null;
+        const result_rendered: ?body_view.Rendered = if (tool.source.len > 0)
+            body_view.render(self.gpa, self.languages, tool.source) catch {
+                if (call_rendered) |rendered| rendered.deinit(self.gpa);
+                return;
+            }
+        else
+            null;
+        const still_loading = waiting or (if (self.languages) |langs| langs.hasLoading() else false);
+        if (call_rendered) |rendered| {
             tool.call_expanded.deinit(self.gpa);
             if (tool.call_tokens.len > 0) self.gpa.free(tool.call_tokens);
             if (!still_loading) {
@@ -716,9 +732,7 @@ pub const Transcript = struct {
             tool.call_markdown = rendered.markdown;
             tool.revision +%= 1;
         }
-        if (tool.source.len > 0) {
-            const rendered = body_view.render(self.gpa, self.languages, tool.source) catch return;
-            const still_loading = waiting or (if (self.languages) |langs| langs.hasLoading() else false);
+        if (result_rendered) |rendered| {
             tool.expanded.deinit(self.gpa);
             if (tool.tokens.len > 0) self.gpa.free(tool.tokens);
             if (!still_loading) {
@@ -730,6 +744,7 @@ pub const Transcript = struct {
             tool.markdown = rendered.markdown;
             tool.revision +%= 1;
         }
+        tool.highlight_gen = gen;
     }
 
     /// Keeps `body` for lazy rendering when it has displayable content; frees it otherwise.
@@ -819,6 +834,7 @@ pub const Transcript = struct {
         tool.call_markdown = false;
         ui_content.deinitBody(self.gpa, tool.call_source);
         tool.call_source = self.keepBody(call.body);
+        tool.highlight_gen = null;
         tool.streaming = call.streaming;
         if (!call.streaming) self.clearToolProgress(tool);
         tool.revision +%= 1;
