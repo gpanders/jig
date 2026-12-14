@@ -699,6 +699,36 @@ const Item = struct {
         return self.place.hidden or self.transcript.hides(self.item());
     }
 
+    const IconSpan = struct {
+        col: usize,
+        placed: tui_icons.Placement,
+    };
+
+    const IconRow = struct {
+        segments: []const vaxis.Segment,
+        icons: []const IconSpan,
+
+        fn widget(self: *const IconRow) vxfw.Widget {
+            return .{ .userdata = @constCast(self), .drawFn = drawRow };
+        }
+
+        fn drawRow(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+            const self: *const IconRow = @ptrCast(@alignCast(ptr));
+            const rich = try ctx.arena.create(vxfw.RichText);
+            rich.* = .{ .text = self.segments, .softwrap = false, .width_basis = .parent };
+            var row = try rich.widget().draw(ctx);
+            for (self.icons) |span| {
+                if (span.col + span.placed.cols <= row.buffer.len) {
+                    row.buffer[span.col].image = .{
+                        .img_id = span.placed.id,
+                        .options = .{ .size = .{ .rows = span.placed.rows, .cols = span.placed.cols } },
+                    };
+                }
+            }
+            return row;
+        }
+    };
+
     /// The group's row and, below it, the first call while the group is open.
     fn drawGroup(
         self: *const Item,
@@ -707,7 +737,7 @@ const Item = struct {
         group: transcripts.Group,
     ) std.mem.Allocator.Error!vxfw.Surface {
         const arena = ctx.arena;
-        const summary = try self.summaryWidget(arena, group);
+        const summary = try self.summaryWidget(ctx, group);
         const row = try summary.draw(ctx.withConstraints(
             .{ .width = width, .height = 0 },
             .{ .width = width, .height = null },
@@ -750,10 +780,11 @@ const Item = struct {
     /// the count of failed calls.
     fn summaryWidget(
         self: *const Item,
-        arena: std.mem.Allocator,
+        ctx: vxfw.DrawContext,
         group: transcripts.Group,
     ) std.mem.Allocator.Error!vxfw.Widget {
-        const Count = struct { name: []const u8, calls: u32 };
+        const arena = ctx.arena;
+        const Count = struct { name: []const u8, icon: ?[]const u8, calls: u32 };
         var counts: std.ArrayList(Count) = .empty;
         var background = false;
         for (self.transcript.items.items[self.index .. group.last + 1]) |entry| {
@@ -766,9 +797,10 @@ const Item = struct {
                 if (std.mem.eql(u8, known.name, tool.name)) break known;
             } else added: {
                 const added = try counts.addOne(arena);
-                added.* = .{ .name = tool.name, .calls = 0 };
+                added.* = .{ .name = tool.name, .icon = tool.icon, .calls = 0 };
                 break :added added;
             };
+            if (count.icon == null and tool.icon != null) count.icon = tool.icon;
             count.calls += 1;
         }
         const row_style, const name_style = if (background)
@@ -776,13 +808,28 @@ const Item = struct {
         else
             .{ self.theme.tool_done, self.theme.tool_done_name };
         var segments: std.ArrayList(vaxis.Segment) = .empty;
+        var icon_spans: std.ArrayList(IconSpan) = .empty;
+        var col: usize = 0;
         for (counts.items, 0..) |count, index| {
-            if (index > 0) try segments.append(arena, .{ .text = ", ", .style = row_style });
+            if (index > 0) {
+                try segments.append(arena, .{ .text = ", ", .style = row_style });
+                col += 2;
+            }
+            if (self.icons) |cache| if (count.icon) |icon_name| {
+                const color = tui_icons.styleForeground(name_style, self.palette);
+                if (try cache.resolve(icon_name, color, self.palette, ctx.cell_size)) |placed| {
+                    try icon_spans.append(arena, .{ .col = col, .placed = placed });
+                    try segments.append(arena, .{ .text = "   ", .style = row_style });
+                    col += 3;
+                }
+            };
             try segments.append(arena, .{ .text = count.name, .style = name_style });
-            if (count.calls > 1) try segments.append(arena, .{
-                .text = try arena.print(" \u{d7}{d}", .{count.calls}),
-                .style = row_style,
-            });
+            col += ctx.stringWidth(count.name);
+            if (count.calls > 1) {
+                const badge = try arena.print(" \u{d7}{d}", .{count.calls});
+                try segments.append(arena, .{ .text = badge, .style = row_style });
+                col += ctx.stringWidth(badge);
+            }
         }
         try segments.append(arena, .{
             .text = if (group.open) " \u{25be}" else " \u{25b8}",
@@ -792,12 +839,17 @@ const Item = struct {
             self.look.background.resolve(self.now_ms, self.palette)
         else
             self.look.done;
+        const content_widget = if (icon_spans.items.len > 0) blk: {
+            const icon_row = try arena.create(IconRow);
+            icon_row.* = .{ .segments = segments.items, .icons = icon_spans.items };
+            break :blk icon_row.widget();
+        } else try view_text.text(arena, segments.items, .{}, false);
         return nest(
             arena,
             try gutters.gutterStyled(
                 arena,
                 mark,
-                try view_text.text(arena, segments.items, .{}, false),
+                content_widget,
                 self.icons,
                 self.palette,
             ),
@@ -3214,4 +3266,52 @@ test "tool_result arriving after call highlight still renders result body" {
     }) });
     _ = try item.widget().draw(context(arena, 40));
     try testing.expectEqualStrings("result body", call.expanded.text);
+}
+
+test "coalesced tool group row renders tool icons when icons are enabled" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var owned: transcripts.Transcript = .init(testing.allocator);
+    defer owned.deinit();
+    for ([_]struct { id: []const u8, name: []const u8, icon: []const u8 }{
+        .{ .id = "c1", .name = "read", .icon = "file" },
+        .{ .id = "c2", .name = "read", .icon = "file" },
+        .{ .id = "c3", .name = "edit", .icon = "pencil" },
+    }) |entry| {
+        owned.apply(.{ .tool_call = try wire.own(@FieldType(protocol.Message, "tool_call"), testing.allocator, .{
+            .id = entry.id,
+            .name = entry.name,
+            .icon = entry.icon,
+            .summary = .{ .text = "a.zig" },
+        }) });
+        owned.apply(.{ .tool_result = try wire.own(@FieldType(protocol.Message, "tool_result"), testing.allocator, .{
+            .call_id = entry.id,
+            .summary = .{ .text = "ok" },
+            .is_error = false,
+            .time = 1,
+        }) });
+    }
+    const places = try owned.places(arena);
+    try testing.expect(places[0].group != null);
+
+    var icons: tui_icons.Icons = .init(testing.allocator);
+    defer icons.deinit();
+    const item: Item = .{
+        .transcript = &owned,
+        .index = 0,
+        .separator = false,
+        .place = places[0],
+        .icons = &icons,
+    };
+    const surface = try item.widget().draw(context(arena, 60));
+    var image_cols: usize = 0;
+    for (0..surface.size.width) |col| {
+        if (cellAt(surface, @intCast(col), 0)) |cell| {
+            if (cell.image != null) image_cols += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 2), image_cols);
 }

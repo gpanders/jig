@@ -7,6 +7,8 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const editors = @import("../editor.zig");
+const tui_icons = @import("../icons.zig");
+const ui_spinner = @import("../spinner.zig");
 const dialogs = @import("../../protocol/dialog.zig");
 const content = @import("../../protocol/content.zig");
 const themes = @import("theme.zig");
@@ -228,6 +230,8 @@ pub const Dialogs = struct {
     option_hits: std.ArrayList(Hit) = .empty,
     modal_bounds: ?Hit = null,
     modal_option_hits: std.ArrayList(Hit) = .empty,
+    icons: ?*tui_icons.Icons = null,
+    palette: *const ui_spinner.Palette = &.{},
 
     /// Interactive hit region recorded in coordinates local to the last drawn
     /// docked dialog surface.
@@ -925,14 +929,38 @@ const Drawer = struct {
         const show_count = width > count_w + 8;
         const input_w: u16 = if (show_count) width - count_w - 2 else width;
 
+        const accent_style = self.theme.role(.accent);
+        const search_icon: ?tui_icons.Placement = if (self.dialogs) |set|
+            if (set.icons) |cache|
+                try cache.resolve(
+                    "search",
+                    tui_icons.styleForeground(accent_style, set.palette),
+                    set.palette,
+                    self.ctx.cell_size,
+                )
+            else
+                null
+        else
+            null;
         var segs: std.ArrayList(vaxis.Segment) = .empty;
-        try segs.append(arena, .{ .text = "\u{203a} ", .style = self.theme.role(.accent) });
+        try segs.append(arena, .{
+            .text = if (search_icon != null) "   " else "\u{203a} ",
+            .style = accent_style,
+        });
         if (value.len == 0) {
             try segs.append(arena, .{ .text = "Type to filter\u{2026}", .style = self.theme.role(.muted) });
         } else {
             try segs.append(arena, .{ .text = value });
         }
-        const left_surface = try self.line(segs.items, input_w);
+        var left_surface = try self.line(segs.items, input_w);
+        if (search_icon) |placed| {
+            if (left_surface.buffer.len >= placed.cols) {
+                left_surface.buffer[0].image = .{
+                    .img_id = placed.id,
+                    .options = .{ .size = .{ .rows = placed.rows, .cols = placed.cols } },
+                };
+            }
+        }
         var surface = try self.blank(width, 1);
         var children: std.ArrayList(vxfw.SubSurface) = .empty;
         try children.append(arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = left_surface });
@@ -949,7 +977,7 @@ const Drawer = struct {
         }
         surface.children = children.items;
         if (self.cursor) |shape| {
-            const prefix_w: u16 = 2;
+            const prefix_w: u16 = if (search_icon != null) 3 else 2;
             const raw_col = if (value.len == 0)
                 prefix_w
             else

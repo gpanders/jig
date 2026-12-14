@@ -51,6 +51,7 @@ pane_buttons: []const PaneButton = &.{},
 hovered_pane_button: ?PaneButtonKey = null,
 
 pub const PaneAction = enum {
+    info,
     zoom,
     close,
 };
@@ -102,6 +103,8 @@ pub const Pane = struct {
     hide_editor: bool = false,
     /// Whether the pane has the focus, the cursor and the highlighted bar.
     focused: bool = true,
+    /// Whether the pane bar shows a session-info button.
+    can_info: bool = false,
     /// Whether the pane bar shows a zoom/unzoom toggle and whether it is zoomed.
     can_zoom: bool = false,
     zoomed: bool = false,
@@ -307,7 +310,9 @@ fn drawPaneBar(
     var style = self.theme.footer;
     style.reverse = pane.focused;
     const btn_w: u16 = ui_icons.icon_cols;
-    const count: u16 = @as(u16, @intFromBool(pane.can_zoom)) + @as(u16, @intFromBool(pane.can_close));
+    const count: u16 = @as(u16, @intFromBool(pane.can_info)) +
+        @as(u16, @intFromBool(pane.can_zoom)) +
+        @as(u16, @intFromBool(pane.can_close));
     const controls_w: u16 = if (count > 0) count * btn_w + (count - 1) + 2 else 0;
     const show_controls = controls_w > 0 and rect.width >= controls_w + 8;
     const text_w: u16 = if (show_controls) rect.width - controls_w else rect.width;
@@ -338,7 +343,7 @@ fn drawPaneBar(
             .col = rect.x + col,
             .width = btn_w,
         });
-        if (pane.can_zoom) col -= 1;
+        if (pane.can_zoom or pane.can_info) col -= 1;
     }
     if (pane.can_zoom) {
         col -= btn_w;
@@ -349,6 +354,19 @@ fn drawPaneBar(
         try buttons.append(ctx.arena, .{
             .pane_index = pane_index,
             .action = .zoom,
+            .row = rect.y,
+            .col = rect.x + col,
+            .width = btn_w,
+        });
+        if (pane.can_info) col -= 1;
+    }
+    if (pane.can_info) {
+        col -= btn_w;
+        const btn = try self.drawPaneControl(ctx, pane_index, .info, "info", "i", style);
+        try bar_children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = col }, .surface = btn });
+        try buttons.append(ctx.arena, .{
+            .pane_index = pane_index,
+            .action = .info,
             .row = rect.y,
             .col = rect.x + col,
             .width = btn_w,
@@ -505,10 +523,14 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
             try children.append(ctx.arena, box);
         }
     }
-    if (self.dialogs) |set| try children.appendSlice(
-        ctx.arena,
-        try set.drawModals(ctx, self.widget(), &self.theme, self.look.cursor, size),
-    );
+    if (self.dialogs) |set| {
+        set.icons = self.icons;
+        set.palette = self.palette;
+        try children.appendSlice(
+            ctx.arena,
+            try set.drawModals(ctx, self.widget(), &self.theme, self.look.cursor, size),
+        );
+    }
     self.pane_buttons = pane_buttons.items;
     surface.children = children.items;
     return surface;

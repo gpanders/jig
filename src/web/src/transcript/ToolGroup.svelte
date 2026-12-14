@@ -1,6 +1,7 @@
 <script lang="ts">
   import { SvelteMap } from "svelte/reactivity";
   import Block from "../Block.svelte";
+  import Icon from "../Icon.svelte";
   import { usePane } from "../context.ts";
   import { app } from "../state.svelte.ts";
   import { partitionToolGroup } from "./group.ts";
@@ -34,10 +35,18 @@
     openOverrides.set(key, value);
   }
 
-  function countCalls(calls: Tool[]): [string, number][] {
-    const counts = new Map<string, number>();
-    for (const tool of calls) counts.set(tool.call.name, (counts.get(tool.call.name) ?? 0) + 1);
-    return [...counts];
+  function countCalls(calls: Tool[]): { name: string; icon?: string | null; calls: number }[] {
+    const counts = new Map<string, { name: string; icon?: string | null; calls: number }>();
+    for (const tool of calls) {
+      const existing = counts.get(tool.call.name);
+      if (existing) {
+        existing.calls += 1;
+        if (!existing.icon && tool.call.icon) existing.icon = tool.call.icon;
+      } else {
+        counts.set(tool.call.name, { name: tool.call.name, icon: tool.call.icon, calls: 1 });
+      }
+    }
+    return [...counts.values()];
   }
 
   function runningIn(calls: Tool[]): Tool | undefined {
@@ -63,12 +72,12 @@
           >
             <summary>
               <span class="mark {segRunning ? 'running' : 'done'}">{segRunning ? "●" : "✓"}</span>
-              <span>
-                {#each counts as [name, calls], index (name)}{#if index > 0}{", "}{/if}<span class="name">{name}</span>{#if calls > 1}{` ×${calls}`}{/if}{/each}
+              <span class="group-names">
+                {#each counts as entry, index (entry.name)}{#if index > 0}{", "}{/if}<span class="group-tool"><Icon name={entry.icon} class="tool-icon" /><span class="name">{entry.name}</span>{#if entry.calls > 1}{` ×${entry.calls}`}{/if}</span>{/each}
               </span>
               <Stamp time={segment.calls[0].time} />
               {#if current && !open}
-                <span class="current"><span class="name">{current.call.name}</span> <Block block={current.call.summary} /></span>
+                <span class="current"><Icon name={current.call.icon} class="tool-icon" /><span class="name">{current.call.name}</span> <Block block={current.call.summary} /></span>
               {/if}
             </summary>
             {#if open}
@@ -107,6 +116,22 @@
   }
   summary::-webkit-details-marker { display: none; }
   .name { font-weight: 600; }
+  .group-tool {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .group-tool :global(.tool-icon),
+  .current :global(.tool-icon) {
+    width: 13px;
+    height: 13px;
+    flex-shrink: 0;
+    color: var(--muted);
+    vertical-align: -2px;
+  }
+  .current :global(.tool-icon) {
+    margin-right: 4px;
+  }
   .current {
     flex-basis: 100%;
     padding-left: 20px;

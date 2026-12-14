@@ -703,6 +703,22 @@ pub const Tui = struct {
             const target = placed[button.pane_index].leaf;
             self.screen.hovered_pane_button = null;
             switch (button.action) {
+                .info => {
+                    if (self.session != null and target.feed.surface == null) {
+                        if (!self.canRequest()) {
+                            try self.notify(busy);
+                        } else {
+                            const agent = try self.gpa.dupe(u8, self.agentOf(target.feed));
+                            const req: protocol.Request.Method = .{
+                                .status = .{ .agent = agent, .details = true, .usage = true },
+                            };
+                            if (!self.request(req, null)) {
+                                self.gpa.free(agent);
+                                try self.notify(busy);
+                            }
+                        }
+                    }
+                },
                 .zoom => {
                     const tab = self.currentTab();
                     if (tab.layout.count() > 1) {
@@ -6256,6 +6272,7 @@ pub const Tui = struct {
                     null,
                 .hide_editor = pane.feed.surface != null,
                 .focused = pane == self.pane,
+                .can_info = pane.feed.surface == null and self.session != null,
                 .can_zoom = self.currentTab().layout.count() > 1,
                 .zoomed = self.currentTab().zoomed,
                 .can_close = self.workspace.panes.items.len > 1,
@@ -7889,6 +7906,25 @@ test "clicking pane-bar zoom and close buttons toggles zoom and closes the click
     try screen.init(24, 80);
     defer screen.deinit();
     try tui.draw(screen.win);
+
+    var one_info: ?Screen.PaneButton = null;
+    for (tui.screen.pane_buttons) |btn| {
+        if (btn.pane_index == 1 and btn.action == .info) one_info = btn;
+    }
+    const info_btn = one_info.?;
+    const sent_before = harness.sent.requests.items.len;
+    try testing.expect(try tui.handle(.{ .mouse = .{
+        .col = @intCast(info_btn.col),
+        .row = @intCast(info_btn.row),
+        .button = .left,
+        .type = .press,
+        .mods = .{},
+    } }));
+    try testing.expectEqual(sent_before + 1, harness.sent.requests.items.len);
+    const info_req = harness.sent.requests.items[sent_before].method.status;
+    try testing.expect(info_req.details);
+    try testing.expect(info_req.usage);
+    try testing.expectEqualStrings(tui.agentOf(one.feed), info_req.agent.?);
 
     var root_zoom: ?Screen.PaneButton = null;
     for (tui.screen.pane_buttons) |btn| {
