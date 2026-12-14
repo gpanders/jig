@@ -190,7 +190,7 @@ test("surface_removed removes surface, closes panes, and returns last pane to ro
   assert.equal(conn.surfaces.size, 1);
   assert.equal(workspace.panesOf().length, 2);
 
-  conn.handle({ method: "surface_removed", params: { id: "dash" } });
+  conn.handle({ method: "surface_removed", params: "dash" });
   assert.equal(conn.surfaces.size, 0);
   assert.equal(workspace.panesOf().length, 1);
   assert.equal(workspace.focused, agentPane);
@@ -201,7 +201,7 @@ test("surface_removed removes surface, closes panes, and returns last pane to ro
   assert.equal(workspace.panes.size, 1);
   assert.equal(workspace.focused, soloPane);
 
-  conn.handle({ method: "surface_removed", params: { id: "solo" } });
+  conn.handle({ method: "surface_removed", params: "solo" });
   assert.equal(conn.surfaces.size, 0);
   assert.equal(workspace.panes.size, 1);
   assert.equal(soloPane.surface, null);

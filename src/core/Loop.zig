@@ -2401,7 +2401,7 @@ fn flushSurfaces(self: *Loop) void {
         switch (change) {
             .remove => |rem| {
                 if (rem.persist) self.journalSurfaceRemove(rem.id, rem.time);
-                self.send(.{ .surface_removed = .{ .id = rem.id } });
+                self.send(.{ .surface_removed = rem.id });
             },
             .update => |upd| {
                 switch (upd.journal) {
@@ -3379,18 +3379,18 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             self.send(.{ .dialog_closed = dialog_reply.id });
             self.deliver(handler, dialog_reply);
         },
-        .job_stop => |req| {
-            defer self.core.gpa.free(req.id);
-            const num = parseTreeNumber(self.core.id, req.id) orelse return self.fail(reply, .invalid);
+        .job_stop => |id| {
+            defer self.core.gpa.free(id);
+            const num = parseTreeNumber(self.core.id, id) orelse return self.fail(reply, .invalid);
             switch (self.core.jobs.stopById(num)) {
                 .not_found => return self.fail(reply, .unknown_job),
                 .stopped, .not_running => self.answer(reply, .job_stop),
             }
         },
-        .surface_remove => |req| {
-            defer self.core.gpa.free(req.id);
-            if (req.id.len == 0) return self.fail(reply, .invalid);
-            const removed = self.core.removeSurfaceInPlace(req.id) catch return self.fail(reply, .busy);
+        .surface_remove => |id| {
+            defer self.core.gpa.free(id);
+            if (id.len == 0) return self.fail(reply, .invalid);
+            const removed = self.core.removeSurfaceInPlace(id) catch return self.fail(reply, .busy);
             if (removed) {
                 self.flushSurfaces();
                 self.syncIdleCompress(self.rootAgent());

@@ -16719,7 +16719,7 @@ test "a stopped child agent's background job event is dropped" {
     try harness.submit("go");
     try harness.script.waitForCount(4);
     try harness.log.waitForRunEnds(1);
-    const stop_child: Request.Method = .{ .job_stop = .{ .id = try testing.allocator.dupe(u8, "s/1") } };
+    const stop_child: Request.Method = .{ .job_stop = try testing.allocator.dupe(u8, "s/1") };
     try testing.expectEqual(.ok, try harness.roundTrip(stop_child));
     try harness.log.waitForRunEnds(2);
 
@@ -18862,15 +18862,15 @@ test "job_stop from any client stops a running job and validates job ids" {
 
     try testing.expectEqual(
         Answered.invalid,
-        try harness.roundTrip(.{ .job_stop = .{ .id = try testing.allocator.dupe(u8, "bad") } }),
+        try harness.roundTrip(.{ .job_stop = try testing.allocator.dupe(u8, "bad") }),
     );
     try testing.expectEqual(
         Answered.unknown_job,
-        try harness.roundTrip(.{ .job_stop = .{ .id = try testing.allocator.dupe(u8, "s/99") } }),
+        try harness.roundTrip(.{ .job_stop = try testing.allocator.dupe(u8, "s/99") }),
     );
     var other: EventLog = .{ .io = io, .skip = helpers.isState };
     defer other.deinit();
-    try harness.sendFrom(other.deliveries(), .{ .job_stop = .{ .id = try testing.allocator.dupe(u8, "s/1") } });
+    try harness.sendFrom(other.deliveries(), .{ .job_stop = try testing.allocator.dupe(u8, "s/1") });
     try other.waitFor(.response, 1);
     try testing.expect(other.events.items[0].response.outcome == .result);
 
@@ -24810,7 +24810,7 @@ test "non-persisted surfaces skip disk, persisted surfaces reuse body artifacts,
         ui_log.collect();
         var saw_remove = false;
         for (ui_log.events.items) |ev| {
-            if (ev == .surface_removed and std.mem.eql(u8, ev.surface_removed.id, "dash")) saw_remove = true;
+            if (ev == .surface_removed and std.mem.eql(u8, ev.surface_removed, "dash")) saw_remove = true;
         }
         try testing.expect(saw_remove);
         try testing.expect(!harness.core.surfaces.allowsAction("dash", "dash.go"));
@@ -27052,19 +27052,19 @@ test "surface_remove request removes surfaces, broadcasts removal, persists, and
 
             try testing.expectEqual(
                 .invalid,
-                try harness.roundTrip(.{ .surface_remove = .{ .id = try testing.allocator.dupe(u8, "") } }),
+                try harness.roundTrip(.{ .surface_remove = try testing.allocator.dupe(u8, "") }),
             );
 
             try testing.expectEqual(
                 .ok,
-                try harness.roundTrip(.{ .surface_remove = .{ .id = try testing.allocator.dupe(u8, "dash") } }),
+                try harness.roundTrip(.{ .surface_remove = try testing.allocator.dupe(u8, "dash") }),
             );
             try harness.log.waitFor(.surface_removed, 1);
             try second.waitFor(.surface_removed, 1);
 
             try testing.expectEqual(
                 .ok,
-                try harness.roundTrip(.{ .surface_remove = .{ .id = try testing.allocator.dupe(u8, "dash") } }),
+                try harness.roundTrip(.{ .surface_remove = try testing.allocator.dupe(u8, "dash") }),
             );
             try testing.expectEqual(@as(usize, 1), harness.log.count(.surface_removed));
         }

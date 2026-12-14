@@ -59,7 +59,7 @@
         class="icon-button row-action stop"
         title="Stop"
         aria-label="Stop"
-        onclick={() => connection.request("job_stop", { id: job.id })}
+        onclick={() => connection.request("job_stop", job.id)}
       >
         <svg viewBox="0 0 24 24" aria-hidden="true">
           <rect x="5" y="5" width="14" height="14" rx="2.5" fill="currentColor" />

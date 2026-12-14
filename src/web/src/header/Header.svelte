@@ -126,7 +126,7 @@
 
   function removeSurface(id: string) {
     confirmingSurface = null;
-    connection?.request("surface_remove", { id });
+    connection?.request("surface_remove", id);
   }
 
   function keydown(event: KeyboardEvent) {

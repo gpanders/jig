@@ -3872,7 +3872,7 @@ pub const Tui = struct {
             try self.notify("Job already ended");
             return;
         }
-        try self.tryRequest(.{ .job_stop = .{ .id = try self.gpa.dupe(u8, job.id) } });
+        try self.tryRequest(.{ .job_stop = try self.gpa.dupe(u8, job.id) });
     }
 
     fn cancelPendingKeys(self: *Tui) void {
@@ -4336,18 +4336,18 @@ pub const Tui = struct {
         }
     }
 
-    fn onSurfaceRemove(self: *Tui, remove: protocol.SurfaceRemove) !void {
+    fn onSurfaceRemove(self: *Tui, remove: []const u8) !void {
         const gpa = self.gpa;
-        defer gpa.free(remove.id);
+        defer gpa.free(remove);
         for (self.surfaces.items, 0..) |surf, idx| {
-            if (std.mem.eql(u8, surf.id, remove.id)) {
+            if (std.mem.eql(u8, surf.id, remove)) {
                 surf.deinit(gpa);
                 _ = self.surfaces.orderedRemove(idx);
                 break;
             }
         }
         self.dialogs.close(.surface_picker, 0);
-        while (self.workspace.firstPaneOnSurface(remove.id)) |pane| {
+        while (self.workspace.firstPaneOnSurface(remove)) |pane| {
             self.clearDividerState();
             switch (try self.workspace.closeAnyPane(gpa, pane)) {
                 .keep => {
@@ -12851,7 +12851,7 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
     // Pressing x on running job 1 sends job_stop.
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'x', .text = "x" } }));
     const sent = harness.sent.requests.last().?;
-    try testing.expectEqualStrings("s1/1", sent.method.job_stop.id);
+    try testing.expectEqualStrings("s1/1", sent.method.job_stop);
 
     // Moving down selects job 2, moving up returns to job 1, enter opens call row in transcript mode.
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'j', .text = "j" } }));
@@ -12934,7 +12934,7 @@ test "job row stop and open buttons work via mouse outside jobs mode" {
 
     _ = try tui.handle(.{ .mouse = .{ .col = 77, .row = y0, .button = .left, .mods = .{}, .type = .press } });
     _ = try tui.handle(.{ .mouse = .{ .col = 77, .row = y0, .button = .left, .mods = .{}, .type = .release } });
-    try testing.expectEqualStrings("s1/1", harness.sent.requests.last().?.method.job_stop.id);
+    try testing.expectEqualStrings("s1/1", harness.sent.requests.last().?.method.job_stop);
 
     _ = try tui.handle(.{ .mouse = .{ .col = 74, .row = y0, .button = .left, .mods = .{}, .type = .press } });
     _ = try tui.handle(.{ .mouse = .{ .col = 74, .row = y0, .button = .left, .mods = .{}, .type = .release } });
@@ -13657,7 +13657,7 @@ test "surface_removed drops surface, closes panes across tabs, and falls back to
     try testing.expectEqual(@as(usize, 1), tui.surfaces.items.len);
     try testing.expectEqual(@as(usize, 2), tui.workspace.panes.items.len);
 
-    try harness.apply(.{ .surface_removed = .{ .id = try testing.allocator.dupe(u8, "dash") } });
+    try harness.apply(.{ .surface_removed = try testing.allocator.dupe(u8, "dash") });
     try testing.expectEqual(@as(usize, 0), tui.surfaces.items.len);
     try testing.expectEqual(@as(usize, 1), tui.workspace.panes.items.len);
     try testing.expect(tui.pane.feed.surface == null);
@@ -13671,7 +13671,7 @@ test "surface_removed drops surface, closes panes across tabs, and falls back to
     try testing.expectEqualStrings("solo", tui.pane.feed.surface.?);
 
     const before_sent = harness.sent.requests.items.len;
-    try harness.apply(.{ .surface_removed = .{ .id = try testing.allocator.dupe(u8, "solo") } });
+    try harness.apply(.{ .surface_removed = try testing.allocator.dupe(u8, "solo") });
     try testing.expectEqual(@as(usize, 0), tui.surfaces.items.len);
     try testing.expectEqual(@as(usize, 1), tui.workspace.panes.items.len);
     try testing.expect(tui.pane.feed.surface == null);

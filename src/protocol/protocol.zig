@@ -122,12 +122,6 @@ pub const Surface = struct {
     }
 };
 
-/// Removal notification for a session surface.
-pub const SurfaceRemove = struct {
-    /// Identifier of the removed surface.
-    id: []const u8,
-};
-
 /// Conversation history was compacted.
 pub const Compaction = struct {
     /// Token count before compaction.
@@ -1047,7 +1041,7 @@ pub const Message = union(enum) {
     surface_updated: Surface,
     /// A session surface was removed or evicted. Broadcast to all attached
     /// clients.
-    surface_removed: SurfaceRemove,
+    surface_removed: []const u8,
     /// The root agent's working directory changed. Each agent's own
     /// directory is in its `agent_updated`.
     session: struct {
@@ -1319,14 +1313,11 @@ pub const Request = struct {
             args: Json = .{},
         },
         /// Stops the running background job with this `<session>/<n>` id.
-        job_stop: struct {
-            /// Background job id.
-            id: []const u8,
-        },
-        /// Removes the session surface with `id` if present. Broadcasts
+        job_stop: []const u8,
+        /// Removes the session surface with this id if present. Broadcasts
         /// `surface_removed` to attached clients and journals the removal for
-        /// persisted surfaces. Idempotent when no surface has `id`.
-        surface_remove: SurfaceRemove,
+        /// persisted surfaces. Idempotent when no surface has it.
+        surface_remove: []const u8,
         /// The user answered or cancelled an open dialog.
         dialog_reply: dialogs.Reply,
         /// The outcome of the `action_run` with this id: a JSON `result`,

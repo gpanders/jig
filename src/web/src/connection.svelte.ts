@@ -294,8 +294,8 @@ export class Connection {
         break;
       }
       case "surface_removed": {
-        this.surfaces.delete(message.params.id);
-        this.host.onSurfaceRemove?.(message.params.id);
+        this.surfaces.delete(message.params);
+        this.host.onSurfaceRemove?.(message.params);
         break;
       }
       case "ui_options": {
