@@ -1,7 +1,7 @@
 <script lang="ts">
   import Block from "./Block.svelte";
   import { usePane } from "./context.ts";
-  import { bundleView } from "./render.ts";
+  import { surfacePartView } from "./render.ts";
   import ArtifactFrame from "./transcript/ArtifactFrame.svelte";
   import Markdown from "./transcript/Markdown.svelte";
 
@@ -10,15 +10,7 @@
   const parts = $derived.by(() => {
     if (!surface) return [];
     return surface.parts
-      .map((part) => {
-        const bundle = part.bundle ?? {};
-        const markdown = !part.file && typeof bundle["text/markdown"] === "string" ? bundle["text/markdown"] : null;
-        return {
-          title: part.title ?? "",
-          markdown,
-          view: markdown == null ? bundleView(bundle, true, part.file) : null,
-        };
-      })
+      .map((part) => surfacePartView(part))
       .filter((part) => part.markdown != null || part.view != null || part.title);
   });
   const hasData = $derived(surface != null && surface.data !== undefined && surface.data !== null);

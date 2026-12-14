@@ -682,7 +682,7 @@ test("live HTML surface updates JSON data without iframe reload and enforces all
   ].join("");
 
   const luaSurface = (dataLua) =>
-    `lua jig.ui.surfaces.set("live-dash", { title = "Live Dash", body = { { bundle = { ["text/html"] = ${JSON.stringify(html)}, ["text/plain"] = "Live Dash" } } }, data = ${dataLua}, actions = { "surface_echo", "surface_secret_check" } }, { persist = true })`;
+    `lua jig.ui.surfaces.set("live-dash", { title = "Live Dash", body = { { bundle = { ["text/html"] = ${JSON.stringify(html)}, ["text/markdown"] = "# Live Dash", ["application/vnd.jig.segments+json"] = { text = "Live Dash", runs = jig.json.array() }, ["text/plain"] = "Live Dash" } } }, data = ${dataLua}, actions = { "surface_echo", "surface_secret_check" } }, { persist = true })`;
 
   await evaluate(`send(0, ${JSON.stringify(luaSurface('{ step = 1, label = "init" }'))})`);
   await until(`document.querySelector(".surface-view iframe.artifact-frame")`);

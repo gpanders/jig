@@ -298,8 +298,6 @@ export type BundleView =
 export function bundleView(bundle: Record<string, unknown>, interactive = false, file?: File | null): BundleView | null {
   const diff = bundle["text/x-diff"];
   if (diff != null) return { html: diffHtml(String(diff), file ?? undefined) };
-  const segments = bundle["application/vnd.jig.segments+json"] as Block | undefined;
-  if (segments) return { block: segments };
   const plain = typeof bundle["text/plain"] === "string" ? bundle["text/plain"] : "";
   if (interactive) {
     if (typeof bundle["text/html"] === "string") {
@@ -309,6 +307,8 @@ export function bundleView(bundle: Record<string, unknown>, interactive = false,
       return { frame: bundle["image/svg+xml"], caption: plain, kind: "svg" };
     }
   }
+  const segments = bundle["application/vnd.jig.segments+json"] as Block | undefined;
+  if (segments) return { block: segments };
   for (const [mime, value] of Object.entries(bundle)) {
     if (mime === "image/svg+xml" && typeof value === "string") {
       return { image: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(value)}`, alt: plain };
@@ -336,6 +336,26 @@ export function bundleView(bundle: Record<string, unknown>, interactive = false,
     if (!mime.startsWith("image/") && typeof value === "string" && value) return { text: value };
   }
   return null;
+}
+
+export function surfacePartView(part: {
+  title?: string | null;
+  file?: File | null;
+  bundle?: Record<string, unknown>;
+}): { title: string; markdown: string | null; view: BundleView | null } {
+  const bundle = part.bundle ?? {};
+  const hasInteractive =
+    bundle["text/x-diff"] != null ||
+    typeof bundle["text/html"] === "string" ||
+    typeof bundle["image/svg+xml"] === "string";
+  const markdown = !part.file && !hasInteractive && typeof bundle["text/markdown"] === "string"
+    ? bundle["text/markdown"]
+    : null;
+  return {
+    title: part.title ?? "",
+    markdown,
+    view: markdown == null ? bundleView(bundle, true, part.file) : null,
+  };
 }
 
 function escapeAttr(value: string): string {

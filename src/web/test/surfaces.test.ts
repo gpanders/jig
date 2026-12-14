@@ -16,7 +16,7 @@ Object.assign(globalThis, {
 
 const { Connection } = await import("../src/connection.svelte.ts");
 const { dialogsForPane } = await import("../src/dialog/scope.ts");
-const { bundleView } = await import("../src/render.ts");
+const { bundleView, surfacePartView } = await import("../src/render.ts");
 const { Workspace } = await import("../src/workspace.svelte.ts");
 import type { Surface } from "$protocol";
 
@@ -89,6 +89,48 @@ test("bundleView prefers richer entries over a file plain caption", () => {
   assert.match(codeView.html, /const/);
   assert.doesNotMatch(codeView.html, /caption/);
   assert.match(codeView.html, /class="code-note">entry<\/span>/);
+});
+
+test("surfacePartView prefers interactive html/svg and diff over markdown while keeping plain caption", () => {
+  const htmlPart = surfacePartView({
+    title: "Dashboard",
+    bundle: {
+      "text/html": "<div>Interactive</div>",
+      "text/markdown": "# TUI fallback",
+      "text/plain": "One-line caption",
+    },
+  });
+  assert.equal(htmlPart.markdown, null);
+  assert.deepEqual(htmlPart.view, {
+    frame: "<div>Interactive</div>",
+    caption: "One-line caption",
+    kind: "html",
+  });
+
+  const svgPart = surfacePartView({
+    bundle: {
+      "image/svg+xml": "<svg/>",
+      "text/markdown": "# TUI fallback",
+      "text/plain": "SVG caption",
+    },
+  });
+  assert.equal(svgPart.markdown, null);
+  assert.deepEqual(svgPart.view, { frame: "<svg/>", caption: "SVG caption", kind: "svg" });
+
+  const diffPart = surfacePartView({
+    bundle: {
+      "text/x-diff": "@@ -1,1 +1,1 @@\n-old\n+new\n",
+      "text/markdown": "# Notes",
+    },
+  });
+  assert.equal(diffPart.markdown, null);
+  assert.ok(diffPart.view && "html" in diffPart.view);
+
+  const mdPart = surfacePartView({
+    bundle: { "text/markdown": "# Notes", "text/plain": "Notes" },
+  });
+  assert.equal(mdPart.markdown, "# Notes");
+  assert.equal(mdPart.view, null);
 });
 
 test("surface_updated auto-opens one companion split, preserves focus, reuses surface pane, and respects close", () => {

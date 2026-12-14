@@ -34,6 +34,38 @@ test("bundleView renders text/html as sandboxed frame only when interactive is t
 
   const svgDisplay = bundleView(svgBundle, true);
   assert.deepEqual(svgDisplay, { frame: "<svg><circle r='5'/></svg>", caption: "Dot", kind: "svg" });
+
+  const multiHtml = {
+    "text/html": "<h1>Dashboard</h1>",
+    "application/vnd.jig.segments+json": { text: "TUI view", runs: [] },
+    "text/plain": "Dashboard caption",
+  };
+  assert.deepEqual(bundleView(multiHtml, true), {
+    frame: "<h1>Dashboard</h1>",
+    caption: "Dashboard caption",
+    kind: "html",
+  });
+  assert.deepEqual(bundleView(multiHtml, false), { block: { text: "TUI view", runs: [] } });
+
+  const multiSvg = {
+    "image/svg+xml": "<svg><rect/></svg>",
+    "application/vnd.jig.segments+json": { text: "TUI svg", runs: [] },
+    "text/plain": "SVG caption",
+  };
+  assert.deepEqual(bundleView(multiSvg, true), {
+    frame: "<svg><rect/></svg>",
+    caption: "SVG caption",
+    kind: "svg",
+  });
+  assert.deepEqual(bundleView(multiSvg, false), { block: { text: "TUI svg", runs: [] } });
+
+  const withDiff = {
+    "text/x-diff": "@@ -1,1 +1,1 @@\n-a\n+b\n",
+    "text/html": "<h1>Dashboard</h1>",
+    "application/vnd.jig.segments+json": { text: "TUI view", runs: [] },
+  };
+  const diffView = bundleView(withDiff, true);
+  assert.ok(diffView && "html" in diffView);
 });
 
 test("wrapArtifactDocument handles fragments, full documents, script tags, nonces, and CSS sanitization", () => {
