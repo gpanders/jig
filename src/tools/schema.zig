@@ -487,6 +487,103 @@ pub fn backgroundDefault(arena: std.mem.Allocator, parameters_json: []const u8) 
     return (try backgroundSchema(arena, parameters_json)).default;
 }
 
+const max_order_depth: usize = 32;
+
+/// Reorders every object schema's `properties` map in `parameters_json` so
+/// keys listed in `required` come first in their declared order, followed by
+/// remaining keys in ascending lexicographical order. Leaves non-object or
+/// invalid JSON unchanged.
+pub fn orderProperties(
+    arena: std.mem.Allocator,
+    parameters_json: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    if (std.mem.find(u8, parameters_json, "\"properties\"") == null) return parameters_json;
+    var root = std.json.parseFromSliceLeaky(std.json.Value, arena, parameters_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return parameters_json,
+    };
+    if (!try orderValueProperties(arena, &root, 0)) return parameters_json;
+    return Stringify.valueAlloc(arena, root, .{});
+}
+
+fn orderValueProperties(
+    arena: std.mem.Allocator,
+    value: *std.json.Value,
+    depth: usize,
+) std.mem.Allocator.Error!bool {
+    if (depth >= max_order_depth) return false;
+    switch (value.*) {
+        .object => |*obj| {
+            var changed = false;
+            if (obj.getPtr("properties")) |props| {
+                if (props.* == .object and props.object.count() > 1) {
+                    if (try reorderPropertiesMap(arena, &props.object, obj.get("required"))) {
+                        changed = true;
+                    }
+                }
+            }
+            for (obj.values()) |*child| {
+                if (try orderValueProperties(arena, child, depth + 1)) changed = true;
+            }
+            return changed;
+        },
+        .array => |*arr| {
+            var changed = false;
+            for (arr.items) |*item| {
+                if (try orderValueProperties(arena, item, depth + 1)) changed = true;
+            }
+            return changed;
+        },
+        else => return false,
+    }
+}
+
+fn reorderPropertiesMap(
+    arena: std.mem.Allocator,
+    props: *std.json.ObjectMap,
+    required_opt: ?std.json.Value,
+) std.mem.Allocator.Error!bool {
+    var ordered: std.json.ObjectMap = .empty;
+    try ordered.ensureTotalCapacity(arena, props.count());
+    if (required_opt) |required| {
+        if (required == .array) {
+            for (required.array.items) |item| {
+                if (item != .string) continue;
+                const val = props.get(item.string) orelse continue;
+                if (!ordered.contains(item.string)) ordered.putAssumeCapacity(item.string, val);
+            }
+        }
+    }
+    const rest = try arena.alloc([]const u8, props.count() - ordered.count());
+    var count: usize = 0;
+    for (props.keys()) |key| {
+        if (!ordered.contains(key)) {
+            rest[count] = key;
+            count += 1;
+        }
+    }
+    std.debug.assert(count == rest.len);
+    std.mem.sort([]const u8, rest, {}, lessThanKey);
+    for (rest) |key| {
+        if (props.get(key)) |val| ordered.putAssumeCapacity(key, val);
+    }
+    std.debug.assert(ordered.count() == props.count());
+    var changed = false;
+    for (props.keys(), ordered.keys()) |old_key, new_key| {
+        if (!std.mem.eql(u8, old_key, new_key)) {
+            changed = true;
+            break;
+        }
+    }
+    if (!changed) return false;
+    props.* = ordered;
+    return true;
+}
+
+fn lessThanKey(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
 /// The schema of `parameters_json` sent to the model: without the
 /// properties whose `visibility` is `"lua"` and without the `visibility`
 /// keyword.
@@ -822,4 +919,47 @@ test "schema enum lists values, parses valid entries and rejects others" {
         error.InvalidEnumTag,
         std.json.parseFromSliceLeaky(Args, arena, "{\"action\":\"fly\"}", .{}),
     );
+}
+
+test "orderProperties places required keys first then remaining keys alphabetically" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const input =
+        "{\"type\":\"object\",\"properties\":{" ++
+        "\"timeout\":{\"type\":\"number\"}," ++
+        "\"script\":{\"type\":\"string\"}," ++
+        "\"background\":{\"type\":\"boolean\"}," ++
+        "\"description\":{\"type\":\"string\"}," ++
+        "\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\"," ++
+        "\"properties\":{\"b\":{\"type\":\"string\"},\"a\":{\"type\":\"string\"},\"c\":{\"type\":\"string\"}}," ++
+        "\"required\":[\"c\",\"c\",\"missing\"]}}" ++
+        "},\"required\":[\"description\",\"script\",\"description\",\"unknown\"]}";
+    const ordered = try orderProperties(arena, input);
+    try std.testing.expectEqualStrings(
+        "{\"type\":\"object\",\"properties\":{" ++
+            "\"description\":{\"type\":\"string\"}," ++
+            "\"script\":{\"type\":\"string\"}," ++
+            "\"background\":{\"type\":\"boolean\"}," ++
+            "\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\"," ++
+            "\"properties\":{\"c\":{\"type\":\"string\"},\"a\":{\"type\":\"string\"},\"b\":{\"type\":\"string\"}}," ++
+            "\"required\":[\"c\",\"c\",\"missing\"]}}," ++
+            "\"timeout\":{\"type\":\"number\"}" ++
+            "},\"required\":[\"description\",\"script\",\"description\",\"unknown\"]}",
+        ordered,
+    );
+
+    const already = try orderProperties(arena, ordered);
+    try std.testing.expectEqual(ordered.ptr, already.ptr);
+
+    const no_required =
+        "{\"type\":\"object\",\"properties\":{\"z\":{\"type\":\"string\"},\"a\":{\"type\":\"string\"}}}";
+    try std.testing.expectEqualStrings(
+        "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"},\"z\":{\"type\":\"string\"}}}",
+        try orderProperties(arena, no_required),
+    );
+
+    const invalid = "{not json";
+    try std.testing.expectEqual(invalid.ptr, (try orderProperties(arena, invalid)).ptr);
 }

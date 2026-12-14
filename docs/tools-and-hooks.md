@@ -35,7 +35,7 @@ jig.tool {
 
 ## Arguments, failures, and results
 
-`parameters` defines a JSON Schema object. `execute` receives `ctx` and the decoded `args` table:
+`parameters` defines a JSON Schema object. Because Lua tables have no key order, jig serializes each object schema's `properties` keys in `required` order first, then remaining keys in alphabetical order. `execute` receives `ctx` and the decoded `args` table:
 
 ```lua
 jig.tool {

@@ -2629,14 +2629,16 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         if (kind != c.LUA_TTABLE) {
             lua.raise(state, who ++ ": parameters must be a table", .{});
         }
-        break :parameters encode(state, arena, -1, who);
+        const raw = encode(state, arena, -1, who);
+        break :parameters tools.schema.orderProperties(arena, raw) catch outOfMemory(state);
     };
     const result_schema = result_schema: {
         const kind = c.lua_getfield(state, 1, "result");
         defer c.lua_settop(state, -2);
         if (kind == c.LUA_TNIL) break :result_schema if (base) |b| b.result_json else "";
         if (kind != c.LUA_TTABLE) lua.raise(state, who ++ ": result must be a table", .{});
-        break :result_schema encode(state, arena, -1, who);
+        const raw = encode(state, arena, -1, who);
+        break :result_schema tools.schema.orderProperties(arena, raw) catch outOfMemory(state);
     };
     const offered = offered: {
         const kind = c.lua_getfield(state, 1, "actions");
@@ -6429,12 +6431,13 @@ const HookRun = struct {
         const pk = if (lazy_slot != null) c.lua_rawget(state, entry) else c.lua_gettable(state, entry);
         if (lazy_slot != null and pk == c.LUA_TNIL and !lazy_slot.?.params_touched) return;
         if (pk != c.LUA_TTABLE) lua.raise(state, "{s}.parameters must be a table", .{who});
-        const parameters = encode(state, self.arena, -1, who);
+        const raw_parameters = encode(state, self.arena, -1, who);
         const unchanged = if (lazy_slot) |slot|
-            slot.initial_params_json != null and std.mem.eql(u8, parameters, slot.initial_params_json.?)
+            slot.initial_params_json != null and std.mem.eql(u8, raw_parameters, slot.initial_params_json.?)
         else
             false;
         if (unchanged) return;
+        const parameters = tools.schema.orderProperties(self.arena, raw_parameters) catch outOfMemory(state);
         const model_params = tools.schema.forModel(self.arena, parameters) catch outOfMemory(state);
         changed.parameters_json = model_params;
         changed.lua_parameters_json = if (model_params.ptr == parameters.ptr) "" else parameters;
@@ -8944,6 +8947,70 @@ test "turn_start parameter edits update lua_parameters_json and strip lua-only p
         try testing.expect(std.mem.find(u8, read.parameters_json, "\"secret\"") == null);
         try testing.expect(std.mem.find(u8, read.lua_parameters_json, "\"secret\"") != null);
         try testing.expect(std.mem.find(u8, read.lua_parameters_json, "\"visible\"") != null);
+    }
+}
+
+test "Lua tool schemas order properties by required first then alphabetically" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+
+        try t.loadClean(
+            \\jig.tool {
+            \\  name = "ordered",
+            \\  description = "Ordered tool.",
+            \\  background = false,
+            \\  parameters = {
+            \\    type = "object",
+            \\    properties = {
+            \\      zeta = { type = "string" },
+            \\      script = { type = "string" },
+            \\      alpha = { type = "integer" },
+            \\      description = { type = "string" },
+            \\      nested = {
+            \\        type = "object",
+            \\        properties = { b = { type = "string" }, a = { type = "string" }, z = { type = "string" } },
+            \\        required = { "z", "b" },
+            \\      },
+            \\    },
+            \\    required = { "description", "script" },
+            \\  },
+            \\  execute = function() return "ok" end,
+            \\}
+            \\jig.on("turn_start", function(ctx, event)
+            \\  event.tools.ordered.parameters.required = { "script", "description" }
+            \\end)
+        );
+        const defs = try t.builder.registry().definitions(t.dir.arena());
+        const reg_schema = try std.json.parseFromSliceLeaky(
+            std.json.Value,
+            t.dir.arena(),
+            defs.get("ordered").?.parameters_json,
+            .{},
+        );
+        const reg_props = reg_schema.object.get("properties").?.object;
+        try testing.expectEqualDeep(
+            @as([]const []const u8, &.{ "description", "script", "alpha", "nested", "zeta" }),
+            reg_props.keys(),
+        );
+        const nested_props = reg_props.get("nested").?.object.get("properties").?.object;
+        try testing.expectEqualDeep(@as([]const []const u8, &.{ "z", "b", "a" }), nested_props.keys());
+
+        const shown = t.builder.registry().turnStart(t.dir.arena(), .{ .sections = &.{}, .tools = defs }, null);
+        const turn_schema = try std.json.parseFromSliceLeaky(
+            std.json.Value,
+            t.dir.arena(),
+            shown.tools.get("ordered").?.parameters_json,
+            .{},
+        );
+        try testing.expectEqualDeep(
+            @as([]const []const u8, &.{ "script", "description", "alpha", "nested", "zeta" }),
+            turn_schema.object.get("properties").?.object.keys(),
+        );
     }
 }
 
