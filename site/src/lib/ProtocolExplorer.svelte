@@ -2,6 +2,7 @@
   import { onDestroy, tick, untrack } from "svelte";
   import schema from "$protocol";
   import { recipient, scenarios, steps, type Entry, type Step } from "./protocol.ts";
+  import DocText from "./DocText.svelte";
   import Icon from "./Icon.svelte";
 
   let { scenario: initial = "prompt", inline = false }: { scenario?: string; inline?: boolean } = $props();
@@ -160,7 +161,7 @@
       <aside class="detail">
         <p class="direction">{heading(step)}</p>
         <h3><code>{step.kind === "error" ? step.line.error?.code : step.method}</code></h3>
-        <p>{source(step)}</p>
+        <p><DocText text={source(step)} /></p>
         <dl>
           <dt>Received by</dt>
           <dd>{recipient(step)}</dd>

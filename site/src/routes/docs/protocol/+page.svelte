@@ -1,4 +1,5 @@
 <script lang="ts">
+  import DocText from "#lib/DocText.svelte";
   import SidebarPage from "#lib/SidebarPage.svelte";
   import { guideGroups } from "#lib/nav.ts";
   import docs from "$docs";
@@ -36,12 +37,6 @@
   <title>Protocol · jig</title>
 </svelte:head>
 
-{#snippet description(text: string)}
-  {#each text.split("`") as part, index}
-    {#if index % 2}<code>{part}</code>{:else}{part}{/if}
-  {/each}
-{/snippet}
-
 {#snippet shape(item: Field)}
   {#if item.kind === "reference"}
     <a href="#Types-{item.target}"><code>{item.target}</code></a>
@@ -54,7 +49,7 @@
       {i ? ", " : ""}<code>"{field.name}"</code>
     {/each}
     {#each item.fields.filter((f) => f.doc) as field}
-      <div><code>{field.name}</code> {@render description(field.doc)}</div>
+      <div><code>{field.name}</code> <DocText text={field.doc} /></div>
     {/each}
   {:else if item.kind === "object" || item.kind === "variant"}
     {item.kind === "variant" ? "Object with exactly one of these keys" : "Object"}
@@ -63,7 +58,7 @@
         <dt><code>{field.name}{field.optional ? "?" : ""}</code>
           {#if field.kind === "none"}<code>{"{}"}</code>{:else}{@render shape(field)}{/if}
         </dt>
-        <dd>{@render description(field.doc)}</dd>
+        <dd><DocText text={field.doc} /></dd>
       {/each}
     </dl>
   {:else if item.kind === "number"}
@@ -92,7 +87,7 @@
       <nav>{#each items as item}<a href="#{title}-{item.name}"><code>{item.name}</code></a>{/each}</nav>
       {#each items as item (item.name)}
         <h3 id="{title}-{item.name}"><code>{item.name}</code></h3>
-        {#if item.doc}<p>{@render description(item.doc)}</p>{/if}
+        {#if item.doc}<p><DocText text={item.doc} /></p>{/if}
         {#if title === "Types"}
           {@render shape(item)}
         {:else if title !== "Errors"}
@@ -101,7 +96,7 @@
           {#if title === "Requests"}
             {@const result = results.get(item.name)!}
             <p><strong>Result</strong> {#if result.kind === "none"}<code>null</code>{:else}{@render shape(result)}{/if}</p>
-            <p>{@render description(result.doc)}</p>
+            <p><DocText text={result.doc} /></p>
           {/if}
         {/if}
       {/each}
