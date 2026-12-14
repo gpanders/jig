@@ -4,7 +4,7 @@ export type GroupSegment =
   | { kind: "single"; key: string; tool: Tool }
   | { kind: "group"; key: string; calls: Tool[] };
 
-export function partitionToolGroup(calls: Tool[], isFailed: (tool: Tool) => boolean): GroupSegment[] {
+export function partitionToolGroup(calls: Tool[], isSingle: (tool: Tool) => boolean): GroupSegment[] {
   const segments: GroupSegment[] = [];
   let run: Tool[] = [];
 
@@ -20,7 +20,7 @@ export function partitionToolGroup(calls: Tool[], isFailed: (tool: Tool) => bool
 
   for (const tool of calls) {
     if (tool.held === "hidden") continue;
-    if (isFailed(tool)) {
+    if (isSingle(tool)) {
       flush();
       segments.push({ kind: "single", key: tool.call.id, tool });
     } else {

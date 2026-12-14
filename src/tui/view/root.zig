@@ -1628,7 +1628,7 @@ test "assistant text is plain and thinking is italic" {
     try testing.expect(draw_state.fixture.style(2, 2).italic);
 }
 
-test "the calls of an open group take one row each, dimming completed calls and keeping active ones bright" {
+test "open groups dim completed calls while active background and failed calls stay bright on their own rows" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1639,24 +1639,25 @@ test "the calls of an open group take one row each, dimming completed calls and 
     draw_state.tool("read", "a.txt", .ok, "1 line", "", false);
     draw_state.transcript.items.items[0].tool.job_running = true;
     draw_state.tool("read", "b.txt", .ok, "2 lines", "", false);
+    draw_state.tool("read", "c.txt", .ok, "3 lines", "", false);
     draw_state.tool("bash", "false", .failed, "", "boom", false);
-    draw_state.transcript.toggleGroup(0);
+    draw_state.transcript.toggleGroup(1);
 
     try draw_state.redraw();
 
-    try testing.expectEqual(themes.default.running.fg, draw_state.fixture.style(4, 1).fg);
+    try testing.expectEqual(themes.default.running.fg, draw_state.fixture.style(2, 0).fg);
+    try testing.expectEqual(themes.default.tool_running_name, draw_state.fixture.style(4, 0));
+    try testing.expectEqual(themes.default.tool_running, draw_state.fixture.style(10, 0));
     try testing.expectEqual(themes.default.done.fg, draw_state.fixture.style(4, 2).fg);
     try testing.expect(draw_state.fixture.style(4, 2).dim);
-    try testing.expectEqual(themes.default.failed.fg, draw_state.fixture.style(2, 3).fg);
-    try testing.expectEqual(themes.default.tool_running_name, draw_state.fixture.style(6, 1));
-    try testing.expectEqual(themes.default.tool_running, draw_state.fixture.style(12, 1));
     try testing.expectEqual(themes.default.tool_done_name, draw_state.fixture.style(6, 2));
     try testing.expectEqual(themes.default.tool_done, draw_state.fixture.style(12, 2));
-    try testing.expectEqual(themes.default.tool_failed_name, draw_state.fixture.style(4, 3));
-    try testing.expectEqual(themes.default.tool_failed, draw_state.fixture.style(10, 3));
     try testing.expectStringStartsWith(try draw_state.fixture.row(2, arena), "    \u{2713} read  b.txt");
     try testing.expectStringEndsWith(std.mem.trimEnd(u8, try draw_state.fixture.row(2, arena), " "), "2 lines");
-    try testing.expectEqualStrings("", std.mem.trimEnd(u8, try draw_state.fixture.row(4, arena), " "));
+    try testing.expectEqual(themes.default.failed.fg, draw_state.fixture.style(2, 4).fg);
+    try testing.expectEqual(themes.default.tool_failed_name, draw_state.fixture.style(4, 4));
+    try testing.expectEqual(themes.default.tool_failed, draw_state.fixture.style(10, 4));
+    try testing.expectEqualStrings("", std.mem.trimEnd(u8, try draw_state.fixture.row(5, arena), " "));
 }
 
 test "a click on a group's row opens the group, and a click on a call opens only that call" {

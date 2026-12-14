@@ -1,6 +1,5 @@
 <script lang="ts">
   import { SvelteMap } from "svelte/reactivity";
-  import Block from "../Block.svelte";
   import Icon from "../Icon.svelte";
   import { usePane } from "../context.ts";
   import { app } from "../state.svelte.ts";
@@ -14,7 +13,7 @@
 
   const pane = usePane();
   const segments = $derived(
-    partitionToolGroup(group.calls, (tool) => shownState(pane.connection.jobs, tool) === "failed"),
+    partitionToolGroup(group.calls, (tool) => shownState(pane.connection.jobs, tool) !== "done"),
   );
   const openOverrides = new SvelteMap<string, boolean>();
 
@@ -48,10 +47,6 @@
     }
     return [...counts.values()];
   }
-
-  function runningIn(calls: Tool[]): Tool | undefined {
-    return calls.find((tool) => shownState(pane.connection.jobs, tool) === "running");
-  }
 </script>
 
 {#if app.options.tools === "coalesced"}
@@ -62,8 +57,6 @@
           <ToolCall tool={segment.tool} />
         {:else}
           {@const counts = countCalls(segment.calls)}
-          {@const segRunning = segment.calls.some((tool) => shownState(pane.connection.jobs, tool) === "running")}
-          {@const current = runningIn(segment.calls)}
           {@const open = isOpen(segment.key)}
           <details
             class="group"
@@ -71,14 +64,11 @@
             ontoggle={(event) => setOpen(segment.key, (event.currentTarget as HTMLDetailsElement).open)}
           >
             <summary>
-              <span class="mark {segRunning ? 'running' : 'done'}">{segRunning ? "●" : "✓"}</span>
+              <span class="mark done">✓</span>
               <span class="group-names">
                 {#each counts as entry, index (entry.name)}{#if index > 0}{", "}{/if}<span class="group-tool"><Icon name={entry.icon} class="tool-icon" /><span class="name">{entry.name}</span>{#if entry.calls > 1}{` ×${entry.calls}`}{/if}</span>{/each}
               </span>
               <Stamp time={segment.calls[0].time} />
-              {#if current && !open}
-                <span class="current"><Icon name={current.call.icon} class="tool-icon" /><span class="name">{current.call.name}</span> <Block block={current.call.summary} /></span>
-              {/if}
             </summary>
             {#if open}
               <div class="calls">
@@ -121,22 +111,12 @@
     align-items: center;
     gap: 4px;
   }
-  .group-tool :global(.tool-icon),
-  .current :global(.tool-icon) {
+  .group-tool :global(.tool-icon) {
     width: 13px;
     height: 13px;
     flex-shrink: 0;
     color: var(--muted);
     vertical-align: -2px;
-  }
-  .current :global(.tool-icon) {
-    margin-right: 4px;
-  }
-  .current {
-    flex-basis: 100%;
-    padding-left: 20px;
-    color: var(--muted);
-    font: var(--smaller) var(--mono);
   }
   .calls { padding: 2px 11px 10px; display: flex; flex-direction: column; gap: 6px; }
   .flat { display: flex; flex-direction: column; gap: 8px; }

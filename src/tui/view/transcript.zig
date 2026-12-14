@@ -786,13 +786,11 @@ const Item = struct {
         const arena = ctx.arena;
         const Count = struct { name: []const u8, icon: ?[]const u8, calls: u32 };
         var counts: std.ArrayList(Count) = .empty;
-        var background = false;
         for (self.transcript.items.items[self.index .. group.last + 1]) |entry| {
             const tool = switch (entry) {
                 .tool => |tool| if (tool.parent == null and tool.held != .hidden) tool else continue,
                 else => continue,
             };
-            if (tool.visualState() == .background) background = true;
             const count = for (counts.items) |*known| {
                 if (std.mem.eql(u8, known.name, tool.name)) break known;
             } else added: {
@@ -803,10 +801,8 @@ const Item = struct {
             if (count.icon == null and tool.icon != null) count.icon = tool.icon;
             count.calls += 1;
         }
-        const row_style, const name_style = if (background)
-            .{ self.theme.tool_running, self.theme.tool_running_name }
-        else
-            .{ self.theme.tool_done, self.theme.tool_done_name };
+        const row_style = self.theme.tool_done;
+        const name_style = self.theme.tool_done_name;
         var segments: std.ArrayList(vaxis.Segment) = .empty;
         var icon_spans: std.ArrayList(IconSpan) = .empty;
         var col: usize = 0;
@@ -835,10 +831,6 @@ const Item = struct {
             .text = if (group.open) " \u{25be}" else " \u{25b8}",
             .style = self.theme.decoration,
         });
-        const mark: gutters.Mark = if (background)
-            self.look.background.resolve(self.now_ms, self.palette)
-        else
-            self.look.done;
         const content_widget = if (icon_spans.items.len > 0) blk: {
             const icon_row = try arena.create(IconRow);
             icon_row.* = .{ .segments = segments.items, .icons = icon_spans.items };
@@ -848,7 +840,7 @@ const Item = struct {
             arena,
             try gutters.gutterStyled(
                 arena,
-                mark,
+                self.look.done,
                 content_widget,
                 self.icons,
                 self.palette,
@@ -1966,13 +1958,20 @@ test "closed groups count non-failed calls in order while failed calls show on s
     try testing.expect(cellAt(done_row, 9, 0).?.style.dim);
 
     done.items.items[1].tool.job_running = true;
-    const bg_row = try surfaceOf(arena, &done, 0);
-    try testing.expectEqualStrings("  \u{25cc} read \u{d7}2 \u{25b8}", try rowOf(arena, bg_row, 0));
+    try testing.expectEqualSlices(u16, &.{ 1, 1 }, try heightsOf(arena, &done));
+    const ok_row = try surfaceOf(arena, &done, 0);
+    try testing.expect(std.mem.find(u8, try rowOf(arena, ok_row, 0), "\u{2713} read") != null);
+    const bg_row = try surfaceOf(arena, &done, 1);
+    try testing.expect(std.mem.find(u8, try rowOf(arena, bg_row, 0), "\u{25cc} read") != null);
     try testing.expectEqual(default_theme.running, cellAt(bg_row, 2, 0).?.style);
-    try testing.expectEqual(default_theme.tool_running_name, cellAt(bg_row, 4, 0).?.style);
-    try testing.expectEqual(default_theme.tool_running, cellAt(bg_row, 9, 0).?.style);
 
     done.items.items[1].tool.job_running = false;
+    done.items.items[1].tool.job_status = .exited;
+    done.items.items[1].tool.job_code = 0;
+    try testing.expectEqualSlices(u16, &.{ 1, 0 }, try heightsOf(arena, &done));
+    const rejoined = try surfaceOf(arena, &done, 0);
+    try testing.expectEqualStrings("  \u{2713} read \u{d7}2 \u{25b8}", try rowOf(arena, rejoined, 0));
+
     done.items.items[1].tool.job_status = .failed;
     try testing.expectEqualSlices(u16, &.{ 1, 1 }, try heightsOf(arena, &done));
     const bg_fail_row = try surfaceOf(arena, &done, 1);

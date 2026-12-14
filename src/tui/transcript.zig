@@ -1007,8 +1007,7 @@ pub const Transcript = struct {
     }
 
     fn groupable(tool: *const ToolResult) bool {
-        return tool.parent == null and tool.held != .hidden and
-            tool.visualState() != .failed and tool.visualState() != .running;
+        return tool.parent == null and tool.held != .hidden and tool.visualState() == .ok;
     }
 
     fn findGroups(self: *const Transcript, out: []Place) void {
@@ -2446,6 +2445,21 @@ test "running tool calls stay outside coalesced groups and fold in once complete
     const after = try transcript.places(arena);
     try testing.expectEqual(@as(?usize, 2), if (after[0].group) |g| g.last else null);
     try testing.expect(after[2].hidden);
+
+    transcript.items.items[1].tool.job_running = true;
+    const bg = try transcript.places(arena);
+    try testing.expectEqual(@as(?Group, null), bg[0].group);
+    try testing.expectEqual(@as(?Group, null), bg[1].group);
+    try testing.expectEqual(@as(?Group, null), bg[2].group);
+    try testing.expect(!bg[0].hidden);
+    try testing.expect(!bg[1].hidden);
+    try testing.expect(!bg[2].hidden);
+
+    transcript.items.items[1].tool.job_running = false;
+    const settled = try transcript.places(arena);
+    try testing.expectEqual(@as(?usize, 2), if (settled[0].group) |g| g.last else null);
+    try testing.expect(settled[1].hidden);
+    try testing.expect(settled[2].hidden);
 }
 
 test "a call shows nothing until it has run for the show delay" {
