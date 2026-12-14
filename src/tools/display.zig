@@ -10,22 +10,12 @@ const max_surface_id_bytes = 128;
 pub const definition = .{
     .name = "display",
     .description = std.fmt.comptimePrint(
-        \\Show visual or rich content directly to the user, either inline in the
-        \\transcript or on a persistent named `surface` (such as a code walkthrough,
-        \\working document, HTML visualization, SVG diagram, or image).
-        \\Pass `path` for a file on disk (optionally with `start_line`, `end_line`,
-        \\and `annotations` for source code) or `content` with `mime` for inline
-        \\markup. For interactive surfaces with live `data`, allowlisted `actions`,
-        \\ephemeral updates, or removal, use `jig.ui.surfaces` in `lua`.
-        \\Maximum payload size is {d} MB. Displayed content is shown only to the
-        \\user and does not enter model history.
+        \\Show a file or inline content to the user in the transcript or on a named surface.
+        \\The content does not enter model history. The maximum payload is {d} MB.
     , .{max_bytes / (1024 * 1024)}),
     .prompt = &.{
-        "Use display to show charts, diagrams, HTML visualizations, documents, code walkthroughs, or images.",
-        "Omit surface for inline transcript display. Pass surface (e.g. \"walkthrough\") for a persistent side view.",
-        "Pass path for files on disk (with optional start_line, end_line, and annotations) or content with mime.",
-        "For interactive surfaces with live JSON data, allowlisted actions, or removal, use jig.ui.surfaces in lua.",
-        "Displayed content is visible only to the user; use read when you need to inspect a file or image yourself.",
+        "Use display to show content to the user. Use read to inspect it yourself.",
+        "For live data, actions or removal, use jig.ui.surfaces in Lua.",
     },
     .background = false,
     .Args = Args,

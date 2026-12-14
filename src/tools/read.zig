@@ -11,19 +11,16 @@ pub const definition = .{
     .name = "read",
     .description = std.fmt.comptimePrint(
         \\Read a text file or an image. Returns one line per source line formatted
-        \\LINE│ text, where LINE is the 1-based line number. Reads limit lines
-        \\(default {d}) from line offset (default 1). Output is capped at {d} KB, and a
+        \\LINE│ text, where LINE is the 1-based line number. Output is capped at {d} KB. A
         \\line that cannot fit is cut. When lines remain, the output ends with a note
         \\such as [continue with offset=N]. A PNG, JPEG, GIF or WebP image of up to
         \\{d} MB comes back as an image, whatever the file is named. A missing,
         \\unreadable or other binary file, or an offset past the last line, fails the
         \\call.
-    , .{ default_limit, tools.max_output_bytes / 1024, max_image_bytes / (1024 * 1024) }),
+    , .{ tools.max_output_bytes / 1024, max_image_bytes / (1024 * 1024) }),
     .prompt = &.{
-        "Read a file before you change it, so that you know what is there.",
-        "Read several files with several calls in one reply.",
-        "For a large file, read the lines you need with offset and limit.",
-        "Read a screenshot or another image to see it.",
+        "Read files before changing them. Request independent reads in one reply.",
+        "For large files, select the relevant lines with offset and limit.",
     },
     .annotations = tools.Annotations{ .read_only = true },
     .Args = Args,
@@ -32,7 +29,7 @@ pub const definition = .{
 
 pub const Args = struct {
     path: schema.String(.{ .description = "File path, relative to the working directory or absolute." }),
-    offset: ?schema.Integer(.{ .description = "The first line to read, 1-based.", .min = 1 }) = null,
+    offset: ?schema.Integer(.{ .description = "First line to read. Default: 1.", .min = 1 }) = null,
     limit: ?schema.Integer(
         .{ .description = std.fmt.comptimePrint("How many lines to read. Default: {d}.", .{default_limit}), .min = 1 },
     ) = null,

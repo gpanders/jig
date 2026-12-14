@@ -4,17 +4,9 @@ const schema = @import("schema.zig");
 
 pub const definition = .{
     .name = "edit",
-    .description =
-    \\Replace text in an existing file. Each edit replaces old with new. old must
-    \\match the file exactly, including whitespace, and occur exactly once; do not
-    \\include the LINE| prefix of read output. Every edit matches the file as it was
-    \\before the call, so edits must not overlap. Nothing is written when any edit
-    \\fails.
-    ,
+    .description = "Apply non-overlapping replacements to the original file. If any edit fails, nothing is written.",
     .prompt = &.{
-        "Read the file first, and copy old from what you read, without the line numbers.",
-        "Give old enough lines that it occurs once.",
-        "Put all the changes to one file in one call.",
+        "Group all edits to one file in one call.",
     },
     .background = false,
     .Args = Args,
@@ -22,7 +14,10 @@ pub const definition = .{
 };
 
 pub const Edit = struct {
-    old: schema.String(.{ .description = "Exact text to replace; it must occur once in the file.", .min_length = 1 }),
+    old: schema.String(.{
+        .description = "Exact text including whitespace. Omit line numbers from read. Must occur exactly once.",
+        .min_length = 1,
+    }),
     new: schema.String(.{ .description = "Replacement text." }),
 };
 

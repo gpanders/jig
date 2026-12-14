@@ -1534,8 +1534,8 @@ const testing = std.testing;
 test "the read schema matches its expected JSON" {
     try testing.expectEqualStrings(
         "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path, relative " ++
-            "to the working directory or absolute.\"},\"offset\":{\"type\":\"integer\",\"description\":\"The first " ++
-            "line to read, 1-based.\",\"minimum\":1},\"limit\":{\"type\":\"integer\",\"description\":\"How many " ++
+            "to the working directory or absolute.\"},\"offset\":{\"type\":\"integer\",\"description\":\"First " ++
+            "line to read. Default: 1.\",\"minimum\":1},\"limit\":{\"type\":\"integer\",\"description\":\"How many " ++
             "lines to read. Default: 2000.\",\"minimum\":1}},\"required\":[\"path\"]}",
         builtin[0].parameters_json,
     );

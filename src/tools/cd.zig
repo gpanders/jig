@@ -6,11 +6,9 @@ const schema = @import("schema.zig");
 
 pub const definition = .{
     .name = "cd",
-    .description = "Change your working directory. Relative paths, bash commands and the context files of the " ++
-        "system prompt start there from the next call on. The path is absolute or relative to the current " ++
-        "working directory, and the directory must exist.",
+    .description = "Change the working directory for relative paths, commands and context files from the next call.",
     .prompt = &.{
-        "Use cd to work in another directory, such as another workspace of the project, for more than one call.",
+        "Use cd when several calls need the same directory.",
     },
     .visibility = .direct,
     .background = false,
@@ -19,7 +17,7 @@ pub const definition = .{
 };
 
 pub const Args = struct {
-    path: schema.String(.{ .description = "The directory to change to.", .min_length = 1 }),
+    path: schema.String(.{ .description = "Existing directory, absolute or relative.", .min_length = 1 }),
 };
 
 pub const Output = struct { text: []const u8, cwd: []const u8 };

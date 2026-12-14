@@ -592,71 +592,47 @@ test "the built-in tools have their guidelines and namespace descriptions" {
         "- Skip `background=true` for quick calls or when the next step needs the result immediately.\n" ++
         "- Do other work while jobs run, or end your reply to wait. An event arrives when a job finishes. " ++
         "Do not poll `job__status` in a loop.\n\n" ++
-        "## bash\n\n" ++
-        "- Use bash for commands. Commands run in cwd (default: session working directory).\n" ++
-        "- Bash commands are killed when their timeout expires (default: 120 seconds). Background commands " ++
-        "have no timeout.\n" ++
-        "- Filter bash command output with tools like grep, head, tail, or sed to only keep relevant output " ++
-        "in context.\n" ++
-        "- Commands get the session id, the model and the thinking level in `JIG_SESSION_ID`, `JIG_MODEL` and " ++
-        "`JIG_THINKING`.\n" ++
+        \\## bash
+        \\
+        \\- Use bash pipelines to filter large output with grep, head, tail or sed.
         \\
         \\## cd
         \\
-        \\- Use cd to work in another directory, such as another workspace of the project, for more than one call.
+        \\- Use cd when several calls need the same directory.
         \\
         \\## display
         \\
-    ++
-        "\n- Use display to show charts, diagrams, HTML visualizations, documents, code walkthroughs, or images.\n" ++
-        "- Omit surface for inline transcript display. Pass surface (e.g. \"walkthrough\") for a persistent " ++
-        "side view.\n" ++
-        "- Pass path for files on disk (with optional start_line, end_line, and annotations) or content with " ++
-        "mime.\n" ++
-        "- For interactive surfaces with live JSON data, allowlisted actions, or removal, use jig.ui.surfaces in " ++
-        "lua.\n" ++
-        "- Displayed content is visible only to the user; use read when you need to inspect a file or image " ++
-        "yourself.\n\n" ++
+        \\- Use display to show content to the user. Use read to inspect it yourself.
+        \\- For live data, actions or removal, use jig.ui.surfaces in Lua.
+        \\
         \\## edit
         \\
-        \\- Read the file first, and copy old from what you read, without the line numbers.
-        \\- Give old enough lines that it occurs once.
-        \\- Put all the changes to one file in one call.
+        \\- Group all edits to one file in one call.
         \\
         \\## job
         \\
-    ++
-        "\nBackground jobs that this agent started. A tool call with background=true runs as a job and returns " ++
-        "its number. An event arrives when a job ends.\n\n" ++
-        "## lua\n\n" ++
-        "- Use `lua` to combine or filter tool calls, run concurrent batches with `jig.parallel`, or run " ++
-        "multi-step workflows in one call.\n" ++
-        "- Use `background = true` with `timeout = 0` for long-running workflows and polling loops without " ++
-        "extra turns or context bloat.\n" ++
-        "- Use `jig.time.sleep(seconds)` for interruptible waits and polling backoff instead of shell sleeps. " ++
-        "It does not count toward the tool call limit.\n" ++
-        "- Persist structured JSON checkpoints and reusable Lua helper source strings across calls with " ++
-        "`jig.store`. Load stored helpers with text-only `load(jig.store.get(key), \"=\" .. key, \"t\")()`.\n" ++
-        "- Use `jig.models.text(req)` (including inside `jig.parallel`) for stateless classification, " ++
-        "summarization, or extraction without growing conversation context.\n" ++
-        "- Keep intermediate tool output in Lua variables, stay within the tool and model call budgets, and " ++
-        "print concise progress or a final summary (`print` streams live while running).\n" ++
+        \\Manage background jobs started by this agent.
+        \\
+        \\## lua
+        \\
+        \\- Combine tool calls in Lua. Run independent calls with jig.parallel. Return only the results you need.
+        \\- For long workflows use background=true and timeout=0.
+        \\- Use jig.time.sleep(seconds) for interruptible waits without spending tool calls.
+        \\- Save checkpoints and helper source in jig.store. Reload with load(jig.store.get(key), "=helper", "t")().
+        \\- Use jig.models.text for stateless classification, summarization or extraction.
         \\
         \\## read
         \\
-        \\- Read a file before you change it, so that you know what is there.
-        \\- Read several files with several calls in one reply.
-        \\- For a large file, read the lines you need with offset and limit.
-        \\- Read a screenshot or another image to see it.
+        \\- Read files before changing them. Request independent reads in one reply.
+        \\- For large files, select the relevant lines with offset and limit.
         \\
         \\## skill
         \\
-        \\- Load a skill with the skill tool when a task matches its description in the skills section.
+        \\- Load a skill when the task matches its description in the skills section.
         \\
         \\## write
         \\
-        \\- Use write for a new file, or to replace all of a file. It replaces what is there.
-        \\- Parent directories are made for you.
+        \\- Use write for new files or complete replacements.
         \\</section>
     , try render(arena, try withTools(arena, &.{}, offered)));
 }

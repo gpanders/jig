@@ -199,22 +199,16 @@ const description =
 ;
 
 const guidelines: []const []const u8 = &.{
-    "Hand a task to a child agent when it needs many reads or searches whose output you do not need to keep, " ++
-        "or when parts of the work do not depend on each other. Call agent__spawn several times in one reply to " ++
-        "run them at the same time.",
-    "Say in the prompt all that the child agent needs: the goal, the files and what to return.",
-    "Do other work while child agents run, or end your reply to wait. Do not do the work of a child agent that " ++
-        "still runs. To give a child agent more work, send it a message with agent__message.",
-    "The section Agents lists the agents you can start.",
+    "Delegate independent tasks or research when you only need the findings. Spawn independent agents in one reply.",
+    "Include the goal, relevant files and expected result in each prompt. Choose an agent from the Agents section.",
+    "Work on other tasks or end your reply to wait. Avoid duplicating a child's work. " ++
+        "Use agent__message for follow-ups.",
 };
 
 pub const lua_guideline =
-    "For multi-agent loops (such as implement, review, fix), call `jig.tools.agent__spawn` with " ++
-    "`background = false` from a `lua` script (run the `lua` call with `background = true` and `timeout = 0` " ++
-    "for long loops). It waits for the child agent, returns `result.number`, and returns the agent's last " ++
-    "reply as its third return value `text`. `jig.tools.agent__message{ to = result.number, text = ..., " ++
-    "background = false }` then runs the child agent again and returns its next reply the same way. " ++
-    "Without `background = false`, either call returns `result.job` at once. Wait on it later with " ++
+    "For multi-agent loops in Lua, pass `background = false` to `jig.tools.agent__spawn` and " ++
+    "`jig.tools.agent__message` to wait for the child's reply in the third return value. " ++
+    "Address the child with `to = result.number` from spawn. Otherwise wait on `result.job` with " ++
     "`jig.tools.job__wait`.";
 
 pub const message_tool_name = "agent__message";

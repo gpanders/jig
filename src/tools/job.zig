@@ -15,9 +15,7 @@ const tools = @import("tools.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-const namespace_description =
-    "Background jobs that this agent started. A tool call with background=true runs as a job and returns its " ++
-    "number. An event arrives when a job ends.";
+const namespace_description = "Manage background jobs started by this agent.";
 
 const JobId = schema.Integer(.{
     .description = "The number of the job.",
@@ -28,7 +26,7 @@ const JobId = schema.Integer(.{
 pub const status_tool = struct {
     pub const definition = .{
         .name = "job__status",
-        .description = "Show the status of a job, or list every job when id is omitted.",
+        .description = "Show the status of one or all background jobs.",
         .background = false,
         .namespace_description = namespace_description,
         .Args = Args,

@@ -13,7 +13,7 @@ pub const definition = .{
     .name = "skill",
     .description = "Load a skill by name. Returns the skill's base directory and full SKILL.md instructions.",
     .prompt = &.{
-        "Load a skill with the skill tool when a task matches its description in the skills section.",
+        "Load a skill when the task matches its description in the skills section.",
     },
     .visibility = .direct,
     .background = false,

@@ -97,18 +97,11 @@ pub const definition = .{
     .name = "lua",
     .description = "Run a Lua script in a fresh sandboxed VM. Print what you want returned.",
     .prompt = &.{
-        "Use `lua` to combine or filter tool calls, run concurrent batches with `jig.parallel`, or run " ++
-            "multi-step workflows in one call.",
-        "Use `background = true` with `timeout = 0` for long-running workflows and polling loops without " ++
-            "extra turns or context bloat.",
-        "Use `jig.time.sleep(seconds)` for interruptible waits and polling backoff instead of shell sleeps. " ++
-            "It does not count toward the tool call limit.",
-        "Persist structured JSON checkpoints and reusable Lua helper source strings across calls with " ++
-            "`jig.store`. Load stored helpers with text-only `load(jig.store.get(key), \"=\" .. key, \"t\")()`.",
-        "Use `jig.models.text(req)` (including inside `jig.parallel`) for stateless classification, " ++
-            "summarization, or extraction without growing conversation context.",
-        "Keep intermediate tool output in Lua variables, stay within the tool and model call budgets, and " ++
-            "print concise progress or a final summary (`print` streams live while running).",
+        "Combine tool calls in Lua. Run independent calls with jig.parallel. Return only the results you need.",
+        "For long workflows use background=true and timeout=0.",
+        "Use jig.time.sleep(seconds) for interruptible waits without spending tool calls.",
+        "Save checkpoints and helper source in jig.store. Reload with load(jig.store.get(key), \"=helper\", \"t\")().",
+        "Use jig.models.text for stateless classification, summarization or extraction.",
     },
     .visibility = .direct,
     .Args = Args,

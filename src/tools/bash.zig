@@ -12,18 +12,11 @@ const helpers = @import("../testing.zig");
 
 pub const definition = .{
     .name = "bash",
-    .description = "Run a command with bash. `cwd` defaults to the working directory and timeout to 120 seconds. " ++
-        "Stdin is empty and stdout and stderr are merged. The process group is killed on timeout or on user " ++
-        "interrupt. The result is the last 2000 lines or 50 KB of output, then a status line with the exit code and " ++
-        "elapsed time. A non-zero exit code is a normal result, not an error. With `background=true` the command " ++
-        "starts as a job and the call returns at once with its number.",
+    .description = "Run a bash command with empty stdin. Returns the last 2000 lines or 50 KB of merged stdout " ++
+        "and stderr, the exit code and elapsed time. A nonzero exit code is a normal result. An interrupt kills " ++
+        "the process group. The environment includes JIG_SESSION_ID, JIG_MODEL and JIG_THINKING.",
     .prompt = &.{
-        "Use bash for commands. Commands run in cwd (default: session working directory).",
-        "Bash commands are killed when their timeout expires (default: 120 seconds). Background commands have no " ++
-            "timeout.",
-        "Filter bash command output with tools like grep, head, tail, or sed to only keep relevant output in context.",
-        "Commands get the session id, the model and the thinking level in `JIG_SESSION_ID`, `JIG_MODEL` and " ++
-            "`JIG_THINKING`.",
+        "Use bash pipelines to filter large output with grep, head, tail or sed.",
     },
     .Args = Args,
     .execute = execute,
