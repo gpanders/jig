@@ -514,19 +514,19 @@ test "every message is one line and reads back as the same message" {
         .{ .agent_started = .{ .agent = .{
             .id = "s/2",
             .parent = "s/1",
-            .call = "s/1/b",
+            .call_id = "s/1/b",
             .name = "reviewer",
             .title = tricky,
             .cwd = tricky,
         } } },
         .{ .agent_started = .{
-            .agent = .{ .id = "s/1", .parent = "s", .call = "a", .name = "default", .title = "", .cwd = "/w" },
+            .agent = .{ .id = "s/1", .parent = "s", .call_id = "a", .name = "default", .title = "", .cwd = "/w" },
         } },
         .{ .agent_updated = .{
-            .agent = .{ .id = "s", .parent = "", .call = "", .name = "default", .title = tricky, .cwd = "/w" },
+            .agent = .{ .id = "s", .parent = "", .call_id = "", .name = "default", .title = tricky, .cwd = "/w" },
         } },
         .{ .agent_updated = .{
-            .agent = .{ .id = "s", .parent = "", .call = "", .name = "default", .title = "", .cwd = "/w" },
+            .agent = .{ .id = "s", .parent = "", .call_id = "", .name = "default", .title = "", .cwd = "/w" },
             .state = .{
                 .started_ms = 1_700_000_000_000,
                 .activity = .{ .text = tricky, .progress = 40 },
@@ -542,13 +542,13 @@ test "every message is one line and reads back as the same message" {
             },
         } },
         .{ .agent_updated = .{
-            .agent = .{ .id = "s/1", .parent = "s", .call = "a", .name = "default", .title = "", .cwd = "/w" },
+            .agent = .{ .id = "s/1", .parent = "s", .call_id = "a", .name = "default", .title = "", .cwd = "/w" },
             .state = .{ .ended = .{ .reason = .failed, .time = 1_700_000_002_000, .@"error" = tricky } },
         } },
         .{ .job_started = .{
             .id = "s/1",
             .agent = "s",
-            .call = "c1",
+            .call_id = "c1",
             .tool = "bash",
             .summary = "zig build test",
             .progress = "compiling 3/10",

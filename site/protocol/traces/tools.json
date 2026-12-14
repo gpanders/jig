@@ -37,7 +37,7 @@
        "agent": {
         "id": "20260101T120000-5e55a1d0",
         "parent": "",
-        "call": "",
+        "call_id": "",
         "name": "default",
         "title": "",
         "cwd": "/home/ada/project",
@@ -165,7 +165,7 @@
     "agent": {
      "id": "20260101T120000-5e55a1d0",
      "parent": "",
-     "call": "",
+     "call_id": "",
      "name": "default",
      "title": "",
      "cwd": "/home/ada/project",
@@ -236,7 +236,7 @@
     "agent": {
      "id": "20260101T120000-5e55a1d0",
      "parent": "",
-     "call": "",
+     "call_id": "",
      "name": "default",
      "title": "",
      "cwd": "/home/ada/project",
@@ -293,7 +293,7 @@
    "agent": "20260101T120000-5e55a1d0",
    "params": {
     "call_id": "call-command",
-    "started_ms": 1767268800009,
+    "started_ms": 1767268800010,
     "actions": [
      {
       "name": "tool.stop",
@@ -349,7 +349,7 @@
       }
      }
     ],
-    "time": 1767268800013,
+    "time": 1767268800014,
     "elapsed_ms": null
    }
   }
@@ -395,7 +395,7 @@
     "agent": {
      "id": "20260101T120000-5e55a1d0",
      "parent": "",
-     "call": "",
+     "call_id": "",
      "name": "default",
      "title": "",
      "cwd": "/home/ada/project",

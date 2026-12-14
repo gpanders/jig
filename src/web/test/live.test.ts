@@ -27,7 +27,7 @@ test("an idle agent with running jobs shows as idle with jobs running", () => {
 });
 
 test("an agent's hint names it and shows its state and activity", () => {
-  const agent = { id: "s/1", parent: "s/0", call: "c", name: "child", title: "", cwd: "/", model: "m", level: null };
+  const agent = { id: "s/1", parent: "s/0", call_id: "c", name: "child", title: "", cwd: "/", model: "m", level: null };
   assert.equal(agentHint(agent, idleRun), "s/1 · idle");
   assert.equal(agentHint({ ...agent, parent: "" }, idleRun, true), "main · idle with jobs running");
   assert.equal(agentHint(agent, reading), "s/1 · running · Reading");

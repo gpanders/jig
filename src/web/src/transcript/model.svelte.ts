@@ -440,7 +440,7 @@ export function accepts(message: Notification): message is TranscriptMessage {
 
 /** The job that runs the call `id` in the background, if any. */
 export function jobOf(jobs: Map<string, Job>, id: string): Job | undefined {
-  for (const job of jobs.values()) if (job.call === id) return job;
+  for (const job of jobs.values()) if (job.call_id === id) return job;
 }
 
 /** A call's state, counting the job that it moved to the background. */

@@ -113,7 +113,7 @@ test("dialog_opened and finished runs send browser notifications only while the 
   conn.handle({
     method: "agent_started",
     params: {
-      agent: { id: "s1", parent: "", call: "", name: "default", title: "Fix deploy", cwd: "/repo", model: "m", level: null },
+      agent: { id: "s1", parent: "", call_id: "", name: "default", title: "Fix deploy", cwd: "/repo", model: "m", level: null },
       state: { started_ms: 1000, ended: null, activity: null, retry: null, calls: 0, active_ms: 0 },
     },
   });
@@ -137,7 +137,7 @@ test("dialog_opened and finished runs send browser notifications only while the 
   conn.handle({
     method: "agent_updated",
     params: {
-      agent: { id: "s1", parent: "", call: "", name: "default", title: "Fix deploy", cwd: "/repo", model: "m", level: null },
+      agent: { id: "s1", parent: "", call_id: "", name: "default", title: "Fix deploy", cwd: "/repo", model: "m", level: null },
       state: { started_ms: null, ended: { reason: "completed", time: 2000, error: "" }, activity: null, retry: null, calls: 0, active_ms: 0 },
     },
   });

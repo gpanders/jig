@@ -1247,7 +1247,7 @@ pub const Node = struct {
     /// Its number in the tree. The root is 0.
     number: u32 = 0,
     /// The wire id of the call that started it. Empty for the root.
-    call: []const u8 = "",
+    call_id: []const u8 = "",
     /// The name of its definition.
     name: []const u8 = "",
     /// Its title, for the user. Owned by `core.gpa`.
@@ -1364,7 +1364,7 @@ pub const Node = struct {
             .session = .init(session),
             .id = session.id,
             .number = session.number,
-            .call = session.call_id,
+            .call_id = session.call_id,
             .name = if (session.agent) |definition| definition.name else agents.default.name,
             .abort = &session.abort,
             .call_controls = &session.call_controls,
@@ -1390,7 +1390,7 @@ pub const Node = struct {
         var agent: protocol.Agent = .{
             .id = self.id,
             .parent = if (above) |each| each.id else "",
-            .call = self.call,
+            .call_id = self.call_id,
             .name = self.name,
             .title = self.title,
             .cwd = self.cwd,
@@ -2618,7 +2618,7 @@ fn observe(self: *Loop, agent: *const Node, message: protocol.Message) void {
         },
         .tool_output => |output| self.calls.show(self.core.gpa, output.call_id, output.text),
         .tool_result => |result| if (self.calls.end(self.core.gpa, result.call_id)) self.publish(),
-        .job_started => |job| self.calls.attachJob(self.core.gpa, job.call, job.id),
+        .job_started => |job| self.calls.attachJob(self.core.gpa, job.call_id, job.id),
         .job_ended => |ended| self.calls.endJob(self.core.gpa, ended.id),
         else => {},
     }

@@ -1835,7 +1835,7 @@ pub const Core = struct {
         return .{
             .id = id,
             .agent = agent,
-            .call = call,
+            .call_id = call,
             .tool = tool,
             .summary = summary,
             .progress = progress,
@@ -17057,7 +17057,7 @@ fn messageLines(io: std.Io, unload: Core.Unload) !void {
     var tracked = false;
     for (harness.log.events.items) |event| switch (event) {
         .job_started => |job| if (std.mem.eql(u8, job.id, UnloadDir.sid ++ "/2")) {
-            try testing.expectEqualStrings("m1", job.call);
+            try testing.expectEqualStrings("m1", job.call_id);
             tracked = true;
         },
         else => {},
@@ -18617,7 +18617,7 @@ test "background jobs emit lifecycle messages, attach snapshots, replay tails, a
     try testing.expectEqual(@as(usize, 1), attached.snapshot.jobs.len);
     try testing.expectEqualStrings("s/1", attached.snapshot.jobs[0].id);
     try testing.expectEqualStrings("s", attached.snapshot.jobs[0].agent);
-    try testing.expectEqualStrings("b1", attached.snapshot.jobs[0].call);
+    try testing.expectEqualStrings("b1", attached.snapshot.jobs[0].call_id);
     try testing.expectEqualStrings("bash", attached.snapshot.jobs[0].tool);
     try testing.expect(attached.snapshot.jobs[0].status == null);
     try testing.expect(attached.snapshot.jobs[0].ended_ms == null);
@@ -18998,14 +18998,14 @@ test "background jobs use the tool call summary for generic tools and bash, and 
     for (second.events.items) |ev| {
         if (ev != .job_started) continue;
         const job = ev.job_started;
-        if (std.mem.eql(u8, job.call, "c1")) {
+        if (std.mem.eql(u8, job.call_id, "c1")) {
             try testing.expectEqualStrings("build release artifact", job.summary);
             build_job_id = job.id;
             saw_build = true;
-        } else if (std.mem.eql(u8, job.call, "c2")) {
+        } else if (std.mem.eql(u8, job.call_id, "c2")) {
             try testing.expectEqualStrings("echo hi  in sub", job.summary);
             saw_bash = true;
-        } else if (std.mem.eql(u8, job.call, "c3")) {
+        } else if (std.mem.eql(u8, job.call_id, "c3")) {
             try testing.expectEqualStrings("default: Audit protocol framing", job.summary);
             agent_job_id = job.id;
             saw_agent = true;
@@ -19131,7 +19131,7 @@ test "a nested child agent's reply goes to the agent that started it, whatever i
             .{
                 .id = "s/1",
                 .parent = "s",
-                .call = "a",
+                .call_id = "a",
                 .name = "default",
                 .title = "outer",
                 .cwd = "/work",
@@ -19140,7 +19140,7 @@ test "a nested child agent's reply goes to the agent that started it, whatever i
             .{
                 .id = "s/2",
                 .parent = "s/1",
-                .call = "s/1/p/q",
+                .call_id = "s/1/p/q",
                 .name = "default",
                 .title = "inner",
                 .cwd = "/work",
@@ -19487,11 +19487,11 @@ test "after a restart, the child agents of the session's files are in the tree, 
             agent.model = "";
         }
         try testing.expectEqualDeep(&[_]protocol.Agent{
-            .{ .id = sid, .parent = "", .call = "", .name = "default", .title = "", .cwd = "/work", .model = "" },
+            .{ .id = sid, .parent = "", .call_id = "", .name = "default", .title = "", .cwd = "/work", .model = "" },
             .{
                 .id = first_id,
                 .parent = sid,
-                .call = "a",
+                .call_id = "a",
                 .name = "default",
                 .title = "look around",
                 .cwd = "/work",
@@ -19500,7 +19500,7 @@ test "after a restart, the child agents of the session's files are in the tree, 
             .{
                 .id = second_id,
                 .parent = first_id,
-                .call = first_id ++ "/b",
+                .call_id = first_id ++ "/b",
                 .name = "default",
                 .title = "dig",
                 .cwd = "/work",
@@ -19659,7 +19659,7 @@ test "UIs learn when an agent joins the tree, and it stays after its work ends" 
             .{
                 .id = "s",
                 .parent = "",
-                .call = "",
+                .call_id = "",
                 .name = "default",
                 .title = "",
                 .cwd = "/work",
@@ -19668,7 +19668,7 @@ test "UIs learn when an agent joins the tree, and it stays after its work ends" 
             .{
                 .id = "s/1",
                 .parent = "s",
-                .call = "a",
+                .call_id = "a",
                 .name = "default",
                 .title = "look around",
                 .cwd = "/work",
@@ -19677,7 +19677,7 @@ test "UIs learn when an agent joins the tree, and it stays after its work ends" 
             .{
                 .id = "s/2",
                 .parent = "s/1",
-                .call = "s/1/b",
+                .call_id = "s/1/b",
                 .name = "default",
                 .title = "dig",
                 .cwd = "/work",
@@ -19696,7 +19696,7 @@ test "UIs learn when an agent joins the tree, and it stays after its work ends" 
             .{
                 .id = "s/1",
                 .parent = "s",
-                .call = "a",
+                .call_id = "a",
                 .name = "default",
                 .title = "look around",
                 .cwd = "/work",
@@ -19705,7 +19705,7 @@ test "UIs learn when an agent joins the tree, and it stays after its work ends" 
             .{
                 .id = "s/2",
                 .parent = "s/1",
-                .call = "s/1/b",
+                .call_id = "s/1/b",
                 .name = "default",
                 .title = "dig",
                 .cwd = "/work",

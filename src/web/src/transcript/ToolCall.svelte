@@ -44,7 +44,7 @@
   const calls = $derived(visibleChildren.length);
   const spawned = $derived.by(() => {
     for (const agent of pane.connection.agents.values()) {
-      if (agent.call === tool.call.id) return agent;
+      if (agent.call_id === tool.call.id) return agent;
     }
     return null;
   });

@@ -83,7 +83,7 @@ fn message(kind: Kind) Message {
             .agent = .{
                 .id = dupe("s"),
                 .parent = dupe(""),
-                .call = dupe(""),
+                .call_id = dupe(""),
                 .name = dupe("default"),
                 .title = dupe(""),
                 .cwd = dupe(""),

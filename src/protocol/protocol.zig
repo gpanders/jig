@@ -265,7 +265,7 @@ pub const Agent = struct {
     /// The id of the agent that started it. Empty for the root.
     parent: []const u8,
     /// The call that started it. A call's `parent` names it. Empty for the root.
-    call: []const u8,
+    call_id: []const u8,
     /// The name of its definition.
     name: []const u8,
     /// Its title, for the user.
@@ -345,7 +345,7 @@ pub const Job = struct {
     /// Id of the agent that started this job.
     agent: []const u8,
     /// Tool call id that started this job.
-    call: []const u8 = "",
+    call_id: []const u8 = "",
     /// Tool name that started this job.
     tool: []const u8,
     /// Short one-line description for display.
@@ -1448,7 +1448,7 @@ test "the tail of output starts at a line, or inside a line longer than the tail
 
 test "an agent snapshot pairs metadata with run state" {
     const snapshot: AgentSnapshot = .{
-        .agent = .{ .id = "s/1", .parent = "s", .call = "c", .name = "n", .title = "t", .cwd = "/w" },
+        .agent = .{ .id = "s/1", .parent = "s", .call_id = "c", .name = "n", .title = "t", .cwd = "/w" },
         .state = .{
             .ended = .{ .reason = .failed, .time = 7, .@"error" = "boom" },
             .activity = .{ .text = "Reading" },
@@ -1459,7 +1459,7 @@ test "an agent snapshot pairs metadata with run state" {
     const text = try std.json.Stringify.valueAlloc(testing.allocator, snapshot, options);
     defer testing.allocator.free(text);
     try testing.expectEqualStrings(
-        \\{"agent":{"id":"s/1","parent":"s","call":"c","name":"n","title":"t","cwd":"/w","model":""},"state":{
+        \\{"agent":{"id":"s/1","parent":"s","call_id":"c","name":"n","title":"t","cwd":"/w","model":""},"state":{
     ++
         \\"ended":{"reason":"failed","time":7,"error":"boom"},"activity":{"text":"Reading"},"calls":2,"active_ms":0}}
     , text);

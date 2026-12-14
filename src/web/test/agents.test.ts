@@ -15,7 +15,7 @@ function makeAgent(num: number, parent = "s1"): Agent {
   return {
     id: `s1/${num}`,
     parent,
-    call: `call-${num}`,
+    call_id: `call-${num}`,
     name: "default",
     title: `Task ${num}`,
     cwd: "/work",
@@ -104,7 +104,7 @@ test("partitionPickerAgents orders urgent active agents and root ahead of newest
   const root: Agent = {
     id: "s1",
     parent: null,
-    call: "",
+    call_id: "",
     name: "default",
     title: "Main",
     cwd: "/work",

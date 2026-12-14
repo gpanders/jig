@@ -235,7 +235,7 @@ export class Connection {
   handle(message: Notification) {
     if (message.method === "tool_progress") {
       for (const job of this.jobs.values()) {
-        if (!job.status && job.call === message.params.call_id) {
+        if (!job.status && job.call_id === message.params.call_id) {
           this.jobs.set(job.id, { ...job, progress: message.params.text, display: message.params.display });
         }
       }

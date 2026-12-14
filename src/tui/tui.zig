@@ -3324,9 +3324,9 @@ pub const Tui = struct {
 
     fn onJobStart(self: *Tui, job: protocol.Job) !void {
         if (self.feedOf(job.agent)) |feed| {
-            feed.transcript.startJob(job.call, job.status, job.code, job.result);
+            feed.transcript.startJob(job.call_id, job.status, job.code, job.result);
             if (job.status == null and (job.progress.len > 0 or job.display.text.len > 0)) {
-                feed.transcript.setJobProgress(job.call, job.progress, job.display);
+                feed.transcript.setJobProgress(job.call_id, job.progress, job.display);
             }
         }
         for (self.jobs.items) |*existing| {
@@ -3360,7 +3360,7 @@ pub const Tui = struct {
             job.result = ended.result;
             job.ended_ms = ended.ended_ms;
             const feed = self.feedOf(job.agent) orelse return;
-            feed.transcript.endJob(job.call, ended.status, ended.code, job.result);
+            feed.transcript.endJob(job.call_id, ended.status, ended.code, job.result);
             return;
         }
         content.deinitBody(self.gpa, ended.result);
@@ -3372,7 +3372,7 @@ pub const Tui = struct {
         defer self.jobs.unlockPointers();
         var updated = false;
         for (self.jobs.items) |*job| {
-            if (job.status != null or !std.mem.eql(u8, job.call, prog.call_id)) continue;
+            if (job.status != null or !std.mem.eql(u8, job.call_id, prog.call_id)) continue;
             const next_progress = if (prog.text.len > 0) self.gpa.dupe(u8, prog.text) catch continue else "";
             const next_display = if (prog.display.text.len > 0) prog.display.dupe(self.gpa) catch {
                 if (next_progress.len > 0) self.gpa.free(next_progress);
@@ -3415,7 +3415,7 @@ pub const Tui = struct {
     }
 
     fn showAgentLine(self: *Tui, agent: protocol.Agent) !void {
-        if (agent.call.len == 0) return;
+        if (agent.call_id.len == 0) return;
         const feed = self.feedOf(agent.parent) orelse return;
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
@@ -3435,7 +3435,7 @@ pub const Tui = struct {
             else => try arena.print(" \u{b7} {d} calls", .{agent_run.calls}),
         };
         const generation = feed.transcript.generation;
-        try feed.transcript.setAgentLine(agent.call, try arena.print("{s}{s}", .{ state, calls }));
+        try feed.transcript.setAgentLine(agent.call_id, try arena.print("{s}{s}", .{ state, calls }));
         if (feed.transcript.generation == generation) return;
         self.screen.last = null;
         self.dropFrames(feed);
@@ -3446,9 +3446,9 @@ pub const Tui = struct {
         defer self.jobs.unlockPointers();
         for (self.jobs.items) |job| {
             if (!std.mem.eql(u8, job.agent, self.agentOf(feed))) continue;
-            feed.transcript.startJob(job.call, job.status, job.code, job.result);
+            feed.transcript.startJob(job.call_id, job.status, job.code, job.result);
             if (job.status == null and (job.progress.len > 0 or job.display.text.len > 0)) {
-                feed.transcript.setJobProgress(job.call, job.progress, job.display);
+                feed.transcript.setJobProgress(job.call_id, job.progress, job.display);
             }
         }
     }
@@ -3511,7 +3511,7 @@ pub const Tui = struct {
         indent: bool,
         changes_at: *?i64,
     ) std.mem.Allocator.Error!View.JobRow {
-        const openable = pane.feed.transcript.hasCall(job.call);
+        const openable = pane.feed.transcript.hasCall(job.call_id);
         const stoppable = job.status == null;
         const row_hint = if (in_jobs_mode and selected)
             try self.formatJobModeHint(arena, openable, stoppable)
@@ -3846,7 +3846,7 @@ pub const Tui = struct {
 
     fn openJob(self: *Tui, pane: *Pane, id: []const u8) !void {
         const job = self.findJobById(id) orelse return;
-        const idx = pane.feed.transcript.openCall(job.call) orelse {
+        const idx = pane.feed.transcript.openCall(job.call_id) orelse {
             try self.notify("Job call is not in this transcript");
             return;
         };
@@ -4625,7 +4625,7 @@ pub const Tui = struct {
         const call = self.pane.view.focusedCall(&self.pane.feed.transcript) orelse return false;
         const parent = self.agentOf(self.pane.feed);
         for (self.agents.items) |agent| {
-            if (!std.mem.eql(u8, agent.call, call) or !std.mem.eql(u8, agent.parent, parent)) continue;
+            if (!std.mem.eql(u8, agent.call_id, call) or !std.mem.eql(u8, agent.parent, parent)) continue;
             try self.openPane(agent.id, parsed.split);
             return true;
         }
@@ -6665,7 +6665,14 @@ const Harness = struct {
     /// Applies an `agent_updated` with the agent's current metadata and
     /// the run state `state`.
     fn updateAgent(self: *Harness, id: []const u8, state: protocol.AgentState) !void {
-        var agent: protocol.Agent = .{ .id = id, .parent = "", .call = "", .name = "default", .title = "", .cwd = "" };
+        var agent: protocol.Agent = .{
+            .id = id,
+            .parent = "",
+            .call_id = "",
+            .name = "default",
+            .title = "",
+            .cwd = "",
+        };
         if (self.tui.session) |session| agent.model = session.model;
         for (self.tui.agents.items) |known| {
             if (std.mem.eql(u8, known.id, id)) agent = known;
@@ -6990,7 +6997,7 @@ fn startAgentCall(harness: *Harness, activity: []const u8, calls: u32) !void {
         .agent = .{
             .id = try dupe("s/1"),
             .parent = try dupe("s"),
-            .call = try dupe("c1"),
+            .call_id = try dupe("c1"),
             .name = try dupe("default"),
             .title = try dupe("look"),
             .cwd = try dupe("/tmp"),
@@ -7043,7 +7050,7 @@ test "an agent call row shows its agent's state, activity and calls as they chan
         .agent = .{
             .id = try dupe("s/1"),
             .parent = try dupe("s"),
-            .call = try dupe("c1"),
+            .call_id = try dupe("c1"),
             .name = try dupe("default"),
             .title = try dupe("look"),
             .cwd = try dupe("/tmp"),
@@ -7462,7 +7469,7 @@ test "Switch agent lists agents and switches the focused pane's feed" {
     try harness.apply(.{ .agent_started = .{
         .agent = .{
             .id = try dupe("s"),
-            .call = try dupe(""),
+            .call_id = try dupe(""),
             .parent = try dupe(""),
             .name = try dupe("default"),
             .title = try dupe("main"),
@@ -7473,7 +7480,7 @@ test "Switch agent lists agents and switches the focused pane's feed" {
     try harness.apply(.{ .agent_started = .{
         .agent = .{
             .id = try dupe("s/1"),
-            .call = try dupe("x"),
+            .call_id = try dupe("x"),
             .parent = try dupe("s"),
             .name = try dupe("default"),
             .title = try dupe("look"),
@@ -7484,7 +7491,7 @@ test "Switch agent lists agents and switches the focused pane's feed" {
     try harness.apply(.{ .agent_started = .{
         .agent = .{
             .id = try dupe("s/2"),
-            .call = try dupe("s/1/y"),
+            .call_id = try dupe("s/1/y"),
             .parent = try dupe("s/1"),
             .name = try dupe("reviewer"),
             .title = try dupe("check the diff"),
@@ -7639,7 +7646,7 @@ fn splitHarness(io: std.Io, harness: *Harness) !void {
         try harness.apply(.{ .agent_started = .{
             .agent = .{
                 .id = try dupe(id),
-                .call = try dupe(""),
+                .call_id = try dupe(""),
                 .parent = try dupe("s"),
                 .name = try dupe("default"),
                 .title = try dupe(title),
@@ -8399,11 +8406,11 @@ test "the TUI takes each agent's run state from the attach response" {
     try harness.tui.attach(harness.sent.sink());
     const agents = try testing.allocator.alloc(protocol.AgentSnapshot, 2);
     agents[0] = .{
-        .agent = .{ .id = try dupe("s"), .parent = "", .call = "", .name = "", .title = "", .cwd = "" },
+        .agent = .{ .id = try dupe("s"), .parent = "", .call_id = "", .name = "", .title = "", .cwd = "" },
         .state = .{ .ended = .{ .reason = .failed, .time = 3, .@"error" = try dupe("boom\nmore") } },
     };
     agents[1] = .{
-        .agent = .{ .id = try dupe("s/1"), .parent = try dupe("s"), .call = "", .name = "", .title = "", .cwd = "" },
+        .agent = .{ .id = try dupe("s/1"), .parent = try dupe("s"), .call_id = "", .name = "", .title = "", .cwd = "" },
         .state = .{
             .started_ms = 5,
             .activity = .{ .text = try dupe("Reading"), .progress = 40 },
@@ -8492,7 +8499,7 @@ test "the footer shows the focused pane's agent with its model, cwd and usage" {
     try harness.apply(.{ .agent_started = .{
         .agent = .{
             .id = try dupe("s"),
-            .call = try dupe(""),
+            .call_id = try dupe(""),
             .parent = try dupe(""),
             .name = try dupe("default"),
             .title = try dupe("main"),
@@ -8504,7 +8511,7 @@ test "the footer shows the focused pane's agent with its model, cwd and usage" {
     try harness.apply(.{ .agent_started = .{
         .agent = .{
             .id = try dupe("s/1"),
-            .call = try dupe("c"),
+            .call_id = try dupe("c"),
             .parent = try dupe("s"),
             .name = try dupe("default"),
             .title = try dupe("look"),
@@ -8627,7 +8634,7 @@ test "action hints show inline on running tools, queued prompts, and background 
     try harness.apply(.{ .job_started = .{
         .id = try dupe("s/1"),
         .agent = try dupe(harness.tui.agentOf(harness.tui.pane.feed)),
-        .call = try dupe("c1"),
+        .call_id = try dupe("c1"),
         .tool = try dupe("bash"),
         .summary = try dupe("sleep 10"),
         .started_ms = 1000,
@@ -8982,7 +8989,7 @@ test "a child agent's selection shows in its pane, where ctrl+t steps from its l
     try harness.apply(.{ .agent_started = .{
         .agent = .{
             .id = try dupe("s/1"),
-            .call = try dupe("c"),
+            .call_id = try dupe("c"),
             .parent = try dupe("s"),
             .name = try dupe("default"),
             .title = try dupe("look"),
@@ -9012,7 +9019,7 @@ test "a dialog names the agent that asks once the session has child agents" {
     try harness.apply(.{ .agent_started = .{
         .agent = .{
             .id = try dupe("s"),
-            .call = try dupe(""),
+            .call_id = try dupe(""),
             .parent = try dupe(""),
             .name = try dupe("default"),
             .title = try dupe("main"),
@@ -9029,7 +9036,7 @@ test "a dialog names the agent that asks once the session has child agents" {
     try harness.apply(.{ .agent_started = .{
         .agent = .{
             .id = try dupe("s/1"),
-            .call = try dupe("c"),
+            .call_id = try dupe("c"),
             .parent = try dupe("s"),
             .name = try dupe("reviewer"),
             .title = try dupe(""),
@@ -10588,7 +10595,7 @@ test "tui.rename_session pre-fills the focused agent's title and sends agent_upd
         .agent = .{
             .id = try testing.allocator.dupe(u8, tui.rootId()),
             .parent = try testing.allocator.dupe(u8, ""),
-            .call = try testing.allocator.dupe(u8, ""),
+            .call_id = try testing.allocator.dupe(u8, ""),
             .name = try testing.allocator.dupe(u8, "default"),
             .title = try testing.allocator.dupe(u8, "Old title"),
             .cwd = try dupe("/work"),
@@ -10626,7 +10633,7 @@ test "tui.rename_session pre-fills the focused agent's title and sends agent_upd
     try harness.apply(.{ .agent_started = .{
         .agent = .{
             .id = try dupe("s/1"),
-            .call = try dupe("c1"),
+            .call_id = try dupe("c1"),
             .parent = try dupe(tui.rootId()),
             .name = try dupe("default"),
             .title = try dupe("look"),
@@ -10680,7 +10687,7 @@ test "window title pushes, writes deduplicated OSC 2, respects empty option, and
         .agent = .{
             .id = try testing.allocator.dupe(u8, "sess-1"),
             .parent = try testing.allocator.dupe(u8, ""),
-            .call = try testing.allocator.dupe(u8, ""),
+            .call_id = try testing.allocator.dupe(u8, ""),
             .name = try testing.allocator.dupe(u8, "default"),
             .title = try testing.allocator.dupe(u8, "Fix\x1b]2;bad\x07 titles"),
             .cwd = try dupe("/work"),
@@ -10695,7 +10702,7 @@ test "window title pushes, writes deduplicated OSC 2, respects empty option, and
         .agent = .{
             .id = try testing.allocator.dupe(u8, "sess-1"),
             .parent = try testing.allocator.dupe(u8, ""),
-            .call = try testing.allocator.dupe(u8, ""),
+            .call_id = try testing.allocator.dupe(u8, ""),
             .name = try testing.allocator.dupe(u8, "default"),
             .title = try testing.allocator.dupe(u8, "Ignored"),
             .cwd = try dupe("/work"),
@@ -12450,7 +12457,7 @@ fn makeAgentJob(
     return .{
         .id = try gpa.dupe(u8, id),
         .agent = try gpa.dupe(u8, agent),
-        .call = try gpa.dupe(u8, call),
+        .call_id = try gpa.dupe(u8, call),
         .tool = try gpa.dupe(u8, tool),
         .summary = try gpa.dupe(u8, summary),
         .started_ms = started_ms,
@@ -13130,7 +13137,7 @@ test "zoom hides unfocused panes and jobs mode checks the focused pane's agent" 
     try harness.apply(.{ .job_started = .{
         .id = try dupe("s/j1"),
         .agent = try dupe("s"),
-        .call = try dupe("c1"),
+        .call_id = try dupe("c1"),
         .tool = try dupe("bash"),
         .summary = try dupe("sleep 1"),
         .started_ms = 1,
@@ -13156,7 +13163,7 @@ test "openAgentPicker falls back to agent name when title is empty" {
         .agent = .{
             .id = try dupe("s/1"),
             .parent = try dupe("s"),
-            .call = try dupe("c1"),
+            .call_id = try dupe("c1"),
             .name = try dupe("researcher"),
             .title = try dupe(""),
             .cwd = try dupe("/tmp"),
@@ -13177,7 +13184,7 @@ test "openAgentPicker caps finished child agents and expands them on selection" 
         .agent = .{
             .id = try dupe("s"),
             .parent = try dupe(""),
-            .call = try dupe(""),
+            .call_id = try dupe(""),
             .name = try dupe("default"),
             .title = try dupe("main"),
             .cwd = try dupe("/tmp"),
@@ -13190,7 +13197,7 @@ test "openAgentPicker caps finished child agents and expands them on selection" 
             .agent = .{
                 .id = id,
                 .parent = try dupe("s"),
-                .call = try dupe("c"),
+                .call_id = try dupe("c"),
                 .name = try dupe("default"),
                 .title = title,
                 .cwd = try dupe("/tmp"),

@@ -1142,7 +1142,7 @@ test "Tracker tracks subtree quiescence, running jobs, dialogs, failures, and re
     const root_agent: protocol.Agent = .{
         .id = "s1",
         .parent = "",
-        .call = "",
+        .call_id = "",
         .name = "root",
         .title = "",
         .cwd = "/tmp",
@@ -1150,7 +1150,7 @@ test "Tracker tracks subtree quiescence, running jobs, dialogs, failures, and re
     const child_agent: protocol.Agent = .{
         .id = "s1/1",
         .parent = "s1",
-        .call = "c1",
+        .call_id = "c1",
         .name = "child",
         .title = "",
         .cwd = "/tmp",
@@ -1237,7 +1237,7 @@ test "after a resync, Tracker matches only once the target's replay ends, with t
     const root_agent: protocol.Agent = .{
         .id = "s1",
         .parent = "",
-        .call = "",
+        .call_id = "",
         .name = "root",
         .title = "",
         .cwd = "/tmp",
@@ -1276,7 +1276,7 @@ test "Tracker clears reply on user_message and counts new ended time across resy
     const root_agent: protocol.Agent = .{
         .id = "s1",
         .parent = "",
-        .call = "",
+        .call_id = "",
         .name = "root",
         .title = "",
         .cwd = "/tmp",
@@ -1290,7 +1290,7 @@ test "Tracker clears reply on user_message and counts new ended time across resy
     try tracker.apply(.{ .message = .{ .job_started = .{
         .id = "s1/1",
         .agent = "s1",
-        .call = "c1",
+        .call_id = "c1",
         .tool = "bash",
         .summary = "old",
         .started_ms = 10,
@@ -1356,7 +1356,7 @@ test "callTracking clears pre-subscribe resync when subscribe succeeds" {
         .agents = &.{.{ .agent = .{
             .id = "s1",
             .parent = "",
-            .call = "",
+            .call_id = "",
             .name = "root",
             .title = "",
             .cwd = "/tmp",

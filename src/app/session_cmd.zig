@@ -634,7 +634,7 @@ const InspectOpts = struct {
 const CompactJob = struct {
     id: []const u8,
     agent: []const u8,
-    call: []const u8,
+    call_id: []const u8,
     tool: []const u8,
     summary: []const u8,
     progress: []const u8,
@@ -753,7 +753,7 @@ fn writeInspectJson(
         dst.* = .{
             .id = job.id,
             .agent = job.agent,
-            .call = job.call,
+            .call_id = job.call_id,
             .tool = job.tool,
             .summary = job.summary,
             .progress = job.progress,
