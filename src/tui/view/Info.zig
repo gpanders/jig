@@ -10,11 +10,15 @@ const Allocator = std.mem.Allocator;
 const themes = @import("theme.zig");
 const Theme = themes.Theme;
 const view_text = @import("text.zig");
+const ui_icons = @import("../icons.zig");
+const ui_spinner = @import("../spinner.zig");
 
 const max_width = 96;
 const button = "Copy";
 const hint_copy = "Click Copy \u{00b7} Esc close";
+const hint_copy_icon = "Click icon to copy \u{00b7} Esc close";
 const hint_close = "Esc close";
+pub const copied_feedback_ms: i64 = 1500;
 
 gpa: Allocator,
 /// Holds the shown title, fields and tables.
@@ -27,6 +31,9 @@ tables: []const Table = &.{},
 bounds: ?Rect = null,
 /// The copy buttons on the screen after the last draw.
 buttons: std.ArrayList(Button) = .empty,
+hovered_field: ?u32 = null,
+copied_field: ?u32 = null,
+copied_until_ms: ?i64 = null,
 
 pub const Field = struct {
     label: []const u8,
@@ -126,6 +133,9 @@ pub fn close(self: *Info) void {
     self.tables = &.{};
     self.bounds = null;
     self.buttons.clearRetainingCapacity();
+    self.hovered_field = null;
+    self.copied_field = null;
+    self.copied_until_ms = null;
 }
 
 pub fn isOpen(self: *const Info) bool {
@@ -138,10 +148,42 @@ pub fn hover(self: *const Info, row: u16, col: u16) bool {
     return false;
 }
 
-/// The result of a left click at screen cell `(row, col)`.
-pub fn click(self: *const Info, row: u16, col: u16) Click {
+/// Updates the hovered copy button from screen cell `(row, col)`.
+pub fn setHover(self: *Info, row: u16, col: u16) struct { hovered: bool, changed: bool } {
+    var next: ?u32 = null;
     for (self.buttons.items) |item| {
-        if (item.rect.contains(row, col)) return .{ .copy = self.fields[item.field].copy.? };
+        if (item.rect.contains(row, col)) {
+            next = item.field;
+            break;
+        }
+    }
+    const changed = next != self.hovered_field;
+    self.hovered_field = next;
+    return .{ .hovered = next != null, .changed = changed };
+}
+
+/// Sets when the copied checkmark feedback expires, in monotonic milliseconds.
+pub fn setCopiedUntil(self: *Info, until_ms: i64) void {
+    self.copied_until_ms = until_ms;
+}
+
+/// Clears copied checkmark feedback once `now_ms` reaches its deadline.
+pub fn expireCopied(self: *Info, now_ms: i64) bool {
+    const until = self.copied_until_ms orelse return false;
+    if (now_ms < until) return false;
+    self.copied_field = null;
+    self.copied_until_ms = null;
+    return true;
+}
+
+/// The result of a left click at screen cell `(row, col)`.
+pub fn click(self: *Info, row: u16, col: u16) Click {
+    for (self.buttons.items) |item| {
+        if (item.rect.contains(row, col)) {
+            self.copied_field = item.field;
+            // lint-ignore: J011 -- buttons are only appended for fields with non-null copy
+            return .{ .copy = self.fields[item.field].copy.? };
+        }
     }
     const bounds = self.bounds orelse return .none;
     return if (bounds.contains(row, col)) .none else .close;
@@ -154,6 +196,8 @@ pub fn draw(
     ctx: vxfw.DrawContext,
     owner: vxfw.Widget,
     theme: *const Theme,
+    palette: *const ui_spinner.Palette,
+    icons: ?*ui_icons.Icons,
     size: vxfw.Size,
 ) Allocator.Error!?vxfw.SubSurface {
     self.bounds = null;
@@ -166,12 +210,13 @@ pub fn draw(
     var body: std.ArrayList(vxfw.SubSurface) = .empty;
     var hits: std.ArrayList(Button) = .empty;
     const copies = self.hasCopies();
-    var row = try self.drawFields(ctx, theme, inner, body_max, copies, &body, &hits);
+    const use_icons = icons != null;
+    var row = try self.drawFields(ctx, owner, theme, palette, icons, inner, body_max, copies, &body, &hits);
     row = try self.drawTables(ctx, theme, inner, body_max, row, &body);
 
     const body_height = @min(row, body_max);
     const height = body_height + 4;
-    const surface = try self.drawFrame(ctx, owner, theme, width, height, body_height, copies, body.items);
+    const surface = try self.drawFrame(ctx, owner, theme, width, height, body_height, copies, use_icons, body.items);
 
     const top: u16 = (size.height - height) / 2;
     const left: u16 = (size.width - width) / 2;
@@ -195,7 +240,10 @@ fn hasCopies(self: *const Info) bool {
 fn drawFields(
     self: *const Info,
     ctx: vxfw.DrawContext,
+    owner: vxfw.Widget,
     theme: *const Theme,
+    palette: *const ui_spinner.Palette,
+    icons: ?*ui_icons.Icons,
     inner: u16,
     body_max: u16,
     copies: bool,
@@ -203,7 +251,7 @@ fn drawFields(
     hits: *std.ArrayList(Button),
 ) Allocator.Error!u16 {
     const arena = ctx.arena;
-    const button_width: u16 = @intCast(ctx.stringWidth(button));
+    const button_width: u16 = if (icons != null) ui_icons.icon_cols else @intCast(ctx.stringWidth(button));
     const button_room: u16 = if (copies) button_width + 2 else 0;
     const max_label: u16 = inner -| button_room -| 1;
     var label_width: u16 = 0;
@@ -222,17 +270,51 @@ fn drawFields(
         const value = try wrapped(ctx, &.{.{ .text = field.value }}, value_width, body_max - row);
         try body.append(arena, .{ .origin = .{ .row = row, .col = label_width }, .surface = value });
         if (field.copy != null) {
+            const field_idx: u32 = @intCast(index);
             const col = inner - button_width;
-            const drawn = try line(ctx, &.{.{ .text = button, .style = theme.role(.accent) }}, button_width);
+            const drawn = try self.drawCopyButton(ctx, owner, theme, palette, icons, field_idx, button_width);
             try body.append(arena, .{ .origin = .{ .row = row, .col = col }, .surface = drawn });
             try hits.append(arena, .{
                 .rect = .{ .row = row, .col = col, .height = 1, .width = button_width },
-                .field = @intCast(index),
+                .field = field_idx,
             });
         }
         row += @max(value.size.height, 1);
     }
     return row;
+}
+
+fn drawCopyButton(
+    self: *const Info,
+    ctx: vxfw.DrawContext,
+    owner: vxfw.Widget,
+    theme: *const Theme,
+    palette: *const ui_spinner.Palette,
+    icons: ?*ui_icons.Icons,
+    field_idx: u32,
+    button_width: u16,
+) Allocator.Error!vxfw.Surface {
+    const is_copied = self.copied_field == field_idx;
+    const is_hovered = self.hovered_field == field_idx;
+    if (icons) |cache| {
+        const kind: ui_icons.Kind = if (is_copied) .check else .copy;
+        const color = if (is_copied)
+            theme.role(.added).fg
+        else if (is_hovered)
+            theme.strong.fg
+        else
+            theme.role(.accent).fg;
+        if (try cache.resolve(kind, color, palette, ctx.cell_size)) |placement| {
+            return ui_icons.iconSurface(ctx.arena, owner, placement, .{});
+        }
+    }
+    const style = if (is_copied)
+        theme.role(.added)
+    else if (is_hovered)
+        theme.strong
+    else
+        theme.role(.accent);
+    return line(ctx, &.{.{ .text = button, .style = style }}, button_width);
 }
 
 fn drawTables(
@@ -286,6 +368,7 @@ fn drawFrame(
     height: u16,
     body_height: u16,
     copies: bool,
+    use_icons: bool,
     body: []const vxfw.SubSurface,
 ) Allocator.Error!vxfw.Surface {
     const arena = ctx.arena;
@@ -311,7 +394,7 @@ fn drawFrame(
             .surface = child.surface,
         });
     }
-    const footer_text = if (copies) hint_copy else hint_close;
+    const footer_text = if (copies) (if (use_icons) hint_copy_icon else hint_copy) else hint_close;
     const footer = try line(ctx, &.{.{ .text = footer_text, .style = theme.role(.hint) }}, inner);
     try children.append(arena, .{ .origin = .{ .row = rule + 1, .col = 2 }, .surface = footer });
     if (self.title.len > 0) {
@@ -360,7 +443,8 @@ fn drawInfo(info: *Info, arena: Allocator, size: vxfw.Size) !struct { sub: vxfw.
         .max = .{ .width = size.width, .height = size.height },
         .cell_size = .{},
     };
-    const sub = (try info.draw(ctx, owner, &themes.default, size)).?;
+    const palette: ui_spinner.Palette = .{};
+    const sub = (try info.draw(ctx, owner, &themes.default, &palette, null, size)).?;
     var rows: std.ArrayList([]const u8) = .empty;
     var lines = std.mem.splitScalar(u8, try surfaceText(arena, sub.surface), '\n');
     while (lines.next()) |text| try rows.append(arena, text);
@@ -456,7 +540,9 @@ test "a closed box draws nothing and a tiny screen does not underflow" {
         .max = .{ .width = 40, .height = 12 },
         .cell_size = .{},
     };
-    try testing.expectEqual(null, try info.draw(ctx, owner, &themes.default, .{ .width = 40, .height = 12 }));
+    const palette: ui_spinner.Palette = .{};
+    const box_size: vxfw.Size = .{ .width = 40, .height = 12 };
+    try testing.expectEqual(null, try info.draw(ctx, owner, &themes.default, &palette, null, box_size));
 
     try info.show("Info", &.{.{ .label = "Id:", .value = "s1" }}, &.{});
     const sizes = [_]vxfw.Size{
@@ -465,7 +551,7 @@ test "a closed box draws nothing and a tiny screen does not underflow" {
         .{ .width = 100, .height = 1 },
     };
     for (sizes) |size| {
-        _ = try info.draw(ctx, owner, &themes.default, size);
+        _ = try info.draw(ctx, owner, &themes.default, &palette, null, size);
     }
     info.close();
     try testing.expect(!info.isOpen());
@@ -507,4 +593,64 @@ test "a narrow screen keeps long labels and copy buttons inside the box without 
         }
         try testing.expect(std.mem.find(u8, result.rows[1], "Copy") != null);
     }
+}
+
+fn placedImageId(surf: vxfw.Surface) ?u32 {
+    for (surf.buffer) |cell| {
+        if (cell.image) |img| return img.img_id;
+    }
+    for (surf.children) |child| {
+        if (placedImageId(child.surface)) |id| return id;
+    }
+    return null;
+}
+
+test "copy buttons render vector icons with hover and copied checkmark states when icons are enabled" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var info: Info = .init(testing.allocator);
+    defer info.deinit();
+    var icons: ui_icons.Icons = .init(testing.allocator);
+    defer icons.deinit();
+    const palette: ui_spinner.Palette = .{};
+    const owner: vxfw.Widget = .{ .userdata = &info, .drawFn = undefined };
+    const size: vxfw.Size = .{ .width = 50, .height = 12 };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena,
+        .min = .{},
+        .max = .{ .width = size.width, .height = size.height },
+        .cell_size = .{ .width = 16, .height = 32 },
+    };
+
+    try info.show("Info", &.{
+        .{ .label = "Id:", .value = "s1", .copy = .{ .name = "ID", .value = "s1" } },
+    }, &.{});
+
+    const idle_sub = (try info.draw(ctx, owner, &themes.default, &palette, &icons, size)).?;
+    const idle_id = placedImageId(idle_sub.surface).?;
+    try testing.expectEqual(@as(usize, 1), info.buttons.items.len);
+    const hit = info.buttons.items[0].rect;
+    try testing.expectEqual(ui_icons.icon_cols, hit.width);
+
+    const entered = info.setHover(hit.row, hit.col);
+    try testing.expect(entered.hovered and entered.changed);
+    const hover_sub = (try info.draw(ctx, owner, &themes.default, &palette, &icons, size)).?;
+    const hover_id = placedImageId(hover_sub.surface).?;
+    try testing.expect(hover_id != idle_id);
+
+    const clicked = info.click(hit.row, hit.col);
+    try testing.expectEqualStrings("s1", clicked.copy.value);
+    info.setCopiedUntil(1500);
+    const copied_sub = (try info.draw(ctx, owner, &themes.default, &palette, &icons, size)).?;
+    const copied_id = placedImageId(copied_sub.surface).?;
+    try testing.expect(copied_id != idle_id and copied_id != hover_id);
+
+    try testing.expect(!info.expireCopied(1000));
+    try testing.expect(info.expireCopied(1500));
+    _ = info.setHover(0, 0);
+    const reverted_sub = (try info.draw(ctx, owner, &themes.default, &palette, &icons, size)).?;
+    try testing.expectEqual(idle_id, placedImageId(reverted_sub.surface).?);
 }

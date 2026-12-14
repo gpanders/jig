@@ -18,6 +18,7 @@ const meter = @import("../protocol/meter.zig");
 const chrome = @import("chrome.zig");
 const transcripts = @import("transcript.zig");
 const images = @import("images.zig");
+const ui_icons = @import("icons.zig");
 const clipboard = @import("clipboard.zig");
 const transcript_view = @import("view/transcript.zig");
 const syntax = @import("text/syntax.zig");
@@ -212,6 +213,7 @@ pub const Tui = struct {
     /// The dialogs that the core and the TUI opened.
     dialogs: Dialogs,
     info: Info,
+    icons: ui_icons.Icons,
     /// Where the TUI sends its requests. `attach` sets it.
     core: protocol.Sink(protocol.Request, .blocking) = undefined,
     attached: bool = false,
@@ -314,6 +316,7 @@ pub const Tui = struct {
                 .chrome_arena = .init(gpa),
                 .dialogs = .init(gpa),
                 .info = .init(gpa),
+                .icons = .init(gpa),
                 .timers = .init(gpa, io),
                 .ctx = .{
                     .io = io,
@@ -502,6 +505,7 @@ pub const Tui = struct {
         self.vars.deinit(self.gpa);
         self.dialogs.deinit();
         self.info.deinit();
+        self.icons.deinit();
         self.clearPaletteEntries();
         self.palette_entries.deinit(self.gpa);
         self.clearSessionChoices();
@@ -615,6 +619,7 @@ pub const Tui = struct {
             try self.loop.installResizeHandler();
         }
         for (self.workspace.feeds.items) |feed| feed.uploads.markMissing();
+        self.icons.markMissing();
         try self.resize(try self.tty.getWinsize());
         try self.showChrome();
         self.vx.queueRefresh();
@@ -641,6 +646,7 @@ pub const Tui = struct {
         try self.reenterTerminalModes(writer);
         try self.loop.start();
         for (self.workspace.feeds.items) |feed| feed.uploads.markMissing();
+        self.icons.markMissing();
         try self.resize(try self.tty.getWinsize());
         try self.showChrome();
         self.vx.queueRefresh();
@@ -668,6 +674,56 @@ pub const Tui = struct {
         const ra = a orelse return b == null;
         const rb = b orelse return false;
         return std.meta.eql(ra, rb);
+    }
+
+    fn handlePaneBarMouse(self: *Tui, mouse: vaxis.Mouse) !bool {
+        const hit: ?Screen.PaneButton = if (mouse.row >= 0 and mouse.col >= 0)
+            self.screen.paneButtonAt(@intCast(mouse.row), @intCast(mouse.col))
+        else
+            null;
+        const next_hover: ?Screen.PaneButtonKey = if (hit) |b|
+            .{ .pane_index = b.pane_index, .action = b.action }
+        else
+            null;
+        const hover_changed = if (self.screen.hovered_pane_button) |prev|
+            if (next_hover) |next| !prev.eql(next) else true
+        else
+            next_hover != null;
+        if (hover_changed) {
+            self.screen.hovered_pane_button = next_hover;
+            self.dirty = true;
+            self.urgent_frame = true;
+        }
+        const button = hit orelse return false;
+        self.showShape(.pointer);
+        if (mouse.type == .press and mouse.button == .left) {
+            const placed = try self.placement(self.gpa);
+            defer self.gpa.free(placed);
+            if (button.pane_index >= placed.len) return true;
+            const target = placed[button.pane_index].leaf;
+            self.screen.hovered_pane_button = null;
+            switch (button.action) {
+                .zoom => {
+                    const tab = self.currentTab();
+                    if (tab.layout.count() > 1) {
+                        if (target != self.pane) try self.focusPane(target);
+                        tab.zoomed = !tab.zoomed;
+                        self.clearDividerState();
+                        self.dirty = true;
+                        self.urgent_frame = true;
+                    }
+                },
+                .close => {
+                    if (self.workspace.panes.items.len > 1) {
+                        try self.closePane(target);
+                        self.dirty = true;
+                        self.urgent_frame = true;
+                    }
+                },
+            }
+            return true;
+        }
+        return mouse.type == .motion;
     }
 
     fn handleDividerMouse(self: *Tui, mouse: vaxis.Mouse) !bool {
@@ -917,6 +973,7 @@ pub const Tui = struct {
                     const feed = pane.feed;
                     try feed.uploads.send(self.gpa, self.tty.writer(), &feed.transcript.images, self.vx.screen.buf);
                 };
+                try self.icons.send(self.tty.writer(), self.vx.screen.buf);
             }
             const span = trace.begin("tui.render");
             defer span.end();
@@ -1097,6 +1154,14 @@ pub const Tui = struct {
         if (self.keymap.onHintsTick(now_ms, !self.dialogs.isEmpty() or self.info.isOpen())) try self.showChrome();
     }
 
+    fn onInfoCopiedTick(self: *Tui, ctx: *vxfw.EventContext) anyerror!void {
+        const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+        if (self.info.expireCopied(now_ms)) {
+            self.dirty = true;
+            ctx.redraw = true;
+        }
+    }
+
     fn drawNothing(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const self: *Tui = @ptrCast(@alignCast(ptr));
         return vxfw.Surface.empty(self.timerWidget(onActivityTick));
@@ -1244,6 +1309,9 @@ pub const Tui = struct {
                         if (mouse.type == .press and mouse.button == .left) switch (self.info.click(row, col)) {
                             .none => {},
                             .copy => |copy| {
+                                const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+                                self.info.setCopiedUntil(now_ms + Info.copied_feedback_ms);
+                                try self.armTimer(Info.copied_feedback_ms, onInfoCopiedTick);
                                 try self.copyText(copy.value, copy.name);
                                 self.dirty = true;
                                 self.urgent_frame = true;
@@ -1254,7 +1322,12 @@ pub const Tui = struct {
                                 self.urgent_frame = true;
                             },
                         };
-                        self.showShape(if (self.info.hover(row, col)) .pointer else .default);
+                        const hover_state = self.info.setHover(row, col);
+                        if (hover_state.changed) {
+                            self.dirty = true;
+                            self.urgent_frame = true;
+                        }
+                        self.showShape(if (hover_state.hovered) .pointer else .default);
                         return true;
                     }
                     if (self.dialogs.hasModal()) {
@@ -1313,6 +1386,7 @@ pub const Tui = struct {
                         }
                     }
                     if (try self.handleDividerMouse(mouse)) return true;
+                    if (try self.handlePaneBarMouse(mouse)) return true;
                     if (mouse.type == .press) {
                         if (try self.paneAt(mouse)) |pane| if (pane != self.pane) try self.focusPane(pane);
                     }
@@ -6155,6 +6229,7 @@ pub const Tui = struct {
         defer self.dialogs.open.unlockPointers();
         self.screen.dialogs = &self.dialogs;
         self.screen.info = &self.info;
+        self.screen.icons = if (self.opened and self.vx.caps.kitty_graphics) &self.icons else null;
         var stack_buf: [2048]u8 = undefined;
         var fba: std.heap.BufferFirstAllocator = .init(&stack_buf, self.gpa);
         var arena_state: std.heap.ArenaAllocator = .init(fba.allocator());
@@ -6170,9 +6245,15 @@ pub const Tui = struct {
                 .transcript = &pane.feed.transcript,
                 .editor = &pane.editor,
                 .rect = entry.rect,
-                .bar = if (placed.len > 1 or pane.feed.surface != null) pane.bar else null,
+                .bar = if (placed.len > 1 or pane.feed.surface != null or self.currentTab().zoomed)
+                    pane.bar
+                else
+                    null,
                 .hide_editor = pane.feed.surface != null,
                 .focused = pane == self.pane,
+                .can_zoom = self.currentTab().layout.count() > 1,
+                .zoomed = self.currentTab().zoomed,
+                .can_close = self.workspace.panes.items.len > 1,
             };
         }
         var div_rects: [64]layout.Rect = undefined;
@@ -7787,6 +7868,68 @@ test "ctrl+s z shows the focused pane alone until pressed again" {
     const shown = try tui.placement(testing.allocator);
     defer testing.allocator.free(shown);
     try testing.expectEqual(2, shown.len);
+}
+
+test "clicking pane-bar zoom and close buttons toggles zoom and closes the clicked pane" {
+    var harness: Harness = undefined;
+    try splitHarness(testing.io, &harness);
+    defer harness.deinit();
+    const tui = harness.tui;
+    const root = tui.pane;
+    try splitWith(&harness, 'v', "one");
+    const one = tui.pane;
+    try testing.expectEqual(one, tui.pane);
+
+    var screen: Fixture = undefined;
+    try screen.init(24, 80);
+    defer screen.deinit();
+    try tui.draw(screen.win);
+
+    var root_zoom: ?Screen.PaneButton = null;
+    for (tui.screen.pane_buttons) |btn| {
+        if (btn.pane_index == 0 and btn.action == .zoom) root_zoom = btn;
+    }
+    const zoom_btn = root_zoom.?;
+    try testing.expect(try tui.handle(.{ .mouse = .{
+        .col = @intCast(zoom_btn.col),
+        .row = @intCast(zoom_btn.row),
+        .button = .left,
+        .type = .press,
+        .mods = .{},
+    } }));
+    try testing.expectEqual(root, tui.pane);
+    try testing.expect(tui.currentTab().zoomed);
+
+    try tui.draw(screen.win);
+    var unzoom_btn: ?Screen.PaneButton = null;
+    for (tui.screen.pane_buttons) |btn| {
+        if (btn.action == .zoom) unzoom_btn = btn;
+    }
+    const uz = unzoom_btn.?;
+    try testing.expect(try tui.handle(.{ .mouse = .{
+        .col = @intCast(uz.col),
+        .row = @intCast(uz.row),
+        .button = .left,
+        .type = .press,
+        .mods = .{},
+    } }));
+    try testing.expect(!tui.currentTab().zoomed);
+
+    try tui.draw(screen.win);
+    var close_one: ?Screen.PaneButton = null;
+    for (tui.screen.pane_buttons) |btn| {
+        if (btn.pane_index == 1 and btn.action == .close) close_one = btn;
+    }
+    const close_btn = close_one.?;
+    try testing.expect(try tui.handle(.{ .mouse = .{
+        .col = @intCast(close_btn.col),
+        .row = @intCast(close_btn.row),
+        .button = .left,
+        .type = .press,
+        .mods = .{},
+    } }));
+    try testing.expectEqual(@as(usize, 1), tui.workspace.panes.items.len);
+    try testing.expectEqual(root, tui.pane);
 }
 
 test "a click focuses the pane under the pointer and the wheel scrolls it in place" {

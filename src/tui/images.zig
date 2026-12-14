@@ -9,6 +9,9 @@ const base64 = std.base64.standard;
 
 pub const mime_png = "image/png";
 
+/// Image ID base reserved for TUI chrome icons, disjoint from transcript stores.
+pub const ui_base: u32 = 1 << 30;
+
 /// An image in the store, with its size in pixels.
 pub const Picture = struct {
     id: u32,
@@ -79,14 +82,38 @@ const chunk_bytes = 4096;
 /// Sends `png` (base64) to the terminal as image `id` without showing it.
 /// The terminal sends no reply.
 pub fn transmit(writer: *std.Io.Writer, id: u32, png: []const u8) std.Io.Writer.Error!void {
-    var rest = png;
+    var header_buf: [64]u8 = undefined;
+    const header = std.mem.print(&header_buf, "a=t,f=100,q=2,i={d}", .{id}) catch unreachable;
+    try transmitChunks(writer, header, png);
+}
+
+/// Sends straight RGBA pixels (base64) of `width` by `height` pixels to the
+/// terminal as image `id` without showing it. The terminal sends no reply.
+pub fn transmitRgba(
+    writer: *std.Io.Writer,
+    id: u32,
+    width: u16,
+    height: u16,
+    rgba_b64: []const u8,
+) std.Io.Writer.Error!void {
+    var header_buf: [96]u8 = undefined;
+    const header = std.mem.print(
+        &header_buf,
+        "a=t,f=32,s={d},v={d},q=2,i={d}",
+        .{ width, height, id },
+    ) catch unreachable;
+    try transmitChunks(writer, header, rgba_b64);
+}
+
+fn transmitChunks(writer: *std.Io.Writer, first_header: []const u8, payload: []const u8) std.Io.Writer.Error!void {
+    var rest = payload;
     var first = true;
     while (first or rest.len > 0) {
         const chunk = rest[0..@min(rest.len, chunk_bytes)];
         rest = rest[chunk.len..];
         const more: u1 = @intFromBool(rest.len > 0);
         if (first) {
-            try writer.print("\x1b_Ga=t,f=100,q=2,i={d},m={d};{s}\x1b\\", .{ id, more, chunk });
+            try writer.print("\x1b_G{s},m={d};{s}\x1b\\", .{ first_header, more, chunk });
         } else {
             try writer.print("\x1b_Gq=2,m={d};{s}\x1b\\", .{ more, chunk });
         }
@@ -232,4 +259,14 @@ test "each placed image goes to the terminal once, and again after the store emp
     uploads.markMissing();
     try uploads.send(testing.allocator, &out.writer, &images, &cells);
     try testing.expectEqualStrings("\x1b_Ga=t,f=100,q=2,i=1,m=0;" ++ test_png ++ "\x1b\\", out.written());
+}
+
+test "transmitRgba emits a kitty graphics f=32 header with pixel dimensions" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try transmitRgba(&out.writer, ui_base + 1, 20, 20, "AAAA");
+    try testing.expectEqualStrings(
+        "\x1b_Ga=t,f=32,s=20,v=20,q=2,i=1073741825,m=0;AAAA\x1b\\",
+        out.written(),
+    );
 }

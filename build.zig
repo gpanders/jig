@@ -26,11 +26,15 @@ pub fn build(b: *std.Build) void {
     );
 
     const vaxis = b.dependency("vaxis", .{ .target = target, .optimize = optimize });
+    const z2d = b.dependency("z2d", .{ .target = target, .optimize = optimize });
     const root_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "vaxis", .module = vaxis.module("vaxis") }},
+        .imports = &.{
+            .{ .name = "vaxis", .module = vaxis.module("vaxis") },
+            .{ .name = "z2d", .module = z2d.module("z2d") },
+        },
     });
     // The tests also know where the installed jig is, which they start as a child process.
     const test_module = b.createModule(.{
@@ -39,7 +43,10 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .sanitize_thread = tsan,
         .fuzz = if (fuzz) true else null,
-        .imports = &.{.{ .name = "vaxis", .module = vaxis.module("vaxis") }},
+        .imports = &.{
+            .{ .name = "vaxis", .module = vaxis.module("vaxis") },
+            .{ .name = "z2d", .module = z2d.module("z2d") },
+        },
     });
 
     const lua = b.dependency("lua", .{});
@@ -177,7 +184,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = bench_optimize,
         .valgrind = target.result.os.tag == .linux,
-        .imports = &.{.{ .name = "vaxis", .module = vaxis.module("vaxis") }},
+        .imports = &.{
+            .{ .name = "vaxis", .module = vaxis.module("vaxis") },
+            .{ .name = "z2d", .module = z2d.module("z2d") },
+        },
     });
     const bench_options = b.addOptions();
     if (test_grammars) |staged| {
@@ -204,7 +214,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("bench.zig"),
         .target = b.graph.host,
         .optimize = .Debug,
-        .imports = &.{.{ .name = "vaxis", .module = vaxis.module("vaxis") }},
+        .imports = &.{
+            .{ .name = "vaxis", .module = vaxis.module("vaxis") },
+            .{ .name = "z2d", .module = z2d.module("z2d") },
+        },
     });
     bench_test_module.addImport("bench_options", bench_options.createModule());
     wireModule(bench_test_module, build_options_mod, lua_c_mod, lua_library, mbedtls_build, ts_build);

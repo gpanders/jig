@@ -1,6 +1,7 @@
 //! The benchmarks. Each one builds its fixture, then measures the work.
 
 const std = @import("std");
+const vaxis = @import("vaxis");
 
 const harness = @import("harness.zig");
 const http = @import("../src/providers/http.zig");
@@ -9,6 +10,10 @@ const anthropic_messages = @import("../src/providers/anthropic_messages.zig");
 const Journal = @import("../src/session/Journal.zig");
 const extension = @import("../src/lua/extension.zig");
 const markdown = @import("../src/tui/text/markdown.zig");
+const ui_icons = @import("../src/tui/icons.zig");
+const ui_spinner = @import("../src/tui/spinner.zig");
+const Info = @import("../src/tui/view/Info.zig");
+const themes = @import("../src/tui/view/theme.zig");
 const models = @import("../src/providers/models.zig");
 const prompt = @import("../src/prompt/prompt.zig");
 const protocol = @import("../src/protocol/protocol.zig");
@@ -474,4 +479,155 @@ fn turnStartRun(ctx: *TurnStartBench) !void {
     var arena: std.heap.ArenaAllocator = .init(ctx.h.allocator());
     defer arena.deinit();
     _ = ctx.reg.turnStart(arena.allocator(), .{ .sections = ctx.sections, .tools = ctx.offered }, null);
+}
+
+const IconRasterBench = struct {
+    h: *Harness,
+    kind: ui_icons.Kind,
+    palette: ui_spinner.Palette = .{},
+};
+
+pub fn iconRasterizeCopy(h: *Harness) !Result {
+    var ctx: IconRasterBench = .{ .h = h, .kind = .copy };
+    return h.measure(&ctx, iconRasterizeRun);
+}
+
+pub fn iconRasterizeMaximize(h: *Harness) !Result {
+    var ctx: IconRasterBench = .{ .h = h, .kind = .maximize };
+    return h.measure(&ctx, iconRasterizeRun);
+}
+
+fn iconRasterizeRun(ctx: *IconRasterBench) !void {
+    var icons: ui_icons.Icons = .init(ctx.h.allocator());
+    defer icons.deinit();
+    const placed = try icons.resolve(
+        ctx.kind,
+        .{ .rgb = .{ 97, 175, 239 } },
+        &ctx.palette,
+        .{ .width = 18, .height = 40 },
+    );
+    std.mem.doNotOptimizeAway(placed);
+}
+
+const IconWarmBench = struct {
+    icons: *ui_icons.Icons,
+    palette: ui_spinner.Palette = .{},
+    cells: []const vaxis.Cell = &.{},
+    out: std.Io.Writer.Allocating,
+};
+
+pub fn iconResolveCached(h: *Harness) !Result {
+    var icons: ui_icons.Icons = .init(h.allocator());
+    defer icons.deinit();
+    const palette: ui_spinner.Palette = .{};
+    _ = try icons.resolve(.copy, .{ .rgb = .{ 97, 175, 239 } }, &palette, .{ .width = 18, .height = 40 });
+    _ = try icons.resolve(.check, .{ .rgb = .{ 152, 195, 121 } }, &palette, .{ .width = 18, .height = 40 });
+    _ = try icons.resolve(.close, .{ .rgb = .{ 224, 108, 117 } }, &palette, .{ .width = 18, .height = 40 });
+    _ = try icons.resolve(.maximize, .{ .rgb = .{ 97, 175, 239 } }, &palette, .{ .width = 18, .height = 40 });
+    var ctx: IconWarmBench = .{
+        .icons = &icons,
+        .out = .init(h.allocator()),
+    };
+    defer ctx.out.deinit();
+    return h.measure(&ctx, iconResolveCachedRun);
+}
+
+fn iconResolveCachedRun(ctx: *IconWarmBench) !void {
+    const placed = try ctx.icons.resolve(
+        .maximize,
+        .{ .rgb = .{ 97, 175, 239 } },
+        &ctx.palette,
+        .{ .width = 18, .height = 40 },
+    );
+    std.mem.doNotOptimizeAway(placed);
+}
+
+pub fn iconSendWarm(h: *Harness) !Result {
+    var icons: ui_icons.Icons = .init(h.allocator());
+    defer icons.deinit();
+    const palette: ui_spinner.Palette = .{};
+    const placed = (try icons.resolve(
+        .copy,
+        .{ .rgb = .{ 97, 175, 239 } },
+        &palette,
+        .{ .width = 18, .height = 40 },
+    )) orelse unreachable;
+    const cells = try h.allocator().alloc(vaxis.Cell, 160 * 48);
+    defer h.allocator().free(cells);
+    @memset(cells, .{});
+    cells[10].image = .{ .img_id = placed.id, .options = .{} };
+    cells[500].image = .{ .img_id = placed.id, .options = .{} };
+
+    var ctx: IconWarmBench = .{
+        .icons = &icons,
+        .cells = cells,
+        .out = .init(h.allocator()),
+    };
+    defer ctx.out.deinit();
+    try icons.send(&ctx.out.writer, cells);
+    ctx.out.clearRetainingCapacity();
+    return h.measure(&ctx, iconSendWarmRun);
+}
+
+fn iconSendWarmRun(ctx: *IconWarmBench) !void {
+    ctx.out.clearRetainingCapacity();
+    try ctx.icons.send(&ctx.out.writer, ctx.cells);
+    std.mem.doNotOptimizeAway(ctx.out.written().len);
+}
+
+const InfoFrameBench = struct {
+    h: *Harness,
+    info: *Info,
+    icons: ?*ui_icons.Icons,
+    palette: ui_spinner.Palette = .{},
+};
+
+pub fn iconFrameText(h: *Harness) !Result {
+    return infoFrameBench(h, false);
+}
+
+pub fn iconFrameIcons(h: *Harness) !Result {
+    return infoFrameBench(h, true);
+}
+
+fn infoFrameBench(h: *Harness, with_icons: bool) !Result {
+    vaxis.vxfw.DrawContext.init(.wcwidth);
+    var info: Info = .init(h.allocator());
+    defer info.deinit();
+    const dir = "/Users/example/project";
+    const journal = "/Users/example/.local/state/jig/session.jsonl";
+    const sock = "/tmp/jig/session/sock";
+    try info.show("Session info", &.{
+        .{ .label = "Session:", .value = session_id, .copy = .{ .name = "session ID", .value = session_id } },
+        .{ .label = "Directory:", .value = dir, .copy = .{ .name = "directory", .value = dir } },
+        .{ .label = "Journal:", .value = journal, .copy = .{ .name = "journal", .value = journal } },
+        .{ .label = "Socket:", .value = sock, .copy = .{ .name = "socket", .value = sock } },
+        .{ .label = "Model:", .value = "model · high" },
+    }, &.{});
+
+    var icons: ui_icons.Icons = .init(h.allocator());
+    defer icons.deinit();
+    var ctx: InfoFrameBench = .{
+        .h = h,
+        .info = &info,
+        .icons = if (with_icons) &icons else null,
+    };
+    if (with_icons) {
+        try infoFrameRun(&ctx);
+    }
+    return h.measure(&ctx, infoFrameRun);
+}
+
+fn infoFrameRun(ctx: *InfoFrameBench) !void {
+    var arena: std.heap.ArenaAllocator = .init(ctx.h.allocator());
+    defer arena.deinit();
+    const owner: vaxis.vxfw.Widget = .{ .userdata = ctx.info, .drawFn = undefined };
+    const size: vaxis.vxfw.Size = .{ .width = 100, .height = 24 };
+    const sub = try ctx.info.draw(.{
+        .arena = arena.allocator(),
+        .min = .{},
+        .max = .{ .width = size.width, .height = size.height },
+        .cell_size = .{ .width = 18, .height = 40 },
+    }, owner, &themes.default, &ctx.palette, ctx.icons, size);
+    std.mem.doNotOptimizeAway(sub);
 }

@@ -126,6 +126,10 @@
             .url = "https://github.com/baskingspot/ziglint/archive/d24901cf438641773e60496ad50210e4fc729252.tar.gz",
             .hash = "ziglint-0.9.0-t0bwL33OCgBh1-8LTYI9RNWjMqWVCI5-dKmQnXYzy_xq",
         },
+        .z2d = .{
+            .url = "https://github.com/vancluever/z2d/archive/19840e58e21fb7ef63954b1133e6f72ac436a10d.tar.gz",
+            .hash = "z2d-0.14.0-j5P_HgrRFADXcNCYU6hDjywxSMhY-xrxDx-CHpQLtrhi",
+        },
     },
     .paths = .{
         "build.zig",

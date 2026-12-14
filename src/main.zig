@@ -755,6 +755,7 @@ test {
     _ = @import("testing.zig");
     _ = @import("testing/Sim.zig");
     _ = @import("tools/tools.zig");
+    _ = @import("tui/icons.zig");
     _ = @import("tui/images.zig");
     _ = @import("tui/view/picture.zig");
     _ = @import("tui/transcript.zig");

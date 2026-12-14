@@ -103,6 +103,19 @@ const families = [_]Family{
             "This includes attaching, replaying the session, and drawing the first frame.",
         .benchmarks = &.{.{ .name = "replay.tui 40 MB", .run = replay.tui40 }},
     },
+    .{
+        .name = "tui.icons",
+        .description = "Rasterizes TUI vector icons with z2d and measures per-frame cache lookup, " ++
+            "upload check, and modal draw.",
+        .benchmarks = &.{
+            .{ .name = "tui.icons.rasterize copy 36x40", .run = workloads.iconRasterizeCopy },
+            .{ .name = "tui.icons.rasterize maximize 36x40", .run = workloads.iconRasterizeMaximize },
+            .{ .name = "tui.icons.resolve cached", .run = workloads.iconResolveCached },
+            .{ .name = "tui.icons.send warm 160x48", .run = workloads.iconSendWarm },
+            .{ .name = "tui.icons.info text", .run = workloads.iconFrameText },
+            .{ .name = "tui.icons.info icons", .run = workloads.iconFrameIcons },
+        },
+    },
 };
 
 const Args = struct {

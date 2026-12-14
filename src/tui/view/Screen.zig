@@ -16,6 +16,7 @@ const editors = @import("../editor.zig");
 const transcripts = @import("../transcript.zig");
 const tui_options = @import("../options.zig");
 const ui_spinner = @import("../spinner.zig");
+const ui_icons = @import("../icons.zig");
 const Look = tui_options.Look;
 const layout = @import("../layout.zig");
 
@@ -30,6 +31,7 @@ footer_rows: []const []const row_view.Segment = &.{},
 /// The open dialogs.
 dialogs: ?*dialog_view.Dialogs = null,
 info: ?*Info = null,
+icons: ?*ui_icons.Icons = null,
 /// Pending key prefix title and entries for the non-modal next-key popup.
 key_hints_prefix: []const u8 = "",
 key_hints: []const KeyHint = &.{},
@@ -43,6 +45,36 @@ dividers: []const Divider = &.{},
 tabs: []const Tab = &.{},
 /// The last drawn frame's width method.
 width_method: vaxis.gwidth.Method = .wcwidth,
+/// Clickable pane-bar buttons from the last draw.
+pane_buttons: []const PaneButton = &.{},
+/// Currently hovered pane-bar button, if any.
+hovered_pane_button: ?PaneButtonKey = null,
+
+pub const PaneAction = enum {
+    zoom,
+    close,
+};
+
+pub const PaneButtonKey = struct {
+    pane_index: usize,
+    action: PaneAction,
+
+    pub fn eql(a: PaneButtonKey, b: PaneButtonKey) bool {
+        return a.pane_index == b.pane_index and a.action == b.action;
+    }
+};
+
+pub const PaneButton = struct {
+    pane_index: usize,
+    action: PaneAction,
+    row: u16,
+    col: u16,
+    width: u16,
+
+    fn contains(self: PaneButton, row: u16, col: u16) bool {
+        return row == self.row and col >= self.col and col - self.col < self.width;
+    }
+};
 
 /// One next-key entry shown in the pending-sequence popup.
 pub const KeyHint = struct {
@@ -70,6 +102,11 @@ pub const Pane = struct {
     hide_editor: bool = false,
     /// Whether the pane has the focus, the cursor and the highlighted bar.
     focused: bool = true,
+    /// Whether the pane bar shows a zoom/unzoom toggle and whether it is zoomed.
+    can_zoom: bool = false,
+    zoomed: bool = false,
+    /// Whether the pane bar shows a close button.
+    can_close: bool = false,
 };
 
 /// A tab in the tab bar.
@@ -135,6 +172,7 @@ pub fn area(self: *const Screen, width: u16, height: u16) layout.Rect {
 pub fn render(self: *Screen, win: vaxis.Window, panes: []const Pane) !void {
     std.debug.assert(panes.len > 0);
     self.last = null;
+    self.pane_buttons = &.{};
     _ = self.arena.reset(.{ .retain_with_limit = frame_retain_bytes });
     const screen = win.screen;
     self.width_method = screen.width_method;
@@ -247,6 +285,108 @@ fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Er
     return self.drawScreen(ctx);
 }
 
+/// The pane-bar button at screen cell `(row, col)`, or null.
+pub fn paneButtonAt(self: *const Screen, row: u16, col: u16) ?PaneButton {
+    for (self.pane_buttons) |button| {
+        if (button.contains(row, col)) return button;
+    }
+    return null;
+}
+
+/// The pane-bar surface, with optional right-aligned zoom and close controls.
+fn drawPaneBar(
+    self: *Screen,
+    ctx: vxfw.DrawContext,
+    pane_index: usize,
+    pane: Pane,
+    rect: layout.Rect,
+    bar: []const row_view.Segment,
+    buttons: *std.ArrayList(PaneButton),
+) std.mem.Allocator.Error!vxfw.Surface {
+    var style = self.theme.footer;
+    style.reverse = pane.focused;
+    const btn_w: u16 = ui_icons.icon_cols;
+    const count: u16 = @as(u16, @intFromBool(pane.can_zoom)) + @as(u16, @intFromBool(pane.can_close));
+    const controls_w: u16 = if (count > 0) count * btn_w + (count - 1) + 2 else 0;
+    const show_controls = controls_w > 0 and rect.width >= controls_w + 8;
+    const text_w: u16 = if (show_controls) rect.width - controls_w else rect.width;
+
+    const text_surf = try row_view.row(ctx, self.widget(), &self.theme, text_w, bar, .{
+        .fill = " ",
+        .pad = 1,
+        .now_ms = pane.view.builder.now_ms,
+        .palette = self.palette,
+        .style = style,
+    });
+    if (!show_controls) return text_surf;
+
+    var surf = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = rect.width, .height = 1 });
+    @memset(surf.buffer, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
+    var bar_children: std.ArrayList(vxfw.SubSurface) = .empty;
+    try bar_children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = text_surf });
+
+    var col: u16 = rect.width - 1;
+    if (pane.can_close) {
+        col -= btn_w;
+        const btn = try self.drawPaneControl(ctx, pane_index, .close, .close, "\u{00d7}", style);
+        try bar_children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = col }, .surface = btn });
+        try buttons.append(ctx.arena, .{
+            .pane_index = pane_index,
+            .action = .close,
+            .row = rect.y,
+            .col = rect.x + col,
+            .width = btn_w,
+        });
+        if (pane.can_zoom) col -= 1;
+    }
+    if (pane.can_zoom) {
+        col -= btn_w;
+        const kind: ui_icons.Kind = if (pane.zoomed) .minimize else .maximize;
+        const fallback = if (pane.zoomed) "\u{2921}" else "\u{2922}";
+        const btn = try self.drawPaneControl(ctx, pane_index, .zoom, kind, fallback, style);
+        try bar_children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = col }, .surface = btn });
+        try buttons.append(ctx.arena, .{
+            .pane_index = pane_index,
+            .action = .zoom,
+            .row = rect.y,
+            .col = rect.x + col,
+            .width = btn_w,
+        });
+    }
+    surf.children = bar_children.items;
+    return surf;
+}
+
+fn drawPaneControl(
+    self: *Screen,
+    ctx: vxfw.DrawContext,
+    pane_index: usize,
+    action: PaneAction,
+    kind: ui_icons.Kind,
+    fallback: []const u8,
+    bar_style: vaxis.Style,
+) std.mem.Allocator.Error!vxfw.Surface {
+    const hovered = if (self.hovered_pane_button) |h|
+        h.eql(.{ .pane_index = pane_index, .action = action })
+    else
+        false;
+    var cell_style = bar_style;
+    if (hovered) {
+        cell_style.reverse = false;
+        cell_style.fg = if (action == .close) self.theme.role(.removed).fg else self.theme.strong.fg;
+    }
+    if (self.icons) |cache| {
+        const color = ui_icons.styleForeground(cell_style, self.palette);
+        if (try cache.resolve(kind, color, self.palette, ctx.cell_size)) |placement| {
+            return ui_icons.iconSurface(ctx.arena, self.widget(), placement, cell_style);
+        }
+    }
+    var surf = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = ui_icons.icon_cols, .height = 1 });
+    @memset(surf.buffer, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = cell_style });
+    surf.writeCell(0, 0, .{ .char = .{ .grapheme = fallback, .width = 1 }, .style = cell_style });
+    return surf;
+}
+
 fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const size = ctx.max.size();
     // The screen is cleared before each frame, so the root needs no buffer.
@@ -278,21 +418,14 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
     }
     var hints_bottom: u16 = 0;
     var now_ms: i64 = 0;
-    for (self.panes) |pane| {
+    var pane_buttons: std.ArrayList(PaneButton) = .empty;
+    for (self.panes, 0..) |pane, pane_index| {
         const rect = clip(pane.rect, pane_bounds);
         const bar_rows: u16 = @intFromBool(pane.bar != null and rect.height > 0);
         if (pane.bar) |bar| if (bar_rows > 0) {
-            var style = self.theme.footer;
-            style.reverse = pane.focused;
             try children.append(ctx.arena, .{
                 .origin = .{ .row = rect.y, .col = rect.x },
-                .surface = try row_view.row(ctx, self.widget(), &self.theme, rect.width, bar, .{
-                    .fill = " ",
-                    .pad = 1,
-                    .now_ms = pane.view.builder.now_ms,
-                    .palette = self.palette,
-                    .style = style,
-                }),
+                .surface = try self.drawPaneBar(ctx, pane_index, pane, rect, bar, &pane_buttons),
             });
         };
         const view = pane.view;
@@ -367,12 +500,15 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
         }
     }
     if (self.info) |info| {
-        if (try info.draw(ctx, self.widget(), &self.theme, size)) |box| try children.append(ctx.arena, box);
+        if (try info.draw(ctx, self.widget(), &self.theme, self.palette, self.icons, size)) |box| {
+            try children.append(ctx.arena, box);
+        }
     }
     if (self.dialogs) |set| try children.appendSlice(
         ctx.arena,
         try set.drawModals(ctx, self.widget(), &self.theme, self.look.cursor, size),
     );
+    self.pane_buttons = pane_buttons.items;
     surface.children = children.items;
     return surface;
 }
