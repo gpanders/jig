@@ -3119,6 +3119,11 @@ pub const Tui = struct {
         if (options.timestamps != self.options.timestamps) {
             self.workspace.setTimestamps(options.timestamps);
         }
+        const icons_changed = try self.icons.configure(options.icons.enabled, options.icons.entries);
+        if (icons_changed) {
+            self.screen.last = null;
+            for (self.workspace.feeds.items) |feed| self.dropFrames(feed);
+        }
         try self.reloadLanguages(options.syntax.grammars);
         self.reconcileModes(options.modes);
         self.options = options;

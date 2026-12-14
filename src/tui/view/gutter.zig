@@ -5,6 +5,9 @@
 const std = @import("std");
 const vaxis = @import("vaxis");
 
+const tui_icons = @import("../icons.zig");
+const ui_spinner = @import("../spinner.zig");
+
 const vxfw = vaxis.vxfw;
 const Allocator = std.mem.Allocator;
 
@@ -16,12 +19,17 @@ pub const Mark = struct {
     /// One cell wide.
     glyph: []const u8,
     style: vaxis.Style = .{},
+    /// Optional named vector icon overriding `glyph` when the terminal supports
+    /// kitty graphics and the icon resolves.
+    icon: ?[]const u8 = null,
 };
 
 pub const Gutter = struct {
     mark: ?Mark = null,
     child: vxfw.Widget,
     repeat: bool = false,
+    icons: ?*tui_icons.Icons = null,
+    palette: *const ui_spinner.Palette = &.{},
 
     pub fn widget(self: *const Gutter) vxfw.Widget {
         return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
@@ -42,6 +50,19 @@ pub const Gutter = struct {
         var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(ctx.arena, 2);
         children.appendAssumeCapacity(.{ .origin = .{ .row = 0, .col = 0 }, .surface = padded });
         if (self.mark) |mark| {
+            if (!self.repeat) if (self.icons) |cache| if (mark.icon) |icon_name| {
+                const color = tui_icons.styleForeground(mark.style, self.palette);
+                if (try cache.resolveCols(icon_name, 1, color, self.palette, ctx.cell_size)) |placed| {
+                    const icon_surf = try tui_icons.iconSurface(ctx.arena, self.widget(), placed, mark.style);
+                    children.appendAssumeCapacity(.{ .origin = .{ .row = 0, .col = 0 }, .surface = icon_surf });
+                    return .{
+                        .size = padded.size,
+                        .widget = self.widget(),
+                        .buffer = &.{},
+                        .children = children.items,
+                    };
+                }
+            };
             const rows: u16 = if (self.repeat) padded.size.height else 1;
             const cell = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = 1, .height = rows });
             for (0..rows) |row| {
@@ -59,8 +80,19 @@ pub const Gutter = struct {
 
 /// `child` right of a gutter with `mark` on its first row.
 pub fn gutter(arena: Allocator, mark: ?Mark, child: vxfw.Widget) Allocator.Error!vxfw.Widget {
+    return gutterStyled(arena, mark, child, null, &.{});
+}
+
+/// `child` right of a gutter with `mark` on its first row and optional vector icon support.
+pub fn gutterStyled(
+    arena: Allocator,
+    mark: ?Mark,
+    child: vxfw.Widget,
+    icons: ?*tui_icons.Icons,
+    palette: *const ui_spinner.Palette,
+) Allocator.Error!vxfw.Widget {
     const out = try arena.create(Gutter);
-    out.* = .{ .mark = mark, .child = child };
+    out.* = .{ .mark = mark, .child = child, .icons = icons, .palette = palette };
     return out.widget();
 }
 

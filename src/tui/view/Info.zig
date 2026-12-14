@@ -297,14 +297,14 @@ fn drawCopyButton(
     const is_copied = self.copied_field == field_idx;
     const is_hovered = self.hovered_field == field_idx;
     if (icons) |cache| {
-        const kind: ui_icons.Kind = if (is_copied) .check else .copy;
+        const icon_name: []const u8 = if (is_copied) "check" else "copy";
         const color = if (is_copied)
             theme.role(.added).fg
         else if (is_hovered)
             theme.strong.fg
         else
             theme.role(.accent).fg;
-        if (try cache.resolve(kind, color, palette, ctx.cell_size)) |placement| {
+        if (try cache.resolve(icon_name, color, palette, ctx.cell_size)) |placement| {
             return ui_icons.iconSurface(ctx.arena, owner, placement, .{});
         }
     }

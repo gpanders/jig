@@ -182,6 +182,7 @@ pub fn render(self: *Screen, win: vaxis.Window, panes: []const Pane) !void {
     for (panes) |*pane| {
         const rect = clip(pane.rect, self.area(win.width, win.height));
         pane.view.builder.palette = self.palette;
+        pane.view.builder.icons = self.icons;
         try pane.view.prepare(pane.transcript, pane.editor, rect.width, screen.width_method);
         pane.view.overlaid = covered;
         pane.view.prompt.cursor = self.look.cursor;
@@ -328,7 +329,7 @@ fn drawPaneBar(
     var col: u16 = rect.width - 1;
     if (pane.can_close) {
         col -= btn_w;
-        const btn = try self.drawPaneControl(ctx, pane_index, .close, .close, "\u{00d7}", style);
+        const btn = try self.drawPaneControl(ctx, pane_index, .close, "close", "\u{00d7}", style);
         try bar_children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = col }, .surface = btn });
         try buttons.append(ctx.arena, .{
             .pane_index = pane_index,
@@ -341,9 +342,9 @@ fn drawPaneBar(
     }
     if (pane.can_zoom) {
         col -= btn_w;
-        const kind: ui_icons.Kind = if (pane.zoomed) .minimize else .maximize;
+        const icon_name: []const u8 = if (pane.zoomed) "minimize" else "maximize";
         const fallback = if (pane.zoomed) "\u{2921}" else "\u{2922}";
-        const btn = try self.drawPaneControl(ctx, pane_index, .zoom, kind, fallback, style);
+        const btn = try self.drawPaneControl(ctx, pane_index, .zoom, icon_name, fallback, style);
         try bar_children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = col }, .surface = btn });
         try buttons.append(ctx.arena, .{
             .pane_index = pane_index,
@@ -362,7 +363,7 @@ fn drawPaneControl(
     ctx: vxfw.DrawContext,
     pane_index: usize,
     action: PaneAction,
-    kind: ui_icons.Kind,
+    icon_name: []const u8,
     fallback: []const u8,
     bar_style: vaxis.Style,
 ) std.mem.Allocator.Error!vxfw.Surface {
@@ -377,7 +378,7 @@ fn drawPaneControl(
     }
     if (self.icons) |cache| {
         const color = ui_icons.styleForeground(cell_style, self.palette);
-        if (try cache.resolve(kind, color, self.palette, ctx.cell_size)) |placement| {
+        if (try cache.resolve(icon_name, color, self.palette, ctx.cell_size)) |placement| {
             return ui_icons.iconSurface(ctx.arena, self.widget(), placement, cell_style);
         }
     }

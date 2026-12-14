@@ -11,6 +11,8 @@ const ui_status = @import("../../protocol/status.zig");
 const Block = content.Block;
 const Theme = @import("theme.zig").Theme;
 const themes = @import("theme.zig");
+const tui_icons = @import("../icons.zig");
+const ui_spinner = @import("../spinner.zig");
 const transcripts = @import("../transcript.zig");
 const Look = @import("../options.zig").Look;
 const Memo = @import("Memo.zig");
@@ -61,6 +63,8 @@ pub fn widget(
         .now_ms = now_ms,
         .children = options.children,
         .place = options.place,
+        .icons = options.icons,
+        .palette = options.palette,
     };
     if (tool.open) {
         const call = try arena.create(OpenCall);
@@ -103,6 +107,10 @@ pub const Options = struct {
     languages: ?*syntax.Languages = null,
     /// Whether rendered Markdown records source spans for copy-as-source selection.
     sources: bool = false,
+    /// Optional vector icon cache for rendering tool icons beside tool names.
+    icons: ?*tui_icons.Icons = null,
+    /// Terminal color palette used to tint vector icons.
+    palette: *const ui_spinner.Palette = &.{},
 };
 
 /// Draws `header` above `body` wrapped in the same rounded box used by open tool calls.
@@ -742,6 +750,8 @@ const Header = struct {
     now_ms: i64,
     children: u32 = 0,
     place: ?Place = null,
+    icons: ?*tui_icons.Icons = null,
+    palette: *const ui_spinner.Palette = &.{},
     /// Expand-all toggle icon for tall open bodies and whether all rows are shown.
     icon: ?struct { full: bool, place: ?Place } = null,
 
@@ -764,7 +774,22 @@ const Header = struct {
             .failed => .{ theme.tool_failed, theme.tool_failed_name },
             .ok => .{ theme.tool_done, theme.tool_done_name },
         };
+        const tool_icon: ?tui_icons.Placement = if (self.icons) |cache|
+            if (tool.icon) |icon_name|
+                try cache.resolve(
+                    icon_name,
+                    tui_icons.styleForeground(name_style, self.palette),
+                    self.palette,
+                    ctx.cell_size,
+                )
+            else
+                null
+        else
+            null;
         var segments: std.ArrayList(vaxis.Segment) = .empty;
+        if (tool_icon != null) {
+            try segments.append(arena, .{ .text = "   ", .style = row_style });
+        }
         try segments.appendSlice(arena, &.{
             .{ .text = tool.name, .style = name_style },
             .{ .text = "  ", .style = row_style },
@@ -993,9 +1018,17 @@ const Header = struct {
 
         const rich = try arena.create(vxfw.RichText);
         rich.* = .{ .text = segments.items, .softwrap = false, .width_basis = .parent };
-        const row = try rich.widget().draw(
+        var row = try rich.widget().draw(
             ctx.withConstraints(.{ .width = width, .height = 1 }, .{ .width = width, .height = 1 }),
         );
+        if (tool_icon) |placed| {
+            if (row.buffer.len >= placed.cols) {
+                row.buffer[0].image = .{
+                    .img_id = placed.id,
+                    .options = .{ .size = .{ .rows = placed.rows, .cols = placed.cols } },
+                };
+            }
+        }
         const toggle_place = if (self.icon) |found| found.place else null;
         const has_toggle = toggle_place != null and icon_col > 0 and icon_col <= width;
         const has_actions = drew_summary and self.place != null and action_hits.items.len > 0;
@@ -1805,4 +1838,34 @@ test "markdown tool call body renders formatted markdown inside the box" {
     try testing.expect(std.mem.find(u8, line, "Task: read src") != null);
     try testing.expect(std.mem.find(u8, line, "**") == null);
     try testing.expect(std.mem.find(u8, line, "`") == null);
+}
+
+test "tool header places vector icon before name when icons cache is active" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var cache: tui_icons.Icons = .init(testing.allocator);
+    defer cache.deinit();
+
+    var tool: transcripts.ToolResult = .{
+        .id = "c1",
+        .name = "bash",
+        .icon = "terminal",
+        .call = .{ .text = "ls -la" },
+        .state = .ok,
+    };
+    const with_icon = try widget(arena, &tool, default_theme, 0, .{ .icons = &cache });
+    const surf = try with_icon.draw(
+        context(arena).withConstraints(.{ .width = 40, .height = 1 }, .{ .width = 40, .height = 1 }),
+    );
+    try testing.expect(cellAt(surf, 0, 0).?.image != null);
+    try testing.expectEqualStrings("b", cellAt(surf, 3, 0).?.char.grapheme);
+
+    const no_icon = try widget(arena, &tool, default_theme, 0, .{});
+    const plain = try no_icon.draw(
+        context(arena).withConstraints(.{ .width = 40, .height = 1 }, .{ .width = 40, .height = 1 }),
+    );
+    try testing.expect(cellAt(plain, 0, 0).?.image == null);
+    try testing.expectEqualStrings("b", cellAt(plain, 0, 0).?.char.grapheme);
 }

@@ -19,6 +19,7 @@ const gutters = @import("gutter.zig");
 const view_markdown = @import("markdown.zig");
 const syntax = @import("../text/syntax.zig");
 const ui_spinner = @import("../spinner.zig");
+const tui_icons = @import("../icons.zig");
 const view_theme = @import("theme.zig");
 const Theme = view_theme.Theme;
 const Look = @import("../options.zig").Look;
@@ -60,6 +61,7 @@ pub const Builder = struct {
     /// The time of the frame, in Unix milliseconds, for running calls.
     now_ms: i64 = 0,
     palette: *const ui_spinner.Palette = &.{},
+    icons: ?*tui_icons.Icons = null,
     look: *const Look = &Look.default,
     theme: *const Theme = &view_theme.default,
     /// Where each item shows. An item past the end shows at no depth.
@@ -99,6 +101,7 @@ pub const Builder = struct {
             .memo = self.memo,
             .now_ms = self.now_ms,
             .palette = self.palette,
+            .icons = self.icons,
             .look = self.look,
             .theme = self.theme,
             .whole = self.whole,
@@ -543,6 +546,7 @@ const Item = struct {
     /// The time of the frame, in Unix milliseconds.
     now_ms: i64 = 0,
     palette: *const ui_spinner.Palette = &.{},
+    icons: ?*tui_icons.Icons = null,
     look: *const Look = &Look.default,
     theme: *const Theme = &view_theme.default,
     /// Whether an open call shows all of its body.
@@ -763,7 +767,13 @@ const Item = struct {
             self.look.done;
         return nest(
             arena,
-            try gutters.gutter(arena, mark, try view_text.text(arena, segments.items, .{}, false)),
+            try gutters.gutterStyled(
+                arena,
+                mark,
+                try view_text.text(arena, segments.items, .{}, false),
+                self.icons,
+                self.palette,
+            ),
             self.visualDepth(),
         );
     }
@@ -982,10 +992,10 @@ const Item = struct {
                 const from = user.prompt.from;
                 const mark = self.senderMark(from);
                 const body = if (from.len == 0) text else try self.sentBy(arena, from, mark.style, text);
-                return if (gutters.isBar(mark.glyph))
+                return if (gutters.isBar(mark.glyph) and mark.icon == null)
                     try gutters.gutterBar(arena, mark, body)
                 else
-                    try gutters.gutter(arena, mark, body);
+                    try gutters.gutterStyled(arena, mark, body, self.icons, self.palette);
             },
             .assistant => |reply| {
                 const body = try markdownWidget(
@@ -998,10 +1008,10 @@ const Item = struct {
                     .join,
                     self.sources,
                 );
-                return if (gutters.isBar(self.look.assistant.glyph))
+                return if (gutters.isBar(self.look.assistant.glyph) and self.look.assistant.icon == null)
                     try gutters.gutterBar(arena, self.look.assistant, body)
                 else
-                    try gutters.gutter(arena, self.look.assistant, body);
+                    try gutters.gutterStyled(arena, self.look.assistant, body, self.icons, self.palette);
             },
             .thinking => |thinking| {
                 const body = if (thinking.open)
@@ -1063,7 +1073,7 @@ const Item = struct {
             .tool => |tool| {
                 return try nest(
                     arena,
-                    try gutters.gutter(
+                    try gutters.gutterStyled(
                         arena,
                         view_tool.mark(tool, self.look),
                         try view_tool.widget(
@@ -1079,8 +1089,12 @@ const Item = struct {
                                 .children = self.place.children,
                                 .languages = self.transcript.languages,
                                 .sources = self.sources,
+                                .icons = self.icons,
+                                .palette = self.palette,
                             },
                         ),
+                        self.icons,
+                        self.palette,
                     ),
                     self.visualDepth(),
                 );

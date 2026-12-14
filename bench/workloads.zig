@@ -483,17 +483,17 @@ fn turnStartRun(ctx: *TurnStartBench) !void {
 
 const IconRasterBench = struct {
     h: *Harness,
-    kind: ui_icons.Kind,
+    name: []const u8,
     palette: ui_spinner.Palette = .{},
 };
 
 pub fn iconRasterizeCopy(h: *Harness) !Result {
-    var ctx: IconRasterBench = .{ .h = h, .kind = .copy };
+    var ctx: IconRasterBench = .{ .h = h, .name = "copy" };
     return h.measure(&ctx, iconRasterizeRun);
 }
 
 pub fn iconRasterizeMaximize(h: *Harness) !Result {
-    var ctx: IconRasterBench = .{ .h = h, .kind = .maximize };
+    var ctx: IconRasterBench = .{ .h = h, .name = "maximize" };
     return h.measure(&ctx, iconRasterizeRun);
 }
 
@@ -501,7 +501,7 @@ fn iconRasterizeRun(ctx: *IconRasterBench) !void {
     var icons: ui_icons.Icons = .init(ctx.h.allocator());
     defer icons.deinit();
     const placed = try icons.resolve(
-        ctx.kind,
+        ctx.name,
         .{ .rgb = .{ 97, 175, 239 } },
         &ctx.palette,
         .{ .width = 18, .height = 40 },
@@ -520,10 +520,10 @@ pub fn iconResolveCached(h: *Harness) !Result {
     var icons: ui_icons.Icons = .init(h.allocator());
     defer icons.deinit();
     const palette: ui_spinner.Palette = .{};
-    _ = try icons.resolve(.copy, .{ .rgb = .{ 97, 175, 239 } }, &palette, .{ .width = 18, .height = 40 });
-    _ = try icons.resolve(.check, .{ .rgb = .{ 152, 195, 121 } }, &palette, .{ .width = 18, .height = 40 });
-    _ = try icons.resolve(.close, .{ .rgb = .{ 224, 108, 117 } }, &palette, .{ .width = 18, .height = 40 });
-    _ = try icons.resolve(.maximize, .{ .rgb = .{ 97, 175, 239 } }, &palette, .{ .width = 18, .height = 40 });
+    _ = try icons.resolve("copy", .{ .rgb = .{ 97, 175, 239 } }, &palette, .{ .width = 18, .height = 40 });
+    _ = try icons.resolve("check", .{ .rgb = .{ 152, 195, 121 } }, &palette, .{ .width = 18, .height = 40 });
+    _ = try icons.resolve("close", .{ .rgb = .{ 224, 108, 117 } }, &palette, .{ .width = 18, .height = 40 });
+    _ = try icons.resolve("maximize", .{ .rgb = .{ 97, 175, 239 } }, &palette, .{ .width = 18, .height = 40 });
     var ctx: IconWarmBench = .{
         .icons = &icons,
         .out = .init(h.allocator()),
@@ -534,7 +534,7 @@ pub fn iconResolveCached(h: *Harness) !Result {
 
 fn iconResolveCachedRun(ctx: *IconWarmBench) !void {
     const placed = try ctx.icons.resolve(
-        .maximize,
+        "maximize",
         .{ .rgb = .{ 97, 175, 239 } },
         &ctx.palette,
         .{ .width = 18, .height = 40 },
@@ -547,7 +547,7 @@ pub fn iconSendWarm(h: *Harness) !Result {
     defer icons.deinit();
     const palette: ui_spinner.Palette = .{};
     const placed = (try icons.resolve(
-        .copy,
+        "copy",
         .{ .rgb = .{ 97, 175, 239 } },
         &palette,
         .{ .width = 18, .height = 40 },

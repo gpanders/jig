@@ -15,21 +15,24 @@
 ---@field window_title string Terminal window title template (OSC 2). Defaults to `"$title"`, falling back to the directory basename when empty. Empty disables title updates.
 ---@field syntax jig.ui.TuiSyntax Syntax highlighting grammar directories.
 ---@field theme jig.ui.TuiTheme Colors and styles for roles, syntax tokens, markdown, and UI chrome.
+---@field icons false|table<string, string|false> Named vector icon SVG or path `d` overrides. Set an entry to `false` to disable one icon, or set `icons = false` to disable all icons.
 ---@field keys jig.ui.TuiKeyBinding[] Key bindings, oldest first (newer bindings take precedence). Defaults are pre-populated.
 ---@field modes table<string, jig.ui.TuiMode> Named key modes keyed by mode name.
 ---@field jobs jig.ui.TuiJobs Background jobs strip options.
 ---@field key_hints integer Milliseconds before a pending key sequence shows a popup of next keys (`0` turns it off). Defaults to `500`.
 
+---@alias jig.ui.TuiMark jig.Span|{ icon?: string|false, text?: string, role?: string, bold?: boolean, italic?: boolean }
+
 ---@class jig.ui.TuiMarks Gutter marks, each one cell wide. Each mark uses its kind's default color unless `role` is set. `running`, `job`, and `background` animate when `spinner` or `pulse` is set.
----@field user jig.Span User prompt.
----@field assistant jig.Span Assistant reply.
----@field event jig.Span Session event.
+---@field user jig.ui.TuiMark User prompt.
+---@field assistant jig.ui.TuiMark Assistant reply.
+---@field event jig.ui.TuiMark Session event.
 ---@field running jig.ui.TuiSpan Running tool call.
 ---@field job jig.ui.TuiSpan Running background job in the jobs strip.
 ---@field background jig.ui.TuiSpan Tool call whose background job still runs.
----@field done jig.Span Completed tool call.
----@field failed jig.Span Failed tool call.
----@field focus jig.Span Focused transcript item indicator.
+---@field done jig.ui.TuiMark Completed tool call.
+---@field failed jig.ui.TuiMark Failed tool call.
+---@field focus jig.ui.TuiMark Focused transcript item indicator.
 
 ---@class jig.ui.TuiEditor Editor borders.
 ---@field top jig.Segment[]?

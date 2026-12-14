@@ -1,35 +1,30 @@
-//! Vector UI icons rasterized with z2d and uploaded via the kitty graphics
-//! protocol as straight-alpha RGBA images.
+//! Named vector UI icons rasterized from SVG with z2d and uploaded via the
+//! kitty graphics protocol as straight-alpha RGBA images.
 
 const std = @import("std");
 const vaxis = @import("vaxis");
-const z2d = @import("z2d");
 
 const images = @import("images.zig");
 const ui_spinner = @import("spinner.zig");
+const svg = @import("svg.zig");
 
 const Allocator = std.mem.Allocator;
 const vxfw = vaxis.vxfw;
-const base64 = std.base64.standard;
 
-/// Number of terminal columns occupied by one UI icon.
+/// Default number of terminal columns occupied by one UI icon.
 pub const icon_cols: u16 = 2;
 
 const default_cell: vxfw.Size = .{ .width = 10, .height = 20 };
 const min_cell_w: u16 = 4;
 const min_cell_h: u16 = 8;
 const max_canvas_px: u16 = 128;
-const max_entries: usize = 64;
-const viewbox: f64 = 24.0;
-const bezier_kappa: f64 = 0.5522847498;
+const max_entries: usize = 256;
 
-/// Built-in vector icons rendered in a 24x24 viewBox.
-pub const Kind = enum {
-    copy,
-    check,
-    close,
-    maximize,
-    minimize,
+/// One user-configured icon override from `ui.options.icons`.
+/// A null `source` disables the named icon.
+pub const Override = struct {
+    name: []const u8,
+    source: ?[]const u8 = null,
 };
 
 /// A cached icon ready to place into a cell grid.
@@ -40,16 +35,16 @@ pub const Placement = struct {
 };
 
 const Key = struct {
-    kind: Kind,
+    name: []u8,
     rgb: [3]u8,
     width: u16,
     height: u16,
 
-    fn eql(a: Key, b: Key) bool {
-        return a.kind == b.kind and
-            std.mem.eql(u8, &a.rgb, &b.rgb) and
-            a.width == b.width and
-            a.height == b.height;
+    fn matches(self: Key, name: []const u8, rgb: [3]u8, width: u16, height: u16) bool {
+        return self.width == width and
+            self.height == height and
+            std.mem.eql(u8, &self.rgb, &rgb) and
+            std.mem.eql(u8, self.name, name);
     }
 };
 
@@ -60,9 +55,16 @@ const Entry = struct {
     uploaded: bool = false,
 };
 
-/// Cache of rasterized UI icons and their kitty graphics upload state.
+const OwnedOverride = struct {
+    name: []u8,
+    source: ?[]u8,
+};
+
+/// Cache of rasterized UI icons, user overrides, and kitty graphics upload state.
 pub const Icons = struct {
     gpa: Allocator,
+    enabled: bool = true,
+    overrides: std.ArrayList(OwnedOverride) = .empty,
     entries: std.ArrayList(Entry) = .empty,
     cell_size: vxfw.Size = .{},
     needs_delete: bool = false,
@@ -75,13 +77,78 @@ pub const Icons = struct {
     pub fn deinit(self: *Icons) void {
         self.clearEntries();
         self.entries.deinit(self.gpa);
+        self.clearOverrides();
+        self.overrides.deinit(self.gpa);
         self.* = undefined;
     }
 
     fn clearEntries(self: *Icons) void {
-        for (self.entries.items) |entry| self.gpa.free(entry.rgba_b64);
+        for (self.entries.items) |entry| {
+            self.gpa.free(entry.key.name);
+            self.gpa.free(entry.rgba_b64);
+        }
         self.entries.clearRetainingCapacity();
         self.pending_uploads = 0;
+    }
+
+    fn clearOverrides(self: *Icons) void {
+        for (self.overrides.items) |item| {
+            self.gpa.free(item.name);
+            if (item.source) |src| self.gpa.free(src);
+        }
+        self.overrides.clearRetainingCapacity();
+    }
+
+    /// Replaces the active icon configuration from `ui.options.icons`.
+    /// Flushes cached uploads and returns true when the configuration changes.
+    pub fn configure(self: *Icons, enabled: bool, items: []const Override) Allocator.Error!bool {
+        if (self.sameConfig(enabled, items)) return false;
+        var next: std.ArrayList(OwnedOverride) = try .initCapacity(self.gpa, items.len);
+        errdefer {
+            for (next.items) |item| {
+                self.gpa.free(item.name);
+                if (item.source) |src| self.gpa.free(src);
+            }
+            next.deinit(self.gpa);
+        }
+        for (items) |item| {
+            const name_copy = try self.gpa.dupe(u8, item.name);
+            errdefer self.gpa.free(name_copy);
+            const src_copy = if (item.source) |src| try self.gpa.dupe(u8, src) else null;
+            next.appendAssumeCapacity(.{ .name = name_copy, .source = src_copy });
+        }
+        self.clearOverrides();
+        self.overrides.deinit(self.gpa);
+        self.overrides = next;
+        self.enabled = enabled;
+        if (self.entries.items.len > 0) {
+            self.clearEntries();
+            self.needs_delete = true;
+        }
+        return true;
+    }
+
+    fn sameConfig(self: *const Icons, enabled: bool, items: []const Override) bool {
+        if (self.enabled != enabled or self.overrides.items.len != items.len) return false;
+        for (self.overrides.items, items) |a, b| {
+            if (!std.mem.eql(u8, a.name, b.name)) return false;
+            if (a.source == null and b.source == null) continue;
+            if (a.source == null or b.source == null) return false;
+            const as = a.source orelse unreachable;
+            const bs = b.source orelse unreachable;
+            if (!std.mem.eql(u8, as, bs)) return false;
+        }
+        return true;
+    }
+
+    /// Looks up the SVG or path source for `name`, applying overrides before
+    /// built-ins. Returns `null` when icons are disabled or `name` is unknown.
+    pub fn sourceFor(self: *const Icons, name: []const u8) ?[]const u8 {
+        if (!self.enabled or name.len == 0) return null;
+        for (self.overrides.items) |item| {
+            if (std.mem.eql(u8, item.name, name)) return item.source;
+        }
+        return builtinSource(name);
     }
 
     /// Marks every cached icon as absent from the terminal so the next frame
@@ -91,15 +158,30 @@ pub const Icons = struct {
         self.pending_uploads = self.entries.items.len;
     }
 
-    /// Returns a cached or freshly rasterized icon placement tinted with
-    /// `color` (resolved through `palette`) sized to `cell_size`.
+    /// Returns a cached or freshly rasterized icon placement sized to
+    /// `icon_cols` columns, tinted with `color`.
     pub fn resolve(
         self: *Icons,
-        kind: Kind,
+        name: []const u8,
         color: vaxis.Color,
         palette: *const ui_spinner.Palette,
         cell_size: vxfw.Size,
     ) Allocator.Error!?Placement {
+        return self.resolveCols(name, icon_cols, color, palette, cell_size);
+    }
+
+    /// Returns a cached or freshly rasterized icon placement sized to `cols`
+    /// terminal columns, tinted with `color`.
+    pub fn resolveCols(
+        self: *Icons,
+        name: []const u8,
+        cols: u16,
+        color: vaxis.Color,
+        palette: *const ui_spinner.Palette,
+        cell_size: vxfw.Size,
+    ) Allocator.Error!?Placement {
+        if (cols == 0) return null;
+        const source = self.sourceFor(name) orelse return null;
         const cell = effectiveCell(cell_size);
         if (self.entries.items.len > 0 and
             (self.cell_size.width != cell.width or self.cell_size.height != cell.height))
@@ -109,17 +191,12 @@ pub const Icons = struct {
         }
         self.cell_size = cell;
 
-        const px_w = @min(cell.width *| icon_cols, max_canvas_px);
+        const px_w = @min(cell.width *| cols, max_canvas_px);
         const px_h = @min(cell.height, max_canvas_px);
-        const key: Key = .{
-            .kind = kind,
-            .rgb = colorToRgb(color, palette),
-            .width = px_w,
-            .height = px_h,
-        };
+        const rgb = colorToRgb(color, palette);
         for (self.entries.items) |entry| {
-            if (entry.key.eql(key)) {
-                return .{ .id = entry.id, .cols = icon_cols, .rows = 1 };
+            if (entry.key.matches(name, rgb, px_w, px_h)) {
+                return .{ .id = entry.id, .cols = cols, .rows = 1 };
             }
         }
         if (self.entries.items.len >= max_entries) {
@@ -127,12 +204,19 @@ pub const Icons = struct {
             self.needs_delete = true;
         }
 
-        const rgba_b64 = (try rasterizeBase64(self.gpa, kind, key.rgb, px_w, px_h)) orelse return null;
+        const rgba_b64 = (try svg.rasterizeBase64(self.gpa, source, rgb, px_w, px_h)) orelse return null;
         errdefer self.gpa.free(rgba_b64);
+        const name_copy = try self.gpa.dupe(u8, name);
+        errdefer self.gpa.free(name_copy);
+
         const id = images.ui_base + @as(u32, @intCast(self.entries.items.len)) + 1;
-        try self.entries.append(self.gpa, .{ .id = id, .key = key, .rgba_b64 = rgba_b64 });
+        try self.entries.append(self.gpa, .{
+            .id = id,
+            .key = .{ .name = name_copy, .rgb = rgb, .width = px_w, .height = px_h },
+            .rgba_b64 = rgba_b64,
+        });
         self.pending_uploads += 1;
-        return .{ .id = id, .cols = icon_cols, .rows = 1 };
+        return .{ .id = id, .cols = cols, .rows = 1 };
     }
 
     /// Transmits any cached icons placed in `cells` that the terminal lacks.
@@ -190,6 +274,101 @@ pub fn styleForeground(style: vaxis.Style, palette: *const ui_spinner.Palette) v
     return style.fg;
 }
 
+/// Returns the built-in monochrome SVG source for `name`, or `null` when unknown.
+pub fn builtinSource(name: []const u8) ?[]const u8 {
+    return builtins.get(name);
+}
+
+fn svg24(comptime body: []const u8) []const u8 {
+    return "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" " ++
+        "stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">" ++
+        body ++ "</svg>";
+}
+
+const builtins = std.StaticStringMap([]const u8).initComptime(.{
+    .{
+        "copy",
+        svg24(
+            "<rect x=\"8.5\" y=\"8.5\" width=\"11.5\" height=\"11.5\" rx=\"2.2\"/>" ++
+                "<path d=\"M5.8 15.5H5.5A1.5 1.5 0 0 1 4 14V5.5A1.5 1.5 0 0 1 5.5 4H14" ++
+                "A1.5 1.5 0 0 1 15.5 5.5V5.8\"/>",
+        ),
+    },
+    .{ "check", "M4.5 12.5L9.5 17.5L19.5 6.5" },
+    .{ "close", "M6 6L18 18M18 6L6 18" },
+    .{ "maximize", "M14 4H20V10M20 4L13.5 10.5M10 20H4V14M4 20L10.5 13.5" },
+    .{ "minimize", "M4 14H10V20M10 14L4 20M20 10H14V4M14 10L20 4" },
+    .{ "terminal", "M4 17L10 11L4 5M12 19H20" },
+    .{
+        "file",
+        svg24(
+            "<path d=\"M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z\"/>" ++
+                "<path d=\"M14 2v6h6\"/>",
+        ),
+    },
+    .{
+        "file-plus",
+        svg24(
+            "<path d=\"M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z\"/>" ++
+                "<path d=\"M14 2v6h6M12 18v-6M9 15h6\"/>",
+        ),
+    },
+    .{ "pencil", "M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5L2 22l1.5-5.5Z" },
+    .{ "code", "M16 18l6-6-6-6M8 6l-6 6 6 6" },
+    .{
+        "folder",
+        "M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9" ++
+            "A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z",
+    },
+    .{
+        "eye",
+        svg24(
+            "<path d=\"M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z\"/>" ++
+                "<circle cx=\"12\" cy=\"12\" r=\"3\"/>",
+        ),
+    },
+    .{ "book", "M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20" },
+    .{
+        "bot",
+        svg24(
+            "<path d=\"M12 8V4H8\"/><rect x=\"4\" y=\"8\" width=\"16\" height=\"12\" rx=\"2\"/>" ++
+                "<path d=\"M2 14h2M20 14h2M9 13v2M15 13v2\"/>",
+        ),
+    },
+    .{ "clock", svg24("<circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M12 7v5l3 2\"/>") },
+    .{ "search", svg24("<circle cx=\"11\" cy=\"11\" r=\"7\"/><path d=\"M20 20l-4.2-4.2\"/>") },
+    .{
+        "globe",
+        svg24(
+            "<circle cx=\"12\" cy=\"12\" r=\"9\"/>" ++
+                "<path d=\"M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18\"/>",
+        ),
+    },
+    .{
+        "database",
+        svg24(
+            "<ellipse cx=\"12\" cy=\"5\" rx=\"8\" ry=\"3\"/>" ++
+                "<path d=\"M4 5v14a8 3 0 0 0 16 0V5M4 12a8 3 0 0 0 16 0\"/>",
+        ),
+    },
+    .{ "cloud", "M17.5 19H9a5 5 0 0 1-.5-9.97A7 7 0 0 1 21 12a4 4 0 0 1-3.5 7Z" },
+    .{
+        "git",
+        svg24(
+            "<circle cx=\"6\" cy=\"6\" r=\"3\"/><circle cx=\"18\" cy=\"6\" r=\"3\"/>" ++
+                "<circle cx=\"6\" cy=\"18\" r=\"3\"/><path d=\"M6 9v6M18 9a6 6 0 0 1-6 6H9\"/>",
+        ),
+    },
+    .{
+        "wrench",
+        "M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77" ++
+            "a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94Z",
+    },
+    .{ "play", "M6 4l14 8-14 8Z" },
+    .{ "spark", "M12 2l2.4 7.6L22 12l-7.6 2.4L12 22l-2.4-7.6L2 12l7.6-2.4Z" },
+    .{ "bell", "M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 0 1-3.46 0" },
+});
+
 fn effectiveCell(cell: vxfw.Size) vxfw.Size {
     if (cell.width == 0 or cell.height == 0) return default_cell;
     return .{
@@ -226,262 +405,53 @@ const ansi_fallback = [16][3]u8{
     .{ 235, 240, 248 },
 };
 
-fn rasterizeBase64(
-    gpa: Allocator,
-    kind: Kind,
-    rgb: [3]u8,
-    width: u16,
-    height: u16,
-) Allocator.Error!?[]u8 {
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const alpha_sfc = z2d.surface.ImageSurface(z2d.pixel.Alpha8).init(
-        arena,
-        width,
-        height,
-        null,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    var sfc: z2d.Surface = .{ .image_surface_alpha8 = alpha_sfc };
-
-    const fw: f64 = @floatFromInt(width);
-    const fh: f64 = @floatFromInt(height);
-    const icon_px = @min(fw * 0.84, fh * 0.72);
-    const scale = icon_px / viewbox;
-    const tx = (fw - icon_px) * 0.5;
-    const ty = (fh - icon_px) * 0.5;
-
-    var path: z2d.Path = .empty;
-    buildIconPath(arena, &path, kind, scale, tx, ty) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-
-    const stroke_width: f64 = switch (kind) {
-        .copy, .maximize, .minimize => @max(1.2, 1.9 * scale),
-        .check, .close => @max(1.4, 2.2 * scale),
-    };
-    const pattern: z2d.Pattern = .{ .opaque_pattern = .{ .pixel = .{ .alpha8 = .{ .a = 255 } } } };
-    z2d.painter.stroke(arena, &sfc, &pattern, path.nodes.items, .{
-        .line_width = stroke_width,
-        .line_cap_mode = .round,
-        .line_join_mode = .round,
-        .anti_aliasing_mode = .supersample_4x,
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-
-    const pixel_count = @as(usize, width) * @as(usize, height);
-    const rgba = try arena.alloc(u8, pixel_count * 4);
-    const alpha_buf = sfc.image_surface_alpha8.buf;
-    const pitch: usize = @intCast(sfc.getPitch() catch return null);
-    for (0..height) |y| {
-        const row_src = alpha_buf[y * pitch ..][0..width];
-        const row_dst = rgba[y * width * 4 ..][0 .. width * 4];
-        for (0..width) |x| {
-            const a = row_src[x];
-            row_dst[x * 4 + 0] = if (a == 0) 0 else rgb[0];
-            row_dst[x * 4 + 1] = if (a == 0) 0 else rgb[1];
-            row_dst[x * 4 + 2] = if (a == 0) 0 else rgb[2];
-            row_dst[x * 4 + 3] = a;
-        }
-    }
-
-    const encoded = try gpa.alloc(u8, base64.Encoder.calcSize(rgba.len));
-    _ = base64.Encoder.encode(encoded, rgba);
-    return encoded;
-}
-
-const Transform = struct {
-    scale: f64,
-    tx: f64,
-    ty: f64,
-
-    fn x(self: Transform, vx: f64) f64 {
-        return self.tx + vx * self.scale;
-    }
-
-    fn y(self: Transform, vy: f64) f64 {
-        return self.ty + vy * self.scale;
-    }
-};
-
-const PathError = Allocator.Error || z2d.Path.Error;
-
-fn buildIconPath(
-    arena: Allocator,
-    path: *z2d.Path,
-    kind: Kind,
-    scale: f64,
-    tx: f64,
-    ty: f64,
-) PathError!void {
-    const t: Transform = .{ .scale = scale, .tx = tx, .ty = ty };
-    switch (kind) {
-        .copy => {
-            try addRoundedRect(arena, path, t, 8.5, 8.5, 12.5, 12.5, 2.2);
-            try addCopyBack(arena, path, t);
-        },
-        .check => {
-            try path.moveTo(arena, t.x(4.5), t.y(12.75));
-            try path.lineTo(arena, t.x(9.5), t.y(17.75));
-            try path.lineTo(arena, t.x(19.5), t.y(6.75));
-        },
-        .close => {
-            try path.moveTo(arena, t.x(6.0), t.y(6.0));
-            try path.lineTo(arena, t.x(18.0), t.y(18.0));
-            try path.moveTo(arena, t.x(18.0), t.y(6.0));
-            try path.lineTo(arena, t.x(6.0), t.y(18.0));
-        },
-        .maximize => {
-            try path.moveTo(arena, t.x(15.0), t.y(3.5));
-            try path.lineTo(arena, t.x(20.5), t.y(3.5));
-            try path.lineTo(arena, t.x(20.5), t.y(9.0));
-            try path.moveTo(arena, t.x(20.5), t.y(3.5));
-            try path.lineTo(arena, t.x(13.8), t.y(10.2));
-            try path.moveTo(arena, t.x(9.0), t.y(20.5));
-            try path.lineTo(arena, t.x(3.5), t.y(20.5));
-            try path.lineTo(arena, t.x(3.5), t.y(15.0));
-            try path.moveTo(arena, t.x(3.5), t.y(20.5));
-            try path.lineTo(arena, t.x(10.2), t.y(13.8));
-        },
-        .minimize => {
-            try path.moveTo(arena, t.x(4.0), t.y(14.0));
-            try path.lineTo(arena, t.x(10.0), t.y(14.0));
-            try path.lineTo(arena, t.x(10.0), t.y(20.0));
-            try path.moveTo(arena, t.x(3.5), t.y(20.5));
-            try path.lineTo(arena, t.x(10.0), t.y(14.0));
-            try path.moveTo(arena, t.x(20.0), t.y(10.0));
-            try path.lineTo(arena, t.x(14.0), t.y(10.0));
-            try path.lineTo(arena, t.x(14.0), t.y(4.0));
-            try path.moveTo(arena, t.x(20.5), t.y(3.5));
-            try path.lineTo(arena, t.x(14.0), t.y(10.0));
-        },
-    }
-}
-
-fn addRoundedRect(
-    arena: Allocator,
-    path: *z2d.Path,
-    t: Transform,
-    x0: f64,
-    y0: f64,
-    w: f64,
-    h: f64,
-    r: f64,
-) PathError!void {
-    const x1 = x0 + w;
-    const y1 = y0 + h;
-    const k = r * bezier_kappa;
-    try path.moveTo(arena, t.x(x0 + r), t.y(y0));
-    try path.lineTo(arena, t.x(x1 - r), t.y(y0));
-    try path.curveTo(arena, t.x(x1 - r + k), t.y(y0), t.x(x1), t.y(y0 + r - k), t.x(x1), t.y(y0 + r));
-    try path.lineTo(arena, t.x(x1), t.y(y1 - r));
-    try path.curveTo(arena, t.x(x1), t.y(y1 - r + k), t.x(x1 - r + k), t.y(y1), t.x(x1 - r), t.y(y1));
-    try path.lineTo(arena, t.x(x0 + r), t.y(y1));
-    try path.curveTo(arena, t.x(x0 + r - k), t.y(y1), t.x(x0), t.y(y1 - r + k), t.x(x0), t.y(y1 - r));
-    try path.lineTo(arena, t.x(x0), t.y(y0 + r));
-    try path.curveTo(arena, t.x(x0), t.y(y0 + r - k), t.x(x0 + r - k), t.y(y0), t.x(x0 + r), t.y(y0));
-    try path.close(arena);
-}
-
-fn addCopyBack(arena: Allocator, path: *z2d.Path, t: Transform) PathError!void {
-    const r: f64 = 2.2;
-    const k = r * bezier_kappa;
-    try path.moveTo(arena, t.x(5.2), t.y(15.5));
-    try path.curveTo(arena, t.x(5.2 - k), t.y(15.5), t.x(3.0), t.y(15.5 - r + k), t.x(3.0), t.y(15.5 - r));
-    try path.lineTo(arena, t.x(3.0), t.y(3.0 + r));
-    try path.curveTo(arena, t.x(3.0), t.y(3.0 + r - k), t.x(3.0 + r - k), t.y(3.0), t.x(3.0 + r), t.y(3.0));
-    try path.lineTo(arena, t.x(15.5 - r), t.y(3.0));
-    try path.curveTo(arena, t.x(15.5 - r + k), t.y(3.0), t.x(15.5), t.y(3.0 + r - k), t.x(15.5), t.y(5.2));
-}
-
 const testing = std.testing;
 
-test "icons rasterize copy and check with theme tint and transparent corners" {
-    var icons: Icons = .init(testing.allocator);
-    defer icons.deinit();
+test "resolve caches named built-ins, supports overrides, and transmits on send" {
+    var cache: Icons = .init(testing.allocator);
+    defer cache.deinit();
+
     const palette: ui_spinner.Palette = .{};
-    const tint: [3]u8 = .{ 110, 190, 230 };
-    const cell: vxfw.Size = .{ .width = 16, .height = 32 };
+    const cell: vxfw.Size = .{ .width = 10, .height = 20 };
 
-    const copy = (try icons.resolve(.copy, .{ .rgb = tint }, &palette, cell)).?;
-    const copy_again = (try icons.resolve(.copy, .{ .rgb = tint }, &palette, cell)).?;
-    const check = (try icons.resolve(.check, .{ .rgb = .{ 120, 210, 140 } }, &palette, cell)).?;
-    const close = (try icons.resolve(.close, .{ .rgb = .{ 220, 100, 110 } }, &palette, cell)).?;
-    const max = (try icons.resolve(.maximize, .{ .rgb = tint }, &palette, cell)).?;
-    const min = (try icons.resolve(.minimize, .{ .rgb = tint }, &palette, cell)).?;
-    try testing.expectEqual(copy.id, copy_again.id);
-    try testing.expect(copy.id != check.id);
-    try testing.expect(close.id != max.id and max.id != min.id);
-    try testing.expectEqual(icon_cols, copy.cols);
-    try testing.expectEqual(1, copy.rows);
+    const term = (try cache.resolve("terminal", .{ .rgb = .{ 0x80, 0xc0, 0xff } }, &palette, cell)).?;
+    const same = (try cache.resolve("terminal", .{ .rgb = .{ 0x80, 0xc0, 0xff } }, &palette, cell)).?;
+    try testing.expectEqual(term.id, same.id);
+    try testing.expectEqual(icon_cols, term.cols);
+    try testing.expectEqual(@as(?Placement, null), try cache.resolve("unknown-icon", .default, &palette, cell));
 
-    const rev_pal: ui_spinner.Palette = .{ .bg = .{ 25, 30, 40 } };
-    try testing.expectEqual(
-        vaxis.Color{ .rgb = .{ 25, 30, 40 } },
-        styleForeground(.{ .fg = .{ .rgb = .{ 200, 200, 200 } }, .reverse = true }, &rev_pal),
-    );
-
-    const entry = icons.entries.items[0];
-    const raw_len = try base64.Decoder.calcSizeForSlice(entry.rgba_b64);
-    try testing.expectEqual(@as(usize, 32) * 32 * 4, raw_len);
-    const raw = try testing.allocator.alloc(u8, raw_len);
-    defer testing.allocator.free(raw);
-    try base64.Decoder.decode(raw, entry.rgba_b64);
-
-    try testing.expectEqual(@as(u8, 0), raw[3]);
-    var lit: usize = 0;
-    var i: usize = 0;
-    while (i < raw.len) : (i += 4) {
-        if (raw[i + 3] > 0) {
-            try testing.expectEqual(tint[0], raw[i + 0]);
-            try testing.expectEqual(tint[1], raw[i + 1]);
-            try testing.expectEqual(tint[2], raw[i + 2]);
-            lit += 1;
-        }
-    }
-    try testing.expect(lit > 30);
-}
-
-test "icons upload placed entries once, re-upload after markMissing, and clear on cell resize" {
-    var icons: Icons = .init(testing.allocator);
-    defer icons.deinit();
-    const palette: ui_spinner.Palette = .{};
-
-    const placed_icon = (try icons.resolve(.copy, .{ .rgb = .{ 90, 170, 220 } }, &palette, .{
-        .width = 10,
-        .height = 20,
-    })).?;
-    const cells = [_]vaxis.Cell{
-        .{},
-        .{ .image = .{ .img_id = placed_icon.id, .options = .{} } },
-    };
-
+    var cells = [_]vaxis.Cell{.{
+        .image = .{ .img_id = term.id, .options = .{ .size = .{ .rows = 1, .cols = 2 } } },
+    }};
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try icons.send(&out.writer, &cells);
-    try testing.expectStringStartsWith(out.written(), "\x1b_Ga=t,f=32,s=20,v=20,q=2,i=1073741825,");
+    try cache.send(&out.writer, &cells);
+    try testing.expect(std.mem.find(u8, out.written(), "\x1b_Ga=t,f=32,s=20,v=20,q=2,i=") != null);
 
     out.clearRetainingCapacity();
-    try icons.send(&out.writer, &cells);
-    try testing.expectEqualStrings("", out.written());
+    try cache.send(&out.writer, &cells);
+    try testing.expectEqual(@as(usize, 0), out.written().len);
 
-    icons.markMissing();
-    try icons.send(&out.writer, &cells);
-    try testing.expectStringStartsWith(out.written(), "\x1b_Ga=t,f=32,s=20,v=20,q=2,i=1073741825,");
+    try testing.expect(try cache.configure(true, &.{
+        .{ .name = "terminal", .source = null },
+        .{ .name = "custom", .source = "M4 4L20 20" },
+    }));
+    try testing.expect(cache.needs_delete);
+    try testing.expectEqual(@as(?Placement, null), try cache.resolve("terminal", .default, &palette, cell));
+    const custom = (try cache.resolve("custom", .default, &palette, cell)).?;
+    try testing.expect(custom.id > images.ui_base);
 
-    const resized = (try icons.resolve(.copy, .{ .rgb = .{ 90, 170, 220 } }, &palette, .{
-        .width = 18,
-        .height = 36,
-    })).?;
-    out.clearRetainingCapacity();
-    try icons.send(&out.writer, &.{.{ .image = .{ .img_id = resized.id, .options = .{} } }});
-    try testing.expectStringStartsWith(out.written(), "\x1b_Ga=d,d=R,x=1073741825,");
-    try testing.expect(std.mem.find(u8, out.written(), "a=t,f=32,s=36,v=36,q=2,i=1073741825,") != null);
+    try testing.expect(try cache.configure(false, &.{}));
+    try testing.expectEqual(@as(?Placement, null), try cache.resolve("copy", .default, &palette, cell));
+}
+
+test "all built-in icon definitions rasterize without error" {
+    var cache: Icons = .init(testing.allocator);
+    defer cache.deinit();
+    const palette: ui_spinner.Palette = .{};
+    const cell: vxfw.Size = .{ .width = 10, .height = 20 };
+    for (builtins.keys()) |name| {
+        const placed = try cache.resolve(name, .{ .rgb = .{ 0xe0, 0xe0, 0xe0 } }, &palette, cell);
+        try testing.expect(placed != null);
+    }
 }

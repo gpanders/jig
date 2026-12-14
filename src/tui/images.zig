@@ -96,6 +96,9 @@ pub fn transmitRgba(
     height: u16,
     rgba_b64: []const u8,
 ) std.Io.Writer.Error!void {
+    std.debug.assert(width > 0);
+    std.debug.assert(height > 0);
+    std.debug.assert(rgba_b64.len == base64.Encoder.calcSize(@as(usize, width) * height * 4));
     var header_buf: [96]u8 = undefined;
     const header = std.mem.print(
         &header_buf,
@@ -264,9 +267,9 @@ test "each placed image goes to the terminal once, and again after the store emp
 test "transmitRgba emits a kitty graphics f=32 header with pixel dimensions" {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try transmitRgba(&out.writer, ui_base + 1, 20, 20, "AAAA");
+    try transmitRgba(&out.writer, ui_base + 1, 1, 1, "AAAAAA==");
     try testing.expectEqualStrings(
-        "\x1b_Ga=t,f=32,s=20,v=20,q=2,i=1073741825,m=0;AAAA\x1b\\",
+        "\x1b_Ga=t,f=32,s=1,v=1,q=2,i=1073741825,m=0;AAAAAA==\x1b\\",
         out.written(),
     );
 }

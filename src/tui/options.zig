@@ -4,6 +4,7 @@ const std = @import("std");
 const vaxis = @import("vaxis");
 
 const content = @import("../protocol/content.zig");
+const tui_icons = @import("icons.zig");
 const ui_spinner = @import("spinner.zig");
 const syntax = @import("text/syntax.zig");
 const gutters = @import("view/gutter.zig");
@@ -51,6 +52,8 @@ pub const Options = struct {
     syntax: Syntax = .{},
     /// Colors and styles for roles, syntax tokens, markdown, and UI chrome.
     theme: Theme = .{},
+    /// Named vector icon overrides and disable flags (`false` disables all icons).
+    icons: Icons = .{},
     /// Key bindings, oldest first (newer bindings take precedence).
     keys: []const KeyBinding = &default_keys,
     /// Named key modes keyed by mode name.
@@ -58,6 +61,26 @@ pub const Options = struct {
     /// Milliseconds before a pending key sequence opens a popup listing the
     /// next keys. 0 turns the popup off.
     key_hints: u16 = 500,
+};
+
+/// Vector icon configuration from `ui.options.icons`.
+pub const Icons = struct {
+    enabled: bool = true,
+    entries: []const tui_icons.Override = &.{},
+
+    pub fn jsonStringify(self: Icons, jws: anytype) !void {
+        if (!self.enabled) return jws.write(false);
+        try jws.beginObject();
+        for (self.entries) |entry| {
+            try jws.objectField(entry.name);
+            if (entry.source) |src| {
+                try jws.write(src);
+            } else {
+                try jws.write(false);
+            }
+        }
+        try jws.endObject();
+    }
 };
 
 /// One key binding entry in `options.keys`.
@@ -570,8 +593,27 @@ pub const Mark = struct {
     span: content.Span,
     /// Optional frame-sequence or color-pulse animation.
     animation: ui_spinner.Animation = .none,
+    /// Optional named vector icon overriding `span.text` when supported.
+    icon: ?[]const u8 = null,
 
     pub fn jsonStringify(self: Mark, jws: anytype) !void {
+        if (self.icon) |icon_name| {
+            try jws.beginObject();
+            try jws.objectField("text");
+            try jws.write(self.span.text);
+            try jws.objectField("icon");
+            try jws.write(icon_name);
+            if (self.span.style.role != .normal) {
+                try jws.objectField("role");
+                try jws.write(self.span.style.role.name());
+            }
+            inline for (.{ "bold", "italic" }) |field| if (@field(self.span.style, field)) {
+                try jws.objectField(field);
+                try jws.write(true);
+            };
+            try jws.endObject();
+            return;
+        }
         return writeTemplateSpan(jws, .{
             .span = self.span,
             .animation = self.animation,
@@ -674,15 +716,9 @@ fn readInto(
     };
     switch (T) {
         Mark => {
-            const parsed = try readSpan(
-                value,
-                false,
-            ) orelse return bad.at(arena, problem, path, "a string or a span such as { \"x\", { role = \"accent\" } }");
-            out.* = .{ .span = parsed.span, .animation = parsed.animation };
-            for (try frames(arena, out.*)) |frame| {
-                if (vaxis.gwidth.gwidth(frame, .unicode) != 1) return bad.at(arena, problem, path, "one cell wide");
-            }
+            out.* = try readMark(arena, value, out.*, path, problem);
         },
+        Icons => out.* = try readIcons(arena, value, path, problem),
         Row => {
             const items = if (value == .array) value.array.items else return bad.at(arena, problem, path, row_shape);
             const segments = try arena.alloc(Segment, items.len);
@@ -747,6 +783,106 @@ fn readInto(
             },
             else => comptime unreachable,
         },
+    }
+}
+
+fn readMark(
+    arena: std.mem.Allocator,
+    value: std.json.Value,
+    default_mark: Mark,
+    path: []const u8,
+    problem: *[]const u8,
+) error{ Invalid, OutOfMemory }!Mark {
+    const out: Mark = switch (value) {
+        .object => |obj| try readMarkObject(arena, obj, default_mark, path, problem),
+        else => blk: {
+            const parsed = try readSpan(value, false) orelse return badAt(
+                arena,
+                problem,
+                path,
+                "a string, a span, or { icon = \"check\", text = \"✓\" }",
+            );
+            break :blk .{ .span = parsed.span, .animation = parsed.animation };
+        },
+    };
+    for (try frames(arena, out)) |frame| {
+        if (vaxis.gwidth.gwidth(frame, .unicode) != 1) return badAt(arena, problem, path, "one cell wide");
+    }
+    return out;
+}
+
+fn readMarkObject(
+    arena: std.mem.Allocator,
+    obj: std.json.ObjectMap,
+    default_mark: Mark,
+    path: []const u8,
+    problem: *[]const u8,
+) error{ Invalid, OutOfMemory }!Mark {
+    var out: Mark = .{ .span = .{ .text = default_mark.span.text } };
+    var it = obj.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        const inner = entry.value_ptr.*;
+        if (std.mem.eql(u8, key, "text")) {
+            if (inner != .string) return badAt(arena, problem, path, "text must be a string");
+            out.span.text = try arena.dupe(u8, inner.string);
+        } else if (std.mem.eql(u8, key, "icon")) {
+            if (inner == .bool and !inner.bool) {
+                out.icon = null;
+            } else if (inner == .string) {
+                out.icon = if (inner.string.len > 0) try arena.dupe(u8, inner.string) else null;
+            } else {
+                return badAt(arena, problem, path, "icon must be a string or false");
+            }
+        } else if (std.mem.eql(u8, key, "role")) {
+            const role_str = if (inner == .string)
+                inner.string
+            else
+                return badAt(arena, problem, path, "invalid role");
+            out.span.style.role = content.Role.parse(role_str) orelse
+                return badAt(arena, problem, path, "invalid role");
+        } else if (std.mem.eql(u8, key, "bold") or std.mem.eql(u8, key, "italic")) {
+            if (inner != .bool) return badAt(arena, problem, path, "bold/italic must be true or false");
+            if (key[0] == 'b') out.span.style.bold = inner.bool else out.span.style.italic = inner.bool;
+        } else {
+            return badAt(arena, problem, path, "unknown mark field");
+        }
+    }
+    return out;
+}
+
+fn readIcons(
+    arena: std.mem.Allocator,
+    value: std.json.Value,
+    path: []const u8,
+    problem: *[]const u8,
+) error{ Invalid, OutOfMemory }!Icons {
+    switch (value) {
+        .bool => |flag| return .{ .enabled = flag, .entries = &.{} },
+        .array => |arr| {
+            if (arr.items.len == 0) return .{ .enabled = true, .entries = &.{} };
+            return badAt(arena, problem, path, "false or a table of icon names to SVG strings or false");
+        },
+        .object => |obj| {
+            const entries = try arena.alloc(tui_icons.Override, obj.count());
+            var i: usize = 0;
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                const icon_name = try arena.dupe(u8, entry.key_ptr.*);
+                const src: ?[]const u8 = switch (entry.value_ptr.*) {
+                    .string => |text| try arena.dupe(u8, text),
+                    .bool => |flag| if (!flag)
+                        null
+                    else
+                        return badAt(arena, problem, path, "icon entry must be an SVG string or false"),
+                    else => return badAt(arena, problem, path, "icon entry must be an SVG string or false"),
+                };
+                entries[i] = .{ .name = icon_name, .source = src };
+                i += 1;
+            }
+            return .{ .enabled = true, .entries = entries };
+        },
+        else => return badAt(arena, problem, path, "false or a table of icon names to SVG strings or false"),
     }
 }
 
@@ -1078,12 +1214,12 @@ pub const Look = struct {
 
     pub fn clone(self: Look, arena: std.mem.Allocator) std.mem.Allocator.Error!Look {
         return .{
-            .user = .{ .glyph = try arena.dupe(u8, self.user.glyph), .style = self.user.style },
-            .assistant = .{ .glyph = try arena.dupe(u8, self.assistant.glyph), .style = self.assistant.style },
-            .event = .{ .glyph = try arena.dupe(u8, self.event.glyph), .style = self.event.style },
-            .done = .{ .glyph = try arena.dupe(u8, self.done.glyph), .style = self.done.style },
-            .failed = .{ .glyph = try arena.dupe(u8, self.failed.glyph), .style = self.failed.style },
-            .focus = .{ .glyph = try arena.dupe(u8, self.focus.glyph), .style = self.focus.style },
+            .user = try cloneMark(arena, self.user),
+            .assistant = try cloneMark(arena, self.assistant),
+            .event = try cloneMark(arena, self.event),
+            .done = try cloneMark(arena, self.done),
+            .failed = try cloneMark(arena, self.failed),
+            .focus = try cloneMark(arena, self.focus),
             .running = try self.running.clone(arena),
             .job = try self.job.clone(arena),
             .background = try self.background.clone(arena),
@@ -1094,12 +1230,30 @@ pub const Look = struct {
         };
     }
 
+    fn cloneMark(arena: std.mem.Allocator, m: gutters.Mark) std.mem.Allocator.Error!gutters.Mark {
+        return .{
+            .glyph = try arena.dupe(u8, m.glyph),
+            .style = m.style,
+            .icon = if (m.icon) |icon_name| try arena.dupe(u8, icon_name) else null,
+        };
+    }
+
     fn markEql(a: gutters.Mark, b: gutters.Mark) bool {
-        return std.mem.eql(u8, a.glyph, b.glyph) and a.style.eql(b.style);
+        const icon_eql = if (a.icon == null and b.icon == null)
+            true
+        else if (a.icon != null and b.icon != null)
+            std.mem.eql(u8, a.icon orelse "", b.icon orelse "")
+        else
+            false;
+        return std.mem.eql(u8, a.glyph, b.glyph) and a.style.eql(b.style) and icon_eql;
     }
 
     fn mark(given: Mark, base: vaxis.Style, theme: *const themes.Theme) gutters.Mark {
-        return .{ .glyph = firstLine(given.span.text), .style = styleOf(given.span.style, base, theme) };
+        return .{
+            .glyph = firstLine(given.span.text),
+            .style = styleOf(given.span.style, base, theme),
+            .icon = given.icon,
+        };
     }
 
     fn styleOf(given: content.Style, base: vaxis.Style, theme: *const themes.Theme) vaxis.Style {
@@ -1263,15 +1417,15 @@ test "an option of the wrong kind or a mark that is not one cell wide names the 
         .{ "{\"marks\":{\"running\":[\"a\\nbc\",{\"spinner\":0.1}]}}", "marks.running must be one cell wide" },
         .{
             "{\"marks\":{\"failed\":[\"x\",{\"role\":\"loud\"}]}}",
-            "marks.failed must be a string or a span such as { \"x\", { role = \"accent\" } }",
+            "marks.failed must be a string, a span, or { icon = \"check\", text = \"✓\" }",
         },
         .{
             "{\"marks\":{\"failed\":[\"x\",{\"role\":\"err\"}]}}",
-            "marks.failed must be a string or a span such as { \"x\", { role = \"accent\" } }",
+            "marks.failed must be a string, a span, or { icon = \"check\", text = \"✓\" }",
         },
         .{
             "{\"marks\":{\"failed\":[\"x\",{\"role\":\"$usage.context.role\"}]}}",
-            "marks.failed must be a string or a span such as { \"x\", { role = \"accent\" } }",
+            "marks.failed must be a string, a span, or { icon = \"check\", text = \"✓\" }",
         },
         .{ "{\"marks\":3}", "marks must be a table" },
         .{ "{\"footer\":[[1]]}", "footer[1] must be a list of segments, each a string, a span or a list of spans" },
@@ -1472,4 +1626,26 @@ test "theme option rejects invalid colors and style attributes" {
         try testing.expectError(error.Invalid, read(arena, raw, &problem));
         try testing.expect(problem.len > 0);
     }
+}
+
+test "icons option and mark icon parse overrides and disables" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var problem: []const u8 = "";
+
+    const off = try read(arena, "{\"icons\":false}", &problem);
+    try testing.expect(!off.icons.enabled);
+    try testing.expectEqual(@as(usize, 0), off.icons.entries.len);
+
+    const raw =
+        \\{"icons":{"custom":"M4 4L20 20","copy":false},
+        \\"marks":{"done":{"icon":"check","text":"✓","role":"added"}}}
+    ;
+    const parsed = try read(arena, raw, &problem);
+    try testing.expect(parsed.icons.enabled);
+    try testing.expectEqual(@as(usize, 2), parsed.icons.entries.len);
+    const look: Look = .of(parsed);
+    try testing.expectEqualStrings("check", look.done.icon.?);
+    try testing.expectEqualStrings("✓", look.done.glyph);
 }
