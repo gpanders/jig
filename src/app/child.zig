@@ -676,7 +676,7 @@ test "exited core reports stderr even while child keeps stderr open" {
     const child = try Child.start(
         testing.allocator,
         testing.io,
-        &.{ "/bin/sh", "-c", "echo boom >&2; sleep 30 >/dev/null & echo $! > pid; exit 0" },
+        &.{ "/bin/sh", "-c", "echo boom >&2; sleep 30 >/dev/null & echo $! > pid; read -r _; exit 0" },
         .{ .dir = tmp.dir },
         null,
         null,
@@ -686,6 +686,7 @@ test "exited core reports stderr even while child keeps stderr open" {
     defer child.stop();
     defer killListed(testing.io, tmp.dir, "pid") catch {};
     child.setPatience(.fromMilliseconds(100));
+    child.hangUp();
 
     try testing.expectEqualStrings("boom", try ending.wait());
 }
