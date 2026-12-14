@@ -7087,7 +7087,8 @@ test "a prompt from another agent names its sender, and a click on the name show
     defer screen.deinit();
     try tui.draw(screen.win);
     try testing.expect(std.mem.find(u8, try screen.row(0, arena), "From agent 0") != null);
-    try testing.expect(std.mem.find(u8, try screen.row(1, arena), "again") != null);
+    try testing.expect(std.mem.find(u8, try screen.row(1, arena), "again") == null);
+    try testing.expect(std.mem.find(u8, try screen.row(2, arena), "again") != null);
 
     _ = try tui.handle(.{ .mouse = .{ .row = 0, .col = 30, .button = .none, .mods = .{}, .type = .motion } });
     try testing.expect(tui.mouse_shape != .pointer);

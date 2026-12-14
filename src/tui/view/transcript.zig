@@ -686,7 +686,7 @@ const Item = struct {
         const line = try arena.create(vxfw.RichText);
         line.* = .{ .text = segments, .softwrap = false, .overflow = .clip, .width_basis = .parent };
         const stacked = try arena.create(Stacked);
-        stacked.* = .{ .top = line.widget(), .bottom = body };
+        stacked.* = .{ .top = line.widget(), .bottom = body, .gap = 1 };
         return stacked.widget();
     }
 
@@ -1547,10 +1547,11 @@ fn context(arena: std.mem.Allocator, width: u16) vxfw.DrawContext {
     };
 }
 
-/// One widget above another.
+/// One widget above another, with an optional blank-row gap when the bottom widget is non-empty.
 const Stacked = struct {
     top: vxfw.Widget,
     bottom: vxfw.Widget,
+    gap: u16 = 0,
 
     fn widget(self: *const Stacked) vxfw.Widget {
         return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
@@ -1560,16 +1561,18 @@ const Stacked = struct {
         const self: *const Stacked = @ptrCast(@alignCast(ptr));
         const top = try self.top.draw(ctx);
         const bottom = try self.bottom.draw(ctx);
+        const gap: u16 = if (bottom.size.height > 0) self.gap else 0;
+        const bottom_row = top.size.height +| gap;
         return .{
             .size = .{
                 .width = @max(top.size.width, bottom.size.width),
-                .height = top.size.height +| bottom.size.height,
+                .height = bottom_row +| bottom.size.height,
             },
             .widget = self.widget(),
             .buffer = &.{},
             .children = try ctx.arena.dupe(vxfw.SubSurface, &.{
                 .{ .origin = .{ .row = 0, .col = 0 }, .surface = top },
-                .{ .origin = .{ .row = top.size.height, .col = 0 }, .surface = bottom },
+                .{ .origin = .{ .row = bottom_row, .col = 0 }, .surface = bottom },
             }),
         };
     }
