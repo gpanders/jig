@@ -68,8 +68,8 @@ const max_model_text_timeout: f64 = 24 * 60 * 60;
 
 /// Seconds that `jig.exec` waits for a command when it is given no timeout.
 const default_timeout: f64 = 30;
-/// Seconds between the SIGTERM and the SIGKILL of a command that timed out.
-const grace_seconds = 2;
+/// Time between the SIGTERM and the SIGKILL of a command that timed out.
+pub const default_exec_grace: std.Io.Duration = .fromSeconds(2);
 const exec_options = [_][]const u8{ "cwd", "env", "clear_env", "stdin", "timeout", "stdout", "stderr" };
 const max_timeout: f64 = 1e9;
 
@@ -669,8 +669,8 @@ fn waitForStop(io: std.Io, abort: ?*const Latch, timeout: std.Io.Timeout) Stop {
 
 const drain_ms = 50;
 
-fn graceful(io: std.Io) void {
-    io.sleep(.fromSeconds(grace_seconds), .awake) catch |err| switch (err) {
+fn graceful(io: std.Io, grace: std.Io.Duration) void {
+    io.sleep(grace, .awake) catch |err| switch (err) {
         error.Canceled => {},
     };
 }
@@ -720,6 +720,7 @@ pub fn exec(state_or_null: ?State) callconv(.c) c_int {
         .input = input,
         .seconds = seconds,
         .read_limit = host.read_limit,
+        .grace = host.exec_grace,
         .abort = host.vm.abort,
         .cancel = host.vm.cancel,
         .wait = .{ .ctx = command, .run = CommandRun.run },
@@ -746,6 +747,7 @@ const CommandRun = struct {
     input: []const u8,
     seconds: f64,
     read_limit: usize,
+    grace: std.Io.Duration,
     abort: ?*const Latch,
     cancel: ?*const Latch,
     outcome: Outcome = undefined,
@@ -929,7 +931,7 @@ const CommandRun = struct {
                         },
                         .timed_out => {
                             signalGroup(pid, .TERM);
-                            select.concurrent(.grace, graceful, .{io}) catch {
+                            select.concurrent(.grace, graceful, .{ io, self.grace }) catch {
                                 killGroup(pid);
                                 killed = true;
                             };
@@ -2112,6 +2114,7 @@ test "exec passes stdin, cwd and env and ends its process group on timeout" {
     try t.load("assert(jig.exec({ 'true' }, { input = 'x' }).ok)");
     try testing.expectEqualStrings("jig.exec: unknown option input", t.lastNotice());
 
+    t.host.exec_grace = .fromMilliseconds(100);
     const start = std.Io.Clock.awake.now(testing.io);
     try t.loadClean(
         \\local r = jig.exec({ "/bin/sh", "-c", "sleep 30 & echo $! > pid; wait" }, { timeout = 0.1 })

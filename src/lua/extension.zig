@@ -140,6 +140,8 @@ pub const Host = struct {
     cwd: []const u8 = "",
     environ: ?*const std.process.Environ.Map = null,
     read_limit: usize = library.max_read,
+    /// Time between the SIGTERM and the SIGKILL of a `jig.exec` command that timed out.
+    exec_grace: Io.Duration = library.default_exec_grace,
     tool_registry: ?*const registry.Registry = null,
     /// Optional clock override in Unix milliseconds (used by tests).
     now_ms: ?*const std.atomic.Value(i64) = null,
