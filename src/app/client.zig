@@ -761,6 +761,8 @@ pub const Tracker = struct {
             .job_started => |job| {
                 if (job.status == null) {
                     try self.running_jobs.put(self.arena, try self.arena.dupe(u8, job.id), {});
+                } else {
+                    _ = self.running_jobs.remove(job.id);
                 }
             },
             .job_ended => |ev| {
@@ -1441,4 +1443,30 @@ test "Conn status, callRaw, and timeout work over a Unix socket" {
     const slow_conn = try Conn.connect(testing.allocator, io, sock);
     defer slow_conn.close();
     try testing.expectError(error.Timeout, slow_conn.status(testing.allocator, 40));
+}
+
+test "Tracker.apply removes a running job when job_started replaces it with a finished status" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var tracker = try Tracker.init(
+        arena_state.allocator(),
+        .{ .snapshot = .{ .session = .{ .id = "s", .model = "", .cwd = "/" } } },
+        "s",
+    );
+
+    try tracker.apply(.{
+        .message = .{ .job_started = .{ .id = "s/1", .agent = "s", .tool = "bash", .started_ms = 1 } },
+    });
+    try testing.expectEqual(@as(usize, 1), tracker.running_jobs.count());
+
+    try tracker.apply(.{
+        .message = .{ .job_started = .{
+            .id = "s/1",
+            .agent = "s",
+            .tool = "bash",
+            .started_ms = 1,
+            .status = .exited,
+        } },
+    });
+    try testing.expectEqual(@as(usize, 0), tracker.running_jobs.count());
 }

@@ -1016,7 +1016,8 @@ pub const Message = union(enum) {
     /// An agent's metadata or run state changed. Sent to each subscriber.
     /// The update that starts a run comes before the run's `prompt_started`.
     agent_updated: AgentSnapshot,
-    /// A background job started (or was re-activated). Sent to each subscriber.
+    /// Replace the entire job record by ID. During recovery, the core also
+    /// sends completed jobs.
     job_started: Job,
     /// A background job ended. Sent to each subscriber.
     job_ended: struct {
@@ -1145,7 +1146,7 @@ pub const Request = struct {
         attach: struct {
             /// Required on the wire. Must match the core's protocol version.
             version: u32,
-            /// UI name used in `name:action`.
+            /// UI name for routing action requests.
             name: []const u8 = "",
             /// Default UI options before attach hooks run.
             options: Json = .{},
