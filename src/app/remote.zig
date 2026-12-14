@@ -79,7 +79,7 @@ pub const CoreEnd = struct {
                     self.stopped.store(true, .release);
                     self.readOn();
                 },
-                .restart => |r| if (r.outcome != .restarting) self.readOn(),
+                .restart => |r| if (r != .restarting) self.readOn(),
                 else => {},
             },
         };
@@ -372,7 +372,7 @@ pub const ClientEnd = struct {
             const restarting_now = message == .restarting or (message == .response and
                 message.response.outcome == .result and
                 message.response.outcome.result == .restart and
-                message.response.outcome.result.restart.outcome == .restarting);
+                message.response.outcome.result.restart == .restarting);
             if (restarting_now) {
                 self.lock.lockUncancelable(self.io);
                 defer self.lock.unlock(self.io);
@@ -680,7 +680,7 @@ test "an in-place reload response keeps concurrent waiting requests intact" {
     try testing.expect(end.sink().send(.{ .id = 2, .method = .{ .restart = .{} } }));
 
     var in: Io.Reader = .fixed(
-        \\{"id":2,"result":{"outcome":"reloaded","reason":""}}
+        \\{"id":2,"result":{"reloaded":{}}}
         \\{"id":1,"result":null}
         \\
     );
@@ -690,7 +690,7 @@ test "an in-place reload response keeps concurrent waiting requests intact" {
     const got = messages.events.items;
     try testing.expectEqual(2, got.len);
     try testing.expectEqualDeep(
-        protocol.Response{ .id = 2, .outcome = .{ .result = .{ .restart = .{ .outcome = .reloaded } } } },
+        protocol.Response{ .id = 2, .outcome = .{ .result = .{ .restart = .reloaded } } },
         got[0].response,
     );
     try testing.expectEqualDeep(
@@ -714,7 +714,7 @@ test "a restart result ends the wait for the requests that the old core did not 
     // A result that is not one fails only its request.
     var in: Io.Reader = .fixed(
         \\{"id":2,"result":true}
-        \\{"id":3,"result":{"outcome":"restarting","reason":""}}
+        \\{"id":3,"result":{"restarting":{}}}
         \\{"id":1,"result":null}
         \\
     );
@@ -725,7 +725,7 @@ test "a restart result ends the wait for the requests that the old core did not 
     try testing.expectEqual(2, got.len);
     try testing.expectEqual(protocol.Response.Error.Code.unreadable, got[0].response.outcome.err.code);
     try testing.expectEqualDeep(
-        protocol.Response{ .id = 3, .outcome = .{ .result = .{ .restart = .{} } } },
+        protocol.Response{ .id = 3, .outcome = .{ .result = .{ .restart = .restarting } } },
         got[1].response,
     );
     try testing.expectEqual(0, end.waiting.count());
@@ -1044,7 +1044,7 @@ test "after a restart, the core's end reads nothing more until it reads on" {
 
     try pipe.write.writeStreamingAll(io, "{\"id\":1,\"method\":\"restart\"}\n");
     try requests.waitForLen(1);
-    const restarted: protocol.Response = .{ .id = 1, .outcome = .{ .result = .{ .restart = .{} } } };
+    const restarted: protocol.Response = .{ .id = 1, .outcome = .{ .result = .{ .restart = .restarting } } };
     try testing.expect(fixture.end.sink().send(.{ .message = .{ .response = restarted } }));
     try pipe.write.writeStreamingAll(io, "{\"id\":2,\"method\":\"interrupt\",\"params\":\"a\"}\n");
     requests.collect();

@@ -220,7 +220,7 @@ pub const Tui = struct {
     /// The id of the `restart` that the core did not answer yet.
     restart_id: ?protocol.RequestId = null,
     /// Non-null while the core latched a restart for its next safe point.
-    restart_state: protocol.RestartPending.State = .none,
+    restart_state: std.meta.Tag(protocol.RestartPending) = .none,
     restart_reason: ?[]u8 = null,
     /// Why the last core ended, shown again after the replay of the next core.
     ended_notice: ?[]const u8 = null,
@@ -1383,8 +1383,12 @@ pub const Tui = struct {
                         self.dirty = true;
                     },
                     .restart_pending => |pending| {
-                        defer self.gpa.free(pending.reason);
-                        try self.setRestartPending(pending.state, pending.reason);
+                        defer owned.deinit(self.gpa, pending);
+                        switch (pending) {
+                            .none => self.clearRestartPending(),
+                            .waiting => |reason| try self.setRestartPending(.waiting, reason),
+                            .forcing => |reason| try self.setRestartPending(.forcing, reason),
+                        }
                     },
                     .action_cancel => {},
                     .restarting => {
@@ -1709,8 +1713,8 @@ pub const Tui = struct {
                 },
 
                 .restart => |r| {
-                    defer self.gpa.free(r.reason);
-                    switch (r.outcome) {
+                    defer owned.deinit(self.gpa, r);
+                    switch (r) {
                         .cancelled => {
                             self.clearRestartPending();
                             return false;
@@ -1725,9 +1729,10 @@ pub const Tui = struct {
                             self.clearRestartPending();
                             return true;
                         },
-                        .pending => {
-                            const state: protocol.RestartPending.State = if (r.reason.len == 0) .forcing else .waiting;
-                            try self.setRestartPending(state, r.reason);
+                        .pending => |reason| {
+                            const state: std.meta.Tag(protocol.RestartPending) =
+                                if (reason.len == 0) .forcing else .waiting;
+                            try self.setRestartPending(state, reason);
                         },
                     }
                 },
@@ -2625,7 +2630,7 @@ pub const Tui = struct {
         return arena.dupe(row_view.Segment, &.{ left, rest });
     }
 
-    fn setRestartPending(self: *Tui, state: protocol.RestartPending.State, reason: []const u8) !void {
+    fn setRestartPending(self: *Tui, state: std.meta.Tag(protocol.RestartPending), reason: []const u8) !void {
         if (state == .none) {
             self.clearRestartPending();
             return;
@@ -2653,7 +2658,7 @@ pub const Tui = struct {
 
     fn formatRestartPending(
         arena: std.mem.Allocator,
-        state: protocol.RestartPending.State,
+        state: std.meta.Tag(protocol.RestartPending),
         reason: []const u8,
     ) ![]const u8 {
         if (state == .forcing) return "Forcing restart…";
@@ -9626,7 +9631,7 @@ test "ctrl+shift+r requests restart and exits TUI once answered" {
     const sent = harness.sent.requests.items[harness.sent.requests.items.len - 1];
     const restart_ok: protocol.Response = .{
         .id = sent.id,
-        .outcome = .{ .result = .{ .restart = .{} } },
+        .outcome = .{ .result = .{ .restart = .restarting } },
     };
     try testing.expect(!try tui.handle(.{ .core = .{ .message = .{ .response = restart_ok } } }));
     try testing.expectEqual(.restart, tui.outcome);
@@ -9641,8 +9646,7 @@ test "ctrl+shift+r requests restart and exits TUI once answered" {
     try testing.expect(try latched.tui.handle(.{ .core = .{ .message = .{ .response = .{
         .id = first.id,
         .outcome = .{ .result = .{ .restart = .{
-            .outcome = .pending,
-            .reason = try testing.allocator.dupe(u8, "end of turn"),
+            .pending = try testing.allocator.dupe(u8, "end of turn"),
         } } },
     } } } }));
     try testing.expect(latched.tui.outcome != .restart);
@@ -9677,8 +9681,7 @@ test "esc cancels a pending restart before interrupting and leaves TUI running" 
     try testing.expect(try tui.handle(.{ .core = .{ .message = .{ .response = .{
         .id = first.id,
         .outcome = .{ .result = .{ .restart = .{
-            .outcome = .pending,
-            .reason = try testing.allocator.dupe(u8, "1 background job"),
+            .pending = try testing.allocator.dupe(u8, "1 background job"),
         } } },
     } } } }));
     try testing.expectEqual(.waiting, tui.restart_state);
@@ -9692,13 +9695,13 @@ test "esc cancels a pending restart before interrupting and leaves TUI running" 
 
     try testing.expect(try tui.handle(.{ .core = .{ .message = .{ .response = .{
         .id = cancel_req.id,
-        .outcome = .{ .result = .{ .restart = .{ .outcome = .cancelled } } },
+        .outcome = .{ .result = .{ .restart = .cancelled } },
     } } } }));
     try testing.expect(tui.outcome != .restart);
     try testing.expectEqual(.none, tui.restart_state);
     try testing.expect(tui.restart_reason == null);
 
-    try harness.apply(.{ .restart_pending = .{ .state = .forcing } });
+    try harness.apply(.{ .restart_pending = .{ .forcing = "" } });
     const restarts_before = harness.sent.count(.restart);
     try harness.key(vaxis.Key.escape);
     try testing.expectEqual(restarts_before, harness.sent.count(.restart));
@@ -9721,7 +9724,7 @@ test "TUI applies ui_options live and keeps running after in-place reload" {
     const req = harness.sent.requests.items[harness.sent.requests.items.len - 1];
     try testing.expect(try tui.handle(.{ .core = .{ .message = .{ .response = .{
         .id = req.id,
-        .outcome = .{ .result = .{ .restart = .{ .outcome = .reloaded } } },
+        .outcome = .{ .result = .{ .restart = .reloaded } },
     } } } }));
     try testing.expect(tui.outcome != .restart);
     try testing.expect(tui.restart_id == null);

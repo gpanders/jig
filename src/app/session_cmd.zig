@@ -1311,22 +1311,23 @@ fn cmdRestart(ctx: *Context, args: []const []const u8) !u8 {
             return exit_err;
         },
     };
+    const reason = if (restart == .pending) restart.pending else "";
     if (opts.json) {
         try writeJsonLine(ctx.stdout, .{
             .id = opened.id,
-            .outcome = @tagName(restart.outcome),
-            .reason = restart.reason,
+            .outcome = @tagName(restart),
+            .reason = reason,
         });
         return exit_ok;
     }
-    if (restart.reason.len > 0) {
+    if (reason.len > 0) {
         try ctx.stdout.print("{s}: {s} ({s})\n", .{
             opened.id,
-            @tagName(restart.outcome),
-            restart.reason,
+            @tagName(restart),
+            reason,
         });
     } else {
-        try ctx.stdout.print("{s}: {s}\n", .{ opened.id, @tagName(restart.outcome) });
+        try ctx.stdout.print("{s}: {s}\n", .{ opened.id, @tagName(restart) });
     }
     return exit_ok;
 }

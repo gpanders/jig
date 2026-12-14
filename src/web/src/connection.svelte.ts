@@ -36,7 +36,7 @@ export class Connection {
   runs = $state(new SvelteMap<string, AgentRun>());
   /** Replaces the status line, for states of the connection. */
   line = $state<{ text: string; kind: string } | null>({ text: "connecting", kind: "" });
-  restartPending = $state<RestartPending>({ state: "none", reason: "" });
+  restartPending = $state<RestartPending>({ none: {} });
   /** The feeds by agent ID, one for each agent that a pane shows. */
   readonly feeds = new SvelteMap<string, Feed>();
   /** Whether the core attached, so that subscriptions go to it. */
@@ -173,7 +173,7 @@ export class Connection {
   reset() {
     this.#live = false;
     this.#subscribed.clear();
-    this.restartPending = { state: "none", reason: "" };
+    this.restartPending = { none: {} };
     this.dialogs = [];
     this.surfaces.clear();
     for (const feed of this.feeds.values()) feed.clear();

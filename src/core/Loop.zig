@@ -60,7 +60,7 @@ reloading: bool = false,
 /// Retired reload generations wait for the next quiescent safe point.
 has_retired_reload: bool = false,
 /// Last `restart_pending` state and reason sent to attached UIs.
-restart_broadcast_state: protocol.RestartPending.State = .none,
+restart_broadcast_state: std.meta.Tag(protocol.RestartPending) = .none,
 restart_reason_buf: [128]u8 = undefined,
 restart_reason_len: usize = 0,
 /// Every agent: its node, parent and state machine.
@@ -3488,9 +3488,9 @@ fn handleRestart(self: *Loop, reply: Reply, req: protocol.RestartRequest) void {
             if (self.restart_forced) return self.fail(reply, .busy);
             if (self.restart_pending) {
                 self.clearRestartState(true);
-                self.broadcastUis(.{ .restart_pending = .{ .state = .none } }, null);
+                self.broadcastUis(.{ .restart_pending = .none }, null);
             }
-            self.answer(reply, .{ .restart = .{ .outcome = .cancelled } });
+            self.answer(reply, .{ .restart = .cancelled });
             return;
         },
         .auto => {
@@ -3533,10 +3533,10 @@ fn handleRestartExec(self: *Loop, reply: Reply, force: bool) void {
     }
 
     var reason_buf: [128]u8 = undefined;
-    const state: protocol.RestartPending.State = if (self.restart_forced) .forcing else .waiting;
+    const state: std.meta.Tag(protocol.RestartPending) = if (self.restart_forced) .forcing else .waiting;
     const reason = self.formatRestartReason(&reason_buf);
     const copy = self.core.gpa.dupe(u8, reason) catch "";
-    self.answer(reply, .{ .restart = .{ .outcome = .pending, .reason = copy } });
+    self.answer(reply, .{ .restart = .{ .pending = copy } });
     self.broadcastRestartPending(state, reason);
 }
 
@@ -3613,7 +3613,7 @@ fn finishReload(self: *Loop, event: Core.ReloadReady) void {
     } else |_| {}
 
     self.refreshAttachedUis();
-    self.answer(event.reply, .{ .restart = .{ .outcome = .reloaded } });
+    self.answer(event.reply, .{ .restart = .reloaded });
 }
 
 fn ensureFreshPlace(agent: *Node) bool {
@@ -3746,7 +3746,7 @@ fn tryPendingRestart(self: *Loop) void {
     if (!self.atSafePoint()) {
         self.maybeSignalRestartYield();
         var reason_buf: [128]u8 = undefined;
-        const state: protocol.RestartPending.State = if (self.restart_forced) .forcing else .waiting;
+        const state: std.meta.Tag(protocol.RestartPending) = if (self.restart_forced) .forcing else .waiting;
         self.broadcastRestartPending(state, self.formatRestartReason(&reason_buf));
         return;
     }
@@ -3764,7 +3764,7 @@ fn beginRestart(self: *Loop, reply: ?Reply) void {
 
     if (self.core.restart.?.pause) |pause| pause(self.core.restart.?.ctx);
     if (reply) |direct| {
-        self.answer(direct, .{ .restart = .{ .outcome = .restarting } });
+        self.answer(direct, .{ .restart = .restarting });
         self.broadcastUis(.restarting, direct.to.serial);
         self.restarting_requester = direct.to.serial;
     } else {
@@ -3823,7 +3823,15 @@ fn formatRestartReason(self: *const Loop, buf: *[128]u8) []const u8 {
     return "current operation";
 }
 
-fn broadcastRestartPending(self: *Loop, state: protocol.RestartPending.State, reason: []const u8) void {
+fn restartPending(state: std.meta.Tag(protocol.RestartPending), reason: []const u8) protocol.RestartPending {
+    return switch (state) {
+        .none => .none,
+        .waiting => .{ .waiting = reason },
+        .forcing => .{ .forcing = reason },
+    };
+}
+
+fn broadcastRestartPending(self: *Loop, state: std.meta.Tag(protocol.RestartPending), reason: []const u8) void {
     if (self.restart_broadcast_state == state and
         std.mem.eql(u8, self.restart_reason_buf[0..self.restart_reason_len], reason))
     {
@@ -3833,7 +3841,7 @@ fn broadcastRestartPending(self: *Loop, state: protocol.RestartPending.State, re
     @memcpy(self.restart_reason_buf[0..len], reason[0..len]);
     self.restart_reason_len = len;
     self.restart_broadcast_state = state;
-    self.broadcastUis(.{ .restart_pending = .{ .state = state, .reason = reason } }, null);
+    self.broadcastUis(.{ .restart_pending = restartPending(state, reason) }, null);
 }
 
 fn broadcastUis(self: *Loop, message: protocol.Message, except_serial: ?u32) void {
@@ -4456,10 +4464,7 @@ fn finishAttach(self: *Loop, attached: Core.Attached) void {
     self.syncAttachedUis();
     if (self.restart_pending and self.restart_broadcast_state != .none) {
         if (gpa.dupe(u8, self.restart_reason_buf[0..self.restart_reason_len])) |copy| {
-            pending.peer.send(.{ .restart_pending = .{
-                .state = self.restart_broadcast_state,
-                .reason = copy,
-            } }, .exempt);
+            pending.peer.send(.{ .restart_pending = restartPending(self.restart_broadcast_state, copy) }, .exempt);
         } else |_| pending.peer.lose(.restart_pending);
     }
     if (self.clients.isSubscriber(pending.peer.serial)) {

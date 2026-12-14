@@ -584,7 +584,9 @@ test "every message is one line and reads back as the same message" {
         .{ .vars = .{ .text = "{\"branch\":\"main\"}" } },
         .{ .prompts_returned = .{ .count = 2, .text = "one\n\ntwo" } },
         .{ .ui_options = .{ .text = "{\"theme\":\"day\"}" } },
-        .{ .restart_pending = .{ .state = .waiting, .reason = "end of turn" } },
+        .{ .restart_pending = .{ .waiting = "end of turn" } },
+        .{ .restart_pending = .none },
+        .{ .restart_pending = .{ .forcing = "tool" } },
         .restarting,
         .{ .action_run = .{ .id = 3, .name = "open_editor", .args = .{ .text = "{\"path\":\"init.lua\"}" } } },
         .{ .action_cancel = 4_294_967_295 },
@@ -965,7 +967,7 @@ test "wire response settles request once and fails on unreadable result" {
         "{\"id\":1,\"result\":{\"model\":\"m\"}}",
         "{\"id\":2}",
         "{\"id\":3,\"result\":true}",
-        "{\"id\":4,\"result\":{\"pending\":false,\"reason\":\"\"}}",
+        "{\"id\":4,\"result\":{\"pending\":\"end of turn\"}}",
         "{\"id\":5,\"error\":{\"code\":\"loud\"}}",
         "{\"id\":6,\"error\":{\"message\":\"no code\"}}",
         "{\"id\":7,\"result\":{\"model\":\"m\",\"cwd\":\"/\"},\"error\":{\"code\":\"busy\"}}",
@@ -993,6 +995,8 @@ test "wire response settles request once and fails on unreadable result" {
         if (code) |expected| {
             try testing.expectEqual(expected, message.response.outcome.err.code);
         } else {
+            try testing.expect(message.response.outcome == .result);
+            if (id == 4) try testing.expectEqualStrings("end of turn", message.response.outcome.result.restart.pending);
             try testing.expectEqual(waiting_methods[id].?, std.meta.activeTag(message.response.outcome.result));
         }
     }

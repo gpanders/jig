@@ -501,7 +501,7 @@ pub const Response = struct {
         /// Verdict and optional profile for a shimmed command.
         sandbox_run: Checked,
         /// Outcome of a restart request: `restarting`, `reloaded`, `pending`
-        /// (with `reason`), or `cancelled`.
+        /// (carrying the delay reason), or `cancelled`.
         restart: RestartResult,
         /// Session state and the requested details.
         status: Status,
@@ -635,34 +635,25 @@ pub const RestartRequest = struct {
 };
 
 /// Result of `restart`.
-pub const RestartResult = struct {
-    /// How the core handled the restart.
-    pub const Outcome = enum {
-        /// The core is replacing itself with the binary on disk now.
-        restarting,
-        /// The restart is latched for the next safe point.
-        pending,
-        /// A latched restart was cancelled, or none was pending.
-        cancelled,
-        /// Configuration and extensions were reloaded in place without exec.
-        reloaded,
-    };
-
-    /// Result of the restart request.
-    outcome: Outcome = .restarting,
-    /// Why the restart is waiting when `outcome` is `pending`.
-    reason: []const u8 = "",
+pub const RestartResult = union(enum) {
+    /// The core is replacing itself with the binary on disk now.
+    restarting,
+    /// Reason the restart must wait for a safe point.
+    pending: []const u8,
+    /// A pending restart was cancelled, or none was pending.
+    cancelled,
+    /// Configuration and extensions were reloaded in place.
+    reloaded,
 };
 
 /// Payload of `restart_pending`.
-pub const RestartPending = struct {
-    /// Progress of a pending restart.
-    pub const State = enum { none, waiting, forcing };
-
-    /// Current restart state.
-    state: State = .none,
-    /// Reason for the delay.
-    reason: []const u8 = "",
+pub const RestartPending = union(enum) {
+    /// No restart is pending.
+    none,
+    /// Reason the restart is waiting for a safe point.
+    waiting: []const u8,
+    /// Reason a forced restart is still waiting for live work to stop.
+    forcing: []const u8,
 };
 
 /// Summary of the running session.
@@ -1267,10 +1258,10 @@ pub const Request = struct {
         sandbox_run: SandboxRun,
         /// Reloads in place when unchanged, or replaces the core process with
         /// the binary on disk while keeping the session. Any client may send
-        /// it. At a safe point the response has `outcome = .restarting`
-        /// and the core execs right away; otherwise the core latches the
-        /// restart (`outcome = .pending`), interrupts live work when
-        /// `mode = .force`, or cancels a latched wait when `mode = .cancel`.
+        /// it. At a safe point, returns `restarting` and execs right away;
+        /// otherwise latches the restart (`pending`), interrupts live work when
+        /// `mode` is `"force"`, or cancels a latched wait when `mode` is
+        /// `"cancel"`.
         restart: RestartRequest,
         /// Reports the session's state. Optional boolean flags select
         /// additional fields (`details`, `agents`, `jobs`, `dialogs`,

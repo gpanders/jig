@@ -525,7 +525,7 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
     outbox.put(null, .{ .text_delta = dupe(&@as([64]u8, @splat('b'))) }, .limited);
     outbox.put(null, .{ .dialog_closed = 3 }, .limited);
     outbox.put(null, .{ .job_removed = dupe("dropped-job") }, .limited);
-    outbox.put(null, .{ .restart_pending = .{ .reason = dupe("busy") } }, .limited);
+    outbox.put(null, .{ .restart_pending = .{ .waiting = dupe("busy") } }, .limited);
     outbox.put(null, .{ .text_delta = dupe("after") }, .limited);
     var writer = try testing.io.concurrent(write, .{outbox});
     var joined = false;
@@ -547,7 +547,7 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
     try testing.expect(events[0] == .response);
     try testing.expectEqualStrings("hi", events[1].prompts_returned.text);
     try testing.expectEqual(3, events[2].dialog_closed);
-    try testing.expectEqualStrings("busy", events[3].restart_pending.reason);
+    try testing.expectEqualStrings("busy", events[3].restart_pending.waiting);
     try testing.expect(events[4] == .resync);
     try testing.expectEqual(128, events[5].text_delta.len);
     try testing.expectEqualSlices(News, &.{.stale}, reports.news.items);
@@ -676,7 +676,7 @@ test "a mark is reported once the messages before it went to the client" {
     defer reports.deinit();
     const outbox: *Outbox = try .create(testing.allocator, testing.io, log.deliveries(), 1 << 16, reports.report());
     defer outbox.destroy();
-    outbox.put(null, .{ .response = .{ .id = 1, .outcome = .{ .result = .{ .restart = .{} } } } }, .limited);
+    outbox.put(null, .{ .response = .{ .id = 1, .outcome = .{ .result = .{ .restart = .restarting } } } }, .limited);
     outbox.mark();
     var writer = try testing.io.concurrent(write, .{outbox});
     defer {

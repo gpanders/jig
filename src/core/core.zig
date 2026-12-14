@@ -9328,8 +9328,7 @@ test "restart while a child agent runs latches until the child finishes and logs
             .restart_pending => |r| last_pending = r,
             else => {},
         };
-        try testing.expectEqual(.waiting, last_pending.?.state);
-        try testing.expectEqualStrings("end of turn", last_pending.?.reason);
+        try testing.expectEqualStrings("end of turn", last_pending.?.waiting);
         try testing.expect(!restart.asked);
         harness.script.release();
 
@@ -10968,13 +10967,12 @@ test "cancelling a pending restart clears status, runs queued prompts, and does 
 
         try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{ .mode = .cancel } }));
         try harness.log.waitFor(.restart_pending, 2);
-        var last_pending: protocol.RestartPending = .{ .state = .waiting, .reason = "unchanged" };
+        var last_pending: protocol.RestartPending = .{ .waiting = "unchanged" };
         for (harness.log.events.items) |event| switch (event) {
             .restart_pending => |r| last_pending = r,
             else => {},
         };
-        try testing.expectEqual(.none, last_pending.state);
-        try testing.expectEqualStrings("", last_pending.reason);
+        try testing.expectEqual(protocol.RestartPending.none, last_pending);
         try harness.log.waitFor(.prompt_started, prompts_before + 1);
 
         harness.script.release();

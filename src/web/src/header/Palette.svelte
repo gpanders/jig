@@ -176,7 +176,7 @@
     add(app.options.cost ? "Hide cost" : "Show cost", () => (app.options.cost = !app.options.cost));
     add("Jump to bottom", () => (pane.pinned = true));
     add("Settings", () => (app.settingsOpen = true));
-    if (connection?.restartPending.state === "waiting") {
+    if (connection && "waiting" in connection.restartPending) {
       add("Cancel restart", () => cancelReload(connection));
       add("Force restart", () => reloadAll(true, connection));
     } else {

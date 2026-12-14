@@ -1613,7 +1613,7 @@ test "the built jig restarts into a new core that goes on with the session and s
     tc.messages.collect();
     const before = tc.messages.events.items.len;
     try testing.expectEqualDeep(
-        protocol.Response{ .id = 2, .outcome = .{ .result = .{ .restart = .{} } } },
+        protocol.Response{ .id = 2, .outcome = .{ .result = .{ .restart = .restarting } } },
         tc.messages.events.items[before - 1].response,
     );
 
@@ -1704,7 +1704,7 @@ test "a core that restarts before the first prompt keeps the model that it start
         messages.collect();
         const before = messages.events.items.len;
         try testing.expectEqualDeep(
-            protocol.Response{ .id = 1, .outcome = .{ .result = .{ .restart = .{} } } },
+            protocol.Response{ .id = 1, .outcome = .{ .result = .{ .restart = .restarting } } },
             messages.events.items[before - 1].response,
         );
 
@@ -1924,7 +1924,7 @@ test "built jig reloads init.lua and ui_attach options in place when binary is u
     for (tc.messages.events.items) |msg| switch (msg) {
         .response => |resp| if (resp.id == 9) {
             try testing.expectEqualDeep(
-                protocol.Response{ .id = 9, .outcome = .{ .result = .{ .restart = .{ .outcome = .reloaded } } } },
+                protocol.Response{ .id = 9, .outcome = .{ .result = .{ .restart = .reloaded } } },
                 resp,
             );
             saw_reloaded = true;
@@ -1963,7 +1963,7 @@ test "built jig reloads in place without disrupting a running background job" {
     for (tc.messages.events.items) |msg| switch (msg) {
         .response => |resp| if (resp.id == 9) {
             try testing.expectEqualDeep(
-                protocol.Response{ .id = 9, .outcome = .{ .result = .{ .restart = .{ .outcome = .reloaded } } } },
+                protocol.Response{ .id = 9, .outcome = .{ .result = .{ .restart = .reloaded } } },
                 resp,
             );
             saw_reloaded = true;
@@ -2014,7 +2014,7 @@ test "built jig falls back to exec restart when binary on disk is replaced" {
     try messages.waitFor(.response, 2);
     messages.collect();
     try testing.expectEqualDeep(
-        protocol.Response{ .id = 1, .outcome = .{ .result = .{ .restart = .{ .outcome = .restarting } } } },
+        protocol.Response{ .id = 1, .outcome = .{ .result = .{ .restart = .restarting } } },
         messages.events.items[messages.events.items.len - 1].response,
     );
 }
@@ -2087,7 +2087,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     try testing.expect(core.send(.{ .id = 1, .method = .{ .restart = .{} } }));
     try messages.waitFor(.response, 2);
     try testing.expectEqualDeep(
-        protocol.Response{ .id = 1, .outcome = .{ .result = .{ .restart = .{} } } },
+        protocol.Response{ .id = 1, .outcome = .{ .result = .{ .restart = .restarting } } },
         messages.events.items[messages.events.items.len - 1].response,
     );
     // The new core answers the attach once it is ready.
@@ -2107,7 +2107,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     try testing.expect(core.send(.{ .id = 3, .method = .{ .restart = .{} } }));
     try messages.waitFor(.response, 4);
     try testing.expectEqualDeep(
-        protocol.Response{ .id = 3, .outcome = .{ .result = .{ .restart = .{} } } },
+        protocol.Response{ .id = 3, .outcome = .{ .result = .{ .restart = .restarting } } },
         messages.events.items[messages.events.items.len - 1].response,
     );
     try testing.expect(core.send(.{ .id = 4, .method = .{ .attach = .{ .version = protocol.version } } }));

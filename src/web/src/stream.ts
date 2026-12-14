@@ -160,7 +160,7 @@ function reloadProxy() {
 
 /** Restarts `connection`'s core and reloads the page, at the next safe point unless `force` holds. */
 export function reloadAll(
-  force = focusedConnection()?.restartPending.state !== "none",
+  force = !("none" in (focusedConnection()?.restartPending ?? { none: {} })),
   connection: Connection | undefined = focusedConnection(),
 ) {
   if (!connection?.session || !connection.live) {
@@ -169,29 +169,27 @@ export function reloadAll(
   }
   connection.request("restart", { mode: force ? "force" : "auto" }, (result, error) => {
     if (error && error.code !== "detached") return;
-    if (result?.outcome === "cancelled" || result?.outcome === "reloaded") {
-      connection.restartPending = { state: "none", reason: "" };
-      if (result.outcome === "reloaded") connection.note("info", "Reloaded configuration and extensions.");
+    if (result && ("cancelled" in result || "reloaded" in result)) {
+      connection.restartPending = { none: {} };
+      if ("reloaded" in result) connection.note("info", "Reloaded configuration and extensions.");
       return;
     }
-    if (result?.outcome === "pending") {
-      connection.restartPending = {
-        state: force ? "forcing" : "waiting",
-        reason: result.reason || "safe point",
-      };
+    if (result && "pending" in result) {
+      const reason = result.pending || "safe point";
+      connection.restartPending = force ? { forcing: reason } : { waiting: reason };
       return;
     }
-    connection.restartPending = { state: "none", reason: "" };
+    connection.restartPending = { none: {} };
     reloadProxy();
   });
 }
 
 /** Cancels a latched restart on `connection`'s core. */
 export function cancelReload(connection: Connection | undefined = focusedConnection()) {
-  if (!connection?.session || !connection.live || connection.restartPending.state !== "waiting") return;
+  if (!connection?.session || !connection.live || !("waiting" in connection.restartPending)) return;
   connection.request("restart", { mode: "cancel" }, (result, error) => {
     if (error) return;
-    if (result?.outcome === "cancelled") connection.restartPending = { state: "none", reason: "" };
+    if (result && "cancelled" in result) connection.restartPending = { none: {} };
   });
 }
 
@@ -256,7 +254,7 @@ class Stream {
       if (!("method" in message)) rpc.settle(message);
       else if (message.method !== "restarting") connection.handle(message);
       else {
-        connection.restartPending = { state: "none", reason: "" };
+        connection.restartPending = { none: {} };
         reloadProxy();
       }
     };
