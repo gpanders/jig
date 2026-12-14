@@ -976,17 +976,37 @@ pub const View = struct {
         total_width: u16,
         list_rows: u16,
     ) std.mem.Allocator.Error!?vxfw.SubSurface {
-        const label = if (self.unseen_below) " \u{2193} New output " else " \u{2193} Jump to bottom ";
-        const pill_w: u16 = @intCast(ctx.stringWidth(label));
-        const text_width = total_width -| 1;
-        if (text_width < pill_w or list_rows == 0) return null;
         const style: vaxis.Style = if (self.unseen_below)
             themes.merge(self.theme.selected, self.theme.match)
         else
             self.theme.selected;
+        const arrow: ?tui_icons.Placement = if (self.builder.icons) |cache|
+            try cache.resolve(
+                "arrow-down",
+                tui_icons.styleForeground(style, self.builder.palette),
+                self.builder.palette,
+                ctx.cell_size,
+            )
+        else
+            null;
+        const label = if (arrow != null)
+            (if (self.unseen_below) "    New output " else "    Jump to bottom ")
+        else
+            (if (self.unseen_below) " \u{2193} New output " else " \u{2193} Jump to bottom ");
+        const pill_w: u16 = @intCast(ctx.stringWidth(label));
+        const text_width = total_width -| 1;
+        if (text_width < pill_w or list_rows == 0) return null;
         var box = try vxfw.Surface.init(ctx.arena, self.pillWidget(), .{ .width = pill_w, .height = 1 });
         @memset(box.buffer, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
         view_text.writeClipped(&box, ctx, 0, 0, pill_w, label, style);
+        if (arrow) |placed| {
+            if (1 + placed.cols <= box.buffer.len) {
+                box.buffer[1].image = .{
+                    .img_id = placed.id,
+                    .options = .{ .size = .{ .rows = placed.rows, .cols = placed.cols } },
+                };
+            }
+        }
         const col = (text_width - pill_w) / 2;
         const row = list_rows - 1;
         self.pill = .{ .row = row, .col = col, .width = pill_w };

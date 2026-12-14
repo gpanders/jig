@@ -81,6 +81,8 @@ pub fn widget(
             .scope = options.scope,
             .place = options.place,
             .theme = theme,
+            .icons = options.icons,
+            .palette = options.palette,
         } };
         return call.widget();
     }
@@ -458,6 +460,8 @@ const Region = struct {
     scope: ?Memo.Scope,
     place: ?Place,
     theme: *const Theme,
+    icons: ?*tui_icons.Icons = null,
+    palette: *const ui_spinner.Palette = &.{},
     /// The largest offset, from the last layout.
     max: u32 = 0,
     /// Whether the body is taller than `rows`, from the last layout.
@@ -619,7 +623,7 @@ const Region = struct {
             .{ .origin = .{ .row = -@as(i17, scroll), .col = 1 }, .surface = body },
         });
         self.start = row;
-        try sides(ctx.arena, &children, width, row, visible, style);
+        try self.bodySides(ctx, &children, width, row, visible, style, body, scroll);
         children.appendAssumeCapacity(.{
             .origin = .{ .row = row, .col = 1 },
             .surface = selections.clip(.{ .width = width - 2, .height = visible }, clipped),
@@ -643,6 +647,106 @@ const Region = struct {
             .buffer = &.{},
             .children = children.items,
         };
+    }
+
+    fn bodySides(
+        self: *const Region,
+        ctx: vxfw.DrawContext,
+        out: *std.ArrayList(vxfw.SubSurface),
+        width: u16,
+        row: u16,
+        height: u16,
+        style: vaxis.Style,
+        body: vxfw.Surface,
+        scroll: u16,
+    ) std.mem.Allocator.Error!void {
+        const cache = self.icons orelse return sides(ctx.arena, out, width, row, height, style);
+        const left = try vxfw.Surface.init(ctx.arena, decoration, .{ .width = 1, .height = height });
+        const right = try vxfw.Surface.init(ctx.arena, decoration, .{ .width = 1, .height = height });
+        @memset(left.buffer, .{ .char = .{ .grapheme = "\u{2502}", .width = 1 }, .style = style });
+        @memset(right.buffer, .{ .char = .{ .grapheme = "\u{2502}", .width = 1 }, .style = style });
+        var added_bar: ?tui_icons.Placement = null;
+        var removed_bar: ?tui_icons.Placement = null;
+        const added_fg = self.theme.role(.added).fg;
+        const removed_fg = self.theme.role(.removed).fg;
+        for (0..height) |r| {
+            const body_row = scroll + @as(u16, @intCast(r));
+            const kind = diffRowKind(body, body_row, added_fg, removed_fg) orelse continue;
+            const placed = switch (kind) {
+                .added => blk: {
+                    if (added_bar == null) {
+                        added_bar = try cache.resolveBleed(
+                            "quote-bar",
+                            1,
+                            tui_icons.styleForeground(self.theme.role(.added), self.palette),
+                            self.palette,
+                            ctx.cell_size,
+                        );
+                    }
+                    break :blk added_bar;
+                },
+                .removed => blk: {
+                    if (removed_bar == null) {
+                        removed_bar = try cache.resolveBleed(
+                            "quote-bar",
+                            1,
+                            tui_icons.styleForeground(self.theme.role(.removed), self.palette),
+                            self.palette,
+                            ctx.cell_size,
+                        );
+                    }
+                    break :blk removed_bar;
+                },
+            } orelse continue;
+            left.buffer[r] = .{
+                .char = .{ .grapheme = " ", .width = 1 },
+                .style = style,
+                .image = .{
+                    .img_id = placed.id,
+                    .options = .{ .size = .{ .rows = 1, .cols = 1 } },
+                },
+            };
+        }
+        out.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = 0 }, .surface = left });
+        out.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = width - 1 }, .surface = right });
+    }
+
+    const DiffChange = enum { added, removed };
+
+    fn diffRowKind(
+        body: vxfw.Surface,
+        row: u16,
+        added_fg: vaxis.Color,
+        removed_fg: vaxis.Color,
+    ) ?DiffChange {
+        if (row >= body.size.height) return null;
+        const max_col: u16 = @min(body.size.width, 12);
+        for (0..max_col) |col| {
+            const cell = surfaceCellAt(body, @intCast(col), row) orelse continue;
+            const g = cell.char.grapheme;
+            if (g.len == 0 or std.mem.eql(u8, g, " ")) continue;
+            if (g.len == 1 and std.ascii.isDigit(g[0])) continue;
+            if (std.mem.eql(u8, g, "+") and std.meta.eql(cell.style.fg, added_fg)) return .added;
+            if (std.mem.eql(u8, g, "-") and std.meta.eql(cell.style.fg, removed_fg)) return .removed;
+            return null;
+        }
+        return null;
+    }
+
+    fn surfaceCellAt(surface: vxfw.Surface, col: u16, row: u16) ?vaxis.Cell {
+        if (col >= surface.size.width or row >= surface.size.height) return null;
+        var found: ?vaxis.Cell = null;
+        if (surface.buffer.len > 0) {
+            const idx = @as(usize, row) * surface.size.width + col;
+            if (idx < surface.buffer.len) found = surface.buffer[idx];
+        }
+        for (surface.children) |child| {
+            const rx = @as(i32, col) - child.origin.col;
+            const ry = @as(i32, row) - child.origin.row;
+            if (rx < 0 or ry < 0) continue;
+            if (surfaceCellAt(child.surface, @intCast(rx), @intCast(ry))) |inner| found = inner;
+        }
+        return found;
     }
 
     /// The left and right sides of a part of the box, `height` rows from `row`.

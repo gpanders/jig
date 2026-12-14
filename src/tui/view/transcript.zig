@@ -434,6 +434,8 @@ const DisplayStack = struct {
 const Rule = struct {
     text: []const u8,
     theme: *const Theme = &view_theme.default,
+    icons: ?*tui_icons.Icons = null,
+    palette: *const ui_spinner.Palette = &.{},
 
     fn widget(self: *const Rule) vxfw.Widget {
         return .{ .userdata = @constCast(self), .drawFn = draw };
@@ -443,24 +445,41 @@ const Rule = struct {
         const self: *const Rule = @ptrCast(@alignCast(ptr));
         const width = ctx.max.width orelse 0;
         const label = try ctx.arena.print(" {s} ", .{self.text});
-        return drawRule(ctx.arena, self.widget(), self.theme, width, label);
+        return drawRule(ctx, self.widget(), self.theme, width, label, self.icons, self.palette);
     }
 };
 
 fn drawRule(
-    arena: std.mem.Allocator,
+    ctx: vxfw.DrawContext,
     widget: vxfw.Widget,
     active_theme: *const Theme,
     width: u16,
     label: []const u8,
+    icons: ?*tui_icons.Icons,
+    palette: *const ui_spinner.Palette,
 ) std.mem.Allocator.Error!vxfw.Surface {
-    const rule = try vxfw.Surface.init(arena, widget, .{ .width = width, .height = 1 });
+    const rule = try vxfw.Surface.init(ctx.arena, widget, .{ .width = width, .height = 1 });
     const style = active_theme.role(.muted);
-    for (0..width) |col| {
-        rule.writeCell(@intCast(col), 0, .{ .char = .{ .grapheme = "\u{2500}", .width = 1 }, .style = style });
-    }
     const label_chars = std.unicode.utf8CountCodepoints(label) catch label.len;
-    var col: u16 = @intCast((width -| label_chars) / 2);
+    const start_col: u16 = @intCast((width -| label_chars) / 2);
+    const line_icon: ?tui_icons.Placement = if (icons) |cache|
+        try cache.resolveBleed("rule-line", 1, tui_icons.styleForeground(style, palette), palette, ctx.cell_size)
+    else
+        null;
+    if (line_icon) |icon| {
+        @memset(rule.buffer, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
+        if (start_col > 0 and width > 0) {
+            rule.buffer[0].image = .{
+                .img_id = icon.id,
+                .options = .{ .size = .{ .rows = 1, .cols = start_col } },
+            };
+        }
+    } else {
+        for (0..width) |col| {
+            rule.writeCell(@intCast(col), 0, .{ .char = .{ .grapheme = "\u{2500}", .width = 1 }, .style = style });
+        }
+    }
+    var col: u16 = start_col;
     var offset: usize = 0;
     while (offset < label.len and col < width) {
         const step = std.unicode.utf8ByteSequenceLength(label[offset]) catch 1;
@@ -468,6 +487,14 @@ fn drawRule(
         rule.writeCell(col, 0, .{ .char = .{ .grapheme = label[offset..end], .width = 1 }, .style = style });
         offset = end;
         col += 1;
+    }
+    if (line_icon) |icon| {
+        if (col < width) {
+            rule.buffer[col].image = .{
+                .img_id = icon.id,
+                .options = .{ .size = .{ .rows = 1, .cols = width - col } },
+            };
+        }
     }
     return rule;
 }
@@ -798,7 +825,7 @@ const Item = struct {
             );
         } else try self.withSpinner(ctx.arena, try self.layout(ctx, text_width, null));
         const marked = try self.withFocus(ctx.arena, surface);
-        return self.withDivider(ctx.arena, try self.withStamp(ctx.arena, marked, width, stamp));
+        return self.withDivider(ctx, try self.withStamp(ctx.arena, marked, width, stamp));
     }
 
     fn withFocus(
@@ -889,9 +916,10 @@ const Item = struct {
     /// vertical offset stays the same for selection mapping.
     fn withDivider(
         self: *const Item,
-        arena: std.mem.Allocator,
+        ctx: vxfw.DrawContext,
         surface: vxfw.Surface,
     ) std.mem.Allocator.Error!vxfw.Surface {
+        const arena = ctx.arena;
         const divider = self.divider orelse return surface;
         if (!self.separator or surface.size.height == 0) return surface;
         const width = surface.size.width;
@@ -907,7 +935,7 @@ const Item = struct {
                 })
             else
                 try arena.print(" {d:0>2}:{d:0>2} ", .{ time.hour, time.minute });
-            const rule = try drawRule(arena, self.widget(), self.theme, width, label);
+            const rule = try drawRule(ctx, self.widget(), self.theme, width, label, self.icons, self.palette);
             children[1] = .{ .origin = .{ .row = 1, .col = 0 }, .surface = rule };
         }
         return .{
@@ -1007,6 +1035,7 @@ const Item = struct {
                     .{},
                     .join,
                     self.sources,
+                    .{ .icons = self.icons, .palette = self.palette },
                 );
                 return if (gutters.isBar(self.look.assistant.glyph) and self.look.assistant.icon == null)
                     try gutters.gutterBar(arena, self.look.assistant, body)
@@ -1024,6 +1053,7 @@ const Item = struct {
                         self.theme.thinking,
                         .join,
                         self.sources,
+                        .{ .icons = self.icons, .palette = self.palette },
                     )
                 else
                     try textWidget(arena, "Thinking...", self.theme.thinking, true);
@@ -1031,7 +1061,12 @@ const Item = struct {
             },
             .compaction => |done| {
                 const rule = try arena.create(Rule);
-                rule.* = .{ .text = try formatCompaction(arena, done), .theme = self.theme };
+                rule.* = .{
+                    .text = try formatCompaction(arena, done),
+                    .theme = self.theme,
+                    .icons = self.icons,
+                    .palette = self.palette,
+                };
                 return rule.widget();
             },
             .notice => |notice| {
@@ -1040,11 +1075,20 @@ const Item = struct {
                     .warning => self.theme.notice_warning,
                     .info => self.theme.notice_info,
                 };
+                const notice_mark: gutters.Mark = .{
+                    .glyph = " ",
+                    .style = style,
+                    .icon = switch (notice.kind) {
+                        .err => "error",
+                        .warning => "warning",
+                        .info => "info",
+                    },
+                };
                 if (notice.content.markdown()) |md| {
-                    return try gutters.gutter(
+                    return try gutters.gutterStyled(
                         arena,
-                        null,
-                        try view_markdown.widget(
+                        notice_mark,
+                        try view_markdown.widgetWithVisuals(
                             arena,
                             md,
                             self.theme,
@@ -1052,7 +1096,10 @@ const Item = struct {
                             style,
                             .keep,
                             self.sources,
+                            .{ .icons = self.icons, .palette = self.palette },
                         ),
+                        self.icons,
+                        self.palette,
                     );
                 }
                 const segments = if (notice.content.segments()) |block|
@@ -1064,10 +1111,12 @@ const Item = struct {
                         style,
                         view_theme.merge(style, self.theme.link),
                     );
-                return try gutters.gutter(
+                return try gutters.gutterStyled(
                     arena,
-                    null,
+                    notice_mark,
                     try view_text.text(arena, segments, style, true),
+                    self.icons,
+                    self.palette,
                 );
             },
             .tool => |tool| {
@@ -1236,6 +1285,7 @@ const Item = struct {
                 style,
                 .keep,
                 self.sources,
+                .{ .icons = self.icons, .palette = self.palette },
             );
         }
 
@@ -1265,6 +1315,7 @@ const Item = struct {
                         self.theme.user,
                         .keep,
                         self.sources,
+                        .{ .icons = self.icons, .palette = self.palette },
                     ));
                     if (hasTrailingBlankLine(raw_before)) {
                         try children.append(arena, try textWidget(arena, " ", self.theme.user, false));
@@ -1293,6 +1344,7 @@ const Item = struct {
                 self.theme.user,
                 .keep,
                 self.sources,
+                .{ .icons = self.icons, .palette = self.palette },
             ));
         }
         for (user.pictures[img_index..]) |maybe_pic| {
@@ -1421,12 +1473,13 @@ fn markdownWidget(
     base: vaxis.Style,
     breaks: view_markdown.Breaks,
     sources: bool,
+    visuals: view_markdown.Visuals,
 ) std.mem.Allocator.Error!vxfw.Widget {
     if (scope) |kept| {
         assert(!sources);
-        return view_markdown.memoized(arena, kept, text, active_theme, languages, base, breaks);
+        return view_markdown.memoizedWithVisuals(arena, kept, text, active_theme, languages, base, breaks, visuals);
     }
-    return view_markdown.widget(arena, text, active_theme, languages, base, breaks, sources);
+    return view_markdown.widgetWithVisuals(arena, text, active_theme, languages, base, breaks, sources, visuals);
 }
 
 fn textWidget(

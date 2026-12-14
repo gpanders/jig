@@ -76,6 +76,13 @@ export const BUILTIN_ICONS: Readonly<Record<string, string>> = {
   play: "M6 4l14 8-14 8Z",
   spark: "M12 2l2.4 7.6L22 12l-7.6 2.4L12 22l-2.4-7.6L2 12l7.6-2.4Z",
   bell: "M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 0 1-3.46 0",
+  info: svg24('<circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/>'),
+  warning: svg24(
+    '<path d="M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/>' +
+      '<path d="M12 9v4M12 17h.01"/>',
+  ),
+  error: svg24('<circle cx="12" cy="12" r="9"/><path d="M15 9l-6 6M9 9l6 6"/>'),
+  "arrow-down": "M12 5v14M19 12l-7 7-7-7",
 };
 
 const BARE_PATH_STYLE: PaintStyle = {

@@ -41,6 +41,8 @@ const PaintStyle = struct {
 const Transform = struct {
     min_x: f64,
     min_y: f64,
+    sx: f64,
+    sy: f64,
     scale: f64,
     ox: f64,
     oy: f64,
@@ -54,18 +56,36 @@ const Transform = struct {
         return .{
             .min_x = vb.min_x,
             .min_y = vb.min_y,
+            .sx = scale,
+            .sy = scale,
             .scale = scale,
             .ox = (fw - vb.width * scale) * 0.5,
             .oy = (fh - vb.height * scale) * 0.5,
         };
     }
 
+    fn initBleed(vb: ViewBox, px_w: u16, px_h: u16) Transform {
+        const fw: f64 = @floatFromInt(px_w);
+        const fh: f64 = @floatFromInt(px_h);
+        const sx = fw / vb.width;
+        const sy = fh / vb.height;
+        return .{
+            .min_x = vb.min_x,
+            .min_y = vb.min_y,
+            .sx = sx,
+            .sy = sy,
+            .scale = @min(sx, sy),
+            .ox = 0,
+            .oy = 0,
+        };
+    }
+
     fn x(self: Transform, vx: f64) f64 {
-        return self.ox + (vx - self.min_x) * self.scale;
+        return self.ox + (vx - self.min_x) * self.sx;
     }
 
     fn y(self: Transform, vy: f64) f64 {
-        return self.oy + (vy - self.min_y) * self.scale;
+        return self.oy + (vy - self.min_y) * self.sy;
     }
 };
 
@@ -78,6 +98,29 @@ pub fn rasterizeBase64(
     rgb: [3]u8,
     px_w: u16,
     px_h: u16,
+) Allocator.Error!?[]u8 {
+    return rasterizeAlphaBase64(gpa, source, rgb, px_w, px_h, false);
+}
+
+/// Like `rasterizeBase64`, but maps the SVG viewBox edge-to-edge without icon
+/// margin padding so tiled rules and vertical accent bars join seamlessly.
+pub fn rasterizeFullBleedBase64(
+    gpa: Allocator,
+    source: []const u8,
+    rgb: [3]u8,
+    px_w: u16,
+    px_h: u16,
+) Allocator.Error!?[]u8 {
+    return rasterizeAlphaBase64(gpa, source, rgb, px_w, px_h, true);
+}
+
+fn rasterizeAlphaBase64(
+    gpa: Allocator,
+    source: []const u8,
+    rgb: [3]u8,
+    px_w: u16,
+    px_h: u16,
+    full_bleed: bool,
 ) Allocator.Error!?[]u8 {
     const trimmed = std.mem.trim(u8, source, " \t\r\n");
     if (trimmed.len == 0 or trimmed.len > max_source_bytes or px_w == 0 or px_h == 0) return null;
@@ -97,7 +140,7 @@ pub fn rasterizeBase64(
     };
 
     var surface: z2d.Surface = .{ .image_surface_alpha8 = alpha_surface };
-    if (!try renderToSurface(arena, &surface, trimmed, px_w, px_h)) return null;
+    if (!try renderToSurface(arena, &surface, trimmed, px_w, px_h, full_bleed)) return null;
 
     const rgba = try tintRgba(arena, &surface.image_surface_alpha8, rgb);
     std.debug.assert(rgba.len == @as(usize, px_w) * px_h * 4);
@@ -140,9 +183,10 @@ fn renderToSurface(
     source: []const u8,
     hi_w: u16,
     hi_h: u16,
+    full_bleed: bool,
 ) Allocator.Error!bool {
     if (source[0] != '<') {
-        const tf: Transform = .init(.{}, hi_w, hi_h);
+        const tf = if (full_bleed) Transform.initBleed(.{}, hi_w, hi_h) else Transform.init(.{}, hi_w, hi_h);
         var path: z2d.Path = .{};
         defer path.deinit(gpa);
         if (!try parsePathData(gpa, &path, source, tf)) return false;
@@ -152,7 +196,7 @@ fn renderToSurface(
     var parser: XmlParser = .{ .src = source };
     var style_stack: [max_group_depth]PaintStyle = undefined;
     var depth: usize = 0;
-    var tf: Transform = .init(.{}, hi_w, hi_h);
+    var tf = if (full_bleed) Transform.initBleed(.{}, hi_w, hi_h) else Transform.init(.{}, hi_w, hi_h);
     var saw_svg = false;
     var elements: usize = 0;
     var painted = false;
@@ -167,7 +211,7 @@ fn renderToSurface(
         if (std.mem.eql(u8, tag.name, "svg")) {
             saw_svg = true;
             const vb = parseSvgViewBox(tag.attrs) orelse return false;
-            tf = Transform.init(vb, hi_w, hi_h);
+            tf = if (full_bleed) Transform.initBleed(vb, hi_w, hi_h) else Transform.init(vb, hi_w, hi_h);
             var root: PaintStyle = .{};
             applyStyleAttrs(&root, tag.attrs);
             style_stack[0] = root;

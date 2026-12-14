@@ -19,9 +19,17 @@ const view_text = @import("text.zig");
 const merge = @import("theme.zig").merge;
 const selections = @import("selection.zig");
 const Memo = @import("Memo.zig");
+const tui_icons = @import("../icons.zig");
+const ui_spinner = @import("../spinner.zig");
 
 const testing = std.testing;
 const cellAt = @import("testing.zig").cellAt;
+
+/// Optional vector rendering context for high-res Markdown rules and quote bars.
+pub const Visuals = struct {
+    icons: ?*tui_icons.Icons = null,
+    palette: *const ui_spinner.Palette = &.{},
+};
 
 /// Renders `text` blocks separated by blank rows with plain-text style `base`.
 /// When `sources` is true, selections can copy the Markdown source.
@@ -34,8 +42,29 @@ pub fn widget(
     breaks: Breaks,
     sources: bool,
 ) Allocator.Error!vxfw.Widget {
+    return widgetWithVisuals(arena, text, theme, languages, base, breaks, sources, .{});
+}
+
+/// Like `widget`, passing optional vector visuals for rules and blockquote bars.
+pub fn widgetWithVisuals(
+    arena: Allocator,
+    text: []const u8,
+    theme: *const Theme,
+    languages: ?*syntax.Languages,
+    base: vaxis.Style,
+    breaks: Breaks,
+    sources: bool,
+    visuals: Visuals,
+) Allocator.Error!vxfw.Widget {
     const document = try markdown.parse(arena, text, .{ .sources = sources });
-    var ctx: Context = .{ .theme = theme, .languages = languages, .base = base, .breaks = breaks };
+    var ctx: Context = .{
+        .theme = theme,
+        .languages = languages,
+        .base = base,
+        .breaks = breaks,
+        .icons = visuals.icons,
+        .palette = visuals.palette,
+    };
     if (sources) {
         const origin = try arena.create(source.Origin);
         origin.* = .{ .text = text, .nodes = document.nodes };
@@ -55,8 +84,29 @@ pub fn memoized(
     base: vaxis.Style,
     breaks: Breaks,
 ) Allocator.Error!vxfw.Widget {
+    return memoizedWithVisuals(arena, scope, text, theme, languages, base, breaks, .{});
+}
+
+/// Like `memoized`, passing optional vector visuals for rules and blockquote bars.
+pub fn memoizedWithVisuals(
+    arena: Allocator,
+    scope: Memo.Scope,
+    text: []const u8,
+    theme: *const Theme,
+    languages: ?*syntax.Languages,
+    base: vaxis.Style,
+    breaks: Breaks,
+    visuals: Visuals,
+) Allocator.Error!vxfw.Widget {
     const blocks = try scope.parse.blocks(arena, text);
-    const ctx: Context = .{ .theme = theme, .languages = languages, .base = base, .breaks = breaks };
+    const ctx: Context = .{
+        .theme = theme,
+        .languages = languages,
+        .base = base,
+        .breaks = breaks,
+        .icons = visuals.icons,
+        .palette = visuals.palette,
+    };
     var children: std.ArrayList(vxfw.Widget) = .empty;
     for (blocks, 0..) |block, index| {
         if (index > 0) try children.append(arena, blank());
@@ -131,6 +181,8 @@ const Context = struct {
     depth: usize = 0,
     /// Source origin for copying rendered Markdown.
     origin: ?*const source.Origin = null,
+    icons: ?*tui_icons.Icons = null,
+    palette: *const ui_spinner.Palette = &.{},
 };
 
 /// Segments paired with their byte-level source pieces.
@@ -280,13 +332,14 @@ fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxf
             return both.widget();
         },
         .quote => |inner| {
-            const gutter = try arena.create(view_text.Prefixed);
-            gutter.* = .{
-                .prefix = "\u{2502} ",
+            const quote = try arena.create(QuoteBar);
+            quote.* = .{
                 .style = theme.decoration,
                 .child = try column(arena, inner, ctx, true),
+                .icons = ctx.icons,
+                .palette = ctx.palette,
             };
-            return gutter.widget();
+            return quote.widget();
         },
         .list => |list| {
             const bullets = [_][]const u8{ "\u{2022} ", "\u{25e6} ", "\u{25aa} " };
@@ -312,7 +365,7 @@ fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxf
         },
         .rule => {
             const rule = try arena.create(Rule);
-            rule.* = .{ .style = theme.decoration };
+            rule.* = .{ .style = theme.decoration, .icons = ctx.icons, .palette = ctx.palette };
             return rule.widget();
         },
         .table => |table| {
@@ -375,8 +428,72 @@ fn appendInlines(
 }
 
 /// A line across the width.
+const QuoteBar = struct {
+    style: vaxis.Style,
+    child: vxfw.Widget,
+    icons: ?*tui_icons.Icons = null,
+    palette: *const ui_spinner.Palette = &.{},
+
+    fn widget(self: *const QuoteBar) vxfw.Widget {
+        return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
+    }
+
+    fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
+        const self: *const QuoteBar = @ptrCast(@alignCast(ptr));
+        const width = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
+        if (width <= 2) {
+            return self.child.draw(ctx);
+        }
+        const body = try self.child.draw(ctx.withConstraints(
+            .{ .width = width - 2, .height = 0 },
+            .{ .width = width - 2, .height = ctx.max.height },
+        ));
+        if (body.size.height == 0) return vxfw.Surface.empty(self.widget());
+        const bar = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = 1, .height = body.size.height });
+        const placed: ?tui_icons.Placement = if (self.icons) |cache|
+            try cache.resolveBleed(
+                "quote-bar",
+                1,
+                tui_icons.styleForeground(self.style, self.palette),
+                self.palette,
+                ctx.cell_size,
+            )
+        else
+            null;
+        for (0..body.size.height) |row| {
+            if (placed) |icon| {
+                bar.writeCell(0, @intCast(row), .{
+                    .char = .{ .grapheme = " ", .width = 1 },
+                    .style = self.style,
+                    .image = .{
+                        .img_id = icon.id,
+                        .options = .{ .size = .{ .rows = 1, .cols = 1 } },
+                    },
+                });
+            } else {
+                bar.writeCell(0, @intCast(row), .{
+                    .char = .{ .grapheme = "\u{2502}", .width = 1 },
+                    .style = self.style,
+                });
+            }
+        }
+        const children = try ctx.arena.dupe(vxfw.SubSurface, &.{
+            .{ .origin = .{ .row = 0, .col = 0 }, .surface = bar },
+            .{ .origin = .{ .row = 0, .col = 2 }, .surface = body },
+        });
+        return .{
+            .size = .{ .width = body.size.width + 2, .height = body.size.height },
+            .widget = self.widget(),
+            .buffer = &.{},
+            .children = children,
+        };
+    }
+};
+
 const Rule = struct {
     style: vaxis.Style,
+    icons: ?*tui_icons.Icons = null,
+    palette: *const ui_spinner.Palette = &.{},
 
     fn widget(self: *const Rule) vxfw.Widget {
         return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
@@ -385,7 +502,19 @@ const Rule = struct {
     fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
         const self: *const Rule = @ptrCast(@alignCast(ptr));
         const width = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
+        if (width == 0) return vxfw.Surface.empty(self.widget());
         const surface = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = width, .height = 1 });
+        if (self.icons) |cache| {
+            const color = tui_icons.styleForeground(self.style, self.palette);
+            if (try cache.resolveBleed("rule-line", 1, color, self.palette, ctx.cell_size)) |icon| {
+                @memset(surface.buffer, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = self.style });
+                surface.buffer[0].image = .{
+                    .img_id = icon.id,
+                    .options = .{ .size = .{ .rows = 1, .cols = width } },
+                };
+                return surface;
+            }
+        }
         for (0..width) |col| surface.writeCell(
             @intCast(col),
             0,
@@ -1492,4 +1621,35 @@ test "fenced lua block highlights keywords and unknown info string stays plain" 
     const plain_cell = cellAt(plain_surface, 2, 1).?;
     try testing.expectEqualStrings("l", plain_cell.char.grapheme);
     try testing.expectEqual(default_theme.code_block.fg, plain_cell.style.fg);
+}
+
+test "blockquote bar and horizontal rule emit vector placements when icons are active" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var icons: tui_icons.Icons = .init(testing.allocator);
+    defer icons.deinit();
+
+    const md = "> quoted line\n\n---";
+    const surface = try (try widgetWithVisuals(
+        arena,
+        md,
+        default_theme,
+        null,
+        .{},
+        .join,
+        false,
+        .{ .icons = &icons },
+    )).draw(testContext(arena, 30));
+
+    const quote_cell = cellAt(surface, 0, 0).?;
+    try testing.expect(quote_cell.image != null);
+    try testing.expectEqual(@as(?u16, 1), quote_cell.image.?.options.size.?.cols);
+
+    const rule_cell = cellAt(surface, 0, 2).?;
+    try testing.expect(rule_cell.image != null);
+    try testing.expectEqual(@as(?u16, 30), rule_cell.image.?.options.size.?.cols);
+    try testing.expect(quote_cell.image.?.img_id != rule_cell.image.?.img_id);
 }

@@ -39,10 +39,12 @@ const Key = struct {
     rgb: [3]u8,
     width: u16,
     height: u16,
+    bleed: bool = false,
 
-    fn matches(self: Key, name: []const u8, rgb: [3]u8, width: u16, height: u16) bool {
+    fn matches(self: Key, name: []const u8, rgb: [3]u8, width: u16, height: u16, bleed: bool) bool {
         return self.width == width and
             self.height == height and
+            self.bleed == bleed and
             std.mem.eql(u8, &self.rgb, &rgb) and
             std.mem.eql(u8, self.name, name);
     }
@@ -180,6 +182,31 @@ pub const Icons = struct {
         palette: *const ui_spinner.Palette,
         cell_size: vxfw.Size,
     ) Allocator.Error!?Placement {
+        return self.resolveInner(name, cols, color, palette, cell_size, false);
+    }
+
+    /// Like `resolveCols`, but renders the SVG edge-to-edge without icon margin
+    /// padding for continuous vertical accent bars and horizontal hairlines.
+    pub fn resolveBleed(
+        self: *Icons,
+        name: []const u8,
+        cols: u16,
+        color: vaxis.Color,
+        palette: *const ui_spinner.Palette,
+        cell_size: vxfw.Size,
+    ) Allocator.Error!?Placement {
+        return self.resolveInner(name, cols, color, palette, cell_size, true);
+    }
+
+    fn resolveInner(
+        self: *Icons,
+        name: []const u8,
+        cols: u16,
+        color: vaxis.Color,
+        palette: *const ui_spinner.Palette,
+        cell_size: vxfw.Size,
+        bleed: bool,
+    ) Allocator.Error!?Placement {
         if (cols == 0) return null;
         const source = self.sourceFor(name) orelse return null;
         const cell = effectiveCell(cell_size);
@@ -195,7 +222,7 @@ pub const Icons = struct {
         const px_h = @min(cell.height, max_canvas_px);
         const rgb = colorToRgb(color, palette);
         for (self.entries.items) |entry| {
-            if (entry.key.matches(name, rgb, px_w, px_h)) {
+            if (entry.key.matches(name, rgb, px_w, px_h, bleed)) {
                 return .{ .id = entry.id, .cols = cols, .rows = 1 };
             }
         }
@@ -204,7 +231,10 @@ pub const Icons = struct {
             self.needs_delete = true;
         }
 
-        const rgba_b64 = (try svg.rasterizeBase64(self.gpa, source, rgb, px_w, px_h)) orelse return null;
+        const rgba_b64 = (if (bleed)
+            try svg.rasterizeFullBleedBase64(self.gpa, source, rgb, px_w, px_h)
+        else
+            try svg.rasterizeBase64(self.gpa, source, rgb, px_w, px_h)) orelse return null;
         errdefer self.gpa.free(rgba_b64);
         const name_copy = try self.gpa.dupe(u8, name);
         errdefer self.gpa.free(name_copy);
@@ -212,7 +242,7 @@ pub const Icons = struct {
         const id = images.ui_base + @as(u32, @intCast(self.entries.items.len)) + 1;
         try self.entries.append(self.gpa, .{
             .id = id,
-            .key = .{ .name = name_copy, .rgb = rgb, .width = px_w, .height = px_h },
+            .key = .{ .name = name_copy, .rgb = rgb, .width = px_w, .height = px_h, .bleed = bleed },
             .rgba_b64 = rgba_b64,
         });
         self.pending_uploads += 1;
@@ -374,6 +404,26 @@ const builtins = std.StaticStringMap([]const u8).initComptime(.{
     .{ "play", "M6 4l14 8-14 8Z" },
     .{ "spark", "M12 2l2.4 7.6L22 12l-7.6 2.4L12 22l-2.4-7.6L2 12l7.6-2.4Z" },
     .{ "bell", "M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 0 1-3.46 0" },
+    .{ "info", svg24("<circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M12 16v-4M12 8h.01\"/>") },
+    .{
+        "warning",
+        svg24(
+            "<path d=\"M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z\"/>" ++
+                "<path d=\"M12 9v4M12 17h.01\"/>",
+        ),
+    },
+    .{ "error", svg24("<circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M15 9l-6 6M9 9l6 6\"/>") },
+    .{ "arrow-down", "M12 5v14M19 12l-7 7-7-7" },
+    .{
+        "quote-bar",
+        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
+            "<rect x=\"2\" y=\"0\" width=\"3\" height=\"24\"/></svg>",
+    },
+    .{
+        "rule-line",
+        "<svg viewBox=\"0 0 24 24\" fill=\"currentColor\">" ++
+            "<rect x=\"0\" y=\"11\" width=\"24\" height=\"1.8\"/></svg>",
+    },
 });
 
 fn effectiveCell(cell: vxfw.Size) vxfw.Size {
