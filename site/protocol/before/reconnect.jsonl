@@ -1,0 +1,4 @@
+{"method":"attach","params":{"version":1,"name":"tui"}}
+{"method":"subscribe","params":{"agent":"SESSION"}}
+{"method":"prompt_send","params":{"agent":"SESSION","text":"$ echo hello"}}
+{"idle":"SESSION"}

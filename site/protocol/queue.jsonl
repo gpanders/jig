@@ -1,0 +1,7 @@
+{"method":"attach","params":{"version":1,"name":"tui"}}
+{"method":"subscribe","params":{"agent":"SESSION"}}
+{"method":"prompt_send","params":{"agent":"SESSION","text":"$ sleep 1"}}
+{"until":"tool_started"}
+{"method":"prompt_send","params":{"agent":"SESSION","text":"ping"}}
+{"until":"prompt_started"}
+{"idle":"SESSION"}

@@ -46,9 +46,29 @@ export const scenarios: Scenario[] = [
     text: "The user asks for a shell command. The model calls the bash tool, the tool's output streams to the UI, and a second turn sends the result back to the model.",
   },
   {
+    name: "queue",
+    title: "Queued prompt",
+    text: "While a tool runs, the user sends a second prompt. It waits in the queue until the run ends, and then starts a new run.",
+  },
+  {
     name: "interrupt",
     title: "Interrupt",
     text: "While a slow tool runs, the user sends a second prompt, which waits in the queue, and then interrupts. The run ends, and the queued prompt goes back to the user's editor.",
+  },
+  {
+    name: "agent",
+    title: "Child agent",
+    text: "The model starts a child agent as a background job. The UI subscribes to the child to see its run, and stops the child's job.",
+  },
+  {
+    name: "reconnect",
+    title: "Reconnect",
+    text: "A UI attaches to a session that already has history. The replay sends the past transcript between replay_started and replay_ended.",
+  },
+  {
+    name: "errors",
+    title: "Errors",
+    text: "The core rejects requests with an error code: an action from a UI that is not attached, and requests for an unknown agent, job, or action.",
   },
 ];
 

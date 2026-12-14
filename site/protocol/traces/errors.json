@@ -1,0 +1,145 @@
+[
+ {
+  "from": "ui",
+  "line": {
+   "id": 1,
+   "method": "action_run",
+   "params": {
+    "agent": "20260101T120000-5e55a1d0",
+    "name": "compact"
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "id": 1,
+   "error": {
+    "code": "not_attached",
+    "message": ""
+   }
+  }
+ },
+ {
+  "from": "ui",
+  "line": {
+   "id": 2,
+   "method": "attach",
+   "params": {
+    "version": 1,
+    "name": "tui"
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "id": 2,
+   "result": {
+    "options": null,
+    "snapshot": {
+     "session": {
+      "id": "20260101T120000-5e55a1d0",
+      "model": "fake/fake",
+      "level": null,
+      "cwd": "/home/ada/project",
+      "models": [
+       {
+        "name": "fake/fake",
+        "levels": [],
+        "cost": null
+       }
+      ],
+      "vars": null
+     },
+     "dialogs": [],
+     "agents": [
+      {
+       "agent": {
+        "id": "20260101T120000-5e55a1d0",
+        "parent": "",
+        "call_id": "",
+        "name": "default",
+        "title": "",
+        "cwd": "/home/ada/project",
+        "model": "fake/fake",
+        "level": null
+       },
+       "state": {
+        "started_ms": null,
+        "ended": null,
+        "activity": null,
+        "retry": null,
+        "calls": 0,
+        "active_ms": 0
+       }
+      }
+     ],
+     "jobs": [],
+     "surfaces": [],
+     "usage": null
+    }
+   }
+  }
+ },
+ {
+  "from": "ui",
+  "line": {
+   "id": 3,
+   "method": "prompt_send",
+   "params": {
+    "agent": "nobody",
+    "text": "ping"
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "id": 3,
+   "error": {
+    "code": "unknown_agent",
+    "message": ""
+   }
+  }
+ },
+ {
+  "from": "ui",
+  "line": {
+   "id": 4,
+   "method": "job_stop",
+   "params": "20260101T120000-5e55a1d0/7"
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "id": 4,
+   "error": {
+    "code": "unknown_job",
+    "message": ""
+   }
+  }
+ },
+ {
+  "from": "ui",
+  "line": {
+   "id": 5,
+   "method": "action_run",
+   "params": {
+    "agent": "20260101T120000-5e55a1d0",
+    "name": "rewind"
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "id": 5,
+   "error": {
+    "code": "unknown_action",
+    "message": ""
+   }
+  }
+ }
+]

@@ -1,0 +1,239 @@
+[
+ {
+  "from": "ui",
+  "line": {
+   "id": 1,
+   "method": "attach",
+   "params": {
+    "version": 1,
+    "name": "tui"
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "id": 1,
+   "result": {
+    "options": null,
+    "snapshot": {
+     "session": {
+      "id": "20260101T120000-5e55a1d0",
+      "model": "fake/fake",
+      "level": null,
+      "cwd": "/home/ada/project",
+      "models": [
+       {
+        "name": "fake/fake",
+        "levels": [],
+        "cost": null
+       }
+      ],
+      "vars": null
+     },
+     "dialogs": [],
+     "agents": [
+      {
+       "agent": {
+        "id": "20260101T120000-5e55a1d0",
+        "parent": "",
+        "call_id": "",
+        "name": "default",
+        "title": "",
+        "cwd": "/home/ada/project",
+        "model": "fake/fake",
+        "level": null
+       },
+       "state": {
+        "started_ms": null,
+        "ended": {
+         "reason": "completed",
+         "time": 1767268800016,
+         "error": null
+        },
+        "activity": null,
+        "retry": null,
+        "calls": 1,
+        "active_ms": 1767268800016
+       }
+      }
+     ],
+     "jobs": [],
+     "surfaces": [],
+     "usage": null
+    }
+   }
+  }
+ },
+ {
+  "from": "ui",
+  "line": {
+   "id": 2,
+   "method": "subscribe",
+   "params": {
+    "agent": "20260101T120000-5e55a1d0"
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "id": 2,
+   "result": null
+  }
+ },
+ {
+  "from": "ui",
+  "line": {
+   "id": 3,
+   "method": "replay",
+   "params": {
+    "agent": "20260101T120000-5e55a1d0"
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "actions",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": [
+    {
+     "name": "compact",
+     "label": "Compact",
+     "description": "Summarize earlier conversation",
+     "source": "core"
+    }
+   ]
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "id": 3,
+   "result": null
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "replay_started",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": {
+    "prepend": false
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "user_message",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": {
+    "text": "$ echo hello",
+    "from": "",
+    "images": [],
+    "time": 1767268800000
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "reply_started",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": {
+    "time": 1767268800006
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "tool_call",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": {
+    "id": "call-command",
+    "parent": null,
+    "name": "bash",
+    "summary": {
+     "text": "echo hello",
+     "runs": [
+      {
+       "start": 0,
+       "len": 10
+      }
+     ]
+    },
+    "body": [
+     {
+      "bundle": {
+       "text/plain": "echo hello"
+      }
+     }
+    ],
+    "streaming": false
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "tool_result",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": {
+    "call_id": "call-command",
+    "is_error": false,
+    "summary": {
+     "text": "0.00s",
+     "runs": [
+      {
+       "start": 0,
+       "len": 5,
+       "style": {
+        "role": "muted"
+       }
+      }
+     ]
+    },
+    "body": [
+     {
+      "bundle": {
+       "text/plain": "hello\n"
+      }
+     }
+    ],
+    "time": 1767268800012,
+    "elapsed_ms": null
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "reply_started",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": {
+    "time": 1767268800014
+   }
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "text_delta",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": "done"
+  }
+ },
+ {
+  "from": "core",
+  "line": {
+   "method": "replay_ended",
+   "agent": "20260101T120000-5e55a1d0",
+   "params": {
+    "cursor": null
+   }
+  }
+ }
+]

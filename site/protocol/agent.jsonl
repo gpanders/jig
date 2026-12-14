@@ -1,0 +1,10 @@
+{"method":"attach","params":{"version":1,"name":"tui"}}
+{"method":"subscribe","params":{"agent":"SESSION"}}
+{"method":"prompt_send","params":{"agent":"SESSION","text":"agent"}}
+{"until":"job_started"}
+{"method":"subscribe","params":{"agent":"SESSION/1"}}
+{"idle":"SESSION"}
+{"until":"text_delta"}
+{"method":"job_stop","params":"SESSION/1"}
+{"idle":"SESSION/1"}
+{"until":"job_ended"}

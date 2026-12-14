@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 
 const here = resolve(import.meta.dirname);
@@ -28,6 +28,8 @@ for (const script of readdirSync(here).filter((f) => f.endsWith(".jsonl"))) {
   try {
     const id = driver(dir, "start");
     try {
+      const before = join(here, "before", script);
+      if (existsSync(before)) driver(dir, "record", before);
       const recorded = normalize(driver(dir, "record", join(here, script)), dir, id);
       const lines = recorded.split("\n").map((line) => JSON.parse(line));
       writeFileSync(join(here, "traces", `${basename(script, ".jsonl")}.json`), `${JSON.stringify(lines, null, 1)}\n`);

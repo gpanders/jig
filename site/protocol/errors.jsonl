@@ -1,0 +1,5 @@
+{"method":"action_run","params":{"agent":"SESSION","name":"compact"}}
+{"method":"attach","params":{"version":1,"name":"tui"}}
+{"method":"prompt_send","params":{"agent":"nobody","text":"ping"}}
+{"method":"job_stop","params":"SESSION/7"}
+{"method":"action_run","params":{"agent":"SESSION","name":"rewind"}}
