@@ -32,7 +32,7 @@
   <div class="job">
     <span class="mark running">●</span>
     <span class="muted">#{short(job.id)}</span>
-    <span class="bold">{job.tool}</span>
+    <span class="job-tool"><Icon name={job.icon} class="tool-icon" /><span class="bold">{job.tool}</span></span>
     <span class="summary">
       {#if job.display.text}
         <Block block={job.display} />
@@ -104,6 +104,8 @@
   .expander { color: var(--muted); }
   .job-list { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; padding-left: 16px; }
   .job { display: flex; align-items: center; gap: 8px; font-size: var(--small); }
+  .job-tool { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .job-tool :global(.tool-icon) { width: 13px; height: 13px; flex-shrink: 0; color: var(--muted); }
   .summary {
     flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     color: var(--muted); font: var(--smaller) var(--mono);

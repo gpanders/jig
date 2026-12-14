@@ -1823,6 +1823,9 @@ pub const Core = struct {
         errdefer gpa.free(call);
         const tool = try gpa.dupe(u8, entry.tool);
         errdefer gpa.free(tool);
+        const icon_source = entry.icon orelse if (self.currentRegistry().find(entry.tool)) |found| found.icon else null;
+        const icon: ?[]const u8 = if (icon_source) |value| try gpa.dupe(u8, value) else null;
+        errdefer if (icon) |value| gpa.free(value);
         const summary = try gpa.print("{f}", .{std.unicode.fmtUtf8(entry.label)});
         errdefer gpa.free(summary);
         const progress = try gpa.print("{f}", .{std.unicode.fmtUtf8(entry.progress)});
@@ -1837,6 +1840,7 @@ pub const Core = struct {
             .agent = agent,
             .call_id = call,
             .tool = tool,
+            .icon = icon,
             .summary = summary,
             .progress = progress,
             .display = display,

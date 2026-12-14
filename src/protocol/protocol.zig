@@ -348,6 +348,8 @@ pub const Job = struct {
     call_id: []const u8 = "",
     /// Tool name that started this job.
     tool: []const u8,
+    /// Optional icon name or raw SVG string for the tool that started this job.
+    icon: ?[]const u8 = null,
     /// Short one-line description for display.
     summary: []const u8 = "",
     /// Live one-line progress text reported while running, or empty when unset.

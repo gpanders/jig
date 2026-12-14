@@ -27,6 +27,8 @@ pub const Span = struct {
     resolved: ?vaxis.Style = null,
     /// Optional frame-sequence or color-pulse animation.
     animation: ui_spinner.Animation = .none,
+    /// Optional vector icon placed before `text` when icons are enabled.
+    icon: ?[]const u8 = null,
 
     /// The static display text of this span, or null when `text` is a
     /// multi-frame animation table rather than literal text.
@@ -148,7 +150,7 @@ fn pieceOf(
     segment: Segment,
     frame: Frame,
 ) std.mem.Allocator.Error!Piece {
-    var text: std.ArrayList(vaxis.Segment) = try .initCapacity(ctx.arena, 2 * segment.len);
+    var text: std.ArrayList(vaxis.Segment) = try .initCapacity(ctx.arena, 3 * segment.len);
     var key_spans: std.ArrayList(keycaps.Span) = .empty;
     var width: usize = 0;
     for (segment) |span| {
@@ -178,6 +180,19 @@ fn pieceOf(
             .pulse => |period_ms| ui_spinner.pulseStyle(style, period_ms, frame.now_ms, frame.palette),
             .none, .frames => style,
         };
+        if (span.icon) |icon_name| {
+            if (frame.icons) |cache| {
+                const fg = tui_icons.styleForeground(rendered_style, frame.palette);
+                if (try cache.resolve(icon_name, fg, frame.palette, ctx.cell_size)) |placed| {
+                    try key_spans.append(ctx.arena, .{
+                        .col = @intCast(@min(width, std.math.maxInt(u16))),
+                        .placed = placed,
+                    });
+                    text.appendAssumeCapacity(.{ .text = "   ", .style = rendered_style });
+                    width += 3;
+                }
+            }
+        }
         const whole = span.text;
         const line = whole[0 .. std.mem.findScalar(u8, whole, '\n') orelse whole.len];
         if (line.len > 0) {
@@ -272,4 +287,33 @@ test "a spinner whose frames differ widely in width keeps the text after it in p
     const drawn = surface.children[0].surface;
     try testing.expectEqualStrings("x", drawn.readCell(0, 0).char.grapheme);
     try testing.expectEqualStrings("W", drawn.readCell(31, 0).char.grapheme);
+}
+
+test "span icon places vector image before text when icons are enabled" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+    const theme = themes.default;
+    const seg: Segment = &.{
+        .{ .text = "#4 " },
+        .{ .text = "lua", .icon = "code" },
+    };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena,
+        .min = .{},
+        .max = .{ .width = 40, .height = 1 },
+        .cell_size = .{ .width = 16, .height = 32 },
+    };
+    const owner: vxfw.Widget = .{ .userdata = undefined, .drawFn = undefined };
+
+    const plain_surf = (try row(ctx, owner, &theme, 40, &.{seg}, .{})).children[0].surface;
+    try testing.expectEqualStrings("l", plain_surf.readCell(3, 0).char.grapheme);
+    try testing.expect(plain_surf.readCell(3, 0).image == null);
+
+    var icons: tui_icons.Icons = .init(testing.allocator);
+    defer icons.deinit();
+    const icon_surf = (try row(ctx, owner, &theme, 40, &.{seg}, .{ .icons = &icons })).children[0].surface;
+    try testing.expect(icon_surf.readCell(3, 0).image != null);
+    try testing.expectEqualStrings("l", icon_surf.readCell(6, 0).char.grapheme);
 }

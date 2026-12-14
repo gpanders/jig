@@ -421,6 +421,7 @@ pub const Jobs = struct {
         agent_id: []const u8,
         call_id: []const u8,
         tool: []const u8,
+        icon: ?[]const u8 = null,
         label: []const u8,
         progress: []const u8 = "",
         display: tools.content.Block = .{},
@@ -550,6 +551,7 @@ pub const Jobs = struct {
         /// resumes one.
         next_state: []const u8 = "",
         tool: []const u8,
+        icon: ?[]const u8 = null,
         label: []const u8,
         call_id: []const u8 = "",
         started: Io.Timestamp,
@@ -803,6 +805,7 @@ pub const Jobs = struct {
             .id = labels.id,
             .restart_point = &state.restart_point,
             .tool = labels.tool,
+            .icon = tool.icon,
             .label = labels.label,
             .call_id = labels.call_id,
             .next_state = labels.next_state,
@@ -925,6 +928,7 @@ pub const Jobs = struct {
         const id = try self.startTask(ctx.env.metadata.agent_id orelse "", .{
             .restart_point = &state.call.restart_point,
             .tool = tool.name,
+            .icon = tool.icon,
             .label = if (ctx.call.call_summary.len > 0) ctx.call.call_summary else tool.name,
             .call_id = ctx.call.call_id,
             .started = started,
@@ -960,6 +964,8 @@ pub const Jobs = struct {
         errdefer self.gpa.free(call_id);
         const tool_name = try self.gpa.dupe(u8, task.tool);
         errdefer self.gpa.free(tool_name);
+        const icon: ?[]const u8 = if (task.icon) |value| try self.gpa.dupe(u8, value) else null;
+        errdefer if (icon) |value| self.gpa.free(value);
         const label = try self.gpa.dupe(u8, task.label);
         errdefer self.gpa.free(label);
         const next_state = if (task.next_state.len > 0) try self.gpa.dupe(u8, task.next_state) else "";
@@ -974,6 +980,7 @@ pub const Jobs = struct {
             .agent_id = owner,
             .call_id = call_id,
             .tool = tool_name,
+            .icon = icon,
             .label = label,
             .next_state = next_state,
             .started = task.started,
@@ -999,6 +1006,7 @@ pub const Jobs = struct {
                     .agent_id = job.agent_id,
                     .call_id = job.call_id,
                     .tool = job.tool,
+                    .icon = job.icon,
                     .label = job.label,
                     .started_ms = job.started_ms,
                 });
@@ -1355,6 +1363,7 @@ pub const Jobs = struct {
                 .agent_id = try arena.dupe(u8, job.agent_id),
                 .call_id = try arena.dupe(u8, job.call_id),
                 .tool = try arena.dupe(u8, job.tool),
+                .icon = if (job.icon) |value| try arena.dupe(u8, value) else null,
                 .label = try arena.dupe(u8, job.label),
                 .progress = try arena.dupe(u8, job.progress),
                 .display = try job.display.dupe(arena),
@@ -2003,6 +2012,7 @@ const Job = struct {
     agent_id: []const u8,
     call_id: []const u8,
     tool: []const u8,
+    icon: ?[]const u8 = null,
     label: []const u8,
     progress: []const u8 = "",
     display: tools.content.Block = .{},
@@ -2081,6 +2091,7 @@ const Job = struct {
         gpa.free(self.agent_id);
         gpa.free(self.call_id);
         gpa.free(self.tool);
+        if (self.icon) |value| gpa.free(value);
         gpa.free(self.label);
         if (self.progress.len > 0) gpa.free(self.progress);
         self.display.deinit(gpa);

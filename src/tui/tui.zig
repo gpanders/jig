@@ -3798,9 +3798,11 @@ pub const Tui = struct {
             .{ theme.tool_failed, theme.tool_failed_name }
         else
             .{ theme.tool_done, theme.tool_done_name };
+        const job_icon = if (job.icon) |value| try arena.dupe(u8, value) else null;
         try left.append(arena, .{
             .text = try arena.dupe(u8, job.tool),
             .resolved = name_style,
+            .icon = job_icon,
         });
         if (job.status == null and job.display.text.len > 0) {
             try appendBlockSpans(arena, &left, job.display, selected, row_style, 80);

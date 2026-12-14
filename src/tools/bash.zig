@@ -706,6 +706,7 @@ const DetachedProcess = struct {
         errdefer deinit(jobs.gpa, jobs.io, state);
         return jobs.startTask(agent_id, .{
             .tool = "bash",
+            .icon = "terminal",
             .label = command,
             .call_id = call_id,
             .started = started,
