@@ -1,5 +1,6 @@
 import { MediaQuery } from "svelte/reactivity";
 import type { Level, SessionChoice } from "$protocol";
+import { isValidIconsOption, normalizeIconsOption, type IconsOption } from "./icons.ts";
 import { narrow } from "./sidebar/store.svelte.ts";
 
 export const token = new URLSearchParams(location.search).get("token") ?? "";
@@ -11,6 +12,7 @@ export const defaults = {
   timestamps: false,
   cost: true,
   group_by: "project",
+  icons: {} as IconsOption,
 };
 
 export const choices = {
@@ -28,6 +30,8 @@ export interface Options {
   cost: boolean;
   /** Session variable name used to group sidebar sessions, or empty to group by cwd. */
   group_by: string;
+  /** Named vector icon overrides (`false` disables all icons). */
+  icons: IconsOption;
 }
 
 export const lookChoices = {
@@ -90,10 +94,15 @@ export const app = $state({
 
 /** Reads the options that `jig.web` sets, and lists the ones that do not fit. */
 export function readOptions(given: unknown): { options: Options; invalid: string[] } {
-  const options: Options = { ...defaults } as Options;
+  const options: Options = { ...defaults, icons: {} } as Options;
   const invalid: string[] = [];
   const known = defaults as Record<string, unknown>;
   for (const [name, value] of Object.entries((given ?? {}) as Record<string, unknown>)) {
+    if (name === "icons") {
+      if (isValidIconsOption(value)) options.icons = normalizeIconsOption(value);
+      else invalid.push(`invalid web option ${name}: ${JSON.stringify(value)}`);
+      continue;
+    }
     const fits = name in choices
       ? (choices[name as keyof typeof choices] as readonly unknown[]).includes(value)
       : typeof value === typeof known[name] && !(typeof value === "number" && value < 0);

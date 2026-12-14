@@ -1,5 +1,6 @@
 <script lang="ts">
   import Block from "../Block.svelte";
+  import Icon from "../Icon.svelte";
   import { usePane } from "../context.ts";
   import { narrow } from "../sidebar/store.svelte.ts";
   import { workspace } from "../stream.ts";
@@ -72,6 +73,7 @@
 <details class="tool" bind:open={tool.open} data-call={tool.call.id}>
   <summary>
     <span class="mark {state}">{marks[state]}</span>
+    <Icon name={tool.call.icon} class="tool-icon" />
     <span class="name">{tool.call.name}</span>
     <span class="call"><Block block={tool.call.summary} /></span>
     {#if (state === "running" || tool.streaming) && (tool.progressDisplay || tool.progress)}

@@ -118,12 +118,13 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 | `window_title` | `"$title"` | Terminal window title template (OSC 2). Falls back to the working directory basename when a non-empty template expands to empty. `""` disables title updates. |
 | `syntax.grammars` | `{}` | List of grammar directories searched before installed defaults. An empty list searches `$XDG_DATA_HOME/jig/grammars` (or `~/.local/share/jig/grammars`) first. |
 | `theme` | 16-color defaults | Grouped color and style overrides (`roles`, `syntax`, `markdown`, `ui`). See [Themes](#themes). |
+| `icons` | Built-in icons | Map of icon names to `<svg>` markup, bare SVG path `d` strings, or `false` to disable one icon. Set `icons = false` to disable all vector icons. |
 | `keys` | Default TUI and core bindings | Ordered list (oldest first) of `{ key, action?, args? }` entries. Omit `action` or set it to `nil` to block a key. |
 | `modes` | `{ transcript = { exclusive = true }, jobs = { exclusive = true } }` | Map from mode name to `{ exclusive? }`. |
 | `jobs.max_rows` | `1` | Running background job rows shown directly above a pane's editor before they collapse into one expandable summary row. Each job row shows clickable open (`↗`) and stop (`■`) buttons, and `jobs` mode shows the bound open and stop keys on the selected row. Set to `0` to hide the automatic strip. |
 | `key_hints` | `500` | Milliseconds before a pending key sequence opens a popup listing the next keys. `0` turns the popup off. |
 
-Each mark is a span one cell wide and uses the default color for its kind unless `role` is set. `marks.running`, `marks.job`, and `marks.background` animate when `spinner` or `pulse` is set.
+Each mark is a span one cell wide and uses the default color for its kind unless `role` is set. Static marks also accept `{ icon = "check", text = "✓", role? }` to render a named vector icon when the terminal supports the Kitty graphics protocol, falling back to `text` otherwise. `marks.running`, `marks.job`, and `marks.background` animate when `spinner` or `pulse` is set.
 
 A span in the TUI options can set `spinner` (seconds from `0.05` to `60`, showing each line of text as a frame) or `pulse` (seconds from `0.2` to `60`, modulating the span's color across a breathing cycle). Setting both on the same span is an error.
 
