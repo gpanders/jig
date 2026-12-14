@@ -6215,13 +6215,8 @@ fn failMessage(self: *Loop, reply: Reply, code: protocol.Response.Error.Code, me
 }
 
 fn sendSession(self: *Loop) void {
-    const gpa = self.core.gpa;
-    const id = gpa.dupe(u8, self.core.id) catch return self.lose(self.rootAgent(), .session);
-    const cwd = self.core.rootCwd(gpa) catch {
-        gpa.free(id);
-        return self.lose(self.rootAgent(), .session);
-    };
-    self.send(.{ .session = .{ .id = id, .cwd = cwd } });
+    const cwd = self.core.rootCwd(self.core.gpa) catch return self.lose(self.rootAgent(), .session_updated);
+    self.send(.{ .session_updated = .{ .cwd = cwd } });
 }
 
 fn canChangeDir(self: *Loop) bool {

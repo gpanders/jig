@@ -585,7 +585,7 @@ pub const Transcript = struct {
             },
             .compaction => |done| self.addAside(.{ .compaction = done }),
             .response,
-            .session,
+            .session_updated,
             .selection,
             .models,
             .usage,

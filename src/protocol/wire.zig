@@ -489,8 +489,8 @@ test "every message is one line and reads back as the same message" {
             .updated_ms = 1_794_000_001_000,
         } },
         .{ .surface_removed = "walkthrough" },
-        .{ .session = .{ .id = "20260102T030405-0123abcd", .cwd = "/work dir" } },
-        .{ .session = .{ .id = "", .cwd = "/" } },
+        .{ .session_updated = .{ .cwd = "/work dir" } },
+        .{ .session_updated = .{ .cwd = "/" } },
         .{ .selection = .{ .agent = "20260102T030405-0123abcd", .model = "kimi", .level = .off } },
         .{ .selection = .{ .agent = "call-1/call-2", .model = "plain", .level = null } },
         .{

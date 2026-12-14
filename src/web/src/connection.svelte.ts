@@ -270,8 +270,8 @@ export class Connection {
         this.jobs.clear();
         this.runs.clear();
         break;
-      case "session":
-        if (this.session) this.session = { ...this.session, ...message.params };
+      case "session_updated":
+        if (this.session) this.session = { ...this.session, cwd: message.params.cwd };
         listSessions();
         break;
       case "selection": {

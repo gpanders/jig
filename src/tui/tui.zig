@@ -1497,11 +1497,9 @@ pub const Tui = struct {
                         feed.available = update;
                         _ = try self.showHints(feed, .fresh);
                     },
-                    .session => |info| {
+                    .session_updated => |info| {
                         self.cancelPendingKeys();
                         if (self.session) |*session| {
-                            self.gpa.free(session.id);
-                            session.id = info.id;
                             self.gpa.free(session.cwd);
                             session.cwd = info.cwd;
                         } else update.deinit(self.gpa);
@@ -1592,7 +1590,7 @@ pub const Tui = struct {
                     .replay_ended,
                     => if (!feed.replaying) try self.showChrome(),
                     .response,
-                    .session,
+                    .session_updated,
                     .selection,
                     .models,
                     .vars,
@@ -6623,6 +6621,15 @@ const Harness = struct {
         try self.respond(.ok);
     }
 
+    fn setSession(self: *Harness, id: []const u8, cwd: []const u8) !void {
+        const session = if (self.tui.session) |*value| value else return error.TestUnexpectedResult;
+        const copy = try dupe(id);
+        testing.allocator.free(session.id);
+        session.id = copy;
+        try self.apply(.{ .session_updated = .{ .cwd = try dupe(cwd) } });
+        try testing.expectEqualStrings(id, session.id);
+    }
+
     fn startRun(self: *Harness) !void {
         try self.runAgent(self.tui.rootId(), test_started_ms, "");
     }
@@ -6907,7 +6914,7 @@ test "a pane on the root's /0 id shows the root's feed" {
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s", "/tmp");
     const root = tui.pane;
     const sent = harness.sent.requests.items.len;
 
@@ -6922,7 +6929,7 @@ test "messages for two agents go to their own panes" {
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s", "/tmp");
     const root = tui.pane;
 
     try tui.openPane("s/1", .vertical);
@@ -6945,7 +6952,7 @@ test "a prompt from another agent names its sender, and a click on the name show
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s", "/tmp");
     try tui.showAgent(tui.pane, "s/1");
     try harness.applyFor("s/1", .{ .user_message = .{ .text = try dupe("again"), .from = try dupe("s"), .time = 0 } });
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -6973,7 +6980,7 @@ test "a prompt from another agent names its sender, and a click on the name show
 /// while the agent runs when it is not empty.
 fn startAgentCall(harness: *Harness, activity: []const u8, calls: u32) !void {
     const gpa = testing.allocator;
-    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s", "/tmp");
     try harness.apply(.{ .tool_call = .{
         .id = try dupe("c1"),
         .name = try dupe("agent"),
@@ -7079,7 +7086,7 @@ test "a prompt from a child agent's pane is submitted to that agent" {
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s", "/tmp");
 
     try tui.openPane("s/1", .vertical);
     try tui.pane.editor.insert("hi");
@@ -7125,7 +7132,7 @@ test "a pasted image path becomes a marker and its image goes with the prompt" {
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s", "/tmp");
     var tmp = try helpers.TempDir.init(testing.io);
     defer tmp.cleanup();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "shot.png", .data = "\x89PNG\r\n\x1a\n" });
@@ -7149,7 +7156,7 @@ test "a draft stays in its pane when the focus moves" {
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s", "/tmp");
     const root = tui.pane;
 
     try tui.openPane("s/1", .vertical);
@@ -7435,7 +7442,7 @@ test "Switch agent lists agents and switches the focused pane's feed" {
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s", "/tmp");
     const root = tui.pane;
 
     // Splitting works even before any child agents exist, sharing the current agent's feed.
@@ -7529,7 +7536,7 @@ test "two panes on one agent show the same messages and keep their own draft and
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s", "/tmp");
     try tui.openPane("s/1", .vertical);
     const first = tui.pane;
     const sent = harness.sent.requests.items.len;
@@ -7563,7 +7570,7 @@ test "Close pane unsubscribes from its agent and the last pane stays open" {
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s", "/tmp");
     const root = tui.pane;
 
     try testing.expect(try tui.handle(palette_key));
@@ -7627,7 +7634,7 @@ fn splitHarness(io: std.Io, harness: *Harness) !void {
     try harness.init(io);
     errdefer harness.deinit();
     harness.tui.height = 24;
-    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s", "/tmp");
     for ([_][]const u8{ "s/1", "s/2" }, [_][]const u8{ "one", "two" }) |id, title| {
         try harness.apply(.{ .agent_started = .{
             .agent = .{
@@ -8441,7 +8448,7 @@ test "each pane's border shows its own agent's activity" {
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s", "/tmp");
     const root = tui.pane;
     try tui.openPane("s/1", .vertical);
     const child = tui.pane;
@@ -8459,7 +8466,7 @@ test "opening or switching a pane to a running child agent shows its activity an
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s", "/tmp");
 
     try harness.runAgent("s/1", test_started_ms, "Reading");
     try tui.openPane("s/1", .vertical);
@@ -8481,7 +8488,7 @@ test "the footer shows the focused pane's agent with its model, cwd and usage" {
     defer harness.deinit();
     const tui = harness.tui;
     try harness.setOptions("{\"footer\":[[\"$title\",\"$model\",\"$thinking\",\"$cwd\",\"(↑$usage.input)\"]]}");
-    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s", "/tmp");
     try harness.apply(.{ .agent_started = .{
         .agent = .{
             .id = try dupe("s"),
@@ -8670,7 +8677,7 @@ test "spinners redraw at the fastest active interval and stop when none show" {
     var harness: Harness = undefined;
     try harness.init(io);
     defer harness.deinit();
-    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s1", "/tmp");
     try harness.tui.timers.start(&harness.tui.loop.queue);
     const gpa = testing.allocator;
     const animation = &harness.tui.screen.animation;
@@ -8732,7 +8739,7 @@ test "a running call shows after the show delay and keeps its running look for t
     var harness: Harness = undefined;
     try harness.init(io);
     defer harness.deinit();
-    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s1", "/tmp");
     try harness.tui.timers.start(&harness.tui.loop.queue);
     const gpa = testing.allocator;
 
@@ -8770,7 +8777,7 @@ test "spinInterval stays null while the only running call is hidden behind the s
     var harness: Harness = undefined;
     try harness.init(io);
     defer harness.deinit();
-    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s1", "/tmp");
     try harness.tui.timers.start(&harness.tui.loop.queue);
     const gpa = testing.allocator;
 
@@ -8798,7 +8805,7 @@ test "a running call from replay stays visible immediately after replay_ended" {
     var harness: Harness = undefined;
     try harness.init(io);
     defer harness.deinit();
-    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s1", "/tmp");
     try harness.tui.timers.start(&harness.tui.loop.queue);
     const gpa = testing.allocator;
 
@@ -8968,7 +8975,7 @@ test "a child agent's selection shows in its pane, where ctrl+t steps from its l
     choices[0] = .{ .name = try dupe("fake") };
     choices[1] = .{ .name = try dupe("model-b"), .levels = try gpa.dupe(protocol.Level, &.{ .low, .high }) };
     tui.session.?.models = choices;
-    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s", "/tmp");
     const root = tui.pane;
     try tui.openPane("s/1", .vertical);
     const child = tui.pane;
@@ -9001,7 +9008,7 @@ test "a dialog names the agent that asks once the session has child agents" {
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s", "/tmp");
     try harness.apply(.{ .agent_started = .{
         .agent = .{
             .id = try dupe("s"),
@@ -10278,7 +10285,7 @@ test "each session keeps its panes while another session shows" {
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s", "/tmp");
     try tui.openPane("s/1", .vertical);
     try tui.pane.editor.insert("draft");
 
@@ -10302,7 +10309,7 @@ test "a detach stops the spinner of every pane" {
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s", "/tmp");
     const root = tui.pane;
     try tui.openPane("s/1", .vertical);
     try harness.runAgent("s/1", test_started_ms, "");
@@ -10645,7 +10652,7 @@ test "window title pushes, writes deduplicated OSC 2, respects empty option, and
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("sess-1"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("sess-1", "/tmp");
 
     var buf: std.Io.Writer.Allocating = .init(testing.allocator);
     defer buf.deinit();
@@ -11995,7 +12002,7 @@ test "opening a dialog, resync, or session switch cancels a pending key sequence
 
     try testing.expect(try tui.handle(ctrl('s')));
     try testing.expectEqual(@as(u8, 1), tui.keymap.pending_keys_len);
-    try harness.apply(.{ .session = .{ .id = try dupe("s2"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s2", "/tmp");
     try testing.expectEqual(@as(u8, 0), tui.keymap.pending_keys_len);
 }
 
@@ -12459,7 +12466,7 @@ test "each pane's jobs strip lists the jobs that its agent started" {
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s", "/tmp");
     const root = tui.pane;
     try tui.openPane("s/1", .vertical);
     const child = tui.pane;
@@ -12483,7 +12490,7 @@ test "a job marks its call row in the transcript of its agent, whichever pane ha
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s", "/tmp");
     const root = tui.pane;
     try harness.apply(.{ .tool_call = .{
         .id = try dupe("c1"),
@@ -12522,7 +12529,7 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s1", "/tmp");
     var screen: Fixture = undefined;
     try screen.init(24, 80);
     defer screen.deinit();
@@ -12641,7 +12648,7 @@ test "tool_progress updates foreground tool row and background job strip and cle
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s1", "/tmp");
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -12710,7 +12717,7 @@ test "core_ended clears job_rows so redrawing before reattach does not read free
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s1", "/tmp");
     var screen: Fixture = undefined;
     try screen.init(80, 24);
     defer screen.deinit();
@@ -12736,7 +12743,7 @@ test "showChrome output survives freeing jobs, available actions, vars, and conn
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s1", "/tmp");
     var screen: Fixture = undefined;
     try screen.init(80, 24);
     defer screen.deinit();
@@ -12797,7 +12804,7 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s1", "/tmp");
 
     // Entering jobs mode with no jobs notifies and stays out of mode.
     try testing.expect(try tui.handle(ctrl('s')));
@@ -12893,7 +12900,7 @@ test "job row stop and open buttons work via mouse outside jobs mode" {
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s1", "/tmp");
     var screen: Fixture = undefined;
     try screen.init(24, 80);
     defer screen.deinit();
@@ -12956,7 +12963,7 @@ test "tool action icon hover clears when the pointer moves away" {
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s1", "/tmp");
     var screen: Fixture = undefined;
     try screen.init(24, 80);
     defer screen.deinit();
@@ -13082,7 +13089,7 @@ test "useOptions updates look across all live and saved panes without dangling p
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s1", "/tmp");
     try tui.openPane("s1/1", .vertical);
     try tui.useOptions(
         "{\"theme\":{\"name\":\"tokyo-night\"},\"thinking\":\"hidden\",\"tools\":\"expanded\",\"timestamps\":true}",
@@ -13109,7 +13116,7 @@ test "zoom hides unfocused panes and jobs mode checks the focused pane's agent" 
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s", "/tmp");
     const root = tui.pane;
     try tui.openPane("s/1", .vertical);
     const child = tui.pane;
@@ -13144,7 +13151,7 @@ test "openAgentPicker falls back to agent name when title is empty" {
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s", "/tmp");
     try harness.apply(.{ .agent_started = .{
         .agent = .{
             .id = try dupe("s/1"),
@@ -13165,7 +13172,7 @@ test "openAgentPicker caps finished child agents and expands them on selection" 
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s", "/tmp");
     try harness.apply(.{ .agent_started = .{
         .agent = .{
             .id = try dupe("s"),
@@ -13279,7 +13286,7 @@ test "tui.session_info requests the agent's status and shows its details with co
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp/work") } });
+    try harness.setSession("s1", "/tmp/work");
 
     try testing.expectEqual(.handled, try tui.runUiAction("session_info", ""));
     const req = harness.sent.requests.items[harness.sent.requests.items.len - 1];
@@ -13598,7 +13605,7 @@ test "surface panes do not show background jobs strip" {
     const tui = harness.tui;
     tui.width = 160;
     tui.height = 40;
-    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s1", "/tmp");
 
     const parts = try content.dupeBody(testing.allocator, &.{.{
         .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "step 1" } }} },
@@ -13640,7 +13647,7 @@ test "surface_removed drops surface, closes panes across tabs, and falls back to
     const tui = harness.tui;
     tui.width = 160;
     tui.height = 40;
-    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s1", "/tmp");
 
     const makeSurface = struct {
         fn call(id: []const u8, title: []const u8) !protocol.Surface {
@@ -13692,7 +13699,7 @@ test "dragging a vertical split divider resizes panes, sets cursor shape, and do
     const tui = harness.tui;
     tui.width = 101;
     tui.height = 30;
-    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s1", "/tmp");
     try tui.openPane("s1/1", .vertical);
 
     const before = try tui.placement(testing.allocator);
@@ -13736,7 +13743,7 @@ test "dragging a horizontal split bar resizes panes while a plain click focuses 
     const tui = harness.tui;
     tui.width = 80;
     tui.height = 30;
-    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
+    try harness.setSession("s1", "/tmp");
     const top = tui.pane;
     try tui.openPane("s1/1", .horizontal);
     const bottom = tui.pane;

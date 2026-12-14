@@ -982,9 +982,7 @@ pub const Message = union(enum) {
     surface_removed: []const u8,
     /// The root agent's working directory changed. Each agent's own
     /// directory is in its `agent_updated`.
-    session: struct {
-        /// Session id.
-        id: []const u8,
+    session_updated: struct {
         /// New working directory.
         cwd: []const u8,
     },

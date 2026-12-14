@@ -13030,7 +13030,7 @@ test "a UI cd moves the root agent and changes the header of a session with no f
         try testing.expectEqualStrings(other, harness.core.root.place.cwd);
         harness.log.collect();
         for (harness.log.events.items) |event| {
-            if (event == .session and std.mem.eql(u8, event.session.cwd, other)) break;
+            if (event == .session_updated and std.mem.eql(u8, event.session_updated.cwd, other)) break;
         } else return error.TestUnexpectedResult;
         try testing.expectError(error.FileNotFound, work_dir.statFile(io, file_name, .{}));
 
