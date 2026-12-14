@@ -1181,6 +1181,7 @@ pub const Tui = struct {
             },
             .focus_out => self.focused = false,
             .key_press => |key| {
+                if (isModifierOrLockKey(key)) return true;
                 self.unseen = false;
                 const prev_keymap = self.keymap.snapshot();
                 const prev_jobs_selected = self.jobs_selected;
@@ -3969,8 +3970,18 @@ pub const Tui = struct {
         return .none;
     }
 
+    fn isModifierOrLockKey(key: vaxis.Key) bool {
+        return key.isModifier() or
+            key.codepoint == vaxis.Key.iso_level_3_shift or
+            key.codepoint == vaxis.Key.iso_level_5_shift or
+            key.codepoint == vaxis.Key.caps_lock or
+            key.codepoint == vaxis.Key.num_lock or
+            key.codepoint == vaxis.Key.scroll_lock;
+    }
+
     /// Routes `key` through dialogs, active modes, global bindings, or the editor.
     fn pressKey(self: *Tui, key: vaxis.Key) !KeyResult {
+        if (isModifierOrLockKey(key)) return .handled;
         if (!self.dialogs.hasModal() and self.info.isOpen()) {
             if (key.matches(vaxis.Key.escape, .{}) or key.matches(vaxis.Key.enter, .{})) {
                 self.info.close();
@@ -13586,9 +13597,20 @@ test "tui.pick_surface opens surface picker and switches surface pane in place" 
     try testing.expectEqualStrings("diff-demo", surf_pane.feed.surface.?);
 
     try testing.expect(try tui.handle(ctrl('s')));
+    try testing.expectEqual(@as(u8, 1), tui.keymap.pending_keys_len);
+    for ([_]vaxis.Key{
+        .{ .codepoint = vaxis.Key.left_shift, .mods = .{ .shift = true } },
+        .{ .codepoint = vaxis.Key.right_shift, .mods = .{ .shift = true } },
+        .{ .codepoint = vaxis.Key.caps_lock, .mods = .{ .caps_lock = true } },
+        .{ .codepoint = vaxis.Key.iso_level_3_shift },
+    }) |mod_key| {
+        try testing.expect(try tui.handle(.{ .key_press = mod_key }));
+        try testing.expectEqual(@as(u8, 1), tui.keymap.pending_keys_len);
+    }
     try testing.expect(try tui.handle(.{
         .key_press = .{ .codepoint = 's', .shifted_codepoint = 'S', .text = "S", .mods = .{ .shift = true } },
     }));
+    try testing.expectEqualStrings("", tui.pane.editor.slice());
     try testing.expectEqual(dialog_view.Source.surface_picker, tui.dialogs.focused().?.source);
     try testing.expectEqual(@as(usize, 2), tui.surface_choices.len);
     try testing.expectEqualStrings("diff-demo", tui.surface_choices[0]);
@@ -13610,6 +13632,10 @@ test "tui.pick_surface opens surface picker and switches surface pane in place" 
     );
     try testing.expectEqual(@as(usize, 3), tui.workspace.panes.items.len);
     try testing.expectEqualStrings("walkthrough", tui.pane.feed.surface.?);
+
+    try readTerminal(tui, &.{"\x1b[115;5u\x1b[57441;2u\x1b[115:83;2u"});
+    try testing.expectEqual(dialog_view.Source.surface_picker, tui.dialogs.focused().?.source);
+    try testing.expectEqualStrings("", tui.pane.editor.slice());
 }
 
 test "surface panes do not show background jobs strip" {
