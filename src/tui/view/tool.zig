@@ -907,8 +907,6 @@ const Header = struct {
             offset: usize,
             width: usize,
             action_index: usize,
-            icon: ?tui_icons.Placement = null,
-            key_offset: usize = 0,
             key_spans: []const keycaps.Span = &.{},
         };
         var action_hits: std.ArrayList(ActionHit) = .empty;
@@ -954,56 +952,26 @@ const Header = struct {
                     },
                     .background, .other => theme.focus,
                 } else theme.role(.hint);
-                const action_icon_name: ?[]const u8 = switch (kind) {
-                    .stop => "stop",
-                    .background => "background",
-                    .other => null,
-                };
-                const action_icon: ?tui_icons.Placement = if (self.icons) |cache|
-                    if (action_icon_name) |icon_name|
-                        try cache.resolve(
-                            icon_name,
-                            tui_icons.styleForeground(style, self.palette),
-                            self.palette,
-                            ctx.cell_size,
-                        )
-                    else
-                        null
-                else
-                    null;
                 const rendered_key = if (hint.key.len > 0)
                     try keycaps.renderKey(arena, ctx, hint.key, self.icons, style, self.palette)
                 else
                     null;
                 const key_display = if (rendered_key) |rk| rk.text else hint.key;
                 const key_spans: []const keycaps.Span = if (rendered_key) |rk| rk.spans else &.{};
-                var key_offset: usize = 0;
-                const chip_text: []const u8 = if (action_icon != null)
-                    if (hint.key.len > 0) blk: {
-                        key_offset = 3;
-                        break :blk try arena.print("   {s}", .{key_display});
-                    } else "  "
-                else switch (kind) {
-                    .stop => if (hint.key.len > 0) blk: {
-                        key_offset = 2;
-                        break :blk try arena.print("\u{25a0} {s}", .{key_display});
-                    } else "\u{25a0}",
-                    .background => if (hint.key.len > 0) blk: {
-                        key_offset = 2;
-                        break :blk try arena.print("\u{2198} {s}", .{key_display});
-                    } else "\u{2198}",
-                    .other => if (hint.key.len > 0)
-                        try arena.print("{s} {s}", .{ key_display, hint.label })
-                    else
-                        hint.label,
+                const chip_label = switch (kind) {
+                    .stop => "Stop",
+                    .background => "Background",
+                    .other => hint.label,
                 };
+                const chip_text: []const u8 = if (hint.key.len > 0)
+                    try arena.print("{s} {s}", .{ key_display, chip_label })
+                else
+                    chip_label;
                 try summary_segments.append(arena, .{ .text = chip_text, .style = style });
                 try action_hits.append(arena, .{
                     .offset = offset,
                     .width = ctx.stringWidth(chip_text),
                     .action_index = action_index,
-                    .icon = action_icon,
-                    .key_offset = key_offset,
                     .key_spans = key_spans,
                 });
             }
@@ -1171,17 +1139,8 @@ const Header = struct {
         }
         if (drew_summary) {
             for (action_hits.items) |hit| {
-                const start_col = summary_col + hit.offset;
-                if (hit.icon) |placed| {
-                    if (start_col + placed.cols <= row.buffer.len) {
-                        row.buffer[start_col].image = .{
-                            .img_id = placed.id,
-                            .options = .{ .size = .{ .rows = placed.rows, .cols = placed.cols } },
-                        };
-                    }
-                }
                 if (hit.key_spans.len > 0) {
-                    keycaps.applySpans(&row, @intCast(start_col + hit.key_offset), 0, width, hit.key_spans);
+                    keycaps.applySpans(&row, @intCast(summary_col + hit.offset), 0, width, hit.key_spans);
                 }
             }
         }
@@ -1479,7 +1438,7 @@ test "a running call renders stop and background icons and records action clicks
 
     const row = try rowText(arena, drawn, 0);
     try testing.expectEqualStrings(
-        "lua  run task  \u{25a0} alt+x \u{b7} \u{2198} alt+b \u{b7} 3s",
+        "lua  run task  alt+x Stop \u{b7} alt+b Background \u{b7} 3s",
         row,
     );
     try testing.expectEqual(@as(usize, 3), drawn.children.len);
@@ -1509,20 +1468,17 @@ test "a running call renders stop and background icons and records action clicks
     const svg_row = try rowText(arena, drawn_svg, 0);
     try testing.expectEqualStrings(
         if (keycaps.native_macos)
-            "lua  run task       X \u{b7}      B \u{b7} 3s"
+            "lua  run task    X Stop \u{b7}   B Background \u{b7} 3s"
         else
-            "lua  run task     alt+x \u{b7}    alt+b \u{b7} 3s",
+            "lua  run task  alt+x Stop \u{b7} alt+b Background \u{b7} 3s",
         svg_row,
     );
     const base_buf = drawn_svg.children[0].surface.buffer;
     const stop_col: usize = @intCast(drawn_svg.children[1].origin.col);
     const bg_col: usize = @intCast(drawn_svg.children[2].origin.col);
-    try testing.expect(base_buf[stop_col].image != null);
-    try testing.expect(base_buf[bg_col].image != null);
-    try testing.expect(base_buf[stop_col].image.?.img_id != base_buf[bg_col].image.?.img_id);
     if (keycaps.native_macos) {
-        try testing.expect(base_buf[stop_col + 3].image != null);
-        try testing.expect(base_buf[bg_col + 3].image != null);
+        try testing.expect(base_buf[stop_col].image != null);
+        try testing.expect(base_buf[bg_col].image != null);
     }
 }
 

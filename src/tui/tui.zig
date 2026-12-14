@@ -13212,14 +13212,20 @@ test "tool action icon hover clears when the pointer moves away" {
     var icon_x: ?u16 = null;
     for (0..24) |idx| {
         const y: u16 = @intCast(idx);
-        for (0..80) |col_idx| {
+        for (0..77) |col_idx| {
             const x: u16 = @intCast(col_idx);
-            if (screen.win.readCell(x, y)) |cell| {
-                if (std.mem.eql(u8, cell.char.grapheme, "\u{25a0}")) {
-                    icon_y = y;
-                    icon_x = x;
-                    break;
-                }
+            const c0 = screen.win.readCell(x, y) orelse continue;
+            const c1 = screen.win.readCell(x + 1, y) orelse continue;
+            const c2 = screen.win.readCell(x + 2, y) orelse continue;
+            const c3 = screen.win.readCell(x + 3, y) orelse continue;
+            if (std.mem.eql(u8, c0.char.grapheme, "S") and
+                std.mem.eql(u8, c1.char.grapheme, "t") and
+                std.mem.eql(u8, c2.char.grapheme, "o") and
+                std.mem.eql(u8, c3.char.grapheme, "p"))
+            {
+                icon_y = y;
+                icon_x = x;
+                break;
             }
         }
         if (icon_y != null) break;
