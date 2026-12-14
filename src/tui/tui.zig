@@ -1475,7 +1475,7 @@ pub const Tui = struct {
                         self.cancelPendingKeys();
                         const id = dialog.id;
                         const label = self.askerLabel(dialog.agent);
-                        try self.dialogs.show(dialog, .core);
+                        try self.dialogs.show(try dialog_view.Dialog.take(self.gpa, dialog), .core);
                         try self.dialogs.setLabel(.core, id, label);
                         if (had_pending) try self.showChrome();
                     },
@@ -1869,7 +1869,7 @@ pub const Tui = struct {
         for (shown) |dialog| {
             next_dialog += 1;
             const label = self.askerLabel(dialog.agent);
-            try self.dialogs.show(dialog, .core);
+            try self.dialogs.show(try dialog_view.Dialog.take(self.gpa, dialog), .core);
             try self.dialogs.setLabel(.core, dialog.id, label);
         }
         for (self.workspace.feeds.items) |feed| _ = try self.showHints(feed, .fresh);
@@ -4584,7 +4584,7 @@ pub const Tui = struct {
         return false;
     }
 
-    fn showDialog(self: *Tui, dialog: dialogs_ui.Dialog, source: dialog_view.Source) !void {
+    fn showDialog(self: *Tui, dialog: dialog_view.Dialog, source: dialog_view.Source) !void {
         const copy = try dialog.dupe(self.gpa);
         try self.dialogs.show(copy, source);
     }
@@ -4688,7 +4688,7 @@ pub const Tui = struct {
         }
         std.sort.heap(Entry, entries, {}, lessThan);
 
-        var items: std.ArrayList(dialogs_ui.Option) = .empty;
+        var items: std.ArrayList(dialog_view.Option) = .empty;
         var ids_buf: std.ArrayList([]const u8) = .empty;
         const tab = self.currentTab();
         for (entries) |entry| {
@@ -4787,7 +4787,7 @@ pub const Tui = struct {
         std.sort.heap(Entry, entries, {}, lessThan);
 
         var ids_buf: std.ArrayList([]const u8) = .empty;
-        var items: std.ArrayList(dialogs_ui.Option) = .empty;
+        var items: std.ArrayList(dialog_view.Option) = .empty;
         var finished_shown: usize = 0;
         for (entries) |entry| {
             if (mode == .all_finished and entry.tier != 4) continue;
@@ -4911,7 +4911,7 @@ pub const Tui = struct {
         var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch_state.deinit();
         const arena = scratch_state.allocator();
-        var options: std.ArrayList(dialogs_ui.Option) = .empty;
+        var options: std.ArrayList(dialog_view.Option) = .empty;
         var label: []const u8 = name;
         for (self.pane.feed.transcript.runningTools()) |tool| {
             const action = offeredAction(tool, name) orelse continue;
@@ -5009,7 +5009,7 @@ pub const Tui = struct {
         defer scratch_state.deinit();
         const arena = scratch_state.allocator();
         const Row = struct {
-            option: dialogs_ui.Option,
+            option: dialog_view.Option,
             entry: PaletteEntry,
         };
         const lessThan = struct {
@@ -5103,7 +5103,7 @@ pub const Tui = struct {
 
         std.sort.insertion(Row, rows.items, {}, lessThan);
 
-        const items = try arena.alloc(dialogs_ui.Option, rows.items.len);
+        const items = try arena.alloc(dialog_view.Option, rows.items.len);
         try self.palette_entries.ensureTotalCapacityPrecise(self.gpa, rows.items.len);
         for (rows.items, items) |row, *dst| {
             dst.* = row.option;
@@ -5358,7 +5358,7 @@ pub const Tui = struct {
         var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch_state.deinit();
         const arena = scratch_state.allocator();
-        const items = try arena.alloc(dialogs_ui.Option, levels.len);
+        const items = try arena.alloc(dialog_view.Option, levels.len);
         var selected: u32 = 0;
         for (levels, items, 0..) |level, *item, index| {
             const is_current = current == level;
@@ -5390,7 +5390,7 @@ pub const Tui = struct {
         defer scratch_state.deinit();
         const arena = scratch_state.allocator();
         const title = if (all) "Sessions (all · alt+a: cwd)" else "Sessions (cwd · alt+a: all)";
-        const items = try arena.alloc(dialogs_ui.Option, list.len);
+        const items = try arena.alloc(dialog_view.Option, list.len);
         for (list, items) |entry, *item| {
             const text = if (entry.title.len > 0)
                 entry.title
@@ -5462,7 +5462,7 @@ pub const Tui = struct {
         var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch_state.deinit();
         const arena = scratch_state.allocator();
-        const items = try arena.alloc(dialogs_ui.Option, session.models.len);
+        const items = try arena.alloc(dialog_view.Option, session.models.len);
         const current = self.selectionOf(self.pane.feed).model;
         var selected: u32 = 0;
         for (session.models, items, 0..) |choice, *item, index| {
@@ -7291,7 +7291,7 @@ test "docked core dialogs keep transcript mouse active while modal pickers block
     );
     try testing.expect(!tui.pane.view.follow);
 
-    try tui.dialogs.show(try (dialogs_ui.Dialog{
+    try tui.dialogs.show(try (dialog_view.Dialog{
         .id = 9,
         .questions = &.{.{ .header = "Model", .options = &.{.{ .label = "a" }} }},
     }).dupe(testing.allocator), .model_picker);

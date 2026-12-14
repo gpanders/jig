@@ -1438,7 +1438,6 @@ fn rowContext(ctx: vxfw.DrawContext, width: u16, height: u16) vxfw.DrawContext {
 const Fixture = @import("testing.zig").Fixture;
 const Screen = @import("Screen.zig");
 const content = @import("../../protocol/content.zig");
-const dialogs_ui = @import("../../protocol/dialog.zig");
 
 const fake_footer: row_view.Segment = &.{.{ .text = "fake · /tmp" }};
 
@@ -2673,7 +2672,7 @@ test "dialogs draw on a narrow screen" {
     draw_state.screen.dialogs = &set;
     const block: content.Block = try .init(testing.allocator, &.{.{ .text = "Really go on?" }});
     defer block.deinit(testing.allocator);
-    const shown = [_]dialogs_ui.Dialog{
+    const shown = [_]dialog_view.Dialog{
         .{ .id = 1, .questions = &.{.{ .text = block, .options = &.{ .{ .label = "Yes" }, .{ .label = "No" } } }} },
         .{ .id = 2, .questions = &.{.{ .header = "A long title", .options = &.{.{ .label = "x", .detail = "y" }} }} },
         .{ .id = 3, .questions = &.{.{ .options = &.{.{ .label = "", .input = .{ .placeholder = "type" } }} }} },
@@ -2703,7 +2702,7 @@ test "a docked core dialog sits above the footer, hides the editor, and leaves t
     draw_state.screen.dialogs = &set;
     const block: content.Block = try .init(testing.allocator, &.{.{ .text = "Choose an option:" }});
     defer block.deinit(testing.allocator);
-    try set.show(try (dialogs_ui.Dialog{
+    try set.show(try (dialog_view.Dialog{
         .id = 1,
         .questions = &.{.{
             .header = "Choice",
@@ -2766,7 +2765,7 @@ test "a modal dialog clips an underlying displayed image around its bounds" {
     var set: dialog_view.Dialogs = .init(testing.allocator);
     defer set.deinit();
     draw_state.screen.dialogs = &set;
-    try set.show(try (dialogs_ui.Dialog{
+    try set.show(try (dialog_view.Dialog{
         .id = 2,
         .questions = &.{.{
             .header = "Commands",

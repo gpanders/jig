@@ -16,8 +16,6 @@ pub const Option = struct {
     label: []const u8,
     /// Additional explanation.
     detail: []const u8 = "",
-    /// Optional right-aligned secondary badge or shortcut (e.g. `ctrl+m`).
-    hint: []const u8 = "",
     /// Set when the user types the answer for this option.
     input: ?Input = null,
 };

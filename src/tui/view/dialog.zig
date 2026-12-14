@@ -15,9 +15,66 @@ const view_text = @import("text.zig");
 const styleOf = view_text.styleOf;
 
 const Allocator = std.mem.Allocator;
-const Dialog = dialogs.Dialog;
-const Option = dialogs.Option;
-const Question = dialogs.Question;
+const deep = @import("../../base/owned.zig");
+
+pub const Option = struct {
+    label: []const u8,
+    detail: []const u8 = "",
+    hint: []const u8 = "",
+    input: ?dialogs.Input = null,
+};
+
+const Question = struct {
+    header: []const u8 = "",
+    text: content.Block = .{},
+    options: []const Option = &.{},
+    multiple: bool = false,
+    selected: []const u32 = &.{},
+};
+
+pub const Dialog = struct {
+    id: u32,
+    agent: []const u8 = "",
+    activity: []const u8 = "",
+    questions: []const Question,
+
+    pub fn dupe(self: Dialog, gpa: Allocator) !Dialog {
+        return deep.dupe(gpa, self);
+    }
+
+    fn deinit(self: Dialog, gpa: Allocator) void {
+        deep.deinit(gpa, self);
+    }
+
+    pub fn take(gpa: Allocator, source: dialogs.Dialog) !Dialog {
+        errdefer source.deinit(gpa);
+        const questions = try gpa.alloc(Question, source.questions.len);
+        var made: usize = 0;
+        errdefer {
+            for (questions[0..made]) |q| gpa.free(q.options);
+            gpa.free(questions);
+        }
+        for (source.questions, questions) |q, *dest| {
+            const options = try gpa.alloc(Option, q.options.len);
+            for (q.options, options) |opt, *out| out.* = .{
+                .label = opt.label,
+                .detail = opt.detail,
+                .input = opt.input,
+            };
+            dest.* = .{
+                .header = q.header,
+                .text = q.text,
+                .options = options,
+                .multiple = q.multiple,
+                .selected = q.selected,
+            };
+            made += 1;
+        }
+        for (source.questions) |q| gpa.free(q.options);
+        gpa.free(source.questions);
+        return .{ .id = source.id, .agent = source.agent, .activity = source.activity, .questions = questions };
+    }
+};
 
 /// The most options that a single-row modal list shows at once.
 const list_rows = 12;
@@ -2462,4 +2519,42 @@ fn surfaceRowText(arena: Allocator, surface: vxfw.Surface, row: u16) ![]u8 {
         try out.appendSlice(arena, if (cell.char.grapheme.len > 0) cell.char.grapheme else " ");
     }
     return out.items;
+}
+
+test "Dialog.take transfers ownership and frees cleanly on allocation failure" {
+    const Run = struct {
+        fn call(gpa: Allocator) !void {
+            const source = try deep.dupe(gpa, dialogs.Dialog{
+                .id = 7,
+                .agent = "s/1",
+                .activity = "waiting",
+                .questions = &.{
+                    .{
+                        .header = "First",
+                        .text = .{ .text = "Choose" },
+                        .options = &.{
+                            .{ .label = "Yes", .detail = "go" },
+                            .{ .label = "Custom", .input = .{ .placeholder = "type" } },
+                        },
+                        .selected = &.{0},
+                    },
+                    .{
+                        .header = "Second",
+                        .options = &.{.{ .label = "Only" }},
+                        .multiple = true,
+                    },
+                },
+            });
+            const taken = try Dialog.take(gpa, source);
+            defer taken.deinit(gpa);
+            try testing.expectEqual(@as(u32, 7), taken.id);
+            try testing.expectEqualStrings("s/1", taken.agent);
+            try testing.expectEqualStrings("waiting", taken.activity);
+            try testing.expectEqual(@as(usize, 2), taken.questions.len);
+            try testing.expectEqualStrings("Yes", taken.questions[0].options[0].label);
+            try testing.expectEqualStrings("type", taken.questions[0].options[1].input.?.placeholder);
+            try testing.expect(taken.questions[1].multiple);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Run.call, .{});
 }
