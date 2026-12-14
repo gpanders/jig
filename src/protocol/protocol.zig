@@ -205,20 +205,18 @@ pub const Selection = struct {
 };
 
 /// Decision for a sandboxed command check: allow with profile or deny.
-pub const Checked = struct {
-    /// Whether the command may run.
-    verdict: Verdict,
-    /// The real program.
-    path: []const u8 = "",
-    /// The Seatbelt profile that the command runs under.
-    profile: []const u8 = "",
-    /// Why the command does not run.
-    reason: []const u8 = "",
-    /// `NAME=value`: the variables that the command gets besides the caller's.
-    env: []const []const u8 = &.{},
-
-    /// Permission to execute a command.
-    pub const Verdict = enum { allow, deny };
+pub const Checked = union(enum) {
+    /// Run the program with the supplied profile and environment.
+    allow: struct {
+        /// Path to the program.
+        path: []const u8,
+        /// Seatbelt profile.
+        profile: []const u8 = "",
+        /// Additional environment entries in NAME=value form.
+        env: []const []const u8 = &.{},
+    },
+    /// Reason the command cannot run.
+    deny: []const u8,
 
     pub fn deinit(self: Checked, gpa: std.mem.Allocator) void {
         owned.deinit(gpa, self);

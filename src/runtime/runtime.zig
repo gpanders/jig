@@ -484,10 +484,10 @@ const TestCore = struct {
                 self.io,
                 .fromMilliseconds(1),
                 .awake,
-            ) catch return .{ .verdict = .deny };
+            ) catch return .{ .deny = "" };
             self.abandoned.set(self.io);
         }
-        return .{ .verdict = .allow, .path = "/bin/true", .env = self.env };
+        return .{ .allow = .{ .path = "/bin/true", .env = self.env } };
     }
 };
 
@@ -528,9 +528,8 @@ test "the socket of the core answers a line of up to 1 MiB and closes on a longe
     defer core.deinit();
 
     const large = (try sendRawOn(arena, testing.io, core.socket, try checkLine(arena, 200 * 1024))).?;
-    try testing.expectEqual(
-        .allow,
-        (try wire.readMessage(arena, large, .{ .of = checkOf })).response.outcome.result.sandbox_run.verdict,
+    try testing.expect(
+        (try wire.readMessage(arena, large, .{ .of = checkOf })).response.outcome.result.sandbox_run == .allow,
     );
     try testing.expectEqual(200 * 1024, core.args.load(.acquire));
 
@@ -569,9 +568,8 @@ test "the socket gives a client that is not a shim to the UI with its first line
         (try sendRawOn(arena, testing.io, core.socket, detach ++ "\n{\"id\":2,\"method\":\"stop\"}\n")).?,
     );
     const checked = (try sendRawOn(arena, testing.io, core.socket, try checkLine(arena, 1))).?;
-    try testing.expectEqual(
-        .allow,
-        (try wire.readMessage(arena, checked, .{ .of = checkOf })).response.outcome.result.sandbox_run.verdict,
+    try testing.expect(
+        (try wire.readMessage(arena, checked, .{ .of = checkOf })).response.outcome.result.sandbox_run == .allow,
     );
 }
 
@@ -785,7 +783,7 @@ test "stop ends the checks that wait" {
             self.entered.set(self.io);
             while (true) {
                 Io.sleep(self.io, .fromMilliseconds(1), .awake) catch {
-                    return .{ .verdict = .deny };
+                    return .{ .deny = "" };
                 };
             }
         }

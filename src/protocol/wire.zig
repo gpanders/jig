@@ -376,14 +376,14 @@ test "every message is one line and reads back as the same message" {
         } } } } },
         .{ .response = .{ .id = 2, .outcome = .{ .result = .prompt_send } } },
         .{ .response = .{ .id = 12, .outcome = .{ .result = .{ .sandbox_run = .{
-            .verdict = .allow,
-            .path = "/usr/bin/jj",
-            .profile = "(version 1)",
-            .env = &.{"JJ_EDITOR=vi"},
+            .allow = .{
+                .path = "/usr/bin/jj",
+                .profile = "(version 1)",
+                .env = &.{"JJ_EDITOR=vi"},
+            },
         } } } } },
         .{ .response = .{ .id = 13, .outcome = .{ .result = .{ .sandbox_run = .{
-            .verdict = .deny,
-            .reason = tricky,
+            .deny = tricky,
         } } } } },
         .{ .response = .{ .id = 17, .outcome = .{ .result = .{ .status = .{
             .session = .{
@@ -924,7 +924,10 @@ test "a failed allocation while a message is read leaks nothing" {
         .{
             .response = .{
                 .id = 12,
-                .outcome = .{ .result = .{ .sandbox_run = .{ .verdict = .allow, .path = "/p", .env = &.{"A=b"} } } },
+                .outcome = .{ .result = .{ .sandbox_run = .{ .allow = .{
+                    .path = "/p",
+                    .env = &.{"A=b"},
+                } } } },
             },
         },
         .{ .response = .{ .id = 2, .outcome = .{ .err = .{ .code = .busy, .message = "later" } } } },

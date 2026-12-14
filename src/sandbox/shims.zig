@@ -156,12 +156,12 @@ pub const Policies = struct {
             else => command.decision,
         };
         switch (decision) {
-            .deny => |reason| return .{ .verdict = .deny, .reason = reason },
+            .deny => |reason| return .{ .deny = reason },
             .function => return denied(arena, "the function for {s} answered with a function", .{command.name}),
             .rules => |rules| return self.allowed(arena, command.name, rules, request),
             .ask => |rules| {
                 const checked = try self.allowed(arena, command.name, rules, request);
-                if (checked.verdict == .deny) return checked;
+                if (checked == .deny) return checked;
                 const line = try commandLine(arena, request);
                 const asker = self.asker orelse return denied(arena, "no one can allow {s}", .{line});
 
@@ -215,7 +215,7 @@ pub const Policies = struct {
             try policy.profile(arena),
             denials.tag(&tag_buffer, std.c.getpid(), call),
         );
-        return .{ .verdict = .allow, .path = path, .profile = profile, .env = env.items };
+        return .{ .allow = .{ .path = path, .profile = profile, .env = env.items } };
     }
 
     /// Lists commands whose per-command rules allow an access the base denies.
@@ -255,7 +255,7 @@ fn denied(
     comptime format: []const u8, // ziglint-ignore: Z023
     args: anytype,
 ) Allocator.Error!runtime.Checked {
-    return .{ .verdict = .deny, .reason = try arena.print(format, args) };
+    return .{ .deny = try arena.print(format, args) };
 }
 
 fn commandLine(arena: Allocator, request: runtime.Check) Allocator.Error![]const u8 {
@@ -407,16 +407,16 @@ fn runOrFail(
             return 126;
         },
     };
-    switch (checked.verdict) {
-        .deny => {
-            try err.print("jig: {s}\n", .{checked.reason});
+    switch (checked) {
+        .deny => |reason| {
+            try err.print("jig: {s}\n", .{reason});
             try err.flush();
             return 1;
         },
-        .allow => {
-            try putAll(env, checked.env);
+        .allow => |allowed| {
+            try putAll(env, allowed.env);
             var detail: []const u8 = "";
-            const profile = try arena.dupeSentinel(u8, checked.profile, 0);
+            const profile = try arena.dupeSentinel(u8, allowed.profile, 0);
             sandbox.enter(profile, &detail) catch |failure| {
                 try err.print(
                     "jig: cannot apply the sandbox of {s}: {s}{s}{t}\n",
@@ -425,7 +425,7 @@ fn runOrFail(
                 try err.flush();
                 return 126;
             };
-            return exec(arena, io, checked.path, args, env);
+            return exec(arena, io, allowed.path, args, env);
         },
     }
 }
@@ -578,19 +578,19 @@ test "shim ask entries run only on approval and respect abandonment" {
     const push: runtime.Check = .{ .command = "tool", .args = &.{ "push", "a b", "it's" }, .cwd = "/work" };
     try testing.expectEqualStrings(
         "no one can allow tool push 'a b' 'it'\\''s'",
-        (try policies.answer(arena, push, running)).reason,
+        (try policies.answer(arena, push, running)).deny,
     );
 
     policies.asker = .{ .ctx = &fakes, .ask = Fakes.ask };
     const allowed = try policies.answer(arena, push, running);
-    try testing.expectEqual(.allow, allowed.verdict);
-    try testing.expectStringEndsWith(allowed.path, "/tool");
+    try testing.expect(allowed == .allow);
+    try testing.expectStringEndsWith(allowed.allow.path, "/tool");
     try testing.expectEqualStrings("Run tool push 'a b' 'it'\\''s'?", fakes.questions.items[0]);
 
     fakes.yes = false;
     const refused = try policies.answer(arena, .{ .command = "tool", .cwd = "/elsewhere" }, running);
-    try testing.expectEqual(.deny, refused.verdict);
-    try testing.expectEqualStrings("the user did not allow tool", refused.reason);
+    try testing.expect(refused == .deny);
+    try testing.expectEqualStrings("the user did not allow tool", refused.deny);
     try testing.expectEqualStrings("Run tool in /elsewhere?", fakes.questions.items[1]);
 
     // A run that no one waits for asks no one.
@@ -599,14 +599,14 @@ test "shim ask entries run only on approval and respect abandonment" {
     gone.set(testing.io);
     try testing.expectEqualStrings(
         "tool ended before the user allowed it",
-        (try policies.answer(arena, .{ .command = "tool" }, &gone)).reason,
+        (try policies.answer(arena, .{ .command = "tool" }, &gone)).deny,
     );
     try testing.expectEqual(@as(usize, 2), fakes.questions.items.len);
     var ending: runtime.Abandoned = .{};
     fakes.abandon = &ending;
     try testing.expectEqualStrings(
         "tool ended before the user allowed it",
-        (try policies.answer(arena, .{ .command = "tool" }, &ending)).reason,
+        (try policies.answer(arena, .{ .command = "tool" }, &ending)).deny,
     );
     try testing.expectEqual(@as(usize, 3), fakes.questions.items.len);
 }
@@ -673,20 +673,20 @@ test "an ask prompt ends with its bash call while other entries outlive the call
     var live: runtime.Abandoned = .{};
 
     const call = try calls.start(testing.io, null, "s/2");
-    try testing.expectEqual(.allow, (try policies.answer(arena, .{ .command = "tool", .call = call }, &live)).verdict);
+    try testing.expect((try policies.answer(arena, .{ .command = "tool", .call = call }, &live)) == .allow);
     try testing.expectEqualStrings("s/2", fakes.agent);
     fakes.ends = call;
     try testing.expectEqualStrings(
         "the bash call ended before the user allowed tool",
-        (try policies.answer(arena, .{ .command = "tool", .call = call }, &live)).reason,
+        (try policies.answer(arena, .{ .command = "tool", .call = call }, &live)).deny,
     );
     try testing.expectEqual(2, fakes.asked);
     try testing.expectEqualStrings(
         "the bash call ended before the user allowed tool",
-        (try policies.answer(arena, .{ .command = "tool", .call = call }, &live)).reason,
+        (try policies.answer(arena, .{ .command = "tool", .call = call }, &live)).deny,
     );
     try testing.expectEqual(2, fakes.asked);
-    try testing.expectEqual(.allow, (try policies.answer(arena, .{ .command = "free", .call = call }, &live)).verdict);
+    try testing.expect((try policies.answer(arena, .{ .command = "free", .call = call }, &live)) == .allow);
 }
 
 test "a check takes the rules of its call's place, or of the directory it runs in without one" {
@@ -737,13 +737,13 @@ test "a check takes the rules of its call's place, or of the directory it runs i
 
     const call = try calls.start(testing.io, &other_limits, "s");
     const in_other = try policies.answer(arena, .{ .command = "tool", .call = call, .cwd = elsewhere }, &live);
-    try testing.expect(std.mem.find(u8, in_other.profile, other) != null);
-    try testing.expect(std.mem.find(u8, in_other.profile, elsewhere) == null);
+    try testing.expect(std.mem.find(u8, in_other.allow.profile, other) != null);
+    try testing.expect(std.mem.find(u8, in_other.allow.profile, elsewhere) == null);
     calls.end(testing.io, call);
 
     const unknown = try policies.answer(arena, .{ .command = "tool", .call = call, .cwd = elsewhere }, &live);
-    try testing.expect(std.mem.find(u8, unknown.profile, elsewhere) != null);
-    try testing.expect(std.mem.find(u8, unknown.profile, work) == null);
+    try testing.expect(std.mem.find(u8, unknown.allow.profile, elsewhere) != null);
+    try testing.expect(std.mem.find(u8, unknown.allow.profile, work) == null);
 }
 
 test "shim function entries decide each run dynamically" {
@@ -805,16 +805,16 @@ test "shim function entries decide each run dynamically" {
     var live: runtime.Abandoned = .{};
     try testing.expectEqualStrings(
         "nothing can decide for gate",
-        (try policies.answer(arena, .{ .command = "gate" }, &live)).reason,
+        (try policies.answer(arena, .{ .command = "gate" }, &live)).deny,
     );
     policies.swapRules(&with_judge);
     try testing.expectEqualStrings(
         "only push",
-        (try policies.answer(arena, .{ .command = "gate", .args = &.{"pull"} }, &live)).reason,
+        (try policies.answer(arena, .{ .command = "gate", .args = &.{"pull"} }, &live)).deny,
     );
     try testing.expectEqualStrings(
         "the user did not allow gate push",
-        (try policies.answer(arena, .{ .command = "gate", .args = &.{"push"}, .cwd = "/work" }, &live)).reason,
+        (try policies.answer(arena, .{ .command = "gate", .args = &.{"push"}, .cwd = "/work" }, &live)).deny,
     );
     try testing.expectEqual(@as(u32, 0), policies.inFlight());
 }
