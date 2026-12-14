@@ -413,6 +413,7 @@ test "every message is one line and reads back as the same message" {
         .{ .tool_call = .{
             .id = "call-1",
             .name = "bash",
+            .icon = "terminal",
             .summary = block,
             .body = &.{.{ .bundle = block_bundle }},
         } },

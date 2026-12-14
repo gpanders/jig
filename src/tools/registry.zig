@@ -508,9 +508,16 @@ pub const Registry = struct {
         args_json: []const u8,
     ) Allocator.Error!?tools.RenderedCall {
         if (self.find(name)) |tool| {
-            if (tool.render_call) |show| return show(tool, ctx, arena, args_json);
-            if (ctx.partial) return .{ .summary = &.{} };
-            if (try renderMediaTypeArgs(arena, tool.parameters_json, args_json)) |rendered| return rendered;
+            var rendered = if (tool.render_call) |show|
+                try show(tool, ctx, arena, args_json) orelse return null
+            else if (ctx.partial)
+                tools.RenderedCall{ .summary = &.{} }
+            else if (try renderMediaTypeArgs(arena, tool.parameters_json, args_json)) |r|
+                r
+            else
+                tools.RenderedCall{ .summary = try tools.content.text(arena, args_json) };
+            if (rendered.icon == null) rendered.icon = tool.icon;
+            return rendered;
         }
         if (ctx.partial) return .{ .summary = &.{} };
         return .{ .summary = try tools.content.text(arena, args_json) };

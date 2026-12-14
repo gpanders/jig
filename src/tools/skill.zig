@@ -11,6 +11,7 @@ pub const max_skill_bytes = 256 * 1024;
 
 pub const definition = .{
     .name = "skill",
+    .icon = "book",
     .description = "Load a skill by name. Returns the skill's base directory and full SKILL.md instructions.",
     .prompt = &.{
         "Load a skill when the task matches its description in the skills section.",

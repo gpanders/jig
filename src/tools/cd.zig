@@ -6,6 +6,7 @@ const schema = @import("schema.zig");
 
 pub const definition = .{
     .name = "cd",
+    .icon = "folder",
     .description = "Change the working directory for relative paths, commands and context files from the next call.",
     .prompt = &.{
         "Use cd when several calls need the same directory.",

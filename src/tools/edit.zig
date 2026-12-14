@@ -4,6 +4,7 @@ const schema = @import("schema.zig");
 
 pub const definition = .{
     .name = "edit",
+    .icon = "pencil",
     .description = "Apply non-overlapping replacements to the original file. If any edit fails, nothing is written.",
     .prompt = &.{
         "Group all edits to one file in one call.",

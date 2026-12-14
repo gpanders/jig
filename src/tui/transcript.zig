@@ -25,6 +25,8 @@ pub const ToolResult = struct {
     parent: ?[]const u8 = null,
     /// The name of the tool.
     name: []const u8,
+    /// Opaque UI icon name for this tool call, or null when unset.
+    icon: ?[]const u8 = null,
     state: State = .running,
     /// True while the model is still streaming the call's arguments.
     streaming: bool = false,
@@ -480,6 +482,7 @@ pub const Transcript = struct {
                     .id = call.id,
                     .parent = call.parent,
                     .name = call.name,
+                    .icon = call.icon,
                     .streaming = call.streaming,
                     .call = call.summary,
                     .open = self.tools == .expanded,
@@ -805,6 +808,8 @@ pub const Transcript = struct {
         if (call.parent) |parent| self.gpa.free(parent);
         self.gpa.free(tool.name);
         tool.name = call.name;
+        if (tool.icon) |icon| self.gpa.free(icon);
+        tool.icon = call.icon;
         tool.call.deinit(self.gpa);
         tool.call = call.summary;
         tool.call_expanded.deinit(self.gpa);
@@ -1491,6 +1496,7 @@ pub const Transcript = struct {
                     gpa.free(tool.id);
                     if (tool.parent) |parent| gpa.free(parent);
                     gpa.free(tool.name);
+                    if (tool.icon) |icon| gpa.free(icon);
                     freeActions(gpa, tool.actions);
                     tool.call.deinit(gpa);
                     tool.call_expanded.deinit(gpa);

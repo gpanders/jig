@@ -216,6 +216,7 @@ fn emitRecord(
                 sink.send(.{ .tool_call = try wire.own(@FieldType(protocol.Message, "tool_call"), gpa, .{
                     .id = call.id,
                     .name = shown.name orelse call.name,
+                    .icon = shown.icon,
                     .summary = shown.summary,
                     .body = shown.body,
                 }) });
@@ -278,6 +279,7 @@ fn emitRecord(
                     .id = nested.call_id,
                     .parent = nested.parent_call_id,
                     .name = view.name orelse nested.name,
+                    .icon = view.icon,
                     .summary = view.summary,
                     .body = view.body,
                 }) });

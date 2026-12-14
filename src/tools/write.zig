@@ -6,6 +6,7 @@ const schema = @import("schema.zig");
 
 pub const definition = .{
     .name = "write",
+    .icon = "file-plus",
     .description =
     \\Write a file. Parent directories are created and an existing file is
     \\overwritten. Fails for a file that is not a writable regular file with

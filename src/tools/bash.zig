@@ -12,6 +12,7 @@ const helpers = @import("../testing.zig");
 
 pub const definition = .{
     .name = "bash",
+    .icon = "terminal",
     .description = "Run a bash command with empty stdin. Returns the last 2000 lines or 50 KB of merged stdout " ++
         "and stderr, the exit code and elapsed time. A nonzero exit code is a normal result. An interrupt kills " ++
         "the process group. The environment includes JIG_SESSION_ID, JIG_MODEL and JIG_THINKING.",

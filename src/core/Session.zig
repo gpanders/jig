@@ -1933,6 +1933,8 @@ pub fn buildNestedCall(
     errdefer gpa.free(parent);
     const display = try gpa.dupe(u8, rendered.name orelse name);
     errdefer gpa.free(display);
+    const icon = if (rendered.icon) |value| try gpa.dupe(u8, value) else null;
+    errdefer if (icon) |value| gpa.free(value);
     const summary: Block = try .init(gpa, rendered.summary);
     errdefer summary.deinit(gpa);
     const body = try tools.content.dupeBody(gpa, rendered.body);
@@ -1940,6 +1942,7 @@ pub fn buildNestedCall(
         .id = id,
         .parent = parent,
         .name = display,
+        .icon = icon,
         .summary = summary,
         .body = body,
     } };
@@ -2727,6 +2730,7 @@ fn showResult(
             else
                 .{ .view = .{
                     .name = nested.display_name,
+                    .icon = nested.icon,
                     .summary = call_summary,
                     .body = nested.call_body,
                 } };
@@ -2961,7 +2965,7 @@ pub const Stream = struct {
             .view => |view| {
                 const hash = streamingSummaryHash(view.name orelse entry.name, view.summary);
                 if (!entry.shown or hash != entry.last_summary_hash) {
-                    self.sendStreamingCall(entry.id, view.name orelse entry.name, view.summary) catch return;
+                    self.sendStreamingCall(entry.id, view.name orelse entry.name, view.icon, view.summary) catch return;
                     entry.shown = true;
                     entry.last_summary_hash = hash;
                 }
@@ -2972,17 +2976,26 @@ pub const Stream = struct {
         self.sendStreamingProgress(entry.id, entry.bytes);
     }
 
-    fn sendStreamingCall(self: *Stream, raw_id: []const u8, name: []const u8, summary: Block) !void {
+    fn sendStreamingCall(
+        self: *Stream,
+        raw_id: []const u8,
+        name: []const u8,
+        raw_icon: ?[]const u8,
+        summary: Block,
+    ) !void {
         const gpa = self.session.core.gpa;
         const wire_id = try self.session.wireId(raw_id);
         errdefer gpa.free(wire_id);
         const call_name = try gpa.dupe(u8, name);
         errdefer gpa.free(call_name);
+        const call_icon = if (raw_icon) |value| try gpa.dupe(u8, value) else null;
+        errdefer if (call_icon) |value| gpa.free(value);
         const call_summary = try summary.dupe(gpa);
         errdefer call_summary.deinit(gpa);
         self.session.send(.{ .tool_call = .{
             .id = wire_id,
             .name = call_name,
+            .icon = call_icon,
             .summary = call_summary,
             .body = &.{},
             .streaming = true,
@@ -3063,12 +3076,15 @@ pub const Stream = struct {
         errdefer gpa.free(id);
         const name = try gpa.dupe(u8, shown.name orelse call.name);
         errdefer gpa.free(name);
+        const icon = if (shown.icon) |value| try gpa.dupe(u8, value) else null;
+        errdefer if (icon) |value| gpa.free(value);
         const summary = try shown.summary.dupe(gpa);
         errdefer summary.deinit(gpa);
         const body = try tools.content.dupeBody(gpa, shown.body);
         self.session.send(.{ .tool_call = .{
             .id = id,
             .name = name,
+            .icon = icon,
             .summary = summary,
             .body = body,
         } });
@@ -3095,6 +3111,7 @@ pub const Stream = struct {
         const renamed = if (rendered.name) |shown| !std.mem.eql(u8, shown, name) else false;
         return .{ .view = .{
             .name = if (renamed) rendered.name else null,
+            .icon = rendered.icon,
             .summary = try .init(arena, rendered.summary),
             .body = rendered.body,
         } };

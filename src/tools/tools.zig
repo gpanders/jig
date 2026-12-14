@@ -505,6 +505,7 @@ pub const NestedCall = struct {
     parent_call_id: []const u8,
     name: []const u8,
     display_name: ?[]const u8 = null,
+    icon: ?[]const u8 = null,
     call_summary: content.Content = &.{},
     call_body: content.Body = &.{},
     hidden: bool = false,
@@ -571,6 +572,8 @@ pub fn continueWith(arena: Allocator, state: anytype) Result {
 pub const RenderedCall = struct {
     /// Display title overriding the tool name. Null uses the tool name.
     name: ?[]const u8 = null,
+    /// Opaque UI icon name for this tool call, or null when unset.
+    icon: ?[]const u8 = null,
     summary: content.Content,
     body: content.Body = &.{},
 };
@@ -699,6 +702,8 @@ pub const Tool = struct {
     /// Optional summary of the tool's namespace (the prefix before `__`).
     namespace_description: ?[]const u8 = null,
     collapse: bool = false,
+    /// Opaque UI icon name for calls of this tool, or null when unset.
+    icon: ?[]const u8 = null,
     /// The tool that this one took the place of. A registry sets it.
     previous: ?*const Tool = null,
     /// Runs the next step of a call from the JSON state that the step before
@@ -929,6 +934,10 @@ fn Builtin(comptime module: type) type {
                 .both,
             .namespace_description = if (@hasField(@TypeOf(module.definition), "namespace_description"))
                 module.definition.namespace_description
+            else
+                null,
+            .icon = if (@hasField(@TypeOf(module.definition), "icon"))
+                module.definition.icon
             else
                 null,
             .execute = run,

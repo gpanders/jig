@@ -69,6 +69,7 @@ const lua_background = "{\"type\":\"boolean\",\"default\":true,\"visibility\":\"
 /// The `agent__spawn` tool, which starts child agents through `ctx.runtime`.
 pub const spawn_tool: tools.Tool = .{
     .name = tool_name,
+    .icon = "bot",
     .description = description,
     .namespace_description = namespace_description,
     .parameters_json = schema.withPropertyJson(schema.schemaJson(Args), "background", lua_background),
@@ -85,6 +86,7 @@ pub const spawn_tool: tools.Tool = .{
 /// The `agent__message` tool, which sends messages between agents through `ctx.runtime`.
 pub const message_tool: tools.Tool = .{
     .name = message_tool_name,
+    .icon = "bot",
     .description = message_description,
     .namespace_description = namespace_description,
     .parameters_json = schema.withPropertyJson(schema.schemaJson(MessageSchema), "background", lua_background),
@@ -99,6 +101,7 @@ pub const message_tool: tools.Tool = .{
 /// The `agent__interrupt` tool, which ends the run of an agent through `ctx.runtime`.
 pub const interrupt_tool: tools.Tool = .{
     .name = interrupt_tool_name,
+    .icon = "bot",
     .description = interrupt_description,
     .namespace_description = namespace_description,
     .parameters_json = schema.schemaJson(InterruptArgs),

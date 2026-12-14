@@ -9,6 +9,7 @@ const capped_note = std.fmt.comptimePrint("output capped at {d} KB", .{tools.max
 
 pub const definition = .{
     .name = "read",
+    .icon = "file",
     .description = std.fmt.comptimePrint(
         \\Read a text file or an image. Returns one line per source line formatted
         \\LINE│ text, where LINE is the 1-based line number. Output is capped at {d} KB. A

@@ -95,6 +95,7 @@ fn timeoutMs(seconds: f64) ?i64 {
 
 pub const definition = .{
     .name = "lua",
+    .icon = "code",
     .description = "Run a Lua script in a fresh sandboxed VM. Print what you want returned.",
     .prompt = &.{
         "Combine tool calls in Lua. Run independent calls with jig.parallel. Return only the results you need.",
@@ -2446,6 +2447,7 @@ fn executeNestedCall(
             .parent_call_id = ctx.call.call_id,
             .name = name,
             .display_name = display_name,
+            .icon = if (hidden) null else if (rendered) |shown| shown.icon else null,
             .call_summary = if (hidden) &.{} else if (rendered) |shown| shown.summary else &.{},
             .call_body = if (hidden) &.{} else if (rendered) |shown| shown.body else &.{},
             .hidden = hidden,

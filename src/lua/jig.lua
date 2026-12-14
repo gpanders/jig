@@ -162,9 +162,10 @@ jig = {}
 ---@field tools table<string, jig.PromptTool|table<string, jig.PromptTool>> Tools offered on this turn, keyed by name.
 
 ---@class jig.Tool
----@field extends? string Existing registered tool to extend. Omitted fields inherit from that tool (including `name`, `description`, `prompt`, `parameters`, `result`, `actions`, `read_only`, `visibility`, `background`, `execute`, `rendercall`, `renderresult`, and `renderprogress`). `continue` is inherited only when `execute` is.
+---@field extends? string Existing registered tool to extend. Omitted fields inherit from that tool (including `name`, `description`, `icon`, `prompt`, `parameters`, `result`, `actions`, `read_only`, `visibility`, `background`, `execute`, `rendercall`, `renderresult`, and `renderprogress`). `continue` is inherited only when `execute` is.
 ---@field name? string Tool name. Required unless `extends` is set (defaults to the extended tool's name). Reusing an existing name replaces that tool.
 ---@field description? string Tool description sent to the model.
+---@field icon? string|false Opaque UI icon name for calls of this tool. Pass `false` to clear an inherited icon.
 ---@field prompt? string[]|fun(ctx: jig.PromptContext): string[]? Markdown guideline lines added as bullets to the system prompt while registered, or a function that builds them from the tools offered on each turn.
 ---@field parameters? table JSON Schema object for tool arguments. Each object schema's `properties` keys serialize in `required` order first, then remaining keys alphabetically. A property can set `visibility` to `"both"` (default) or `"lua"`. A `"lua"` property is left out of the schema sent to the model. A `background` property must be a boolean. Its `default` applies to calls that leave it out.
 ---@field result? table JSON Schema for `execute`'s result, emitted in the tool's Lua stubs.
@@ -556,6 +557,7 @@ jig.compaction = { auto = true, reserve = 16384, keep_recent = 20000 }
 ---@field collapse? boolean Summarize the namespace in the Lua tool description. Defaults to true.
 ---@field visibility? "both"|"direct"|"lua"|"deferred" Where this server's tools are offered. Defaults to `"lua"`.
 ---@field description? string Short summary of what this server provides. Overrides the server's `initialize` `instructions`.
+---@field icon? string Opaque UI icon name inherited by every tool registered from this server.
 
 ---MCP servers by name. Jig connects in the background on startup. The first
 ---prompt waits up to 30 seconds for pending connections. Servers waiting on
@@ -816,6 +818,7 @@ jig.platform.arch = ""
 ---@class jig.ToolInfo
 ---@field name string
 ---@field description string
+---@field icon? string Opaque UI icon name for calls of this tool, or nil when unset.
 ---@field prompt string[]|fun(ctx: jig.PromptContext): string[]?
 ---@field parameters table The JSON schema of the arguments.
 ---@field result? table JSON Schema for the result returned to Lua callers.

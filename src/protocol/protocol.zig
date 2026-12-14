@@ -894,6 +894,8 @@ pub const Message = union(enum) {
         /// `toolName` returns it. Tool action names and job tools follow
         /// the same rule.
         name: []const u8,
+        /// Opaque UI icon name for this tool call, or null when unset.
+        icon: ?[]const u8 = null,
         /// One short line after the name of the tool.
         summary: Block,
         /// Expanded call view as MIME-bundled parts. If empty, the open call displays `summary`.

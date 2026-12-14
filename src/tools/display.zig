@@ -9,6 +9,7 @@ const max_surface_id_bytes = 128;
 
 pub const definition = .{
     .name = "display",
+    .icon = "eye",
     .description = std.fmt.comptimePrint(
         \\Show a file or inline content to the user in the transcript or on a named surface.
         \\The content does not enter model history. The maximum payload is {d} MB.

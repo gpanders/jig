@@ -263,6 +263,8 @@ pub const Assistant = struct {
     pub const View = struct {
         /// Display title overriding the tool name. Null uses the tool name.
         name: ?[]const u8 = null,
+        /// Opaque UI icon name for this tool call, or null when unset.
+        icon: ?[]const u8 = null,
         summary: content.Block,
         body: content.Body = &.{},
     };
@@ -5684,6 +5686,7 @@ test "journal snapshot captures written records including UI display metadata" {
     }, &.{
         .{ .view = .{
             .name = "Read",
+            .icon = "file",
             .summary = .{ .text = "a file" },
             .body = try content.plainBody(arena, "all of it"),
         } },
@@ -5702,6 +5705,7 @@ test "journal snapshot captures written records including UI display metadata" {
     const calls = file.path[2].assistant.calls;
     try testing.expectEqualStrings("read", calls[0].name);
     try testing.expectEqualStrings("Read", calls[0].shown.?.view.name.?);
+    try testing.expectEqualStrings("file", calls[0].shown.?.view.icon.?);
     try testing.expectEqualStrings("a file", calls[0].shown.?.view.summary.text);
     try testing.expectEqualStrings("all of it", calls[0].shown.?.view.body[0].bundle.plain().?);
     try testing.expectEqual(.nothing, calls[1].shown.?);

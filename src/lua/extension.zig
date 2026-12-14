@@ -1501,6 +1501,7 @@ pub const Host = struct {
             visibility: ?[]const u8 = null,
             collapse: bool = true,
             description: ?[]const u8 = null,
+            icon: ?[]const u8 = null,
         };
 
         var servers: std.ArrayList(mcp.Server) = .empty;
@@ -1541,6 +1542,7 @@ pub const Host = struct {
                     .visibility = visibility,
                     .collapse = fields.collapse,
                     .description = fields.description,
+                    .icon = fields.icon,
                 }) catch outOfMemory(state);
             } else if (fields.url) |url| {
                 if (fields.env != null or fields.cwd != null or fields.sandbox != null) {
@@ -1562,6 +1564,7 @@ pub const Host = struct {
                     .visibility = visibility,
                     .collapse = fields.collapse,
                     .description = fields.description,
+                    .icon = fields.icon,
                 }) catch outOfMemory(state);
             } else {
                 lua.raise(state, "{s} needs a url or command", .{who});
@@ -2768,6 +2771,16 @@ fn readTool(state: State, ns: ?*const Namespace) tools.Tool {
         }
         break :offered list;
     };
+    const icon: ?[]const u8 = icon: {
+        const kind = c.lua_getfield(state, 1, "icon");
+        defer c.lua_settop(state, -2);
+        if (kind == c.LUA_TNIL) break :icon if (base) |b| b.icon else null;
+        if (kind == c.LUA_TBOOLEAN and c.lua_toboolean(state, -1) == 0) break :icon null;
+        if (kind != c.LUA_TSTRING) lua.raise(state, who ++ ": icon must be a string or false", .{});
+        const raw = lua.string(state, -1) orelse lua.raise(state, who ++ ": icon must be a string or false", .{});
+        const text = utf8Text(state, arena, raw);
+        break :icon if (text.len > 0) text else null;
+    };
     const annotations: tools.Annotations = annotations: {
         const kind = c.lua_getfield(state, 1, "read_only");
         c.lua_settop(state, -2);
@@ -2823,6 +2836,7 @@ fn readTool(state: State, ns: ?*const Namespace) tools.Tool {
             group.description
         else if (inherited) |b| b.namespace_description else null,
         .collapse = if (ns) |group| group.collapse else if (inherited) |b| b.collapse else false,
+        .icon = icon,
         .ctx = kept,
         .execute = runTool,
         .@"continue" = if (kept.@"continue" != null or
@@ -4375,6 +4389,7 @@ fn describeTool(state_or_null: ?State) callconv(.c) c_int {
     lua.push(state, .{
         .name = protocol.dottedToolName(host.jobArena(), described.name) catch outOfMemory(state),
         .description = described.description,
+        .icon = described.icon,
         .prompt = described.prompt,
         .actions = described.actions,
         .read_only = described.isReadOnly(),
@@ -10081,11 +10096,12 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
         try t.loadClean(
             \\assert(next(jig.mcp) == nil)
             \\jig.mcp.work = { url = "http://localhost:8800/mcp", headers = { authorization = "Bearer ${WORK_TOKEN}" },
-            \\  tools = { "search" }, visibility = "both", collapse = false, description = "Work tools" }
+            \\  tools = { "search" }, visibility = "both", collapse = false,
+            \\  description = "Work tools", icon = "cloud" }
             \\jig.mcp.docs = { url = "https://example.com/mcp", oauth = { client_id = "cid", client_secret = "${SEC}",
             \\  scopes = { "read", "write" } } }
             \\jig.mcp.gh = { command = { "github-mcp-server", "stdio" }, env = { GITHUB_TOKEN = "${GH}" },
-            \\  sandbox = false, description = "GitHub tools" }
+            \\  sandbox = false, description = "GitHub tools", icon = "git" }
         );
         const read = try t.host.readSettings(arena, .{});
         try testing.expectEqual(3, read.mcp.len);
@@ -10104,6 +10120,7 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
         try testing.expectEqualStrings("GITHUB_TOKEN", read.mcp[1].transport.stdio.env[0].name);
         try testing.expectEqual(mcp.SandboxMode.disabled, read.mcp[1].transport.stdio.sandbox);
         try testing.expectEqualStrings("GitHub tools", read.mcp[1].description.?);
+        try testing.expectEqualStrings("git", read.mcp[1].icon.?);
         try testing.expectEqual(tools.Visibility.lua, read.mcp[1].visibility);
         try testing.expectEqualStrings("work", read.mcp[2].name);
         try testing.expectEqualStrings("http://localhost:8800/mcp", read.mcp[2].transport.http.url);
@@ -10111,6 +10128,7 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
         try testing.expectEqualStrings("Bearer ${WORK_TOKEN}", read.mcp[2].transport.http.headers[0].value);
         try testing.expectEqualStrings("search", read.mcp[2].tools.?[0]);
         try testing.expectEqualStrings("Work tools", read.mcp[2].description.?);
+        try testing.expectEqualStrings("cloud", read.mcp[2].icon.?);
         try testing.expectEqual(tools.Visibility.both, read.mcp[2].visibility);
 
         for ([_][2][]const u8{
@@ -11166,6 +11184,53 @@ test "Lua tool prompt function builds guidelines from ctx.tools and falls back o
         try testing.expectEqual(@as(usize, 1), fallback.len);
         try testing.expectEqualStrings("fallback", fallback[0]);
         try testing.expect(t.host.notices.items.len > 0);
+    }
+}
+
+test "jig.tool sets, inherits, and clears opaque icon names" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const arena = t.dir.arena();
+
+        try t.loadClean(
+            \\jig.tool {
+            \\  name = "base_icon",
+            \\  icon = "rocket",
+            \\  execute = function() return "ok" end,
+            \\}
+            \\jig.tool {
+            \\  name = "inherited_icon",
+            \\  extends = "base_icon",
+            \\}
+            \\jig.tool {
+            \\  name = "overridden_icon",
+            \\  extends = "base_icon",
+            \\  icon = "spark",
+            \\}
+            \\jig.tool {
+            \\  name = "cleared_icon",
+            \\  extends = "base_icon",
+            \\  icon = false,
+            \\}
+            \\assert(jig.tools.base_icon.icon == "rocket")
+            \\assert(jig.tools.inherited_icon.icon == "rocket")
+            \\assert(jig.tools.overridden_icon.icon == "spark")
+            \\assert(jig.tools.cleared_icon.icon == nil)
+        );
+        const made = t.builder.registry();
+        const base = (try made.renderCall(arena, .{ .cwd = "/tmp" }, "base_icon", "{}")).?;
+        const inherited = (try made.renderCall(arena, .{ .cwd = "/tmp" }, "inherited_icon", "{}")).?;
+        const overridden = (try made.renderCall(arena, .{ .cwd = "/tmp" }, "overridden_icon", "{}")).?;
+        const cleared = (try made.renderCall(arena, .{ .cwd = "/tmp" }, "cleared_icon", "{}")).?;
+        try testing.expectEqualStrings("rocket", base.icon.?);
+        try testing.expectEqualStrings("rocket", inherited.icon.?);
+        try testing.expectEqualStrings("spark", overridden.icon.?);
+        try testing.expectEqual(@as(?[]const u8, null), cleared.icon);
     }
 }
 

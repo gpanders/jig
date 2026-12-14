@@ -78,6 +78,8 @@ pub const Server = struct {
     collapse: bool = true,
     /// Short summary of what this server provides. Overrides `initialize` `instructions`.
     description: ?[]const u8 = null,
+    /// Opaque UI icon name inherited by every tool registered from this server.
+    icon: ?[]const u8 = null,
 };
 
 /// The servers of a core and their tools. Must outlive every user of its tools.
@@ -723,6 +725,7 @@ const Connection = struct {
     visibility: tools.Visibility = .lua,
     collapse: bool = true,
     description: ?[]const u8 = null,
+    icon: ?[]const u8 = null,
     /// Why the config cannot be used, before it connects.
     problem: ?[]const u8 = null,
     client: http_client.Client,
@@ -766,6 +769,10 @@ const Connection = struct {
         if (server.description) |desc| {
             const trimmed = std.mem.trim(u8, desc, " \t\r\n");
             if (trimmed.len > 0) self.description = try arena.dupe(u8, trimmed);
+        }
+        if (server.icon) |icon| {
+            const trimmed = std.mem.trim(u8, icon, " \t\r\n");
+            if (trimmed.len > 0) self.icon = try arena.dupe(u8, trimmed);
         }
         if (server.tools) |names| self.keep = try owned.dupe(arena, names);
         switch (server.transport) {
@@ -1210,6 +1217,7 @@ const Connection = struct {
                 .background = !tools.schema.declaresBackgroundValue(schema),
                 .namespace_description = self.description,
                 .collapse = self.collapse,
+                .icon = self.icon,
                 .execute = call,
             },
             .remote = .{ .connection = self, .name = try arena.dupe(u8, name.string) },
@@ -2540,6 +2548,7 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
             .visibility = .both,
             .collapse = false,
             .description = "Configured summary.",
+            .icon = "cloud",
         }},
         &env,
         .{},
@@ -2553,6 +2562,7 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
         try testing.expectEqual(tools.Visibility.both, tool.visibility);
         try testing.expect(!tool.collapse);
         try testing.expectEqualStrings("Configured summary.", tool.namespace_description.?);
+        try testing.expectEqualStrings("cloud", tool.icon.?);
     }
 }
 
