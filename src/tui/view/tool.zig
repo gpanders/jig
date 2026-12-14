@@ -802,6 +802,7 @@ const Header = struct {
             offset: usize,
             width: usize,
             action_index: usize,
+            icon: ?tui_icons.Placement = null,
         };
         var action_hits: std.ArrayList(ActionHit) = .empty;
         if (tool.showsRunning()) {
@@ -846,7 +847,29 @@ const Header = struct {
                     },
                     .background, .other => theme.focus,
                 } else theme.role(.hint);
-                const chip_text: []const u8 = switch (kind) {
+                const action_icon_name: ?[]const u8 = switch (kind) {
+                    .stop => "stop",
+                    .background => "background",
+                    .other => null,
+                };
+                const action_icon: ?tui_icons.Placement = if (self.icons) |cache|
+                    if (action_icon_name) |icon_name|
+                        try cache.resolve(
+                            icon_name,
+                            tui_icons.styleForeground(style, self.palette),
+                            self.palette,
+                            ctx.cell_size,
+                        )
+                    else
+                        null
+                else
+                    null;
+                const chip_text: []const u8 = if (action_icon != null)
+                    if (hint.key.len > 0)
+                        try arena.print("   {s}", .{hint.key})
+                    else
+                        "  "
+                else switch (kind) {
                     .stop => if (hint.key.len > 0)
                         try arena.print("\u{25a0} {s}", .{hint.key})
                     else
@@ -865,6 +888,7 @@ const Header = struct {
                     .offset = offset,
                     .width = ctx.stringWidth(chip_text),
                     .action_index = action_index,
+                    .icon = action_icon,
                 });
             }
             if (tool.started_ms) |started_ms| {
@@ -1027,6 +1051,18 @@ const Header = struct {
                     .img_id = placed.id,
                     .options = .{ .size = .{ .rows = placed.rows, .cols = placed.cols } },
                 };
+            }
+        }
+        if (drew_summary) {
+            for (action_hits.items) |hit| {
+                const placed = hit.icon orelse continue;
+                const start_col = summary_col + hit.offset;
+                if (start_col + placed.cols <= row.buffer.len) {
+                    row.buffer[start_col].image = .{
+                        .img_id = placed.id,
+                        .options = .{ .size = .{ .rows = placed.rows, .cols = placed.cols } },
+                    };
+                }
             }
         }
         const toggle_place = if (self.icon) |found| found.place else null;
@@ -1339,6 +1375,28 @@ test "a running call renders stop and background icons and records action clicks
     const clicked = transcript.takeToolActionClick() orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("c1", clicked.call_id);
     try testing.expectEqualStrings("tool.background", clicked.action);
+
+    var icons: tui_icons.Icons = .init(testing.allocator);
+    defer icons.deinit();
+    const drawn_svg = try (try widget(
+        arena,
+        transcript.items.items[0].tool,
+        &themes.default,
+        13_000,
+        .{ .place = .{ .transcript = &transcript, .index = 0 }, .icons = &icons },
+    )).draw(context(arena).withConstraints(.{ .width = 60, .height = 1 }, .{ .width = 60, .height = 1 }));
+
+    const svg_row = try rowText(arena, drawn_svg, 0);
+    try testing.expectEqualStrings(
+        "lua  run task     alt+x \u{b7}    alt+b \u{b7} 3s",
+        svg_row,
+    );
+    const base_buf = drawn_svg.children[0].surface.buffer;
+    const stop_col: usize = @intCast(drawn_svg.children[1].origin.col);
+    const bg_col: usize = @intCast(drawn_svg.children[2].origin.col);
+    try testing.expect(base_buf[stop_col].image != null);
+    try testing.expect(base_buf[bg_col].image != null);
+    try testing.expect(base_buf[stop_col].image.?.img_id != base_buf[bg_col].image.?.img_id);
 }
 
 test "a call too long for its row ends in an ellipsis and keeps the summary" {

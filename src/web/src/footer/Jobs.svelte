@@ -1,7 +1,10 @@
 <script lang="ts">
   import Block from "../Block.svelte";
+  import Icon from "../Icon.svelte";
   import { usePane } from "../context.ts";
+  import { resolveIcon } from "../icons.ts";
   import { rootId } from "../ids.ts";
+  import { app } from "../state.svelte.ts";
   import type { Job } from "$protocol";
   import { formatElapsed, ticker } from "../time.svelte.ts";
 
@@ -47,11 +50,11 @@
           aria-label="Open"
           onclick={() => pane.feed.transcript.showTool(job.call_id, pane.element ?? document)}
         >
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M14 4h6v6" />
-            <path d="M10 14 20 4" />
-            <path d="M19 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5" />
-          </svg>
+          {#if resolveIcon("open", app.options.icons)}
+            <Icon name="open" />
+          {:else}
+            ↗
+          {/if}
         </button>
       {/if}
       <button
@@ -61,9 +64,11 @@
         aria-label="Stop"
         onclick={() => connection.request("job_stop", job.id)}
       >
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          <rect x="5" y="5" width="14" height="14" rx="2.5" fill="currentColor" />
-        </svg>
+        {#if resolveIcon("stop", app.options.icons)}
+          <Icon name="stop" />
+        {:else}
+          ■
+        {/if}
       </button>
     </span>
   </div>
@@ -106,6 +111,6 @@
   .elapsed { color: var(--muted); font-variant-numeric: tabular-nums; }
   .job-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
   .row-action { padding: 3px; }
-  .row-action svg { width: 14px; height: 14px; }
+  .row-action :global(svg) { width: 14px; height: 14px; }
   .row-action.stop:hover { color: var(--error); }
 </style>

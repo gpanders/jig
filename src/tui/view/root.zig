@@ -18,6 +18,7 @@ const view_tool = @import("tool.zig");
 const selections = @import("selection.zig");
 const gutters = @import("gutter.zig");
 const themes = @import("theme.zig");
+const tui_icons = @import("../icons.zig");
 const tui_options = @import("../options.zig");
 const Look = tui_options.Look;
 
@@ -923,6 +924,16 @@ pub const View = struct {
                 break :blk err_style;
             },
         } else self.theme.role(.hint);
+        const icon_name: []const u8 = switch (action) {
+            .open => "open",
+            .stop => "stop",
+        };
+        if (self.builder.icons) |cache| {
+            const color = tui_icons.styleForeground(style, self.builder.palette);
+            if (try cache.resolve(icon_name, color, self.builder.palette, ctx.cell_size)) |placed| {
+                return tui_icons.iconSurface(ctx.arena, btn.widget(), placed, style);
+            }
+        }
         const glyph: []const u8 = switch (action) {
             .open => "\u{2197}",
             .stop => "\u{25a0}",
@@ -3020,4 +3031,39 @@ test "custom theme applies canvas bg/fg and colors chrome, transcript, selection
     try testing.expectEqual(err_fg, draw_state.fixture.style(2, 2).fg);
     try testing.expectEqual(border, draw_state.fixture.style(0, 8).fg);
     try testing.expectEqual(footer, draw_state.fixture.style(0, 11).fg);
+}
+
+test "job strip buttons render SVG icons when enabled and fall back to glyphs when disabled" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 12, 40);
+    defer draw_state.deinit();
+
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena,
+        .min = .{},
+        .max = .{ .width = 2, .height = 1 },
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+
+    const fallback_open = try draw_state.view.drawJobButton(ctx, 0, .open);
+    const fallback_stop = try draw_state.view.drawJobButton(ctx, 0, .stop);
+    try testing.expectEqual(null, fallback_open.buffer[0].image);
+    try testing.expectEqualStrings("\u{2197}", fallback_open.buffer[1].char.grapheme);
+    try testing.expectEqual(null, fallback_stop.buffer[0].image);
+    try testing.expectEqualStrings("\u{25a0}", fallback_stop.buffer[1].char.grapheme);
+
+    var icons: tui_icons.Icons = .init(testing.allocator);
+    defer icons.deinit();
+    draw_state.view.builder.icons = &icons;
+
+    const svg_open = try draw_state.view.drawJobButton(ctx, 0, .open);
+    const svg_stop = try draw_state.view.drawJobButton(ctx, 0, .stop);
+    try testing.expect(svg_open.buffer[0].image != null);
+    try testing.expect(svg_stop.buffer[0].image != null);
+    try testing.expect(svg_open.buffer[0].image.?.img_id != svg_stop.buffer[0].image.?.img_id);
 }
