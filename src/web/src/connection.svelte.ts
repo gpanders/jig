@@ -269,6 +269,7 @@ export class Connection {
         for (const feed of this.feeds.values()) feed.clear();
         this.jobs.clear();
         this.runs.clear();
+        if (this.session) this.session = { ...this.session, vars: null };
         break;
       case "session_updated":
         if (this.session) this.session = { ...this.session, cwd: message.params.cwd };
@@ -344,7 +345,10 @@ export class Connection {
         break;
       }
       case "job_removed": this.jobs.delete(message.params); break;
-      case "vars": listSessions(); break;
+      case "vars":
+        if (this.session) this.session = { ...this.session, vars: message.params };
+        listSessions();
+        break;
       case "action_run": this.request("action_reply", { id: message.params.id, outcome: { error: "unknown action" } }); break;
       case "action_cancel": break;
       default: console.warn("unknown message", message);

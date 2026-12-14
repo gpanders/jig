@@ -1516,6 +1516,7 @@ pub const Tui = struct {
                     .resync => {
                         self.clearTranscript();
                         self.clearJobs();
+                        self.clearVars();
                     },
                     .tool_call => |call| {
                         self.screen.last = null;
@@ -9443,6 +9444,12 @@ test "the footer shows the values that the core published last" {
     try harness.apply(.{ .vars = .{ .text = try dupe("{\"b\":null}") } });
     try harness.tui.draw(screen.win);
     try testing.expectEqualStrings("one", std.mem.trimEnd(u8, try screen.row(5, arena), " "));
+
+    try harness.apply(.resync);
+    try testing.expectEqual(0, harness.tui.vars.count());
+    try harness.apply(.{ .vars = .{ .text = try dupe("{\"b\":3}") } });
+    try testing.expect(!harness.tui.vars.contains("a"));
+    try testing.expect(harness.tui.vars.contains("b"));
 }
 
 const test_started_ms: i64 = 1;

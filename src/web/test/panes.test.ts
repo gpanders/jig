@@ -395,3 +395,16 @@ test("linkifyParts and MIME-bundled notices handle markdown, segments, and plain
   assert.equal(notice.content["text/markdown"], md);
   assert.equal(notice.text, md);
 });
+
+test("resync clears session vars until a fresh vars update arrives", () => {
+  const { connection, attach } = setup();
+  attach();
+  connection.handle({ method: "vars", params: { branch: "main" } });
+  assert.deepEqual(connection.session?.vars, { branch: "main" });
+
+  connection.handle({ method: "resync" });
+  assert.equal(connection.session?.vars, null);
+
+  connection.handle({ method: "vars", params: { branch: "next" } });
+  assert.deepEqual(connection.session?.vars, { branch: "next" });
+});

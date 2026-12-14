@@ -840,7 +840,8 @@ pub const Message = union(enum) {
     /// Ends the replay for this agent. The cursor identifies the preceding page.
     replay_ended: ReplayEnd,
     /// The core dropped messages for this client. The core replays each
-    /// subscribed agent's transcript and sends state updates.
+    /// subscribed agent's transcript and sends state updates. Attached UIs
+    /// must clear published variables before applying new values.
     resync,
     /// User prompt replayed from the session, or a prompt that a hook
     /// added. `time` is when the session recorded it, in Unix
