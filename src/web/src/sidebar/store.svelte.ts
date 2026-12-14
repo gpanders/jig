@@ -1,7 +1,13 @@
 import { SvelteSet } from "svelte/reactivity";
-import { type AgentRun, idleRun } from "../live.ts";
+import {
+  type AgentRun,
+  highestProgramState,
+  type ProgramState,
+  type ProgramStatus,
+  programStatusOf,
+} from "../live.ts";
 import type { Agent } from "$protocol";
-import type { LiveState, LiveStatus, SessionEntry } from "$proxy";
+import type { LiveStatus, SessionEntry } from "$proxy";
 
 const token = new URLSearchParams(location.search).get("token") ?? "";
 const COLLAPSED_KEY = "jig.web.collapsedProjects";
@@ -54,18 +60,23 @@ function saveSet(key: string, values: SvelteSet<string>) {
   } catch {}
 }
 
+export interface SessionAgentInfo {
+  agents: Agent[];
+  busyAgents: Set<string>;
+  runOf: (agent: string) => AgentRun;
+}
+
 export const sidebar = $state({
   open: false,
   list: [] as SessionEntry[],
   live: {} as Record<string, LiveStatus>,
   liveOverrides: {} as Record<string, LiveStatus>,
+  unread: new SvelteSet<string>(),
   cwd: "",
   current: "",
   viewing: null as string | null,
-  agents: [] as Agent[],
-  busyAgents: new Set<string>(),
-  runOf: ((_agent: string) => idleRun) as (agent: string) => AgentRun,
-  agentsOpen: true,
+  sessionAgents: {} as Record<string, SessionAgentInfo>,
+  agentsClosed: new SvelteSet<string>(),
   filter: "",
   sortBy: initialSort.by,
   sortReverse: initialSort.reverse,
@@ -76,6 +87,37 @@ export const sidebar = $state({
   showArchived: false,
   expanded: new SvelteSet<string>(),
 });
+
+export function markUnread(id: string) {
+  if (id) sidebar.unread.add(id);
+}
+
+export function markRead(id: string) {
+  if (id) sidebar.unread.delete(id);
+}
+
+export function clearSessionUnread(sessionId: string) {
+  if (!sessionId) return;
+  const prefix = `${sessionId}/`;
+  for (const key of [...sidebar.unread]) {
+    if (key === sessionId || key.startsWith(prefix)) sidebar.unread.delete(key);
+  }
+}
+
+export function reconcileStatusUnread(
+  prev: Record<string, LiveStatus>,
+  next: Record<string, LiveStatus>,
+  unread: Set<string>,
+  isVisible: (id: string) => boolean,
+) {
+  for (const [id, status] of Object.entries(next)) {
+    if (status.state === "working" || status.state === "blocked" || status.state === "error") {
+      unread.delete(id);
+    } else if (status.state === "idle" && prev[id]?.state === "working") {
+      if (!isVisible(id)) unread.add(id);
+    }
+  }
+}
 
 export function setSortBy(by: SortBy) {
   sidebar.sortBy = by;
@@ -118,6 +160,7 @@ export async function unloadSessionApi(id: string): Promise<string | null> {
     delete next[id];
     sidebar.live = next;
   }
+  clearSessionUnread(id);
   sidebar.list = sidebar.list.map((entry) =>
     entry.id === id ? { ...entry, locked: false, live: null, activity: null } : entry,
   );
@@ -131,6 +174,7 @@ export async function deleteSession(id: string): Promise<string | null> {
   if (!response) return "the proxy is not reachable";
   if (!response.ok) return (await response.text()).trim() || "failed to delete session";
   sidebar.list = sidebar.list.filter((entry) => entry.id !== id);
+  clearSessionUnread(id);
   unarchiveSession(id);
   if (sidebar.pinnedSessions.delete(id)) saveSet(PINNED_SESSIONS_KEY, sidebar.pinnedSessions);
   listSessions();
@@ -138,12 +182,14 @@ export async function deleteSession(id: string): Promise<string | null> {
 }
 
 export interface SidebarActions {
-  /** Opens the session `id`, a new one in `cwd` for "new", in the focused pane or in a split beside it. */
-  open(id: string, options?: { cwd?: string; inSplit?: boolean }): void;
+  /** Opens the session `id`, a new one in `cwd` for "new", in the focused pane, a split, or a new tab. */
+  open(id: string, options?: { cwd?: string; inSplit?: boolean; inTab?: boolean; fromDoubleClick?: boolean }): void;
   unload(id: string): Promise<boolean>;
   openDirPicker(): void;
   view(id: string | null): void;
   split(id: string | null): void;
+  newTab(id: string | null, options?: { fromDoubleClick?: boolean }): void;
+  isVisible?(id: string): boolean;
   show(on: boolean): void;
   resize(width: number, done: boolean): void;
   fail(text: string): void;
@@ -219,7 +265,14 @@ async function pollStatus() {
     const response = await fetch(`/status?token=${encodeURIComponent(token)}`).catch(() => null);
     if (!response?.ok) return;
     const next: Record<string, LiveStatus> = await response.json();
-    if (JSON.stringify(next) === JSON.stringify(sidebar.live)) return;
+    const prev = sidebar.live;
+    if (JSON.stringify(next) === JSON.stringify(prev)) return;
+    reconcileStatusUnread(
+      prev,
+      next,
+      sidebar.unread,
+      (id) => !document.hidden && (actions?.isVisible?.(id) ?? id === sidebar.current),
+    );
     sidebar.live = next;
     if (sidebar.open && sidebar.list.some((entry) => !entry.live !== !(entry.id in next))) listSessions();
   } finally {
@@ -312,13 +365,6 @@ export function workspaceLabel(cwd: string, project: string): string {
   return slash >= 0 && slash < cwd.length - 1 ? cwd.slice(slash + 1) : cwd;
 }
 
-const LIVE_PRIORITY: Record<LiveState, number> = {
-  blocked: 4,
-  working: 3,
-  error: 2,
-  idle: 1,
-};
-
 export function entryLive(
   entry: SessionEntry,
   liveMap = sidebar.live,
@@ -327,21 +373,34 @@ export function entryLive(
   return overrides[entry.id] ?? liveMap[entry.id] ?? (entry.live ? { state: entry.live, activity: entry.activity } : null);
 }
 
-export function groupLiveState(
+function hasSessionUnread(sessionId: string, unread: ReadonlySet<string>): boolean {
+  if (unread.has(sessionId)) return true;
+  const prefix = `${sessionId}/`;
+  for (const key of unread) {
+    if (key.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+export function entryProgramStatus(
+  entry: SessionEntry,
+  liveMap = sidebar.live,
+  overrides = sidebar.liveOverrides,
+  unread: ReadonlySet<string> = sidebar.unread,
+): ProgramStatus {
+  return programStatusOf(entryLive(entry, liveMap, overrides), hasSessionUnread(entry.id, unread));
+}
+
+export function groupProgramState(
   entries: SessionEntry[],
   liveMap = sidebar.live,
   overrides = sidebar.liveOverrides,
-): LiveState | null {
-  let best: LiveState | null = null;
-  let bestScore = 0;
-  for (const entry of entries) {
-    const st = entryLive(entry, liveMap, overrides)?.state ?? null;
-    if (st && LIVE_PRIORITY[st] > bestScore) {
-      best = st;
-      bestScore = LIVE_PRIORITY[st];
-    }
-  }
-  return best;
+  unread: ReadonlySet<string> = sidebar.unread,
+): Exclude<ProgramState, "idle"> | null {
+  const best = highestProgramState(
+    entries.map((entry) => entryProgramStatus(entry, liveMap, overrides, unread).state),
+  );
+  return best === "idle" ? null : best;
 }
 
 export function hasBlockedSession(

@@ -527,8 +527,8 @@ test("blocked session dialog stays on its own tab while highlighting tab bar and
       tab2Dialogs: paneAt(1)?.querySelectorAll(".dialog").length ?? -1,
       tab1Blocked: tabItems[0]?.classList.contains("blocked") ?? false,
       tab2Blocked: tabItems[1]?.classList.contains("blocked") ?? false,
-      tab2HasBlockedDot: Boolean(tabItems[1]?.querySelector(".blocked-dot")),
-      tab2HasRunningDot: Boolean(tabItems[1]?.querySelector(".running")),
+      tab2HasBlockedDot: Boolean(tabItems[1]?.querySelector(".tab-dot.blocked")),
+      tab2HasRunningDot: Boolean(tabItems[1]?.querySelector(".tab-dot.working")),
       sidebarHasBlockedDot: Boolean(row?.querySelector(".live.blocked")),
       sidebarActivity: row?.querySelector(".activity.blocked")?.textContent?.trim() ?? "",
     };
@@ -904,4 +904,131 @@ test("surfaces menu trash button confirms before deleting a surface and closes i
   await evaluate(`document.querySelector("header .surface-confirm .confirm-yes").click()`);
   await until(`!document.querySelector("header .surface-pill")`);
   await until(`!document.querySelector("header .surface-menu")`);
+});
+
+test("tabs reorder by drag, sessions open in new tabs, and unread replies show done dots", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, "ping")`);
+  await until(`paneText(0).includes("pong") && location.hash.length > 1`);
+  const firstId = await evaluate(`decodeURIComponent(location.hash.slice(1))`);
+
+  // Create a second session in the focused pane so the first session is in the sidebar.
+  await evaluate(`location.hash = "new"`);
+  await until(`!paneText(0).includes("pong")`);
+  await evaluate(`send(0, "second tab seed")`);
+  await until(`paneText(0).includes("second tab seed") && location.hash.length > 1`);
+  const secondId = await evaluate(`decodeURIComponent(location.hash.slice(1))`);
+  assert.notEqual(firstId, secondId);
+
+  // Idle loaded sessions keep normal styling with no dot.
+  await until(`document.querySelector('.session[data-session=${JSON.stringify(firstId)}]')`);
+  const idleRow = await evaluate(`(() => {
+    const row = document.querySelector('.session[data-session=${JSON.stringify(firstId)}]')?.closest(".session-row");
+    return {
+      unloaded: row?.classList.contains("unloaded") ?? null,
+      dotNone: Boolean(row?.querySelector(".live.none")),
+      dotDone: Boolean(row?.querySelector(".live.done")),
+    };
+  })()`);
+  assert.deepEqual(idleRow, { unloaded: false, dotNone: true, dotDone: false });
+
+  // Double-clicking the first session opens it in a new tab while keeping Tab 1 on the second session.
+  await evaluate(`(() => {
+    const btn = document.querySelector('.session[data-session=${JSON.stringify(firstId)}]');
+    btn.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+    btn.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 2 }));
+    btn.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, detail: 2 }));
+  })()`);
+  await until(`document.querySelectorAll('[role="tablist"] [role="tab"]').length === 2`);
+  await until(`paneText(1).includes("pong") && (paneAt(0)?.querySelector(".list")?.textContent ?? "").includes("second tab seed")`);
+
+  // Hover "Open in new tab" button opens a third tab.
+  await evaluate(`document.querySelector('.session-row:has(.session[data-session=${JSON.stringify(secondId)}]) .tab-session').click()`);
+  await until(`document.querySelectorAll('[role="tablist"] [role="tab"]').length === 3`);
+
+  // Drag Tab 3 across Tab 1 to reorder it to index 0, verifying visual drag offset and sibling shift.
+  const dragState = await evaluate(`(async () => {
+    const tabs = [...document.querySelectorAll('[role="tablist"] [role="tab"]')];
+    const from = tabs[2].getBoundingClientRect();
+    const to = tabs[0].getBoundingClientRect();
+    tabs[2].dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, clientX: from.left + from.width / 2, clientY: from.top + from.height / 2 }));
+    window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: from.left + from.width / 2 - 12, clientY: from.top + from.height / 2 }));
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    const lifted = document.querySelector('[role="tablist"] .tab.dragging');
+    const liftedTransform = lifted?.style.transform ?? "";
+    window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX: to.left + 2, clientY: to.top + to.height / 2 }));
+    const shifted = [...document.querySelectorAll('[role="tablist"] .tab:not(.dragging)')].some((el) => el.style.transition.includes("transform"));
+    window.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, clientX: to.left + 2, clientY: to.top + to.height / 2 }));
+    return { lifted: Boolean(lifted), liftedTransform, shifted };
+  })()`);
+  assert.equal(dragState.lifted, true);
+  assert.match(dragState.liftedTransform, /translateX\(/);
+  assert.equal(dragState.shifted, true);
+  await until(`document.querySelectorAll('[role="tablist"] [role="tab"]')[0].getAttribute("aria-selected") === "true"`);
+
+  // Close the extra duplicate tab so Tab 1 holds secondId and Tab 2 holds firstId.
+  await evaluate(`document.querySelector('button[aria-label="Close tab 1"]').click()`);
+  await until(`document.querySelectorAll('[role="tablist"] [role="tab"]').length === 2`);
+  await evaluate(`document.querySelectorAll('[role="tablist"] [role="tab"]')[0].click()`);
+  await until(`document.querySelectorAll('[role="tablist"] [role="tab"]')[0].getAttribute("aria-selected") === "true"`);
+
+  // Start a slow reply in Tab 2, switch back to Tab 1, and wait for the reply to finish unread.
+  await evaluate(`document.querySelectorAll('[role="tablist"] [role="tab"]')[1].click()`);
+  await until(`document.querySelectorAll('[role="tablist"] [role="tab"]')[1].getAttribute("aria-selected") === "true"`);
+  await evaluate(`send(1, "$ sleep 0.4")`);
+  await evaluate(`document.querySelectorAll('[role="tablist"] [role="tab"]')[0].click()`);
+  await until(`document.querySelectorAll('[role="tablist"] [role="tab"]')[0].getAttribute("aria-selected") === "true"`);
+  await until(`document.querySelectorAll('[role="tablist"] .tab')[1]?.querySelector(".tab-dot.done")`);
+  await until(`document.querySelector('.session[data-session=${JSON.stringify(firstId)}] .live.done')`);
+
+  // Switching to Tab 2 by clicking its session in the sidebar focuses Tab 2 instead of replacing Tab 1,
+  // and clears the unread dot on both the tab and the sidebar row.
+  await evaluate(`document.querySelector('.session[data-session=${JSON.stringify(firstId)}]').click()`);
+  await until(`document.querySelectorAll('[role="tablist"] [role="tab"]')[1].getAttribute("aria-selected") === "true"`);
+  await until(`!document.querySelectorAll('[role="tablist"] .tab')[1]?.querySelector(".tab-dot.done")`);
+  await until(`!document.querySelector('.session[data-session=${JSON.stringify(firstId)}] .live.done')`);
+  assert.equal(
+    await evaluate(`(paneAt(0)?.querySelector(".list")?.textContent ?? "").includes("second tab seed")`),
+    true,
+  );
+
+  // Clean up Tab 2 so later tests start from a single tab.
+  await evaluate(`document.querySelector('button[aria-label="Close tab 2"]').click()`);
+  await until(`!document.querySelector('[role="tablist"]')`);
+
+  // Clicking a child agent in the sidebar focuses its existing tab instead of replacing the root tab,
+  // and open sessions keep their child agent trees visible even while viewing another session's tab.
+  await evaluate(`send(0, "agent")`);
+  await until(`document.querySelector('.finished-toggle') || document.querySelector('.session.agent')`);
+  await evaluate(`if (!document.querySelector('.session.agent')) document.querySelector('.finished-toggle')?.click()`);
+  await until(`document.querySelector('.session.agent')`);
+  await evaluate(`(() => {
+    const btn = document.querySelector('.session.agent');
+    btn.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+    btn.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 2 }));
+    btn.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, detail: 2 }));
+  })()`);
+  await until(`document.querySelectorAll('[role="tablist"] [role="tab"]').length === 2`);
+  await evaluate(`document.querySelectorAll('[role="tablist"] [role="tab"]')[0].click()`);
+  await until(`document.querySelectorAll('[role="tablist"] [role="tab"]')[0].getAttribute("aria-selected") === "true"`);
+  await evaluate(`if (!document.querySelector('.session.agent')) document.querySelector('.finished-toggle')?.click()`);
+  await until(`document.querySelector('.session.agent')`);
+  await evaluate(`document.querySelector('.session.agent').click()`);
+  await until(`document.querySelectorAll('[role="tablist"] [role="tab"]')[1].getAttribute("aria-selected") === "true"`);
+  // Tab 1 still holds the root session (not replaced with the child agent).
+  assert.equal(
+    await evaluate(`(paneAt(0)?.querySelector(".list")?.textContent ?? "").includes("second tab seed")`),
+    true,
+  );
+  // Open firstId in Tab 3; secondId's child agent tree remains visible in the sidebar while Tab 3 is active.
+  await evaluate(`document.querySelector('.session-row:has(.session[data-session=${JSON.stringify(firstId)}]) .tab-session').click()`);
+  await until(`document.querySelectorAll('[role="tablist"] [role="tab"]').length === 3`);
+  await until(`document.querySelector('.session.agent')`);
+  // Clicking that child agent from Tab 3 jumps straight back to Tab 2 without modifying Tab 3.
+  await evaluate(`document.querySelector('.session.agent').click()`);
+  await until(`document.querySelectorAll('[role="tablist"] [role="tab"]')[1].getAttribute("aria-selected") === "true"`);
+  await evaluate(`document.querySelector('button[aria-label="Close tab 3"]').click()`);
+  await until(`document.querySelectorAll('[role="tablist"] [role="tab"]').length === 2`);
+  await evaluate(`document.querySelector('button[aria-label="Close tab 2"]').click()`);
+  await until(`!document.querySelector('[role="tablist"]')`);
 });

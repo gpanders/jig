@@ -1,37 +1,214 @@
 <script lang="ts">
+  import { flushSync } from "svelte";
+  import { rootId } from "./ids.ts";
+  import type { Tab } from "./layout.ts";
+  import { highestProgramState, liveOf, programStatusOf, programTitles, type ProgramState } from "./live.ts";
+  import { sidebar } from "./sidebar/store.svelte.ts";
   import { workspace } from "./stream.ts";
+
+  const DRAG_THRESHOLD = 5;
+  const SLIDE_EASING = "transform 160ms cubic-bezier(0.2, 0, 0, 1)";
+
+  let tablist = $state<HTMLElement | null>(null);
+  let draggingTab = $state<Tab | null>(null);
+  let dragOffset = $state(0);
+  let settlingTab = $state<Tab | null>(null);
+  let suppressClick = false;
+  let settleTimer: ReturnType<typeof setTimeout> | null = null;
 
   const tabs = $derived(workspace.layout.tabs.map((tab, index) => {
     const panes = workspace.panesOf(index);
     const focused = workspace.panes.get(tab.focused);
     const agent = focused?.agent ?? "";
-    const blocked = panes.find((pane) => pane.connection.dialogs.length > 0)?.connection.dialogs[0].activity ?? null;
+    let blocked: string | null = null;
+    const states: ProgramState[] = panes.map((pane) => {
+      if (pane.surface != null) return "idle";
+      const key = rootId(pane.agent);
+      const run = pane.connection.run(pane.agent);
+      if (run.waiting) {
+        if (!blocked) blocked = run.waiting;
+        return "blocked";
+      }
+      if (pane.feed?.running) return "working";
+      return programStatusOf(liveOf(run), Boolean(key && sidebar.unread.has(key))).state;
+    });
+    const state = highestProgramState(states);
+    const title = state === "blocked" ? (blocked || programTitles.blocked) : programTitles[state];
     const label = focused?.surface != null
       ? (focused.connection.surfaces.get(focused.surface)?.title || focused.surface)
       : (focused?.connection.title(agent) || focused?.connection.agents.get(agent)?.name || "Untitled");
     return {
+      ref: tab,
       label,
-      blocked,
-      running: !blocked && panes.some((pane) => pane.feed?.running),
+      state,
+      title,
     };
   }));
+
+  function tabElements(list: HTMLElement): HTMLElement[] {
+    return [...list.querySelectorAll<HTMLElement>(":scope > .tab")];
+  }
+
+  function startDrag(event: PointerEvent, ref: Tab) {
+    if (event.button !== 0) return;
+    if (settleTimer) {
+      clearTimeout(settleTimer);
+      settleTimer = null;
+      settlingTab = null;
+    }
+    const startX = event.clientX;
+    let anchorX = startX;
+    let active = false;
+
+    const clampOffset = (list: HTMLElement, el: HTMLElement, raw: number) => {
+      const min = -el.offsetLeft;
+      const max = Math.max(0, list.scrollWidth - el.offsetWidth) - el.offsetLeft;
+      return Math.min(Math.max(raw, min), max);
+    };
+
+    const onMove = (move: PointerEvent) => {
+      const list = tablist;
+      if (!list) return;
+      if (!active) {
+        if (Math.abs(move.clientX - startX) < DRAG_THRESHOLD) return;
+        active = true;
+        suppressClick = true;
+        flushSync(() => {
+          draggingTab = ref;
+        });
+      }
+
+      const currentIndex = workspace.layout.tabs.indexOf(ref);
+      if (currentIndex < 0) return;
+      let items = tabElements(list);
+      const draggedEl = items[currentIndex];
+      if (!draggedEl) return;
+
+      const listRect = list.getBoundingClientRect();
+      const pointerX = move.clientX - listRect.left + list.scrollLeft;
+
+      let target = currentIndex;
+      for (let i = 0; i < items.length; i++) {
+        if (i === currentIndex) continue;
+        const mid = items[i].offsetLeft + items[i].offsetWidth / 2;
+        if (i < currentIndex && pointerX < mid) {
+          target = i;
+          break;
+        }
+        if (i > currentIndex && pointerX > mid) {
+          target = i;
+        }
+      }
+
+      if (target !== currentIndex) {
+        const beforeTabs = [...workspace.layout.tabs];
+        const beforeLeft = new Map<Tab, number>();
+        for (let i = 0; i < beforeTabs.length; i++) {
+          if (items[i]) beforeLeft.set(beforeTabs[i], items[i].offsetLeft);
+        }
+
+        flushSync(() => {
+          workspace.moveTab(currentIndex, target);
+        });
+
+        items = tabElements(list);
+        const afterTabs = workspace.layout.tabs;
+        for (let i = 0; i < afterTabs.length; i++) {
+          const itemTab = afterTabs[i];
+          const el = items[i];
+          const prev = beforeLeft.get(itemTab);
+          if (!el || prev === undefined) continue;
+          const delta = prev - el.offsetLeft;
+          if (itemTab === ref) {
+            anchorX -= delta;
+          } else if (delta !== 0) {
+            el.style.transition = "none";
+            el.style.transform = `translateX(${delta}px)`;
+            void el.offsetWidth;
+            el.style.transition = SLIDE_EASING;
+            el.style.transform = "";
+          }
+        }
+      }
+
+      const currentEl = items[workspace.layout.tabs.indexOf(ref)];
+      if (currentEl) dragOffset = clampOffset(list, currentEl, move.clientX - anchorX);
+    };
+
+    const onEnd = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onEnd);
+      window.removeEventListener("pointercancel", onEnd);
+      if (active) {
+        const dropped = ref;
+        const lastOffset = dragOffset;
+        const list = tablist;
+        const droppedEl = list ? tabElements(list)[workspace.layout.tabs.indexOf(dropped)] : undefined;
+        draggingTab = null;
+        settlingTab = dropped;
+        dragOffset = 0;
+        if (droppedEl && Math.abs(lastOffset) > 0.5) {
+          droppedEl.style.transition = "none";
+          droppedEl.style.transform = `translateX(${lastOffset}px)`;
+          void droppedEl.offsetWidth;
+          droppedEl.style.transition = SLIDE_EASING;
+          droppedEl.style.transform = "";
+        }
+        settleTimer = setTimeout(() => {
+          if (settlingTab === dropped) settlingTab = null;
+          settleTimer = null;
+          if (list) {
+            for (const el of tabElements(list)) {
+              el.style.transition = "";
+              el.style.transform = "";
+            }
+          }
+        }, 180);
+        setTimeout(() => {
+          suppressClick = false;
+        }, 0);
+      } else {
+        draggingTab = null;
+        dragOffset = 0;
+      }
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onEnd);
+    window.addEventListener("pointercancel", onEnd);
+  }
+
+  $effect(() => {
+    document.body.classList.toggle("reordering-tabs", draggingTab !== null);
+    return () => document.body.classList.remove("reordering-tabs");
+  });
 </script>
 
 {#if tabs.length > 1}
-  <div class="tabs" role="tablist">
-    {#each tabs as tab, index (index)}
-      <div class="tab" class:current={index === workspace.layout.current} class:blocked={tab.blocked}>
+  <div class="tabs" class:dragging={draggingTab !== null} role="tablist" bind:this={tablist}>
+    {#each tabs as tab, index (tab.ref)}
+      <div
+        class="tab"
+        class:current={index === workspace.layout.current}
+        class:blocked={tab.state === "blocked"}
+        class:dragging={draggingTab === tab.ref}
+        class:settling={settlingTab === tab.ref}
+        style:transform={draggingTab === tab.ref ? `translateX(${dragOffset}px)` : undefined}
+      >
         <button
           role="tab"
           aria-selected={index === workspace.layout.current}
-          onclick={() => workspace.selectTab(index)}
+          onpointerdown={(event) => startDrag(event, tab.ref)}
+          onclick={() => {
+            if (suppressClick) return;
+            workspace.selectTab(index);
+          }}
         >
+          <span class="grip" aria-hidden="true">⋮⋮</span>
           <span class="number">{index + 1}</span>
           <span class="label">{tab.label}</span>
-          {#if tab.blocked}
-            <span class="blocked-dot" title={tab.blocked}></span>
-          {:else if tab.running}
-            <span class="running" title="Running"></span>
+          {#if tab.state !== "idle"}
+            <span class="tab-dot {tab.state}" title={tab.title}></span>
           {/if}
         </button>
         <button class="close" title="Close tab" aria-label={`Close tab ${index + 1}`} onclick={() => workspace.closeTab(index)}>×</button>
@@ -52,20 +229,41 @@
 {/if}
 
 <style>
-  .tabs { display: flex; align-items: center; gap: 2px; padding: 0 12px; border-bottom: 1px solid var(--line); font-size: var(--smaller); overflow-x: auto; }
-  .tab { display: flex; align-items: center; border-bottom: 2px solid transparent; color: var(--muted); }
+  .tabs {
+    position: relative; display: flex; align-items: center; gap: 2px; padding: 3px 12px 0;
+    border-bottom: 1px solid var(--line); font-size: var(--smaller); overflow-x: auto;
+  }
+  .tabs.dragging { user-select: none; }
+  :global(body.reordering-tabs) { cursor: grabbing; user-select: none; }
+  .tab {
+    position: relative; display: flex; align-items: center;
+    border-bottom: 2px solid transparent; border-radius: 6px 6px 0 0;
+    color: var(--muted); will-change: transform;
+  }
   .tab.current { border-bottom-color: var(--accent); color: var(--fg); }
   .tab.blocked { background: color-mix(in srgb, var(--warning-dot, var(--warning)) 14%, transparent); color: var(--fg); }
   .tab.blocked:not(.current) { border-bottom-color: var(--warning-dot, var(--warning)); }
+  .tab.dragging {
+    z-index: 2; background: var(--bg); color: var(--fg);
+    box-shadow: 0 3px 10px rgb(0 0 0 / 18%), 0 0 0 1px color-mix(in srgb, var(--accent) 45%, var(--line));
+    transition: none;
+  }
+  .tab.settling { z-index: 2; }
   .tab button { border: 0; border-radius: 4px; padding: 4px 6px; display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .tabs.dragging .tab button { cursor: grabbing; }
+  .grip { color: var(--faint); font-size: 10px; letter-spacing: -2px; opacity: 0; transition: opacity .12s; margin-right: -2px; }
+  .tab:hover .grip, .tab.dragging .grip { opacity: .85; }
   .number { color: var(--faint); font-variant-numeric: tabular-nums; }
   .label { max-width: 20ch; overflow: hidden; text-overflow: ellipsis; }
-  .running { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
-  .blocked-dot {
-    width: 7px; height: 7px; border-radius: 50%; background: var(--warning-dot, var(--warning));
+  .tab-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+  .tab-dot.working { background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
+  .tab-dot.blocked {
+    background: var(--warning-dot, var(--warning));
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--warning-dot, var(--warning)) 32%, transparent);
-    animation: pulse 1.2s ease-in-out infinite; flex-shrink: 0;
+    animation: pulse 1.2s ease-in-out infinite;
   }
+  .tab-dot.error { background: var(--error); }
+  .tab-dot.done { background: var(--added); }
   .close { padding: 2px 6px; color: var(--muted); }
   .new-tab { padding: 3px; flex-shrink: 0; }
   .new-tab svg { width: 15px; height: 15px; }

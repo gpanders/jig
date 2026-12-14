@@ -17,6 +17,8 @@ export interface PaneHost {
   focusPane?(pane: Pane): void;
   onSurfaceUpdate?(surface: Surface, isNew: boolean): void;
   onSurfaceRemove?(id: string): void;
+  onRunStarted?(agent: string): void;
+  onRunCompleted?(agent: string): void;
 }
 
 /**
@@ -128,7 +130,8 @@ export class Connection {
   /** The agent's run, and the activity of its oldest open dialog. */
   run(agent: string): AgentRun {
     const key = rootId(agent);
-    const waiting = this.dialogs.find((dialog) => rootId(dialog.agent) === key)?.activity ?? null;
+    const waiting =
+      this.dialogs.find((dialog) => (dialog.agent ? rootId(dialog.agent) : this.root) === key)?.activity ?? null;
     const run = this.runs.get(key) ?? idleRun;
     return waiting === run.waiting ? run : { ...run, waiting };
   }
@@ -315,21 +318,27 @@ export class Connection {
         const wasRunning = this.runs.get(key)?.started_ms != null;
         this.#useAgent(message.params);
         const running = state.started_ms != null;
-        if (running && !wasRunning) this.line = null;
-        if (wasRunning && !running && !agent.parent && isPageHidden()) {
+        if (running && !wasRunning) {
+          this.line = null;
+          this.host.onRunStarted?.(key);
+        }
+        if (wasRunning && !running) {
           const ended = state.ended;
-          if (ended?.reason === "failed") {
-            sendBrowserNotification(
-              this.#titleFor(key),
-              firstLine(ended.error || "Run failed"),
-              { tag: `run:${this.root}`, onClick: () => this.#focusAgent(key) },
-            );
-          } else if (ended?.reason === "completed") {
-            sendBrowserNotification(
-              this.#titleFor(key),
-              "Finished",
-              { tag: `run:${this.root}`, onClick: () => this.#focusAgent(key) },
-            );
+          if (ended?.reason === "completed") this.host.onRunCompleted?.(key);
+          if (!agent.parent && isPageHidden()) {
+            if (ended?.reason === "failed") {
+              sendBrowserNotification(
+                this.#titleFor(key),
+                firstLine(ended.error || "Run failed"),
+                { tag: `run:${this.root}`, onClick: () => this.#focusAgent(key) },
+              );
+            } else if (ended?.reason === "completed") {
+              sendBrowserNotification(
+                this.#titleFor(key),
+                "Finished",
+                { tag: `run:${this.root}`, onClick: () => this.#focusAgent(key) },
+              );
+            }
           }
         }
         const changed = !known || known.title !== agent.title || (wasRunning && !running);

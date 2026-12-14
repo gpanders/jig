@@ -54,10 +54,12 @@
     event.preventDefault();
     event.stopPropagation();
     if (!spawned) return;
-    if (event.altKey && !narrow.matches) {
+    if (event.metaKey || event.ctrlKey) {
+      workspace.newTab(spawned.id);
+    } else if (event.altKey && !narrow.matches) {
       workspace.focus(pane.id);
       workspace.split("row", spawned.id);
-    } else {
+    } else if (!workspace.focusAgent(spawned.id)) {
       workspace.show(pane, spawned.id);
     }
   }

@@ -1,10 +1,10 @@
 import { Connection } from "./connection.svelte.ts";
 import type { PaneHost } from "./connection.svelte.ts";
-import { sessionOf } from "./ids.ts";
+import { rootId, sessionOf } from "./ids.ts";
 import type { Attached, Requests } from "$protocol";
 import { ATTACH_ID, Rpc } from "./rpc.ts";
 import type { Notification, Response, RpcError } from "./rpc.ts";
-import { listSessions, narrow, sidebar, unloadSessionApi } from "./sidebar/store.svelte.ts";
+import { listSessions, markRead, markUnread, narrow, sidebar, unloadSessionApi } from "./sidebar/store.svelte.ts";
 import { app, defaults, token } from "./state.svelte.ts";
 import { REPLAY_PAGE } from "./transcript/model.svelte.ts";
 import { Workspace } from "./workspace.svelte.ts";
@@ -37,6 +37,14 @@ export const workspace = new Workspace({
     streams.get(connection)?.close();
     streams.delete(connection);
   },
+  onRunStarted(agent) {
+    markRead(agent);
+  },
+  onRunCompleted(agent) {
+    const isRoot = agent === sessionOf(agent);
+    if (!isRoot && !workspace.hasOpenAgent(agent)) return;
+    if (document.hidden || !workspace.visibleAgents().has(agent)) markUnread(agent);
+  },
 });
 
 /** The connection of the focused pane. */
@@ -50,15 +58,55 @@ export function setLine(text: string, kind = "") {
   if (connection) connection.line = { text, kind };
 }
 
-/** Shows the agent `id` in the focused pane, or the focused session's root agent for null. */
+let lastSingleView: {
+  agent: string;
+  paneId: number;
+  prevAgent: string;
+  at: number;
+} | null = null;
+
+/** Shows the agent `id` (focusing an existing tab/pane if already open), or the focused session's root agent for null. */
 export function view(id: string | null) {
   const pane = workspace.focused;
-  if (pane) workspace.show(pane, id ?? pane.connection.root);
+  const target = id ?? pane?.connection.root ?? "";
+  if (!target) return;
+  if (workspace.focusAgent(target)) {
+    lastSingleView = null;
+    return;
+  }
+  if (!pane) return;
+  if (!pane.surface && pane.agent && rootId(pane.agent) !== rootId(target)) {
+    lastSingleView = { agent: rootId(target), paneId: pane.id, prevAgent: pane.agent, at: performance.now() };
+  } else {
+    lastSingleView = null;
+  }
+  workspace.show(pane, target);
 }
 
 /** Opens the agent `id` in a split beside the focused pane, as `view` picks it. */
 export function split(id: string | null) {
   workspace.split("row", id ?? focusedConnection()?.root);
+}
+
+/** Opens the agent `id` in a new tab, as `view` picks it. */
+export function newTab(id: string | null, { fromDoubleClick = false }: { fromDoubleClick?: boolean } = {}) {
+  const target = id ?? focusedConnection()?.root ?? "";
+  if (!target) return;
+  let restore: { paneId: number; prevAgent: string } | null = null;
+  if (
+    fromDoubleClick
+    && lastSingleView
+    && lastSingleView.agent === rootId(target)
+    && performance.now() - lastSingleView.at < 800
+  ) {
+    restore = { paneId: lastSingleView.paneId, prevAgent: lastSingleView.prevAgent };
+  }
+  lastSingleView = null;
+  workspace.newTab(target);
+  if (restore) {
+    const prevPane = workspace.panes.get(restore.paneId);
+    if (prevPane) workspace.show(prevPane, restore.prevAgent);
+  }
 }
 
 /** The agent that the URL's fragment names, or "new". */
@@ -70,12 +118,58 @@ export function agentInHash() {
   }
 }
 
+let openSeq = 0;
+let lastSingleOpen: {
+  id: string;
+  paneId: number;
+  prevAgent: string;
+  at: number;
+  applied: boolean;
+} | null = null;
+
 /**
  * Opens the session `id`, a new one for "new" (in `cwd` or the focused session's directory),
- * or the latest one for "", in the focused pane or in a split beside it.
+ * or the latest one for "", in the focused pane, a split beside it, or a new tab.
  */
-export async function openSession(id: string, { cwd, inSplit = false }: { cwd?: string; inSplit?: boolean } = {}) {
+export async function openSession(
+  id: string,
+  {
+    cwd,
+    inSplit = false,
+    inTab = false,
+    fromDoubleClick = false,
+  }: { cwd?: string; inSplit?: boolean; inTab?: boolean; fromDoubleClick?: boolean } = {},
+) {
   const targetPane = workspace.focused;
+  const seq = ++openSeq;
+  if (!inSplit && !inTab && id && id !== "new" && workspace.focusSession(id)) {
+    lastSingleOpen = null;
+    return;
+  }
+  let restore: { paneId: number; prevAgent: string } | null = null;
+  if (inTab && fromDoubleClick) {
+    if (
+      lastSingleOpen
+      && lastSingleOpen.id === id
+      && lastSingleOpen.applied
+      && lastSingleOpen.prevAgent
+      && performance.now() - lastSingleOpen.at < 800
+    ) {
+      restore = { paneId: lastSingleOpen.paneId, prevAgent: lastSingleOpen.prevAgent };
+    }
+    lastSingleOpen = null;
+  } else if (!inSplit && !inTab && id && id !== "new" && targetPane && !targetPane.surface) {
+    lastSingleOpen = {
+      id,
+      paneId: targetPane.id,
+      prevAgent: targetPane.agent,
+      at: performance.now(),
+      applied: false,
+    };
+  } else {
+    lastSingleOpen = null;
+  }
+
   const targetCwd = id === "new" ? (cwd ?? targetPane?.connection.session?.cwd ?? "") : "";
   const body: Record<string, string> = {};
   if (id) body.session = id;
@@ -98,9 +192,22 @@ export async function openSession(id: string, { cwd, inSplit = false }: { cwd?: 
     setLine("Select a session");
     return;
   }
+  if (!inSplit && !inTab && seq !== openSeq) return;
   const pane = targetPane && workspace.panes.has(targetPane.id) ? targetPane : workspace.focused;
-  if (inSplit) workspace.split("row", opened, pane?.id);
-  else if (pane) workspace.show(pane, opened);
+  if (inTab) {
+    workspace.newTab(opened);
+    if (restore) {
+      const prevPane = workspace.panes.get(restore.paneId);
+      if (prevPane) workspace.show(prevPane, restore.prevAgent);
+    }
+  } else if (inSplit) {
+    workspace.split("row", opened, pane?.id);
+  } else if (pane) {
+    workspace.show(pane, opened);
+    if (lastSingleOpen && lastSingleOpen.id === id && lastSingleOpen.paneId === pane.id) {
+      lastSingleOpen.applied = true;
+    }
+  }
 }
 
 export async function unloadSession(id: string): Promise<boolean> {

@@ -53,7 +53,9 @@
 <div class="user" class:queued>
   {#if time > 0}<Stamp {time} />{/if}
   {#if from}
-    <button class="from" title="Show this agent" onclick={() => workspace.show(pane, from)}
+    <button class="from" title="Show this agent" onclick={() => {
+      if (!workspace.focusAgent(from)) workspace.show(pane, from);
+    }}
       >From agent {agentNumber(from)}</button
     >
   {/if}

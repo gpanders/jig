@@ -6,6 +6,7 @@ import {
   focus,
   focusNext,
   isLayout,
+  moveTab,
   newTab,
   nextTab,
   panesOf,
@@ -257,4 +258,34 @@ test("splitting, closing, flattening, and renaming panes preserve custom split w
   renamePanes(layout, (id) => id + 10);
   const renamed = layout.tabs[0].root as SplitNode;
   assert.deepEqual(renamed.sizes, root.sizes);
+});
+
+test("moveTab reorders tabs and keeps current pointing to the same tab", () => {
+  const layout = single(1);
+  newTab(layout, 2);
+  newTab(layout, 3);
+  newTab(layout, 4);
+  layout.current = 1;
+
+  assert.equal(moveTab(layout, 1, 3), true);
+  assert.deepEqual(layout.tabs.map((tab) => tab.focused), [1, 3, 4, 2]);
+  assert.equal(layout.current, 3);
+
+  assert.equal(moveTab(layout, 3, 0), true);
+  assert.deepEqual(layout.tabs.map((tab) => tab.focused), [2, 1, 3, 4]);
+  assert.equal(layout.current, 0);
+
+  // Moving another tab across current shifts current to keep the same tab active.
+  layout.current = 1;
+  assert.equal(moveTab(layout, 0, 2), true);
+  assert.deepEqual(layout.tabs.map((tab) => tab.focused), [1, 3, 2, 4]);
+  assert.equal(layout.current, 0);
+
+  assert.equal(moveTab(layout, 3, 0), true);
+  assert.deepEqual(layout.tabs.map((tab) => tab.focused), [4, 1, 3, 2]);
+  assert.equal(layout.current, 1);
+
+  assert.equal(moveTab(layout, 1, 1), false);
+  assert.equal(moveTab(layout, -1, 0), false);
+  assert.equal(moveTab(layout, 0, 9), false);
 });

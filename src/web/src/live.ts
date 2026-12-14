@@ -8,6 +8,51 @@ export const liveTitles: Record<LiveState, string> = {
   error: "The last run failed",
 };
 
+/** Unified session/tab indicator state, mirroring the TUI's program status. */
+export type ProgramState = "blocked" | "working" | "error" | "done" | "idle";
+
+export interface ProgramStatus {
+  state: ProgramState;
+  activity: string | null;
+}
+
+export const programTitles: Record<ProgramState, string> = {
+  blocked: "Waiting for you",
+  working: "Working",
+  error: "The last run failed",
+  done: "Unread reply",
+  idle: "Idle",
+};
+
+export const PROGRAM_PRIORITY: Record<ProgramState, number> = {
+  blocked: 4,
+  working: 3,
+  error: 2,
+  done: 1,
+  idle: 0,
+};
+
+export function programStatusOf(live: LiveStatus | null, unread: boolean): ProgramStatus {
+  if (live?.state === "blocked") return { state: "blocked", activity: live.activity };
+  if (live?.state === "working") return { state: "working", activity: live.activity };
+  if (live?.state === "error") return { state: "error", activity: live.activity };
+  if (unread) return { state: "done", activity: null };
+  return { state: "idle", activity: null };
+}
+
+export function highestProgramState(states: Iterable<ProgramState>): ProgramState {
+  let best: ProgramState = "idle";
+  let bestScore = 0;
+  for (const state of states) {
+    const score = PROGRAM_PRIORITY[state];
+    if (score > bestScore) {
+      best = state;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
 /** An agent's run as its lifecycle messages and open dialogs describe it. */
 export interface AgentRun {
   /** When the current run started, or null while the agent is idle. */

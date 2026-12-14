@@ -9,19 +9,29 @@ export interface AgentRow {
   depth: number;
 }
 
-function isSelfActive(agent: Agent, run: AgentRun, viewing: string | null, busyAgents: ReadonlySet<string>): boolean {
+const EMPTY_SET: ReadonlySet<string> = new Set();
+
+function isSelfActive(
+  agent: Agent,
+  run: AgentRun,
+  viewing: string | null,
+  busyAgents: ReadonlySet<string>,
+  unread: ReadonlySet<string>,
+): boolean {
+  const key = rootId(agent.id);
   return (
     run.started_ms !== null ||
     run.waiting !== null ||
     run.retry !== null ||
     run.failure !== null ||
-    busyAgents.has(rootId(agent.id)) ||
+    busyAgents.has(key) ||
+    unread.has(key) ||
     agent.id === viewing
   );
 }
 
 /**
- * Splits the current session's descendant agents into active rows (depth-first,
+ * Splits a session's descendant agents into active rows (depth-first,
  * oldest first) and quiescent finished rows (newest first by agent number,
  * keeping nested grandchildren beneath their parent).
  */
@@ -31,6 +41,7 @@ export function partitionAgents(
   viewing: string | null,
   busyAgents: ReadonlySet<string>,
   runOf: (agent: string) => AgentRun,
+  unread: ReadonlySet<string> = EMPTY_SET,
 ): { active: AgentRow[]; finished: AgentRow[] } {
   const children = new Map<string, Agent[]>();
   for (const agent of agents) {
@@ -43,7 +54,7 @@ export function partitionAgents(
 
   const activeIds = new Set<string>();
   const markActive = (agent: Agent): boolean => {
-    let anyActive = isSelfActive(agent, runOf(agent.id), viewing, busyAgents);
+    let anyActive = isSelfActive(agent, runOf(agent.id), viewing, busyAgents, unread);
     for (const child of children.get(rootId(agent.id)) ?? []) {
       if (markActive(child)) anyActive = true;
     }

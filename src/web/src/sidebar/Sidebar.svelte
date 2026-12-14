@@ -1,7 +1,8 @@
 <script lang="ts">
+  import { SvelteSet } from "svelte/reactivity";
   import { rootId } from "../ids.ts";
-  import { agentState, liveOf, liveTitles, stateLabel } from "../live.ts";
-  import type { LiveState, SessionEntry } from "$proxy";
+  import { agentState, liveOf, programStatusOf, programTitles, stateLabel, type ProgramState } from "../live.ts";
+  import type { SessionEntry } from "$proxy";
   import { app, small } from "../state.svelte.ts";
   import { MAX_FINISHED_AGENTS, partitionAgents, visibleFinishedAgents, type AgentRow } from "./agents.ts";
   import {
@@ -9,7 +10,8 @@
     archiveSession,
     deleteSession,
     entryLive,
-    groupLiveState,
+    entryProgramStatus,
+    groupProgramState,
     narrow,
     projectLabels,
     searchSessions,
@@ -26,18 +28,19 @@
     toggleSortReverse,
     unarchiveSession,
     workspaceLabel,
+    type SessionAgentInfo,
     type SortBy,
   } from "./store.svelte.ts";
 
   const MAX_PER_PROJECT = 5;
 
-  const titles = liveTitles;
+  const titles = programTitles;
 
   interface ProjectGroup {
     project: string;
     label: string;
     entries: SessionEntry[];
-    liveState: LiveState | null;
+    programState: Exclude<ProgramState, "idle"> | null;
     newestId: string;
     newestMtime: number;
   }
@@ -86,19 +89,18 @@
       : sidebar.sortReverse ? "Oldest first (click to reverse)" : "Newest first (click to reverse)",
   );
 
-  const nested = $derived(sidebar.agents.some((agent) => agent.parent));
-  const agentGroups = $derived(
-    partitionAgents(sidebar.agents, sidebar.current, sidebar.viewing, sidebar.busyAgents, sidebar.runOf),
-  );
-  let finishedOpen = $state(false);
-  let finishedExpanded = $state(false);
-  const finishedPage = $derived(visibleFinishedAgents(agentGroups.finished, finishedExpanded));
+  const finishedOpen = new SvelteSet<string>();
+  const finishedExpanded = new SvelteSet<string>();
 
-  $effect(() => {
-    void sidebar.current;
-    finishedOpen = false;
-    finishedExpanded = false;
-  });
+  function toggleFinishedOpen(sessionId: string) {
+    if (finishedOpen.has(sessionId)) finishedOpen.delete(sessionId);
+    else finishedOpen.add(sessionId);
+  }
+
+  function toggleFinishedExpanded(sessionId: string) {
+    if (finishedExpanded.has(sessionId)) finishedExpanded.delete(sessionId);
+    else finishedExpanded.add(sessionId);
+  }
 
   const filterWords = $derived(sidebar.filter.trim().toLowerCase().split(/\s+/).filter(Boolean));
   const archivedCount = $derived(sidebar.list.filter((entry) => sidebar.archived.has(entry.id)).length);
@@ -159,7 +161,7 @@
         project,
         label,
         entries: sorted,
-        liveState: groupLiveState(matched, sidebar.live, sidebar.liveOverrides),
+        programState: groupProgramState(matched, sidebar.live, sidebar.liveOverrides, sidebar.unread),
         newestId,
         newestMtime,
       });
@@ -181,7 +183,8 @@
     }
     for (const entry of group.entries) {
       if (shown.includes(entry)) continue;
-      if (entryLive(entry, sidebar.live, sidebar.liveOverrides)?.state === "blocked") shown.push(entry);
+      const state = entryProgramStatus(entry, sidebar.live, sidebar.liveOverrides, sidebar.unread).state;
+      if (state === "blocked" || state === "done") shown.push(entry);
     }
     return { shown, hidden: group.entries.length - shown.length };
   }
@@ -192,15 +195,35 @@
 
   // Alt-click opens the pick in a split, where the screen has room for one.
   const inSplit = (event: MouseEvent) => event.altKey && !narrow.matches;
+  const inNewTab = (event: MouseEvent) => event.metaKey || event.ctrlKey;
 
   function choose(entry: SessionEntry, event: MouseEvent) {
     if (entry.older_core) {
       act().fail("cannot open session: it is held by an older jig");
       return;
     }
-    if (inSplit(event)) act().open(entry.id, { inSplit: true });
-    else if (entry.id === sidebar.current) act().view(null);
+    if (inNewTab(event)) {
+      act().open(entry.id, { inTab: true });
+      picked();
+      return;
+    }
+    if (inSplit(event)) {
+      act().open(entry.id, { inSplit: true });
+      picked();
+      return;
+    }
+    if (event.detail > 1) return;
+    if (entry.id === sidebar.current) act().view(null);
     else act().open(entry.id);
+    picked();
+  }
+
+  function openInTab(entry: SessionEntry, fromDoubleClick = false) {
+    if (entry.older_core) {
+      act().fail("cannot open session: it is held by an older jig");
+      return;
+    }
+    act().open(entry.id, { inTab: true, fromDoubleClick });
     picked();
   }
 
@@ -226,9 +249,10 @@
     }
   }
 
-  function toggleAgents(event: Event) {
+  function toggleAgents(event: Event, sessionId: string) {
     event.stopPropagation();
-    sidebar.agentsOpen = !sidebar.agentsOpen;
+    if (sidebar.agentsClosed.has(sessionId)) sidebar.agentsClosed.delete(sessionId);
+    else sidebar.agentsClosed.add(sessionId);
   }
 
   let dragging = $state(false);
@@ -261,24 +285,42 @@
 
 <svelte:document onclick={outside} />
 
-{#snippet agentButton(row: AgentRow)}
-  {@const run = sidebar.runOf(row.agent.id)}
+{#snippet agentButton(row: AgentRow, info: SessionAgentInfo)}
+  {@const key = rootId(row.agent.id)}
+  {@const run = info.runOf(row.agent.id)}
   {@const live = liveOf(run)}
-  {@const hasJobs = sidebar.busyAgents.has(rootId(row.agent.id))}
+  {@const program = programStatusOf(live, sidebar.unread.has(key))}
+  {@const hasJobs = info.busyAgents.has(key)}
   <button
     type="button"
     class="session agent"
     class:current={row.agent.id === sidebar.viewing}
-    class:blocked={live.state === "blocked"}
+    class:blocked={program.state === "blocked"}
     style:padding-left="{8 + 16 * row.depth}px"
     title={row.agent.id}
     onclick={(event) => {
-      if (inSplit(event)) act().split(row.agent.id);
-      else act().view(row.agent.id);
+      if (inNewTab(event)) act().newTab(row.agent.id);
+      else if (inSplit(event)) act().split(row.agent.id);
+      else if (event.detail <= 1) act().view(row.agent.id);
       picked();
     }}
+    ondblclick={() => {
+      act().newTab(row.agent.id, { fromDoubleClick: true });
+      picked();
+    }}
+    onauxclick={(event) => {
+      if (event.button === 1) {
+        event.preventDefault();
+        act().newTab(row.agent.id);
+        picked();
+      }
+    }}
   >
-    <span class="live {live.state}" class:jobs={live.state === "idle" && hasJobs} title={stateLabel(agentState(run, hasJobs))}></span>
+    <span
+      class="live {program.state}"
+      class:jobs={program.state === "idle" && hasJobs}
+      title={program.state === "done" ? titles.done : stateLabel(agentState(run, hasJobs))}
+    ></span>
     <span class="text">
       <span class="name">{row.agent.title || row.agent.name}</span>
       {#if live.activity}
@@ -368,14 +410,14 @@
           <button
             type="button"
             class="project-header"
-            class:blocked={collapsed && group.liveState === "blocked"}
+            class:blocked={collapsed && group.programState === "blocked"}
             aria-expanded={!collapsed}
             title={group.project || "Other"}
             onclick={() => toggleProject(group.project)}
           >
             <span class="twisty" class:open={!collapsed}>›</span>
-            {#if collapsed && group.liveState}
-              <span class="live {group.liveState}" title={titles[group.liveState]}></span>
+            {#if collapsed && group.programState}
+              <span class="live {group.programState}" title={titles[group.programState]}></span>
             {/if}
             <span class="project-name">{group.label}</span>
             {#if collapsed}
@@ -416,6 +458,14 @@
           {#each page.shown as entry (entry.id)}
             {@const current = entry.id === sidebar.current}
             {@const status = entryLive(entry, sidebar.live, sidebar.liveOverrides)}
+            {@const info = sidebar.sessionAgents[entry.id]}
+            {@const hasChildren = Boolean(info && info.agents.some((agent) => agent.parent))}
+            {@const agentsOpen = hasChildren && !sidebar.agentsClosed.has(entry.id)}
+            {@const shownStatus = agentsOpen && info ? liveOf(info.runOf(entry.id)) : status}
+            {@const program = programStatusOf(shownStatus, sidebar.unread.has(entry.id))}
+            {@const agentGroups = agentsOpen && info
+              ? partitionAgents(info.agents, entry.id, current ? sidebar.viewing : null, info.busyAgents, info.runOf, sidebar.unread)
+              : null}
             {@const ws = workspaceLabel(entry.cwd, group.project)}
             {@const snippet = filterWords.length > 0 ? transcriptHits[entry.id] ?? "" : ""}
             {@const pinnedSession = sidebar.pinnedSessions.has(entry.id)}
@@ -435,21 +485,37 @@
                 <button type="button" class="confirm-no" onclick={() => (confirmingDelete = null)}>Cancel</button>
               </div>
             {:else}
-              <div class="session-row" class:current={current && !sidebar.viewing} class:blocked={status?.state === "blocked"} class:archived>
+              <div
+                class="session-row"
+                class:current={current && !sidebar.viewing}
+                class:blocked={program.state === "blocked"}
+                class:unloaded={!status}
+                class:archived
+              >
                 <button
                   type="button"
                   class="session"
                   data-session={entry.id}
                   title={entry.older_core ? `${entry.id} (held by an older jig)` : entry.cwd || entry.id}
                   onclick={(event) => choose(entry, event)}
+                  ondblclick={() => openInTab(entry, true)}
+                  onauxclick={(event) => {
+                    if (event.button === 1) {
+                      event.preventDefault();
+                      openInTab(entry);
+                    }
+                  }}
                 >
-                  <span class="live {status?.state ?? 'none'}" title={status ? titles[status.state] : undefined}></span>
+                  <span
+                    class="live {program.state === 'idle' ? 'none' : program.state}"
+                    title={program.state === "idle" ? undefined : titles[program.state]}
+                  ></span>
                   <span class="text">
                     <span class="name" class:untitled={!entry.title && !entry.preview}
                       >{entry.title || entry.preview || "Untitled"}</span
                     >
-                    {#if status?.activity}
-                      <span class="activity" class:error={status.state === "error"} class:blocked={status.state === "blocked"}>{status.activity}</span>
+                    {#if shownStatus?.activity}
+                      <span class="activity" class:error={shownStatus.state === "error"} class:blocked={shownStatus.state === "blocked"}>{shownStatus.activity}</span>
                     {/if}
                     {#if snippet}
                       <span class="snippet" title={snippet}>{snippet}</span>
@@ -458,15 +524,15 @@
                       <span class="where" title={entry.cwd}>{ws}</span>
                     {/if}
                   </span>
-                  {#if current && nested}
+                  {#if hasChildren}
                     <span
                       class="twisty"
-                      class:open={sidebar.agentsOpen}
+                      class:open={agentsOpen}
                       role="button"
                       tabindex="0"
-                      title={sidebar.agentsOpen ? "Hide child agents" : "Show child agents"}
-                      onclick={toggleAgents}
-                      onkeydown={(event) => (event.key === "Enter" || event.key === " ") && toggleAgents(event)}>›</span
+                      title={agentsOpen ? "Hide child agents" : "Show child agents"}
+                      onclick={(event) => toggleAgents(event, entry.id)}
+                      onkeydown={(event) => (event.key === "Enter" || event.key === " ") && toggleAgents(event, entry.id)}>›</span
                     >
                   {/if}
                   {#if pinnedSession}
@@ -477,6 +543,20 @@
                   <span class="when">{sessionWhen(entryTimestamp(entry))}</span>
                 </button>
                 <div class="session-actions">
+                  {#if !entry.older_core}
+                    <button
+                      type="button"
+                      class="icon-button row-action tab-session"
+                      title="Open in new tab"
+                      aria-label="Open in new tab"
+                      onclick={() => openInTab(entry)}
+                    >
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <rect x="3" y="4" width="18" height="16" rx="2" />
+                        <path d="M3 9h18M12 12v5M9.5 14.5h5" />
+                      </svg>
+                    </button>
+                  {/if}
                   {#if !small.current && !entry.older_core}
                     <button
                       type="button"
@@ -564,37 +644,40 @@
                 </div>
               </div>
             {/if}
-            {#if current && nested && sidebar.agentsOpen}
+            {#if agentGroups && info}
+              {@const isFinishedOpen = finishedOpen.has(entry.id)}
+              {@const isFinishedExpanded = finishedExpanded.has(entry.id)}
+              {@const finishedPage = visibleFinishedAgents(agentGroups.finished, isFinishedExpanded)}
               {#each agentGroups.active as row (row.agent.id)}
-                {@render agentButton(row)}
+                {@render agentButton(row, info)}
               {/each}
               {#if agentGroups.finished.length > 0}
                 <button
                   type="button"
                   class="finished-toggle"
-                  aria-expanded={finishedOpen}
-                  onclick={() => (finishedOpen = !finishedOpen)}
+                  aria-expanded={isFinishedOpen}
+                  onclick={() => toggleFinishedOpen(entry.id)}
                 >
-                  <span class="twisty" class:open={finishedOpen}>›</span>
+                  <span class="twisty" class:open={isFinishedOpen}>›</span>
                   <span>{agentGroups.finished.length} finished</span>
                 </button>
-                {#if finishedOpen}
+                {#if isFinishedOpen}
                   {#each finishedPage.shown as row (row.agent.id)}
-                    {@render agentButton(row)}
+                    {@render agentButton(row, info)}
                   {/each}
                   {#if finishedPage.hidden > 0}
                     <button
                       type="button"
                       class="more agent-more"
-                      onclick={() => (finishedExpanded = true)}
+                      onclick={() => toggleFinishedExpanded(entry.id)}
                     >
                       Show {finishedPage.hidden} more
                     </button>
-                  {:else if finishedExpanded && agentGroups.finished.length > MAX_FINISHED_AGENTS}
+                  {:else if isFinishedExpanded && agentGroups.finished.length > MAX_FINISHED_AGENTS}
                     <button
                       type="button"
                       class="more agent-more"
-                      onclick={() => (finishedExpanded = false)}
+                      onclick={() => toggleFinishedExpanded(entry.id)}
                     >
                       Show less
                     </button>
@@ -745,6 +828,7 @@
   }
   .live { width: 7px; height: 7px; border-radius: 50%; background: var(--added); flex-shrink: 0; }
   .live.none { background: transparent; }
+  .live.done { background: var(--added); }
   .live.working { background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
   .live.blocked {
     background: var(--warning-dot, var(--warning));
@@ -755,6 +839,9 @@
   .text { flex: 1; min-width: 0; }
   .name, .activity, .snippet, .where { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .name.untitled { color: var(--muted); }
+  .session-row.unloaded .name { color: var(--muted); }
+  .session-row.unloaded .name.untitled { color: var(--faint); }
+  .session-row.unloaded .when { color: var(--faint); }
   .activity { color: var(--muted); font-size: var(--tiny); }
   .activity.error { color: var(--error); }
   .activity.blocked { color: var(--warning); font-weight: 500; }
@@ -765,7 +852,7 @@
   .twisty.open { transform: rotate(90deg); }
   .session.agent { color: var(--muted); }
   .session.agent.current { color: var(--fg); }
-  .session.agent .live:not(.working, .blocked, .error, .jobs) { background: var(--faint); }
+  .session.agent .live:not(.working, .blocked, .error, .done, .jobs) { background: var(--faint); }
   .finished-toggle {
     display: flex; align-items: center; gap: 4px; width: 100%; text-align: left;
     border: 0; border-radius: 6px; padding: 4px 8px 4px 20px; color: var(--muted); font-size: var(--tiny);

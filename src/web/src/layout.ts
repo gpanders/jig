@@ -158,6 +158,18 @@ export function nextTab(layout: Layout, step: number) {
   layout.current = (layout.current + step + count) % count;
 }
 
+/** Moves the tab at `from` to `to`, keeping `layout.current` on the same tab. */
+export function moveTab(layout: Layout, from: number, to: number): boolean {
+  const count = layout.tabs.length;
+  if (from === to || from < 0 || to < 0 || from >= count || to >= count) return false;
+  const [tab] = layout.tabs.splice(from, 1);
+  layout.tabs.splice(to, 0, tab);
+  if (layout.current === from) layout.current = to;
+  else if (from < layout.current && layout.current <= to) layout.current -= 1;
+  else if (to <= layout.current && layout.current < from) layout.current += 1;
+  return true;
+}
+
 /** Focuses `pane` and shows its tab. */
 export function focus(layout: Layout, pane: number) {
   const index = tabOf(layout, pane);

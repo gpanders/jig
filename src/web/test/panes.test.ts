@@ -6,7 +6,7 @@ import { Pane } from "../src/pane.svelte.ts";
 import type { AgentSnapshot } from "$protocol";
 import type { SessionEntry } from "$proxy";
 import { ATTACH_ID, Rpc } from "../src/rpc.ts";
-import { sessionProject } from "../src/sidebar/store.svelte.ts";
+import { groupProgramState, reconcileStatusUnread, sessionProject } from "../src/sidebar/store.svelte.ts";
 import { app, readOptions, shortPath } from "../src/state.svelte.ts";
 
 function setup() {
@@ -407,4 +407,55 @@ test("resync clears session vars until a fresh vars update arrives", () => {
 
   connection.handle({ method: "vars", params: { branch: "next" } });
   assert.deepEqual(connection.session?.vars, { branch: "next" });
+});
+
+test("groupProgramState and reconcileStatusUnread track unread replies without showing idle dots", () => {
+  const mk = (id: string, live: SessionEntry["live"] = null): SessionEntry => ({
+    id,
+    cwd: "/work/repo",
+    vars: null,
+    mtime_ms: 1,
+    preview: "",
+    title: "",
+    locked: live != null,
+    live,
+    activity: null,
+    older_core: false,
+  });
+
+  // Idle loaded sessions do not produce a collapsed project dot; unread replies do.
+  const entries = [mk("s1", "idle"), mk("s2", null)];
+  assert.equal(groupProgramState(entries, { s1: { state: "idle", activity: null } }, {}, new Set()), null);
+  assert.equal(groupProgramState(entries, { s1: { state: "idle", activity: null } }, {}, new Set(["s1"])), "done");
+  assert.equal(
+    groupProgramState(entries, { s1: { state: "working", activity: "Thinking" } }, {}, new Set(["s2"])),
+    "working",
+  );
+  assert.equal(
+    groupProgramState(
+      entries,
+      { s1: { state: "working", activity: "Thinking" } },
+      { s2: { state: "blocked", activity: "Confirm" } },
+      new Set(["s1"]),
+    ),
+    "blocked",
+  );
+
+  // Polling status marks working->idle transitions unread unless the session is visible, and clears on working/error.
+  const unread = new Set<string>();
+  reconcileStatusUnread(
+    { s1: { state: "working", activity: "Run" }, s2: { state: "working", activity: "Run" } },
+    { s1: { state: "idle", activity: null }, s2: { state: "idle", activity: null } },
+    unread,
+    (id) => id === "s1",
+  );
+  assert.deepEqual([...unread], ["s2"]);
+
+  reconcileStatusUnread(
+    { s2: { state: "idle", activity: null } },
+    { s2: { state: "working", activity: "Again" } },
+    unread,
+    () => false,
+  );
+  assert.deepEqual([...unread], []);
 });

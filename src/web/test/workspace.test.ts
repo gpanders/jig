@@ -94,3 +94,32 @@ test("restore skips saved layouts with empty agents and split targets an explici
   workspace.split("column", "c", left.id);
   assert.deepEqual(workspace.panesOf().map((pane) => pane.agent), ["a", "c", "b"]);
 });
+
+test("workspace moves tabs and reports visible transcript sessions in the active tab", () => {
+  const { workspace } = setup();
+  workspace.start("a");
+  workspace.split("row", "b/1");
+  workspace.newTab("c");
+  workspace.newSurfaceTab("d", "surf");
+
+  assert.deepEqual([...workspace.visibleSessions()], []);
+  workspace.selectTab(0);
+  assert.deepEqual([...workspace.visibleSessions()].sort(), ["a", "b"]);
+
+  workspace.moveTab(0, 2);
+  assert.equal(workspace.layout.current, 2);
+  assert.deepEqual(workspace.panesOf(2).map((pane) => pane.agent), ["a", "b/1"]);
+
+  // focusAgent targets an exact agent (root or child); focusSession falls back to any pane of that session.
+  assert.equal(workspace.focusAgent("b/1"), true);
+  assert.equal(workspace.layout.current, 2);
+  assert.equal(workspace.focused?.agent, "b/1");
+  assert.equal(workspace.focusAgent("b/9"), false);
+  assert.equal(workspace.focusSession("d"), false);
+  assert.equal(workspace.focusSession("c"), true);
+  assert.equal(workspace.layout.current, 0);
+  assert.equal(workspace.focused?.agent, "c");
+  assert.equal(workspace.focusSession("b"), true);
+  assert.equal(workspace.layout.current, 2);
+  assert.equal(workspace.focused?.agent, "b/1");
+});

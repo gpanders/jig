@@ -12,6 +12,8 @@ export interface Link {
   /** Opens a connection to the session `id`, whose panes `host` lists. */
   open(id: string, host: PaneHost): Connection;
   close(connection: Connection): void;
+  onRunStarted?(agent: string): void;
+  onRunCompleted?(agent: string): void;
 }
 
 /**
@@ -64,6 +66,12 @@ export class Workspace {
       },
       onSurfaceRemove: (id) => {
         this.#handleSurfaceRemove(connection, id);
+      },
+      onRunStarted: (agent) => {
+        if (agent) this.link.onRunStarted?.(agent);
+      },
+      onRunCompleted: (agent) => {
+        if (agent) this.link.onRunCompleted?.(agent);
       },
     };
     const connection = this.link.open(id, host);
@@ -220,8 +228,77 @@ export class Workspace {
     if (this.layout.tabs[index]) this.layout.current = index;
   }
 
+  moveTab(from: number, to: number): boolean {
+    return model.moveTab(this.layout, from, to);
+  }
+
   zoom() {
     model.zoom(this.layout);
+  }
+
+  /** Agent IDs shown as transcripts in the currently active tab. */
+  visibleAgents(): Set<string> {
+    const ids = new Set<string>();
+    for (const pane of this.panesOf()) {
+      if (pane.surface != null) continue;
+      const agent = rootId(pane.agent);
+      if (agent) ids.add(agent);
+    }
+    return ids;
+  }
+
+  /** Whether any transcript pane in any tab currently shows `agent`. */
+  hasOpenAgent(agent: string): boolean {
+    const target = rootId(agent);
+    if (!target) return false;
+    for (const pane of this.panes.values()) {
+      if (pane.surface == null && rootId(pane.agent) === target) return true;
+    }
+    return false;
+  }
+
+  /** Session IDs shown as transcripts in the currently active tab. */
+  visibleSessions(): Set<string> {
+    const ids = new Set<string>();
+    for (const pane of this.panesOf()) {
+      if (pane.surface != null) continue;
+      const sid = sessionOf(pane.agent);
+      if (sid) ids.add(sid);
+    }
+    return ids;
+  }
+
+  /** Focuses an existing transcript pane showing exact agent `agent`, returning true if found. */
+  focusAgent(agent: string): boolean {
+    const target = rootId(agent);
+    if (!target) return false;
+    const currentPanes = this.panesOf();
+    const match =
+      currentPanes.find((pane) => pane.surface == null && rootId(pane.agent) === target)
+      ?? [...this.panes.values()].find((pane) => pane.surface == null && rootId(pane.agent) === target);
+    if (!match) return false;
+    const tabIndex = model.tabOf(this.layout, match.id);
+    if (tabIndex < 0) return false;
+    this.layout.current = tabIndex;
+    this.focus(match.id);
+    return true;
+  }
+
+  /** Focuses an existing transcript pane showing session `id`, returning true if found. */
+  focusSession(id: string): boolean {
+    const sid = rootId(id);
+    if (!sid) return false;
+    if (this.focusAgent(sid)) return true;
+    const currentPanes = this.panesOf();
+    const match =
+      currentPanes.find((pane) => pane.surface == null && sessionOf(pane.agent) === sid)
+      ?? [...this.panes.values()].find((pane) => pane.surface == null && sessionOf(pane.agent) === sid);
+    if (!match) return false;
+    const tabIndex = model.tabOf(this.layout, match.id);
+    if (tabIndex < 0) return false;
+    this.layout.current = tabIndex;
+    this.focus(match.id);
+    return true;
   }
 
   /** The panes of the tab at `index`. */
