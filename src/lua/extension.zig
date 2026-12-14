@@ -2633,6 +2633,7 @@ const Namespace = struct {
     description: ?[]const u8,
     visibility: ?[]const u8,
     collapse: bool,
+    icon: ?[]const u8,
 };
 
 fn hasNamespace(host: *Host, name: []const u8) bool {
@@ -2653,11 +2654,13 @@ fn toolNamespace(raw: ?State) callconv(.c) c_int {
     const who = "jig.tool.namespace";
     const builder = host.builder orelse lua.raise(state, who ++ ": only available during init", .{});
     c.luaL_checktype(state, 1, c.LUA_TTABLE);
+    const raw_icon = stringField(state, arena, 1, who, "icon", false);
     const ns: Namespace = .{
         .name = stringField(state, arena, 1, who, "name", true) orelse unreachable,
         .description = stringField(state, arena, 1, who, "description", false),
         .visibility = stringField(state, arena, 1, who, "visibility", false),
         .collapse = boolField(state, 1, who, "collapse") orelse false,
+        .icon = if (raw_icon) |text| (if (text.len > 0) text else null) else null,
     };
     checkToolName(state, ns.name);
     if (ns.name[ns.name.len - 1] == '_') lua.raise(state, who ++ ": name cannot end in underscore", .{});
@@ -2774,7 +2777,9 @@ fn readTool(state: State, ns: ?*const Namespace) tools.Tool {
     const icon: ?[]const u8 = icon: {
         const kind = c.lua_getfield(state, 1, "icon");
         defer c.lua_settop(state, -2);
-        if (kind == c.LUA_TNIL) break :icon if (base) |b| b.icon else null;
+        if (kind == c.LUA_TNIL) {
+            break :icon (if (ns) |group| group.icon else null) orelse if (base) |b| b.icon else null;
+        }
         if (kind == c.LUA_TBOOLEAN and c.lua_toboolean(state, -1) == 0) break :icon null;
         if (kind != c.LUA_TSTRING) lua.raise(state, who ++ ": icon must be a string or false", .{});
         const raw = lua.string(state, -1) orelse lua.raise(state, who ++ ": icon must be a string or false", .{});
@@ -11445,27 +11450,44 @@ test "tool namespace registers members and delegates through ctx.tools" {
     defer t.deinit();
     try t.loadClean(
         \\jig.tool.namespace {
-        \\  name = "documents", description = "Project files", visibility = "lua",
+        \\  name = "documents", description = "Project files", visibility = "lua", icon = "book",
         \\  tools = {
         \\    { name = "search", execute = function() return "found" end },
-        \\    { name = "list", visibility = "both", execute = function(ctx)
+        \\    { name = "list", visibility = "both", icon = "search", execute = function(ctx)
         \\        local _, err, text = ctx.tools.documents.search.execute({})
         \\        assert(not err, err)
         \\        return text
         \\    end },
+        \\    { name = "plain", icon = false, execute = function() return "" end },
         \\  },
         \\}
         \\jig.tool.namespace {
-        \\  name = "work", collapse = true,
+        \\  name = "work", collapse = true, icon = "folder",
         \\  tools = { { name = "find-all", extends = "documents.search" } },
         \\}
+        \\jig.tool.namespace {
+        \\  name = "empty_icon", icon = "",
+        \\  tools = {
+        \\    { name = "inherited", extends = "documents.search" },
+        \\    { name = "bare", execute = function() return "" end },
+        \\  },
+        \\}
         \\assert(jig.tools.work["find-all"].name == "work.find-all")
+        \\assert(jig.tools.work["find-all"].icon == "folder")
         \\assert(jig.tools.documents.search.name == "documents.search")
+        \\assert(jig.tools.documents.search.icon == "book")
+        \\assert(jig.tools.documents.list.icon == "search")
+        \\assert(jig.tools.documents.plain.icon == nil)
+        \\assert(jig.tools.empty_icon.inherited.icon == "book")
+        \\assert(jig.tools.empty_icon.bare.icon == nil)
         \\assert(jig.tools.documents__search == nil)
         \\assert(not pcall(jig.tool, { name = "a.b", execute = function() end }))
         \\assert(not pcall(jig.tool, { name = "a__b", execute = function() end }))
         \\assert(not pcall(jig.tool, { name = "documents", execute = function() end }))
         \\assert(not pcall(jig.tool.namespace, { name = "read", tools = { { name = "a", extends = "read" } } }))
+        \\assert(not pcall(jig.tool.namespace, { name = "bad_icon", icon = 42, tools = {
+        \\  { name = "one", extends = "read" },
+        \\} }))
         \\assert(not pcall(jig.tool.namespace, { name = "bad", tools = {
         \\  { name = "one", extends = "read" }, { name = "one", extends = "read" },
         \\} }))
@@ -11480,6 +11502,12 @@ test "tool namespace registers members and delegates through ctx.tools" {
     try testing.expect(!search.collapse);
     try testing.expect(made.find("work__find-all").?.collapse);
     try testing.expectEqualStrings("Project files", search.namespace_description.?);
+    try testing.expectEqualStrings("book", search.icon.?);
+    try testing.expectEqualStrings("search", made.find("documents__list").?.icon.?);
+    try testing.expectEqual(@as(?[]const u8, null), made.find("documents__plain").?.icon);
+    try testing.expectEqualStrings("folder", made.find("work__find-all").?.icon.?);
+    try testing.expectEqualStrings("book", made.find("empty_icon__inherited").?.icon.?);
+    try testing.expectEqual(@as(?[]const u8, null), made.find("empty_icon__bare").?.icon);
     try testing.expectEqual(tools.Visibility.lua, search.visibility);
     try testing.expectEqual(tools.Visibility.both, made.find("documents__list").?.visibility);
     const result = t.call("documents__list", "{}");

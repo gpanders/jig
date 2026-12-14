@@ -184,6 +184,7 @@ jig = {}
 ---@field description? string Shared instructions for the model.
 ---@field visibility? jig.ToolVisibility Default visibility for members.
 ---@field collapse? boolean Summarize this namespace in the Lua tool description. Defaults to false.
+---@field icon? string Default opaque UI icon name for members.
 ---@field tools jig.Tool[] Each member requires a local name.
 
 ---@class jig.ToolRegistration

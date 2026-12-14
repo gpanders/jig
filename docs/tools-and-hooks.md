@@ -64,7 +64,7 @@ A model script calls `jig.tools.documents.guide {}`. An extension calls `ctx.too
 
 Use the dotted string `"documents.guide"` in `extends`, agent tool lists, catalog queries and hooks. For example, set `event.tools["documents.guide"] = nil` in a `turn_start` hook to remove the tool for one turn.
 
-Register each namespace once. Its name cannot match a standalone tool. Member names must be unique within the group. Reserve dots and double underscores for Jig. A namespace name cannot end in an underscore. A member can override the namespace's `visibility`. Jig includes up to 4 KiB of the shared `description` once in the system prompt.
+Register each namespace once. Its name cannot match a standalone tool. Member names must be unique within the group. Reserve dots and double underscores for Jig. A namespace name cannot end in an underscore. A member can override the namespace's `visibility` and `icon` (or pass `icon = false` to clear it). Jig includes up to 4 KiB of the shared `description` once in the system prompt.
 
 By default, the `lua` tool lists signatures for all tools callable from scripts. Set `collapse = true` on a namespace to list only its name and tool count. Scripts can still inspect each signature with `jig.catalog.describe("documents.guide")`.
 
