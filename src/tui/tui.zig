@@ -195,6 +195,8 @@ pub const Tui = struct {
     urgent_frame: bool = true,
     /// Awake clock timestamp in nanoseconds when the last frame was rendered, or 0 before the first frame.
     last_frame_ns: i96 = 0,
+    /// Awake clock deadline until which uncached large PNG uploads are deferred while scrolling.
+    image_settle_until_ns: i96 = 0,
     /// Terminal columns, from the last resize.
     width: u16 = 0,
     /// Terminal rows, from the last resize.
@@ -476,6 +478,7 @@ pub const Tui = struct {
     const replay_page_limit: u32 = 100;
     const replay_min_items: usize = 20;
     const stream_frame_ns: i96 = 16 * std.time.ns_per_ms;
+    const scroll_image_settle_ns: i96 = 75 * std.time.ns_per_ms;
 
     pub fn deinit(self: *Tui) void {
         self.languages.stopAsync();
@@ -1008,7 +1011,11 @@ pub const Tui = struct {
             }
             self.vx.setMouseShape(self.mouse_shape);
             if (self.vx.caps.kitty_graphics) {
-                try self.syncFeedUploads(self.tty.writer());
+                const defer_ms = self.imageSettleDelayMs(now_ns);
+                const deferred = try self.syncFeedUploads(self.tty.writer(), defer_ms != null);
+                if (deferred) if (defer_ms) |delay_ms| {
+                    try self.timers.arm(vxfw.Tick.in(self.io, delay_ms, self.imageSettleWidget()).tick);
+                };
                 try self.icons.send(&self.vx, self.tty.writer(), self.vx.screen.buf);
             }
             const span = trace.begin("tui.render");
@@ -1268,6 +1275,31 @@ pub const Tui = struct {
     fn emptyFramePacerDraw(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const self: *Tui = @ptrCast(@alignCast(ptr));
         return vxfw.Surface.empty(self.framePacerWidget());
+    }
+
+    fn noteScroll(self: *Tui) void {
+        self.image_settle_until_ns = std.Io.Clock.awake.now(self.io).nanoseconds + scroll_image_settle_ns;
+    }
+
+    fn imageSettleDelayMs(self: *const Tui, now_ns: i96) ?u32 {
+        if (self.image_settle_until_ns == 0 or now_ns >= self.image_settle_until_ns) return null;
+        const remaining = self.image_settle_until_ns - now_ns;
+        return @intCast(@max(@divTrunc(remaining + std.time.ns_per_ms - 1, std.time.ns_per_ms), 1));
+    }
+
+    fn imageSettleWidget(self: *Tui) vxfw.Widget {
+        return .{ .userdata = self, .eventHandler = onImageSettle, .drawFn = emptyImageSettleDraw };
+    }
+
+    fn onImageSettle(ptr: *anyopaque, _: *vxfw.EventContext, _: vxfw.Event) anyerror!void {
+        const self: *Tui = @ptrCast(@alignCast(ptr));
+        self.dirty = true;
+        self.urgent_frame = true;
+    }
+
+    fn emptyImageSettleDraw(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const self: *Tui = @ptrCast(@alignCast(ptr));
+        return vxfw.Surface.empty(self.imageSettleWidget());
     }
 
     pub fn handle(self: *Tui, event: Event) !bool {
@@ -2505,16 +2537,23 @@ pub const Tui = struct {
     const Tab = Workspace.Tab;
     pub const Split = Workspace.Split;
 
-    fn syncFeedUploads(self: *Tui, writer: *std.Io.Writer) !void {
+    fn syncFeedUploads(self: *Tui, writer: *std.Io.Writer, defer_large: bool) !bool {
         const vx: ?*vaxis.Vaxis = if (self.opened) &self.vx else null;
-        const cells: []const vaxis.Cell = if (self.opened) self.vx.screen.buf else &.{};
+        const cells: []vaxis.Cell = if (self.opened) self.vx.screen.buf else &.{};
+        const opts: images.Uploads.SendOptions = .{
+            .defer_above_bytes = if (defer_large) images.Uploads.default_defer_bytes else null,
+        };
+        var deferred = false;
         for (self.workspace.feeds.items) |feed| {
             if (self.showsFeed(feed)) {
-                try feed.uploads.send(self.gpa, vx, writer, &feed.transcript.images, cells);
+                if (try feed.uploads.send(self.gpa, vx, writer, &feed.transcript.images, cells, opts)) {
+                    deferred = true;
+                }
             } else if (feed.uploads.sent.count() > 0) {
                 try feed.uploads.deleteAll(vx, writer);
             }
         }
+        return deferred;
     }
 
     fn showsFeed(self: *const Tui, feed: *const Feed) bool {
@@ -3585,9 +3624,14 @@ pub const Tui = struct {
                 }
             }
             if (self.ctx.redraw) self.dirty = true;
-            for (self.workspace.panes.items) |pane| {
-                if (self.shows(pane)) pane.view.afterMouse();
-            }
+            var scrolled = mouse.button == .wheel_up or mouse.button == .wheel_down;
+            for (self.workspace.panes.items) |pane| if (self.shows(pane)) {
+                if (pane.view.bars.is_dragging_vertical_thumb or pane.view.bars.scroll_view.scroll.pending_lines != 0) {
+                    scrolled = true;
+                }
+                pane.view.afterMouse();
+            };
+            if (scrolled) self.noteScroll();
             self.showShape(self.next_shape);
         }
         const target = hits.pop() orelse return;
@@ -6511,11 +6555,16 @@ pub const Tui = struct {
             .open_editor => try self.openEditor(args),
             .paste_image => try self.pasteImage(),
             .page_up => {
+                self.noteScroll();
                 self.pane.view.pageUp();
                 try self.maybeLoadEarlier(self.pane);
             },
-            .page_down => self.pane.view.pageDown(),
+            .page_down => {
+                self.noteScroll();
+                self.pane.view.pageDown();
+            },
             .scroll_bottom => {
+                self.noteScroll();
                 if (self.hasActiveMode("transcript")) self.popModeNamed("transcript");
                 self.pane.view.toBottom();
             },
@@ -9794,16 +9843,35 @@ test "syncFeedUploads frees uploaded images of hidden tabs" {
 
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    const cell = [_]vaxis.Cell{.{ .image = .{ .img_id = pic.id, .options = .{} } }};
-    try root_feed.uploads.send(testing.allocator, null, &out.writer, &root_feed.transcript.images, &cell);
+    var cell = [_]vaxis.Cell{.{ .image = .{ .img_id = pic.id, .options = .{} } }};
+    _ = try root_feed.uploads.send(testing.allocator, null, &out.writer, &root_feed.transcript.images, &cell, .{});
     try testing.expectEqual(@as(usize, 1), root_feed.uploads.sent.count());
 
     try tui.openPane("s/1", .tab);
     out.clearRetainingCapacity();
-    try tui.syncFeedUploads(&out.writer);
+    try testing.expect(!try tui.syncFeedUploads(&out.writer, false));
     try testing.expectEqual(@as(usize, 0), root_feed.uploads.sent.count());
     try testing.expectEqual(@as(u64, 0), root_feed.uploads.total_bytes);
     try testing.expect(std.mem.find(u8, out.written(), "a=d,d=I") != null);
+}
+
+test "scroll actions defer large uncached image uploads until the settle window elapses" {
+    var sim: helpers.Sim = undefined;
+    try sim.init(.{});
+    defer sim.deinit();
+    const io = try sim.io(0);
+    var harness: Harness = undefined;
+    try harness.init(io);
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+    try testing.expectEqual(@as(?u32, null), tui.imageSettleDelayMs(t0));
+
+    try harness.key(vaxis.Key.page_up);
+    try testing.expectEqual(@as(?u32, 75), tui.imageSettleDelayMs(t0));
+    try testing.expectEqual(@as(?u32, 25), tui.imageSettleDelayMs(t0 + 50 * std.time.ns_per_ms));
+    try testing.expectEqual(@as(?u32, null), tui.imageSettleDelayMs(t0 + 75 * std.time.ns_per_ms));
 }
 
 test "a call that runs in a pane without the focus turns the spinner" {

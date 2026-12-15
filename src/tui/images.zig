@@ -252,6 +252,14 @@ pub fn animateLoop(vx: ?*vaxis.Vaxis, writer: *std.Io.Writer, id: u32, gap_ms: u
 /// not exhaust the terminal's image storage quota and evict UI icons.
 pub const Uploads = struct {
     pub const default_max_bytes: u64 = 8 * 1024 * 1024;
+    pub const default_defer_bytes: u64 = 512 * 1024;
+
+    pub const SendOptions = struct {
+        /// When non-null, uncached images whose decoded RGBA size exceeds this
+        /// limit are deferred instead of transmitted on this frame, and their
+        /// cells are cleared so a later settle frame places them cleanly.
+        defer_above_bytes: ?u64 = null,
+    };
 
     const Sent = struct {
         bytes: u64,
@@ -320,30 +328,41 @@ pub const Uploads = struct {
         }
     }
 
+    fn clearDeferredCell(cell: *vaxis.Cell, is_placeholder: bool) void {
+        cell.image = null;
+        if (is_placeholder) {
+            cell.char = .{ .grapheme = " ", .width = 1 };
+            cell.style.fg = .default;
+            cell.style.ul = .default;
+        }
+    }
+
     /// Sends each image of `images` that `cells` place and the terminal lacks.
     /// Evicts oldest off-screen images before transmitting new ones when the
-    /// byte budget would be exceeded. When the store emptied since the last
-    /// call, first deletes the terminal's previously uploaded copies.
+    /// byte budget would be exceeded. Returns true when at least one uncached
+    /// image was deferred by `opts.defer_above_bytes`.
     pub fn send(
         self: *Uploads,
         gpa: Allocator,
         vx: ?*vaxis.Vaxis,
         writer: *std.Io.Writer,
         images: *const Images,
-        cells: []const vaxis.Cell,
-    ) (Allocator.Error || std.Io.Writer.Error)!void {
+        cells: []vaxis.Cell,
+        opts: SendOptions,
+    ) (Allocator.Error || std.Io.Writer.Error)!bool {
         if (self.epoch != images.epoch) {
             self.epoch = images.epoch;
             try self.deleteAll(vx, writer);
         }
-        if (images.count() == 0 and self.sent.count() == 0) return;
+        if (images.count() == 0 and self.sent.count() == 0) return false;
         self.advanceFrame();
 
         var missing: std.ArrayList(u32) = .empty;
         defer missing.deinit(gpa);
         var incoming_bytes: u64 = 0;
+        var deferred = false;
 
-        for (cells) |cell| {
+        for (cells) |*cell| {
             const placement = cell.image orelse continue;
             const id = placement.img_id;
             if (self.sent.getPtr(id)) |entry| {
@@ -351,6 +370,11 @@ pub const Uploads = struct {
                 continue;
             }
             const entry = images.getEntry(id) orelse continue;
+            if (opts.defer_above_bytes) |limit| if (entry.bytes > limit) {
+                clearDeferredCell(cell, placement.placeholder != null);
+                deferred = true;
+                continue;
+            };
             if (std.mem.findScalar(u32, missing.items, id) != null) continue;
             try missing.append(gpa, id);
             incoming_bytes +|= entry.bytes;
@@ -366,6 +390,7 @@ pub const Uploads = struct {
             try self.sent.put(gpa, id, .{ .bytes = entry.bytes, .last_frame = self.frame });
             self.total_bytes += entry.bytes;
         }
+        return deferred;
     }
 };
 
@@ -424,15 +449,15 @@ test "two stores reserve distinct ids from vaxis" {
 
     var uploads: Uploads = .{};
     defer uploads.deinit(testing.allocator);
-    const cells = [_]vaxis.Cell{.{ .image = .{ .img_id = a.id, .options = .{} } }};
-    try uploads.send(testing.allocator, &vx, &writer.writer, &first, &cells);
+    var cells = [_]vaxis.Cell{.{ .image = .{ .img_id = a.id, .options = .{} } }};
+    _ = try uploads.send(testing.allocator, &vx, &writer.writer, &first, &cells, .{});
     const want_tx = try testing.allocator.print("\x1b_Gf=100,i={d},q=2;" ++ test_png ++ "\x1b\\", .{a.id});
     defer testing.allocator.free(want_tx);
     try testing.expectEqualStrings(want_tx, writer.written());
 
     writer.clearRetainingCapacity();
     first.clear(testing.allocator);
-    try uploads.send(testing.allocator, &vx, &writer.writer, &first, &.{});
+    _ = try uploads.send(testing.allocator, &vx, &writer.writer, &first, &.{}, .{});
     const want_del = try testing.allocator.print("\x1b_Ga=d,d=I,i={d},q=1\x1b\\", .{a.id});
     defer testing.allocator.free(want_del);
     try testing.expectEqualStrings(want_del, writer.written());
@@ -457,23 +482,23 @@ test "each placed image goes to the terminal once, and again after the store emp
     var uploads: Uploads = .{};
     defer uploads.deinit(testing.allocator);
     const placed: vaxis.Cell = .{ .image = .{ .img_id = picture.id, .options = .{} } };
-    const cells = [_]vaxis.Cell{ .{}, placed, placed, .{ .image = .{ .img_id = 9, .options = .{} } } };
+    var cells = [_]vaxis.Cell{ .{}, placed, placed, .{ .image = .{ .img_id = 9, .options = .{} } } };
 
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try uploads.send(testing.allocator, null, &out.writer, &store, &cells);
+    _ = try uploads.send(testing.allocator, null, &out.writer, &store, &cells, .{});
     const want_first = try testing.allocator.print("\x1b_Gf=100,i={d},q=2;" ++ test_png ++ "\x1b\\", .{picture.id});
     defer testing.allocator.free(want_first);
     try testing.expectEqualStrings(want_first, out.written());
 
     out.clearRetainingCapacity();
-    try uploads.send(testing.allocator, null, &out.writer, &store, &cells);
+    _ = try uploads.send(testing.allocator, null, &out.writer, &store, &cells, .{});
     try testing.expectEqualStrings("", out.written());
 
     store.clear(testing.allocator);
     const next_picture = (try store.add(testing.allocator, test_png)).?;
-    const next_cells = [_]vaxis.Cell{.{ .image = .{ .img_id = next_picture.id, .options = .{} } }};
-    try uploads.send(testing.allocator, null, &out.writer, &store, &next_cells);
+    var next_cells = [_]vaxis.Cell{.{ .image = .{ .img_id = next_picture.id, .options = .{} } }};
+    _ = try uploads.send(testing.allocator, null, &out.writer, &store, &next_cells, .{});
     const want_reload = try testing.allocator.print(
         "\x1b_Ga=d,d=I,i={d},q=2\x1b\\\x1b_Gf=100,i={d},q=2;" ++ test_png ++ "\x1b\\",
         .{ picture.id, next_picture.id },
@@ -483,7 +508,7 @@ test "each placed image goes to the terminal once, and again after the store emp
 
     out.clearRetainingCapacity();
     uploads.markMissing();
-    try uploads.send(testing.allocator, null, &out.writer, &store, &next_cells);
+    _ = try uploads.send(testing.allocator, null, &out.writer, &store, &next_cells, .{});
     const want_reupload = try testing.allocator.print(
         "\x1b_Gf=100,i={d},q=2;" ++ test_png ++ "\x1b\\",
         .{next_picture.id},
@@ -527,27 +552,27 @@ test "uploads evicts oldest off-screen images before transmitting new ones withi
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
 
-    const cell_a = [_]vaxis.Cell{.{ .image = .{ .img_id = a.id, .options = .{} } }};
-    const cell_b = [_]vaxis.Cell{.{ .image = .{ .img_id = b.id, .options = .{} } }};
-    const cell_c = [_]vaxis.Cell{.{ .image = .{ .img_id = c.id, .options = .{} } }};
-    const cells_ac = [_]vaxis.Cell{
+    var cell_a = [_]vaxis.Cell{.{ .image = .{ .img_id = a.id, .options = .{} } }};
+    var cell_b = [_]vaxis.Cell{.{ .image = .{ .img_id = b.id, .options = .{} } }};
+    var cell_c = [_]vaxis.Cell{.{ .image = .{ .img_id = c.id, .options = .{} } }};
+    var cells_ac = [_]vaxis.Cell{
         .{ .image = .{ .img_id = a.id, .options = .{} } },
         .{ .image = .{ .img_id = c.id, .options = .{} } },
     };
 
-    try uploads.send(testing.allocator, null, &out.writer, &store, &cell_a);
+    _ = try uploads.send(testing.allocator, null, &out.writer, &store, &cell_a, .{});
     try testing.expectEqual(@as(u64, 24), uploads.total_bytes);
 
     out.clearRetainingCapacity();
-    try uploads.send(testing.allocator, null, &out.writer, &store, &cell_b);
+    _ = try uploads.send(testing.allocator, null, &out.writer, &store, &cell_b, .{});
     try testing.expectEqual(@as(u64, 48), uploads.total_bytes);
 
     out.clearRetainingCapacity();
-    try uploads.send(testing.allocator, null, &out.writer, &store, &cell_a);
+    _ = try uploads.send(testing.allocator, null, &out.writer, &store, &cell_a, .{});
     try testing.expectEqualStrings("", out.written());
 
     out.clearRetainingCapacity();
-    try uploads.send(testing.allocator, null, &out.writer, &store, &cell_c);
+    _ = try uploads.send(testing.allocator, null, &out.writer, &store, &cell_c, .{});
     const want_evict_then_tx = try testing.allocator.print(
         "\x1b_Ga=d,d=I,i={d},q=2\x1b\\\x1b_Gf=100,i={d},q=2;" ++ test_png ++ "\x1b\\",
         .{ b.id, c.id },
@@ -558,20 +583,74 @@ test "uploads evicts oldest off-screen images before transmitting new ones withi
 
     out.clearRetainingCapacity();
     uploads.max_bytes = 24;
-    try uploads.send(testing.allocator, null, &out.writer, &store, &cells_ac);
+    _ = try uploads.send(testing.allocator, null, &out.writer, &store, &cells_ac, .{});
     try testing.expectEqualStrings("", out.written());
     try testing.expectEqual(@as(u64, 48), uploads.total_bytes);
 
     out.clearRetainingCapacity();
-    try uploads.send(testing.allocator, null, &out.writer, &store, &.{});
+    _ = try uploads.send(testing.allocator, null, &out.writer, &store, &.{}, .{});
     try testing.expectEqual(@as(u64, 24), uploads.total_bytes);
 
     out.clearRetainingCapacity();
-    try uploads.send(testing.allocator, null, &out.writer, &store, &cell_b);
+    _ = try uploads.send(testing.allocator, null, &out.writer, &store, &cell_b, .{});
     try testing.expect(std.mem.find(u8, out.written(), "a=d,d=I") != null);
     try testing.expect(std.mem.find(u8, out.written(), "f=100,") != null);
     try testing.expectEqual(@as(u64, 24), uploads.total_bytes);
 
     uploads.markMissing();
     try testing.expectEqual(@as(u64, 0), uploads.total_bytes);
+}
+
+test "uploads defers large uncached images and clears their cells while keeping cached images" {
+    var store: Images = .{};
+    defer store.deinit(testing.allocator);
+    const cached = (try store.add(testing.allocator, test_png)).?;
+    const uncached = (try store.add(testing.allocator, test_png)).?;
+
+    var uploads: Uploads = .{};
+    defer uploads.deinit(testing.allocator);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+
+    var prime = [_]vaxis.Cell{.{ .image = .{ .img_id = cached.id, .options = .{} } }};
+    try testing.expect(!try uploads.send(testing.allocator, null, &out.writer, &store, &prime, .{}));
+
+    out.clearRetainingCapacity();
+    var cells = [_]vaxis.Cell{
+        .{
+            .char = .{ .grapheme = "X", .width = 1 },
+            .style = .{ .fg = .{ .rgb = .{ 1, 2, 3 } }, .ul = .{ .rgb = .{ 4, 5, 6 } } },
+            .image = .{ .img_id = cached.id, .options = .{}, .placeholder = .{ .row = 0, .col = 0 } },
+        },
+        .{
+            .char = .{ .grapheme = "X", .width = 1 },
+            .style = .{ .fg = .{ .rgb = .{ 1, 2, 3 } }, .ul = .{ .rgb = .{ 4, 5, 6 } } },
+            .image = .{ .img_id = uncached.id, .options = .{}, .placeholder = .{ .row = 0, .col = 0 } },
+        },
+        .{
+            .image = .{ .img_id = uncached.id, .options = .{} },
+        },
+    };
+    const deferred = try uploads.send(
+        testing.allocator,
+        null,
+        &out.writer,
+        &store,
+        &cells,
+        .{ .defer_above_bytes = 16 },
+    );
+    try testing.expect(deferred);
+    try testing.expectEqualStrings("", out.written());
+    try testing.expect(cells[0].image != null);
+    try testing.expectEqualStrings("X", cells[0].char.grapheme);
+    try testing.expectEqual(@as(?vaxis.Image.Placement, null), cells[1].image);
+    try testing.expectEqualStrings(" ", cells[1].char.grapheme);
+    try testing.expectEqual(vaxis.Color.default, cells[1].style.fg);
+    try testing.expectEqual(vaxis.Color.default, cells[1].style.ul);
+    try testing.expectEqual(@as(?vaxis.Image.Placement, null), cells[2].image);
+
+    var settle = [_]vaxis.Cell{.{ .image = .{ .img_id = uncached.id, .options = .{} } }};
+    try testing.expect(!try uploads.send(testing.allocator, null, &out.writer, &store, &settle, .{}));
+    try testing.expect(std.mem.find(u8, out.written(), "f=100,") != null);
+    try testing.expect(settle[0].image != null);
 }
