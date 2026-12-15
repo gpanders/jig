@@ -23,6 +23,12 @@ pub fn tui40(h: *Harness) !Result {
     return tui(h, 40 << 20);
 }
 
+pub fn pages10(h: *Harness) !Result {
+    return pages(h, 10 << 20);
+}
+
+const page_limit = 100;
+
 const Context = struct {
     h: *Harness,
     file: Journal.File,
@@ -32,6 +38,16 @@ const Context = struct {
 /// From a new TUI to its first frame: the attach, the replay messages of
 /// the session, and one draw.
 fn tui(h: *Harness, bytes: usize) !Result {
+    return run(h, bytes, tuiRun);
+}
+
+/// From a new TUI to the start of the session, one page at a time: the
+/// latest page, then each earlier page with a frame drawn after each.
+fn pages(h: *Harness, bytes: usize) !Result {
+    return run(h, bytes, pagesRun);
+}
+
+fn run(h: *Harness, bytes: usize, comptime body: fn (*Context) anyerror!void) !Result {
     var arena_state: std.heap.ArenaAllocator = .init(h.setup);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -54,7 +70,7 @@ fn tui(h: *Harness, bytes: usize) !Result {
             .{},
         ),
     };
-    return h.measure(&ctx, tuiRun);
+    return h.measure(&ctx, body);
 }
 
 fn tuiRun(ctx: *Context) !void {
@@ -64,14 +80,7 @@ fn tuiRun(ctx: *Context) !void {
     ui.width = cols;
     var core: Core = .{ .gpa = gpa, .ui = ui };
     defer core.deinit();
-    try ui.attach(core.sink());
-    try core.answer(.{ .result = .{ .attach = .{
-        .options = .{ .text = try gpa.dupe(u8, ctx.options) },
-        .snapshot = .{ .session = .{ .model = try gpa.dupe(u8, "bench/model"), .cwd = try gpa.dupe(u8, "/work") } },
-    } } });
-    while (core.answered < core.requests.items.len) {
-        try core.answer(.{ .result = .done(core.requests.items[core.answered].method) });
-    }
+    try attach(ctx, &core);
 
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -82,6 +91,40 @@ fn tuiRun(ctx: *Context) !void {
 
     var screen = try vaxis.Screen.init(gpa, .{ .rows = rows, .cols = cols, .x_pixel = 0, .y_pixel = 0 });
     defer screen.deinit(gpa);
+    try draw(ui, &screen);
+}
+
+fn pagesRun(ctx: *Context) !void {
+    const gpa = ctx.h.allocator();
+    const ui = try Tui.init(gpa, ctx.h.io);
+    defer ui.deinit();
+    ui.width = cols;
+    var core: Core = .{ .gpa = gpa, .ui = ui };
+    defer core.deinit();
+    try attach(ctx, &core);
+
+    var screen = try vaxis.Screen.init(gpa, .{ .rows = rows, .cols = cols, .x_pixel = 0, .y_pixel = 0 });
+    defer screen.deinit(gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+
+    try core.deliver(.{ .replay_started = .{} });
+    var cursor = try replay.messages(gpa, arena_state.allocator(), &ctx.file, null, page_limit, &core);
+    try core.deliver(.{ .replay_ended = .{ .cursor = cursor } });
+    try draw(ui, &screen);
+    ui.pane.view.follow = false;
+    while (cursor) |before| {
+        ui.pane.view.bars.scroll_view.scroll = .{ .top = 0 };
+        _ = arena_state.reset(.retain_capacity);
+        try core.deliver(.{ .replay_started = .{ .prepend = true } });
+        cursor = try replay.messages(gpa, arena_state.allocator(), &ctx.file, before, page_limit, &core);
+        try core.deliver(.{ .replay_ended = .{ .cursor = cursor } });
+        if (core.failure) |err| return err;
+        try draw(ui, &screen);
+    }
+}
+
+fn draw(ui: *Tui, screen: *vaxis.Screen) !void {
     try ui.draw(.{
         .x_off = 0,
         .y_off = 0,
@@ -89,8 +132,20 @@ fn tuiRun(ctx: *Context) !void {
         .parent_y_off = 0,
         .width = cols,
         .height = rows,
-        .screen = &screen,
+        .screen = screen,
     });
+}
+
+fn attach(ctx: *Context, core: *Core) !void {
+    const gpa = ctx.h.allocator();
+    try core.ui.attach(core.sink());
+    try core.answer(.{ .result = .{ .attach = .{
+        .options = .{ .text = try gpa.dupe(u8, ctx.options) },
+        .snapshot = .{ .session = .{ .model = try gpa.dupe(u8, "bench/model"), .cwd = try gpa.dupe(u8, "/work") } },
+    } } });
+    while (core.answered < core.requests.items.len) {
+        try core.answer(.{ .result = .done(core.requests.items[core.answered].method) });
+    }
 }
 
 /// Answers the TUI's requests and hands it the messages of a core.

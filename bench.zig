@@ -104,6 +104,13 @@ const families = [_]Family{
         .benchmarks = &.{.{ .name = "replay.tui 40 MB", .run = replay.tui40 }},
     },
     .{
+        .name = "replay.pages",
+        .description = "Starts a TUI on a 10 MB session and loads it one replay page at a time, " ++
+            "from the latest page to the start, with the view scrolled to the top. " ++
+            "It draws a frame after each page.",
+        .benchmarks = &.{.{ .name = "replay.pages 10 MB", .run = replay.pages10 }},
+    },
+    .{
         .name = "tui.icons",
         .description = "Rasterizes TUI vector icons with z2d and measures per-frame cache lookup, " ++
             "upload check, and modal draw.",
