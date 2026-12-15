@@ -164,11 +164,31 @@ fn pieceOf(
         switch (span.animation) {
             .frames => |interval_ms| {
                 const frames = span.text;
+                const spin_style = merge(style, theme.spinner);
+                if (std.mem.eql(u8, frames, ui_spinner.default.frames)) if (frame.icons) |cache| {
+                    const fg = tui_icons.styleForeground(spin_style, frame.palette);
+                    const placed = try cache.resolveSpinner(
+                        interval_ms,
+                        frame.now_ms,
+                        fg,
+                        frame.palette,
+                        ctx.cell_size,
+                    );
+                    if (placed) |icon| {
+                        try key_spans.append(ctx.arena, .{
+                            .col = @intCast(@min(width, std.math.maxInt(u16))),
+                            .placed = icon,
+                        });
+                        text.appendAssumeCapacity(.{ .text = " ", .style = spin_style });
+                        width += 1;
+                        continue;
+                    }
+                };
                 const shown = ui_spinner.frameAt(frames, interval_ms, frame.now_ms);
                 var widest: usize = 0;
                 var each = std.mem.splitScalar(u8, frames, '\n');
                 while (each.next()) |one| widest = @max(widest, ctx.stringWidth(one));
-                text.appendAssumeCapacity(.{ .text = shown, .style = merge(style, theme.spinner) });
+                text.appendAssumeCapacity(.{ .text = shown, .style = spin_style });
                 const pad = widest - ctx.stringWidth(shown);
                 if (pad > 0) text.appendAssumeCapacity(.{ .text = try blank(ctx.arena, pad), .style = style });
                 width += widest;
@@ -228,6 +248,46 @@ fn pieceOf(
 }
 
 const testing = std.testing;
+
+test "default spinner span renders rotating and native-animated vector frames when icons are enabled" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+    const working: Segment = &.{
+        .{ .text = ui_spinner.default.frames, .animation = .{ .frames = ui_spinner.default.interval_ms } },
+        .{ .text = " Working" },
+    };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena,
+        .min = .{},
+        .max = .{ .width = 20, .height = 1 },
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+
+    const owner: vxfw.Widget = .{ .userdata = undefined, .drawFn = undefined };
+    var cycled: tui_icons.Icons = .init(testing.allocator);
+    defer cycled.deinit();
+    const first = try row(ctx, owner, &themes.default, 20, &.{working}, .{ .now_ms = 0, .icons = &cycled });
+    const next = try row(ctx, owner, &themes.default, 20, &.{working}, .{ .now_ms = 83, .icons = &cycled });
+    const id0 = first.children[0].surface.buffer[0].image orelse return error.TestUnexpectedResult;
+    const id1 = next.children[0].surface.buffer[0].image orelse return error.TestUnexpectedResult;
+    try testing.expect(id0.img_id != id1.img_id);
+
+    var native: tui_icons.Icons = .init(testing.allocator);
+    defer native.deinit();
+    native.native_animation = true;
+    const n0 = try row(ctx, owner, &themes.default, 20, &.{working}, .{ .now_ms = 0, .icons = &native });
+    const n1 = try row(ctx, owner, &themes.default, 20, &.{working}, .{ .now_ms = 83, .icons = &native });
+    const nid0 = n0.children[0].surface.buffer[0].image orelse return error.TestUnexpectedResult;
+    const nid1 = n1.children[0].surface.buffer[0].image orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(nid0.img_id, nid1.img_id);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try native.send(null, &out.writer, n0.children[0].surface.buffer);
+    try testing.expect(std.mem.find(u8, out.written(), "a=f,") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "a=a,") != null);
+}
 
 test "spinner span renders current frame in widest-frame width" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);

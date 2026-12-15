@@ -22,6 +22,8 @@ pub const Mark = struct {
     /// Optional named vector icon overriding `glyph` when the terminal supports
     /// kitty graphics and the icon resolves.
     icon: ?[]const u8 = null,
+    /// Optional vector spinner cadence and timestamp overriding `glyph`.
+    spinner: ?struct { interval_ms: u16, now_ms: i64 } = null,
 };
 
 pub const Gutter = struct {
@@ -50,10 +52,16 @@ pub const Gutter = struct {
         var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(ctx.arena, 2);
         children.appendAssumeCapacity(.{ .origin = .{ .row = 0, .col = 0 }, .surface = padded });
         if (self.mark) |mark| {
-            if (!self.repeat) if (self.icons) |cache| if (mark.icon) |icon_name| {
+            if (!self.repeat) if (self.icons) |cache| {
                 const color = tui_icons.styleForeground(mark.style, self.palette);
-                if (try cache.resolveCols(icon_name, 1, color, self.palette, ctx.cell_size)) |placed| {
-                    const icon_surf = try tui_icons.iconSurface(ctx.arena, self.widget(), placed, mark.style);
+                const placed: ?tui_icons.Placement = if (mark.spinner) |spin|
+                    try cache.resolveSpinner(spin.interval_ms, spin.now_ms, color, self.palette, ctx.cell_size)
+                else if (mark.icon) |icon_name|
+                    try cache.resolveCols(icon_name, 1, color, self.palette, ctx.cell_size)
+                else
+                    null;
+                if (placed) |icon| {
+                    const icon_surf = try tui_icons.iconSurface(ctx.arena, self.widget(), icon, mark.style);
                     children.appendAssumeCapacity(.{ .origin = .{ .row = 0, .col = 0 }, .surface = icon_surf });
                     return .{
                         .size = padded.size,

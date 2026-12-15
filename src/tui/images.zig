@@ -112,6 +112,46 @@ pub fn transmitRgba(
     try cmd.writeChunked(writer, rgba_b64);
 }
 
+/// Appends one straight RGBA animation frame (base64) of `width` by `height`
+/// pixels to existing image `id` with `gap_ms` display duration (`a=f`).
+pub fn transmitFrame(
+    writer: *std.Io.Writer,
+    id: u32,
+    width: u16,
+    height: u16,
+    rgba_b64: []const u8,
+    gap_ms: u16,
+) std.Io.Writer.Error!void {
+    std.debug.assert(width > 0);
+    std.debug.assert(height > 0);
+    std.debug.assert(rgba_b64.len == base64.Encoder.calcSize(@as(usize, width) * height * 4));
+    const cmd: kitty.Command = .{
+        .op = .{ .frame = .{
+            .transmission = .{ .format = .rgba, .width = width, .height = height },
+            .gap = @intCast(@max(gap_ms, 1)),
+        } },
+        .image_id = id,
+        .quiet = .all,
+    };
+    try cmd.writeChunked(writer, rgba_b64);
+}
+
+/// Starts infinite animation playback on image `id` and sets frame 1's gap to
+/// `gap_ms` (`a=a,s=3,v=1`).
+pub fn animateLoop(writer: *std.Io.Writer, id: u32, gap_ms: u16) std.Io.Writer.Error!void {
+    const cmd: kitty.Command = .{
+        .op = .{ .animate = .{
+            .state = .loop,
+            .loops = 1,
+            .frame = 1,
+            .gap = @intCast(@max(gap_ms, 1)),
+        } },
+        .image_id = id,
+        .quiet = .all,
+    };
+    try cmd.write(writer, null);
+}
+
 /// Which images of one store the terminal holds.
 pub const Uploads = struct {
     sent: std.DynamicBitSetUnmanaged = .{},
@@ -275,4 +315,15 @@ test "transmitRgba emits a kitty graphics f=32 header with pixel dimensions" {
     );
     defer testing.allocator.free(expected);
     try testing.expectEqualStrings(expected, out.written());
+}
+
+test "transmitFrame and animateLoop emit kitty animation commands" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try transmitFrame(&out.writer, ui_base + 1, 1, 1, "AAAAAA==", 83);
+    try animateLoop(&out.writer, ui_base + 1, 83);
+    try testing.expect(std.mem.find(u8, out.written(), "a=f,") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "z=83") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "a=a,") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "s=3,v=1") != null);
 }

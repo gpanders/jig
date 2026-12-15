@@ -1120,7 +1120,14 @@ pub const AnimMark = struct {
     pub fn resolve(self: AnimMark, now_ms: i64, palette: *const ui_spinner.Palette) gutters.Mark {
         return switch (self.animation) {
             .none => .{ .glyph = self.text, .style = self.style },
-            .frames => |ms| .{ .glyph = ui_spinner.frameAt(self.text, ms, now_ms), .style = self.style },
+            .frames => |ms| .{
+                .glyph = ui_spinner.frameAt(self.text, ms, now_ms),
+                .style = self.style,
+                .spinner = if (std.mem.eql(u8, self.text, ui_spinner.default.frames))
+                    .{ .interval_ms = ms, .now_ms = now_ms }
+                else
+                    null,
+            },
             .pulse => |ms| .{
                 .glyph = self.text,
                 .style = ui_spinner.pulseStyle(self.style, ms, now_ms, palette),

@@ -6258,6 +6258,10 @@ pub const Tui = struct {
         defer self.dialogs.open.unlockPointers();
         self.screen.dialogs = &self.dialogs;
         self.screen.info = &self.info;
+        self.icons.native_animation = self.opened and
+            self.vx.caps.kitty_graphics and
+            self.vx.caps.kitty_graphics_features.animation and
+            !self.vx.caps.kitty_graphics_features_guessed;
         self.screen.icons = if (self.opened and self.vx.caps.kitty_graphics) &self.icons else null;
         self.screen.placeholders = self.opened and
             self.vx.caps.kitty_graphics and

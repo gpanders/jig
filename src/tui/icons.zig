@@ -54,6 +54,8 @@ const Entry = struct {
     id: u32,
     key: Key,
     rgba_b64: []u8,
+    extra_frames: [][]u8 = &.{},
+    gap_ms: u16 = 0,
     uploaded: bool = false,
 };
 
@@ -66,6 +68,7 @@ const OwnedOverride = struct {
 pub const Icons = struct {
     gpa: Allocator,
     enabled: bool = true,
+    native_animation: bool = false,
     overrides: std.ArrayList(OwnedOverride) = .empty,
     entries: std.ArrayList(Entry) = .empty,
     cell_size: vxfw.Size = .{},
@@ -88,6 +91,8 @@ pub const Icons = struct {
         for (self.entries.items) |entry| {
             self.gpa.free(entry.key.name);
             self.gpa.free(entry.rgba_b64);
+            for (entry.extra_frames) |frame| self.gpa.free(frame);
+            if (entry.extra_frames.len > 0) self.gpa.free(entry.extra_frames);
         }
         self.entries.clearRetainingCapacity();
         self.pending_uploads = 0;
@@ -249,6 +254,70 @@ pub const Icons = struct {
         return .{ .id = id, .cols = cols, .rows = 1 };
     }
 
+    /// Resolves a 1-column rotating vector spinner tinted with `color`.
+    /// Uses one native kitty animated image when `native_animation` is true,
+    /// and cycles cached static frames otherwise.
+    pub fn resolveSpinner(
+        self: *Icons,
+        interval_ms: u16,
+        now_ms: i64,
+        color: vaxis.Color,
+        palette: *const ui_spinner.Palette,
+        cell_size: vxfw.Size,
+    ) Allocator.Error!?Placement {
+        if (!self.enabled) return null;
+        if (!self.native_animation) {
+            return self.resolveCols(spinnerFrameName(interval_ms, now_ms), 1, color, palette, cell_size);
+        }
+        const cell = effectiveCell(cell_size);
+        if (self.entries.items.len > 0 and
+            (self.cell_size.width != cell.width or self.cell_size.height != cell.height))
+        {
+            self.clearEntries();
+            self.needs_delete = true;
+        }
+        self.cell_size = cell;
+        const px_w = @min(cell.width, max_canvas_px);
+        const px_h = @min(cell.height, max_canvas_px);
+        const rgb = colorToRgb(color, palette);
+        const anim_key = "spinner-anim";
+        for (self.entries.items) |entry| {
+            if (entry.gap_ms == @max(interval_ms, 1) and entry.key.matches(anim_key, rgb, px_w, px_h, false)) {
+                return .{ .id = entry.id, .cols = 1, .rows = 1 };
+            }
+        }
+        if (self.entries.items.len >= max_entries) {
+            self.clearEntries();
+            self.needs_delete = true;
+        }
+        const first_src = self.sourceFor(spinner_frame_names[0]) orelse return null;
+        const first_b64 = (try svg.rasterizeBase64(self.gpa, first_src, rgb, px_w, px_h)) orelse return null;
+        errdefer self.gpa.free(first_b64);
+        const extras = try self.gpa.alloc([]u8, spinner_frame_count - 1);
+        var built: usize = 0;
+        errdefer {
+            for (extras[0..built]) |frame| self.gpa.free(frame);
+            self.gpa.free(extras);
+        }
+        for (spinner_frame_names[1..], 0..) |fname, i| {
+            const src = self.sourceFor(fname) orelse return null;
+            extras[i] = (try svg.rasterizeBase64(self.gpa, src, rgb, px_w, px_h)) orelse return null;
+            built += 1;
+        }
+        const name_copy = try self.gpa.dupe(u8, anim_key);
+        errdefer self.gpa.free(name_copy);
+        const id = images.ui_base + @as(u32, @intCast(self.entries.items.len)) + 1;
+        try self.entries.append(self.gpa, .{
+            .id = id,
+            .key = .{ .name = name_copy, .rgb = rgb, .width = px_w, .height = px_h, .bleed = false },
+            .rgba_b64 = first_b64,
+            .extra_frames = extras,
+            .gap_ms = @max(interval_ms, 1),
+        });
+        self.pending_uploads += 1;
+        return .{ .id = id, .cols = 1, .rows = 1 };
+    }
+
     /// Transmits any cached icons placed in `cells` that the terminal lacks.
     pub fn send(
         self: *Icons,
@@ -270,6 +339,19 @@ pub const Icons = struct {
             const entry = &self.entries.items[index];
             if (entry.uploaded) continue;
             try images.transmitRgba(writer, entry.id, entry.key.width, entry.key.height, entry.rgba_b64);
+            if (entry.extra_frames.len > 0) {
+                for (entry.extra_frames) |frame_b64| {
+                    try images.transmitFrame(
+                        writer,
+                        entry.id,
+                        entry.key.width,
+                        entry.key.height,
+                        frame_b64,
+                        entry.gap_ms,
+                    );
+                }
+                try images.animateLoop(writer, entry.id, entry.gap_ms);
+            }
             entry.uploaded = true;
             self.pending_uploads -= 1;
             if (self.pending_uploads == 0) break;
@@ -374,6 +456,31 @@ pub fn styleBackground(style: vaxis.Style, palette: *const ui_spinner.Palette) v
     return .{ .rgb = .{ 30, 34, 42 } };
 }
 
+/// Number of frames in the built-in vector spinner cycle.
+pub const spinner_frame_count: usize = 12;
+
+const spinner_frame_names = [spinner_frame_count][]const u8{
+    "spinner-0",
+    "spinner-1",
+    "spinner-2",
+    "spinner-3",
+    "spinner-4",
+    "spinner-5",
+    "spinner-6",
+    "spinner-7",
+    "spinner-8",
+    "spinner-9",
+    "spinner-10",
+    "spinner-11",
+};
+
+/// Returns the built-in vector spinner icon name for `now_ms` at `interval_ms`.
+pub fn spinnerFrameName(interval_ms: u16, now_ms: i64) []const u8 {
+    const step: i64 = @max(interval_ms, 1);
+    const index: usize = @intCast(@mod(@divFloor(now_ms, step), @as(i64, spinner_frame_count)));
+    return spinner_frame_names[index];
+}
+
 /// Returns the built-in monochrome SVG source for `name`, or `null` when unknown.
 pub fn builtinSource(name: []const u8) ?[]const u8 {
     return builtins.get(name);
@@ -385,7 +492,25 @@ fn svg24(comptime body: []const u8) []const u8 {
         body ++ "</svg>";
 }
 
+fn spinnerSvg(comptime d: []const u8) []const u8 {
+    return "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" " ++
+        "stroke-width=\"2.8\" stroke-linecap=\"round\">" ++
+        "<path d=\"" ++ d ++ "\"/></svg>";
+}
+
 const builtins = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "spinner-0", spinnerSvg("M20.5 12A8.5 8.5 0 1 1 7.75 4.64") },
+    .{ "spinner-1", spinnerSvg("M19.36 16.25A8.5 8.5 0 1 1 12 3.5") },
+    .{ "spinner-2", spinnerSvg("M16.25 19.36A8.5 8.5 0 1 1 16.25 4.64") },
+    .{ "spinner-3", spinnerSvg("M12 20.5A8.5 8.5 0 1 1 19.36 7.75") },
+    .{ "spinner-4", spinnerSvg("M7.75 19.36A8.5 8.5 0 1 1 20.5 12") },
+    .{ "spinner-5", spinnerSvg("M4.64 16.25A8.5 8.5 0 1 1 19.36 16.25") },
+    .{ "spinner-6", spinnerSvg("M3.5 12A8.5 8.5 0 1 1 16.25 19.36") },
+    .{ "spinner-7", spinnerSvg("M4.64 7.75A8.5 8.5 0 1 1 12 20.5") },
+    .{ "spinner-8", spinnerSvg("M7.75 4.64A8.5 8.5 0 1 1 7.75 19.36") },
+    .{ "spinner-9", spinnerSvg("M12 3.5A8.5 8.5 0 1 1 4.64 16.25") },
+    .{ "spinner-10", spinnerSvg("M16.25 4.64A8.5 8.5 0 1 1 3.5 12") },
+    .{ "spinner-11", spinnerSvg("M19.36 7.75A8.5 8.5 0 1 1 4.64 7.75") },
     .{
         "copy",
         svg24(
