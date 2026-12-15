@@ -17511,6 +17511,7 @@ test "agent__message with interrupt steers a running child agent" {
         var options = testOptions(&.{});
         options.registry = &registry;
         var child_asked: std.Io.Event = .unset;
+        var root_sent: std.Io.Event = .unset;
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
             .{
@@ -17525,16 +17526,19 @@ test "agent__message with interrupt steers a running child agent" {
                 .prompt = "go",
             },
             .{ .wait_for_abort = true, .prompt = "work" },
-            .{ .text = &.{"steered"}, .prompt = "work" },
+            .{ .text = &.{"steered"}, .gate = &root_sent, .prompt = "work" },
             .{ .text = &.{"sent"}, .prompt = "go" },
             .{ .text = &.{"thanks"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
         defer child_asked.set(io);
+        defer root_sent.set(io);
 
         try harness.submit("go");
         try harness.script.waitForStep(2);
         child_asked.set(io);
+        try harness.script.waitForStep(4);
+        root_sent.set(io);
         try harness.script.waitForCount(6);
         try harness.waitIdle(harness.core.id);
 
