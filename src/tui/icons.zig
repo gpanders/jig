@@ -252,13 +252,14 @@ pub const Icons = struct {
     /// Transmits any cached icons placed in `cells` that the terminal lacks.
     pub fn send(
         self: *Icons,
+        vx: ?*vaxis.Vaxis,
         writer: *std.Io.Writer,
         cells: []const vaxis.Cell,
     ) std.Io.Writer.Error!void {
         if (!self.needs_delete and self.pending_uploads == 0) return;
         if (self.needs_delete) {
             self.needs_delete = false;
-            try images.Uploads.deleteRange(writer, images.ui_base);
+            try images.Uploads.deleteRange(vx, writer, images.ui_base);
         }
         if (self.pending_uploads == 0) return;
         for (cells) |cell| {
@@ -642,11 +643,11 @@ test "resolve caches named built-ins, supports overrides, and transmits on send"
     }};
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try cache.send(&out.writer, &cells);
-    try testing.expect(std.mem.find(u8, out.written(), "\x1b_Ga=t,f=32,s=20,v=20,q=2,i=") != null);
+    try cache.send(null, &out.writer, &cells);
+    try testing.expect(std.mem.find(u8, out.written(), "f=32,s=20,v=20") != null);
 
     out.clearRetainingCapacity();
-    try cache.send(&out.writer, &cells);
+    try cache.send(null, &out.writer, &cells);
     try testing.expectEqual(@as(usize, 0), out.written().len);
 
     try testing.expect(try cache.configure(true, &.{

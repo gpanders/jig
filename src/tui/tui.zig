@@ -849,7 +849,7 @@ pub const Tui = struct {
         self.clearWindowTitle();
         if (self.vx.caps.kitty_graphics) {
             // ziglint-ignore: Z026 -- best-effort kitty graphics cleanup on close
-            writer.writeAll(images.delete_all) catch {};
+            self.vx.deleteImages(writer, .visible, .{ .free = true }) catch {};
         }
         self.languages.stopAsync();
         self.timers.stop();
@@ -987,9 +987,15 @@ pub const Tui = struct {
             if (self.vx.caps.kitty_graphics) {
                 for (self.workspace.panes.items) |pane| if (self.shows(pane)) {
                     const feed = pane.feed;
-                    try feed.uploads.send(self.gpa, self.tty.writer(), &feed.transcript.images, self.vx.screen.buf);
+                    try feed.uploads.send(
+                        self.gpa,
+                        &self.vx,
+                        self.tty.writer(),
+                        &feed.transcript.images,
+                        self.vx.screen.buf,
+                    );
                 };
-                try self.icons.send(self.tty.writer(), self.vx.screen.buf);
+                try self.icons.send(&self.vx, self.tty.writer(), self.vx.screen.buf);
             }
             const span = trace.begin("tui.render");
             defer span.end();
@@ -2345,8 +2351,8 @@ pub const Tui = struct {
             }
         }
         if (self.opened and self.vx.caps.kitty_graphics and feed.transcript.images.data.items.len > 0) {
-            // ziglint-ignore: Z026
-            images.Uploads.deleteRange(self.tty.writer(), feed.transcript.images.base) catch {};
+            // ziglint-ignore: Z026 -- best-effort kitty graphics cleanup on feed drop
+            images.Uploads.deleteRange(&self.vx, self.tty.writer(), feed.transcript.images.base) catch {};
         }
         self.workspace.dropFeed(self.gpa, feed);
     }
@@ -6253,6 +6259,10 @@ pub const Tui = struct {
         self.screen.dialogs = &self.dialogs;
         self.screen.info = &self.info;
         self.screen.icons = if (self.opened and self.vx.caps.kitty_graphics) &self.icons else null;
+        self.screen.placeholders = self.opened and
+            self.vx.caps.kitty_graphics and
+            self.vx.caps.kitty_graphics_features.placeholders and
+            self.vx.caps.rgb;
         var stack_buf: [2048]u8 = undefined;
         var fba: std.heap.BufferFirstAllocator = .init(&stack_buf, self.gpa);
         var arena_state: std.heap.ArenaAllocator = .init(fba.allocator());

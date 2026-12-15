@@ -6,11 +6,16 @@ const vaxis = @import("vaxis");
 
 const Allocator = std.mem.Allocator;
 const base64 = std.base64.standard;
+const kitty = vaxis.graphics.kitty;
 
 pub const mime_png = "image/png";
 
-/// Image ID base reserved for TUI chrome icons, disjoint from transcript stores.
-pub const ui_base: u32 = 1 << 30;
+/// Image ID base reserved for TUI chrome icons, disjoint from transcript stores
+/// and valid for Unicode placeholders (nonzero top and middle bytes).
+pub const ui_base: u32 = 0x4010_0000;
+
+/// First placeholder-safe image ID base assigned to transcript stores.
+pub const first_base: u32 = 0x0110_0000;
 
 /// An image in the store, with its size in pixels.
 pub const Picture = struct {
@@ -76,15 +81,15 @@ pub fn pngSize(png: []const u8) ?struct { width: u16, height: u16 } {
     return .{ .width = @intCast(width), .height = @intCast(height) };
 }
 
-/// The most base64 bytes in one escape sequence.
-const chunk_bytes = 4096;
-
 /// Sends `png` (base64) to the terminal as image `id` without showing it.
 /// The terminal sends no reply.
 pub fn transmit(writer: *std.Io.Writer, id: u32, png: []const u8) std.Io.Writer.Error!void {
-    var header_buf: [64]u8 = undefined;
-    const header = std.mem.print(&header_buf, "a=t,f=100,q=2,i={d}", .{id}) catch unreachable;
-    try transmitChunks(writer, header, png);
+    const cmd: kitty.Command = .{
+        .op = .{ .transmit = .{ .format = .png } },
+        .image_id = id,
+        .quiet = .all,
+    };
+    try cmd.writeChunked(writer, png);
 }
 
 /// Sends straight RGBA pixels (base64) of `width` by `height` pixels to the
@@ -99,33 +104,13 @@ pub fn transmitRgba(
     std.debug.assert(width > 0);
     std.debug.assert(height > 0);
     std.debug.assert(rgba_b64.len == base64.Encoder.calcSize(@as(usize, width) * height * 4));
-    var header_buf: [96]u8 = undefined;
-    const header = std.mem.print(
-        &header_buf,
-        "a=t,f=32,s={d},v={d},q=2,i={d}",
-        .{ width, height, id },
-    ) catch unreachable;
-    try transmitChunks(writer, header, rgba_b64);
+    const cmd: kitty.Command = .{
+        .op = .{ .transmit = .{ .format = .rgba, .width = width, .height = height } },
+        .image_id = id,
+        .quiet = .all,
+    };
+    try cmd.writeChunked(writer, rgba_b64);
 }
-
-fn transmitChunks(writer: *std.Io.Writer, first_header: []const u8, payload: []const u8) std.Io.Writer.Error!void {
-    var rest = payload;
-    var first = true;
-    while (first or rest.len > 0) {
-        const chunk = rest[0..@min(rest.len, chunk_bytes)];
-        rest = rest[chunk.len..];
-        const more: u1 = @intFromBool(rest.len > 0);
-        if (first) {
-            try writer.print("\x1b_G{s},m={d};{s}\x1b\\", .{ first_header, more, chunk });
-        } else {
-            try writer.print("\x1b_Gq=2,m={d};{s}\x1b\\", .{ more, chunk });
-        }
-        first = false;
-    }
-}
-
-/// Deletes every image in the terminal and frees its data.
-pub const delete_all = "\x1b_Ga=D,d=A,q=2\x1b\\";
 
 /// Which images of one store the terminal holds.
 pub const Uploads = struct {
@@ -142,8 +127,23 @@ pub const Uploads = struct {
     }
 
     /// Deletes every image in the terminal belonging to a store at `base`.
-    pub fn deleteRange(writer: *std.Io.Writer, base: u32) std.Io.Writer.Error!void {
-        try writer.print("\x1b_Ga=d,d=R,x={d},y={d},q=2\x1b\\", .{ base +| 1, base +| Images.span });
+    /// When `vx` is provided, also marks matching placements stale in vaxis's
+    /// incremental placement cache.
+    pub fn deleteRange(vx: ?*vaxis.Vaxis, writer: *std.Io.Writer, base: u32) std.Io.Writer.Error!void {
+        const first = base +| 1;
+        const last = base +| Images.span;
+        if (vx) |v| {
+            try v.deleteImages(writer, .{ .id_range = .{ .first = first, .last = last } }, .{ .free = true });
+            return;
+        }
+        const cmd: kitty.Command = .{
+            .op = .{ .delete = .{
+                .target = .{ .id_range = .{ .first = first, .last = last } },
+                .free = true,
+            } },
+            .quiet = .all,
+        };
+        try cmd.write(writer, null);
     }
 
     /// Sends each image of `images` that `cells` place and the terminal
@@ -152,6 +152,7 @@ pub const Uploads = struct {
     pub fn send(
         self: *Uploads,
         gpa: Allocator,
+        vx: ?*vaxis.Vaxis,
         writer: *std.Io.Writer,
         images: *const Images,
         cells: []const vaxis.Cell,
@@ -159,7 +160,7 @@ pub const Uploads = struct {
         if (self.epoch != images.epoch) {
             self.epoch = images.epoch;
             self.sent.unsetAll();
-            try deleteRange(writer, images.base);
+            try deleteRange(vx, writer, images.base);
         }
         for (cells) |cell| {
             const placement = cell.image orelse continue;
@@ -221,13 +222,13 @@ test "stores with different bases number their images apart" {
 }
 
 test "a long image goes to the terminal in chunks" {
-    const full: [chunk_bytes]u8 = @splat('A');
+    const full: [kitty.max_chunk_len]u8 = @splat('A');
     const png = full ++ "AAAA";
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try transmit(&out.writer, 7, png[0..]);
     try testing.expectEqualStrings(
-        "\x1b_Ga=t,f=100,q=2,i=7,m=1;" ++ full ++ "\x1b\\" ++ "\x1b_Gq=2,m=0;AAAA\x1b\\",
+        "\x1b_Gf=100,i=7,q=2,m=1;" ++ full ++ "\x1b\\" ++ "\x1b_Gq=2,m=0;AAAA\x1b\\",
         out.written(),
     );
 }
@@ -243,33 +244,35 @@ test "each placed image goes to the terminal once, and again after the store emp
 
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try uploads.send(testing.allocator, &out.writer, &images, &cells);
-    try testing.expectEqualStrings("\x1b_Ga=t,f=100,q=2,i=1,m=0;" ++ test_png ++ "\x1b\\", out.written());
+    try uploads.send(testing.allocator, null, &out.writer, &images, &cells);
+    try testing.expectEqualStrings("\x1b_Gf=100,i=1,q=2;" ++ test_png ++ "\x1b\\", out.written());
 
     out.clearRetainingCapacity();
-    try uploads.send(testing.allocator, &out.writer, &images, &cells);
+    try uploads.send(testing.allocator, null, &out.writer, &images, &cells);
     try testing.expectEqualStrings("", out.written());
 
     images.clear(testing.allocator);
     _ = try images.add(testing.allocator, test_png);
-    try uploads.send(testing.allocator, &out.writer, &images, &cells);
+    try uploads.send(testing.allocator, null, &out.writer, &images, &cells);
     try testing.expectEqualStrings(
-        "\x1b_Ga=d,d=R,x=1,y=1048576,q=2\x1b\\" ++ "\x1b_Ga=t,f=100,q=2,i=1,m=0;" ++ test_png ++ "\x1b\\",
+        "\x1b_Ga=d,d=R,x=1,y=1048576,q=2\x1b\\" ++ "\x1b_Gf=100,i=1,q=2;" ++ test_png ++ "\x1b\\",
         out.written(),
     );
 
     out.clearRetainingCapacity();
     uploads.markMissing();
-    try uploads.send(testing.allocator, &out.writer, &images, &cells);
-    try testing.expectEqualStrings("\x1b_Ga=t,f=100,q=2,i=1,m=0;" ++ test_png ++ "\x1b\\", out.written());
+    try uploads.send(testing.allocator, null, &out.writer, &images, &cells);
+    try testing.expectEqualStrings("\x1b_Gf=100,i=1,q=2;" ++ test_png ++ "\x1b\\", out.written());
 }
 
 test "transmitRgba emits a kitty graphics f=32 header with pixel dimensions" {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try transmitRgba(&out.writer, ui_base + 1, 1, 1, "AAAAAA==");
-    try testing.expectEqualStrings(
-        "\x1b_Ga=t,f=32,s=1,v=1,q=2,i=1073741825,m=0;AAAAAA==\x1b\\",
-        out.written(),
+    const expected = try testing.allocator.print(
+        "\x1b_Gf=32,s=1,v=1,i={d},q=2;AAAAAA==\x1b\\",
+        .{ui_base + 1},
     );
+    defer testing.allocator.free(expected);
+    try testing.expectEqualStrings(expected, out.written());
 }

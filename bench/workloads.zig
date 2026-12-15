@@ -564,14 +564,14 @@ pub fn iconSendWarm(h: *Harness) !Result {
         .out = .init(h.allocator()),
     };
     defer ctx.out.deinit();
-    try icons.send(&ctx.out.writer, cells);
+    try icons.send(null, &ctx.out.writer, cells);
     ctx.out.clearRetainingCapacity();
     return h.measure(&ctx, iconSendWarmRun);
 }
 
 fn iconSendWarmRun(ctx: *IconWarmBench) !void {
     ctx.out.clearRetainingCapacity();
-    try ctx.icons.send(&ctx.out.writer, ctx.cells);
+    try ctx.icons.send(null, &ctx.out.writer, ctx.cells);
     std.mem.doNotOptimizeAway(ctx.out.written().len);
 }
 

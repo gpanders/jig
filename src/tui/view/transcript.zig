@@ -62,6 +62,7 @@ pub const Builder = struct {
     now_ms: i64 = 0,
     palette: *const ui_spinner.Palette = &.{},
     icons: ?*tui_icons.Icons = null,
+    placeholders: bool = false,
     look: *const Look = &Look.default,
     theme: *const Theme = &view_theme.default,
     /// Where each item shows. An item past the end shows at no depth.
@@ -102,6 +103,7 @@ pub const Builder = struct {
             .now_ms = self.now_ms,
             .palette = self.palette,
             .icons = self.icons,
+            .placeholders = self.placeholders,
             .look = self.look,
             .theme = self.theme,
             .whole = self.whole,
@@ -574,6 +576,7 @@ const Item = struct {
     now_ms: i64 = 0,
     palette: *const ui_spinner.Palette = &.{},
     icons: ?*tui_icons.Icons = null,
+    placeholders: bool = false,
     look: *const Look = &Look.default,
     theme: *const Theme = &view_theme.default,
     /// Whether an open call shows all of its body.
@@ -1262,7 +1265,7 @@ const Item = struct {
                 var pic_widgets: std.ArrayList(vxfw.Widget) = try .initCapacity(arena, disp.pictures.len);
                 for (disp.pictures) |pic| {
                     const shown = try arena.create(view_picture.Picture);
-                    shown.* = .{ .picture = pic };
+                    shown.* = .{ .picture = pic, .placeholder = self.placeholders };
                     pic_widgets.appendAssumeCapacity(shown.widget());
                 }
                 const body_widget: ?vxfw.Widget = if (disp.expanded.text.len > 0) blk: {
@@ -1368,7 +1371,7 @@ const Item = struct {
                     try children.append(arena, try textWidget(arena, " ", self.theme.user, false));
                 }
                 const shown = try arena.create(view_picture.Picture);
-                shown.* = .{ .picture = pic };
+                shown.* = .{ .picture = pic, .placeholder = self.placeholders };
                 try children.append(arena, shown.widget());
                 chunk_start = marker.end;
             }
@@ -1394,7 +1397,7 @@ const Item = struct {
         for (user.pictures[img_index..]) |maybe_pic| {
             const pic = maybe_pic orelse continue;
             const shown = try arena.create(view_picture.Picture);
-            shown.* = .{ .picture = pic };
+            shown.* = .{ .picture = pic, .placeholder = self.placeholders };
             try children.append(arena, shown.widget());
         }
         if (children.items.len == 1) return children.items[0];

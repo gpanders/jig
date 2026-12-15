@@ -27,7 +27,7 @@ tab: u16 = 0,
 /// The tabs of the sessions that showed before, oldest first.
 saved: std.ArrayList(Saved) = .empty,
 /// The image id base of the next feed.
-image_base: u32 = images.Images.span,
+image_base: u32 = images.first_base,
 
 pub const saved_max = 8;
 pub const min_pane_width = 20;
@@ -127,6 +127,7 @@ pub const place_tw = tripwire.Module(enum {
 /// Creates the initial root feed, pane, and tab.
 pub fn initRoot(self: *Workspace, gpa: std.mem.Allocator, io: std.Io, languages: *syntax.Languages) !void {
     const feed = try Feed.create(gpa, languages);
+    feed.transcript.images.base = self.nextImageBase();
     self.feeds.append(gpa, feed) catch |err| {
         feed.destroy(gpa);
         return err;
@@ -276,16 +277,21 @@ pub fn setLanguages(self: *Workspace, languages: *syntax.Languages) void {
 
 pub fn nextImageBase(self: *Workspace) u32 {
     const span = images.Images.span;
-    const max_base = std.math.maxInt(u32) - span;
+    const min_base = images.first_base;
+    const max_base = images.ui_base - span;
     var candidate = self.image_base;
-    if (candidate > max_base) candidate = 0;
+    if (candidate < min_base or candidate > max_base) candidate = min_base;
     var attempts: u32 = 0;
-    const slots = max_base / span + 1;
+    const slots = (max_base - min_base) / span + 1;
     while (attempts < slots) : (attempts += 1) {
-        if (!self.imageBaseInUse(candidate)) break;
-        candidate = if (candidate <= max_base - span) candidate + span else 0;
+        if ((candidate & 0x00ff_ff00) != 0 and !self.imageBaseInUse(candidate)) break;
+        candidate = if (candidate <= max_base - span) candidate + span else min_base;
     }
-    self.image_base = if (candidate <= max_base - span) candidate + span else 0;
+    var next = if (candidate <= max_base - span) candidate + span else min_base;
+    if ((next & 0x00ff_ff00) == 0) {
+        next = if (next <= max_base - span) next + span else min_base;
+    }
+    self.image_base = next;
     return candidate;
 }
 

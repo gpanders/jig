@@ -33,6 +33,8 @@ footer_rows: []const []const row_view.Segment = &.{},
 dialogs: ?*dialog_view.Dialogs = null,
 info: ?*Info = null,
 icons: ?*ui_icons.Icons = null,
+/// True when the terminal supports Unicode image placeholders with truecolor.
+placeholders: bool = false,
 /// Pending key prefix title and entries for the non-modal next-key popup.
 key_hints_prefix: []const u8 = "",
 key_hints: []const KeyHint = &.{},
@@ -187,6 +189,7 @@ pub fn render(self: *Screen, win: vaxis.Window, panes: []const Pane) !void {
         const rect = clip(pane.rect, self.area(win.width, win.height));
         pane.view.builder.palette = self.palette;
         pane.view.builder.icons = self.icons;
+        pane.view.builder.placeholders = self.placeholders;
         try pane.view.prepare(pane.transcript, pane.editor, rect.width, screen.width_method);
         pane.view.overlaid = covered;
         pane.view.prompt.cursor = self.look.cursor;
@@ -763,6 +766,7 @@ fn occludeRowImages(screen: *vaxis.Screen, abs_row: u16, cover_left: u16, cover_
     var col: u16 = 0;
     while (col < cover_right) : (col += 1) {
         const placement = row_cells[col].image orelse continue;
+        if (placement.placeholder != null) continue;
         const start_col: u32 = col;
         const end_col: u32 = @min(start_col + imageCols(placement), screen.width);
         if (end_col <= cover_left) continue;
@@ -781,6 +785,7 @@ fn clippedRowImage(cells: []const vaxis.Cell, left: usize, right: usize) ?vaxis.
     var pre: usize = 0;
     while (pre < left) : (pre += 1) {
         const placement = cells[pre].image orelse continue;
+        if (placement.placeholder != null) continue;
         if (sliceImage(placement, @intCast(pre), @intCast(left), @intCast(right))) |clipped| {
             return clipped;
         }
@@ -823,8 +828,10 @@ fn paintSurface(
                     var cell = cells[col];
                     if (col == left and cell.image == null) cell.image = carried;
                     if (cell.image) |placement| {
-                        cell.image = sliceImage(placement, @intCast(col), @intCast(col), @intCast(visible_right));
-                        if (cell.image != null) has_images.* = true;
+                        if (placement.placeholder == null) {
+                            cell.image = sliceImage(placement, @intCast(col), @intCast(col), @intCast(visible_right));
+                            if (cell.image != null) has_images.* = true;
+                        }
                     }
                     if (has_canvas) {
                         if (cell.style.fg == .default) cell.style.fg = canvas.fg;

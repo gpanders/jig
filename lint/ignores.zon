@@ -41,7 +41,7 @@
         .{ .path = "tools/tools.zig", .bare = 1 },
         .{ .path = "tui/options.zig", .bare = 1 },
         .{ .path = "tui/transcript.zig", .bare = 2 },
-        .{ .path = "tui/tui.zig", .bare = 4 },
+        .{ .path = "tui/tui.zig", .bare = 3 },
         .{ .path = "web/Bridge.zig", .bare = 2 },
         .{ .path = "web/Cores.zig", .bare = 2 },
         .{ .path = "web/web.zig", .bare = 11 },
