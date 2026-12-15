@@ -1695,7 +1695,7 @@ test "open groups dim completed calls while active background and failed calls s
     try testing.expect(draw_state.fixture.style(4, 2).dim);
     try testing.expectEqual(themes.default.tool_done_name, draw_state.fixture.style(6, 2));
     try testing.expectEqual(themes.default.tool_done, draw_state.fixture.style(12, 2));
-    try testing.expectStringStartsWith(try draw_state.fixture.row(2, arena), "    \u{2713} read  b.txt");
+    try testing.expectStringStartsWith(try draw_state.fixture.row(2, arena), "    \u{2713} read b.txt");
     try testing.expectStringEndsWith(std.mem.trimEnd(u8, try draw_state.fixture.row(2, arena), " "), "2 lines");
     try testing.expectEqual(themes.default.failed.fg, draw_state.fixture.style(2, 4).fg);
     try testing.expectEqual(themes.default.tool_failed_name, draw_state.fixture.style(4, 4));
@@ -1851,7 +1851,7 @@ test "a collapsed call shows its summary and hides the output" {
     try draw_state.redraw();
 
     const row = try draw_state.fixture.row(0, arena);
-    try testing.expectStringStartsWith(row, "  \u{2713} bash  echo hi");
+    try testing.expectStringStartsWith(row, "  \u{2713} bash echo hi");
     try testing.expectStringEndsWith(std.mem.trimEnd(u8, row, " "), "1.23s");
     try testing.expect(std.mem.find(u8, try draw_state.fixture.row(1, arena), "hi") == null);
 }

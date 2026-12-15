@@ -11865,7 +11865,7 @@ test "clicking open call icon toggles between full output and row limit" {
             if (std.mem.find(u8, try screen.row(@intCast(row), arena), "seq 6") != null) break @intCast(row);
         } else return error.TestUnexpectedResult;
         for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
-            _ = try tui.handle(.{ .mouse = .{ .col = 18, .row = row, .button = .left, .mods = .{}, .type = kind } });
+            _ = try tui.handle(.{ .mouse = .{ .col = 17, .row = row, .button = .left, .mods = .{}, .type = kind } });
         }
         try testing.expect(tui.pane.feed.transcript.items.items[0].tool.open);
         try testing.expectEqual(full, tui.pane.feed.transcript.items.items[0].tool.full);

@@ -918,7 +918,7 @@ const Header = struct {
         }
         try segments.appendSlice(arena, &.{
             .{ .text = tool.name, .style = name_style },
-            .{ .text = "  ", .style = row_style },
+            .{ .text = " ", .style = row_style },
         });
         var used: usize = 0;
         for (segments.items) |segment| used += ctx.stringWidth(segment.text);
@@ -1358,7 +1358,7 @@ test "a collapsed call is one row: the mark of its state, the name, the call and
     );
     const surface = try done.draw(arena, 30);
     try testing.expectEqual(@as(u16, 1), surface.size.height);
-    try testing.expectEqualStrings("\u{2713} bash  echo hi \u{25b8}  1.23s", try rowText(arena, surface, 0));
+    try testing.expectEqualStrings("\u{2713} bash echo hi \u{25b8}  1.23s", try rowText(arena, surface, 0));
     try testing.expectEqual(default_theme.done.fg, cellAt(surface, 0, 0).?.style.fg);
     try testing.expect(cellAt(surface, 0, 0).?.style.dim);
     try testing.expect(!cellAt(surface, 2, 0).?.style.bold);
@@ -1369,7 +1369,7 @@ test "a collapsed call is one row: the mark of its state, the name, the call and
 
     const running = try TestTool.init(arena, .running, "sleep 9", &.{}, "", false);
     const running_surface = try running.draw(arena, 30);
-    try testing.expectEqualStrings("  bash  sleep 9", try rowText(arena, running_surface, 0));
+    try testing.expectEqualStrings("  bash sleep 9", try rowText(arena, running_surface, 0));
     try testing.expectEqual(default_theme.tool_running_name, cellAt(running_surface, 2, 0).?.style);
     try testing.expectEqual(default_theme.tool_running, cellAt(running_surface, 8, 0).?.style);
 
@@ -1381,7 +1381,7 @@ test "a collapsed call is one row: the mark of its state, the name, the call and
     var bg = try TestTool.init(arena, .ok, "sleep 9", &.{}, "", false);
     bg.tool.job_running = true;
     const bg_surface = try bg.draw(arena, 32);
-    try testing.expectEqualStrings("\u{25cc} bash  sleep 9  background", try rowText(arena, bg_surface, 0));
+    try testing.expectEqualStrings("\u{25cc} bash sleep 9  background", try rowText(arena, bg_surface, 0));
     try testing.expectEqual(default_theme.running, cellAt(bg_surface, 0, 0).?.style);
     try testing.expectEqual(default_theme.tool_running_name, cellAt(bg_surface, 2, 0).?.style);
     try testing.expectEqual(default_theme.tool_running, cellAt(bg_surface, 8, 0).?.style);
@@ -1391,7 +1391,7 @@ test "a collapsed call is one row: the mark of its state, the name, the call and
     bg_failed.tool.job_status = .exited;
     bg_failed.tool.job_code = 1;
     const bg_failed_surface = try bg_failed.draw(arena, 30);
-    try testing.expectEqualStrings("\u{2717} bash  false  exit 1", try rowText(arena, bg_failed_surface, 0));
+    try testing.expectEqualStrings("\u{2717} bash false  exit 1", try rowText(arena, bg_failed_surface, 0));
     try testing.expectEqual(default_theme.failed, cellAt(bg_failed_surface, 0, 0).?.style);
     try testing.expectEqual(default_theme.tool_failed_name, cellAt(bg_failed_surface, 2, 0).?.style);
     try testing.expectEqual(default_theme.tool_failed, cellAt(bg_failed_surface, 8, 0).?.style);
@@ -1440,7 +1440,7 @@ test "a running call shows how long it has run, in place of the summary" {
 
     var running = try TestTool.init(arena, .running, "sleep 9", &.{}, "", false);
     // Not started yet: the model is still writing the call, or an earlier one runs.
-    try testing.expectEqualStrings("  bash  sleep 9", try rowText(arena, try running.draw(arena, 30), 0));
+    try testing.expectEqualStrings("  bash sleep 9", try rowText(arena, try running.draw(arena, 30), 0));
 
     running.tool.started_ms = 10_000;
     const cases = [_]struct { i64, []const u8 }{
@@ -1491,7 +1491,7 @@ test "a running call renders stop and background icons and records action clicks
 
     const row = try rowText(arena, drawn, 0);
     try testing.expectEqualStrings(
-        "lua  run task  alt+x Stop \u{b7} alt+b Background \u{b7} 3s",
+        "lua run task  alt+x Stop \u{b7} alt+b Background \u{b7} 3s",
         row,
     );
     try testing.expectEqual(@as(usize, 3), drawn.children.len);
@@ -1521,9 +1521,9 @@ test "a running call renders stop and background icons and records action clicks
     const svg_row = try rowText(arena, drawn_svg, 0);
     try testing.expectEqualStrings(
         if (keycaps.native_macos)
-            "lua  run task    X Stop \u{b7}   B Background \u{b7} 3s"
+            "lua run task    X Stop \u{b7}   B Background \u{b7} 3s"
         else
-            "lua  run task  alt+x Stop \u{b7} alt+b Background \u{b7} 3s",
+            "lua run task  alt+x Stop \u{b7} alt+b Background \u{b7} 3s",
         svg_row,
     );
     const base_buf = drawn_svg.children[0].surface.buffer;
@@ -1543,14 +1543,14 @@ test "a call too long for its row ends in an ellipsis and keeps the summary" {
 
     const long = try TestTool.init(arena, .ok, "grep -rn needle src docs build.zig", &.{.{ .text = "2s" }}, "", false);
     try testing.expectEqualStrings(
-        "\u{2713} bash  grep -rn nee\u{2026}  2s",
+        "\u{2713} bash grep -rn need\u{2026}  2s",
         try rowText(arena, try long.draw(arena, 25), 0),
     );
 
     // A call of more lines shows its first line and an ellipsis.
     const lines = try TestTool.init(arena, .ok, "cd src\nls", &.{}, "", false);
     try testing.expectEqualStrings(
-        "\u{2713} bash  cd src\u{2026} \u{25b8}",
+        "\u{2713} bash cd src\u{2026} \u{25b8}",
         try rowText(arena, try lines.draw(arena, 25), 0),
     );
 }
@@ -1615,7 +1615,7 @@ test "an open call shows in a box, with its call in a part above its result, als
     short.rows = 4;
     const surface = try short.draw(arena, 20);
     try testing.expectEqual(@as(u16, 5), surface.size.height);
-    try testing.expectEqualStrings("\u{2713} bash  seq 2 \u{25be}", try rowText(arena, surface, 0));
+    try testing.expectEqualStrings("\u{2713} bash seq 2 \u{25be}", try rowText(arena, surface, 0));
     try testing.expectEqualStrings(
         "  \u{256d}────────────────\u{256e}",
         try rowText(arena, surface, 1),
@@ -1676,8 +1676,8 @@ test "an open call taller than its limit shows the rows from its offset in a box
         long.tool.scroll = case[0];
         const surface = try long.draw(arena, 20);
         try testing.expectEqual(@as(u16, 7), surface.size.height);
-        try testing.expectEqualStrings("\u{2713} bash  seq 10 \u{25be} \u{2195}", try rowText(arena, surface, 0));
-        try testing.expect(cellAt(surface, 17, 0).?.style.dim);
+        try testing.expectEqualStrings("\u{2713} bash seq 10 \u{25be} \u{2195}", try rowText(arena, surface, 0));
+        try testing.expect(cellAt(surface, 16, 0).?.style.dim);
         const thumb: u16 = @intCast(std.mem.findScalar(bool, &case[2], true).?);
         try testing.expectEqual(default_theme.scrollbar.fg, cellAt(surface, 18, 2 + thumb).?.style.fg);
         try testing.expectEqualStrings(
@@ -1704,12 +1704,12 @@ test "an open call taller than its limit shows the rows from its offset in a box
         "  \u{2570}────────────────\u{256f}",
         try rowText(arena, full, 12),
     );
-    try testing.expectEqualStrings("\u{2713} bash  seq 10 \u{25be} \u{2195}", try rowText(arena, full, 0));
-    try testing.expectEqual(default_theme.role(.accent).fg, cellAt(full, 17, 0).?.style.fg);
+    try testing.expectEqualStrings("\u{2713} bash seq 10 \u{25be} \u{2195}", try rowText(arena, full, 0));
+    try testing.expectEqual(default_theme.role(.accent).fg, cellAt(full, 16, 0).?.style.fg);
 
     var short = try TestTool.init(arena, .ok, "seq 4", &.{}, "1\n2\n3\n4", true);
     short.rows = 4;
-    try testing.expectEqualStrings("\u{2713} bash  seq 4 \u{25be}", try rowText(arena, try short.draw(arena, 20), 0));
+    try testing.expectEqualStrings("\u{2713} bash seq 4 \u{25be}", try rowText(arena, try short.draw(arena, 20), 0));
 
     // A running call shows the output that it streamed, from its offset.
     var running = try TestTool.init(arena, .running, "seq 10", &.{}, "", true);
@@ -1751,7 +1751,7 @@ test "the call of a body in a box keeps its part of the box while the result scr
         long.tool.scroll = scroll;
         const surface = try long.draw(arena, 20);
         try testing.expectEqual(@as(u16, 10), surface.size.height);
-        try testing.expectEqualStrings("\u{2713} bash  seq 10 \u{25be} \u{2195}", try rowText(arena, surface, 0));
+        try testing.expectEqualStrings("\u{2713} bash seq 10 \u{25be} \u{2195}", try rowText(arena, surface, 0));
         try testing.expectEqualStrings(
             "  \u{256d}────────────────\u{256e}",
             try rowText(arena, surface, 1),
@@ -1822,7 +1822,7 @@ test "a failed call hides its error text until expanded" {
     var failed = try TestTool.init(arena, .failed, "cat x", &.{}, "x: FileNotFound\ntrace", false);
     const collapsed = try failed.draw(arena, 30);
     try testing.expectEqual(@as(u16, 1), collapsed.size.height);
-    try testing.expectEqualStrings("\u{2717} bash  cat x \u{25b8}", try rowText(arena, collapsed, 0));
+    try testing.expectEqualStrings("\u{2717} bash cat x \u{25b8}", try rowText(arena, collapsed, 0));
     try testing.expectEqual(default_theme.failed.fg, cellAt(collapsed, 0, 0).?.style.fg);
 
     failed.tool.open = true;
@@ -1854,7 +1854,7 @@ test "a parent call shows its nested call count and stays expandable even with e
     const single = try single_w.draw(
         context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }),
     );
-    try testing.expectEqualStrings("\u{2713} lua  run() \u{25b8}  1 call", try rowText(arena, single, 0));
+    try testing.expectEqualStrings("\u{2713} lua run() \u{25b8}  1 call", try rowText(arena, single, 0));
 
     parent.tool.summary = try .init(arena, &.{.{ .text = "ok" }});
     const summary_w = try gutters.gutter(
@@ -1866,7 +1866,7 @@ test "a parent call shows its nested call count and stays expandable even with e
         context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }),
     );
     try testing.expectEqualStrings(
-        "\u{2713} lua  run() \u{25b8}  ok \u{b7} 3 calls",
+        "\u{2713} lua run() \u{25b8}  ok \u{b7} 3 calls",
         try rowText(arena, with_summary, 0),
     );
 
@@ -1880,7 +1880,7 @@ test "a parent call shows its nested call count and stays expandable even with e
     const running = try running_w.draw(
         context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }),
     );
-    try testing.expectEqualStrings("  lua  run() \u{25b8}  2s \u{b7} 2 calls", try rowText(arena, running, 0));
+    try testing.expectEqualStrings("  lua run() \u{25b8}  2s \u{b7} 2 calls", try rowText(arena, running, 0));
 }
 
 test "completed nested tool call shows elapsed time in tenths while top-level call omits it" {
@@ -1898,7 +1898,7 @@ test "completed nested tool call shows elapsed time in tenths while top-level ca
         mark(&nested.tool, &Look.default),
         try widget(arena, &nested.tool, default_theme, 0, .{}),
     )).draw(context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }));
-    try testing.expectEqualStrings("\u{2713} read  a.txt \u{25b8}  0.3s", try rowText(arena, only_elapsed, 0));
+    try testing.expectEqualStrings("\u{2713} read a.txt \u{25b8}  0.3s", try rowText(arena, only_elapsed, 0));
 
     nested.tool.summary = try .init(arena, &.{.{ .text = "12 lines" }});
     nested.tool.elapsed_ms = 1240;
@@ -1908,7 +1908,7 @@ test "completed nested tool call shows elapsed time in tenths while top-level ca
         try widget(arena, &nested.tool, default_theme, 0, .{}),
     )).draw(context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }));
     try testing.expectEqualStrings(
-        "\u{2713} read  a.txt \u{25b8}  12 lines \u{b7} 1.2s",
+        "\u{2713} read a.txt \u{25b8}  12 lines \u{b7} 1.2s",
         try rowText(arena, with_summary, 0),
     );
 
@@ -1920,7 +1920,7 @@ test "completed nested tool call shows elapsed time in tenths while top-level ca
         mark(&nested.tool, &Look.default),
         try widget(arena, &nested.tool, default_theme, 0, .{}),
     )).draw(context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }));
-    try testing.expectEqualStrings("\u{2717} read  a.txt \u{25b8}  exit 1 \u{b7} 0.1s", try rowText(arena, failed, 0));
+    try testing.expectEqualStrings("\u{2717} read a.txt \u{25b8}  exit 1 \u{b7} 0.1s", try rowText(arena, failed, 0));
 
     nested.tool.state = .ok;
     nested.tool.parent = null;
@@ -1931,7 +1931,7 @@ test "completed nested tool call shows elapsed time in tenths while top-level ca
         mark(&nested.tool, &Look.default),
         try widget(arena, &nested.tool, default_theme, 0, .{}),
     )).draw(context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }));
-    try testing.expectEqualStrings("\u{2713} read  a.txt \u{25b8}  12 lines", try rowText(arena, top_level, 0));
+    try testing.expectEqualStrings("\u{2713} read a.txt \u{25b8}  12 lines", try rowText(arena, top_level, 0));
 }
 
 test "a finished call held as running withholds final summary, elapsed time, and result body" {
@@ -1957,7 +1957,7 @@ test "a finished call held as running withholds final summary, elapsed time, and
 
     try testing.expect(!expandable(&held.tool));
     const collapsed = try held.draw(arena, 40);
-    try testing.expectEqualStrings("  bash  echo hi  3s", try rowText(arena, collapsed, 0));
+    try testing.expectEqualStrings("  bash echo hi  3s", try rowText(arena, collapsed, 0));
 
     held.tool.open = true;
     const open_held = try held.draw(arena, 40);
@@ -1979,7 +1979,7 @@ test "a finished call held as running withholds final summary, elapsed time, and
     try testing.expect(expandable(&held.tool));
     const settled = try held.draw(arena, 40);
     try testing.expectEqualStrings(
-        "\u{2713} bash  echo hi \u{25be}  1 line \u{b7} 0.3s",
+        "\u{2713} bash echo hi \u{25be}  1 line \u{b7} 0.3s",
         try rowText(arena, settled, 0),
     );
     try testing.expect(std.mem.find(u8, try rowText(arena, settled, 2), "final result") != null);

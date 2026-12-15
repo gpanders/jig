@@ -1624,7 +1624,7 @@ test "rowEndCol finds the exclusive end column of non-blank cells across child s
     });
     const item: Item = .{ .transcript = &owned, .index = 0, .separator = false };
     const surface = try item.widget().draw(context(arena, 40));
-    try testing.expectEqual(@as(u16, 21), rowEndCol(surface, 0));
+    try testing.expectEqual(@as(u16, 20), rowEndCol(surface, 0));
 }
 
 test "items after the first start with a blank separator row" {
@@ -2028,7 +2028,7 @@ test "a running call stays standalone outside a completed group and folds in onc
     try testing.expectEqualStrings("  \u{2713} read \u{d7}2 \u{25b8}", try rowOf(arena, group_row, 0));
     const running_row = try surfaceOfAt(arena, &transcript, 2, 5_000);
     try testing.expectEqualStrings(Look.default.running.text, cellAt(running_row, 2, 0).?.char.grapheme);
-    try testing.expect(std.mem.find(u8, try rowOf(arena, running_row, 0), "bash  3") != null);
+    try testing.expect(std.mem.find(u8, try rowOf(arena, running_row, 0), "bash 3") != null);
 
     transcript.items.items[2].tool.state = .ok;
     try testing.expectEqualSlices(u16, &.{ 1, 0, 0 }, try heightsOf(arena, &transcript));
@@ -2086,7 +2086,7 @@ test "an open group shows each call's row, and an open call shows its body" {
     try testing.expectEqualSlices(u16, &.{ 2, 1 }, try heightsOf(arena, &transcript));
     const head = try surfaceOf(arena, &transcript, 0);
     try testing.expectEqualStrings("  \u{2713} read, bash \u{25be}", try rowOf(arena, head, 0));
-    try testing.expectStringStartsWith(try rowOf(arena, head, 1), "    \u{2713} read  1");
+    try testing.expectStringStartsWith(try rowOf(arena, head, 1), "    \u{2713} read 1");
 
     transcript.toggleItem(1);
     try testing.expect((try heightsOf(arena, &transcript))[1] > 1);
@@ -2400,7 +2400,7 @@ test "a memoized parent call redraws when nested calls arrive and keeps its coun
     };
     try testing.expect(parent_one.opens());
     try testing.expectEqualStrings(
-        "  \u{2713} lua  run() \u{25b8}  1 call",
+        "  \u{2713} lua run() \u{25b8}  1 call",
         std.mem.trimEnd(u8, try rowOf(arena, try parent_one.widget().draw(context(arena, 40)), 0), " "),
     );
 
@@ -2420,7 +2420,7 @@ test "a memoized parent call redraws when nested calls arrive and keeps its coun
         .place = second_places[0],
     };
     try testing.expectEqualStrings(
-        "  \u{2713} lua  run() \u{25b8}  2 calls",
+        "  \u{2713} lua run() \u{25b8}  2 calls",
         std.mem.trimEnd(u8, try rowOf(arena, try parent_two.widget().draw(context(arena, 40)), 0), " "),
     );
 
@@ -2442,7 +2442,7 @@ test "a memoized parent call redraws when nested calls arrive and keeps its coun
     };
     const surface = try grouped.widget().draw(context(arena, 40));
     try testing.expectEqualStrings(
-        "    \u{2713} lua  run() \u{25b8}  2 calls",
+        "    \u{2713} lua run() \u{25b8}  2 calls",
         std.mem.trimEnd(u8, try rowOf(arena, surface, 1), " "),
     );
 }
@@ -2558,7 +2558,7 @@ test "running tool call relays once per second without extra work between" {
     );
     item.now_ms = 11_000;
     const later = try item.widget().draw(context(arena, 30));
-    try testing.expectEqualStrings("1", cellAt(later, 20, 0).?.char.grapheme);
+    try testing.expectEqualStrings("1", cellAt(later, 19, 0).?.char.grapheme);
 }
 
 test "running call updates animated mark without re-laying out its body" {
