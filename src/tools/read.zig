@@ -6,6 +6,8 @@ const default_limit = tools.max_output_lines;
 /// The most an image may hold. APIs take no more than 5 MB.
 pub const max_image_bytes = tools.content.max_image_bytes;
 const capped_note = std.fmt.comptimePrint("output capped at {d} KB", .{tools.max_output_bytes / 1024});
+/// The most bytes scanned after the last line read to count the lines of a file.
+const max_count_bytes = 8 * 1024 * 1024;
 
 pub const definition = .{
     .name = "read",
@@ -14,14 +16,19 @@ pub const definition = .{
         \\Read a text file or an image. Returns one line per source line formatted
         \\LINE│ text, where LINE is the 1-based line number. Output is capped at {d} KB. A
         \\line that cannot fit is cut. When lines remain, the output ends with a note
-        \\such as [continue with offset=N]. A PNG, JPEG, GIF or WebP image of up to
+        \\such as [continue with offset=N; T lines total]. The total is left out when
+        \\more than {d} MB remain. A PNG, JPEG, GIF or WebP image of up to
         \\{d} MB comes back as an image, whatever the file is named. A missing,
         \\unreadable or other binary file, or an offset past the last line, fails the
         \\call.
-    , .{ tools.max_output_bytes / 1024, max_image_bytes / (1024 * 1024) }),
+    , .{ tools.max_output_bytes / 1024, max_count_bytes / (1024 * 1024), max_image_bytes / (1024 * 1024) }),
     .prompt = &.{
         "Read files before changing them. Request independent reads in one reply.",
-        "For large files, select the relevant lines with offset and limit.",
+        std.fmt.comptimePrint(
+            "Omit offset and limit to read a whole file of up to {d} lines and {d} KB.",
+            .{ default_limit, tools.max_output_bytes / 1024 },
+        ),
+        "For larger files, select the relevant lines with offset and limit.",
     },
     .annotations = tools.Annotations{ .read_only = true },
     .Args = Args,
@@ -158,6 +165,7 @@ pub fn execute(
         }
     }
     const more = if (in.peekByte()) |_| true else |_| false;
+    const remaining: ?usize = if (more) countLines(in) catch null else 0;
     if (reader.err) |err| {
         return tools.pathError(detail, arena, path, err);
     }
@@ -169,13 +177,16 @@ pub fn execute(
     if (last < first) {
         try out.appendSlice(arena, "[empty file]\n");
     } else if (cut and more) {
-        try out.print(arena, "[line {d} was cut; continue with offset={d}]\n", .{ last, line });
+        try out.print(arena, "[line {d} was cut; continue with offset={d}", .{ last, line });
+        try appendTotal(arena, &out, last, remaining);
     } else if (cut) {
         try out.print(arena, "[line {d} was cut]\n", .{last});
     } else if (more and line < end) {
-        try out.print(arena, "[" ++ capped_note ++ "; continue with offset={d}]\n", .{line});
+        try out.print(arena, "[" ++ capped_note ++ "; continue with offset={d}", .{line});
+        try appendTotal(arena, &out, last, remaining);
     } else if (more) {
-        try out.print(arena, "[continue with offset={d}]\n", .{line});
+        try out.print(arena, "[continue with offset={d}", .{line});
+        try appendTotal(arena, &out, last, remaining);
     }
     return .{
         .text = out.items,
@@ -214,7 +225,36 @@ pub fn resultData(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Er
 fn reserve(line: usize) usize {
     const cut_note = std.fmt.count("[line {d} was cut; continue with offset={d}]\n", .{ line, line + 1 });
     const capped = std.fmt.count("[" ++ capped_note ++ "; continue with offset={d}]\n", .{line + 1});
-    return std.fmt.count("{d}│ \n", .{line}) + @max(cut_note, capped);
+    const total = std.fmt.count("; {d} lines total", .{std.math.maxInt(usize)});
+    return std.fmt.count("{d}│ \n", .{line}) + @max(cut_note, capped) + total;
+}
+
+fn appendTotal(arena: std.mem.Allocator, out: *std.ArrayList(u8), last: usize, remaining: ?usize) !void {
+    if (remaining) |count| try out.print(arena, "; {d} lines total", .{last + count});
+    try out.appendSlice(arena, "]\n");
+}
+
+/// The number of lines left in `in`, or null when more than `max_count_bytes`
+/// remain.
+fn countLines(in: *std.Io.Reader) error{ReadFailed}!?usize {
+    var lines: usize = 0;
+    var bytes: usize = 0;
+    var newline = true;
+    while (bytes <= max_count_bytes) {
+        const chunk = in.buffered();
+        if (chunk.len == 0) {
+            in.fillMore() catch |err| switch (err) {
+                error.EndOfStream => return lines + @intFromBool(!newline),
+                error.ReadFailed => return error.ReadFailed,
+            };
+            continue;
+        }
+        lines += std.mem.countScalar(u8, chunk, '\n');
+        newline = chunk[chunk.len - 1] == '\n';
+        bytes += chunk.len;
+        in.tossBuffered();
+    }
+    return null;
 }
 
 fn fail(
@@ -278,14 +318,14 @@ test "read returns the lines with their numbers" {
     try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
 }
 
-test "read returns limit lines from offset and says where to continue" {
+test "read returns limit lines from offset and gives the next offset and the line count" {
     var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const path = try dir.write("f.txt", "a\nbb\nccc\ndddd\neeeee\n");
 
     const middle = dir.call("read", .{ .path = path, .offset = @as(u32, 2), .limit = @as(u32, 2) });
     try testing.expect(!middle.is_error);
-    try testing.expectEqualStrings("2│ bb\n3│ ccc\n[continue with offset=4]\n", middle.text);
+    try testing.expectEqualStrings("2│ bb\n3│ ccc\n[continue with offset=4; 5 lines total]\n", middle.text);
     try testing.expectEqualStrings(
         try dir.arena().print(
             "{{\"path\":\"{s}\",\"content\":\"bb\\nccc\\n\",\"offset\":2,\"last\":3,\"truncated\":true}}",
@@ -348,7 +388,7 @@ test "read returns 2000 lines by default" {
 
     const first = dir.call("read", .{ .path = path });
     try testing.expectStringStartsWith(first.text, "1│ L1\n");
-    try testing.expectStringEndsWith(first.text, "\n2000│ L2000\n[continue with offset=2001]\n");
+    try testing.expectStringEndsWith(first.text, "\n2000│ L2000\n[continue with offset=2001; 2500 lines total]\n");
 
     const rest = dir.call("read", .{ .path = path, .offset = @as(u32, 2001) });
     try testing.expectStringStartsWith(rest.text, "2001│ L2001\n");
@@ -368,7 +408,7 @@ test "read output capped in bytes names the line to continue from" {
     try testing.expect(result.text.len <= tools.max_output_bytes);
     const shown = std.mem.count(u8, result.text, "│ ");
     const note = try dir.arena().print(
-        "{d}│ {s}\n[output capped at 50 KB; continue with offset={d}]\n",
+        "{d}│ {s}\n[output capped at 50 KB; continue with offset={d}; 1000 lines total]\n",
         .{ shown, &row, shown + 1 },
     );
     try testing.expectStringEndsWith(result.text, note);
@@ -386,7 +426,7 @@ test "read cuts a line longer than the output cap at a character boundary" {
     try testing.expect(!result.is_error);
     try testing.expect(result.text.len <= tools.max_output_bytes);
     try testing.expectStringStartsWith(result.text, "2│ \u{e9}");
-    const note = "\n[line 2 was cut; continue with offset=3]\n";
+    const note = "\n[line 2 was cut; continue with offset=3; 3 lines total]\n";
     try testing.expectStringEndsWith(result.text, note);
     try testing.expect(std.unicode.utf8ValidateSlice(result.text[0 .. result.text.len - note.len]));
     // The open view puts the note in a separate muted part after the code part.
@@ -425,11 +465,14 @@ test "read output stays within the cap with long line numbers" {
 
     const result = dir.call("read", .{ .path = path, .offset = @as(u32, 1_000_001) });
     try testing.expect(!result.is_error);
-    try testing.expectStringEndsWith(result.text, "x\n[line 1000001 was cut; continue with offset=1000002]\n");
+    try testing.expectStringEndsWith(
+        result.text,
+        "x\n[line 1000001 was cut; continue with offset=1000002; 1000002 lines total]\n",
+    );
     try testing.expect(result.text.len <= tools.max_output_bytes);
 }
 
-test "read returns lines past the end of a file larger than the edit limit" {
+test "read returns lines past the end of a file larger than the edit limit and omits its line count" {
     var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
     const row: [1023]u8 = @splat('r');
@@ -444,6 +487,9 @@ test "read returns lines past the end of a file larger than the edit limit" {
 
     const result = dir.call("read", .{ .path = path, .offset = @as(u32, rows) });
     try testing.expectEqualStrings(try dir.arena().print("{d}│ {s}\n", .{ rows, &row }), result.text);
+
+    const first = dir.call("read", .{ .path = path, .limit = @as(u32, 1) });
+    try testing.expectEqualStrings(try dir.arena().print("1│ {s}\n[continue with offset=2]\n", .{&row}), first.text);
 }
 
 test "read fails for an offset past the end of the file" {
@@ -561,12 +607,12 @@ test "read shows line numbers aligned and muted once expanded" {
     const path = try dir.write("f.txt", "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\n");
 
     const result = dir.call("read", .{ .path = path, .offset = @as(u32, 9), .limit = @as(u32, 2) });
-    try testing.expectEqualStrings("9│ i\n10│ j\n[continue with offset=11]\n", result.text);
+    try testing.expectEqualStrings("9│ i\n10│ j\n[continue with offset=11; 12 lines total]\n", result.text);
     try testing.expectEqual(@as(usize, 2), result.body.len);
     try testing.expectEqualDeep(tools.content.File{ .path = path, .start = 9 }, result.body[0].file.?);
     try testing.expectEqualStrings("i\nj\n", result.body[0].bundle.plain().?);
     const note_seg = result.body[1].bundle.segments().?;
-    try testing.expectEqualStrings("[continue with offset=11]", note_seg.text);
+    try testing.expectEqualStrings("[continue with offset=11; 12 lines total]", note_seg.text);
     try testing.expectEqual(tools.content.Role.muted, note_seg.runs[0].style.role);
 }
 

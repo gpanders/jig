@@ -624,7 +624,8 @@ test "the built-in tools have their guidelines and namespace descriptions" {
         \\## read
         \\
         \\- Read files before changing them. Request independent reads in one reply.
-        \\- For large files, select the relevant lines with offset and limit.
+        \\- Omit offset and limit to read a whole file of up to 2000 lines and 50 KB.
+        \\- For larger files, select the relevant lines with offset and limit.
         \\
         \\## skill
         \\
