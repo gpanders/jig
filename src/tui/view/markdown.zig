@@ -342,8 +342,8 @@ fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxf
             return quote.widget();
         },
         .list => |list| {
-            const bullets = [_][]const u8{ "\u{2022} ", "\u{25e6} ", "\u{25aa} " };
-            const bullet_icons = [_][]const u8{ "bullet-solid", "bullet-hollow", "bullet-square" };
+            const bullets = [_][]const u8{ "\u{2022} ", "\u{2013} ", "\u{25aa} " };
+            const bullet_icons = [_][]const u8{ "bullet-solid", "bullet-dash", "bullet-square" };
             const last = list.start + @as(u32, @intCast(list.items.len)) -| 1;
             const number_width = std.fmt.count("{d}", .{last});
             var inner = ctx;
@@ -1309,7 +1309,7 @@ test "lists hang wrapped lines under text and nest" {
     try testing.expectEqualStrings("\u{2022} first item", try rowText(arena, surface, 0));
     try testing.expectEqualStrings("  wraps", try rowText(arena, surface, 1));
     try testing.expectEqualStrings("\u{2022} second", try rowText(arena, surface, 2));
-    try testing.expectEqualStrings("  \u{25e6} inner", try rowText(arena, surface, 3));
+    try testing.expectEqualStrings("  \u{2013} inner", try rowText(arena, surface, 3));
 
     const ordered = try drawText(arena, "9. nine\n10. ten", 20);
     try testing.expectEqualStrings(" 9. nine", try rowText(arena, ordered, 0));

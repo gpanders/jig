@@ -808,9 +808,9 @@ const builtins = std.StaticStringMap([]const u8).initComptime(.{
             "<circle cx=\"6\" cy=\"12\" r=\"4.2\"/></svg>",
     },
     .{
-        "bullet-hollow",
-        "<svg viewBox=\"0 0 12 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\">" ++
-            "<circle cx=\"6\" cy=\"12\" r=\"3.9\"/></svg>",
+        "bullet-dash",
+        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
+            "<rect x=\"1.5\" y=\"10.4\" width=\"9\" height=\"3.2\" rx=\"1.6\"/></svg>",
     },
     .{
         "bullet-square",
