@@ -304,6 +304,19 @@ pub fn styleForeground(style: vaxis.Style, palette: *const ui_spinner.Palette) v
     return style.fg;
 }
 
+/// Resolves the visible background color of `style` for capsule endcaps,
+/// swapping foreground and background when `style.reverse` is set.
+pub fn styleBackground(style: vaxis.Style, palette: *const ui_spinner.Palette) vaxis.Color {
+    if (style.reverse) {
+        if (style.fg != .default) return style.fg;
+        if (palette.fg) |fg| return .{ .rgb = fg };
+        return .{ .rgb = .{ 200, 208, 220 } };
+    }
+    if (style.bg != .default) return style.bg;
+    if (palette.bg) |bg| return .{ .rgb = bg };
+    return .{ .rgb = .{ 30, 34, 42 } };
+}
+
 /// Returns the built-in monochrome SVG source for `name`, or `null` when unknown.
 pub fn builtinSource(name: []const u8) ?[]const u8 {
     return builtins.get(name);
@@ -414,6 +427,16 @@ const builtins = std.StaticStringMap([]const u8).initComptime(.{
     },
     .{ "error", svg24("<circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M15 9l-6 6M9 9l6 6\"/>") },
     .{ "arrow-down", "M12 5v14M19 12l-7 7-7-7" },
+    .{
+        "pill-left",
+        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
+            "<path d=\"M12 0A12 12 0 0 0 12 24Z\"/></svg>",
+    },
+    .{
+        "pill-right",
+        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
+            "<path d=\"M0 0A12 12 0 0 1 0 24Z\"/></svg>",
+    },
     .{
         "quote-bar",
         "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++

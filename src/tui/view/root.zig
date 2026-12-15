@@ -993,8 +993,21 @@ pub const View = struct {
             )
         else
             null;
+        const cap_bg = tui_icons.styleBackground(style, self.builder.palette);
+        const left_cap: ?tui_icons.Placement = if (self.builder.icons) |cache|
+            try cache.resolveBleed("pill-left", 1, cap_bg, self.builder.palette, ctx.cell_size)
+        else
+            null;
+        const right_cap: ?tui_icons.Placement = if (self.builder.icons) |cache|
+            try cache.resolveBleed("pill-right", 1, cap_bg, self.builder.palette, ctx.cell_size)
+        else
+            null;
+        const has_caps = left_cap != null and right_cap != null;
         const label = if (arrow != null)
-            (if (self.unseen_below) "    New output " else "    Jump to bottom ")
+            (if (has_caps)
+                (if (self.unseen_below) "    New output  " else "    Jump to bottom  ")
+            else
+                (if (self.unseen_below) "    New output " else "    Jump to bottom "))
         else
             (if (self.unseen_below) " \u{2193} New output " else " \u{2193} Jump to bottom ");
         const pill_w: u16 = @intCast(ctx.stringWidth(label));
@@ -1011,6 +1024,16 @@ pub const View = struct {
                 };
             }
         }
+        if (left_cap) |left| if (right_cap) |right| if (box.buffer.len >= 2) {
+            box.buffer[0] = .{
+                .char = .{ .grapheme = " ", .width = 1 },
+                .image = .{ .img_id = left.id, .options = .{ .size = .{ .rows = 1, .cols = 1 } } },
+            };
+            box.buffer[box.buffer.len - 1] = .{
+                .char = .{ .grapheme = " ", .width = 1 },
+                .image = .{ .img_id = right.id, .options = .{ .size = .{ .rows = 1, .cols = 1 } } },
+            };
+        };
         const col = (text_width - pill_w) / 2;
         const row = list_rows - 1;
         self.pill = .{ .row = row, .col = col, .width = pill_w };
@@ -2653,6 +2676,31 @@ test "not-tailing pill appears when scrolled up, highlights on new output, and c
     const after_select = draw_state.view.pill orelse return error.TestUnexpectedResult;
     const after_row = try draw_state.fixture.row(after_select.row, arena);
     try testing.expect(std.mem.find(u8, after_row, "\u{2193} New output") != null);
+}
+
+test "not-tailing pill renders rounded vector endcaps when icons are enabled" {
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 10, 36);
+    defer draw_state.deinit();
+    var icons: tui_icons.Icons = .init(testing.allocator);
+    defer icons.deinit();
+    draw_state.screen.icons = &icons;
+    for (&[_][]const u8{ "one", "two", "three", "four", "five", "six" }) |msg| draw_state.assistant(msg);
+
+    try draw_state.redraw();
+    draw_state.view.scrollUp(3);
+    try draw_state.redraw();
+    const rect = draw_state.view.pill orelse return error.TestUnexpectedResult;
+    const left_cell = draw_state.fixture.screen.readCell(rect.col, rect.row).?;
+    const arrow_cell = draw_state.fixture.screen.readCell(rect.col + 1, rect.row).?;
+    const right_cell = draw_state.fixture.screen.readCell(rect.col + rect.width - 1, rect.row).?;
+    try testing.expect(left_cell.image != null);
+    try testing.expect(arrow_cell.image != null);
+    try testing.expect(right_cell.image != null);
+    try testing.expect(!left_cell.style.reverse);
+    try testing.expect(!right_cell.style.reverse);
+    try testing.expect(arrow_cell.style.reverse);
+    try testing.expect(left_cell.image.?.img_id != right_cell.image.?.img_id);
 }
 
 test "a twenty line prompt draws eight rows and keeps the transcript height" {
