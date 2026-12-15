@@ -1757,18 +1757,18 @@ test "open groups dim completed calls and retain background and failure styles" 
 
     try draw_state.redraw();
 
-    try testing.expectEqual(themes.default.running.fg, draw_state.fixture.style(4, 1).fg);
-    try testing.expectEqual(themes.default.tool_running_name, draw_state.fixture.style(6, 1));
-    try testing.expectEqual(themes.default.tool_running, draw_state.fixture.style(12, 1));
-    try testing.expectEqual(themes.default.done.fg, draw_state.fixture.style(4, 2).fg);
-    try testing.expect(draw_state.fixture.style(4, 2).dim);
-    try testing.expectEqual(themes.default.tool_done_name, draw_state.fixture.style(6, 2));
-    try testing.expectEqual(themes.default.tool_done, draw_state.fixture.style(12, 2));
-    try testing.expectStringStartsWith(try draw_state.fixture.row(2, arena), "    \u{2713} read b.txt");
+    try testing.expectEqual(themes.default.running.fg, draw_state.fixture.style(2, 1).fg);
+    try testing.expectEqual(themes.default.tool_running_name, draw_state.fixture.style(4, 1));
+    try testing.expectEqual(themes.default.tool_running, draw_state.fixture.style(10, 1));
+    try testing.expectEqual(themes.default.done.fg, draw_state.fixture.style(2, 2).fg);
+    try testing.expect(draw_state.fixture.style(2, 2).dim);
+    try testing.expectEqual(themes.default.tool_done_name, draw_state.fixture.style(4, 2));
+    try testing.expectEqual(themes.default.tool_done, draw_state.fixture.style(10, 2));
+    try testing.expectStringStartsWith(try draw_state.fixture.row(2, arena), "  \u{2713} read b.txt");
     try testing.expectStringEndsWith(std.mem.trimEnd(u8, try draw_state.fixture.row(2, arena), " "), "2 lines");
-    try testing.expectEqual(themes.default.failed.fg, draw_state.fixture.style(4, 4).fg);
-    try testing.expectEqual(themes.default.tool_failed_name, draw_state.fixture.style(6, 4));
-    try testing.expectEqual(themes.default.tool_failed, draw_state.fixture.style(12, 4));
+    try testing.expectEqual(themes.default.failed.fg, draw_state.fixture.style(2, 4).fg);
+    try testing.expectEqual(themes.default.tool_failed_name, draw_state.fixture.style(4, 4));
+    try testing.expectEqual(themes.default.tool_failed, draw_state.fixture.style(10, 4));
     try testing.expectEqualStrings("", std.mem.trimEnd(u8, try draw_state.fixture.row(5, arena), " "));
 }
 

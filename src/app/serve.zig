@@ -2843,7 +2843,7 @@ test "the tools prompt shows its tool calls as one group and then the answer" {
     const expected = [_]struct { prefix: []const u8, suffix: []const u8 = "", user: bool = false }{
         .{ .prefix = "\u{2503} tools ", .user = true },
         .{ .prefix = "  running the tools " },
-        .{ .prefix = "    4 tool calls" },
+        .{ .prefix = "  4 tool calls" },
         .{ .prefix = "  done " },
     };
     var found: usize = 0;

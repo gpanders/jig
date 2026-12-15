@@ -16,7 +16,6 @@
     partitionToolGroup(
       group.calls,
       group.current && pane.feed.running,
-      (tool) => shownState(pane.connection.jobs, tool) === "failed",
     ),
   );
 

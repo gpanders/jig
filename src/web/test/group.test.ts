@@ -11,7 +11,7 @@ function fakeTool(id: string, name: string, state: Tool["state"] = "done"): Tool
   } as unknown as Tool;
 }
 
-test("partitionToolGroup separates failed and running calls onto their own rows and groups done runs", () => {
+test("partitionToolGroup separates running calls and the active tail while grouping earlier done and failed calls", () => {
   const calls = [
     fakeTool("1", "read"),
     fakeTool("2", "edit"),
@@ -27,11 +27,10 @@ test("partitionToolGroup separates failed and running calls onto their own rows 
   assert.deepEqual(
     segments.map((s) => (s.kind === "single" ? ["single", s.tool.call.id] : ["group", s.calls.map((c) => c.call.id)])),
     [
-      ["group", ["1", "2"]],
-      ["single", "3"],
+      ["group", ["1", "2", "3"]],
       ["single", "4"],
-      ["single", "5"],
-      ["group", ["6", "7"]],
+      ["group", ["5", "6"]],
+      ["single", "7"],
       ["single", "8"],
       ["single", "9"],
     ],
@@ -61,33 +60,27 @@ test("compact tool labels retain the local name and fall back to the full name",
   }
 });
 
-test("active groups roll after five results and include failures on settlement", () => {
+test("active groups roll after five results and coalesce failures past the tail", () => {
   const calls = Array.from({ length: 7 }, (_, i) => fakeTool(String(i), "read", i === 3 ? "failed" : "done"));
   const rows = (n: number, active = true) => partitionToolGroup(calls.slice(0, n), active)
     .map(s => s.kind === "group" ? s.calls.length : s.tool.call.id);
   assert.deepEqual(rows(4), ["0", "1", "2", "3"]);
-  assert.deepEqual(rows(5), [3, "3", "4"]);
-  assert.deepEqual(rows(7), [3, "3", "4", "5", "6"]);
+  assert.deepEqual(rows(5), [2, "2", "3", "4"]);
+  assert.deepEqual(rows(7), [4, "4", "5", "6"]);
   assert.deepEqual(rows(7, false), [7]);
   calls[3].open = true;
   assert.deepEqual(rows(7, false), [3, "3", 3]);
 });
 
-test("an active group keeps failures visible until settlement", () => {
+test("an active group coalesces failed calls past the tail while keeping the tail standalone", () => {
   const calls = Array.from({ length: 6 }, (_, i) => fakeTool(String(i), "db.search", "failed"));
-  assert.equal(partitionToolGroup(calls, true).length, 6);
+  const active = partitionToolGroup(calls, true);
+  assert.deepEqual(
+    active.map(s => s.kind === "group" ? s.calls.length : s.tool.call.id),
+    [3, "3", "4", "5"],
+  );
   const settled = partitionToolGroup(calls, false);
   assert.equal(settled.length, 1);
   assert.equal(settled[0].kind, "group");
   assert.equal(partitionToolGroup(calls.slice(0, 1), false)[0].kind, "single");
-});
-
-test("an active group pops out calls whose background job failed and folds them on settlement", () => {
-  const calls = Array.from({ length: 6 }, (_, i) => fakeTool(String(i), "bash", "done"));
-  const failedIds = new Set(["2"]);
-  const isFailed = (tool: Tool) => tool.state === "failed" || failedIds.has(tool.call.id);
-  const rows = (active: boolean) => partitionToolGroup(calls, active, isFailed)
-    .map(s => s.kind === "group" ? s.calls.length : s.tool.call.id);
-  assert.deepEqual(rows(true), [2, "2", "3", "4", "5"]);
-  assert.deepEqual(rows(false), [6]);
 });

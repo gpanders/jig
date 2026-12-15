@@ -763,7 +763,7 @@ const Item = struct {
             call.index = self.index;
             call.separator = false;
             call.place = .{
-                .depth = self.place.depth + 1,
+                .depth = self.place.depth,
                 .children = self.place.children,
             };
             below = try call.draw(ctx);
@@ -837,7 +837,7 @@ const Item = struct {
             icon_row.* = .{ .segments = segments.items, .icons = icon_spans.items };
             break :blk icon_row.widget();
         } else try view_text.text(arena, segments.items, .{}, false);
-        return nest(arena, content_widget, self.visualDepth() +| 1);
+        return nest(arena, content_widget, self.visualDepth());
     }
 
     pub fn draw(self: *const Item, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -876,7 +876,8 @@ const Item = struct {
             target.index == self.index and !target.group;
         if (!matches) return surface;
         const focus_row: u16 = @intFromBool(self.separator);
-        const focus_col: u16 = @min(@as(u16, self.visualDepth()) * gutters.width + 1, surface.size.width - 1);
+        const focus_depth: u8 = if (self.place.group != null) self.visualDepth() -| 1 else self.visualDepth();
+        const focus_col: u16 = @min(@as(u16, focus_depth) * gutters.width + 1, surface.size.width - 1);
         if (focus_row >= surface.size.height) return surface;
         const marker = try vxfw.Surface.init(arena, self.widget(), .{ .width = 1, .height = 1 });
         marker.writeCell(0, 0, .{
@@ -1941,7 +1942,7 @@ fn surfaceOfAt(arena: std.mem.Allocator, transcript: *transcripts.Transcript, in
     return source.builder.buildFn(source.builder.userdata, index, 0).?.draw(context(arena, 40));
 }
 
-test "active failures stay visible and settled groups count failed calls and jobs" {
+test "active and settled groups coalesce failed calls past the tail and count failed calls and jobs" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1959,24 +1960,24 @@ test "active failures stay visible and settled groups count failed calls and job
     try namedCall(gpa, &transcript, "7", "read", .ok);
 
     transcript.setRunning(true);
-    try testing.expectEqualSlices(u16, &.{ 1, 0, 1, 1, 1, 1, 1 }, try heightsOf(arena, &transcript));
+    try testing.expectEqualSlices(u16, &.{ 1, 0, 0, 0, 1, 1, 1 }, try heightsOf(arena, &transcript));
     const group_row = try surfaceOf(arena, &transcript, 0);
-    try testing.expectEqualStrings("    2 tool calls \u{25b8}", try rowOf(arena, group_row, 0));
-    const first_failed = try surfaceOf(arena, &transcript, 2);
-    try testing.expect(std.mem.find(u8, try rowOf(arena, first_failed, 0), "\u{2717} read") != null);
+    try testing.expectEqualStrings("  4 tool calls · 1 failed \u{25b8}", try rowOf(arena, group_row, 0));
+    const tail_failed = try surfaceOf(arena, &transcript, 4);
+    try testing.expect(std.mem.find(u8, try rowOf(arena, tail_failed, 0), "\u{2717} edit") != null);
     transcript.setRunning(false);
     const settled = try surfaceOf(arena, &transcript, 0);
-    try testing.expectEqualStrings("    7 tool calls · 2 failed ▸", try rowOf(arena, settled, 0));
+    try testing.expectEqualStrings("  7 tool calls · 2 failed ▸", try rowOf(arena, settled, 0));
 
     var done: transcripts.Transcript = .init(gpa);
     defer done.deinit();
     try namedCall(gpa, &done, "1", "read", .ok);
     try namedCall(gpa, &done, "2", "read", .ok);
     const done_row = try surfaceOf(arena, &done, 0);
-    try testing.expectEqualStrings("    2 tool calls \u{25b8}", try rowOf(arena, done_row, 0));
-    try testing.expect(cellAt(done_row, 4, 0).?.style.dim);
-    try testing.expect(!cellAt(done_row, 4, 0).?.style.bold);
-    try testing.expect(cellAt(done_row, 9, 0).?.style.dim);
+    try testing.expectEqualStrings("  2 tool calls \u{25b8}", try rowOf(arena, done_row, 0));
+    try testing.expect(cellAt(done_row, 2, 0).?.style.dim);
+    try testing.expect(!cellAt(done_row, 2, 0).?.style.bold);
+    try testing.expect(cellAt(done_row, 7, 0).?.style.dim);
 
     var group_theme = default_theme.*;
     const group_fg: vaxis.Color = .{ .rgb = .{ 0x8f, 0xbc, 0xbb } };
@@ -1990,7 +1991,7 @@ test "active failures stay visible and settled groups count failed calls and job
     const themed_source = themed_builder.source();
     const themed_widget = themed_source.builder.buildFn(themed_source.builder.userdata, 0, 0).?;
     const themed_group = try themed_widget.draw(context(arena, 40));
-    try testing.expectEqual(group_fg, cellAt(themed_group, 4, 0).?.style.fg);
+    try testing.expectEqual(group_fg, cellAt(themed_group, 2, 0).?.style.fg);
 
     done.items.items[1].tool.job_running = true;
     try testing.expectEqualSlices(u16, &.{ 1, 0 }, try heightsOf(arena, &done));
@@ -2008,12 +2009,12 @@ test "active failures stay visible and settled groups count failed calls and job
     done.items.items[1].tool.job_code = 0;
     try testing.expectEqualSlices(u16, &.{ 1, 0 }, try heightsOf(arena, &done));
     const rejoined = try surfaceOf(arena, &done, 0);
-    try testing.expectEqualStrings("    2 tool calls \u{25b8}", try rowOf(arena, rejoined, 0));
+    try testing.expectEqualStrings("  2 tool calls \u{25b8}", try rowOf(arena, rejoined, 0));
 
     done.items.items[1].tool.job_status = .failed;
     try testing.expectEqualSlices(u16, &.{ 1, 0 }, try heightsOf(arena, &done));
     const job_failed = try surfaceOf(arena, &done, 0);
-    try testing.expectEqualStrings("    2 tool calls · 1 failed \u{25b8}", try rowOf(arena, job_failed, 0));
+    try testing.expectEqualStrings("  2 tool calls · 1 failed \u{25b8}", try rowOf(arena, job_failed, 0));
     done.setTools(.collapsed);
     try testing.expectEqualSlices(u16, &.{ 1, 1 }, try heightsOf(arena, &done));
     const bg_fail_row = try surfaceOf(arena, &done, 1);
@@ -2036,7 +2037,7 @@ test "a running call stays standalone outside a completed group and folds in onc
 
     try testing.expectEqualSlices(u16, &.{ 1, 0, 1 }, try heightsOf(arena, &transcript));
     const group_row = try surfaceOfAt(arena, &transcript, 0, 5_000);
-    try testing.expectEqualStrings("    2 tool calls \u{25b8}", try rowOf(arena, group_row, 0));
+    try testing.expectEqualStrings("  2 tool calls \u{25b8}", try rowOf(arena, group_row, 0));
     const running_row = try surfaceOfAt(arena, &transcript, 2, 5_000);
     try testing.expectEqualStrings(Look.default.running.text, cellAt(running_row, 2, 0).?.char.grapheme);
     try testing.expect(std.mem.find(u8, try rowOf(arena, running_row, 0), "bash 3") != null);
@@ -2044,7 +2045,7 @@ test "a running call stays standalone outside a completed group and folds in onc
     transcript.items.items[2].tool.state = .ok;
     try testing.expectEqualSlices(u16, &.{ 1, 0, 0 }, try heightsOf(arena, &transcript));
     const folded = try rowOf(arena, try surfaceOf(arena, &transcript, 0), 0);
-    try testing.expectEqualStrings("    3 tool calls \u{25b8}", folded);
+    try testing.expectEqualStrings("  3 tool calls \u{25b8}", folded);
 }
 
 test "a running call separates completed calls" {
@@ -2092,8 +2093,8 @@ test "an open group shows each call's row, and an open call shows its body" {
     transcript.toggleGroup(0);
     try testing.expectEqualSlices(u16, &.{ 2, 1 }, try heightsOf(arena, &transcript));
     const head = try surfaceOf(arena, &transcript, 0);
-    try testing.expectEqualStrings("    2 tool calls \u{25be}", try rowOf(arena, head, 0));
-    try testing.expectStringStartsWith(try rowOf(arena, head, 1), "    \u{2713} read 1");
+    try testing.expectEqualStrings("  2 tool calls \u{25be}", try rowOf(arena, head, 0));
+    try testing.expectStringStartsWith(try rowOf(arena, head, 1), "  \u{2713} read 1");
 
     transcript.toggleItem(1);
     try testing.expect((try heightsOf(arena, &transcript))[1] > 1);
@@ -2247,7 +2248,7 @@ test "with timestamps, the first row of a prompt, a reply, a call and a group sh
     try testing.expectStringEndsWith(try rowOf(arena, try stampedOf(arena, &transcript, 2), 1), " 14:02");
     // The group's row shows the time of its first call.
     const group = try stampedOf(arena, &transcript, 4);
-    try testing.expectStringStartsWith(try rowOf(arena, group, 1), "    2 tool calls");
+    try testing.expectStringStartsWith(try rowOf(arena, group, 1), "  2 tool calls");
     try testing.expectStringEndsWith(try rowOf(arena, group, 1), " 14:04");
 }
 
@@ -2449,7 +2450,7 @@ test "a memoized parent call redraws when nested calls arrive and keeps its coun
     };
     const surface = try grouped.widget().draw(context(arena, 40));
     try testing.expectEqualStrings(
-        "    \u{2713} lua run()  2 calls \u{25b8}",
+        "  \u{2713} lua run()  2 calls \u{25b8}",
         std.mem.trimEnd(u8, try rowOf(arena, surface, 1), " "),
     );
 }

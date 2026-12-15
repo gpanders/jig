@@ -1046,10 +1046,9 @@ pub const Transcript = struct {
                     group = null;
                 };
                 if (place.group) |heads| group = heads;
-                const grouped = group != null;
                 const open = if (group) |known| known.open else true;
-                row.* = .{ .depth = @intFromBool(grouped), .shown = open and !pending };
-                if (place.group == null) place.* = .{ .depth = @intFromBool(grouped and open), .hidden = !row.shown };
+                row.* = .{ .depth = 0, .shown = open and !pending };
+                if (place.group == null) place.* = .{ .depth = 0, .hidden = !row.shown };
             }
             try seen.put(arena, tool.id, index);
         }
@@ -1059,7 +1058,6 @@ pub const Transcript = struct {
     const GroupRange = struct { head: usize, group: Group };
     const Groups = struct {
         transcript: *const Transcript,
-        active: usize,
         tail: usize,
         index: usize = 0,
 
@@ -1075,9 +1073,7 @@ pub const Transcript = struct {
                 if (self.transcript.skipInGroup(item)) continue;
                 if (item == .tool) {
                     const tool = item.tool;
-                    if (tool.state != .running and (i < self.active or tool.visualState() != .failed) and
-                        (!tool.open or tool.group_open))
-                    {
+                    if (tool.state != .running and (!tool.open or tool.group_open)) {
                         if (head == null) head = i;
                         last = i;
                         open = open or tool.group_open;
@@ -1104,23 +1100,24 @@ pub const Transcript = struct {
 
     fn groups(self: *const Transcript) Groups {
         const threshold = 5;
-        const tail = 2;
+        const tail = 3;
         const items = self.items.items;
-        var result: Groups = .{ .transcript = self, .active = items.len, .tail = items.len };
+        var result: Groups = .{ .transcript = self, .tail = items.len };
         if (!self.running) return result;
+        var active = items.len;
         var completed: usize = 0;
-        while (result.active > 0) {
-            const item = items[result.active - 1];
+        while (active > 0) {
+            const item = items[active - 1];
             if (!self.skipInGroup(item)) {
                 if (item != .tool) break;
                 if (item.tool.state != .running) {
                     completed += 1;
-                    if (completed == tail) result.tail = result.active - 1;
+                    if (completed == tail) result.tail = active - 1;
                 }
             }
-            result.active -= 1;
+            active -= 1;
         }
-        if (completed < threshold) result.tail = result.active;
+        if (completed < threshold) result.tail = active;
         return result;
     }
 
@@ -1918,8 +1915,8 @@ test "nested calls arriving after assistant text for a coalesced parent stay nes
     try testing.expectEqualSlices(Place, &.{
         .{ .group = .{ .last = 1, .open = false } },
         .{ .hidden = true, .children = 1 },
-        .{ .depth = 2, .hidden = true, .children = 1 },
-        .{ .depth = 3, .hidden = true },
+        .{ .depth = 1, .hidden = true, .children = 1 },
+        .{ .depth = 2, .hidden = true },
         .{},
     }, try transcript.places(arena));
 }
@@ -1995,7 +1992,7 @@ test "events and visible replies split tool groups" {
     transcript.toggleGroup(1);
     const open = try transcript.places(arena);
     try testing.expectEqual(Place{ .group = .{ .last = 2, .open = true } }, open[1]);
-    try testing.expectEqual(Place{ .depth = 1 }, open[2]);
+    try testing.expectEqual(Place{}, open[2]);
     try testing.expectEqual(Place{}, open[4]);
 
     transcript.setTools(.collapsed);
@@ -2500,21 +2497,22 @@ test "active calls roll after five results and settle on idle" {
     var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
     transcript.setRunning(true);
-    for ([_][]const u8{ "a", "b", "c", "d", "e", "f" }, 0..) |id, i| {
+    for ([_][]const u8{ "a", "b", "c", "d", "e", "f", "g" }, 0..) |id, i| {
         transcript.apply(try makeCall(gpa, id));
         transcript.apply(try makeResult(gpa, id, "ok", "ok", i == 3));
         const places = try transcript.places(arena.allocator());
         if (i < 4) {
             for (places) |place| try testing.expectEqual(null, place.group);
         } else {
-            try testing.expectEqual(2, places[0].group.?.last);
-            for (places[3..]) |place| try testing.expect(!place.hidden);
+            const last = i - 3;
+            try testing.expectEqual(last, places[0].group.?.last);
+            for (places[last + 1 ..]) |place| try testing.expect(!place.hidden);
         }
     }
     transcript.toggleGroup(0);
     transcript.setRunning(false);
     const settled = try transcript.places(arena.allocator());
-    try testing.expectEqual(5, settled[0].group.?.last);
+    try testing.expectEqual(6, settled[0].group.?.last);
     try testing.expect(settled[0].group.?.open);
 }
 
@@ -2770,8 +2768,8 @@ test "rolling groups preserve invocation order across parallel results" {
     const active = try transcript.places(arena.allocator());
     try testing.expectEqual(1, active[0].group.?.last);
     try testing.expect(!active[2].hidden);
-    try testing.expectEqual(5, active[3].group.?.last);
-    try testing.expect(!active[6].hidden and !active[7].hidden);
+    try testing.expectEqual(4, active[3].group.?.last);
+    try testing.expect(!active[5].hidden and !active[6].hidden and !active[7].hidden);
     transcript.toggleGroup(3);
     transcript.toggleItem(2);
     transcript.apply(try makeResult(gpa, "c", "error", "output", true));
@@ -2783,7 +2781,7 @@ test "rolling groups preserve invocation order across parallel results" {
     try testing.expectEqual(7, settled[3].group.?.last);
 }
 
-test "a failed background job pops out of an active group and folds on settlement" {
+test "a failed background job stays coalesced inside an active group" {
     const gpa = testing.allocator;
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -2796,14 +2794,13 @@ test "a failed background job pops out of an active group and folds on settlemen
     }
     transcript.startJob("c", null, null, &.{});
     const running_job = try transcript.places(arena.allocator());
-    try testing.expectEqual(3, running_job[0].group.?.last);
+    try testing.expectEqual(2, running_job[0].group.?.last);
     try testing.expect(running_job[2].hidden);
 
     transcript.endJob("c", .exited, 1, &.{});
     const failed_job = try transcript.places(arena.allocator());
-    try testing.expectEqual(1, failed_job[0].group.?.last);
-    try testing.expectEqual(null, failed_job[2].group);
-    try testing.expect(!failed_job[2].hidden);
+    try testing.expectEqual(2, failed_job[0].group.?.last);
+    try testing.expect(failed_job[2].hidden);
 
     transcript.setRunning(false);
     const settled = try transcript.places(arena.allocator());
