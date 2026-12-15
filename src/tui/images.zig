@@ -3,12 +3,14 @@
 
 const std = @import("std");
 const vaxis = @import("vaxis");
+const png_codec = @import("png.zig");
 
 const Allocator = std.mem.Allocator;
 const base64 = std.base64.standard;
 const kitty = vaxis.graphics.kitty;
 
 pub const mime_png = "image/png";
+pub const max_display_pixels: u64 = png_codec.max_display_pixels;
 
 /// Source of terminal-unique kitty image IDs. Backed by `Vaxis.reserveImageId`
 /// when a terminal is open, and a process-wide counter in headless tests.
@@ -31,15 +33,19 @@ pub const Picture = struct {
 };
 
 /// The images of a transcript, as base64 PNG data keyed by their reserved
-/// kitty image ID.
+/// kitty image ID. Oversized PNGs are lazily downscaled on first upload to fit
+/// within `max_pixels`.
 pub const Images = struct {
     pub const Entry = struct {
         data: []const u8,
         bytes: u64,
+        orig_bytes: u64,
+        downscaled: bool = false,
     };
 
     ids: IdAllocator = .{},
     entries: std.AutoHashMapUnmanaged(u32, Entry) = .empty,
+    max_pixels: u64 = max_display_pixels,
     /// Counts the times the store emptied, so a terminal can drop its copies.
     epoch: u32 = 0,
 
@@ -57,13 +63,24 @@ pub const Images = struct {
     /// Stores a copy of `png` (base64) under a fresh reserved image ID.
     /// Returns null when `png` is not a valid PNG.
     pub fn add(self: *Images, gpa: Allocator, png: []const u8) Allocator.Error!?Picture {
-        const size = pngSize(png) orelse return null;
+        const hdr = png_codec.parseHeaderBase64(png) orelse return null;
         const copy = try gpa.dupe(u8, png);
         errdefer gpa.free(copy);
         const id = self.ids.next();
-        const bytes: u64 = @as(u64, size.width) * size.height * 4;
-        try self.entries.put(gpa, id, .{ .data = copy, .bytes = bytes });
-        return .{ .id = id, .width = size.width, .height = size.height };
+        const display = if (hdr.supportsDownscale())
+            png_codec.targetSize(hdr.width, hdr.height, self.max_pixels)
+        else
+            png_codec.Size{ .width = hdr.width, .height = hdr.height };
+        const orig_bytes: u64 = @as(u64, hdr.width) * hdr.height * 4;
+        const display_bytes: u64 = @as(u64, display.width) * display.height * 4;
+        const already_fits = display.width == hdr.width and display.height == hdr.height;
+        try self.entries.put(gpa, id, .{
+            .data = copy,
+            .bytes = display_bytes,
+            .orig_bytes = orig_bytes,
+            .downscaled = already_fits or !hdr.supportsDownscale(),
+        });
+        return .{ .id = id, .width = display.width, .height = display.height };
     }
 
     pub fn get(self: *const Images, id: u32) ?[]const u8 {
@@ -73,6 +90,23 @@ pub const Images = struct {
 
     pub fn getEntry(self: *const Images, id: u32) ?Entry {
         return self.entries.get(id);
+    }
+
+    /// Downscales an oversized image in place before its first upload, freeing
+    /// the original payload once replaced.
+    pub fn prepareForUpload(self: *Images, gpa: Allocator, id: u32) Allocator.Error!?Entry {
+        const entry = self.entries.getPtr(id) orelse return null;
+        if (!entry.downscaled) {
+            entry.downscaled = true;
+            if (try png_codec.downscaleBase64(gpa, entry.data, self.max_pixels)) |scaled| {
+                gpa.free(entry.data);
+                entry.data = scaled.data;
+                entry.bytes = @as(u64, scaled.width) * scaled.height * 4;
+            } else {
+                entry.bytes = entry.orig_bytes;
+            }
+        }
+        return entry.*;
     }
 
     pub fn clear(self: *Images, gpa: Allocator) void {
@@ -85,17 +119,8 @@ pub const Images = struct {
 
 /// The width and height of a base64 PNG, from its header.
 pub fn pngSize(png: []const u8) ?struct { width: u16, height: u16 } {
-    const encoded_header = 32;
-    if (png.len < encoded_header) return null;
-    var header: [24]u8 = undefined;
-    base64.Decoder.decode(&header, png[0..encoded_header]) catch return null;
-    if (!std.mem.eql(u8, header[0..8], "\x89PNG\r\n\x1a\n")) return null;
-    if (!std.mem.eql(u8, header[12..16], "IHDR")) return null;
-    const width = std.mem.readInt(u32, header[16..20], .big);
-    const height = std.mem.readInt(u32, header[20..24], .big);
-    if (width == 0 or height == 0) return null;
-    if (width > std.math.maxInt(u16) or height > std.math.maxInt(u16)) return null;
-    return .{ .width = @intCast(width), .height = @intCast(height) };
+    const hdr = png_codec.parseHeaderBase64(png) orelse return null;
+    return .{ .width = hdr.width, .height = hdr.height };
 }
 
 /// Sends `png` (base64) to the terminal under reserved image `id` without
@@ -346,7 +371,7 @@ pub const Uploads = struct {
         gpa: Allocator,
         vx: ?*vaxis.Vaxis,
         writer: *std.Io.Writer,
-        images: *const Images,
+        images: *Images,
         cells: []vaxis.Cell,
         opts: SendOptions,
     ) (Allocator.Error || std.Io.Writer.Error)!bool {
@@ -385,7 +410,7 @@ pub const Uploads = struct {
         }
 
         for (missing.items) |id| {
-            const entry = images.getEntry(id) orelse continue;
+            const entry = (try images.prepareForUpload(gpa, id)) orelse continue;
             try transmit(vx, gpa, writer, id, entry.data);
             try self.sent.put(gpa, id, .{ .bytes = entry.bytes, .last_frame = self.frame });
             self.total_bytes += entry.bytes;
@@ -653,4 +678,34 @@ test "uploads defers large uncached images and clears their cells while keeping 
     try testing.expect(!try uploads.send(testing.allocator, null, &out.writer, &store, &settle, .{}));
     try testing.expect(std.mem.find(u8, out.written(), "f=100,") != null);
     try testing.expect(settle[0].image != null);
+}
+
+test "oversized PNGs are lazily downscaled on first upload" {
+    const rgba: [4 * 4 * 4]u8 = @splat(180);
+    const big = (try png_codec.encodeRgbaPngBase64(testing.allocator, 4, 4, &rgba)).?;
+    defer testing.allocator.free(big);
+
+    var store: Images = .{ .max_pixels = 4 };
+    defer store.deinit(testing.allocator);
+    const pic = (try store.add(testing.allocator, big)).?;
+    try testing.expectEqual(@as(u16, 2), pic.width);
+    try testing.expectEqual(@as(u16, 2), pic.height);
+    try testing.expectEqualStrings(big, store.get(pic.id).?);
+
+    var uploads: Uploads = .{};
+    defer uploads.deinit(testing.allocator);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var cells = [_]vaxis.Cell{.{ .image = .{ .img_id = pic.id, .options = .{} } }};
+    try testing.expect(!try uploads.send(testing.allocator, null, &out.writer, &store, &cells, .{}));
+    try testing.expectEqual(@as(u64, 16), uploads.total_bytes);
+
+    const stored = store.get(pic.id).?;
+    const stored_size = pngSize(stored).?;
+    try testing.expectEqual(@as(u16, 2), stored_size.width);
+    try testing.expectEqual(@as(u16, 2), stored_size.height);
+}
+
+test {
+    _ = png_codec;
 }
