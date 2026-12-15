@@ -353,10 +353,14 @@ pub const ThemeUi = struct {
     failed: ?Style = null,
     tool_running: ?Style = null,
     tool_running_name: ?Style = null,
+    tool_running_icon: ?Style = null,
     tool_done: ?Style = null,
     tool_done_name: ?Style = null,
+    tool_done_icon: ?Style = null,
     tool_failed: ?Style = null,
     tool_failed_name: ?Style = null,
+    tool_failed_icon: ?Style = null,
+    tool_group: ?Style = null,
     event: ?Style = null,
     notice_error: ?Style = null,
     notice_warning: ?Style = null,
@@ -407,8 +411,17 @@ pub const Theme = struct {
         const md = self.markdown;
         const ui = self.ui;
         const tool_running = optStyle(ui.tool_running, base.tool_running);
+        const tool_running_name = optStyle(
+            ui.tool_running_name,
+            if (ui.tool_running) |s| s.toVaxis() else base.tool_running_name,
+        );
         const tool_done = optStyle(ui.tool_done, muted);
+        const tool_done_name = optStyle(ui.tool_done_name, tool_done);
         const tool_failed = optStyle(ui.tool_failed, base.tool_failed);
+        const tool_failed_name = optStyle(
+            ui.tool_failed_name,
+            if (ui.tool_failed) |s| s.toVaxis() else base.tool_failed_name,
+        );
 
         const user_mark = optStyle(ui.user_mark, roles.get(.warning));
 
@@ -434,17 +447,15 @@ pub const Theme = struct {
             .done = optStyle(ui.done, if (self.roles.added != null) roles.get(.added) else base.done),
             .failed = optStyle(ui.failed, roles.get(.err)),
             .tool_running = tool_running,
-            .tool_running_name = optStyle(
-                ui.tool_running_name,
-                if (ui.tool_running) |s| s.toVaxis() else base.tool_running_name,
-            ),
+            .tool_running_name = tool_running_name,
+            .tool_running_icon = optStyle(ui.tool_running_icon, tool_running_name),
             .tool_done = tool_done,
-            .tool_done_name = optStyle(ui.tool_done_name, tool_done),
+            .tool_done_name = tool_done_name,
+            .tool_done_icon = optStyle(ui.tool_done_icon, tool_done_name),
             .tool_failed = tool_failed,
-            .tool_failed_name = optStyle(
-                ui.tool_failed_name,
-                if (ui.tool_failed) |s| s.toVaxis() else base.tool_failed_name,
-            ),
+            .tool_failed_name = tool_failed_name,
+            .tool_failed_icon = optStyle(ui.tool_failed_icon, tool_failed_name),
+            .tool_group = optStyle(ui.tool_group, tool_done),
             .event = optStyle(ui.event, if (custom_accent) accent else base.event),
             .notice_error = optStyle(ui.notice_error, roles.get(.err)),
             .notice_warning = optStyle(ui.notice_warning, roles.get(.warning)),
@@ -1536,11 +1547,15 @@ test "theme option parses grouped roles, syntax, markdown, and ui with shorthand
     try testing.expectEqual(nord11, derived.failed.fg);
     try testing.expectEqual(nord3, derived.tool_done.fg);
     try testing.expectEqual(nord3, derived.tool_done_name.fg);
+    try testing.expectEqual(nord3, derived.tool_done_icon.fg);
+    try testing.expectEqual(nord3, derived.tool_group.fg);
     try testing.expect(!derived.tool_done_name.bold);
     try testing.expect(derived.tool_running.eql(.{}));
     try testing.expect(derived.tool_running_name.eql(.{ .bold = true }));
+    try testing.expect(derived.tool_running_icon.eql(.{ .bold = true }));
     try testing.expect(derived.tool_failed.eql(.{}));
     try testing.expect(derived.tool_failed_name.eql(.{ .bold = true }));
+    try testing.expect(derived.tool_failed_icon.eql(.{ .bold = true }));
     try testing.expectEqual(nord11, derived.notice_error.fg);
     try testing.expectEqual(nord13, derived.notice_warning.fg);
     try testing.expectEqual(nord13, derived.user_mark.fg);
@@ -1563,6 +1578,7 @@ test "theme option parses grouped roles, syntax, markdown, and ui with shorthand
             "\"syntax\":{\"keyword\":{\"fg\":\"#81a1c1\",\"bold\":true},\"comment\":8}," ++
             "\"markdown\":{\"code\":\"#8fbcbb\",\"link\":{\"fg\":\"#81a1c1\",\"underline\":false}}," ++
             "\"ui\":{\"editor_border\":\"#5e81ac\",\"tool_running\":\"#e5e9f0\",\"tool_failed\":\"#d8dee9\"," ++
+            "\"tool_done_icon\":\"#81a1c1\",\"tool_group\":\"#8fbcbb\"," ++
             "\"selection\":{\"bg\":\"#434c5e\"}," ++
             "\"selected\":{\"fg\":\"#eceff4\",\"bg\":\"#434c5e\"},\"match\":{\"fg\":\"#88c0d0\",\"bold\":true}}}}",
         &problem,
@@ -1570,8 +1586,12 @@ test "theme option parses grouped roles, syntax, markdown, and ui with shorthand
     const full_look: Look = .of(full);
     try testing.expectEqual(vaxis.Color{ .rgb = .{ 0xe5, 0xe9, 0xf0 } }, full_look.theme.tool_running_name.fg);
     try testing.expect(!full_look.theme.tool_running_name.bold);
+    try testing.expectEqual(vaxis.Color{ .rgb = .{ 0xe5, 0xe9, 0xf0 } }, full_look.theme.tool_running_icon.fg);
+    try testing.expectEqual(vaxis.Color{ .rgb = .{ 0x81, 0xa1, 0xc1 } }, full_look.theme.tool_done_icon.fg);
+    try testing.expectEqual(vaxis.Color{ .rgb = .{ 0x8f, 0xbc, 0xbb } }, full_look.theme.tool_group.fg);
     try testing.expectEqual(nord4, full_look.theme.tool_failed_name.fg);
     try testing.expect(!full_look.theme.tool_failed_name.bold);
+    try testing.expectEqual(nord4, full_look.theme.tool_failed_icon.fg);
     try testing.expectEqualStrings(">", full_look.focus.glyph);
     try testing.expectEqual(nord8, full_look.focus.style.fg);
     try testing.expectEqual(vaxis.Color{ .rgb = .{ 0x81, 0xa1, 0xc1 } }, full_look.theme.syntaxStyle(.keyword).fg);

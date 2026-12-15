@@ -801,7 +801,7 @@ const Item = struct {
         var segments: std.ArrayList(vaxis.Segment) = .empty;
         var icon_spans: std.ArrayList(IconSpan) = .empty;
         const label = try arena.print("{d} tool calls", .{count});
-        try segments.append(arena, .{ .text = label, .style = self.theme.tool_done });
+        try segments.append(arena, .{ .text = label, .style = self.theme.tool_group });
         var col = ctx.stringWidth(label);
         if (failed != 0) {
             const suffix = try arena.print(" · {d} failed", .{failed});
@@ -1937,8 +1937,21 @@ test "active failures stay visible and settled groups count failed calls and job
     try testing.expectEqualStrings("    2 tool calls \u{25b8}", try rowOf(arena, done_row, 0));
     try testing.expect(cellAt(done_row, 4, 0).?.style.dim);
     try testing.expect(!cellAt(done_row, 4, 0).?.style.bold);
-    try testing.expect(cellAt(done_row, 4, 0).?.style.dim);
     try testing.expect(cellAt(done_row, 9, 0).?.style.dim);
+
+    var group_theme = default_theme.*;
+    const group_fg: vaxis.Color = .{ .rgb = .{ 0x8f, 0xbc, 0xbb } };
+    group_theme.tool_group = .{ .fg = group_fg };
+    const themed_builder: Builder = .{
+        .transcript = &done,
+        .arena = arena,
+        .places = try done.places(arena),
+        .theme = &group_theme,
+    };
+    const themed_source = themed_builder.source();
+    const themed_widget = themed_source.builder.buildFn(themed_source.builder.userdata, 0, 0).?;
+    const themed_group = try themed_widget.draw(context(arena, 40));
+    try testing.expectEqual(group_fg, cellAt(themed_group, 4, 0).?.style.fg);
 
     done.items.items[1].tool.job_running = true;
     try testing.expectEqualSlices(u16, &.{ 1, 0 }, try heightsOf(arena, &done));

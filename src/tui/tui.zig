@@ -3819,14 +3819,14 @@ pub const Tui = struct {
             .text = try arena.print(" #{s} ", .{short_id}),
             .style = .{ .role = .muted },
         });
-        const row_style, const name_style = if (selected)
-            .{ theme.selected, theme.selected }
+        const row_style, const name_style, const icon_style = if (selected)
+            .{ theme.selected, theme.selected, theme.selected }
         else if (job.status == null)
-            .{ theme.tool_running, theme.tool_running_name }
+            .{ theme.tool_running, theme.tool_running_name, theme.tool_running_icon }
         else if (jobStatusIsError(job.status.?, job.code))
-            .{ theme.tool_failed, theme.tool_failed_name }
+            .{ theme.tool_failed, theme.tool_failed_name, theme.tool_failed_icon }
         else
-            .{ theme.tool_done, theme.tool_done_name };
+            .{ theme.tool_done, theme.tool_done_name, theme.tool_done_icon };
         const mode = look.tool_presentation;
         const show_icon = mode == .compact or mode == .both;
         const resolved_icon: ?[]const u8 = if (show_icon) if (icons) |cache|
@@ -3838,11 +3838,17 @@ pub const Tui = struct {
             null else null;
         const label = mode.label(job.tool, resolved_icon != null);
         const has_tool = resolved_icon != null or label.len > 0;
-        if (has_tool) {
+        if (resolved_icon) |value| {
             try left.append(arena, .{
-                .text = try arena.dupe(u8, label),
+                .text = "",
+                .resolved = icon_style,
+                .icon = try arena.dupe(u8, value),
+            });
+        }
+        if (label.len > 0) {
+            try left.append(arena, .{
+                .text = if (resolved_icon != null) try arena.print(" {s}", .{label}) else try arena.dupe(u8, label),
                 .resolved = name_style,
-                .icon = if (resolved_icon) |value| try arena.dupe(u8, value) else null,
             });
         }
         const sep_after_tool: []const u8 = if (has_tool) "  " else "";
@@ -13382,7 +13388,10 @@ test "job rows respect tool_presentation across icon availability" {
         &changes_at,
     );
     try testing.expectEqualStrings("code", both[0][2].icon.?);
-    try testing.expectEqualStrings("lua", both[0][2].text);
+    try testing.expectEqualStrings("", both[0][2].text);
+    try testing.expectEqual(view_theme.default.tool_running_icon, both[0][2].resolved.?);
+    try testing.expectEqualStrings(" lua", both[0][3].text);
+    try testing.expectEqual(view_theme.default.tool_running_name, both[0][3].resolved.?);
 
     look.tool_presentation = .name;
     const name_only = try Tui.formatJobRow(

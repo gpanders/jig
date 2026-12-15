@@ -898,17 +898,17 @@ const Header = struct {
         const arena = ctx.arena;
         const tool = self.tool;
         const theme = self.theme;
-        const row_style, const name_style = switch (tool.visualState()) {
-            .running, .background => .{ theme.tool_running, theme.tool_running_name },
-            .failed => .{ theme.tool_failed, theme.tool_failed_name },
-            .ok => .{ theme.tool_done, theme.tool_done_name },
+        const row_style, const name_style, const icon_style = switch (tool.visualState()) {
+            .running, .background => .{ theme.tool_running, theme.tool_running_name, theme.tool_running_icon },
+            .failed => .{ theme.tool_failed, theme.tool_failed_name, theme.tool_failed_icon },
+            .ok => .{ theme.tool_done, theme.tool_done_name, theme.tool_done_icon },
         };
         const show_icon = self.presentation == .compact or self.presentation == .both;
         const tool_icon: ?tui_icons.Placement = if (!show_icon) null else if (self.icons) |cache|
             if (tool.icon) |icon_name|
                 try cache.resolve(
                     icon_name,
-                    tui_icons.styleForeground(name_style, self.palette),
+                    tui_icons.styleForeground(icon_style, self.palette),
                     self.palette,
                     ctx.cell_size,
                 )
@@ -1431,6 +1431,30 @@ test "a collapsed call is one row: the mark of its state, the name, the call and
     try testing.expect(cellAt(fail_custom, 0, 0).?.style.bold);
     try testing.expectEqual(fail_fg, cellAt(fail_custom, 6, 0).?.style.fg);
     try testing.expect(!cellAt(fail_custom, 6, 0).?.style.bold);
+
+    var icons: tui_icons.Icons = .init(testing.allocator);
+    defer icons.deinit();
+    var palette: ui_spinner.Palette = .{};
+    const icon_fg: vaxis.Color = .{ .rgb = .{ 0x8f, 0xbc, 0xbb } };
+    var icon_theme = custom_theme;
+    icon_theme.tool_done_icon = .{ .fg = icon_fg };
+    var with_icon = try TestTool.init(arena, .ok, "f", &.{}, "", false);
+    with_icon.tool.icon = "file";
+    const img_name = (cellAt(
+        try (try widget(arena, &with_icon.tool, &custom_theme, 0, .{ .icons = &icons, .palette = &palette })).draw(
+            context(arena).withConstraints(.{ .width = 30, .height = 0 }, .{ .width = 30, .height = null }),
+        ),
+        0,
+        0,
+    ).?.image orelse return error.TestUnexpectedResult).img_id;
+    const img_icon = (cellAt(
+        try (try widget(arena, &with_icon.tool, &icon_theme, 0, .{ .icons = &icons, .palette = &palette })).draw(
+            context(arena).withConstraints(.{ .width = 30, .height = 0 }, .{ .width = 30, .height = null }),
+        ),
+        0,
+        0,
+    ).?.image orelse return error.TestUnexpectedResult).img_id;
+    try testing.expect(img_name != img_icon);
 }
 
 test "a running call shows how long it has run, in place of the summary" {
