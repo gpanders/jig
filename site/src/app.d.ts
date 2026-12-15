@@ -31,6 +31,11 @@ declare module "$docs-nav" {
   export default docs;
 }
 
+declare module "$markdown" {
+  const markdown: Record<string, string>;
+  export default markdown;
+}
+
 declare module "$commits" {
   import type { Commit } from "#lib/digest.ts";
   const commits: Commit[];

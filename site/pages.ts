@@ -14,6 +14,8 @@ export type Context = {
   link?: (href: string) => string;
   /** Returns the HTML of a code block in language `lang`. */
   highlight?: (code: string, lang: string) => string;
+  /** Receives the Markdown of each loaded page at the page's address. */
+  markdown?: (address: string, text: string) => void;
 };
 
 /** Builds the links of the user docs. */
@@ -22,6 +24,8 @@ export type DocsContext = {
   file: (path: string) => string | undefined;
   /** Returns the HTML of a code block in language `lang`. */
   highlight?: (code: string, lang: string) => string;
+  /** Receives the Markdown of each loaded page at the page's address. */
+  markdown?: (address: string, text: string) => void;
 };
 
 /** Code block languages supported by the site highlighter. */
@@ -80,16 +84,17 @@ export function symbolLine(text: string, name: string): number {
 }
 
 /**
- * Renders a Markdown page to HTML. A code span or a link target that names a Zig file under `src/`, optionally with
+ * Renders a Markdown page to HTML. Also returns the Markdown with each link target replaced by its address. A code span or a link target that names a Zig file under `src/`, optionally with
  * `:symbol`, links to that file or line. "section 3" links to the page of section 3. Throws when a file, symbol or
  * section does not resolve.
  */
-export function renderPage(markdown: string, context: Context): Rendered {
+export function renderPage(markdown: string, context: Context): Rendered & { markdown: string } {
   let title = "";
   let inLink = false;
   const used = new Map<string, number>();
   const headings: Heading[] = [];
   const ids: string[] = [];
+  const targets: { raw: string; href: string; target: string }[] = [];
   const sourceUrl = (text: string) => {
     if (!context.read || !context.blob) return undefined;
     const ref = sourceRef.exec(text);
@@ -113,13 +118,14 @@ export function renderPage(markdown: string, context: Context): Rendered {
         const url = sourceUrl(text);
         return url === undefined ? code : `<a href="${escapeHtml(url)}">${code}</a>`;
       },
-      link({ href, tokens }: Tokens.Link) {
+      link({ raw, href, tokens }: Tokens.Link) {
         const url = sourceUrl(href);
         const wasInLink = inLink;
         inLink = true;
         try {
           const body = this.parser.parseInline(tokens);
           const target = url ?? (context.link ? context.link(href) : href);
+          targets.push({ raw, href, target });
           return `<a href="${escapeHtml(target)}">${body}</a>`;
         } finally {
           inLink = wasInLink;
@@ -158,7 +164,15 @@ export function renderPage(markdown: string, context: Context): Rendered {
     },
   });
   const html = marked.parse(markdown, { async: false });
-  return { title, html, headings, ids };
+  let resolved = "";
+  let rest = markdown;
+  for (const { raw, href, target } of targets) {
+    const at = rest.indexOf(raw);
+    if (at < 0) continue;
+    resolved += rest.slice(0, at) + raw.replace(`](${href}`, `](${target}`);
+    rest = rest.slice(at + raw.length);
+  }
+  return { title, html, headings, ids, markdown: resolved + rest };
 }
 
 const pageLink = /^(?:\.\/)?([\w-]+)\.md(?:#([\w-]+))?$/;
@@ -205,7 +219,11 @@ export function loadDocs(dir: string, base: string, context: DocsContext): Docs 
       return url;
     };
     try {
-      const page = renderPage(readFileSync(join(dir, from), "utf8"), { link, highlight: context.highlight });
+      const { markdown, ...page } = renderPage(readFileSync(join(dir, from), "utf8"), {
+        link,
+        highlight: context.highlight,
+      });
+      context.markdown?.(slug === "index" ? base : address(slug), markdown);
       return { ...page, slug };
     } catch (error) {
       throw new Error(`${from}: ${(error as Error).message}`);
@@ -239,15 +257,17 @@ export function loadPages(dir: string, base: string, context: Omit<Context, "sec
       return found && `${base}/${found.slug}`;
     },
   };
-  const render = (name: string) => {
+  const render = (name: string, address: string) => {
     try {
-      return renderPage(readFileSync(join(dir, name), "utf8"), full);
+      const { markdown, ...page } = renderPage(readFileSync(join(dir, name), "utf8"), full);
+      context.markdown?.(address, markdown);
+      return page;
     } catch (error) {
       throw new Error(`${name}: ${(error as Error).message}`);
     }
   };
   return {
-    intro: render("index.md"),
-    sections: listed.map(({ name, number, slug }) => ({ ...render(name), number, slug })),
+    intro: render("index.md", base),
+    sections: listed.map(({ name, number, slug }) => ({ ...render(name, `${base}/${slug}`), number, slug })),
   };
 }

@@ -12,5 +12,5 @@
     "checkJs": false,
     "skipLibCheck": true
   },
-  "include": ["digest.ts", "../.svelte-kit/worker-configuration.d.ts", "../src/lib/digest.ts", "../src/lib/map.ts"]
+  "include": ["digest.ts", "markdown.ts", "../.svelte-kit/worker-configuration.d.ts", "../src/lib/digest.ts", "../src/lib/map.ts"]
 }

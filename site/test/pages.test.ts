@@ -81,6 +81,27 @@ test("links do not emit nested anchors for code spans or section references", ()
   assert.match(html, /<a href="https:\/\/code\/core\/Loop\.zig#L3"><code>core\/Loop\.zig<\/code> in section 9<\/a>/);
 });
 
+test("the Markdown of a page has resolved link targets and keeps the rest of the text", () => {
+  const { markdown } = renderPage("# T\n\nSee [`advanceAgent`](core/Loop.zig:advanceAgent) and `core/Loop.zig`.\n", context);
+  assert.equal(markdown, "# T\n\nSee [`advanceAgent`](https://code/core/Loop.zig#L3) and `core/Loop.zig`.\n");
+});
+
+test("loaded pages report their Markdown at their addresses", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pages-"));
+  try {
+    writeFileSync(join(dir, "index.md"), "# jig\n");
+    writeFileSync(join(dir, "01-the-big-picture.md"), "# 1. The big picture\n");
+    const markdown = new Map<string, string>();
+    loadPages(dir, "/docs", { ...context, markdown: (address, text) => markdown.set(address, text) });
+    assert.deepEqual([...markdown], [
+      ["/docs", "# jig\n"],
+      ["/docs/the-big-picture", "# 1. The big picture\n"],
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
 test("the title is the first heading, and headings get ids", () => {
   const { title, html } = renderPage("# 3. The Loop\n\n## Workers and hand-off\n\nText.", context);
   assert.equal(title, "3. The Loop");

@@ -77,6 +77,25 @@ test("links between docs pages become page links and must resolve", () => {
   });
 });
 
+test("loaded docs report their Markdown at their addresses with resolved links", () => {
+  const pages = {
+    "index.md": index,
+    "keys.md": "# Keys\n\nSee [build](../examples/tools/build.lua) and [below](#key-syntax).\n\n## Key syntax\n",
+    "getting-started.md": "# Start\n\nSee [syntax](keys.md#key-syntax).\n",
+  };
+  withDocs(pages, (dir) => {
+    const markdown = new Map<string, string>();
+    loadDocs(dir, "/docs", { ...context, markdown: (address, text) => markdown.set(address, text) });
+    assert.deepEqual([...markdown.keys()], ["/docs", "/docs/keys", "/docs/getting-started"]);
+    assert.match(markdown.get("/docs")!, /\[Keys\]\(\/docs\/keys\)/);
+    assert.equal(
+      markdown.get("/docs/keys"),
+      "# Keys\n\nSee [build](https://code/examples/tools/build.lua) and [below](#key-syntax).\n\n## Key syntax\n",
+    );
+    assert.equal(markdown.get("/docs/getting-started"), "# Start\n\nSee [syntax](/docs/keys#key-syntax).\n");
+  });
+});
+
 test("a link to a repository file points to the file and must exist", () => {
   const pages = {
     "index.md": index,

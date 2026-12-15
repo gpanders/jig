@@ -51,6 +51,18 @@ async function highlight() {
   };
 }
 
+const pagesContext = {
+  read: (path: string) => {
+    const file = resolve(source, path);
+    return existsSync(file) ? readFileSync(file, "utf8") : undefined;
+  },
+  blob: (path: string, line?: number) => blobAt(commit, path, line),
+};
+
+const docsContext = {
+  file: (path: string) => (existsSync(resolve(root, path)) ? fileAt(commit, path) : undefined),
+};
+
 function pages(): Plugin {
   const id = "$pages";
   const navId = "$pages-nav";
@@ -62,11 +74,7 @@ function pages(): Plugin {
     async load(name) {
       if (name !== resolved && name !== navResolved) return;
       const loaded = loadPages(content, `${base}/architecture`, {
-        read: (path) => {
-          const file = resolve(source, path);
-          return existsSync(file) ? readFileSync(file, "utf8") : undefined;
-        },
-        blob: (path, line) => blobAt(commit, path, line),
+        ...pagesContext,
         highlight: name === resolved ? await highlight() : undefined,
       });
       if (name === navResolved) {
@@ -100,7 +108,7 @@ function docs(): Plugin {
       if (name !== resolved && name !== navResolved) return;
       for (const file of readdirSync(docsDir)) this.addWatchFile(resolve(docsDir, file));
       const loaded = loadDocs(docsDir, base, {
-        file: (path) => (existsSync(resolve(root, path)) ? fileAt(commit, path) : undefined),
+        ...docsContext,
         highlight: name === resolved ? await highlight() : undefined,
       });
       if (name === navResolved) {
@@ -119,6 +127,27 @@ function docs(): Plugin {
         if (module) server.moduleGraph.invalidateModule(module);
       }
       server.ws.send({ type: "full-reload" });
+    },
+  };
+}
+
+function markdown(): Plugin {
+  const id = "$markdown";
+  const resolved = `\0${id}`;
+  return {
+    name: "jig-markdown",
+    resolveId: (name) => (name === id ? resolved : undefined),
+    load(name) {
+      if (name !== resolved) return;
+      for (const file of readdirSync(docsDir)) this.addWatchFile(resolve(docsDir, file));
+      for (const file of readdirSync(content)) this.addWatchFile(resolve(content, file));
+      const texts: Record<string, string> = {};
+      const collect = (address: string, text: string) => {
+        texts[address] = text;
+      };
+      loadDocs(docsDir, base, { ...docsContext, markdown: collect });
+      loadPages(content, `${base}/architecture`, { ...pagesContext, markdown: collect });
+      return `export default ${JSON.stringify(texts)};`;
     },
   };
 }
@@ -154,7 +183,7 @@ function machine(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [pages(), docs(), commits(), machine(), sveltekit({ adapter: adapter({ platformProxy: { remoteBindings: false } }) })],
+  plugins: [pages(), docs(), markdown(), commits(), machine(), sveltekit({ adapter: adapter({ platformProxy: { remoteBindings: false } }) })],
   define: { __COMMIT__: JSON.stringify(commit) },
   resolve: {
     alias: [
