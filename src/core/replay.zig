@@ -19,6 +19,8 @@ pub const Options = struct {
     io: ?std.Io = null,
     dir: ?std.Io.Dir = null,
     session_id: []const u8 = "",
+    /// Agent wire-id prefix for child agent call ids (`"{prefix}/{id}"`), or empty for root.
+    call_id_prefix: []const u8 = "",
     page_bytes: usize = default_page_bytes,
     /// Whether a reply comes as `reply_started` and deltas or as one `reply`.
     stream: bool = true,
@@ -213,8 +215,9 @@ fn emitRecord(
                         continue;
                     },
                 };
+                const wire_id = try scopedId(arena, options.call_id_prefix, call.id);
                 sink.send(.{ .tool_call = try wire.own(@FieldType(protocol.Message, "tool_call"), gpa, .{
-                    .id = call.id,
+                    .id = wire_id,
                     .name = shown.name orelse call.name,
                     .icon = shown.icon,
                     .summary = shown.summary,
@@ -226,6 +229,7 @@ fn emitRecord(
             for (hidden.items) |id| {
                 if (std.mem.eql(u8, id, result.call_id)) return;
             }
+            const wire_id = try scopedId(arena, options.call_id_prefix, result.call_id);
             if (result.artifacts.len > 0) {
                 const hydrated = try Journal.hydrateToolResultParts(
                     gpa,
@@ -235,7 +239,7 @@ fn emitRecord(
                     result,
                 );
                 errdefer content.deinitBody(gpa, hydrated);
-                const call_id = try gpa.dupe(u8, result.call_id);
+                const call_id = try gpa.dupe(u8, wire_id);
                 errdefer gpa.free(call_id);
                 const summary = try wire.own(content.Block, gpa, result.summary);
                 sink.send(.{ .tool_result = .{
@@ -265,7 +269,7 @@ fn emitRecord(
             }
             const ui_body = if (use_stack) stack_parts[0..stack_len] else heap_parts.items;
             sink.send(.{ .tool_result = try wire.own(@FieldType(protocol.Message, "tool_result"), gpa, .{
-                .call_id = result.call_id,
+                .call_id = wire_id,
                 .is_error = result.is_error,
                 .summary = result.summary,
                 .body = ui_body,
@@ -275,16 +279,18 @@ fn emitRecord(
         .nested_call => |*nested| switch (nested.shown) {
             .nothing => {},
             .view => |view| {
+                const wire_id = try scopedId(arena, options.call_id_prefix, nested.call_id);
+                const wire_parent = try scopedId(arena, options.call_id_prefix, nested.parent_call_id);
                 sink.send(.{ .tool_call = try wire.own(@FieldType(protocol.Message, "tool_call"), gpa, .{
-                    .id = nested.call_id,
-                    .parent = nested.parent_call_id,
+                    .id = wire_id,
+                    .parent = wire_parent,
                     .name = view.name orelse nested.name,
                     .icon = view.icon,
                     .summary = view.summary,
                     .body = view.body,
                 }) });
                 sink.send(.{ .tool_result = try wire.own(@FieldType(protocol.Message, "tool_result"), gpa, .{
-                    .call_id = nested.call_id,
+                    .call_id = wire_id,
                     .is_error = nested.is_error,
                     .summary = nested.summary,
                     .body = nested.body,
@@ -317,6 +323,11 @@ fn emitRecord(
         } }),
         .surface, .surface_remove, .selection, .usage, .cwd, .title, .@"var", .restart => {},
     }
+}
+
+fn scopedId(arena: Allocator, prefix: []const u8, id: []const u8) Allocator.Error![]const u8 {
+    if (prefix.len == 0 or id.len == 0) return id;
+    return arena.print("{s}/{s}", .{ prefix, id });
 }
 
 fn isDisplayRecord(tag: RecordTag) bool {

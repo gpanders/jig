@@ -16196,6 +16196,110 @@ test "a root replay during background lua shows the nested agent call and not th
     }
 }
 
+test "a child replay during background lua matches live nested call parent ids" {
+    var seeds: helpers.Sim.Seeds = .selected;
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = sim.io(0);
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var dir = try tools.TestDir.init(io);
+        defer dir.deinit();
+        const file_path = try dir.write("note.txt", "hello\n");
+        const journal = try testing.allocator.create(Journal);
+        var journal_owned = true;
+        errdefer if (journal_owned) testing.allocator.destroy(journal);
+        try journal.create(io, dir.tmp.dir, session_id, dir.root);
+        errdefer if (journal_owned) journal.close();
+
+        var kinds: tools.agent.Agents = .{};
+        const registry = try agentRegistry(arena, &kinds);
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        options.cwd = dir.root;
+        options.session_id = session_id;
+        options.journal = journal;
+        options.session_dir = dir.tmp.dir;
+
+        const spawn_args = try std.json.Stringify.valueAlloc(arena, .{
+            .title = "worker",
+            .prompt = "run bg lua",
+        }, .{});
+        const lua_script = try arena.print(
+            \\jig.time.sleep(5)
+            \\local res, err = jig.tools.read({{ path = {f} }})
+            \\assert(err == nil, tostring(err))
+            \\return res
+        ,
+            .{std.json.fmt(file_path, .{})},
+        );
+        const lua_args = try std.json.Stringify.valueAlloc(arena, .{
+            .script = lua_script,
+            .background = true,
+        }, .{});
+
+        var late: EventLog = .{ .io = io };
+        defer late.deinit();
+        var harness: Harness = undefined;
+        journal_owned = false;
+        try harness.initOptions(io, &.{
+            .{
+                .calls = &.{toolCall("s1", "agent__spawn", spawn_args)},
+                .finish = .tool_calls,
+                .prompt = "go",
+            },
+            .{
+                .calls = &.{toolCall("l1", "lua", lua_args)},
+                .finish = .tool_calls,
+                .prompt = "run bg lua",
+            },
+            .{ .text = &.{"launched"}, .prompt = "run bg lua" },
+            .{ .text = &.{"child done"}, .prompt = "run bg lua" },
+            .{ .text = &.{"root done"}, .prompt = "go" },
+        }, options);
+        defer harness.deinit();
+
+        try harness.submit("go");
+        try harness.log.waitFor(.agent_started, 1);
+        const child_id: []const u8 = for (harness.log.events.items) |ev| {
+            if (ev == .agent_started) break try arena.dupe(u8, ev.agent_started.agent.id);
+        } else return error.TestUnexpectedResult;
+        try harness.log.waitFor(.job_started, 2);
+
+        try harness.sendFrom(late.deliveries(), .{ .subscribe = .{
+            .agent = try testing.allocator.dupe(u8, child_id),
+        } });
+        try harness.sendFrom(late.deliveries(), .{
+            .replay = .{ .agent = try testing.allocator.dupe(u8, child_id) },
+        });
+        try late.waitFor(.replay_ended, 1);
+        try harness.waitQuiescent(session_id);
+        late.collect();
+
+        const expected_lua_id = try arena.print("{s}/l1", .{child_id});
+        var saw_replayed_lua = false;
+        var saw_nested_read = false;
+        for (late.events.items) |ev| {
+            switch (ev) {
+                .tool_call => |call| {
+                    if (std.mem.eql(u8, call.id, expected_lua_id)) {
+                        saw_replayed_lua = true;
+                    } else if (call.parent) |parent| {
+                        if (std.mem.eql(u8, call.name, "read")) {
+                            try testing.expectEqualStrings(expected_lua_id, parent);
+                            saw_nested_read = true;
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
+        try testing.expect(saw_replayed_lua);
+        try testing.expect(saw_nested_read);
+    }
+}
+
 test "a root replay while a detached agent from lua runs shows its nested call and not the child's calls" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();

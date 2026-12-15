@@ -4234,27 +4234,28 @@ fn cannotReplay(self: *Loop, err: anyerror) void {
 fn replayFile(self: *Loop, agent: *const Node, before: ?u64, limit: ?u32, stream: bool) !?u64 {
     const span = trace.begin("session.replay");
     defer span.end();
+    const call_id_prefix: []const u8 = if (agent.parent() != null) agent.id else "";
     switch (agent.session.state) {
         .owned => |session| if (!session.loaded) {
             if (self.agentFile(agent.id)) |file| {
                 defer file.close(self.core.io);
-                return try self.replayFromFile(file, before, limit, stream);
+                return try self.replayFromFile(file, before, limit, stream, call_id_prefix);
             }
             const gz_file = self.agentGzipFile(agent.id) orelse return null;
             defer gz_file.close(self.core.io);
             const text = try Journal.readGzipFile(self.core.gpa, self.core.io, gz_file);
             defer self.core.gpa.free(text);
-            return try self.replayText(text, before, limit, stream);
+            return try self.replayText(text, before, limit, stream, call_id_prefix);
         },
         .borrowed => {},
     }
     const journal = (if (agent.parent() == null) self.core.root.journal else agent.journal) orelse return null;
     if (journal.openFile()) |file| {
-        return try self.replayFromFile(file, before, limit, stream);
+        return try self.replayFromFile(file, before, limit, stream, call_id_prefix);
     }
     const text = try journal.snapshot(self.core.gpa);
     defer self.core.gpa.free(text);
-    return try self.replayText(text, before, limit, stream);
+    return try self.replayText(text, before, limit, stream, call_id_prefix);
 }
 
 fn replayFromFile(
@@ -4263,6 +4264,7 @@ fn replayFromFile(
     before: ?u64,
     limit: ?u32,
     stream: bool,
+    call_id_prefix: []const u8,
 ) !?u64 {
     const Sink = struct {
         const Self = @This();
@@ -4279,7 +4281,12 @@ fn replayFromFile(
         file,
         before,
         limit,
-        .{ .dir = self.core.session_dir, .session_id = self.core.id, .stream = stream },
+        .{
+            .dir = self.core.session_dir,
+            .session_id = self.core.id,
+            .call_id_prefix = call_id_prefix,
+            .stream = stream,
+        },
         Sink{ .loop = self },
     );
 }
@@ -4290,6 +4297,7 @@ fn replayText(
     before: ?u64,
     limit: ?u32,
     stream: bool,
+    call_id_prefix: []const u8,
 ) !?u64 {
     const Sink = struct {
         const Self = @This();
@@ -4305,7 +4313,13 @@ fn replayText(
         text,
         before,
         limit,
-        .{ .io = self.core.io, .dir = self.core.session_dir, .session_id = self.core.id, .stream = stream },
+        .{
+            .io = self.core.io,
+            .dir = self.core.session_dir,
+            .session_id = self.core.id,
+            .call_id_prefix = call_id_prefix,
+            .stream = stream,
+        },
         Sink{ .loop = self },
     );
 }
@@ -6415,7 +6429,7 @@ fn handleReplay(self: *Loop, reply: Reply, req: *const protocol.ReplayRequest) v
     const before = self.clients.focus(reply.to, req.agent);
     defer self.clients.unfocus(before);
     self.send(.{ .replay_started = .{ .prepend = req.before != null } });
-    const cursor: ?u64 = self.replayFromFile(file, req.before, req.limit, req.stream) catch |err| blk: {
+    const cursor: ?u64 = self.replayFromFile(file, req.before, req.limit, req.stream, req.agent) catch |err| blk: {
         self.cannotReplay(err);
         break :blk null;
     };
