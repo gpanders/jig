@@ -9,6 +9,17 @@ const assert = std.debug.assert;
 const fuzz_abi = std.Build.abi.fuzz;
 const timing = @import("test_timing.zig");
 
+/// The allocator for `std.debug`'s unwinder: one that frees.
+///
+/// Workaround for a Zig bug. The default is an arena that keeps the
+/// unwinder's memory for every stack trace that `std.testing.allocator`
+/// records, so a long run grows without bound.
+pub const debug = struct {
+    pub fn getDebugInfoAllocator() std.mem.Allocator {
+        return std.heap.smp_allocator;
+    }
+};
+
 pub const std_options: std.Options = .{
     .logFn = log,
 };
