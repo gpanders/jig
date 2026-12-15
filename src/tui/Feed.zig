@@ -40,6 +40,8 @@ replaying: bool = false,
 replay_cursor: ?u64 = null,
 /// Request id of an in-flight earlier replay page, or null when idle.
 loading_replay_id: ?protocol.RequestId = null,
+/// Tool call id waiting to open once earlier replay pages load it. Owned.
+pending_open_call: ?[]u8 = null,
 
 /// Allocates a feed with `gpa`. `destroy` frees it.
 pub fn create(gpa: std.mem.Allocator, languages: *syntax.Languages) std.mem.Allocator.Error!*Feed {
@@ -49,9 +51,23 @@ pub fn create(gpa: std.mem.Allocator, languages: *syntax.Languages) std.mem.Allo
     return self;
 }
 
+pub fn setPendingOpenCall(self: *Feed, gpa: std.mem.Allocator, call_id: []const u8) std.mem.Allocator.Error!void {
+    const copy = try gpa.dupe(u8, call_id);
+    self.clearPendingOpenCall(gpa);
+    self.pending_open_call = copy;
+}
+
+pub fn clearPendingOpenCall(self: *Feed, gpa: std.mem.Allocator) void {
+    if (self.pending_open_call) |call_id| {
+        gpa.free(call_id);
+        self.pending_open_call = null;
+    }
+}
+
 pub fn destroy(self: *Feed, gpa: std.mem.Allocator) void {
     if (self.agent.len > 0) gpa.free(self.agent);
     if (self.surface) |sid| gpa.free(sid);
+    self.clearPendingOpenCall(gpa);
     self.transcript.deinit();
     self.uploads.deinit(gpa);
     for (self.queued.items) |prompt| freeQueued(gpa, prompt);

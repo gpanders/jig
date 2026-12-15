@@ -1098,6 +1098,15 @@ pub const Transcript = struct {
         };
     }
 
+    /// Returns the last item index of the coalesced tool group starting at `head`, or null.
+    pub fn groupLast(self: *const Transcript, head: usize) ?usize {
+        var it = self.groups();
+        while (it.next()) |entry| {
+            if (entry.head == head) return entry.group.last;
+        }
+        return null;
+    }
+
     fn groups(self: *const Transcript) Groups {
         const threshold = 5;
         const tail = 3;

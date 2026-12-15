@@ -1542,7 +1542,6 @@ pub const Tui = struct {
                         if (feed.transcript.prepending) {
                             try self.finishPrepend(feed);
                         } else {
-                            self.syncTranscriptJobs(feed);
                             if (self.ended_notice) |text| {
                                 self.ended_notice = null;
                                 defer self.gpa.free(text);
@@ -1551,8 +1550,10 @@ pub const Tui = struct {
                             }
                             self.toBottom(feed);
                         }
+                        self.syncTranscriptJobs(feed);
                         feed.transcript.finishReplay(std.Io.Clock.awake.now(self.io).toMilliseconds());
                         try self.syncAgentLines(feed);
+                        try self.resolvePendingOpenCall(feed);
                         const few = feed.transcript.items.items.len < replay_min_items;
                         if (feed.replay_cursor != null and few) {
                             try self.loadEarlier(feed);
@@ -1714,11 +1715,12 @@ pub const Tui = struct {
             },
             .core_ended => |output| {
                 self.cancelPendingKeys();
-                for (self.workspace.panes.items) |pane| {
-                    pane.feed.transcript.discardPrepend();
-                    pane.feed.replaying = false;
-                    pane.feed.replay_cursor = null;
-                    pane.feed.loading_replay_id = null;
+                for (self.workspace.feeds.items) |feed| {
+                    feed.transcript.discardPrepend();
+                    feed.replaying = false;
+                    feed.replay_cursor = null;
+                    feed.loading_replay_id = null;
+                    feed.clearPendingOpenCall(self.gpa);
                 }
                 if (self.end_reason) |old| self.gpa.free(old);
                 self.end_reason = output;
@@ -1756,8 +1758,11 @@ pub const Tui = struct {
         const sent = self.pending.orderedRemove(index);
         if (self.restart_id == sent.id) self.restart_id = null;
         self.sendBacklog();
-        for (self.workspace.panes.items) |pane| {
-            if (pane.feed.loading_replay_id == sent.id) pane.feed.loading_replay_id = null;
+        for (self.workspace.feeds.items) |feed| {
+            if (feed.loading_replay_id == sent.id) {
+                feed.loading_replay_id = null;
+                if (response.outcome == .err) feed.clearPendingOpenCall(self.gpa);
+            }
         }
         switch (response.outcome) {
             .err => |err| {
@@ -1860,6 +1865,16 @@ pub const Tui = struct {
             },
         }
 
+        for (self.workspace.feeds.items) |feed| {
+            if (feed.pending_open_call != null and
+                feed.loading_replay_id == null and
+                !feed.replaying and
+                feed.replay_cursor != null)
+            {
+                try self.loadEarlier(feed);
+            }
+        }
+
         return false;
     }
 
@@ -1922,7 +1937,7 @@ pub const Tui = struct {
         feed.replaying = false;
         feed.replay_cursor = null;
         feed.loading_replay_id = null;
-        // The memo and the last frame point into the items.
+        feed.clearPendingOpenCall(self.gpa);
         self.screen.last = null;
         for (self.workspace.panes.items) |pane| if (pane.feed == feed) {
             pane.view.last = null;
@@ -2003,6 +2018,7 @@ pub const Tui = struct {
         if (self.session == null) return;
         feed.replay_cursor = null;
         feed.loading_replay_id = null;
+        feed.clearPendingOpenCall(self.gpa);
         try self.enqueue(.{ .subscribe = .{ .agent = try self.gpa.dupe(u8, self.agentOf(feed)) } });
         try self.enqueue(.{ .replay = .{
             .agent = try self.gpa.dupe(u8, self.agentOf(feed)),
@@ -2087,6 +2103,7 @@ pub const Tui = struct {
             feed.replaying = false;
             feed.replay_cursor = null;
             feed.loading_replay_id = null;
+            feed.clearPendingOpenCall(self.gpa);
         }
         self.clearRuns();
         _ = self.screen.animate(null);
@@ -3679,7 +3696,10 @@ pub const Tui = struct {
         indent: bool,
         changes_at: *?i64,
     ) std.mem.Allocator.Error!View.JobRow {
-        const openable = pane.feed.transcript.hasCall(job.call_id);
+        const openable = job.call_id.len > 0 and (pane.feed.transcript.hasCall(job.call_id) or
+            pane.feed.replay_cursor != null or
+            pane.feed.loading_replay_id != null or
+            pane.feed.replaying);
         const stoppable = job.status == null;
         const row_hint = if (in_jobs_mode and selected)
             try self.formatJobModeHint(arena, openable, stoppable)
@@ -3815,11 +3835,11 @@ pub const Tui = struct {
                 .animation = look.job.animation,
             },
             .{
-                .text = try arena.print(" {d} background jobs running", .{count}),
+                .text = try arena.print(" {d} background jobs running ", .{count}),
                 .resolved = theme.tool_running,
             },
             .{
-                .text = if (expanded) " \u{25be}" else " \u{25b8}",
+                .text = if (expanded) "\u{25be}" else "\u{25b8}",
                 .resolved = theme.decoration,
             },
         });
@@ -3841,10 +3861,12 @@ pub const Tui = struct {
     ) std.mem.Allocator.Error!chrome.Row {
         var left: std.ArrayList(row_view.Span) = .empty;
         if (in_jobs_mode) {
-            try left.append(arena, .{
-                .text = if (selected) "\u{25b8} " else "  ",
-                .resolved = if (selected) theme.focus else null,
-            });
+            if (selected) {
+                try left.append(arena, .{ .text = "\u{25b8}", .resolved = theme.focus });
+                try left.append(arena, .{ .text = " " });
+            } else {
+                try left.append(arena, .{ .text = "  " });
+            }
         } else if (indent) {
             try left.append(arena, .{ .text = "  " });
         }
@@ -4038,10 +4060,24 @@ pub const Tui = struct {
 
     fn openJob(self: *Tui, pane: *Pane, id: []const u8) !void {
         const job = self.findJobById(id) orelse return;
-        const idx = pane.feed.transcript.openCall(job.call_id) orelse {
-            try self.notify("Job call is not in this transcript");
+        if (pane.feed.transcript.openCall(job.call_id)) |idx| {
+            pane.feed.clearPendingOpenCall(self.gpa);
+            try self.focusOpenedCall(pane, idx);
             return;
-        };
+        }
+        const can_page = job.call_id.len > 0 and
+            (pane.feed.replay_cursor != null or pane.feed.loading_replay_id != null or pane.feed.replaying);
+        if (can_page) {
+            if (pane != self.pane) try self.focusPane(pane);
+            self.popModeNamed("jobs");
+            try pane.feed.setPendingOpenCall(self.gpa, job.call_id);
+            try self.loadEarlier(pane.feed);
+            return;
+        }
+        try self.notify("Job call is not in this transcript");
+    }
+
+    fn focusOpenedCall(self: *Tui, pane: *Pane, idx: usize) !void {
         if (pane != self.pane) try self.focusPane(pane);
         self.popModeNamed("jobs");
         self.screen.last = null;
@@ -4056,6 +4092,25 @@ pub const Tui = struct {
                 });
             }
         }
+    }
+
+    fn resolvePendingOpenCall(self: *Tui, feed: *Feed) !void {
+        const call_id = feed.pending_open_call orelse return;
+        if (feed.transcript.openCall(call_id)) |idx| {
+            feed.clearPendingOpenCall(self.gpa);
+            const target = if (self.pane.feed == feed)
+                self.pane
+            else
+                self.workspace.firstPaneOn(feed) orelse return;
+            try self.focusOpenedCall(target, idx);
+            return;
+        }
+        if (feed.replay_cursor != null) {
+            try self.loadEarlier(feed);
+            return;
+        }
+        feed.clearPendingOpenCall(self.gpa);
+        try self.note(feed, .err, "Job call is not in this transcript");
     }
 
     fn jobStop(self: *Tui) !void {
@@ -4824,14 +4879,89 @@ pub const Tui = struct {
             try self.notify("open_agent takes { split = \"vertical\", \"horizontal\" or \"tab\" }");
             return true;
         };
-        const call = self.pane.view.focusedCall(&self.pane.feed.transcript) orelse return false;
-        const parent = self.agentOf(self.pane.feed);
-        for (self.agents.items) |agent| {
-            if (!std.mem.eql(u8, agent.call_id, call) or !std.mem.eql(u8, agent.parent, parent)) continue;
-            try self.openPane(agent.id, parsed.split);
-            return true;
+        const agent_id = self.focusedAgentId() orelse return false;
+        const owned_id = try self.gpa.dupe(u8, agent_id);
+        defer self.gpa.free(owned_id);
+        const old_pane = self.pane;
+        try self.openPane(owned_id, parsed.split);
+        if (self.pane != old_pane) {
+            old_pane.view.clearFocus();
+            _ = self.keymap.popModeNamed("transcript");
+            try self.showChrome();
         }
-        return false;
+        return true;
+    }
+
+    fn focusedAgentId(self: *const Tui) ?[]const u8 {
+        const focused = self.pane.view.focus orelse return null;
+        const transcript = &self.pane.feed.transcript;
+        const items = transcript.items.items;
+        if (focused.index >= items.len) return null;
+        const parent = self.agentOf(self.pane.feed);
+        if (focused.group) return self.groupAgentId(transcript, focused.index, parent);
+        return switch (items[focused.index]) {
+            .user => |user| if (user.prompt.from.len > 0) user.prompt.from else null,
+            .tool => |tool| self.callAgentId(tool, parent),
+            else => null,
+        };
+    }
+
+    fn groupAgentId(
+        self: *const Tui,
+        transcript: *const transcripts.Transcript,
+        start: usize,
+        parent: []const u8,
+    ) ?[]const u8 {
+        const last = transcript.groupLast(start) orelse return null;
+        for (transcript.items.items[start .. last + 1]) |item| {
+            if (item == .tool) if (self.callAgentId(item.tool, parent)) |id| return id;
+        }
+        return null;
+    }
+
+    fn callAgentId(self: *const Tui, tool: *const transcripts.ToolResult, parent: []const u8) ?[]const u8 {
+        for (self.agents.items) |agent| {
+            if (std.mem.eql(u8, agent.call_id, tool.id) and std.mem.eql(u8, agent.parent, parent)) {
+                return agent.id;
+            }
+        }
+        if (tool.id.len > 0) {
+            for (self.agents.items) |agent| {
+                if (!std.mem.eql(u8, agent.parent, parent)) continue;
+                if (agent.call_id.len > tool.id.len and
+                    std.mem.startsWith(u8, agent.call_id, tool.id) and
+                    agent.call_id[tool.id.len] == '/')
+                {
+                    return agent.id;
+                }
+            }
+        }
+        if (std.mem.eql(u8, tool.name, "agent__message") or std.mem.eql(u8, tool.name, "agent.message")) {
+            return self.messageRecipientAgentId(tool.call.text);
+        }
+        return null;
+    }
+
+    fn messageRecipientAgentId(self: *const Tui, summary: []const u8) ?[]const u8 {
+        const trimmed = std.mem.trimStart(u8, summary, " ");
+        if (!std.mem.startsWith(u8, trimmed, "to ")) return null;
+        const rest = trimmed["to ".len..];
+        var end: usize = 0;
+        while (end < rest.len and std.ascii.isDigit(rest[end])) : (end += 1) {}
+        if (end == 0) return null;
+        const number = rest[0..end];
+        const root = self.rootId();
+        if (std.mem.eql(u8, number, "0")) return if (root.len > 0) root else null;
+        for (self.agents.items) |agent| {
+            if (agent.id.len == root.len + 1 + number.len and
+                std.mem.startsWith(u8, agent.id, root) and
+                agent.id[root.len] == '/' and
+                std.mem.eql(u8, agent.id[root.len + 1 ..], number))
+            {
+                return agent.id;
+            }
+        }
+        return null;
     }
 
     fn pickAgentAction(self: *Tui, args: []const u8) !bool {
@@ -13682,6 +13812,176 @@ test "openAgentPicker caps finished child agents and expands them on selection" 
     try testing.expectEqual(@as(usize, 7), expanded.options.len);
     try testing.expectEqualStrings("task 7", expanded.options[0].label);
     try testing.expectEqualStrings("task 1", expanded.options[6].label);
+}
+
+test "openJob loads earlier replay pages until the job's tool call is found and syncs job state" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    const gpa = testing.allocator;
+    try harness.setSession("s1", "/tmp");
+
+    try harness.apply(.{ .replay_started = .{} });
+    for (0..25) |i| {
+        const msg = try gpa.print("latest {d}", .{i});
+        try harness.apply(.{ .user_message = .{ .text = msg, .time = @intCast(100 + i) } });
+    }
+    try harness.apply(.{ .replay_ended = .{ .cursor = 40 } });
+
+    const now_ms = std.Io.Clock.real.now(testing.io).toMilliseconds();
+    var job = try makeJob(gpa, "j1", "old-call", "bash", "sleep 60", now_ms);
+    job.progress = try dupe("running step 2");
+    try harness.apply(.{ .job_started = job });
+    tui.jobs.items[0].started_ms = now_ms - 500;
+    try tui.showChrome();
+    try testing.expectEqual(@as(usize, 1), tui.pane.view.job_rows.len);
+    try testing.expect(tui.pane.view.job_rows[0].kind.job.openable);
+
+    const replays_before = harness.sent.count(.replay);
+    try tui.enterMode("{\"name\":\"jobs\"}");
+    try harness.key(vaxis.Key.enter);
+    try testing.expect(!tui.hasActiveMode("jobs"));
+    try testing.expectEqual(replays_before + 1, harness.sent.count(.replay));
+    const page1_req = harness.sent.requests.items[harness.sent.requests.items.len - 1].method.replay;
+    try testing.expectEqual(@as(?u64, 40), page1_req.before);
+
+    try harness.apply(.{ .replay_started = .{ .prepend = true } });
+    try harness.apply(.{ .user_message = .{ .text = try dupe("mid"), .time = 50 } });
+    try harness.apply(.{ .replay_ended = .{ .cursor = 20 } });
+    try testing.expectEqual(replays_before + 2, harness.sent.count(.replay));
+    const page2_req = harness.sent.requests.items[harness.sent.requests.items.len - 1].method.replay;
+    try testing.expectEqual(@as(?u64, 20), page2_req.before);
+
+    try harness.apply(.{ .replay_started = .{ .prepend = true } });
+    try harness.apply(.{ .tool_call = .{
+        .id = try dupe("old-call"),
+        .name = try dupe("bash"),
+        .summary = try .init(gpa, &.{.{ .text = "sleep 60" }}),
+    } });
+    try harness.apply(.{ .tool_result = .{
+        .call_id = try dupe("old-call"),
+        .is_error = false,
+        .summary = try .init(gpa, &.{}),
+        .time = 10,
+    } });
+    try harness.apply(.{ .replay_ended = .{ .cursor = null } });
+
+    try testing.expect(tui.hasActiveMode("transcript"));
+    const focused_idx = tui.pane.view.focus.?.index;
+    const opened = tui.pane.feed.transcript.items.items[focused_idx].tool;
+    try testing.expectEqualStrings("old-call", opened.id);
+    try testing.expect(opened.open);
+    try testing.expect(opened.job_running);
+    try testing.expectEqualStrings("running step 2", opened.progress);
+
+    try harness.apply(.{ .replay_started = .{} });
+    try harness.apply(.{ .replay_ended = .{ .cursor = 10 } });
+    var missing = try makeJob(gpa, "j2", "absent-call", "bash", "echo x", now_ms);
+    missing.started_ms = now_ms - 500;
+    try harness.apply(.{ .job_started = missing });
+    try tui.openJob(tui.pane, "j2");
+    try harness.apply(.{ .replay_started = .{ .prepend = true } });
+    try harness.apply(.{ .replay_ended = .{ .cursor = null } });
+    try testing.expectEqual(@as(?[]u8, null), tui.pane.feed.pending_open_call);
+    const last = tui.pane.feed.transcript.items.items[tui.pane.feed.transcript.items.items.len - 1];
+    try testing.expectEqualStrings("Job call is not in this transcript", last.notice.text());
+}
+
+test "transcript mode o opens an agent pane and exits transcript mode across agent call shapes" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    const gpa = testing.allocator;
+    try harness.setSession("s", "/tmp");
+    tui.width = 120;
+    tui.height = 40;
+
+    try harness.apply(.{ .agent_started = .{
+        .agent = .{
+            .id = try dupe("s/1"),
+            .parent = try dupe("s"),
+            .call_id = try dupe("spawn-1"),
+            .name = try dupe("researcher"),
+            .title = try dupe("Direct spawn"),
+            .cwd = try dupe("/tmp"),
+        },
+    } });
+    try harness.apply(.{ .agent_started = .{
+        .agent = .{
+            .id = try dupe("s/2"),
+            .parent = try dupe("s"),
+            .call_id = try dupe("lua-1/1"),
+            .name = try dupe("reviewer"),
+            .title = try dupe("Lua spawn"),
+            .cwd = try dupe("/tmp"),
+        },
+    } });
+    try harness.apply(.{ .tool_call = .{
+        .id = try dupe("spawn-1"),
+        .name = try dupe("agent__spawn"),
+        .summary = try .init(gpa, &.{.{ .text = "researcher: Direct spawn" }}),
+    } });
+    try harness.apply(.{ .tool_result = .{
+        .call_id = try dupe("spawn-1"),
+        .is_error = false,
+        .summary = try .init(gpa, &.{}),
+        .time = 1,
+    } });
+    try harness.apply(.{ .tool_call = .{
+        .id = try dupe("lua-1"),
+        .name = try dupe("lua"),
+        .summary = try .init(gpa, &.{.{ .text = "Spawn reviewer" }}),
+    } });
+    try harness.apply(.{ .tool_result = .{
+        .call_id = try dupe("lua-1"),
+        .is_error = false,
+        .summary = try .init(gpa, &.{}),
+        .time = 2,
+    } });
+    try harness.apply(.{ .tool_call = .{
+        .id = try dupe("msg-1"),
+        .name = try dupe("agent__message"),
+        .summary = try .init(gpa, &.{.{ .text = "to 2" }}),
+    } });
+    try harness.apply(.{ .tool_result = .{
+        .call_id = try dupe("msg-1"),
+        .is_error = false,
+        .summary = try .init(gpa, &.{}),
+        .time = 3,
+    } });
+    try harness.apply(.{ .user_message = .{
+        .text = try dupe("reply"),
+        .from = try dupe("s/2"),
+        .time = 4,
+    } });
+
+    const root = tui.pane;
+    const cases = [_]struct { idx: usize, expected: []const u8 }{
+        .{ .idx = 0, .expected = "s/1" },
+        .{ .idx = 1, .expected = "s/2" },
+        .{ .idx = 2, .expected = "s/2" },
+        .{ .idx = 3, .expected = "s/2" },
+    };
+    for (cases) |c| {
+        try tui.focusPane(root);
+        try tui.enterMode("{\"name\":\"transcript\"}");
+        root.view.focusItem(c.idx);
+        try harness.key('o');
+        try testing.expect(!tui.hasActiveMode("transcript"));
+        try testing.expectEqual(@as(?@TypeOf(root.view.focus.?), null), root.view.focus);
+        try testing.expectEqualStrings(c.expected, tui.agentOf(tui.pane.feed));
+        try tui.closePane(tui.pane);
+    }
+
+    try tui.focusPane(root);
+    try tui.enterMode("{\"name\":\"transcript\"}");
+    root.view.focus = .{ .index = 0, .group = true };
+    try harness.key('o');
+    try testing.expect(!tui.hasActiveMode("transcript"));
+    try testing.expectEqualStrings("s/1", tui.agentOf(tui.pane.feed));
+    try tui.closePane(tui.pane);
 }
 
 test "Tui.run keeps its event queue open after IncompatibleCore so fallback can attach again" {

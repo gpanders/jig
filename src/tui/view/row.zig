@@ -236,13 +236,10 @@ fn pieceOf(
             }
         }
         if (line.len > 0) {
-            if (span.icon == null and span.animation == .none and
-                (std.mem.eql(u8, line, "\u{25cf}") or std.mem.eql(u8, line, "\u{25cb}")))
-            {
+            if (span.icon == null and span.animation == .none) if (glyphIconName(line)) |icon_name| {
                 if (frame.icons) |cache| {
-                    const dot_name: []const u8 = if (std.mem.eql(u8, line, "\u{25cf}")) "dot-filled" else "dot-hollow";
                     const fg = tui_icons.styleForeground(rendered_style, frame.palette);
-                    if (try cache.resolveCols(dot_name, 1, fg, frame.palette, ctx.cell_size)) |placed| {
+                    if (try cache.resolveCols(icon_name, 1, fg, frame.palette, ctx.cell_size)) |placed| {
                         try key_spans.append(ctx.arena, .{
                             .col = @intCast(@min(width, std.math.maxInt(u16))),
                             .placed = placed,
@@ -253,7 +250,7 @@ fn pieceOf(
                         continue;
                     }
                 }
-            }
+            };
             if (span.style.role == .hint and span.animation == .none) {
                 if (try keycaps.renderHintLine(
                     ctx.arena,
@@ -285,6 +282,14 @@ fn pieceOf(
     };
 }
 
+fn glyphIconName(line: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, line, "\u{25cf}")) return "dot-filled";
+    if (std.mem.eql(u8, line, "\u{25cb}")) return "dot-hollow";
+    if (std.mem.eql(u8, line, "\u{25b8}")) return "chevron-right";
+    if (std.mem.eql(u8, line, "\u{25be}")) return "chevron-down";
+    return null;
+}
+
 const testing = std.testing;
 
 test "status dot spans and radial context ring icons render via vector cache" {
@@ -305,12 +310,20 @@ test "status dot spans and radial context ring icons render via vector cache" {
         .{ .text = "\u{25cf}" },
         .{ .text = " " },
         .{ .text = "50.0%", .icon = tui_icons.ringName(50.0) },
+        .{ .text = " " },
+        .{ .text = "\u{25b8}" },
+        .{ .text = "\u{25be}" },
     };
     const surface = try row(ctx, owner, &themes.default, 30, &.{seg}, .{ .icons = &icons });
     const buf = surface.children[0].surface.buffer;
     const dot = buf[0].image orelse return error.TestUnexpectedResult;
     const ring = buf[2].image orelse return error.TestUnexpectedResult;
+    const right = buf[11].image orelse return error.TestUnexpectedResult;
+    const down = buf[12].image orelse return error.TestUnexpectedResult;
     try testing.expect(dot.img_id != ring.img_id);
+    try testing.expect(right.img_id != down.img_id);
+    try testing.expectEqual(@as(?u16, 1), right.options.size.?.cols);
+    try testing.expectEqual(@as(?u16, 1), down.options.size.?.cols);
     try testing.expectEqualStrings("ring-0", tui_icons.ringName(0));
     try testing.expectEqualStrings("ring-6", tui_icons.ringName(50));
     try testing.expectEqualStrings("ring-12", tui_icons.ringName(100));
