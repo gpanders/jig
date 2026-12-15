@@ -1001,7 +1001,7 @@ const Header = struct {
                     .key_spans = key_spans,
                 });
             }
-            if (tool.started_ms) |started_ms| {
+            if (tool.started_ms) |started_ms| if (self.now_ms - started_ms >= std.time.ms_per_s) {
                 if (summary_segments.items.len > 0) {
                     try summary_segments.append(arena, .{ .text = " \u{b7} ", .style = theme.role(.muted) });
                 }
@@ -1009,13 +1009,13 @@ const Header = struct {
                     .text = try ui_status.formatElapsed(arena, self.now_ms - started_ms),
                     .style = theme.role(.muted),
                 });
-            }
+            };
         } else {
             try summary_segments.appendSlice(
                 arena,
                 try segmentsOfBase(arena, try oneLine(arena, tool.summary), theme, theme.role(.muted)),
             );
-            if (tool.elapsed_ms) |elapsed_ms| {
+            if (tool.elapsed_ms) |elapsed_ms| if (elapsed_ms >= 50) {
                 if (summary_segments.items.len > 0) {
                     try summary_segments.append(arena, .{ .text = " \u{b7} ", .style = theme.role(.muted) });
                 }
@@ -1023,7 +1023,7 @@ const Header = struct {
                     .text = try ui_status.formatElapsedTenths(arena, elapsed_ms),
                     .style = theme.role(.muted),
                 });
-            }
+            };
             try appendAgentLine(arena, &summary_segments, tool, theme);
         }
         if (tool.job_running) {
@@ -1444,6 +1444,8 @@ test "a running call shows how long it has run, in place of the summary" {
     try testing.expectEqualStrings("  bash sleep 9", try rowText(arena, try running.draw(arena, 30), 0));
 
     running.tool.started_ms = 10_000;
+    running.now_ms = 10_999;
+    try testing.expectEqualStrings("  bash sleep 9", try rowText(arena, try running.draw(arena, 30), 0));
     const cases = [_]struct { i64, []const u8 }{
         .{ 13_900, "3s" },
         .{ 75_000, "1m 05s" },
@@ -1936,6 +1938,23 @@ test "completed top-level and nested calls show elapsed time in tenths" {
         "\u{2713} read a.txt  12 lines \u{b7} 0.3s \u{25b8}",
         try rowText(arena, top_level, 0),
     );
+
+    nested.tool.elapsed_ms = 49;
+    const sub_tenth = try (try gutters.gutter(
+        arena,
+        mark(&nested.tool, &Look.default),
+        try widget(arena, &nested.tool, default_theme, 0, .{}),
+    )).draw(context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }));
+    try testing.expectEqualStrings("\u{2713} read a.txt  12 lines \u{25b8}", try rowText(arena, sub_tenth, 0));
+
+    nested.tool.summary = .{};
+    nested.tool.elapsed_ms = 0;
+    const zero_only = try (try gutters.gutter(
+        arena,
+        mark(&nested.tool, &Look.default),
+        try widget(arena, &nested.tool, default_theme, 0, .{}),
+    )).draw(context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }));
+    try testing.expectEqualStrings("\u{2713} read a.txt \u{25b8}", try rowText(arena, zero_only, 0));
 }
 
 test "a finished call held as running withholds final summary, elapsed time, and result body" {

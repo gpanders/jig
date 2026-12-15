@@ -15,6 +15,12 @@ export function formatElapsedTenths(ms: number) {
   return formatElapsed(Math.floor(tenths / 10) * 1000);
 }
 
+/** A tool call duration, or empty when it would render as zero. */
+export function formatToolElapsed(ms: number, running: boolean) {
+  if (running) return ms >= 1000 ? formatElapsed(ms) : "";
+  return ms >= 50 ? formatElapsedTenths(ms) : "";
+}
+
 /** A ticking clock in milliseconds, which updates once a second while `on` holds. */
 export function ticker(on: () => boolean, interval = 1000) {
   let now = $state(Date.now());

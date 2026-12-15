@@ -7,7 +7,7 @@
   import { usePane } from "../context.ts";
   import { narrow } from "../sidebar/store.svelte.ts";
   import { workspace } from "../stream.ts";
-  import { formatElapsed, formatElapsedTenths, ticker } from "../time.svelte.ts";
+  import { formatToolElapsed, ticker } from "../time.svelte.ts";
   import Body from "./Body.svelte";
   import { jobOf, shownState } from "./model.svelte.ts";
   import type { Tool } from "./model.svelte.ts";
@@ -34,8 +34,8 @@
   });
 
   const elapsed = $derived.by(() => {
-    if (state === "running" && tool.startedMs != null) return formatElapsed(clock.now - tool.startedMs);
-    if (state !== "running" && tool.elapsedMs != null) return formatElapsedTenths(tool.elapsedMs);
+    if (state === "running" && tool.startedMs != null) return formatToolElapsed(clock.now - tool.startedMs, true);
+    if (state !== "running" && tool.elapsedMs != null) return formatToolElapsed(tool.elapsedMs, false);
     return "";
   });
 

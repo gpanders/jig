@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import { MIN_RUNNING_MS, presentation, SHOW_DELAY_MS, Transcript } from "../src/transcript/model.svelte.ts";
 import type { Tool, TranscriptMessage } from "../src/transcript/model.svelte.ts";
+import { formatToolElapsed } from "../src/time.svelte.ts";
 
 import { app } from "../src/state.svelte.ts";
 
@@ -280,4 +281,14 @@ test("paged replay groups calls as a single replay does", () => {
       }
     }
   }
+});
+
+test("formatToolElapsed hides durations that would render as zero", () => {
+  assert.equal(formatToolElapsed(0, false), "");
+  assert.equal(formatToolElapsed(49, false), "");
+  assert.equal(formatToolElapsed(50, false), "0.1s");
+  assert.equal(formatToolElapsed(1240, false), "1.2s");
+  assert.equal(formatToolElapsed(0, true), "");
+  assert.equal(formatToolElapsed(999, true), "");
+  assert.equal(formatToolElapsed(1000, true), "1s");
 });
