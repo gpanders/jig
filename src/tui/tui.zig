@@ -474,7 +474,6 @@ pub const Tui = struct {
 
     /// Frees the TUI, its state and the events nobody read.
     const replay_page_limit: u32 = 100;
-    const replay_preload_items: u32 = 5;
     const replay_min_items: usize = 20;
     const stream_frame_ns: i96 = 16 * std.time.ns_per_ms;
 
@@ -2091,7 +2090,7 @@ pub const Tui = struct {
     fn maybeLoadEarlier(self: *Tui, pane: *Pane) !void {
         const feed = pane.feed;
         if (feed.replay_cursor == null or feed.loading_replay_id != null or feed.replaying or !self.attached) return;
-        if (!pane.view.follow and pane.view.bars.scroll_view.scroll.top <= replay_preload_items) {
+        if (!pane.view.follow and pane.view.bars.scroll_view.demand.before) {
             try self.loadEarlier(pane.feed);
         }
     }
@@ -6749,6 +6748,7 @@ pub const Tui = struct {
         for (placed, panes) |entry, *out| {
             const pane = entry.leaf;
             pane.view.queued = pane.feed.queued.items;
+            pane.view.earlier_records = pane.feed.replay_cursor orelse 0;
             out.* = .{
                 .view = &pane.view,
                 .transcript = &pane.feed.transcript,
@@ -10859,11 +10859,14 @@ test "subscribe requests a paginated replay and scrolling near the top loads ear
     try testing.expect(tui.pane.view.follow);
 
     // Scroll near the top with a focused item; TUI requests the earlier page once.
+    var screen: Fixture = undefined;
+    try screen.init(12, 40);
+    defer screen.deinit();
     tui.pane.view.follow = false;
     tui.pane.view.bars.scroll_view.scroll.top = 2;
     tui.pane.view.focus = .{ .index = 4, .group = false };
     const before_count = harness.sent.count(.replay);
-    try harness.key(vaxis.Key.page_up);
+    try tui.draw(screen.win);
     try testing.expectEqual(before_count + 1, harness.sent.count(.replay));
     const page_req = harness.sent.requests.items[harness.sent.requests.items.len - 1].method.replay;
     try testing.expectEqual(@as(?u64, 42), page_req.before);
@@ -10871,9 +10874,12 @@ test "subscribe requests a paginated replay and scrolling near the top loads ear
 
     // Repeating page_up while the page is in flight must not send a duplicate replay request.
     try harness.key(vaxis.Key.page_up);
+    try tui.draw(screen.win);
     try testing.expectEqual(before_count + 1, harness.sent.count(.replay));
 
     // Deliver the earlier page; viewport scroll.top and focus shift by the prepended count.
+    const top = tui.pane.view.bars.scroll_view.scroll.top;
+    const focused = tui.pane.view.focus.?.index;
     try harness.apply(.{ .replay_started = .{ .prepend = true } });
     try harness.apply(.{ .user_message = .{ .text = try dupe("old 0"), .time = 1 } });
     try harness.apply(.{ .user_message = .{ .text = try dupe("old 1"), .time = 2 } });
@@ -10887,8 +10893,8 @@ test "subscribe requests a paginated replay and scrolling near the top loads ear
     try testing.expectEqualStrings("old reply", items[2].assistant.text.items);
     try testing.expectEqualStrings("latest 0", items[3].user.prompt.text);
     try testing.expect(!tui.pane.view.follow);
-    try testing.expectEqual(@as(u32, 5), tui.pane.view.bars.scroll_view.scroll.top);
-    try testing.expectEqual(@as(usize, 7), tui.pane.view.focus.?.index);
+    try testing.expectEqual(top + 3, tui.pane.view.bars.scroll_view.scroll.top);
+    try testing.expectEqual(focused + 3, tui.pane.view.focus.?.index);
 
     // With cursor exhausted (null), further upward scrolls send no more replay requests.
     tui.pane.view.bars.scroll_view.scroll.top = 0;

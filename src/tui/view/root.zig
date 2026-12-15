@@ -260,6 +260,8 @@ pub const View = struct {
     icons_generation: u32 = 0,
     look: Look = .default,
     heights: transcript_view.Heights,
+    /// Journal records before the first loaded one.
+    earlier_records: u64 = 0,
     prompt: Prompt,
     /// True while the view follows new output, i.e. while it sits at the bottom.
     follow: bool = true,
@@ -1227,8 +1229,13 @@ pub const View = struct {
         const view = &self.bars.scroll_view;
         view.item_count = count;
         view.children = self.builder.source();
-        // Text starts after the gutter and ends before the scrollbar.
-        self.bars.estimated_content_height = cache.estimated_height;
+        view.heights = self.heights.positions();
+        view.pending_before = if (count == 0) 0 else blk: {
+            const rows: f64 = @floatFromInt(cache.estimated_height);
+            const records: f64 = @floatFromInt(self.earlier_records);
+            const pending = rows / @as(f64, @floatFromInt(count)) * records;
+            break :blk @intFromFloat(@min(pending, std.math.maxInt(u32) / 2));
+        };
         if (self.follow) {
             view.scroll = .{ .top = count -| 1, .pending_lines = follow_rows };
         }
@@ -1310,7 +1317,7 @@ pub const View = struct {
         self.memo.clear();
         self.heights.items.clearRetainingCapacity();
         if (!self.follow) {
-            self.bars.scroll_view.scroll.top +|= std.math.cast(u32, count) orelse std.math.maxInt(u32);
+            self.bars.scroll_view.insertedBefore(std.math.cast(u32, count) orelse std.math.maxInt(u32));
         }
         if (self.selection) |*selection| {
             selection.anchor.item += count;

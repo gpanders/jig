@@ -270,6 +270,8 @@ pub fn indexOf(surface: vxfw.Surface) ?usize {
 pub const Heights = struct {
     gpa: std.mem.Allocator,
     items: std.ArrayList(Estimate) = .empty,
+    /// Estimated rows before each item, and the total at the end.
+    before: std.ArrayList(u32) = .empty,
 
     const Estimate = struct {
         width: u16,
@@ -286,6 +288,7 @@ pub const Heights = struct {
 
     pub fn deinit(self: *Heights) void {
         self.items.deinit(self.gpa);
+        self.before.deinit(self.gpa);
         self.* = undefined;
     }
 
@@ -301,6 +304,8 @@ pub const Heights = struct {
         const items = transcript.items.items;
         if (self.items.items.len > items.len) self.items.shrinkRetainingCapacity(items.len);
         try self.items.ensureTotalCapacity(self.gpa, items.len);
+        self.before.clearRetainingCapacity();
+        try self.before.ensureTotalCapacity(self.gpa, items.len + 1);
         var sum: u32 = 0;
         for (items, 0..) |*item, index| {
             const text, const open = shown(item);
@@ -322,10 +327,23 @@ pub const Heights = struct {
                     known.rows = estimate(item, width, limit);
                 }
             }
+            self.before.appendAssumeCapacity(sum);
             const hidden = index < places.len and places[index].hidden;
             if (!hidden and !transcript.hides(item)) sum +|= self.items.items[index].rows;
         }
+        self.before.appendAssumeCapacity(sum);
         return sum;
+    }
+
+    /// Row positions for the scroll bar, valid until the next `total`.
+    pub fn positions(self: *const Heights) vxfw.ScrollView.Heights {
+        return .{ .userdata = self, .rowsBeforeFn = rowsBefore };
+    }
+
+    fn rowsBefore(ptr: *const anyopaque, index: u32, _: u16) u32 {
+        const self: *const Heights = @ptrCast(@alignCast(ptr));
+        if (self.before.items.len == 0) return index;
+        return self.before.items[@min(index, self.before.items.len - 1)];
     }
 
     /// Item display text and expanded/collapsed state.
