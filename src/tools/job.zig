@@ -81,8 +81,8 @@ pub const status_tool = struct {
     }
 
     pub fn renderCall(arena: Allocator, _: tools.RenderContext, args: Args) Allocator.Error!tools.RenderedCall {
-        const given = args.id orelse return .{ .summary = try tools.content.text(arena, "list jobs") };
-        return summarize(arena, "status of job", given.value);
+        const given = args.id orelse return .{ .summary = try tools.content.text(arena, "all jobs") };
+        return summarize(arena, given.value);
     }
 };
 
@@ -121,7 +121,7 @@ pub const output_tool = struct {
     }
 
     pub fn renderCall(arena: Allocator, _: tools.RenderContext, args: Args) Allocator.Error!tools.RenderedCall {
-        return summarize(arena, "output of job", args.id.value);
+        return summarize(arena, args.id.value);
     }
 };
 
@@ -177,7 +177,7 @@ pub const wait_tool = struct {
     }
 
     pub fn renderCall(arena: Allocator, _: tools.RenderContext, args: Args) Allocator.Error!tools.RenderedCall {
-        return summarize(arena, "wait for job", args.id.value);
+        return summarize(arena, args.id.value);
     }
 };
 
@@ -221,7 +221,7 @@ pub const stop_tool = struct {
     }
 
     pub fn renderCall(arena: Allocator, _: tools.RenderContext, args: Args) Allocator.Error!tools.RenderedCall {
-        return summarize(arena, "stop job", args.id.value);
+        return summarize(arena, args.id.value);
     }
 };
 
@@ -233,8 +233,8 @@ fn missing(detail: tools.Detail, arena: Allocator, id: u32) !bash.Output {
     return bash.invalid(detail, try arena.print("there is no job {d}", .{id}));
 }
 
-fn summarize(arena: Allocator, verb: []const u8, id: i64) Allocator.Error!tools.RenderedCall {
-    return .{ .summary = try tools.content.text(arena, try arena.print("{s} {d}", .{ verb, id })) };
+fn summarize(arena: Allocator, id: i64) Allocator.Error!tools.RenderedCall {
+    return .{ .summary = try tools.content.text(arena, try arena.print("job {d}", .{id})) };
 }
 
 fn formatStatus(arena: Allocator, info: Jobs.Summary) !bash.Output {
