@@ -12185,7 +12185,7 @@ test "jig.converter matches MIME types, supports data/path/string/fallthrough, a
     }
 }
 
-test "the example project extension finds the main workspace of jj and the main worktree of git" {
+test "the example project extension finds the main workspace of jj" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -12215,32 +12215,40 @@ test "the example project extension finds the main workspace of jj and the main 
             );
             try t.loadClean(script);
         }
-        const state = t.host.vm.state;
-        try t.loadClean(
-            \\local function git(...)
-            \\  local result = jig.exec(
-            \\    { "git", "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", ... },
-            \\    { env = { GIT_DIR = false, GIT_WORK_TREE = false, GIT_COMMON_DIR = false } }
-            \\  )
-            \\  return result and result.ok
-            \\end
-            \\base = jig.fs.realpath(assert(jig.fs.tempdir()))
-            \\assert(jig.fs.mkdir(base .. "/plain"))
-            \\assert(project.resolve(base .. "/plain") == base .. "/plain", project.resolve(base .. "/plain"))
-            \\has_git = git("--version") and git("init", "-q", base .. "/repo")
-            \\  and git("-C", base .. "/repo", "commit", "-q", "--allow-empty", "-m", "first")
-            \\  and git("-C", base .. "/repo", "worktree", "add", "-q", base .. "/tree")
-        );
-        defer t.host.vm.run("jig.fs.remove(base, { recursive = true })", "=test") catch {};
-        _ = c.lua_getglobal(state, "has_git");
-        const has_git = c.lua_toboolean(state, -1) != 0;
-        c.lua_settop(state, 0);
-        if (!has_git) return error.SkipZigTest;
-        try t.loadClean(
-            \\assert(project.resolve(base .. "/tree") == base .. "/repo", project.resolve(base .. "/tree"))
-            \\assert(project.resolve(base .. "/repo") == base .. "/repo", project.resolve(base .. "/repo"))
-        );
     }
+}
+
+test "the example project extension finds the main worktree of git" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+    try t.host.setModuleDirs(&.{"examples"});
+    try t.loadClean("project = require('hooks.project')");
+    const state = t.host.vm.state;
+    try t.loadClean(
+        \\local function git(...)
+        \\  local result = jig.exec(
+        \\    { "git", "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", ... },
+        \\    { env = { GIT_DIR = false, GIT_WORK_TREE = false, GIT_COMMON_DIR = false } }
+        \\  )
+        \\  return result and result.ok
+        \\end
+        \\base = jig.fs.realpath(assert(jig.fs.tempdir()))
+        \\assert(jig.fs.mkdir(base .. "/plain"))
+        \\assert(project.resolve(base .. "/plain") == base .. "/plain", project.resolve(base .. "/plain"))
+        \\has_git = git("--version") and git("init", "-q", base .. "/repo")
+        \\  and git("-C", base .. "/repo", "commit", "-q", "--allow-empty", "-m", "first")
+        \\  and git("-C", base .. "/repo", "worktree", "add", "-q", base .. "/tree")
+    );
+    defer t.host.vm.run("jig.fs.remove(base, { recursive = true })", "=test") catch {};
+    _ = c.lua_getglobal(state, "has_git");
+    const has_git = c.lua_toboolean(state, -1) != 0;
+    c.lua_settop(state, 0);
+    if (!has_git) return error.SkipZigTest;
+    try t.loadClean(
+        \\assert(project.resolve(base .. "/tree") == base .. "/repo", project.resolve(base .. "/tree"))
+        \\assert(project.resolve(base .. "/repo") == base .. "/repo", project.resolve(base .. "/repo"))
+    );
 }
 
 test "a change_directory hook gets the old and new directory and the ctx of the agent that moved" {
