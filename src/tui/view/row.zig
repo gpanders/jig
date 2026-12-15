@@ -203,6 +203,8 @@ fn pieceOf(
             .pulse => |period_ms| ui_spinner.pulseStyle(style, period_ms, frame.now_ms, frame.palette),
             .none, .frames => style,
         };
+        const whole = span.text;
+        const line = whole[0 .. std.mem.findScalar(u8, whole, '\n') orelse whole.len];
         if (span.icon) |icon_name| {
             if (frame.icons) |cache| {
                 const fg = tui_icons.styleForeground(rendered_style, frame.palette);
@@ -211,13 +213,12 @@ fn pieceOf(
                         .col = @intCast(@min(width, std.math.maxInt(u16))),
                         .placed = placed,
                     });
-                    text.appendAssumeCapacity(.{ .text = "   ", .style = rendered_style });
-                    width += 3;
+                    const pad: []const u8 = if (line.len > 0) "   " else "  ";
+                    text.appendAssumeCapacity(.{ .text = pad, .style = rendered_style });
+                    width += pad.len;
                 }
             }
         }
-        const whole = span.text;
-        const line = whole[0 .. std.mem.findScalar(u8, whole, '\n') orelse whole.len];
         if (line.len > 0) {
             if (span.icon == null and (std.mem.eql(u8, line, "\u{25cf}") or std.mem.eql(u8, line, "\u{25cb}"))) {
                 if (frame.icons) |cache| {

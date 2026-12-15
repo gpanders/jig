@@ -7,6 +7,7 @@
   import { app } from "../state.svelte.ts";
   import type { Job } from "$protocol";
   import { formatElapsed, ticker } from "../time.svelte.ts";
+  import { toolLabel } from "../transcript/group.ts";
 
   const pane = usePane();
   const connection = $derived(pane.connection);
@@ -29,10 +30,15 @@
 
 {#snippet jobRow(job: Job)}
   {@const line = job.summary.split("\n")[0]}
+  {@const mode = app.options.tool_presentation}
+  {@const icon = (mode === "compact" || mode === "both") && !!resolveIcon(job.icon, app.options.icons)}
+  {@const name = toolLabel(mode, job.tool, icon)}
   <div class="job">
     <span class="mark running">●</span>
     <span class="muted">#{short(job.id)}</span>
-    <span class="job-tool"><Icon name={job.icon} class="tool-icon" /><span class="bold">{job.tool}</span></span>
+    {#if icon || name}
+      <span class="job-tool" title={job.tool}>{#if icon}<Icon name={job.icon} class="tool-icon" />{/if}{#if name}<span class="bold">{name}</span>{/if}</span>
+    {/if}
     <span class="summary">
       {#if job.display.text}
         <Block block={job.display} />

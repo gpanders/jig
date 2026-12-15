@@ -3646,6 +3646,7 @@ pub const Tui = struct {
                 arena,
                 &pane.view.theme,
                 &pane.view.look,
+                self.screen.icons,
                 job,
                 now_ms,
                 in_jobs_mode,
@@ -3785,6 +3786,7 @@ pub const Tui = struct {
         arena: std.mem.Allocator,
         theme: *const view_theme.Theme,
         look: *const tui_options.Look,
+        icons: ?*const ui_icons.Icons,
         job: *const protocol.Job,
         now_ms: i64,
         in_jobs_mode: bool,
@@ -3825,20 +3827,33 @@ pub const Tui = struct {
             .{ theme.tool_failed, theme.tool_failed_name }
         else
             .{ theme.tool_done, theme.tool_done_name };
-        const job_icon = if (job.icon) |value| try arena.dupe(u8, value) else null;
-        try left.append(arena, .{
-            .text = try arena.dupe(u8, job.tool),
-            .resolved = name_style,
-            .icon = job_icon,
-        });
+        const mode = look.tool_presentation;
+        const show_icon = mode == .compact or mode == .both;
+        const resolved_icon: ?[]const u8 = if (show_icon) if (icons) |cache|
+            if (cache.enabled) if (job.icon) |value|
+                if (cache.sourceFor(value) != null) value else null
+            else
+                null else null
+        else
+            null else null;
+        const label = mode.label(job.tool, resolved_icon != null);
+        const has_tool = resolved_icon != null or label.len > 0;
+        if (has_tool) {
+            try left.append(arena, .{
+                .text = try arena.dupe(u8, label),
+                .resolved = name_style,
+                .icon = if (resolved_icon) |value| try arena.dupe(u8, value) else null,
+            });
+        }
+        const sep_after_tool: []const u8 = if (has_tool) "  " else "";
         if (job.status == null and job.display.text.len > 0) {
-            try appendBlockSpans(arena, &left, job.display, selected, row_style, 80);
+            try appendBlockSpans(arena, &left, job.display, selected, row_style, 80, has_tool);
         } else {
             const first_line = std.mem.sliceTo(job.summary, '\n');
             if (first_line.len > 0 and !std.mem.eql(u8, first_line, job.tool)) {
                 const shown = first_line[0..content.cut(first_line, 80)];
                 try left.append(arena, .{
-                    .text = try arena.print("  {s}", .{shown}),
+                    .text = try arena.print("{s}{s}", .{ sep_after_tool, shown }),
                     .resolved = row_style,
                 });
             }
@@ -3849,7 +3864,7 @@ pub const Tui = struct {
                     const sep = if (first_line.len > 0 and !std.mem.eql(u8, first_line, job.tool))
                         " \u{b7} "
                     else
-                        "  ";
+                        sep_after_tool;
                     try left.append(arena, .{
                         .text = try arena.print("{s}{s}", .{ sep, shown }),
                         .style = .{ .role = .muted },
@@ -3899,11 +3914,12 @@ pub const Tui = struct {
         selected: bool,
         row_style: vaxis.Style,
         limit: usize,
+        leading_gap: bool,
     ) std.mem.Allocator.Error!void {
         const line = std.mem.sliceTo(block.text, '\n');
         if (line.len == 0) return;
         const max_end = content.cut(line, limit);
-        try out.append(arena, .{ .text = "  ", .resolved = row_style });
+        if (leading_gap) try out.append(arena, .{ .text = "  ", .resolved = row_style });
         if (block.runs.len == 0) {
             try out.append(arena, .{ .text = try arena.dupe(u8, line[0..max_end]), .resolved = row_style });
             return;
@@ -13297,6 +13313,109 @@ test "tool action icon hover clears when the pointer moves away" {
     try testing.expect(tui.dirty);
     try tui.draw(screen.win);
     try testing.expect(!screen.win.readCell(x0, y0).?.style.bold);
+}
+
+test "job rows respect tool_presentation across icon availability" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var icons: ui_icons.Icons = .init(testing.allocator);
+    defer icons.deinit();
+    var look = tui_options.Look.default;
+    var changes_at: ?i64 = null;
+    const job: protocol.Job = .{
+        .id = "s/1",
+        .agent = "s",
+        .call_id = "c1",
+        .tool = "lua",
+        .icon = "code",
+        .summary = "Check alarm",
+        .started_ms = 1_000,
+    };
+
+    look.tool_presentation = .compact;
+    const compact_icon = try Tui.formatJobRow(
+        arena,
+        &view_theme.default,
+        &look,
+        &icons,
+        &job,
+        3_000,
+        false,
+        false,
+        false,
+        "",
+        &changes_at,
+    );
+    try testing.expectEqualStrings("code", compact_icon[0][2].icon.?);
+    try testing.expectEqualStrings("", compact_icon[0][2].text);
+
+    const compact_plain = try Tui.formatJobRow(
+        arena,
+        &view_theme.default,
+        &look,
+        null,
+        &job,
+        3_000,
+        false,
+        false,
+        false,
+        "",
+        &changes_at,
+    );
+    try testing.expectEqual(@as(?[]const u8, null), compact_plain[0][2].icon);
+    try testing.expectEqualStrings("lua", compact_plain[0][2].text);
+
+    look.tool_presentation = .both;
+    const both = try Tui.formatJobRow(
+        arena,
+        &view_theme.default,
+        &look,
+        &icons,
+        &job,
+        3_000,
+        false,
+        false,
+        false,
+        "",
+        &changes_at,
+    );
+    try testing.expectEqualStrings("code", both[0][2].icon.?);
+    try testing.expectEqualStrings("lua", both[0][2].text);
+
+    look.tool_presentation = .name;
+    const name_only = try Tui.formatJobRow(
+        arena,
+        &view_theme.default,
+        &look,
+        &icons,
+        &job,
+        3_000,
+        false,
+        false,
+        false,
+        "",
+        &changes_at,
+    );
+    try testing.expectEqual(@as(?[]const u8, null), name_only[0][2].icon);
+    try testing.expectEqualStrings("lua", name_only[0][2].text);
+
+    look.tool_presentation = .neither;
+    const neither = try Tui.formatJobRow(
+        arena,
+        &view_theme.default,
+        &look,
+        &icons,
+        &job,
+        3_000,
+        false,
+        false,
+        false,
+        "",
+        &changes_at,
+    );
+    try testing.expectEqualStrings("Check alarm", neither[0][2].text);
 }
 
 test "Tui.init, submit, and runCoreAction clean up without double free on tripwire errors" {

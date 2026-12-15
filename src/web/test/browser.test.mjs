@@ -436,6 +436,8 @@ test("tool call and job actions use right-aligned icon buttons", { skip }, async
   await until(
     `document.querySelector('.jobs .job-actions button[aria-label="Open"] svg') && document.querySelector('.jobs .job-actions button[aria-label="Stop"] svg')`,
   );
+  assert.equal(await evaluate(`document.querySelector('.jobs .job .job-tool .tool-icon') !== null`), true);
+  assert.equal(await evaluate(`document.querySelector('.jobs .job .job-tool .bold')`), null);
   assert.equal(await evaluate(`document.querySelector('.jobs .job-actions button[aria-label="Open"]').textContent.trim()`), "");
 
   // Stop the background job using its icon button.
