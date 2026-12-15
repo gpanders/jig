@@ -115,20 +115,36 @@ pub fn transmitRgba(
 /// Appends one straight RGBA animation frame (base64) of `width` by `height`
 /// pixels to existing image `id` with `gap_ms` display duration (`a=f`).
 pub fn transmitFrame(
+    vx: ?*vaxis.Vaxis,
+    gpa: Allocator,
     writer: *std.Io.Writer,
     id: u32,
     width: u16,
     height: u16,
     rgba_b64: []const u8,
     gap_ms: u16,
-) std.Io.Writer.Error!void {
+) (Allocator.Error || std.Io.Writer.Error)!void {
     std.debug.assert(width > 0);
     std.debug.assert(height > 0);
     std.debug.assert(rgba_b64.len == base64.Encoder.calcSize(@as(usize, width) * height * 4));
+    const gap: i32 = @intCast(@max(gap_ms, 1));
+    if (vx) |v| {
+        v.addFrame(gpa, writer, vaxis.Image.init(id, width, height), .{ .base64 = rgba_b64 }, .{
+            .format = .rgba,
+            .width = width,
+            .height = height,
+            .gap = gap,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.WriteFailed => return error.WriteFailed,
+            else => return,
+        };
+        return;
+    }
     const cmd: kitty.Command = .{
         .op = .{ .frame = .{
             .transmission = .{ .format = .rgba, .width = width, .height = height },
-            .gap = @intCast(@max(gap_ms, 1)),
+            .gap = gap,
         } },
         .image_id = id,
         .quiet = .all,
@@ -138,14 +154,22 @@ pub fn transmitFrame(
 
 /// Starts infinite animation playback on image `id` and sets frame 1's gap to
 /// `gap_ms` (`a=a,s=3,v=1`).
-pub fn animateLoop(writer: *std.Io.Writer, id: u32, gap_ms: u16) std.Io.Writer.Error!void {
+pub fn animateLoop(vx: ?*vaxis.Vaxis, writer: *std.Io.Writer, id: u32, gap_ms: u16) std.Io.Writer.Error!void {
+    const anim: kitty.Animation = .{
+        .state = .loop,
+        .loops = 1,
+        .frame = 1,
+        .gap = @intCast(@max(gap_ms, 1)),
+    };
+    if (vx) |v| {
+        v.animate(writer, vaxis.Image.init(id, 1, 1), anim) catch |err| switch (err) {
+            error.WriteFailed => return error.WriteFailed,
+            else => return,
+        };
+        return;
+    }
     const cmd: kitty.Command = .{
-        .op = .{ .animate = .{
-            .state = .loop,
-            .loops = 1,
-            .frame = 1,
-            .gap = @intCast(@max(gap_ms, 1)),
-        } },
+        .op = .{ .animate = anim },
         .image_id = id,
         .quiet = .all,
     };
@@ -320,8 +344,8 @@ test "transmitRgba emits a kitty graphics f=32 header with pixel dimensions" {
 test "transmitFrame and animateLoop emit kitty animation commands" {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try transmitFrame(&out.writer, ui_base + 1, 1, 1, "AAAAAA==", 83);
-    try animateLoop(&out.writer, ui_base + 1, 83);
+    try transmitFrame(null, testing.allocator, &out.writer, ui_base + 1, 1, 1, "AAAAAA==", 83);
+    try animateLoop(null, &out.writer, ui_base + 1, 83);
     try testing.expect(std.mem.find(u8, out.written(), "a=f,") != null);
     try testing.expect(std.mem.find(u8, out.written(), "z=83") != null);
     try testing.expect(std.mem.find(u8, out.written(), "a=a,") != null);

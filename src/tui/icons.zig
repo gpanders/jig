@@ -324,7 +324,7 @@ pub const Icons = struct {
         vx: ?*vaxis.Vaxis,
         writer: *std.Io.Writer,
         cells: []const vaxis.Cell,
-    ) std.Io.Writer.Error!void {
+    ) (Allocator.Error || std.Io.Writer.Error)!void {
         if (!self.needs_delete and self.pending_uploads == 0) return;
         if (self.needs_delete) {
             self.needs_delete = false;
@@ -342,6 +342,8 @@ pub const Icons = struct {
             if (entry.extra_frames.len > 0) {
                 for (entry.extra_frames) |frame_b64| {
                     try images.transmitFrame(
+                        vx,
+                        self.gpa,
                         writer,
                         entry.id,
                         entry.key.width,
@@ -350,7 +352,7 @@ pub const Icons = struct {
                         entry.gap_ms,
                     );
                 }
-                try images.animateLoop(writer, entry.id, entry.gap_ms);
+                try images.animateLoop(vx, writer, entry.id, entry.gap_ms);
             }
             entry.uploaded = true;
             self.pending_uploads -= 1;
