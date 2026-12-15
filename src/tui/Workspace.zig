@@ -27,6 +27,8 @@ tab: u16 = 0,
 saved: std.ArrayList(Saved) = .empty,
 /// Connected vaxis instance used to reserve kitty graphics image IDs.
 vx: ?*vaxis.Vaxis = null,
+/// True when OSC 66 scaled text expands the tab bar to 2 rows.
+scaled_text: bool = false,
 
 pub const saved_max = 8;
 pub const min_pane_width = 20;
@@ -112,11 +114,12 @@ pub const ClosedAnyPane = union(enum) {
     },
 };
 
-/// Panes detached by closing the current tab.
+/// Panes detached by closing a tab.
 pub const ClosedTab = struct {
     /// Panes that belonged to the closed tab. Caller frees the slice and releases each pane.
     panes: []*Pane,
-    next_tab: u16,
+    /// Tab index to focus next when the closed tab was active, or null when another tab stayed active.
+    next_tab: ?u16,
 };
 
 pub const place_tw = tripwire.Module(enum {
@@ -274,8 +277,7 @@ pub fn setLanguages(self: *Workspace, languages: *syntax.Languages) void {
     }
 }
 
-/// Connects or disconnects `vx` on every live and saved feed's image ID allocator.
-pub fn attachVaxis(self: *Workspace, vx: ?*vaxis.Vaxis) void {
+pub fn setVaxis(self: *Workspace, vx: ?*vaxis.Vaxis) void {
     self.vx = vx;
     for (self.feeds.items) |feed| feed.transcript.images.ids.vx = vx;
     for (self.saved.items) |saved| {
@@ -283,13 +285,22 @@ pub fn attachVaxis(self: *Workspace, vx: ?*vaxis.Vaxis) void {
     }
 }
 
-/// The part of `screen_area` that the panes of a tab share, reserving a top
-/// row for the tab bar when more than one tab exists.
+/// Default rows reserved at the top of the screen for the tab bar without scaled text.
+pub const tab_bar_rows: u16 = 1;
+
+/// Rows reserved at the top of the screen for the tab bar when 2+ tabs exist.
+pub fn tabBarRows(self: *const Workspace) u16 {
+    return if (self.scaled_text) 2 else tab_bar_rows;
+}
+
+/// The part of `screen_area` that the panes of a tab share, reserving top rows
+/// for the tab bar when more than one tab exists.
 pub fn paneArea(self: *const Workspace, screen_area: layout.Rect) layout.Rect {
     var area = screen_area;
     if (self.tabs.items.len > 1) {
-        area.y += 1;
-        area.height -|= 1;
+        const rows = self.tabBarRows();
+        area.y += rows;
+        area.height -|= rows;
     }
     return area;
 }
@@ -652,11 +663,42 @@ pub fn closeAnyPane(self: *Workspace, gpa: std.mem.Allocator, pane: *Pane) !Clos
 /// Detaches the current tab and returns its panes and the next tab index, or
 /// null when only one tab remains.
 pub fn closeTab(self: *Workspace, gpa: std.mem.Allocator) !?ClosedTab {
-    if (self.tabs.items.len == 1) return null;
-    const panes = try self.currentTab().layout.leaves(gpa);
-    var closed = self.tabs.orderedRemove(self.tab);
+    return self.closeTabAt(gpa, self.tab);
+}
+
+/// Detaches tab `index` and returns its panes and optional next active tab, or
+/// null when only one tab remains or `index` is out of range.
+pub fn closeTabAt(self: *Workspace, gpa: std.mem.Allocator, index: u16) !?ClosedTab {
+    if (self.tabs.items.len <= 1 or index >= self.tabs.items.len) return null;
+    const panes = try self.tabs.items[index].layout.leaves(gpa);
+    var closed = self.tabs.orderedRemove(index);
     closed.layout.deinit(gpa);
-    return .{ .panes = panes, .next_tab = self.tab -| 1 };
+    if (index < self.tab) {
+        self.tab -= 1;
+        return .{ .panes = panes, .next_tab = null };
+    }
+    if (index == self.tab) {
+        const next: u16 = @min(self.tab -| 1, @as(u16, @intCast(self.tabs.items.len - 1)));
+        return .{ .panes = panes, .next_tab = next };
+    }
+    return .{ .panes = panes, .next_tab = null };
+}
+
+/// Moves tab at `from` to `to`, keeping the active tab index pointing to the
+/// same tab. Returns whether the order changed.
+pub fn moveTab(self: *Workspace, from: u16, to: u16) bool {
+    const count = self.tabs.items.len;
+    if (from == to or from >= count or to >= count) return false;
+    const moved = self.tabs.orderedRemove(from);
+    self.tabs.insertAssumeCapacity(to, moved);
+    if (self.tab == from) {
+        self.tab = to;
+    } else if (from < self.tab and to >= self.tab) {
+        self.tab -= 1;
+    } else if (from > self.tab and to <= self.tab) {
+        self.tab += 1;
+    }
+    return true;
 }
 
 /// Frees `pane`, which no tab holds, and returns its feed if no other pane
@@ -831,4 +873,54 @@ test "Workspace place_tw error leaves panes, feeds, and tabs unchanged" {
         try testing.expectEqual(@as(usize, 1), ws.tabs.items.len);
         try testing.expectEqual(@as(u16, 1), ws.currentTab().layout.count());
     }
+}
+
+test "Workspace moveTab and closeTabAt keep active tab tracking consistent" {
+    var languages = try syntax.Languages.init(testing.allocator, testing.io, &.{});
+    defer languages.deinit();
+
+    var ws: Workspace = .{};
+    try ws.initRoot(testing.allocator, testing.io, &languages);
+    defer ws.deinit(testing.allocator);
+
+    const defaults: Defaults = .{
+        .languages = &languages,
+        .look = .default,
+        .thinking = .collapsed,
+        .tools = .coalesced,
+        .timestamps = false,
+    };
+    const area: layout.Rect = .{ .x = 0, .y = 0, .width = 100, .height = 40 };
+
+    const t1 = (try ws.openPane(testing.allocator, testing.io, "s/1", "s", .tab, defaults, area, 100, 40)).?;
+    ws.focusPane(t1.pane);
+    const t2 = (try ws.openPane(testing.allocator, testing.io, "s/2", "s", .tab, defaults, area, 100, 40)).?;
+    ws.focusPane(t2.pane);
+    try testing.expectEqual(@as(usize, 3), ws.tabs.items.len);
+    try testing.expectEqual(@as(u16, 2), ws.tab);
+
+    try testing.expect(ws.moveTab(2, 0));
+    try testing.expectEqual(@as(u16, 0), ws.tab);
+    try testing.expectEqual(t2.pane, ws.tabs.items[0].pane);
+
+    try testing.expect(ws.moveTab(2, 0));
+    try testing.expectEqual(@as(u16, 1), ws.tab);
+    try testing.expectEqual(t1.pane, ws.tabs.items[0].pane);
+
+    const closed_inactive = (try ws.closeTabAt(testing.allocator, 0)).?;
+    defer testing.allocator.free(closed_inactive.panes);
+    try testing.expectEqual(@as(?u16, null), closed_inactive.next_tab);
+    try testing.expectEqual(@as(u16, 0), ws.tab);
+    for (closed_inactive.panes) |pane| {
+        if (ws.releasePane(testing.allocator, pane)) |orphan| ws.dropFeed(testing.allocator, orphan);
+    }
+
+    const closed_active = (try ws.closeTabAt(testing.allocator, 0)).?;
+    defer testing.allocator.free(closed_active.panes);
+    try testing.expectEqual(@as(?u16, 0), closed_active.next_tab);
+    _ = ws.showTab(closed_active.next_tab.?);
+    for (closed_active.panes) |pane| {
+        if (ws.releasePane(testing.allocator, pane)) |orphan| ws.dropFeed(testing.allocator, orphan);
+    }
+    try testing.expectEqual(@as(usize, 1), ws.tabs.items.len);
 }

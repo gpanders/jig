@@ -111,8 +111,13 @@
 ---@field notice_info jig.ui.TuiStyle?
 ---@field border jig.ui.TuiStyle?
 ---@field editor_border jig.ui.TuiStyle?
+---@field editor_border_unfocused jig.ui.TuiStyle?
 ---@field spinner jig.ui.TuiStyle?
 ---@field footer jig.ui.TuiStyle?
+---@field tab_bar jig.ui.TuiStyle?
+---@field tab_active jig.ui.TuiStyle?
+---@field tab_inactive jig.ui.TuiStyle?
+---@field tab_accent jig.ui.TuiStyle?
 ---@field scrollbar jig.ui.TuiStyle?
 ---@field scrollbar_drag jig.ui.TuiStyle?
 ---@field focus jig.ui.TuiStyle?

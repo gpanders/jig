@@ -42,6 +42,8 @@ replay_cursor: ?u64 = null,
 loading_replay_id: ?protocol.RequestId = null,
 /// Tool call id waiting to open once earlier replay pages load it. Owned.
 pending_open_call: ?[]u8 = null,
+/// True when a run ended while this feed was not shown in the active tab or the terminal was unfocused.
+unseen: bool = false,
 
 /// Allocates a feed with `gpa`. `destroy` frees it.
 pub fn create(gpa: std.mem.Allocator, languages: *syntax.Languages) std.mem.Allocator.Error!*Feed {

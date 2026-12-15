@@ -18,6 +18,7 @@ const tui_options = @import("../options.zig");
 const ui_spinner = @import("../spinner.zig");
 const ui_icons = @import("../icons.zig");
 const keycaps = @import("keycaps.zig");
+pub const tab_bar = @import("tab_bar.zig");
 const Look = tui_options.Look;
 const layout = @import("../layout.zig");
 
@@ -35,6 +36,8 @@ info: ?*Info = null,
 icons: ?*ui_icons.Icons = null,
 /// True when the terminal supports Unicode image placeholders with truecolor.
 placeholders: bool = false,
+/// True when the terminal supports OSC 66 scaled text.
+scaled_text: bool = false,
 /// Pending key prefix title and entries for the non-modal next-key popup.
 key_hints_prefix: []const u8 = "",
 key_hints: []const KeyHint = &.{},
@@ -44,8 +47,18 @@ last: ?vxfw.Surface = null,
 panes: []const Pane = &.{},
 /// Vertical split dividers drawn between side-by-side panes.
 dividers: []const Divider = &.{},
-/// The tabs in the top row. None shows for fewer than two.
+/// The tabs in the top bar. None shows for fewer than two.
 tabs: []const Tab = &.{},
+/// Tab bar geometry from the last drawn frame.
+tab_layout: tab_bar.Layout = .{},
+/// First visible tab index when tabs overflow horizontally.
+tab_scroll: u16 = 0,
+/// Active tab index on the previous frame, used to keep tab switches scrolled into view.
+last_active_tab: u16 = 0,
+/// Currently hovered tab-bar target, if any.
+hovered_tab: ?TabHit = null,
+/// Tab index currently being drag-reordered, if any.
+dragging_tab: ?u16 = null,
 /// The last drawn frame's width method.
 width_method: vaxis.gwidth.Method = .wcwidth,
 /// Clickable pane-bar buttons from the last draw.
@@ -54,6 +67,8 @@ pane_buttons: []const PaneButton = &.{},
 hovered_pane_button: ?PaneButtonKey = null,
 
 pub const PaneAction = enum {
+    split_vertical,
+    split_horizontal,
     info,
     zoom,
     close,
@@ -72,11 +87,12 @@ pub const PaneButton = struct {
     pane_index: usize,
     action: PaneAction,
     row: u16,
+    rows: u16 = 1,
     col: u16,
     width: u16,
 
     fn contains(self: PaneButton, row: u16, col: u16) bool {
-        return row == self.row and col >= self.col and col - self.col < self.width;
+        return row >= self.row and row - self.row < self.rows and col >= self.col and col - self.col < self.width;
     }
 };
 
@@ -93,6 +109,16 @@ pub const Divider = struct {
     active: bool = false,
 };
 
+pub const PaneBarState = enum {
+    idle,
+    done,
+    running,
+    jobs,
+    waiting,
+    failed,
+    surface,
+};
+
 /// A pane to draw: its view, the transcript it shows and its prompt.
 pub const Pane = struct {
     view: *View,
@@ -102,10 +128,14 @@ pub const Pane = struct {
     rect: layout.Rect = .{ .x = 0, .y = 0, .width = std.math.maxInt(u16), .height = std.math.maxInt(u16) },
     /// The row above the pane. Null for none.
     bar: ?[]const row_view.Segment = null,
+    /// Program status shown by the pane bar's leading indicator.
+    bar_state: PaneBarState = .idle,
     /// Whether the pane hides its prompt editor (for example, a surface pane).
     hide_editor: bool = false,
     /// Whether the pane has the focus, the cursor and the highlighted bar.
     focused: bool = true,
+    /// Whether the pane bar shows split-right and split-down buttons.
+    can_split: bool = false,
     /// Whether the pane bar shows a session-info button.
     can_info: bool = false,
     /// Whether the pane bar shows a zoom/unzoom toggle and whether it is zoomed.
@@ -116,33 +146,25 @@ pub const Pane = struct {
 };
 
 /// A tab in the tab bar.
-pub const Tab = struct {
-    label: []const u8,
-    /// Whether an agent in the tab runs.
-    running: bool = false,
-    /// Whether the tab shows.
-    current: bool = false,
+pub const Tab = tab_bar.Tab;
+pub const TabState = tab_bar.State;
+pub const TabStates = tab_bar.States;
+pub const TabHit = tab_bar.Hit;
+pub const tab_bar_rows = tab_bar.rows;
 
-    const mark = " \u{2022}";
+/// Height of chrome bars (tab bar and split pane headers) for the current capabilities.
+pub fn barRows(self: *const Screen) u16 {
+    return tab_bar.rowCount(self.scaled_text);
+}
 
-    fn text(self: Tab, arena: std.mem.Allocator, number: usize) std.mem.Allocator.Error![]const u8 {
-        return arena.print(" {d} {s}{s} ", .{ number, self.label, if (self.running) mark else "" });
-    }
+/// Returns the interactive tab-bar target at screen cell `(row, col)`, or null.
+pub fn tabBarHit(self: *const Screen, row: u16, col: u16) ?TabHit {
+    return self.tab_layout.hitAt(row, col);
+}
 
-    fn width(self: Tab, number: usize, method: vaxis.gwidth.Method) usize {
-        const marked: usize = if (self.running) 2 else 0;
-        return std.fmt.count(" {d} ", .{number}) + vaxis.gwidth.gwidth(self.label, method) + marked + 1;
-    }
-};
-
-/// The index of the tab at column `col` of the tab bar.
-pub fn tabAt(tabs: []const Tab, col: u16, method: vaxis.gwidth.Method) ?usize {
-    var end: usize = 0;
-    for (tabs, 1..) |tab, number| {
-        end += tab.width(number, method);
-        if (col < end) return number - 1;
-    }
-    return null;
+/// Returns the destination tab index when dragging tab `current` to `col`.
+pub fn tabDragTarget(self: *const Screen, col: u16, current: u16) u16 {
+    return self.tab_layout.dragTarget(col, current);
 }
 
 const frame_retain_bytes = 1 << 20;
@@ -179,6 +201,7 @@ pub fn render(self: *Screen, win: vaxis.Window, panes: []const Pane) !void {
     std.debug.assert(panes.len > 0);
     self.last = null;
     self.pane_buttons = &.{};
+    self.tab_layout = .{};
     _ = self.arena.reset(.{ .retain_with_limit = frame_retain_bytes });
     const screen = win.screen;
     self.width_method = screen.width_method;
@@ -275,51 +298,49 @@ fn overlaid(self: *const Screen) bool {
     return modal_open or info_open or self.key_hints.len > 0;
 }
 
-fn drawTabBar(self: *Screen, ctx: vxfw.DrawContext, width: u16) std.mem.Allocator.Error!vxfw.Surface {
-    const arena = ctx.arena;
-    const text = try arena.alloc(vaxis.Segment, self.tabs.len);
-    var dot_spans: std.ArrayList(keycaps.Span) = .empty;
-    var col: usize = 0;
-    for (self.tabs, text, 1..) |tab, *segment, number| {
-        var style = self.theme.footer;
-        style.reverse = tab.current;
-        const tab_w = tab.width(number, self.width_method);
-        const dot_icon: ?ui_icons.Placement = if (tab.running)
-            if (self.icons) |cache|
-                try cache.resolveCols(
-                    "dot-filled",
-                    1,
-                    ui_icons.styleForeground(style, self.palette),
-                    self.palette,
-                    ctx.cell_size,
-                )
-            else
-                null
-        else
-            null;
-        if (dot_icon) |placed| {
-            segment.* = .{
-                .text = try arena.print(" {d} {s}   ", .{ number, tab.label }),
-                .style = style,
-            };
-            const dot_col = col + tab_w - 2;
-            if (dot_col < width) {
-                try dot_spans.append(arena, .{ .col = @intCast(dot_col), .placed = placed });
-            }
-        } else {
-            segment.* = .{ .text = try tab.text(arena, number), .style = style };
+fn drawTabBar(self: *Screen, ctx: vxfw.DrawContext, width: u16, now_ms: i64) std.mem.Allocator.Error!vxfw.Surface {
+    const active: u16 = for (self.tabs, 0..) |tab, idx| {
+        if (tab.current) break @intCast(idx);
+    } else 0;
+    const active_changed = active != self.last_active_tab;
+    if (active_changed) {
+        self.last_active_tab = active;
+        if (active < self.tab_scroll) self.tab_scroll = active;
+    }
+    var drawn = try tab_bar.draw(ctx, width, .{
+        .tabs = self.tabs,
+        .theme = &self.theme,
+        .palette = self.palette,
+        .icons = self.icons,
+        .width_method = self.width_method,
+        .now_ms = now_ms,
+        .scroll = &self.tab_scroll,
+        .hovered = self.hovered_tab,
+        .dragging = self.dragging_tab,
+        .scaled_text = self.scaled_text,
+        .widget = self.widget(),
+    });
+    if (active_changed and drawn.layout.overflowing and drawn.layout.rects.len > 0) {
+        const last_vis = drawn.layout.rects[drawn.layout.rects.len - 1].index;
+        if (active > last_vis) {
+            self.tab_scroll = active;
+            drawn = try tab_bar.draw(ctx, width, .{
+                .tabs = self.tabs,
+                .theme = &self.theme,
+                .palette = self.palette,
+                .icons = self.icons,
+                .width_method = self.width_method,
+                .now_ms = now_ms,
+                .scroll = &self.tab_scroll,
+                .hovered = self.hovered_tab,
+                .dragging = self.dragging_tab,
+                .scaled_text = self.scaled_text,
+                .widget = self.widget(),
+            });
         }
-        col += tab_w;
     }
-    const rich = try arena.create(vxfw.RichText);
-    rich.* = .{ .text = text, .softwrap = false, .overflow = .clip, .width_basis = .parent };
-    var surf = try rich.widget().draw(
-        ctx.withConstraints(.{ .width = width, .height = 1 }, .{ .width = width, .height = 1 }),
-    );
-    if (dot_spans.items.len > 0) {
-        keycaps.applySpans(&surf, 0, 0, width, dot_spans.items);
-    }
-    return surf;
+    self.tab_layout = drawn.layout;
+    return drawn.surface;
 }
 
 fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -335,84 +356,302 @@ pub fn paneButtonAt(self: *const Screen, row: u16, col: u16) ?PaneButton {
     return null;
 }
 
-/// The pane-bar surface, with optional right-aligned zoom and close controls.
+const PaneBarColors = struct {
+    bg: vaxis.Color,
+    hover_bg: vaxis.Color,
+    fg: vaxis.Color,
+    accent: vaxis.Color,
+    dim: bool,
+};
+
+fn paneBarColors(self: *const Screen, focused: bool) PaneBarColors {
+    const bg_rgb = self.palette.bg orelse self.palette.ansi[0];
+    const fg_rgb = self.palette.fg orelse self.palette.ansi[7];
+    var bg: vaxis.Color = .default;
+    var hover_bg: vaxis.Color = .default;
+    var blended = false;
+    if (self.palette.rgb) if (bg_rgb) |b| if (fg_rgb) |f| {
+        bg = .{ .rgb = ui_spinner.blend(b, f, if (focused) 0.085 else 0.035) };
+        hover_bg = .{ .rgb = ui_spinner.blend(b, f, 0.16) };
+        blended = true;
+    };
+    const accent = if (self.theme.tab_accent.fg != .default)
+        self.theme.tab_accent.fg
+    else
+        self.theme.role(.accent).fg;
+    return .{
+        .bg = bg,
+        .hover_bg = hover_bg,
+        .fg = if (focused) .default else self.theme.role(.muted).fg,
+        .accent = accent,
+        .dim = !focused and !blended,
+    };
+}
+
+fn drawPaneFocusPip(
+    self: *Screen,
+    surf: *vxfw.Surface,
+    ctx: vxfw.DrawContext,
+    bar_rows: u16,
+    colors: PaneBarColors,
+) std.mem.Allocator.Error!void {
+    const pip_style: vaxis.Style = .{ .fg = colors.accent, .bg = colors.bg };
+    if (self.icons) |cache| {
+        const fg = ui_icons.styleForeground(pip_style, self.palette);
+        if (try cache.resolveBleedRows("pane-focus", 1, bar_rows, fg, self.palette, ctx.cell_size)) |placed| {
+            surf.writeCell(0, 0, .{
+                .char = .{ .grapheme = " ", .width = 1 },
+                .style = pip_style,
+                .image = .{
+                    .img_id = placed.id,
+                    .options = .{ .size = .{ .rows = placed.rows, .cols = placed.cols } },
+                },
+            });
+            return;
+        }
+    }
+    surf.writeCell(0, 0, .{ .char = .{ .grapheme = "\u{258e}", .width = 1 }, .style = pip_style });
+}
+
+fn drawPaneStatusMark(
+    self: *Screen,
+    surf: *vxfw.Surface,
+    ctx: vxfw.DrawContext,
+    col: u16,
+    bar_rows: u16,
+    state: PaneBarState,
+    now_ms: i64,
+    colors: PaneBarColors,
+) std.mem.Allocator.Error!void {
+    const spin_fg = if (self.theme.spinner.fg != .default) self.theme.spinner.fg else colors.accent;
+    const fg: vaxis.Color = switch (state) {
+        .running => spin_fg,
+        .waiting => self.theme.role(.warning).fg,
+        .failed => self.theme.role(.removed).fg,
+        .done => self.theme.role(.added).fg,
+        .jobs, .idle => self.theme.decoration.fg,
+        .surface => return,
+    };
+    const mark_style: vaxis.Style = .{
+        .fg = fg,
+        .bg = colors.bg,
+        .dim = (state == .idle or state == .jobs) and self.theme.decoration.dim,
+    };
+    if (self.icons) |cache| {
+        const color = ui_icons.styleForeground(mark_style, self.palette);
+        const placed: ?ui_icons.Placement = switch (state) {
+            .running => try cache.resolveSpinnerRows(
+                ui_spinner.default.interval_ms,
+                now_ms,
+                bar_rows,
+                color,
+                self.palette,
+                ctx.cell_size,
+            ),
+            .waiting => try cache.resolvePulseRows("dot-filled", 1400, bar_rows, color, self.palette, ctx.cell_size),
+            .failed, .done, .jobs, .idle => try cache.resolveRows(
+                "dot-filled",
+                bar_rows,
+                color,
+                self.palette,
+                ctx.cell_size,
+            ),
+            .surface => null,
+        };
+        if (placed) |icon| {
+            surf.writeCell(col, 0, .{
+                .char = .{ .grapheme = " ", .width = 1 },
+                .style = mark_style,
+                .image = .{
+                    .img_id = icon.id,
+                    .options = .{ .size = .{ .rows = icon.rows, .cols = icon.cols } },
+                },
+            });
+            return;
+        }
+    }
+    const glyph: []const u8 = switch (state) {
+        .running => ui_spinner.frameAt(ui_spinner.default.frames, ui_spinner.default.interval_ms, now_ms),
+        .waiting, .failed, .done => "\u{25cf}",
+        .jobs, .idle => "\u{00b7}",
+        .surface => return,
+    };
+    const styled = if (state == .waiting)
+        ui_spinner.pulseStyle(mark_style, 1400, now_ms, self.palette)
+    else
+        mark_style;
+    surf.writeCell(col, 0, .{ .char = .{ .grapheme = glyph, .width = 1 }, .style = styled });
+}
+
+/// The pane-bar surface, with focus accent, live status mark, and controls.
 fn drawPaneBar(
     self: *Screen,
     ctx: vxfw.DrawContext,
     pane_index: usize,
     pane: Pane,
     rect: layout.Rect,
+    bar_rows: u16,
     bar: []const row_view.Segment,
     buttons: *std.ArrayList(PaneButton),
 ) std.mem.Allocator.Error!vxfw.Surface {
-    var style = self.theme.footer;
-    style.reverse = pane.focused;
+    const colors = self.paneBarColors(pane.focused);
+    const style: vaxis.Style = .{ .bg = colors.bg, .fg = colors.fg, .dim = colors.dim };
     const btn_w: u16 = ui_icons.icon_cols;
-    const count: u16 = @as(u16, @intFromBool(pane.can_info)) +
+    const base_count: u16 = @as(u16, @intFromBool(pane.can_info)) +
         @as(u16, @intFromBool(pane.can_zoom)) +
         @as(u16, @intFromBool(pane.can_close));
+    const show_mark = pane.bar_state != .surface and rect.width >= 10;
+    const prefix_w: u16 = if (show_mark) 1 + ui_icons.icon_cols + 1 else if (rect.width >= 4) 2 else 0;
+    const full_count: u16 = base_count + @as(u16, if (pane.can_split) 2 else 0);
+    const full_controls_w: u16 = if (full_count > 0) full_count * btn_w + (full_count - 1) + 2 else 0;
+    const show_splits = pane.can_split and rect.width >= prefix_w + full_controls_w + 12;
+    const count: u16 = base_count + @as(u16, if (show_splits) 2 else 0);
     const controls_w: u16 = if (count > 0) count * btn_w + (count - 1) + 2 else 0;
-    const show_controls = controls_w > 0 and rect.width >= controls_w + 8;
-    const text_w: u16 = if (show_controls) rect.width - controls_w else rect.width;
-
-    const text_surf = try row_view.row(ctx, self.widget(), &self.theme, text_w, bar, .{
-        .fill = " ",
-        .pad = 1,
-        .now_ms = pane.view.builder.now_ms,
-        .palette = self.palette,
-        .icons = self.icons,
-        .style = style,
-    });
-    if (!show_controls) return text_surf;
+    const show_controls = controls_w > 0 and rect.width >= prefix_w + controls_w + 6;
+    const show_sep = show_controls and rect.width >= prefix_w + controls_w + 10;
+    const right_reserve: u16 = if (show_controls) controls_w + @as(u16, if (show_sep) 2 else 0) else 0;
+    const text_w: u16 = rect.width -| prefix_w -| right_reserve;
 
     var surf = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = rect.width, .height = 1 });
     @memset(surf.buffer, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
-    var bar_children: std.ArrayList(vxfw.SubSurface) = .empty;
-    try bar_children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = text_surf });
+    if (pane.focused and rect.width > 0) {
+        try self.drawPaneFocusPip(&surf, ctx, bar_rows, colors);
+    }
+    if (show_mark) {
+        try self.drawPaneStatusMark(&surf, ctx, 1, bar_rows, pane.bar_state, pane.view.builder.now_ms, colors);
+    }
 
+    var bar_children: std.ArrayList(vxfw.SubSurface) = .empty;
+    if (text_w > 0) {
+        const text_surf = try row_view.row(ctx, self.widget(), &self.theme, text_w, bar, .{
+            .fill = " ",
+            .pad = 0,
+            .now_ms = pane.view.builder.now_ms,
+            .palette = self.palette,
+            .icons = self.icons,
+            .style = style,
+        });
+        try bar_children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = prefix_w }, .surface = text_surf });
+    }
+    if (show_controls) {
+        if (show_sep) {
+            const sep_col = rect.width - controls_w - 1;
+            const sep_style: vaxis.Style = .{
+                .fg = self.theme.decoration.fg,
+                .bg = colors.bg,
+                .dim = self.theme.decoration.dim,
+            };
+            surf.writeCell(sep_col, 0, .{ .char = .{ .grapheme = "\u{2502}", .width = 1 }, .style = sep_style });
+        }
+        try self.appendPaneControls(ctx, pane_index, pane, show_splits, rect, bar_rows, colors, &bar_children, buttons);
+    }
+    surf.children = bar_children.items;
+    if (bar_rows == 2) {
+        const flat = try view_text.flattenRow(ctx.arena, surf);
+        return view_text.centerRowInTwoRows(ctx.arena, self.widget(), flat);
+    }
+    return surf;
+}
+
+fn appendPaneControls(
+    self: *Screen,
+    ctx: vxfw.DrawContext,
+    pane_index: usize,
+    pane: Pane,
+    show_splits: bool,
+    rect: layout.Rect,
+    bar_rows: u16,
+    colors: PaneBarColors,
+    bar_children: *std.ArrayList(vxfw.SubSurface),
+    buttons: *std.ArrayList(PaneButton),
+) std.mem.Allocator.Error!void {
+    const btn_w: u16 = ui_icons.icon_cols;
     var col: u16 = rect.width - 1;
+    const has_left = show_splits or pane.can_info;
     if (pane.can_close) {
         col -= btn_w;
-        const btn = try self.drawPaneControl(ctx, pane_index, .close, "close", "\u{00d7}", style);
+        const btn = try self.drawPaneControl(ctx, pane_index, .close, "close", "\u{00d7}", bar_rows, colors);
         try bar_children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = col }, .surface = btn });
         try buttons.append(ctx.arena, .{
             .pane_index = pane_index,
             .action = .close,
             .row = rect.y,
+            .rows = bar_rows,
             .col = rect.x + col,
             .width = btn_w,
         });
-        if (pane.can_zoom or pane.can_info) col -= 1;
+        if (pane.can_zoom or has_left) col -= 1;
     }
     if (pane.can_zoom) {
         col -= btn_w;
         const icon_name: []const u8 = if (pane.zoomed) "minimize" else "maximize";
         const fallback = if (pane.zoomed) "\u{2921}" else "\u{2922}";
-        const btn = try self.drawPaneControl(ctx, pane_index, .zoom, icon_name, fallback, style);
+        const btn = try self.drawPaneControl(ctx, pane_index, .zoom, icon_name, fallback, bar_rows, colors);
         try bar_children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = col }, .surface = btn });
         try buttons.append(ctx.arena, .{
             .pane_index = pane_index,
             .action = .zoom,
             .row = rect.y,
+            .rows = bar_rows,
             .col = rect.x + col,
             .width = btn_w,
         });
-        if (pane.can_info) col -= 1;
+        if (has_left) col -= 1;
     }
     if (pane.can_info) {
         col -= btn_w;
-        const btn = try self.drawPaneControl(ctx, pane_index, .info, "info", "i", style);
+        const btn = try self.drawPaneControl(ctx, pane_index, .info, "info", "i", bar_rows, colors);
         try bar_children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = col }, .surface = btn });
         try buttons.append(ctx.arena, .{
             .pane_index = pane_index,
             .action = .info,
             .row = rect.y,
+            .rows = bar_rows,
+            .col = rect.x + col,
+            .width = btn_w,
+        });
+        if (show_splits) col -= 1;
+    }
+    if (show_splits) {
+        col -= btn_w;
+        const down_btn = try self.drawPaneControl(
+            ctx,
+            pane_index,
+            .split_horizontal,
+            "split-down",
+            "\u{229f}",
+            bar_rows,
+            colors,
+        );
+        try bar_children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = col }, .surface = down_btn });
+        try buttons.append(ctx.arena, .{
+            .pane_index = pane_index,
+            .action = .split_horizontal,
+            .row = rect.y,
+            .rows = bar_rows,
+            .col = rect.x + col,
+            .width = btn_w,
+        });
+        col -= 1 + btn_w;
+        const right_btn = try self.drawPaneControl(
+            ctx,
+            pane_index,
+            .split_vertical,
+            "split-right",
+            "\u{25eb}",
+            bar_rows,
+            colors,
+        );
+        try bar_children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = col }, .surface = right_btn });
+        try buttons.append(ctx.arena, .{
+            .pane_index = pane_index,
+            .action = .split_vertical,
+            .row = rect.y,
+            .rows = bar_rows,
             .col = rect.x + col,
             .width = btn_w,
         });
     }
-    surf.children = bar_children.items;
-    return surf;
 }
 
 fn drawPaneControl(
@@ -422,20 +661,24 @@ fn drawPaneControl(
     action: PaneAction,
     icon_name: []const u8,
     fallback: []const u8,
-    bar_style: vaxis.Style,
+    bar_rows: u16,
+    colors: PaneBarColors,
 ) std.mem.Allocator.Error!vxfw.Surface {
     const hovered = if (self.hovered_pane_button) |h|
         h.eql(.{ .pane_index = pane_index, .action = action })
     else
         false;
-    var cell_style = bar_style;
-    if (hovered) {
-        cell_style.reverse = false;
-        cell_style.fg = if (action == .close) self.theme.role(.removed).fg else self.theme.strong.fg;
-    }
+    const cell_style: vaxis.Style = if (hovered) .{
+        .bg = colors.hover_bg,
+        .fg = if (action == .close) self.theme.role(.removed).fg else .default,
+    } else .{
+        .bg = colors.bg,
+        .fg = self.theme.role(.muted).fg,
+        .dim = colors.dim,
+    };
     if (self.icons) |cache| {
         const color = ui_icons.styleForeground(cell_style, self.palette);
-        if (try cache.resolve(icon_name, color, self.palette, ctx.cell_size)) |placement| {
+        if (try cache.resolveRows(icon_name, bar_rows, color, self.palette, ctx.cell_size)) |placement| {
             return ui_icons.iconSurface(ctx.arena, self.widget(), placement, cell_style);
         }
     }
@@ -471,24 +714,36 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
         .height = bounds.height -| dock_height,
     };
 
+    var now_ms: i64 = 0;
+    for (self.panes) |pane| {
+        if (pane.focused) {
+            now_ms = pane.view.builder.now_ms;
+            break;
+        }
+    }
     var children: std.ArrayList(vxfw.SubSurface) = .empty;
     if (self.tabs.len > 1) {
-        const bar = try self.drawTabBar(ctx, size.width);
+        const bar = try self.drawTabBar(ctx, size.width, now_ms);
         try children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = bar });
+    } else {
+        self.tab_layout = .{};
+        self.tab_scroll = 0;
+        self.hovered_tab = null;
+        self.dragging_tab = null;
     }
     var hints_bottom: u16 = 0;
-    var now_ms: i64 = 0;
     var pane_buttons: std.ArrayList(PaneButton) = .empty;
     for (self.panes, 0..) |pane, pane_index| {
         const rect = clip(pane.rect, pane_bounds);
-        const bar_rows: u16 = @intFromBool(pane.bar != null and rect.height > 0);
+        const bar_rows: u16 = if (pane.bar != null and rect.height > 0) @min(rect.height, self.barRows()) else 0;
         if (pane.bar) |bar| if (bar_rows > 0) {
             try children.append(ctx.arena, .{
                 .origin = .{ .row = rect.y, .col = rect.x },
-                .surface = try self.drawPaneBar(ctx, pane_index, pane, rect, bar, &pane_buttons),
+                .surface = try self.drawPaneBar(ctx, pane_index, pane, rect, bar_rows, bar, &pane_buttons),
             });
         };
         const view = pane.view;
+        view.pane_focused = pane.focused;
         view.hide_editor = pane.hide_editor or dock_height > 0;
         const view_h = rect.height -| bar_rows;
         if (view_h > 0 and rect.width > 0) {

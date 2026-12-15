@@ -94,12 +94,18 @@ pub const Theme = struct {
     notice_info: vaxis.Style,
     /// The border of chrome regions: dialogs, popups, and pane splits.
     border: vaxis.Style,
-    /// The border of the prompt.
+    /// The border of the prompt in the focused pane and in unfocused panes.
     editor_border: vaxis.Style,
+    editor_border_unfocused: vaxis.Style,
     /// The spinner of an activity, over the style around it.
     spinner: vaxis.Style,
     /// The footer under the prompt.
     footer: vaxis.Style,
+    /// Optional tab bar background, active tab, inactive tab, and accent overrides.
+    tab_bar: vaxis.Style,
+    tab_active: vaxis.Style,
+    tab_inactive: vaxis.Style,
+    tab_accent: vaxis.Style,
     /// Transcript scrollbar thumb in resting and dragged states.
     scrollbar: vaxis.Style,
     scrollbar_drag: vaxis.Style,
@@ -224,8 +230,13 @@ pub const default: Theme = .{
     .notice_info = .{ .dim = true },
     .border = .{ .dim = true },
     .editor_border = .{ .fg = color(5) },
+    .editor_border_unfocused = .{ .dim = true },
     .spinner = .{},
     .footer = .{ .fg = color(4) },
+    .tab_bar = .{},
+    .tab_active = .{},
+    .tab_inactive = .{},
+    .tab_accent = .{ .fg = color(4) },
     .scrollbar = .{ .dim = true },
     .scrollbar_drag = .{ .fg = color(4) },
     .focus = .{ .fg = color(4), .bold = true },

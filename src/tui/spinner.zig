@@ -123,7 +123,7 @@ pub fn pulseStyle(base: vaxis.Style, period_ms: u16, now_ms: i64, palette: *cons
     return out;
 }
 
-fn blend(bg: [3]u8, fg: [3]u8, t: f64) [3]u8 {
+pub fn blend(bg: [3]u8, fg: [3]u8, t: f64) [3]u8 {
     var out: [3]u8 = undefined;
     for (0..3) |i| {
         const a: f64 = @floatFromInt(bg[i]);

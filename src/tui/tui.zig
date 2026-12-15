@@ -180,6 +180,10 @@ pub const Tui = struct {
     wheel: ?Wheel = null,
     /// Active mouse drag on a split divider.
     divider_drag: ?DividerDrag = null,
+    /// Active mouse drag on a tab in the tab bar.
+    tab_drag: ?TabDrag = null,
+    /// Target split when the agent picker opens a new tab instead of replacing the current pane.
+    agent_picker_split: ?Split = null,
     /// Split divider rect currently under the mouse pointer.
     hovered_divider: ?layout.Rect = null,
     /// Timestamp and rect of the last divider press, for double-click equalize.
@@ -531,10 +535,10 @@ pub const Tui = struct {
         self.vx = try vaxis.init(self.io, self.gpa, env_map, .{});
         errdefer self.vx.deinit(self.gpa, self.tty.writer());
         self.icons.ids.vx = &self.vx;
-        self.workspace.attachVaxis(&self.vx);
+        self.workspace.setVaxis(&self.vx);
         errdefer {
             self.icons.ids.vx = null;
-            self.workspace.attachVaxis(null);
+            self.workspace.setVaxis(null);
         }
         self.vx.setPasteAllocator(self.gpa);
         self.env_map = env_map;
@@ -710,6 +714,17 @@ pub const Tui = struct {
             const target = placed[button.pane_index].leaf;
             self.screen.hovered_pane_button = null;
             switch (button.action) {
+                .split_vertical, .split_horizontal => {
+                    if (target.feed.surface == null) {
+                        if (target != self.pane) try self.focusPane(target);
+                        try self.openPane(
+                            self.agentOf(target.feed),
+                            if (button.action == .split_vertical) .vertical else .horizontal,
+                        );
+                        self.dirty = true;
+                        self.urgent_frame = true;
+                    }
+                },
                 .info => {
                     if (self.session != null and target.feed.surface == null) {
                         if (!self.canRequest()) {
@@ -858,6 +873,8 @@ pub const Tui = struct {
             // ziglint-ignore: Z026 -- best-effort kitty graphics cleanup on close
             self.vx.deleteImages(writer, .visible, .{ .free = true }) catch {};
         }
+        self.icons.ids.vx = null;
+        self.workspace.setVaxis(null);
         self.languages.stopAsync();
         self.timers.stop();
         if (self.signal_resize) {
@@ -865,8 +882,6 @@ pub const Tui = struct {
         }
         self.loop.stop();
         self.loop.queue.close(error.Closed);
-        self.icons.ids.vx = null;
-        self.workspace.attachVaxis(null);
         self.vx.deinit(self.gpa, writer);
         self.tty.deinit();
     }
@@ -1274,6 +1289,7 @@ pub const Tui = struct {
             .focus_in => {
                 self.focused = true;
                 self.unseen = false;
+                self.clearCurrentTabUnseen();
             },
             .focus_out => self.focused = false,
             .key_press => |key| {
@@ -1398,7 +1414,7 @@ pub const Tui = struct {
                         try self.route(mouse);
                         return true;
                     }
-                    if (mouse.type == .press and mouse.button == .left and try self.clickTabBar(mouse)) return true;
+                    if (try self.handleTabBarMouse(mouse)) return true;
                     if (mouse.type == .press and mouse.button == .left and mouse.row >= 0 and mouse.col >= 0) {
                         switch (try self.dialogs.handleClick(@intCast(mouse.row), @intCast(mouse.col))) {
                             .none, .ignored => {},
@@ -2333,18 +2349,150 @@ pub const Tui = struct {
         return self.workspace.placement(gpa, self.screen.area(width, height));
     }
 
-    /// Shows the tab under a click on the tab bar. Returns whether the click
-    /// was on the tab bar.
-    fn clickTabBar(self: *Tui, mouse: vaxis.Mouse) !bool {
-        if (self.workspace.tabs.items.len < 2 or mouse.row != 0 or mouse.col < 0 or !self.dialogs.isEmpty()) {
+    const TabDrag = struct {
+        index: u16,
+        start_col: u16,
+        dragging: bool = false,
+    };
+
+    const tab_drag_threshold: u16 = 2;
+
+    fn handleTabBarMouse(self: *Tui, mouse: vaxis.Mouse) !bool {
+        if (self.tab_drag != null) return self.continueTabDrag(mouse);
+        if (self.workspace.tabs.items.len < 2 or !self.dialogs.isEmpty()) {
+            self.clearTabHover();
             return false;
         }
-        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
-        defer arena_state.deinit();
-        const tabs = try self.tabBar(arena_state.allocator());
-        const index = Screen.tabAt(tabs, @intCast(mouse.col), self.screen.width_method) orelse return true;
-        if (index != self.workspace.tab) try self.showTab(@intCast(index));
+        if (mouse.row < 0 or mouse.row >= self.screen.tab_layout.rows or mouse.col < 0) {
+            self.clearTabHover();
+            return false;
+        }
+        const row: u16 = @intCast(mouse.row);
+        const col: u16 = @intCast(mouse.col);
+        const hit = self.screen.tabBarHit(row, col);
+        self.setTabHover(hit);
+        self.showShape(if (hit != null) .pointer else .default);
+        if (mouse.type != .press) return true;
+        return self.pressTabBar(mouse.button, col, hit);
+    }
+
+    fn continueTabDrag(self: *Tui, mouse: vaxis.Mouse) !bool {
+        var drag = self.tab_drag orelse return false;
+        const col: u16 = if (mouse.col < 0) 0 else @intCast(mouse.col);
+        switch (mouse.type) {
+            .motion, .drag => {
+                if (!drag.dragging) {
+                    const delta = if (col >= drag.start_col) col - drag.start_col else drag.start_col - col;
+                    if (delta >= tab_drag_threshold) {
+                        drag.dragging = true;
+                        self.screen.dragging_tab = drag.index;
+                        self.dirty = true;
+                        self.urgent_frame = true;
+                    }
+                }
+                if (drag.dragging) {
+                    self.showShape(.grabbing);
+                    const target = self.screen.tabDragTarget(col, drag.index);
+                    if (target != drag.index and self.workspace.moveTab(drag.index, target)) {
+                        drag.index = target;
+                        self.screen.dragging_tab = target;
+                        self.dirty = true;
+                        self.urgent_frame = true;
+                    }
+                }
+                self.tab_drag = drag;
+            },
+            .release => {
+                self.tab_drag = null;
+                self.screen.dragging_tab = null;
+                self.dirty = true;
+                self.urgent_frame = true;
+                const switch_tab = !drag.dragging and
+                    drag.index < self.workspace.tabs.items.len and
+                    drag.index != self.workspace.tab;
+                if (switch_tab) try self.showTab(drag.index);
+            },
+            .press => {
+                self.tab_drag = null;
+                self.screen.dragging_tab = null;
+            },
+        }
         return true;
+    }
+
+    fn pressTabBar(self: *Tui, button: vaxis.Mouse.Button, col: u16, hit: ?Screen.TabHit) !bool {
+        switch (button) {
+            .left => {
+                const target = hit orelse return true;
+                switch (target) {
+                    .tab => |idx| self.tab_drag = .{ .index = idx, .start_col = col },
+                    .close => |idx| try self.closeTabAt(idx),
+                    .new_tab => try self.openNewTabPicker(),
+                    .scroll_left => if (self.screen.tab_scroll > 0) {
+                        self.screen.tab_scroll -= 1;
+                        self.dirty = true;
+                        self.urgent_frame = true;
+                    },
+                    .scroll_right => if (self.screen.tab_layout.can_scroll_right) {
+                        self.screen.tab_scroll += 1;
+                        self.dirty = true;
+                        self.urgent_frame = true;
+                    },
+                }
+            },
+            .middle => {
+                const target = hit orelse return true;
+                switch (target) {
+                    .tab, .close => |idx| try self.closeTabAt(idx),
+                    else => {},
+                }
+            },
+            .wheel_up, .wheel_left => {
+                if (self.screen.tab_layout.overflowing) {
+                    if (self.screen.tab_scroll > 0) {
+                        self.screen.tab_scroll -= 1;
+                        self.dirty = true;
+                        self.urgent_frame = true;
+                    }
+                } else {
+                    const count = self.workspace.tabs.items.len;
+                    const prev: u16 = if (self.workspace.tab == 0) @intCast(count - 1) else self.workspace.tab - 1;
+                    try self.showTab(prev);
+                }
+            },
+            .wheel_down, .wheel_right => {
+                if (self.screen.tab_layout.overflowing) {
+                    if (self.screen.tab_layout.can_scroll_right) {
+                        self.screen.tab_scroll += 1;
+                        self.dirty = true;
+                        self.urgent_frame = true;
+                    }
+                } else {
+                    const count = self.workspace.tabs.items.len;
+                    const next: u16 = @intCast((self.workspace.tab + 1) % count);
+                    try self.showTab(next);
+                }
+            },
+            else => {},
+        }
+        return true;
+    }
+
+    fn clearTabHover(self: *Tui) void {
+        if (self.screen.hovered_tab == null) return;
+        self.screen.hovered_tab = null;
+        self.dirty = true;
+    }
+
+    fn setTabHover(self: *Tui, next: ?Screen.TabHit) void {
+        const changed = if (self.screen.hovered_tab) |prev|
+            if (next) |n| !prev.eql(n) else true
+        else
+            next != null;
+        if (!changed) return;
+        self.screen.hovered_tab = next;
+        self.dirty = true;
+        self.urgent_frame = true;
     }
 
     /// The pane under the pointer while several panes show.
@@ -2412,18 +2560,32 @@ pub const Tui = struct {
     /// Closes the current tab and shows the tab before it, or the next one
     /// when it is first. The last tab stays open.
     fn closeTab(self: *Tui) !void {
+        return self.closeTabAt(self.workspace.tab);
+    }
+
+    fn closeTabAt(self: *Tui, index: u16) !void {
         self.clearDividerState();
-        const closed = try self.workspace.closeTab(self.gpa) orelse return;
+        self.tab_drag = null;
+        self.screen.dragging_tab = null;
+        self.screen.hovered_tab = null;
+        const closed = try self.workspace.closeTabAt(self.gpa, index) orelse return;
         defer self.gpa.free(closed.panes);
         var first_err: ?anyerror = null;
-        self.showTab(closed.next_tab) catch |err| {
-            first_err = err;
-        };
+        if (closed.next_tab) |next| {
+            self.showTab(next) catch |err| {
+                first_err = err;
+            };
+        }
         for (closed.panes) |pane| {
             self.releasePane(pane) catch |err| {
                 if (first_err == null) first_err = err;
             };
         }
+        self.dirty = true;
+        self.urgent_frame = true;
+        self.showChrome() catch |err| {
+            if (first_err == null) first_err = err;
+        };
         if (first_err) |err| return err;
     }
 
@@ -2446,12 +2608,31 @@ pub const Tui = struct {
         self.wheel = null;
         self.clearDividerState();
         self.screen.last = null;
+        self.clearCurrentTabUnseen();
         try self.focusPane(pane);
+    }
+
+    fn clearCurrentTabUnseen(self: *Tui) void {
+        if (self.workspace.tabs.items.len == 0) return;
+        const tab = self.workspace.currentTab();
+        for (self.workspace.panes.items) |pane| {
+            if (tab.layout.contains(pane)) pane.feed.unseen = false;
+        }
+    }
+
+    fn feedVisibleInCurrentTab(self: *const Tui, feed: *const Feed) bool {
+        if (self.workspace.tabs.items.len == 0) return false;
+        const tab = self.workspace.currentTab();
+        for (self.workspace.panes.items) |pane| {
+            if (pane.feed == feed and tab.layout.contains(pane)) return true;
+        }
+        return false;
     }
 
     pub fn focusPane(self: *Tui, pane: *Pane) !void {
         self.workspace.focusPane(pane);
         self.pane = pane;
+        pane.feed.unseen = false;
         if (self.hasActiveMode("jobs")) {
             const count = self.feedJobsCount(pane.feed);
             if (count == 0) {
@@ -2682,17 +2863,35 @@ pub const Tui = struct {
         const out = try arena.alloc(Screen.Tab, self.workspace.tabs.items.len);
         for (self.workspace.tabs.items, out, 0..) |tab, *entry, index| {
             const panes = try tab.layout.leaves(arena);
-            const running = for (panes) |pane| {
-                if (self.feedRun(pane.feed).started_ms != null) break true;
-            } else false;
             const label = self.agentLabel(tab.pane.feed);
             entry.* = .{
                 .label = label[0 .. std.mem.findScalar(u8, label, '\n') orelse label.len],
-                .running = running,
+                .states = self.tabStates(panes),
                 .current = index == self.workspace.tab,
+                .pane_count = @intCast(panes.len),
+                .zoomed = tab.zoomed,
             };
         }
         return out;
+    }
+
+    fn tabStates(self: *const Tui, panes: []const *Pane) Screen.TabStates {
+        var states: Screen.TabStates = .{};
+        for (panes) |pane| {
+            const feed = pane.feed;
+            if (feed.surface != null) continue;
+            const agent = self.agentOf(feed);
+            if (self.waitingOn(agent) != null) {
+                states.blocked = true;
+            } else if (self.feedRun(feed).started_ms != null or feed.activity.current() != null) {
+                states.working = true;
+            } else {
+                if (feed.failure != null) states.@"error" = true;
+                if (feed.unseen) states.done = true;
+                if (self.hasRunningJobs(agent)) states.jobs = true;
+            }
+        }
+        return states;
     }
 
     fn hasRunningJobs(self: *const Tui, agent_id: []const u8) bool {
@@ -2708,6 +2907,17 @@ pub const Tui = struct {
         return if (has_jobs) "idle with jobs running" else "idle";
     }
 
+    fn paneBarState(self: *const Tui, feed: *const Feed) Screen.PaneBarState {
+        if (feed.surface != null) return .surface;
+        const agent = self.agentOf(feed);
+        if (self.waitingOn(agent) != null) return .waiting;
+        if (self.feedRun(feed).started_ms != null) return .running;
+        if (feed.failure != null) return .failed;
+        if (feed.unseen) return .done;
+        if (self.hasRunningJobs(agent)) return .jobs;
+        return .idle;
+    }
+
     fn paneBar(
         self: *const Tui,
         arena: std.mem.Allocator,
@@ -2719,8 +2929,8 @@ pub const Tui = struct {
             const surf = self.findSurface(sid);
             const heading = if (surf) |s| (if (s.title.len > 0) s.title else s.id) else sid;
             const left = try arena.dupe(row_view.Span, &.{
-                .{ .text = "surface ", .style = .{ .role = .accent, .bold = true } },
-                .{ .text = heading, .style = .{ .bold = true } },
+                .{ .text = "surface ", .style = .{ .role = .accent } },
+                .{ .text = heading },
             });
             const rest: []const row_view.Span = if (surf) |s| blk: {
                 if (s.version > 1) {
@@ -2735,30 +2945,25 @@ pub const Tui = struct {
         }
         const agent = self.agentInfo(feed);
         const title = self.agentLabel(feed);
-        const has_jobs = self.hasRunningJobs(self.agentOf(feed));
         const agent_run = self.feedRun(feed);
-        const state = if (self.waitingOn(self.agentOf(feed)) != null)
-            "waiting"
-        else if (agent_run.started_ms != null)
-            "running"
-        else if (feed.failure != null)
-            "failed"
-        else
-            stateLabel(has_jobs);
         var spans: std.ArrayList(row_view.Span) = .empty;
         if (agent) |found| {
-            try spans.append(arena, .{ .text = try arena.print("{s} \u{b7} ", .{found.name}) });
+            try spans.append(arena, .{
+                .text = found.name,
+                .style = .{ .role = .muted },
+            });
         }
-        const role: content.Role = if (std.mem.eql(u8, state, "idle")) .muted else .normal;
-        try spans.append(arena, .{ .text = state, .style = .{ .role = role } });
         if (agent_run.started_ms) |started| {
             const elapsed = try ui_status.formatElapsed(arena, now_ms - started);
-            try spans.append(arena, .{ .text = try arena.print(" {s}", .{elapsed}) });
+            try spans.append(arena, .{
+                .text = if (spans.items.len > 0) try arena.print(" \u{b7} {s}", .{elapsed}) else elapsed,
+                .style = .{ .role = .muted },
+            });
             const elapsed_s = @divFloor(@max(now_ms - started, 0), std.time.ms_per_s);
             const next_tick = started + (elapsed_s + 1) * std.time.ms_per_s;
             changes_at.* = if (changes_at.*) |prev| @min(prev, next_tick) else next_tick;
         }
-        const left = try arena.dupe(row_view.Span, &.{.{ .text = title, .style = .{ .bold = true } }});
+        const left = try arena.dupe(row_view.Span, &.{.{ .text = title }});
         const rest = spans.items;
         return arena.dupe(row_view.Segment, &.{ left, rest });
     }
@@ -2953,6 +3158,26 @@ pub const Tui = struct {
         for (self.workspace.panes.items) |pane| {
             if (self.shows(pane)) fastest = self.paneSpinInterval(pane, fastest);
         }
+        if ((self.workspace.tabs.items.len > 1 or self.currentTab().layout.count() > 1) and
+            !self.icons.native_animation)
+        {
+            if (self.tabSpinInterval()) |ms| fastest = if (fastest) |f| @min(f, ms) else ms;
+        }
+        return fastest;
+    }
+
+    fn tabSpinInterval(self: *const Tui) ?u16 {
+        var fastest: ?u16 = null;
+        for (self.workspace.feeds.items) |feed| {
+            if (feed.surface != null) continue;
+            const agent = self.agentOf(feed);
+            if (self.waitingOn(agent) != null) {
+                fastest = if (fastest) |f| @min(f, ui_spinner.pulse_redraw_ms) else ui_spinner.pulse_redraw_ms;
+            } else if (self.feedRun(feed).started_ms != null or feed.activity.current() != null) {
+                const ms = ui_spinner.default.interval_ms;
+                fastest = if (fastest) |f| @min(f, ms) else ms;
+            }
+        }
         return fastest;
     }
 
@@ -3042,6 +3267,10 @@ pub const Tui = struct {
             self.vx.caps.kitty_graphics and
             self.vx.caps.kitty_graphics_features.placeholders and
             self.vx.caps.rgb;
+        if (self.opened) {
+            self.screen.scaled_text = self.vx.caps.scaled_text;
+        }
+        self.workspace.scaled_text = self.screen.scaled_text;
     }
 
     fn clearMemos(self: *Tui) void {
@@ -4454,12 +4683,20 @@ pub const Tui = struct {
                         }
                     }
                 }
+                const target_split = self.agent_picker_split;
                 self.clearAgentChoices();
                 if (show_all_finished) {
                     try self.openAgentPickerView(.all_finished);
-                } else if (chosen_id) |id| {
-                    defer self.gpa.free(id);
-                    try self.showAgent(self.pane, id);
+                } else {
+                    self.agent_picker_split = null;
+                    if (chosen_id) |id| {
+                        defer self.gpa.free(id);
+                        if (target_split) |split| {
+                            try self.openPane(id, split);
+                        } else {
+                            try self.showAgent(self.pane, id);
+                        }
+                    }
                 }
             },
             .surface_picker => {
@@ -4763,7 +5000,8 @@ pub const Tui = struct {
         for (self.workspace.feeds.items) |feed| {
             if (!std.mem.eql(u8, self.agentOf(feed), id)) continue;
             feed.transcript.setRunning(true);
-            self.unseen = false;
+            feed.unseen = false;
+            if (self.feedVisibleInCurrentTab(feed)) self.unseen = false;
             if (feed.failure) |text| self.gpa.free(text);
             feed.failure = null;
             _ = try self.showActivity(feed);
@@ -4776,7 +5014,9 @@ pub const Tui = struct {
             feed.transcript.setRunning(false);
             if (feed.failure) |text| self.gpa.free(text);
             feed.failure = if (failure) |text| try self.gpa.dupe(u8, text) else null;
-            self.unseen = !self.focused and feed.failure == null;
+            const visible = self.feedVisibleInCurrentTab(feed);
+            feed.unseen = feed.failure == null and (!self.focused or feed != self.pane.feed);
+            if (visible) self.unseen = !self.focused and feed.failure == null;
             _ = try self.showActivity(feed);
         }
     }
@@ -5082,6 +5322,16 @@ pub const Tui = struct {
     const AgentPickerView = enum { active_and_recent, all_finished };
 
     fn openAgentPicker(self: *Tui) !void {
+        self.agent_picker_split = null;
+        try self.openAgentPickerView(.active_and_recent);
+    }
+
+    fn openNewTabPicker(self: *Tui) !void {
+        if (self.agents.items.len == 0) {
+            try self.openPane(self.rootId(), .tab);
+            return;
+        }
+        self.agent_picker_split = .tab;
         try self.openAgentPickerView(.active_and_recent);
     }
 
@@ -5196,7 +5446,12 @@ pub const Tui = struct {
         }
         const ids = try owned.dupe(self.gpa, ids_buf.items);
         errdefer owned.deinit(self.gpa, ids);
-        const header = if (mode == .all_finished) "Finished agents" else "Switch agent";
+        const header = if (mode == .all_finished)
+            "Finished agents"
+        else if (self.agent_picker_split == .tab)
+            "New tab"
+        else
+            "Switch agent";
         self.dialogs.close(.agent_picker, 0);
         try self.showDialog(
             .{ .id = 0, .questions = &.{.{ .header = header, .options = items.items }} },
@@ -6503,8 +6758,10 @@ pub const Tui = struct {
                     pane.bar
                 else
                     null,
+                .bar_state = self.paneBarState(pane.feed),
                 .hide_editor = pane.feed.surface != null,
                 .focused = pane == self.pane,
+                .can_split = pane.feed.surface == null,
                 .can_info = pane.feed.surface == null and self.session != null,
                 .can_zoom = self.currentTab().layout.count() > 1,
                 .zoomed = self.currentTab().zoomed,
@@ -7970,7 +8227,7 @@ test "a pane's bar names its agent by its id once the core ends" {
     try testing.expectEqualStrings("s/2", two.bar[0][0].text);
 }
 
-test "a pane's bar shows whether an idle agent has running jobs, and muted idle otherwise" {
+test "a pane's bar shows the agent name and elapsed time while running, and paneBarState tracks jobs" {
     var harness: Harness = undefined;
     try splitHarness(testing.io, &harness);
     defer harness.deinit();
@@ -7979,14 +8236,11 @@ test "a pane's bar shows whether an idle agent has running jobs, and muted idle 
     try tui.openPane("s/1", .vertical);
     const one = tui.pane;
     try harness.apply(.{ .job_started = try makeAgentJob(testing.allocator, "s/1", "s/7", "c1", "bash", "work", 10) });
-    const waiting = one.bar[1][one.bar[1].len - 1];
-    try testing.expectEqualStrings("idle with jobs running", waiting.text);
-    try testing.expectEqual(content.Role.normal, waiting.style.role);
+    try testing.expectEqual(Screen.PaneBarState.jobs, tui.paneBarState(one.feed));
+    try testing.expectEqualStrings("default", one.bar[1][0].text);
 
     try harness.apply(.{ .job_ended = .{ .id = try dupe("s/7"), .status = .completed, .ended_ms = 20 } });
-    const idle = one.bar[1][one.bar[1].len - 1];
-    try testing.expectEqualStrings("idle", idle.text);
-    try testing.expectEqual(content.Role.muted, idle.style.role);
+    try testing.expectEqual(Screen.PaneBarState.idle, tui.paneBarState(one.feed));
 }
 
 /// A harness with session "s", a 24 by 80 terminal and child agents "s/1"
@@ -8308,7 +8562,10 @@ test "ctrl+s c opens an agent in a new tab after the current one" {
     try testing.expectEqual(2, tui.workspace.tabs.items.len);
     try testing.expectEqual(1, tui.workspace.tab);
     try testing.expectEqualStrings("s/1", tui.agentOf(tui.pane.feed));
-    try testing.expectEqual(layout.Rect{ .x = 0, .y = 1, .width = 80, .height = 23 }, try rectOf(tui, tui.pane));
+    try testing.expectEqual(
+        layout.Rect{ .x = 0, .y = Screen.tab_bar_rows, .width = 80, .height = 24 - Screen.tab_bar_rows },
+        try rectOf(tui, tui.pane),
+    );
 
     try prefixed(&harness, 'p');
     try splitWith(&harness, 'c', "two");
@@ -8399,7 +8656,7 @@ test "ctrl+s x closes the tab and stops only the agents that no other pane shows
     try testing.expectEqualStrings("s/1", tui.agentOf(tui.pane.feed));
 }
 
-test "the tab bar shows each tab's number and label and marks a tab while an agent in it runs" {
+test "the tab bar shows each tab's program status, activity, and unread reply state" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -8411,24 +8668,47 @@ test "the tab bar shows each tab's number and label and marks a tab while an age
     try splitWith(&harness, 'v', "one");
     try splitWith(&harness, 'c', "two");
 
-    try harness.runAgent("s/1", test_started_ms, "");
+    try harness.runAgent("s/1", test_started_ms, "Reading tests");
     const tabs = try tui.tabBar(arena);
     try testing.expectEqual(2, tabs.len);
     try testing.expectEqualStrings("one", tabs[0].label);
-    try testing.expect(tabs[0].running);
+    try testing.expect(tabs[0].states.working);
+    try testing.expect(!tabs[0].states.done);
     try testing.expect(!tabs[0].current);
     try testing.expectEqualStrings("two", tabs[1].label);
-    try testing.expect(!tabs[1].running);
+    try testing.expect(!tabs[1].states.any());
     try testing.expect(tabs[1].current);
 
     try harness.idleAgent("s/1");
-    try testing.expect(!(try tui.tabBar(arena))[0].running);
+    try harness.runAgent("s", test_started_ms, "Checking diff");
+    const bubbled = try tui.tabBar(arena);
+    try testing.expect(bubbled[0].states.working);
+    try testing.expect(bubbled[0].states.done);
+
+    try harness.idleAgent("s");
+    try harness.apply(.{ .job_started = try makeAgentJob(testing.allocator, "s", "s/9", "c9", "bash", "build", 10) });
+    const with_job = try tui.tabBar(arena);
+    try testing.expect(with_job[0].states.done);
+    try testing.expect(with_job[0].states.jobs);
+
+    try tui.showTab(0);
+    const after_focus = try tui.tabBar(arena);
+    try testing.expect(!after_focus[0].states.done);
+    try testing.expect(after_focus[0].states.jobs);
+
+    try harness.apply(.{ .dialog_opened = .{
+        .id = 1,
+        .agent = try dupe("s/2"),
+        .activity = try dupe("Approve plan"),
+        .questions = &.{},
+    } });
+    const blocked = try tui.tabBar(arena);
+    try testing.expect(blocked[1].states.blocked);
+    try testing.expectEqual(Screen.TabState.blocked, blocked[1].states.primary());
+    try harness.apply(.{ .dialog_closed = 1 });
 }
 
-test "a click on the tab bar switches tabs" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+test "the tab bar handles hover cursor, click switch, drag reorder, close button, middle click, and + picker" {
     var harness: Harness = undefined;
     try splitHarness(testing.io, &harness);
     defer harness.deinit();
@@ -8439,12 +8719,109 @@ test "a click on the tab bar switches tabs" {
     try screen.init(24, 80);
     defer screen.deinit();
     try tui.draw(screen.win);
-    try testing.expectStringStartsWith(try screen.row(0, arena), " 1 s  2 one ");
-    try testing.expect(screen.style(6, 0).reverse);
 
-    try click(tui, 0, 1);
-    try testing.expectEqual(0, tui.workspace.tab);
+    const r0 = tui.screen.tab_layout.rects[0];
+    const r1 = tui.screen.tab_layout.rects[1];
+    try testing.expectEqual(vaxis.Style.Underline.single, screen.style(r1.col + 1, 0).ul_style);
+    try testing.expectEqual(tui.screen.theme.tab_accent.fg, screen.style(r1.col + 1, 0).ul);
+    try testing.expect(!screen.style(r1.col + 1, 0).reverse);
+
+    _ = try tui.handle(.{ .mouse = .{
+        .col = @intCast(r0.col + 2),
+        .row = 0,
+        .button = .none,
+        .mods = .{},
+        .type = .motion,
+    } });
+    try testing.expectEqual(vaxis.Mouse.Shape.pointer, tui.mouse_shape);
+
+    try click(tui, 0, @intCast(r0.col + 2));
+    try testing.expectEqual(@as(u16, 0), tui.workspace.tab);
     try testing.expectEqual(root, tui.pane);
+
+    try tui.draw(screen.win);
+    const drag_start = tui.screen.tab_layout.rects[0];
+    const drag_over = tui.screen.tab_layout.rects[1];
+    _ = try tui.handle(.{ .mouse = .{
+        .col = @intCast(drag_start.col + 2),
+        .row = 0,
+        .button = .left,
+        .mods = .{},
+        .type = .press,
+    } });
+    _ = try tui.handle(.{ .mouse = .{
+        .col = @intCast(drag_over.col + drag_over.width - 2),
+        .row = 0,
+        .button = .left,
+        .mods = .{},
+        .type = .drag,
+    } });
+    try testing.expectEqual(vaxis.Mouse.Shape.grabbing, tui.mouse_shape);
+    _ = try tui.handle(.{ .mouse = .{
+        .col = @intCast(drag_over.col + drag_over.width - 2),
+        .row = 0,
+        .button = .left,
+        .mods = .{},
+        .type = .release,
+    } });
+    try testing.expectEqual(@as(u16, 1), tui.workspace.tab);
+    try testing.expectEqual(root, tui.workspace.tabs.items[1].pane);
+
+    try tui.draw(screen.win);
+    const plus_col = tui.screen.tab_layout.new_btn_col.?;
+    try click(tui, 0, @intCast(plus_col + 1));
+    try testing.expectEqual(dialog_view.Source.agent_picker, tui.dialogs.focused().?.source);
+    try harness.key(vaxis.Key.enter);
+    try testing.expectEqual(@as(usize, 3), tui.workspace.tabs.items.len);
+
+    try tui.draw(screen.win);
+    const close_col = tui.screen.tab_layout.rects[0].close_col;
+    try click(tui, 0, @intCast(close_col));
+    try testing.expectEqual(@as(usize, 2), tui.workspace.tabs.items.len);
+
+    try tui.draw(screen.win);
+    _ = try tui.handle(.{ .mouse = .{
+        .col = @intCast(tui.screen.tab_layout.rects[1].col + 2),
+        .row = 0,
+        .button = .middle,
+        .mods = .{},
+        .type = .press,
+    } });
+    try testing.expectEqual(@as(usize, 1), tui.workspace.tabs.items.len);
+}
+
+test "alt+tab, alt+1..9, and alt+h/j/k/l switch tabs and splits" {
+    var harness: Harness = undefined;
+    try splitHarness(testing.io, &harness);
+    defer harness.deinit();
+    const tui = harness.tui;
+    const root = tui.pane;
+
+    try tui.openPane("", .vertical);
+    const right = tui.pane;
+    try testing.expect(right != root);
+
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = 'h', .mods = .{ .alt = true } } });
+    try testing.expectEqual(root, tui.pane);
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = 'l', .mods = .{ .alt = true } } });
+    try testing.expectEqual(right, tui.pane);
+
+    try tui.openPane("", .horizontal);
+    const bottom = tui.pane;
+    try testing.expect(bottom != right);
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = 'k', .mods = .{ .alt = true } } });
+    try testing.expectEqual(right, tui.pane);
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = 'j', .mods = .{ .alt = true } } });
+    try testing.expectEqual(bottom, tui.pane);
+
+    try tui.openPane("", .tab);
+    try testing.expectEqual(@as(u16, 1), tui.workspace.tab);
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = '1', .mods = .{ .alt = true } } });
+    try testing.expectEqual(@as(u16, 0), tui.workspace.tab);
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.tab, .mods = .{ .alt = true } } });
+    try testing.expectEqual(@as(u16, 1), tui.workspace.tab);
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = '2', .mods = .{ .alt = true } } });
+    try testing.expectEqual(@as(u16, 1), tui.workspace.tab);
 }
 
 test "command palette filters and runs TUI, compact, thinking and extension actions" {
@@ -14576,6 +14953,37 @@ test "dragging a horizontal split bar resizes panes while a plain click focuses 
     defer testing.allocator.free(after);
     try testing.expectEqual(boundary + 4, after[0].rect.height);
     try testing.expectEqual(before[1].rect.height - 4, after[1].rect.height);
+}
+
+test "scaled_text expands tab bar and split pane headers to 2 rows with row-1 hit-testing" {
+    var harness: Harness = undefined;
+    try splitHarness(testing.io, &harness);
+    defer harness.deinit();
+    const tui = harness.tui;
+    const root = tui.pane;
+
+    tui.screen.scaled_text = true;
+    try tui.openPane("s/1", .tab);
+    try tui.openPane("s/2", .vertical);
+
+    var screen: Fixture = undefined;
+    try screen.init(24, 80);
+    defer screen.deinit();
+    try tui.draw(screen.win);
+
+    try testing.expectEqual(@as(u16, 2), tui.screen.tab_layout.rows);
+    const placed = try tui.placement(testing.allocator);
+    defer testing.allocator.free(placed);
+    try testing.expectEqual(@as(u16, 2), placed[0].rect.y);
+
+    const bar_button = tui.screen.pane_buttons[0];
+    try testing.expectEqual(@as(u16, 2), bar_button.rows);
+    try testing.expect(tui.screen.paneButtonAt(bar_button.row + 1, bar_button.col) != null);
+
+    const r0 = tui.screen.tab_layout.rects[0];
+    try click(tui, 1, @intCast(r0.col + 2));
+    try testing.expectEqual(@as(u16, 0), tui.workspace.tab);
+    try testing.expectEqual(root, tui.pane);
 }
 
 test {

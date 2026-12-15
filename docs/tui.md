@@ -44,11 +44,11 @@ When a run is active, Jig waits for the agents to pause before it restarts. Pres
 | `ctrl+s>b` | Enter `jobs` mode (inspect and stop background jobs). |
 | `ctrl+s>v`, `ctrl+s>s` | Split the focused pane to the right or below. |
 | `ctrl+s>a` | Switch the focused pane to another agent. |
-| `ctrl+s>h`, `ctrl+s>j`, `ctrl+s>k`, `ctrl+s>l`, `ctrl+s>w` | Move focus to the pane on the left, below, above, on the right, or next. |
+| `alt+h`, `alt+j`, `alt+k`, `alt+l`, `ctrl+s>h/j/k/l/w` | Move focus to the pane on the left, below, above, on the right, or next. |
 | `ctrl+s>q`, `ctrl+s>o` | Close the focused pane, or every other pane. |
 | `ctrl+s>z` | Zoom the focused pane to fill the screen, or show every pane again. |
 | `ctrl+s>c` | Open a new tab on the focused pane's agent. |
-| `ctrl+s>n`, `ctrl+s>p`, `ctrl+s>1` to `ctrl+s>9` | Switch to the next tab, previous tab, or numbered tab. |
+| `alt+tab`, `alt+1` to `alt+9`, `ctrl+s>n/p/1-9` | Switch to the next tab, previous tab, or numbered tab. |
 | `ctrl+s>x` | Close the current tab. |
 | `pageup`, `pagedown` | Scroll the transcript. |
 | `ctrl+y` | Quote the selected transcript text in the prompt. |
@@ -246,7 +246,7 @@ A theme table has four optional groups:
 - `roles`: `normal`, `muted`, `accent`, `added`, `removed`, `warning`, `error`, `hint`. Setting `fg` or `bg` on `normal` paints the TUI canvas foreground and background; leaving them unset uses the terminal default.
 - `syntax`: `keyword`, `string`, `comment`, `number`, `type`, `function`, `operator`, `punctuation`.
 - `markdown`: `heading`, `code`, `code_block`, `link`, `emphasis`, `strong`, `strike`.
-- `ui`: `user`, `user_mark`, `agent_marks`, `assistant_mark`, `thinking`, `caption`, `queued`, `decoration`, `running`, `done`, `failed`, `tool_running`, `tool_running_name`, `tool_running_icon`, `tool_done`, `tool_done_name`, `tool_done_icon`, `tool_failed`, `tool_failed_name`, `tool_failed_icon`, `tool_group`, `tool_group_running`, `tool_group_failed`, `event`, `notice_error`, `notice_warning`, `notice_info`, `border`, `editor_border`, `spinner`, `footer`, `scrollbar`, `scrollbar_drag`, `focus`, `selection`, `selected`, `match`.
+- `ui`: `user`, `user_mark`, `agent_marks`, `assistant_mark`, `thinking`, `caption`, `queued`, `decoration`, `running`, `done`, `failed`, `tool_running`, `tool_running_name`, `tool_running_icon`, `tool_done`, `tool_done_name`, `tool_done_icon`, `tool_failed`, `tool_failed_name`, `tool_failed_icon`, `tool_group`, `tool_group_running`, `tool_group_failed`, `event`, `notice_error`, `notice_warning`, `notice_info`, `border`, `editor_border`, `editor_border_unfocused`, `spinner`, `footer`, `tab_bar`, `tab_active`, `tab_inactive`, `tab_accent`, `scrollbar`, `scrollbar_drag`, `focus`, `selection`, `selected`, `match`.
 
 Each slot accepts either a color shorthand (setting `fg`) or a style table `{ fg?, bg?, bold?, italic?, dim?, underline?, strikethrough?, reverse? }`. Colors accept a `0` to `255` palette index, a `#rrggbb` hex string, or `"default"`. `ui.agent_marks` accepts a list of up to 16 styles rotated by sender agent number for agent-sent message gutters and sender headers, and defaults to 9 distinct colors (or distinct colors derived from custom `roles` and `syntax` slots). Set `ui.agent_marks = {}` to use `user_mark` for all senders.
 

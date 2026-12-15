@@ -503,6 +503,128 @@ pub const Column = struct {
     }
 };
 
+/// OSC 66 scale placing 1x text vertically centered inside a 2-row box.
+pub const center_two_row_scale: vaxis.Cell.Scale = .{
+    .scale = 2,
+    .numerator = 1,
+    .denominator = 2,
+    .vertical_alignment = .center,
+};
+
+/// Flattens row 0 of `surface` and its direct children into a single cell slice.
+pub fn flattenRow(arena: std.mem.Allocator, surface: vxfw.Surface) std.mem.Allocator.Error![]vaxis.Cell {
+    const width = surface.size.width;
+    const out = try arena.alloc(vaxis.Cell, width);
+    if (surface.buffer.len >= width) {
+        @memcpy(out, surface.buffer[0..width]);
+    } else {
+        @memset(out, .{ .char = .{ .grapheme = " ", .width = 1 } });
+    }
+    for (surface.children) |child| {
+        if (child.origin.row != 0 or child.surface.size.height == 0) continue;
+        const dst_start: usize = @intCast(@max(child.origin.col, 0));
+        const src_start: usize = @intCast(@max(-child.origin.col, 0));
+        if (dst_start >= width or src_start >= child.surface.size.width) continue;
+        const count = @min(width - dst_start, child.surface.size.width - src_start);
+        if (child.surface.buffer.len >= src_start + count) {
+            @memcpy(out[dst_start..][0..count], child.surface.buffer[src_start..][0..count]);
+        }
+    }
+    return out;
+}
+
+/// Expands a 1-row cell buffer into a 2-row surface whose text is vertically
+/// centered via OSC 66 (`s=2:w=1:n=1:d=2:v=2`), keeping vertical rules full
+/// height and preserving kitty graphics placements.
+pub fn centerRowInTwoRows(
+    arena: std.mem.Allocator,
+    widget: vxfw.Widget,
+    row_cells: []const vaxis.Cell,
+) std.mem.Allocator.Error!vxfw.Surface {
+    const width: u16 = @intCast(row_cells.len);
+    var surf = try vxfw.Surface.init(arena, widget, .{ .width = width, .height = 2 });
+    for (row_cells, 0..) |cell, idx| {
+        const x: u16 = @intCast(idx);
+        surf.writeCell(x, 0, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = stripUnderline(cell.style) });
+        surf.writeCell(x, 1, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = cell.style });
+    }
+    var col: u16 = 0;
+    while (col < width) {
+        const cell = row_cells[col];
+        if (cell.image) |placement| {
+            var placed = cell;
+            placed.style = stripUnderline(cell.style);
+            surf.writeCell(col, 0, placed);
+            const span: u16 = if (placement.options.size) |sz| if (sz.cols) |c| @max(c, 1) else 1 else 1;
+            col +|= span;
+            continue;
+        }
+        if (isVerticalBar(cell.char.grapheme)) {
+            surf.writeCell(col, 0, .{ .char = cell.char, .style = stripUnderline(cell.style) });
+            surf.writeCell(col, 1, .{ .char = cell.char, .style = cell.style });
+            col += 1;
+            continue;
+        }
+        if (isBlankGrapheme(cell.char.grapheme)) {
+            col += 1;
+            continue;
+        }
+        const w = @max(cell.char.width, 1);
+        if (w >= 2) {
+            if (col + 1 < width) {
+                surf.writeCell(col, 0, .{
+                    .char = .{ .grapheme = cell.char.grapheme, .width = 1 },
+                    .style = stripUnderline(cell.style),
+                    .scale = center_two_row_scale,
+                });
+                col += 2;
+            } else {
+                surf.writeCell(col, 0, .{ .char = cell.char, .style = stripUnderline(cell.style) });
+                col += 1;
+            }
+            continue;
+        }
+        if (col + 1 < width and canPairScaled(cell, row_cells[col + 1])) {
+            const next = row_cells[col + 1];
+            const second = if (next.char.grapheme.len == 0) " " else next.char.grapheme;
+            const pair = try std.mem.concat(arena, u8, &.{ cell.char.grapheme, second });
+            surf.writeCell(col, 0, .{
+                .char = .{ .grapheme = pair, .width = 1 },
+                .style = stripUnderline(cell.style),
+                .scale = center_two_row_scale,
+            });
+            col += 2;
+            continue;
+        }
+        surf.writeCell(col, 0, .{ .char = cell.char, .style = stripUnderline(cell.style) });
+        col += 1;
+    }
+    return surf;
+}
+
+fn stripUnderline(style: vaxis.Style) vaxis.Style {
+    var out = style;
+    out.ul_style = .off;
+    out.ul = .default;
+    return out;
+}
+
+fn isBlankGrapheme(grapheme: []const u8) bool {
+    return grapheme.len == 0 or std.mem.eql(u8, grapheme, " ");
+}
+
+fn isVerticalBar(grapheme: []const u8) bool {
+    return std.mem.eql(u8, grapheme, "\u{2502}") or
+        std.mem.eql(u8, grapheme, "\u{258e}") or
+        std.mem.eql(u8, grapheme, "\u{258f}");
+}
+
+fn canPairScaled(first: vaxis.Cell, second: vaxis.Cell) bool {
+    if (second.image != null or isVerticalBar(second.char.grapheme) or second.char.width > 1) return false;
+    if (std.meta.eql(stripUnderline(first.style), stripUnderline(second.style))) return true;
+    return isBlankGrapheme(second.char.grapheme) and std.meta.eql(first.style.bg, second.style.bg);
+}
+
 fn context(arena: std.mem.Allocator) vxfw.DrawContext {
     return .{
         .arena = arena,
@@ -676,4 +798,49 @@ test "Column.draw clamps child heights that exceed the height limit instead of u
     const surface = try col.draw(ctx);
     try testing.expectEqual(@as(u16, 4), surface.size.height);
     try testing.expectEqual(@as(usize, 1), surface.children.len);
+}
+
+test "centerRowInTwoRows centers text pairs via OSC 66, keeps rules full height, and stays in bounds" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const owner: vxfw.Widget = .{ .userdata = undefined, .drawFn = undefined };
+    const fg: vaxis.Style = .{ .fg = .{ .index = 4 }, .bg = .{ .index = 0 } };
+    const sep: vaxis.Style = .{ .fg = .{ .index = 8 }, .bg = .{ .index = 0 } };
+
+    const row = [_]vaxis.Cell{
+        .{ .char = .{ .grapheme = "F", .width = 1 }, .style = fg },
+        .{ .char = .{ .grapheme = "i", .width = 1 }, .style = fg },
+        .{ .char = .{ .grapheme = "x", .width = 1 }, .style = fg },
+        .{ .char = .{ .grapheme = " ", .width = 1 }, .style = sep },
+        .{ .char = .{ .grapheme = "\u{2502}", .width = 1 }, .style = sep },
+        .{ .char = .{ .grapheme = "\u{6f22}", .width = 2 }, .style = fg },
+        .{ .char = .{ .grapheme = " ", .width = 1 }, .style = fg },
+        .{ .char = .{ .grapheme = "Z", .width = 1 }, .style = fg },
+    };
+    const surf = try centerRowInTwoRows(arena, owner, &row);
+    try testing.expectEqual(@as(u16, 2), surf.size.height);
+    try testing.expectEqual(@as(u16, row.len), surf.size.width);
+
+    const c0 = surf.readCell(0, 0);
+    try testing.expectEqualStrings("Fi", c0.char.grapheme);
+    try testing.expectEqual(@as(u8, 1), c0.char.width);
+    try testing.expect(c0.scale.eql(center_two_row_scale));
+
+    const c2 = surf.readCell(2, 0);
+    try testing.expectEqualStrings("x ", c2.char.grapheme);
+    try testing.expect(c2.scale.eql(center_two_row_scale));
+
+    try testing.expectEqualStrings("\u{2502}", surf.readCell(4, 0).char.grapheme);
+    try testing.expectEqualStrings("\u{2502}", surf.readCell(4, 1).char.grapheme);
+    try testing.expect(surf.readCell(4, 0).scale.eql(.{}));
+
+    const wide = surf.readCell(5, 0);
+    try testing.expectEqualStrings("\u{6f22}", wide.char.grapheme);
+    try testing.expectEqual(@as(u8, 1), wide.char.width);
+    try testing.expect(wide.scale.eql(center_two_row_scale));
+
+    const last = surf.readCell(7, 0);
+    try testing.expectEqualStrings("Z", last.char.grapheme);
+    try testing.expect(last.scale.eql(.{}));
 }

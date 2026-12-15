@@ -254,6 +254,8 @@ pub const View = struct {
     theme: themes.Theme = themes.default,
     builder: transcript_view.Builder,
     memo: Memo,
+    /// Whether this view's pane currently holds keyboard focus.
+    pane_focused: bool = true,
     /// Last seen `Icons.generation`, used to drop memoized surfaces after icon cache resets.
     icons_generation: u32 = 0,
     look: Look = .default,
@@ -711,7 +713,7 @@ pub const View = struct {
             .now_ms = self.builder.now_ms,
             .palette = self.builder.palette,
             .icons = self.builder.icons,
-            .style = self.theme.editor_border,
+            .style = if (self.pane_focused) self.theme.editor_border else self.theme.editor_border_unfocused,
         };
 
         var children: std.ArrayList(vxfw.SubSurface) = .empty;
