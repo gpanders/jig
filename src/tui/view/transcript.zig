@@ -22,7 +22,9 @@ const ui_spinner = @import("../spinner.zig");
 const tui_icons = @import("../icons.zig");
 const view_theme = @import("theme.zig");
 const Theme = view_theme.Theme;
-const Look = @import("../options.zig").Look;
+const tui_options = @import("../options.zig");
+const Look = tui_options.Look;
+const row_view = @import("row.zig");
 const local_time = @import("../local_time.zig");
 
 const testing = std.testing;
@@ -855,10 +857,10 @@ const Item = struct {
             key.depth = self.place.depth;
             key.children = self.place.children;
             break :surface try self.withSpinner(
-                ctx.arena,
+                ctx,
                 try memo.memoize(.{ .item = self.index }, key, ctx, text_width, self),
             );
-        } else try self.withSpinner(ctx.arena, try self.layout(ctx, text_width, null));
+        } else try self.withSpinner(ctx, try self.layout(ctx, text_width, null));
         const marked = try self.withFocus(ctx.arena, surface);
         return self.withDivider(ctx, try self.withStamp(ctx.arena, marked, width, stamp));
     }
@@ -986,7 +988,7 @@ const Item = struct {
     /// surface so the call body is not laid out again for each frame.
     fn withSpinner(
         self: *const Item,
-        arena: std.mem.Allocator,
+        ctx: vxfw.DrawContext,
         surface: vxfw.Surface,
     ) std.mem.Allocator.Error!vxfw.Surface {
         const tool = switch (self.item().*) {
@@ -1000,16 +1002,40 @@ const Item = struct {
             .ok, .failed => return surface,
         };
         if (!anim.animated()) return surface;
-        const resolved = anim.resolve(self.now_ms, self.palette);
-        const cell = try vxfw.Surface.init(arena, self.widget(), .{ .width = 1, .height = 1 });
-        cell.writeCell(0, 0, .{ .char = .{ .grapheme = resolved.glyph, .width = 1 }, .style = resolved.style });
-        const children = try arena.alloc(vxfw.SubSurface, 2);
+        const mark_surf = try self.animatedMarkSurface(ctx, anim);
+        const children = try ctx.arena.alloc(vxfw.SubSurface, 2);
         children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = surface };
         children[1] = .{
             .origin = .{ .row = @intFromBool(self.separator), .col = @as(u16, self.visualDepth()) * gutters.width },
-            .surface = cell,
+            .surface = mark_surf,
         };
         return .{ .size = surface.size, .widget = self.widget(), .buffer = &.{}, .children = children };
+    }
+
+    fn animatedMarkSurface(
+        self: *const Item,
+        ctx: vxfw.DrawContext,
+        anim: tui_options.AnimMark,
+    ) std.mem.Allocator.Error!vxfw.Surface {
+        if (self.icons) |cache| {
+            const fg = tui_icons.styleForeground(anim.style, self.palette);
+            const placed: ?tui_icons.Placement = switch (anim.animation) {
+                .pulse => |period_ms| if (tui_icons.pulseIconName(anim.text)) |dot_name|
+                    try cache.resolvePulse(dot_name, period_ms, fg, self.palette, ctx.cell_size)
+                else
+                    null,
+                .frames => |interval_ms| if (std.mem.eql(u8, anim.text, ui_spinner.default.frames))
+                    try cache.resolveSpinner(interval_ms, self.now_ms, fg, self.palette, ctx.cell_size)
+                else
+                    null,
+                .none => null,
+            };
+            if (placed) |icon| return tui_icons.iconSurface(ctx.arena, self.widget(), icon, anim.style);
+        }
+        const resolved = anim.resolve(self.now_ms, self.palette);
+        const cell = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = 1, .height = 1 });
+        cell.writeCell(0, 0, .{ .char = .{ .grapheme = resolved.glyph, .width = 1 }, .style = resolved.style });
+        return cell;
     }
 
     pub fn layout(
@@ -2600,6 +2626,76 @@ test "running call updates animated mark without re-laying out its body" {
     try testing.expectEqual(running.resolve(item.now_ms, &palette).style, cellAt(next, 2, 0).?.style);
     try testing.expect(!cellAt(first, 2, 0).?.style.eql(cellAt(next, 2, 0).?.style));
     try testing.expectEqual(first.children[0].surface.children.ptr, next.children[0].surface.children.ptr);
+}
+
+test "running tool pulse mark shares the native kitty animation with job rows and falls back to unicode" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var owned: transcripts.Transcript = .init(testing.allocator);
+    defer owned.deinit();
+    try owned.appendTool(.{
+        .id = try testing.allocator.dupe(u8, "call"),
+        .name = try testing.allocator.dupe(u8, "bash"),
+        .state = .running,
+        .call = try .init(testing.allocator, &.{.{ .text = "sleep 9" }}),
+    });
+    var memo: Memo = .init(testing.allocator);
+    defer memo.deinit();
+    var palette: ui_spinner.Palette = .{ .rgb = true };
+    palette.record(.{ .kind = .bg, .value = .{ 0, 0, 0 } });
+    palette.record(.{ .kind = .{ .index = 4 }, .value = .{ 100, 150, 200 } });
+
+    var icons: tui_icons.Icons = .init(testing.allocator);
+    defer icons.deinit();
+    var item: Item = .{
+        .transcript = &owned,
+        .index = 0,
+        .separator = false,
+        .memo = &memo,
+        .palette = &palette,
+        .icons = &icons,
+    };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena,
+        .min = .{ .width = 30, .height = 0 },
+        .max = .{ .width = 30, .height = null },
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+
+    const fallback = try item.widget().draw(ctx);
+    const fallback_cell = cellAt(fallback, 2, 0) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?vaxis.Image.Placement, null), fallback_cell.image);
+    try testing.expectEqualStrings(Look.default.running.text, fallback_cell.char.grapheme);
+
+    icons.native_animation = true;
+    const n0 = try item.widget().draw(ctx);
+    item.now_ms = 700;
+    const n1 = try item.widget().draw(ctx);
+    const cell0 = cellAt(n0, 2, 0) orelse return error.TestUnexpectedResult;
+    const cell1 = cellAt(n1, 2, 0) orelse return error.TestUnexpectedResult;
+    const tool_img0 = cell0.image orelse return error.TestUnexpectedResult;
+    const tool_img1 = cell1.image orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(tool_img0.img_id, tool_img1.img_id);
+
+    const owner: vxfw.Widget = .{ .userdata = undefined, .drawFn = undefined };
+    const job_seg: row_view.Segment = &.{
+        .{
+            .text = Look.default.job.text,
+            .resolved = Look.default.job.style,
+            .animation = Look.default.job.animation,
+        },
+        .{ .text = " #1" },
+    };
+    const job_surf = try row_view.row(ctx, owner, &view_theme.default, 20, &.{job_seg}, .{
+        .now_ms = 0,
+        .palette = &palette,
+        .icons = &icons,
+    });
+    const job_img = job_surf.children[0].surface.buffer[0].image orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(tool_img0.img_id, job_img.img_id);
 }
 
 test "an event is a row with its mark, its source and its text" {

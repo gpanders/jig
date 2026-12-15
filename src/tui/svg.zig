@@ -149,6 +149,101 @@ fn rasterizeAlphaBase64(
     return encoded;
 }
 
+/// Base64-encoded straight-alpha RGBA frames sharing one rasterized mask.
+pub const AlphaSeries = struct {
+    first: []u8,
+    extras: [][]u8,
+};
+
+/// Rasterizes `source` once and returns straight-alpha RGBA base64 frames tinted
+/// with `rgb`, multiplying each pixel's alpha by the matching entry of `factors`.
+/// Returns null when `source` cannot be parsed.
+pub fn rasterizeAlphaSeriesBase64(
+    gpa: Allocator,
+    source: []const u8,
+    rgb: [3]u8,
+    px_w: u16,
+    px_h: u16,
+    factors: []const f64,
+) Allocator.Error!?AlphaSeries {
+    std.debug.assert(factors.len >= 2);
+    const trimmed = std.mem.trim(u8, source, " \t\r\n");
+    if (trimmed.len == 0 or trimmed.len > max_source_bytes or px_w == 0 or px_h == 0) return null;
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const alpha_surface = z2d.surface.ImageSurface(z2d.pixel.Alpha8).init(
+        arena,
+        px_w,
+        px_h,
+        null,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+
+    var surface: z2d.Surface = .{ .image_surface_alpha8 = alpha_surface };
+    if (!try renderToSurface(arena, &surface, trimmed, px_w, px_h, false)) return null;
+
+    const rgba_len = @as(usize, px_w) * px_h * 4;
+    const rgba = try arena.alloc(u8, rgba_len);
+    const b64_len = base64.Encoder.calcSize(rgba_len);
+
+    const first = try gpa.alloc(u8, b64_len);
+    errdefer gpa.free(first);
+    tintRgbaInto(rgba, &surface.image_surface_alpha8, rgb, factors[0]);
+    _ = base64.Encoder.encode(first, rgba);
+
+    const extras = try gpa.alloc([]u8, factors.len - 1);
+    var built: usize = 0;
+    errdefer {
+        for (extras[0..built]) |frame| gpa.free(frame);
+        gpa.free(extras);
+    }
+    for (factors[1..], 0..) |factor, i| {
+        const encoded = try gpa.alloc(u8, b64_len);
+        tintRgbaInto(rgba, &surface.image_surface_alpha8, rgb, factor);
+        _ = base64.Encoder.encode(encoded, rgba);
+        extras[i] = encoded;
+        built += 1;
+    }
+    return .{ .first = first, .extras = extras };
+}
+
+fn tintRgbaInto(
+    rgba: []u8,
+    alpha_surface: *const z2d.surface.ImageSurface(z2d.pixel.Alpha8),
+    rgb: [3]u8,
+    alpha_scale: f64,
+) void {
+    std.debug.assert(alpha_surface.width > 0);
+    std.debug.assert(alpha_surface.height > 0);
+    const width: usize = @intCast(alpha_surface.width);
+    const height: usize = @intCast(alpha_surface.height);
+    const pitch: usize = @intCast(alpha_surface.pitch);
+    std.debug.assert(pitch >= width);
+    std.debug.assert(alpha_surface.buf.len >= height * pitch);
+    std.debug.assert(rgba.len == width * height * 4);
+
+    var dst: usize = 0;
+    for (0..height) |row| {
+        const src = alpha_surface.buf[row * pitch ..][0..width];
+        for (src) |alpha| {
+            const scaled: u8 = if (alpha == 0)
+                0
+            else
+                @intFromFloat(@round(std.math.clamp(@as(f64, @floatFromInt(alpha)) * alpha_scale, 0.0, 255.0)));
+            rgba[dst + 0] = if (scaled == 0) 0 else rgb[0];
+            rgba[dst + 1] = if (scaled == 0) 0 else rgb[1];
+            rgba[dst + 2] = if (scaled == 0) 0 else rgb[2];
+            rgba[dst + 3] = scaled;
+            dst += 4;
+        }
+    }
+}
+
 fn tintRgba(
     arena: Allocator,
     alpha_surface: *const z2d.surface.ImageSurface(z2d.pixel.Alpha8),
@@ -158,22 +253,8 @@ fn tintRgba(
     std.debug.assert(alpha_surface.height > 0);
     const width: usize = @intCast(alpha_surface.width);
     const height: usize = @intCast(alpha_surface.height);
-    const pitch: usize = @intCast(alpha_surface.pitch);
-    std.debug.assert(pitch >= width);
-    std.debug.assert(alpha_surface.buf.len >= height * pitch);
-
     const rgba = try arena.alloc(u8, width * height * 4);
-    var dst: usize = 0;
-    for (0..height) |row| {
-        const src = alpha_surface.buf[row * pitch ..][0..width];
-        for (src) |alpha| {
-            rgba[dst + 0] = if (alpha == 0) 0 else rgb[0];
-            rgba[dst + 1] = if (alpha == 0) 0 else rgb[1];
-            rgba[dst + 2] = if (alpha == 0) 0 else rgb[2];
-            rgba[dst + 3] = alpha;
-            dst += 4;
-        }
-    }
+    tintRgbaInto(rgba, alpha_surface, rgb, 1.0);
     return rgba;
 }
 

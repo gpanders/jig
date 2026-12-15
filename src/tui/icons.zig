@@ -227,7 +227,7 @@ pub const Icons = struct {
         const px_h = @min(cell.height, max_canvas_px);
         const rgb = colorToRgb(color, palette);
         for (self.entries.items) |entry| {
-            if (entry.key.matches(name, rgb, px_w, px_h, bleed)) {
+            if (entry.gap_ms == 0 and entry.key.matches(name, rgb, px_w, px_h, bleed)) {
                 return .{ .id = entry.id, .cols = cols, .rows = 1 };
             }
         }
@@ -317,6 +317,73 @@ pub const Icons = struct {
         });
         self.pending_uploads += 1;
         return .{ .id = id, .cols = icon_cols, .rows = 1 };
+    }
+
+    /// Resolves a 1-column native kitty animated pulsing vector icon tinted with
+    /// `color`. Returns null when icons or native kitty animations are disabled,
+    /// or when `name` has no source.
+    pub fn resolvePulse(
+        self: *Icons,
+        name: []const u8,
+        period_ms: u16,
+        color: vaxis.Color,
+        palette: *const ui_spinner.Palette,
+        cell_size: vxfw.Size,
+    ) Allocator.Error!?Placement {
+        if (!self.enabled or !self.native_animation) return null;
+        const source = self.sourceFor(name) orelse return null;
+        const cell = effectiveCell(cell_size);
+        if (self.entries.items.len > 0 and
+            (self.cell_size.width != cell.width or self.cell_size.height != cell.height))
+        {
+            self.clearEntries();
+            self.needs_delete = true;
+        }
+        self.cell_size = cell;
+        const px_w = @min(cell.width, max_canvas_px);
+        const px_h = @min(cell.height, max_canvas_px);
+        const rgb = colorToRgb(color, palette);
+        const gap_ms = pulseGapMs(period_ms);
+        for (self.entries.items) |entry| {
+            if (entry.gap_ms == gap_ms and entry.key.matches(name, rgb, px_w, px_h, false)) {
+                return .{ .id = entry.id, .cols = 1, .rows = 1 };
+            }
+        }
+        if (self.entries.items.len >= max_entries) {
+            self.clearEntries();
+            self.needs_delete = true;
+        }
+        var factors: [pulse_frame_count]f64 = undefined;
+        for (0..pulse_frame_count) |i| {
+            const phase = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(pulse_frame_count));
+            const wave = 0.5 + 0.5 * @cos(2.0 * std.math.pi * phase);
+            factors[i] = 0.25 + 0.75 * wave;
+        }
+        const series = (try svg.rasterizeAlphaSeriesBase64(
+            self.gpa,
+            source,
+            rgb,
+            px_w,
+            px_h,
+            &factors,
+        )) orelse return null;
+        errdefer {
+            self.gpa.free(series.first);
+            for (series.extras) |frame| self.gpa.free(frame);
+            self.gpa.free(series.extras);
+        }
+        const name_copy = try self.gpa.dupe(u8, name);
+        errdefer self.gpa.free(name_copy);
+        const id = images.ui_base + @as(u32, @intCast(self.entries.items.len)) + 1;
+        try self.entries.append(self.gpa, .{
+            .id = id,
+            .key = .{ .name = name_copy, .rgb = rgb, .width = px_w, .height = px_h, .bleed = false },
+            .rgba_b64 = series.first,
+            .extra_frames = series.extras,
+            .gap_ms = gap_ms,
+        });
+        self.pending_uploads += 1;
+        return .{ .id = id, .cols = 1, .rows = 1 };
     }
 
     /// Transmits any cached icons placed in `cells` that the terminal lacks.
@@ -528,6 +595,22 @@ fn borderIconIndex(grapheme: []const u8) ?usize {
         },
         else => null,
     };
+}
+
+/// Number of frames in a native kitty pulse animation cycle.
+pub const pulse_frame_count: usize = 24;
+
+/// Returns the built-in vector icon name for a pulsing dot glyph, or null.
+pub fn pulseIconName(text: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, text, "\u{25cf}")) return "dot-filled";
+    if (std.mem.eql(u8, text, "\u{25cb}")) return "dot-hollow";
+    return null;
+}
+
+fn pulseGapMs(period_ms: u16) u16 {
+    const count: u32 = pulse_frame_count;
+    const rounded: u32 = (@as(u32, period_ms) + count / 2) / count;
+    return @max(@as(u16, @intCast(@min(rounded, std.math.maxInt(u16)))), 16);
 }
 
 /// Number of frames in the built-in vector spinner cycle.
@@ -1042,4 +1125,36 @@ test "all built-in icon definitions rasterize without error" {
         const placed = try cache.resolve(name, .{ .rgb = .{ 0xe0, 0xe0, 0xe0 } }, &palette, cell);
         try testing.expect(placed != null);
     }
+}
+
+test "resolvePulse caches one native animated dot distinct from static dots" {
+    var cache: Icons = .init(testing.allocator);
+    defer cache.deinit();
+    const palette: ui_spinner.Palette = .{};
+    const cell: vxfw.Size = .{ .width = 10, .height = 20 };
+    const color: vaxis.Color = .{ .rgb = .{ 0x88, 0xc0, 0xd0 } };
+
+    try testing.expectEqual(@as(?Placement, null), try cache.resolvePulse("dot-filled", 1400, color, &palette, cell));
+
+    cache.native_animation = true;
+    const static_dot = (try cache.resolveCols("dot-filled", 1, color, &palette, cell)).?;
+    const first = (try cache.resolvePulse("dot-filled", 1400, color, &palette, cell)).?;
+    const again = (try cache.resolvePulse("dot-filled", 1400, color, &palette, cell)).?;
+    try testing.expectEqual(@as(u16, 1), first.cols);
+    try testing.expectEqual(@as(u16, 1), first.rows);
+    try testing.expectEqual(first.id, again.id);
+    try testing.expect(first.id != static_dot.id);
+    try testing.expectEqual(static_dot.id, (try cache.resolveCols("dot-filled", 1, color, &palette, cell)).?.id);
+
+    const cells = [_]vaxis.Cell{.{
+        .image = .{ .img_id = first.id, .options = .{ .size = .{ .rows = 1, .cols = 1 } } },
+    }};
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try cache.send(null, &out.writer, &cells);
+    try testing.expect(std.mem.find(u8, out.written(), "a=f,") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "a=a,") != null);
+
+    try testing.expect(try cache.configure(false, &.{}));
+    try testing.expectEqual(@as(?Placement, null), try cache.resolvePulse("dot-filled", 1400, color, &palette, cell));
 }

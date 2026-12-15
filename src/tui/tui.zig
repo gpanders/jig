@@ -549,6 +549,7 @@ pub const Tui = struct {
         try self.vx.setMouseMode(writer, true);
         try self.vx.setBracketedPaste(writer, true);
         try self.vx.queryTerminal(writer, .fromSeconds(1));
+        self.syncGraphicsCaps();
         if (self.vx.caps.clipboard) try self.vx.setClipboardPasteEvents(writer, true);
         self.palette.rgb = self.vx.caps.rgb;
         self.screen.palette = &self.palette;
@@ -2936,32 +2937,46 @@ pub const Tui = struct {
         for (view.borders) |row| fastest = self.fastestIn(row, fastest);
         for (view.job_rows) |row| fastest = self.fastestIn(row.segments, fastest);
         const running = pane.feed.transcript.runningTools();
-        if (view.look.background.redrawInterval(&self.palette)) |bg_ms| {
-            for (running) |tool| {
-                if (tool.visualState() != .background) continue;
-                fastest = @min(bg_ms, fastest orelse bg_ms);
-                break;
+        if (!self.isNativeAnimation(view.look.background.text, view.look.background.animation)) {
+            if (view.look.background.redrawInterval(&self.palette)) |bg_ms| {
+                for (running) |tool| {
+                    if (tool.visualState() != .background) continue;
+                    fastest = @min(bg_ms, fastest orelse bg_ms);
+                    break;
+                }
             }
         }
         const held = for (pane.feed.transcript.presented_tools.items) |tool| {
             if (tool.held == .running) break true;
         } else false;
         if (held) {
-            const ms = self.runningSpinnerMs(view.look.running.redrawInterval(&self.palette));
+            const ms = self.runningSpinnerMs(view.look.running);
             return @min(ms, fastest orelse ms);
         }
         if (!pane.feed.transcript.running) return fastest;
         for (running) |tool| {
             if (tool.state != .running or tool.held == .hidden) continue;
-            const ms = self.runningSpinnerMs(view.look.running.redrawInterval(&self.palette));
+            const ms = self.runningSpinnerMs(view.look.running);
             return @min(ms, fastest orelse ms);
         }
         return fastest;
     }
 
-    fn runningSpinnerMs(self: *const Tui, raw: ?u16) u16 {
-        const ms = raw orelse std.time.ms_per_s;
-        if (self.icons.enabled and !self.icons.native_animation) {
+    fn isNativeAnimation(self: *const Tui, text: []const u8, anim: ui_spinner.Animation) bool {
+        if (!self.icons.enabled or !self.icons.native_animation) return false;
+        return switch (anim) {
+            .none => false,
+            .frames => std.mem.eql(u8, text, ui_spinner.default.frames),
+            .pulse => ui_icons.pulseIconName(text) != null,
+        };
+    }
+
+    fn runningSpinnerMs(self: *const Tui, mark: tui_options.AnimMark) u16 {
+        if (self.isNativeAnimation(mark.text, mark.animation)) return std.time.ms_per_s;
+        const ms = mark.redrawInterval(&self.palette) orelse std.time.ms_per_s;
+        if (self.icons.enabled and !self.icons.native_animation and
+            mark.animation == .frames and std.mem.eql(u8, mark.text, ui_spinner.default.frames))
+        {
             return ui_icons.spinnerStepMs(ms);
         }
         return ms;
@@ -2972,11 +2987,17 @@ pub const Tui = struct {
         for (row) |segment| for (segment) |span| {
             const ms = switch (span.animation) {
                 .none => continue,
-                .frames => |s| if (self.icons.enabled and !self.icons.native_animation)
-                    ui_icons.spinnerStepMs(s)
-                else
-                    s,
+                .frames => |s| blk: {
+                    if (self.isNativeAnimation(span.text, span.animation)) continue;
+                    break :blk if (self.icons.enabled and !self.icons.native_animation and
+                        std.mem.eql(u8, span.text, ui_spinner.default.frames))
+                        ui_icons.spinnerStepMs(s)
+                    else
+                        s;
+                },
                 .pulse => |p| blk: {
+                    const line = span.text[0 .. std.mem.findScalar(u8, span.text, '\n') orelse span.text.len];
+                    if (span.icon == null and self.isNativeAnimation(line, span.animation)) continue;
                     const fg = if (span.resolved) |style| style.fg else vaxis.Color.default;
                     break :blk ui_spinner.pulseInterval(p, &self.palette, fg);
                 },
@@ -2984,6 +3005,18 @@ pub const Tui = struct {
             fastest = @min(ms, fastest orelse ms);
         };
         return fastest;
+    }
+
+    fn syncGraphicsCaps(self: *Tui) void {
+        self.icons.native_animation = self.opened and
+            self.vx.caps.kitty_graphics and
+            self.vx.caps.kitty_graphics_features.animation and
+            !self.vx.caps.kitty_graphics_features_guessed;
+        self.screen.icons = if (self.opened and self.vx.caps.kitty_graphics) &self.icons else null;
+        self.screen.placeholders = self.opened and
+            self.vx.caps.kitty_graphics and
+            self.vx.caps.kitty_graphics_features.placeholders and
+            self.vx.caps.rgb;
     }
 
     fn clearMemos(self: *Tui) void {
@@ -6312,15 +6345,7 @@ pub const Tui = struct {
         defer self.dialogs.open.unlockPointers();
         self.screen.dialogs = &self.dialogs;
         self.screen.info = &self.info;
-        self.icons.native_animation = self.opened and
-            self.vx.caps.kitty_graphics and
-            self.vx.caps.kitty_graphics_features.animation and
-            !self.vx.caps.kitty_graphics_features_guessed;
-        self.screen.icons = if (self.opened and self.vx.caps.kitty_graphics) &self.icons else null;
-        self.screen.placeholders = self.opened and
-            self.vx.caps.kitty_graphics and
-            self.vx.caps.kitty_graphics_features.placeholders and
-            self.vx.caps.rgb;
+        self.syncGraphicsCaps();
         var stack_buf: [2048]u8 = undefined;
         var fba: std.heap.BufferFirstAllocator = .init(&stack_buf, self.gpa);
         var arena_state: std.heap.ArenaAllocator = .init(fba.allocator());
@@ -9133,6 +9158,54 @@ test "color reports enable smooth RGB pulsing and update spinInterval" {
     const blue: vaxis.Color.Report = .{ .kind = .{ .index = 4 }, .value = .{ 110, 175, 255 } };
     try testing.expect(try harness.tui.handle(.{ .color_report = blue }));
     try testing.expectEqual(@as(?u16, ui_spinner.pulse_redraw_ms), harness.tui.spinInterval());
+}
+
+test "native kitty animations suppress fast redraw ticks for border spinners, tools, and jobs" {
+    var sim: helpers.Sim = undefined;
+    try sim.init(.{});
+    defer sim.deinit();
+    const io = try sim.io(0);
+    var harness: Harness = undefined;
+    try harness.init(io);
+    defer harness.deinit();
+    try harness.setSession("s1", "/tmp");
+    try harness.tui.timers.start(&harness.tui.loop.queue);
+    const gpa = testing.allocator;
+
+    const now = std.Io.Clock.real.now(io).toMilliseconds();
+    harness.tui.palette.rgb = true;
+    harness.tui.palette.record(.{ .kind = .bg, .value = .{ 20, 24, 30 } });
+    harness.tui.palette.record(.{ .kind = .{ .index = 4 }, .value = .{ 110, 175, 255 } });
+    harness.tui.icons.native_animation = true;
+
+    try harness.runAgent(harness.tui.rootId(), now, "Thinking");
+    try harness.tui.showChrome();
+    try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
+
+    try harness.apply(.{ .tool_call = .{
+        .id = try dupe("c1"),
+        .name = try dupe("bash"),
+        .summary = try .init(gpa, &.{.{ .text = "sleep 5" }}),
+    } });
+    try harness.showTools();
+    try testing.expectEqual(@as(?u16, std.time.ms_per_s), harness.tui.spinInterval());
+
+    try harness.apply(.{ .tool_result = .{
+        .call_id = try dupe("c1"),
+        .is_error = false,
+        .summary = try .init(gpa, &.{}),
+        .time = 0,
+    } });
+    const call = harness.tui.pane.feed.transcript.items.items[0].tool;
+    while (call.held == .running) try harness.applyUntilTick();
+    try harness.endRun();
+
+    const job = try makeJob(gpa, "s1/1", "c1", "bash", "sleep 5", now);
+    try harness.apply(.{ .job_started = job });
+    harness.tui.jobs.items[0].started_ms = std.Io.Clock.real.now(io).toMilliseconds() - 500;
+    try harness.tui.showChrome();
+    try testing.expectEqual(@as(usize, 1), harness.tui.pane.view.job_rows.len);
+    try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
 }
 
 test "a notice shows in the feeds of the agents it lists, or in every feed" {

@@ -197,7 +197,23 @@ fn pieceOf(
                 width += widest;
                 continue;
             },
-            .none, .pulse => {},
+            .pulse => |period_ms| {
+                const whole = span.text;
+                const line = whole[0 .. std.mem.findScalar(u8, whole, '\n') orelse whole.len];
+                if (span.icon == null) if (tui_icons.pulseIconName(line)) |dot_name| if (frame.icons) |cache| {
+                    const fg = tui_icons.styleForeground(style, frame.palette);
+                    if (try cache.resolvePulse(dot_name, period_ms, fg, frame.palette, ctx.cell_size)) |placed| {
+                        try key_spans.append(ctx.arena, .{
+                            .col = @intCast(@min(width, std.math.maxInt(u16))),
+                            .placed = placed,
+                        });
+                        text.appendAssumeCapacity(.{ .text = " ", .style = style });
+                        width += 1;
+                        continue;
+                    }
+                };
+            },
+            .none => {},
         }
         const rendered_style = switch (span.animation) {
             .pulse => |period_ms| ui_spinner.pulseStyle(style, period_ms, frame.now_ms, frame.palette),
@@ -220,7 +236,9 @@ fn pieceOf(
             }
         }
         if (line.len > 0) {
-            if (span.icon == null and (std.mem.eql(u8, line, "\u{25cf}") or std.mem.eql(u8, line, "\u{25cb}"))) {
+            if (span.icon == null and span.animation == .none and
+                (std.mem.eql(u8, line, "\u{25cf}") or std.mem.eql(u8, line, "\u{25cb}")))
+            {
                 if (frame.icons) |cache| {
                     const dot_name: []const u8 = if (std.mem.eql(u8, line, "\u{25cf}")) "dot-filled" else "dot-hollow";
                     const fg = tui_icons.styleForeground(rendered_style, frame.palette);
@@ -336,6 +354,62 @@ test "default spinner span renders rotating and native-animated vector frames wh
     try native.send(null, &out.writer, n0.children[0].surface.buffer);
     try testing.expect(std.mem.find(u8, out.written(), "a=f,") != null);
     try testing.expect(std.mem.find(u8, out.written(), "a=a,") != null);
+}
+
+test "pulsing dot uses native kitty animation when supported and unicode fallback otherwise" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+    const job: Segment = &.{
+        .{ .text = "\u{25cf}", .resolved = themes.default.running, .animation = .{ .pulse = 1400 } },
+        .{ .text = " #1" },
+    };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena,
+        .min = .{},
+        .max = .{ .width = 20, .height = 1 },
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+    const owner: vxfw.Widget = .{ .userdata = undefined, .drawFn = undefined };
+    var palette: ui_spinner.Palette = .{ .rgb = true };
+    palette.record(.{ .kind = .bg, .value = .{ 0, 0, 0 } });
+    palette.record(.{ .kind = .{ .index = 4 }, .value = .{ 100, 150, 200 } });
+
+    var fallback: tui_icons.Icons = .init(testing.allocator);
+    defer fallback.deinit();
+    const f0 = try row(ctx, owner, &themes.default, 20, &.{job}, .{
+        .now_ms = 0,
+        .palette = &palette,
+        .icons = &fallback,
+    });
+    const f1 = try row(ctx, owner, &themes.default, 20, &.{job}, .{
+        .now_ms = 700,
+        .palette = &palette,
+        .icons = &fallback,
+    });
+    try testing.expectEqual(@as(usize, 0), fallback.entries.items.len);
+    try testing.expectEqual(@as(?vaxis.Image.Placement, null), f0.children[0].surface.buffer[0].image);
+    try testing.expectEqualStrings("\u{25cf}", f0.children[0].surface.buffer[0].char.grapheme);
+    try testing.expect(!f0.children[0].surface.buffer[0].style.eql(f1.children[0].surface.buffer[0].style));
+
+    var native: tui_icons.Icons = .init(testing.allocator);
+    defer native.deinit();
+    native.native_animation = true;
+    const n0 = try row(ctx, owner, &themes.default, 20, &.{job}, .{
+        .now_ms = 0,
+        .palette = &palette,
+        .icons = &native,
+    });
+    const n1 = try row(ctx, owner, &themes.default, 20, &.{job}, .{
+        .now_ms = 700,
+        .palette = &palette,
+        .icons = &native,
+    });
+    const nid0 = n0.children[0].surface.buffer[0].image orelse return error.TestUnexpectedResult;
+    const nid1 = n1.children[0].surface.buffer[0].image orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(nid0.img_id, nid1.img_id);
+    try testing.expectEqual(@as(usize, 1), native.entries.items.len);
 }
 
 test "spinner span renders current frame in widest-frame width" {
