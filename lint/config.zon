@@ -75,6 +75,7 @@
         .prefixes = .{ "src/", "docs/", "examples/", "lint/", "bench/", "scripts/" },
         .allowed = .{
             .{ .path = "docs/tui.md", .target = "src/scanner.c" },
+            .{ .path = "examples/web/README.md", .target = "src/web/generated/" },
         },
     },
     .platform = .{

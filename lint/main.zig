@@ -62,9 +62,9 @@ pub fn main(init: std.process.Init) !void {
 
     std.mem.sort(Finding, findings.items, {}, Finding.lessThan);
     var buffer: [4096]u8 = undefined;
-    var stdout = Io.File.stdout().writer(io, &buffer);
-    for (findings.items) |finding| try stdout.interface.print("{f}\n", .{finding});
-    try stdout.interface.flush();
+    var stderr = Io.File.stderr().writer(io, &buffer);
+    for (findings.items) |finding| try stderr.interface.print("{f}\n", .{finding});
+    try stderr.interface.flush();
     if (findings.items.len > 0) std.process.exit(1);
 }
 
