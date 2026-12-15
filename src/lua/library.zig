@@ -1898,10 +1898,10 @@ const helpers = @import("../testing.zig");
 const TestHost = extension.TestHost;
 
 test "path helpers join, split and resolve paths relative to cwd" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -2010,10 +2010,10 @@ test "file helpers read, write, list, remove and return errors as values" {
 }
 
 test "dofile and loadfile resolve relative to cwd and reject stdin, bytecode or huge files" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -2042,10 +2042,10 @@ test "dofile and loadfile resolve relative to cwd and reject stdin, bytecode or 
 }
 
 test "lines gives the lines of a file and closes it when the loop ends" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -2179,10 +2179,10 @@ test "exec waits without holding up other Lua code" {
 }
 
 test "crypto hashes text and makes random ids and bytes" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -2245,10 +2245,10 @@ test "time exposes now, monotonic, date, and interruptible sleep" {
 }
 
 test "time.sleep yields without blocking other Lua callbacks" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();

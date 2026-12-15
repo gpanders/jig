@@ -918,10 +918,10 @@ const helpers = @import("../testing.zig");
 const megabyte = 1024 * 1024;
 
 test "a VM runs Lua code and reports an error with its message" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const vm = try Vm.create(testing.allocator, io, 16 * megabyte);
         defer vm.destroy();
 
@@ -941,10 +941,10 @@ test "a VM runs Lua code and reports an error with its message" {
 }
 
 test "an error carries a traceback after its first line" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const vm = try Vm.create(testing.allocator, io, 16 * megabyte);
         defer vm.destroy();
         try testing.expectError(error.Lua, vm.run("local function inner() error('deep') end\ninner()", "=test"));
@@ -986,10 +986,10 @@ test "Lua stdlibs exclude io/os and block loading C modules" {
 }
 
 test "memory-limit error leaves Lua VM usable" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const vm = try Vm.create(testing.allocator, io, 512 * 1024);
         defer vm.destroy();
         const grow = "local t = {} for i = 1, 1e9 do t[i] = string.rep('x', 1000) .. i end";
@@ -1001,10 +1001,10 @@ test "memory-limit error leaves Lua VM usable" {
 }
 
 test "a loop without an end stops soon after the interrupt" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const vm = try Vm.create(testing.allocator, io, 16 * megabyte);
         defer vm.destroy();
         vm.hook_cost = .fromMicroseconds(10);
@@ -1044,10 +1044,10 @@ fn threadOf(vm: *Vm, source: []const u8) !Vm.Thread {
 }
 
 test "a thread waits in a C function and goes on with the values that resume it" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const vm = try Vm.create(testing.allocator, io, 16 * megabyte);
         defer vm.destroy();
         c.lua_pushcclosure(vm.state, waitForValue, 0);
@@ -1064,10 +1064,10 @@ test "a thread waits in a C function and goes on with the values that resume it"
 }
 
 test "a thread that fails gives its message with a traceback, and the VM goes on" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const vm = try Vm.create(testing.allocator, io, 16 * megabyte);
         defer vm.destroy();
         const thread = try threadOf(vm, "local function inner() error('deep') end\ninner()");
@@ -1083,10 +1083,10 @@ test "a thread that fails gives its message with a traceback, and the VM goes on
 }
 
 test "a thread whose error cannot become text leaves the error for takeError" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const vm = try Vm.create(testing.allocator, io, 16 * megabyte);
         defer vm.destroy();
         const thread = try threadOf(vm, "error(setmetatable({}, { __tostring = function() error('no text') end }))");
@@ -1123,10 +1123,10 @@ test "Lua code that runs past its deadline stops with an error" {
 }
 
 test "Lua code with a hook cost runs past its deadline on a simulated Io" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const vm = try Vm.create(testing.allocator, io, 16 * megabyte);
         defer vm.destroy();
         vm.hook_cost = .fromMicroseconds(10);
@@ -1150,10 +1150,10 @@ test "Lua code with a hook cost runs past its deadline on a simulated Io" {
 }
 
 test "Lua code stops once its request is canceled" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const vm = try Vm.create(testing.allocator, io, 16 * megabyte);
         defer vm.destroy();
         var cancel: Latch = .{};
@@ -1167,10 +1167,10 @@ test "Lua code stops once its request is canceled" {
 }
 
 test "Lua code that catches the stop error still stops" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const vm = try Vm.create(testing.allocator, io, 16 * megabyte);
         defer vm.destroy();
         var cancel: Latch = .{};
@@ -1207,10 +1207,10 @@ fn encoded(comptime expression: []const u8, arena: Allocator, vm: *Vm) ![]const 
 }
 
 test "JSON encoding maps empty tables to objects and 1-indexed tables to arrays" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -1240,10 +1240,10 @@ test "JSON encoding maps empty tables to objects and 1-indexed tables to arrays"
 }
 
 test "JSON round-trip preserves empty arrays and null array elements" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();

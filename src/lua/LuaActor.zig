@@ -389,10 +389,10 @@ fn finishRequest(state_or_null: ?State, _: c_int, context: c.lua_KContext) callc
 }
 
 test "a request runs its function and reads what it returns" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestActor = undefined;
         try t.init(io);
         defer t.deinit();
@@ -406,10 +406,10 @@ test "a request runs its function and reads what it returns" {
 }
 
 test "a request that fails gives its error with a traceback, and the next request runs" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestActor = undefined;
         try t.init(io);
         defer t.deinit();
@@ -426,10 +426,10 @@ test "a request that fails gives its error with a traceback, and the next reques
 }
 
 test "a request that runs past its deadline fails, and the next request runs" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestActor = undefined;
         try t.init(io);
         defer t.deinit();
@@ -446,10 +446,10 @@ test "a request that runs past its deadline fails, and the next request runs" {
 }
 
 test "a request that is canceled before it starts does not run" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestActor = undefined;
         try t.init(io);
         defer t.deinit();
@@ -466,10 +466,10 @@ test "a request that is canceled before it starts does not run" {
 }
 
 test "a request stops when its abort is set while it runs" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestActor = undefined;
         try t.init(io);
         defer t.deinit();
@@ -486,10 +486,10 @@ test "a request stops when its abort is set while it runs" {
 }
 
 test "a request waits for work on another task while other requests run" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestActor = undefined;
         try t.init(io);
         defer t.deinit();
@@ -511,10 +511,10 @@ test "a request waits for work on another task while other requests run" {
 }
 
 test "the time that a request waits does not count toward its deadline" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestActor = undefined;
         try t.init(io);
         defer t.deinit();
@@ -531,10 +531,10 @@ test "the time that a request waits does not count toward its deadline" {
 }
 
 test "Lua code cannot wait inside a coroutine that it made or yield to jig" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestActor = undefined;
         try t.init(io);
         defer t.deinit();
@@ -555,10 +555,10 @@ test "Lua code cannot wait inside a coroutine that it made or yield to jig" {
 }
 
 test "a posted request runs while its caller goes on, and tells when it ended" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestActor = undefined;
         try t.init(io);
         defer t.deinit();
@@ -579,10 +579,10 @@ test "a posted request runs while its caller goes on, and tells when it ended" {
 }
 
 test "the actor ends once a posted request that waits ended" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestActor = undefined;
         try t.init(io);
 

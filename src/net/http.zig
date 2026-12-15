@@ -1937,10 +1937,10 @@ test "http.Client cancels promptly during stalled TLS handshake" {
 
 test "http.Client with resolveWithIo connects to a host name that the Io resolves" {
     const mar = @import("marionette");
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var listener = try mar.AnyNetworkControl.hostIp4(0, 8080).listen(io, .{});
         defer listener.deinit(io);
         var task = try io.concurrent(servePong, .{ &listener, io });

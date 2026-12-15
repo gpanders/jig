@@ -8905,7 +8905,7 @@ test "a footer that shows the time since the run started counts up each second" 
     var sim: helpers.Sim = undefined;
     try sim.init(.{});
     defer sim.deinit();
-    const io = sim.io(0);
+    const io = try sim.io(0);
     var harness: Harness = undefined;
     try harness.init(io);
     defer harness.deinit();
@@ -8930,7 +8930,7 @@ test "spinners redraw at the fastest active interval and stop when none show" {
     var sim: helpers.Sim = undefined;
     try sim.init(.{});
     defer sim.deinit();
-    const io = sim.io(0);
+    const io = try sim.io(0);
     var harness: Harness = undefined;
     try harness.init(io);
     defer harness.deinit();
@@ -8992,7 +8992,7 @@ test "a running call shows after the show delay and keeps its running look for t
     var sim: helpers.Sim = undefined;
     try sim.init(.{});
     defer sim.deinit();
-    const io = sim.io(0);
+    const io = try sim.io(0);
     var harness: Harness = undefined;
     try harness.init(io);
     defer harness.deinit();
@@ -9031,7 +9031,7 @@ test "spinInterval stays null while the only running call is hidden behind the s
     var sim: helpers.Sim = undefined;
     try sim.init(.{});
     defer sim.deinit();
-    const io = sim.io(0);
+    const io = try sim.io(0);
     var harness: Harness = undefined;
     try harness.init(io);
     defer harness.deinit();
@@ -9059,7 +9059,7 @@ test "a running call from replay stays visible immediately after replay_ended" {
     var sim: helpers.Sim = undefined;
     try sim.init(.{});
     defer sim.deinit();
-    const io = sim.io(0);
+    const io = try sim.io(0);
     var harness: Harness = undefined;
     try harness.init(io);
     defer harness.deinit();
@@ -9092,7 +9092,7 @@ test "color reports enable smooth RGB pulsing and update spinInterval" {
     var sim: helpers.Sim = undefined;
     try sim.init(.{});
     defer sim.deinit();
-    const io = sim.io(0);
+    const io = try sim.io(0);
     var harness: Harness = undefined;
     try harness.init(io);
     defer harness.deinit();

@@ -4871,10 +4871,10 @@ fn testOptions(providers: []const Core.NamedProvider) Core.Options {
     };
 }
 test "published values reach the UI as they change and in the attach snapshot" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var vars: Vars = .init(testing.allocator, io);
         defer vars.deinit();
         var options = testOptions(&.{});
@@ -5049,10 +5049,10 @@ fn lastEnded(log: *EventLog) ?protocol.AgentState.Ended {
 }
 
 test "a run's idle holds the first error of the run" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.init(io, &.{
             .{ .fail = error.Provider, .detail = "upstream overloaded" },
@@ -5073,10 +5073,10 @@ test "a run's idle holds the first error of the run" {
 }
 
 test "an agent counts the calls of its current or last run" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.init(io, &.{
             .{ .calls = &.{ toolCall("c1", "read", "{}"), toolCall("c2", "read", "{}") }, .finish = .tool_calls },
@@ -5113,10 +5113,10 @@ fn expectRetry(log: *EventLog, attempt: ?u8) !?protocol.Retry {
 }
 
 test "a UI receives a run's activity, and a UI that subscribes later receives its end" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const options = testOptions(&.{});
         var next: EventLog = .{ .io = io, .skip = helpers.isActionState };
         defer next.deinit();
@@ -5143,10 +5143,10 @@ test "a UI receives a run's activity, and a UI that subscribes later receives it
 }
 
 test "a UI that attaches later gets the selection and the usage of the session" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var options = testOptions(&.{});
         options.models = &choices;
         options.level = .high;
@@ -5649,10 +5649,10 @@ fn joinedTags(arena: std.mem.Allocator, log: *const EventLog) ![]const Tag {
 }
 
 test "a submitted prompt queues, starts, and streams text while active" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -5701,7 +5701,7 @@ test "a failed allocation during a prompt ends the run or closes the connection 
         var sim: helpers.Sim = undefined;
         try sim.init(.{});
         defer sim.deinit();
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var failing: helpers.FailOnce = .{ .child = testing.allocator, .fail_index = index };
         var harness: Harness = undefined;
         harness.initAllocating(failing.allocator(), io, steps, testOptions(&.{})) catch |err| {
@@ -5718,10 +5718,10 @@ test "a failed allocation during a prompt ends the run or closes the connection 
 }
 
 test "a submitted prompt keeps its images for the model, the queue, and the replay" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
@@ -5763,10 +5763,10 @@ test "a submitted prompt keeps its images for the model, the queue, and the repl
 }
 
 test "attach holds each agent's run state, and a replay starts with the actions and ends with the queue" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var second: EventLog = .{ .io = io };
         defer second.deinit();
         var harness: Harness = undefined;
@@ -5804,10 +5804,10 @@ test "attach holds each agent's run state, and a replay starts with the actions 
 }
 
 test "attach answers with the model and the working directory" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var log: EventLog = .{ .io = io, .skip = helpers.isState };
         defer log.deinit();
         var script: Scripted = .init(io, &.{});
@@ -5833,10 +5833,10 @@ test "attach answers with the model and the working directory" {
 }
 
 test "an attach with another protocol version is answered incompatible and does not attach" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var log: EventLog = .{ .io = io, .skip = helpers.isState };
         defer log.deinit();
         var script: Scripted = .init(io, &.{});
@@ -5877,10 +5877,10 @@ fn loadSession(io: std.Io, dir: std.Io.Dir) !Journal.Loaded {
 }
 
 test "the agent records the conversation, the usage and the selection in its journal" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
@@ -5943,10 +5943,10 @@ fn failRedaction(
 }
 
 test "a result that a hook failed to change reaches neither the model nor the journal" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         var builder: Registry.Builder = try .init(arena_state.allocator());
@@ -5985,10 +5985,10 @@ fn changeLook(_: ?*anyopaque, _: std.mem.Allocator, ui: *Ui, _: *Diagnostics) an
 }
 
 test "attach applies ui_attach hooks and warns on unknown options" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         var builder: Registry.Builder = try .init(arena_state.allocator());
@@ -6038,10 +6038,10 @@ const Gate = struct {
 };
 
 test "core stays responsive during ui_attach hooks and delivers queued events after" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         var gate: Gate = .{ .io = io };
@@ -6085,10 +6085,10 @@ test "core stays responsive during ui_attach hooks and delivers queued events af
 }
 
 test "detaching during attach fails attach, answers pending requests, allows next UI" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         var gate: Gate = .{ .io = io };
@@ -6197,10 +6197,10 @@ const RunEnded = struct {
 const many_deltas: [200][]const u8 = @splat("a");
 
 test "a UI that stops reading does not slow a run, and gets the reply in fewer deltas" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         var ended: RunEnded = .{ .io = io };
@@ -6235,10 +6235,10 @@ test "a UI that stops reading does not slow a run, and gets the reply in fewer d
 }
 
 test "a UI whose outbox overflows gets resync and then a replay of the session" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
@@ -6282,10 +6282,10 @@ test "a UI whose outbox overflows gets resync and then a replay of the session" 
 }
 
 test "a live UI receives a resync when a single oversized message overflows its empty outbox" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
@@ -6320,10 +6320,10 @@ test "a live UI receives a resync when a single oversized message overflows its 
 }
 
 test "an unattached subscriber receives current jobs on subscribe and after resync" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
@@ -6409,10 +6409,10 @@ const Hangup = struct {
 };
 
 test "a UI that sends requests and never reads is hung up, and another UI can attach" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var options = testOptions(&.{});
         options.outbox_bytes = 64;
         var shut: EventLog = .{ .io = io, .skip = helpers.isState };
@@ -6444,10 +6444,10 @@ test "a UI that sends requests and never reads is hung up, and another UI can at
 }
 
 test "a UI that subscribes to a long transcript and never reads is hung up" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
@@ -6492,10 +6492,10 @@ fn isLayout(message: protocol.Message) bool {
 }
 
 test "a UI whose ui_attach hooks run gets the notices of meanwhile when it subscribes" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         var gate: Gate = .{ .io = io };
@@ -6532,10 +6532,10 @@ test "a UI whose ui_attach hooks run gets the notices of meanwhile when it subsc
 }
 
 test "an interrupted prompt is recorded with the partial text" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
@@ -6567,10 +6567,10 @@ test "an interrupted prompt is recorded with the partial text" {
 }
 
 test "agent resumes earlier history and usage on next request" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const gpa = testing.allocator;
@@ -6629,10 +6629,10 @@ test "agent resumes earlier history and usage on next request" {
 }
 
 test "each client that subscribes gets the current problems" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         var script: Scripted = .init(io, &.{});
@@ -6670,10 +6670,10 @@ test "each client that subscribes gets the current problems" {
 }
 
 test "only the first client that subscribes gets the startup events" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var script: Scripted = .init(io, &.{});
         defer script.deinit();
         var options = testOptions(&.{named(script.asProvider())});
@@ -6702,10 +6702,10 @@ test "only the first client that subscribes gets the startup events" {
 }
 
 test "the attach response carries the id of the session" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var log: EventLog = .{ .io = io, .skip = helpers.isState };
         defer log.deinit();
         var script: Scripted = .init(io, &.{});
@@ -6747,10 +6747,10 @@ const Counting = struct {
 };
 
 test "an attach that asks for a replay gets the conversation of the session again, in order" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -6826,10 +6826,10 @@ test "an attach that asks for a replay gets the conversation of the session agai
 }
 
 test "lua tool nested calls emit parent tool_call events, replay from journal, and stay out of model history" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -6928,10 +6928,10 @@ test "lua tool nested calls emit parent tool_call events, replay from journal, a
 }
 
 test "tool visibility filters direct tools and turn_start hides removed tools from lua" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -7011,10 +7011,10 @@ test "tool visibility filters direct tools and turn_start hides removed tools fr
 }
 
 test "lua tool description in provider request includes LuaLS types for offered tools and active limits" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var dir = try tools.TestDir.init(io);
         defer dir.deinit();
 
@@ -7047,10 +7047,10 @@ test "lua tool description in provider request includes LuaLS types for offered 
 }
 
 test "Core wires tools.Runtime end to end across store, models, time, and read-only introspection" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var dir = try tools.TestDir.init(io);
         defer dir.deinit();
 
@@ -7118,10 +7118,10 @@ test "Core wires tools.Runtime end to end across store, models, time, and read-o
     }
 }
 test "a UI gets the transcript of an agent only while it subscribes, after a replay" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const journal = try testing.allocator.create(Journal);
         try journal.createMemory(testing.allocator, io, "/work");
         var options = testOptions(&.{});
@@ -7159,10 +7159,10 @@ test "a UI gets the transcript of an agent only while it subscribes, after a rep
 }
 
 test "each subscriber gets the transcript, also one that is not attached" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var watcher: EventLog = .{ .io = io, .skip = helpers.isState };
         defer watcher.deinit();
         var harness: Harness = undefined;
@@ -7179,10 +7179,10 @@ test "each subscriber gets the transcript, also one that is not attached" {
 }
 
 test "a new subscriber gets the dialogs that are open" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var received: DialogReplies = .{ .io = io };
         defer received.deinit();
         var watcher: EventLog = .{ .io = io, .skip = helpers.isState };
@@ -7202,10 +7202,10 @@ test "a new subscriber gets the dialogs that are open" {
 }
 
 test "a client that only subscribes gets dialogs but cannot answer them" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var received: DialogReplies = .{ .io = io };
         defer received.deinit();
         var watcher: EventLog = .{ .io = io };
@@ -7264,10 +7264,10 @@ fn indexOf(log: *const EventLog, tag: Tag, nth: usize) ?usize {
 }
 
 test "a subscriber without stream gets each reply whole after its calls are recorded" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -7321,10 +7321,10 @@ test "a subscriber without stream gets each reply whole after its calls are reco
 }
 
 test "an interrupted reply reaches a subscriber without stream as recorded" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var sub: EventLog = .{ .io = io };
         defer sub.deinit();
         var harness: Harness = undefined;
@@ -7363,10 +7363,10 @@ test "an interrupted reply reaches a subscriber without stream as recorded" {
 }
 
 test "a replay without stream sends each reply whole" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var dir = try tools.TestDir.init(io);
         defer dir.deinit();
         const journal = try testing.allocator.create(Journal);
@@ -7402,10 +7402,10 @@ test "a replay without stream sends each reply whole" {
 }
 
 test "OOM while keeping a reply resyncs non-streaming subscribers after the journal persists it" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var dir = try tools.TestDir.init(io);
         defer dir.deinit();
         const journal = try testing.allocator.create(Journal);
@@ -7446,10 +7446,10 @@ test "OOM while keeping a reply resyncs non-streaming subscribers after the jour
 }
 
 test "a child agent's tool notices and output reach the child's subscribers" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -7511,10 +7511,10 @@ test "a child agent's tool notices and output reach the child's subscribers" {
 }
 
 test "a child agent's calls reach only its subscribers and name no parent call" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -7589,10 +7589,10 @@ test "a child agent's calls reach only its subscribers and name no parent call" 
 }
 
 test "clients that subscribe to different agents each get their own transcript" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -7678,10 +7678,10 @@ test "clients that subscribe to different agents each get their own transcript" 
 }
 
 test "a child agent's messages sent on the loop task reach its subscriber" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -7742,10 +7742,10 @@ test "a child agent's messages sent on the loop task reach its subscriber" {
 }
 
 test "status returns live session info and state without attaching" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.init(io, &.{.{ .text = &.{"hi"}, .hold = true }});
         defer harness.deinit();
@@ -7777,10 +7777,10 @@ test "status returns live session info and state without attaching" {
 }
 
 test "status returns only the optional fields requested" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.init(io, &.{});
         defer harness.deinit();
@@ -7820,10 +7820,10 @@ test "status returns only the optional fields requested" {
 }
 
 test "status shows a session as running while any of its agents runs" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -7863,10 +7863,10 @@ test "status shows a session as running while any of its agents runs" {
 }
 
 test "status reports running background jobs while idle" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const Task = struct {
             const Self = @This();
             io: std.Io,
@@ -7915,10 +7915,10 @@ test "status reports running background jobs while idle" {
 }
 
 test "background lua job wakes idle agent with jig.send, or records a quiet event without a run" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -8151,10 +8151,10 @@ fn expectSameWhenAttached(io: std.Io, tag: std.meta.Tag(protocol.Message), count
 }
 
 test "a UI that attaches during a run shows what a UI attached all along shows" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         try expectSameWhenAttached(io, .response, 1);
         try expectSameWhenAttached(io, .prompt_started, 1);
         try expectSameWhenAttached(io, .thinking_delta, 1);
@@ -8166,10 +8166,10 @@ test "a UI that attaches during a run shows what a UI attached all along shows" 
 }
 
 test "a session without a file replays its conversation" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const journal = try testing.allocator.create(Journal);
         try journal.createMemory(testing.allocator, io, "/work");
         var options = testOptions(&.{});
@@ -8195,10 +8195,10 @@ test "a session without a file replays its conversation" {
 }
 
 test "an attach during a streaming reply replays the reply so far" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -8262,10 +8262,10 @@ const HeldTool = struct {
 };
 
 test "an attach during a call gets the call, its start and its output so far, then its result once" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -8327,10 +8327,10 @@ test "an attach during a call gets the call, its start and its output so far, th
 }
 
 test "a replay leaves out the running calls of child agents" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -8387,10 +8387,10 @@ test "a replay leaves out the running calls of child agents" {
 }
 
 test "an attach after a failed stream does not replay partial deltas" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -8423,10 +8423,10 @@ test "an attach after a failed stream does not replay partial deltas" {
 }
 
 test "an attach while a wake event waits in held replays the event" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -8478,10 +8478,10 @@ test "an attach while a wake event waits in held replays the event" {
 }
 
 test "an attach after a steered prompt started replays the prompt once" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -8535,10 +8535,10 @@ test "an attach after a steered prompt started replays the prompt once" {
 }
 
 test "a call that the session file holds without how it was shown replays with its raw arguments" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
@@ -8570,10 +8570,10 @@ test "a call that the session file holds without how it was shown replays with i
 }
 
 test "a replay gives each prompt, reply and result the time in its record" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
@@ -8614,10 +8614,10 @@ test "a replay gives each prompt, reply and result the time in its record" {
 }
 
 test "a live prompt, reply and result carry the times of their records" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -8660,10 +8660,10 @@ test "a live prompt, reply and result carry the times of their records" {
 }
 
 test "hidden tool calls reach model and session but not UI live or on replay" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -8754,10 +8754,10 @@ fn talkTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, 
 }
 
 test "streaming tool output reaches UI while session keeps only final result" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -8813,10 +8813,10 @@ test "streaming tool output reaches UI while session keeps only final result" {
 }
 
 test "a call that a tool shows as nothing shows no result when the reply is cut off or interrupted" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -8874,10 +8874,10 @@ test "a call that a tool shows as nothing shows no result when the reply is cut 
 }
 
 test "the calls of a child agent that a call shown as nothing starts show nothing either" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -8952,10 +8952,10 @@ fn metadataTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocat
 }
 
 test "tool call metadata includes session, model, level and agent" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         var builder: Registry.Builder = try .init(arena_state.allocator());
@@ -8995,10 +8995,10 @@ test "tool call metadata includes session, model, level and agent" {
 }
 
 test "a child agent's calls name its id and the agent that started it" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         var builder: Registry.Builder = try .init(arena_state.allocator());
@@ -9042,10 +9042,10 @@ fn whereTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator,
 }
 
 test "the calls of the session and of its child agents keep long output in the directory of the session" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -9158,10 +9158,10 @@ fn journalResumesWork(journal: *Journal) !bool {
 }
 
 test "restart during a reply latches until the turn finishes, then runs hook" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         var restart: FailingRestart = .{ .io = io };
@@ -9188,10 +9188,10 @@ test "restart during a reply latches until the turn finishes, then runs hook" {
 }
 
 test "a second restart without force does not interrupt a running turn" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         var restart: FailingRestart = .{ .io = io };
@@ -9216,10 +9216,10 @@ test "a second restart without force does not interrupt a running turn" {
 }
 
 test "latched restart waits for all attached UIs to receive restarting before exec" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var restart: FailingRestart = .{ .io = io };
         var options = testOptions(&.{});
         options.restart = restart.hook();
@@ -9249,10 +9249,10 @@ test "latched restart waits for all attached UIs to receive restarting before ex
 }
 
 test "restart during a tool-call turn waits for tool results and logs resume in journal" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
@@ -9292,10 +9292,10 @@ test "restart during a tool-call turn waits for tool results and logs resume in 
 }
 
 test "restart while a child agent runs latches until the child finishes and logs resume in journal" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
@@ -9351,10 +9351,10 @@ test "restart while a child agent runs latches until the child finishes and logs
 }
 
 test "restart pauses a multi-turn child agent at turn boundary and resumes it with the job that waits for it" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
         const sid = "20261202T190009-01234567";
@@ -9514,10 +9514,10 @@ test "a restart resumes a job in a continue step with its id and delivers its re
         }
     };
 
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
         const sid = "20261211T190001-01234567";
@@ -9645,10 +9645,10 @@ test "forced restart stops a continuing job and records no continuing jobs in th
         }
     };
 
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
         const sid = "20261211T190002-01234567";
@@ -9887,10 +9887,10 @@ test "restart preserves idle child's resuming continuing job before parent agent
 }
 
 test "background lua job yields at sleep safe point on restart and records generic event in journal" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
         const sid = "20261202T190010-01234567";
@@ -9944,10 +9944,10 @@ test "background lua job yields at sleep safe point on restart and records gener
 }
 
 test "background lua job waiting in job__wait yields on restart once child pauses at turn boundary" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
         const sid = "20261202T190011-01234567";
@@ -10024,10 +10024,10 @@ test "background lua job waiting in job__wait yields on restart once child pause
 }
 
 test "pending restart waits for non-yieldable job before yielding sleeping lua job so cancel preserves both" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
         const sid = "20261202T190012-01234567";
@@ -10104,10 +10104,10 @@ test "pending restart waits for non-yieldable job before yielding sleeping lua j
 }
 
 test "pending restart waits for a non-yieldable startCall tool before yielding a sleeping lua job" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
         const sid = "20261202T190014-01234567";
@@ -10187,10 +10187,10 @@ test "pending restart waits for a non-yieldable startCall tool before yielding a
 }
 
 test "second non-force restart returns busy while an in-place reload is preparing" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const SlowReload = struct {
             const Self = @This();
             io: std.Io,
@@ -10232,10 +10232,10 @@ test "second non-force restart returns busy while an in-place reload is preparin
 }
 
 test "Session.refreshPlace retains the old place in left" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const options = testOptions(&.{});
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{}, options);
@@ -10257,10 +10257,10 @@ test "Session.refreshPlace retains the old place in left" {
 }
 
 test "in-place reload reclaims retired generations once the loop reaches a safe point" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const Gen = struct {
             const Self = @This();
             arena: std.heap.ArenaAllocator,
@@ -10540,10 +10540,10 @@ test "in-place reload waits to reclaim retired generations while a continuing jo
         }
     };
 
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -10663,7 +10663,7 @@ fn fuzzReloadSchedule(input: []const u8) !void {
     var sim: helpers.Sim = undefined;
     try sim.init(.{ .seed = seed });
     defer sim.deinit();
-    const io = sim.io(0);
+    const io = try sim.io(0);
 
     const Gen = struct {
         const Self = @This();
@@ -10870,10 +10870,10 @@ test "fuzz in-place reload schedules keep places and generations sound" {
 }
 
 test "prompts submitted while a restart waits on a background job stay queued and flush on restart" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -10928,10 +10928,10 @@ test "prompts submitted while a restart waits on a background job stay queued an
 }
 
 test "cancelling a pending restart clears status, runs queued prompts, and does not restart" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -10992,10 +10992,10 @@ test "cancelling a pending restart clears status, runs queued prompts, and does 
 }
 
 test "cancelling a pending restart while idle is idempotent and cancelling a forced restart is busy" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var restart: FailingRestart = .{ .io = io };
         var options = testOptions(&.{});
         options.restart = restart.hook();
@@ -11022,10 +11022,10 @@ test "cancelling a pending restart while idle is idempotent and cancelling a for
 }
 
 test "forced restart interrupts an active reply with interrupted by restart and logs resume in journal" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
@@ -11059,10 +11059,10 @@ test "forced restart interrupts an active reply with interrupted by restart and 
 }
 
 test "resume_run sends the next request on startup when history ends in a tool result" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         var history: Journal.History = .empty;
@@ -11106,10 +11106,10 @@ test "resume_run sends the next request on startup when history ends in a tool r
 }
 
 test "resume_run stays idle when no model is selected" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var history: Journal.History = .empty;
         errdefer Journal.deinitHistory(testing.allocator, &history);
         try history.append(testing.allocator, .{
@@ -11137,10 +11137,10 @@ test "resume_run stays idle when no model is selected" {
 }
 
 test "idle restart runs hook with selection and reports failure" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var restart: FailingRestart = .{ .io = io };
         var options = testOptions(&.{});
         options.restart = restart.hook();
@@ -11165,10 +11165,10 @@ test "idle restart runs hook with selection and reports failure" {
 }
 
 test "a wake while the answer to a restart is on its way waits for the restart" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var restart: FailingRestart = .{ .io = io };
         var options = testOptions(&.{});
         options.restart = restart.hook();
@@ -11195,10 +11195,10 @@ test "a wake while the answer to a restart is on its way waits for the restart" 
 }
 
 test "a restart whose answer the UI refused is cancelled when the UI's connection closes" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const Refuser = struct {
             const Self = @This();
             log: *EventLog,
@@ -11237,10 +11237,10 @@ test "a restart whose answer the UI refused is cancelled when the UI's connectio
 }
 
 test "restart and stop are busy while a restart waits for its UI" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var restart: FailingRestart = .{ .io = io };
         var options = testOptions(&.{});
         options.restart = restart.hook();
@@ -11266,10 +11266,10 @@ test "restart and stop are busy while a restart waits for its UI" {
 }
 
 test "a client that is not attached may restart the core" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var restart: FailingRestart = .{ .io = io };
         var options = testOptions(&.{});
         options.restart = restart.hook();
@@ -11289,10 +11289,10 @@ test "a client that is not attached may restart the core" {
 }
 
 test "unattached restart waits for the requester's outbox before restarting" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var restart: FailingRestart = .{ .io = io };
         var options = testOptions(&.{});
         options.restart = restart.hook();
@@ -11317,10 +11317,10 @@ test "unattached restart waits for the requester's outbox before restarting" {
 }
 
 test "unattached restart is cancelled when the requester disconnects before receiving its answer" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const Refuser = struct {
             const Self = @This();
             fn sink(self: *Self) DeliverySink {
@@ -11351,10 +11351,10 @@ test "unattached restart is cancelled when the requester disconnects before rece
 const ending_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
 
 test "a core that ends alone ends once its only client disconnects, and its run is interrupted" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var options = testOptions(&.{});
         options.ends_alone = true;
         var harness: Harness = undefined;
@@ -11372,10 +11372,10 @@ test "a core that ends alone ends once its only client disconnects, and its run 
 }
 
 test "a core that ends alone runs while a second client is connected and ends when it disconnects" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var options = testOptions(&.{});
         options.ends_alone = true;
         var second: EventLog = .{ .io = io, .skip = helpers.isState };
@@ -11394,10 +11394,10 @@ test "a core that ends alone runs while a second client is connected and ends wh
 }
 
 test "a core started without a client runs after its last UI detaches until a stop" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.init(io, &.{});
         defer harness.deinit();
@@ -11412,10 +11412,10 @@ test "a core started without a client runs after its last UI detaches until a st
 }
 
 test "a client that is not attached may stop the core" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var watcher: EventLog = .{ .io = io, .skip = helpers.isState };
         defer watcher.deinit();
         var harness: Harness = undefined;
@@ -11430,10 +11430,10 @@ test "a client that is not attached may stop the core" {
 }
 
 test "a prompt or an action for an agent that does not run fails" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.init(io, &.{});
         defer harness.deinit();
@@ -11450,10 +11450,10 @@ test "a prompt or an action for an agent that does not run fails" {
 }
 
 test "restart of a core that cannot restart fails" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.init(io, &.{});
         defer harness.deinit();
@@ -11462,10 +11462,10 @@ test "restart of a core that cannot restart fails" {
 }
 
 test "a second UI attaches while the first stays attached, and both get the session's messages" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         var second: EventLog = .{ .io = io, .skip = helpers.isState };
@@ -11490,10 +11490,10 @@ test "a second UI attaches while the first stays attached, and both get the sess
 }
 
 test "detach is the last message on a sink while the run continues for the next UI" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -11528,10 +11528,10 @@ test "detach is the last message on a sink while the run continues for the next 
 }
 
 test "a request from a client that is not attached is answered on its own sink" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.init(io, &.{});
         defer harness.deinit();
@@ -11548,10 +11548,10 @@ test "a request from a client that is not attached is answered on its own sink" 
 }
 
 test "a client that is not attached cannot act on the state of a UI" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.init(io, &.{});
         defer harness.deinit();
@@ -11571,10 +11571,10 @@ test "a client that is not attached cannot act on the state of a UI" {
 }
 
 test "a detach from a client that is not attached is answered and leaves the attached UI" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         var harness: Harness = undefined;
@@ -11596,10 +11596,10 @@ test "a detach from a client that is not attached is answered and leaves the att
 }
 
 test "the first request holds the system prompt, the prompt and every tool" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var registry = try Registry.builtin(testing.allocator);
         defer registry.deinit(testing.allocator);
         var options = testOptions(&.{});
@@ -11623,10 +11623,10 @@ test "the first request holds the system prompt, the prompt and every tool" {
 }
 
 test "a tool call runs and its result goes back to the model" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -11742,10 +11742,10 @@ test "registered tool runs and sends its result to UI and model" {
 }
 
 test "a namespaced tool reaches UIs with a dot and the model with its own name" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -11896,10 +11896,10 @@ fn callAction(name: []const u8, call_id: []const u8) !Request.Method {
 }
 
 test "a running call lists its actions, which run only with its call id" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -11963,10 +11963,10 @@ test "a running call lists its actions, which run only with its call id" {
 }
 
 test "a child agent lists and triggers the actions of its running call" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -12044,10 +12044,10 @@ fn hasCompaction(harness: *Harness) bool {
 }
 
 test "auto-compaction summarizes history above the token limit before the next request" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
             .{ .text = &.{"answer"}, .usage = .{ .input = 900 } },
@@ -12083,10 +12083,10 @@ test "auto-compaction summarizes history above the token limit before the next r
 }
 
 test "compact action summarizes with its instructions for subsequent prompts" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
             .{ .text = &.{"answer"} },
@@ -12120,10 +12120,10 @@ test "compact action summarizes with its instructions for subsequent prompts" {
 }
 
 test "history entries keep journal record ids across compaction and resume" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
@@ -12218,10 +12218,10 @@ test "history entries keep journal record ids across compaction and resume" {
 }
 
 test "an interrupted compact action keeps the history" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
             .{ .text = &.{"answer"} },
@@ -12261,10 +12261,10 @@ test "an interrupted compact action keeps the history" {
 }
 
 test "a request that the provider refused for its size compacts once and goes again" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
             .{ .text = &.{"answer"} },
@@ -12286,10 +12286,10 @@ test "a request that the provider refused for its size compacts once and goes ag
 }
 
 test "tool-call compaction summary fails once without altering history" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
             .{ .text = &.{"answer"}, .usage = .{ .input = 900 } },
@@ -12310,10 +12310,10 @@ test "tool-call compaction summary fails once without altering history" {
 }
 
 test "interrupt and stop run only during a run while compact runs only while idle" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.init(io, &.{
             .{ .text = &.{"partial"}, .wait_for_abort = true },
@@ -12488,10 +12488,10 @@ fn replying(reply: dialogs.Reply) !Request.Method {
 }
 
 test "a dialog reply reaches its handler once and closes the dialog in every UI" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var received: DialogReplies = .{ .io = io };
         defer received.deinit();
         var harness: Harness = undefined;
@@ -12539,10 +12539,10 @@ fn lastDialogClose(log: *const EventLog) ?u32 {
 }
 
 test "the session waits while a dialog is open, and its status holds the oldest dialog's activity" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var received: DialogReplies = .{ .io = io };
         defer received.deinit();
         var harness: Harness = undefined;
@@ -12584,10 +12584,10 @@ test "the session waits while a dialog is open, and its status holds the oldest 
 }
 
 test "a root and its child agent read the place of the root's directory" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -12837,10 +12837,10 @@ test "a cd moves the agent to the place of another directory and its later child
 }
 
 test "a cd out of the writable directories asks, and an allow for the session asks no more" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -12963,10 +12963,10 @@ test "cd through a symlink pointing outside the working directory asks the user"
 }
 
 test "a UI cd moves the root agent and changes the header of a session with no file yet" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -13028,10 +13028,10 @@ test "a UI cd moves the root agent and changes the header of a session with no f
 }
 
 test "a cd runs the change_directory hooks with the old and new directory and the agent that moved" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -13161,10 +13161,10 @@ test "a cd runs the change_directory hooks with the old and new directory and th
 }
 
 test "a UI cd finishes its change_directory hooks before the next run starts" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -13236,10 +13236,10 @@ test "a UI cd finishes its change_directory hooks before the next run starts" {
 }
 
 test "the tools of an agent use the limits of its place" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -13337,10 +13337,10 @@ test "the tools of an agent use the limits of its place" {
 }
 
 test "an unrecorded root has a session id" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var options = testOptions(&.{});
         options.session_id = "";
         var harness: Harness = undefined;
@@ -13356,10 +13356,10 @@ test "an unrecorded root has a session id" {
 }
 
 test "action_run invokes core and custom extension actions by name" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const CustomCaller = struct {
             const Self = @This();
             called: std.ArrayList(u8) = .empty,
@@ -13439,10 +13439,10 @@ test "action_run invokes core and custom extension actions by name" {
 }
 
 test "ui-scoped extension actions filter per attached UI and reject mismatched action_run" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const ScopedCaller = struct {
             const Self = @This();
             called: std.ArrayList(u8) = .empty,
@@ -13626,10 +13626,10 @@ test "ui-scoped extension actions filter per attached UI and reject mismatched a
 }
 
 test "runUiAction routes to matching attached UIs and targets invoking peer" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tui1: EventLog = .{ .io = io };
         defer tui1.deinit();
         var tui2: EventLog = .{ .io = io };
@@ -13675,10 +13675,10 @@ test "runUiAction routes to matching attached UIs and targets invoking peer" {
 }
 
 test "a UI action's result or error reaches the caller once" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tui: EventLog = .{ .io = io };
         defer tui.deinit();
         var results: UiResults = .{ .io = io };
@@ -13727,10 +13727,10 @@ test "a UI action's result or error reaches the caller once" {
 }
 
 test "a UI action fails once when its UI detaches" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var first: EventLog = .{ .io = io };
         defer first.deinit();
         var second: EventLog = .{ .io = io };
@@ -13764,10 +13764,10 @@ test "a UI action fails once when its UI detaches" {
 }
 
 test "a cancelled UI action sends action_cancel and refuses a late reply" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tui: EventLog = .{ .io = io };
         defer tui.deinit();
         var results: UiResults = .{ .io = io };
@@ -13789,10 +13789,10 @@ test "a cancelled UI action sends action_cancel and refuses a late reply" {
 }
 
 test "a reply to another UI's action is unknown_action" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tui: EventLog = .{ .io = io };
         defer tui.deinit();
         var web: EventLog = .{ .io = io };
@@ -13815,10 +13815,10 @@ test "a reply to another UI's action is unknown_action" {
 }
 
 test "forced restart cancels open UI actions and delivers an error" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tui: EventLog = .{ .io = io };
         defer tui.deinit();
         var results: UiResults = .{ .io = io };
@@ -13843,10 +13843,10 @@ test "forced restart cancels open UI actions and delivers an error" {
 }
 
 test "a dialog stays open while no UI is attached and opens again in the next UI" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var received: DialogReplies = .{ .io = io };
         defer received.deinit();
         var harness: Harness = undefined;
@@ -13898,10 +13898,10 @@ const ConfirmAsk = struct {
 };
 
 test "confirm maps yes, no and cancel dialog answers" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.init(io, &.{});
         defer harness.deinit();
@@ -13955,10 +13955,10 @@ fn lastDialog(log: *const EventLog) u32 {
 }
 
 test "confirm outlasts the root's stop, returns false when abandoned and waits for a UI" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.init(io, &.{});
         defer harness.deinit();
@@ -14004,10 +14004,10 @@ test "confirm outlasts the root's stop, returns false when abandoned and waits f
 }
 
 test "confirm answers while the function of an action runs" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var holding: Holding = .{ .io = io };
         var options = testOptions(&.{});
         options.caller = holding.caller();
@@ -14044,10 +14044,10 @@ test "confirm answers while the function of an action runs" {
 }
 
 test "interrupt stops the function of an action while no prompt runs" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var holding: Holding = .{ .io = io };
         var options = testOptions(&.{});
         options.caller = holding.caller();
@@ -14066,10 +14066,10 @@ test "interrupt stops the function of an action while no prompt runs" {
 }
 
 test "a UI receives actions when it subscribes" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var log: EventLog = .{ .io = io };
         defer log.deinit();
         var harness: Harness = undefined;
@@ -14115,10 +14115,10 @@ const RunHook = struct {
 };
 
 test "run hooks mutate requests without changing session prompt, block calls and report errors" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -14198,10 +14198,10 @@ const HeldCall = struct {
 };
 
 test "an interrupt during the tool_call hooks answers the call without running it" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -14270,10 +14270,10 @@ const StartGate = struct {
 };
 
 test "an interrupt during run_start hooks ends the run after they finish" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         var gate: StartGate = .{ .io = io };
@@ -14311,10 +14311,10 @@ fn hideBash(_: ?*anyopaque, arena: std.mem.Allocator, prompt: *Prompt, _: *Diagn
 }
 
 test "tool removed by turn_start hook is hidden from prompt and blocked if called" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         var builder: Registry.Builder = try .init(arena_state.allocator());
@@ -14345,10 +14345,10 @@ test "tool removed by turn_start hook is hidden from prompt and blocked if calle
 }
 
 test "turn_start and turn_end pair around each turn across tool calls, interrupts, and errors" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const Trace = struct {
             const Self = @This();
             io: std.Io,
@@ -14475,10 +14475,10 @@ test "turn_start and turn_end pair around each turn across tool calls, interrupt
 }
 
 test "compaction does not run turn_start or turn_end hooks" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const Counter = struct {
             const Self = @This();
             starts: std.atomic.Value(usize) = .init(0),
@@ -14532,10 +14532,10 @@ test "compaction does not run turn_start or turn_end hooks" {
 }
 
 test "calls in one reply run in order and each gets its own result" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -14616,10 +14616,10 @@ fn agentRegistry(arena: std.mem.Allocator, kinds: *tools.agent.Agents) !Registry
 }
 
 test "agent__spawn errors return at once and start no agent" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -14665,10 +14665,10 @@ test "agent__spawn errors return at once and start no agent" {
 }
 
 test "a child agent at the depth limit runs in a fresh context without agent__spawn" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -14729,10 +14729,10 @@ test "a child agent at the depth limit runs in a fresh context without agent__sp
 }
 
 test "the root agent has the prompt and tools of the default agent" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -14759,10 +14759,10 @@ test "the root agent has the prompt and tools of the default agent" {
 }
 
 test "an agent with no model of its own runs on its parent's model and level" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -14828,10 +14828,10 @@ test "an agent with no model of its own runs on its parent's model and level" {
 }
 
 test "a choice for a child agent changes only that child agent's model" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -14881,10 +14881,10 @@ test "a choice for a child agent changes only that child agent's model" {
 }
 
 test "a prompt to a running child agent waits in its queue and runs after its turn" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -14931,10 +14931,10 @@ test "a prompt to a running child agent waits in its queue and runs after its tu
 }
 
 test "a child agent stays quiescent in the tree, and a user prompt runs it with its history and wakes no agent" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const kept = try promptQuiescentChild(io, .never);
         defer kept.deinit();
         const unloaded = try promptQuiescentChild(io, .immediately);
@@ -15064,10 +15064,10 @@ fn liveText(arena: std.mem.Allocator, log: *EventLog) ![]const u8 {
 }
 
 test "a prompt to a quiescent grandchild while its parent finishes runs the grandchild" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -15131,10 +15131,10 @@ test "a prompt to a quiescent grandchild while its parent finishes runs the gran
 }
 
 test "a core notice goes to every subscriber, attached or not, and to no UI without a subscription" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.init(io, &.{});
         defer harness.deinit();
@@ -15158,10 +15158,10 @@ test "a core notice goes to every subscriber, attached or not, and to no UI with
 }
 
 test "a connection subscribed to two agents gets both transcripts, each tagged with its agent" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -15216,10 +15216,10 @@ test "a connection subscribed to two agents gets both transcripts, each tagged w
 }
 
 test "a subscriber to a child agent gets the child agent's start, run state and selection, and no other agent's" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -15272,10 +15272,10 @@ test "a subscriber to a child agent gets the child agent's start, run state and 
 }
 
 test "an agent's notice reaches each connection subscribed to that agent once" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -15323,10 +15323,10 @@ test "an agent's notice reaches each connection subscribed to that agent once" {
 }
 
 test "every UI gets each agent's model and level in agent_started and agent_updated" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -15381,10 +15381,10 @@ test "every UI gets each agent's model and level in agent_started and agent_upda
 }
 
 test "a UI that is not subscribed to a child agent gets its run state" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -15432,10 +15432,10 @@ test "a UI that is not subscribed to a child agent gets its run state" {
 }
 
 test "a subscriber to a child agent gets its actions, and its interrupt ends the child agent's run" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -15482,10 +15482,10 @@ test "a subscriber to a child agent gets its actions, and its interrupt ends the
 }
 
 test "a child agent's retry discards its streamed text for its subscribers only" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -15524,10 +15524,10 @@ test "a child agent's retry discards its streamed text for its subscribers only"
 }
 
 test "a child agent with agent__spawn starts a child agent above the depth limit" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -15589,10 +15589,10 @@ test "a child agent with agent__spawn starts a child agent above the depth limit
 }
 
 test "the system prompt shows the agent namespace description once" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -15612,10 +15612,10 @@ test "the system prompt shows the agent namespace description once" {
 }
 
 test "jig.limits.depth 0 leaves out every agent tool" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -15637,10 +15637,10 @@ test "jig.limits.depth 0 leaves out every agent tool" {
 }
 
 test "jig.limits.agents caps active child agents, and a child agent started outside a tool call opens no job" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -15736,10 +15736,10 @@ test "jig.limits.agents caps active child agents, and a child agent started outs
 }
 
 test "concurrent spawns cannot exceed jig.limits.agents" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -15800,10 +15800,10 @@ fn hasTool(names: []const []const u8, name: []const u8) bool {
 }
 
 test "parallel disallowed tool calls do not run in a child agent" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -15854,10 +15854,10 @@ fn jobEventEndsWith(message: Message, text: []const u8) bool {
 }
 
 test "an agent call sends the task as a message from the caller, and the child agent's reply wakes its parent" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -15903,10 +15903,10 @@ test "an agent call sends the task as a message from the caller, and the child a
 }
 
 test "a lua script with background = false runs agent__spawn and agent__message in the foreground" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -15969,10 +15969,10 @@ test "a lua script with background = false runs agent__spawn and agent__message 
 }
 
 test "a lua script call of agent__spawn starts a parent-owned job that wakes the parent" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -16018,10 +16018,10 @@ test "a lua script call of agent__spawn starts a parent-owned job that wakes the
 }
 
 test "background lua nests its tool calls under the lua call and not its child agent's calls" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -16100,10 +16100,10 @@ test "background lua nests its tool calls under the lua call and not its child a
 }
 
 test "a root replay during background lua shows the nested agent call and not the child's calls" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -16203,10 +16203,10 @@ test "a root replay during background lua shows the nested agent call and not th
 }
 
 test "a child replay during background lua matches live nested call parent ids" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -16307,10 +16307,10 @@ test "a child replay during background lua matches live nested call parent ids" 
 }
 
 test "a root replay while a detached agent from lua runs shows its nested call and not the child's calls" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -16406,10 +16406,10 @@ test "a root replay while a detached agent from lua runs shows its nested call a
 }
 
 test "agent prompt includes lua guidance only when lua is enabled" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -16449,10 +16449,10 @@ test "agent prompt includes lua guidance only when lua is enabled" {
 }
 
 test "a new child agent skips ids whose files exist" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -16494,10 +16494,10 @@ test "a new child agent skips ids whose files exist" {
 }
 
 test "the job of an agent__spawn call shows the child agent's activity as its progress" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -16537,10 +16537,10 @@ test "the job of an agent__spawn call shows the child agent's activity as its pr
 }
 
 test "parallel child agent calls run concurrently and each reply names its agent" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -16590,10 +16590,10 @@ test "parallel child agent calls run concurrently and each reply names its agent
 }
 
 test "a child agent with running child agents ends after their replies" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -16881,10 +16881,10 @@ test "stop ends an idle child agent waiting on a background job" {
 }
 
 test "any allowed tool called with background=true wakes its agent with its result" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const Work = struct {
             gate: std.Io.Event = .unset,
 
@@ -17037,10 +17037,10 @@ fn messageQuiescentChild(io: std.Io, unload: Core.Unload) !void {
 }
 
 test "a message gives one line per recipient, and a follow-up to a quiescent child agent is a new job" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         try messageLines(io, .never);
         try messageLines(io, .immediately);
     }
@@ -17155,10 +17155,10 @@ fn messageLines(io: std.Io, unload: Core.Unload) !void {
 }
 
 test "two messages to a running child agent join the job that waits for it, which ends once" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         try messagesJoin(io, .never);
         try messagesJoin(io, .immediately);
     }
@@ -17232,10 +17232,10 @@ fn messagesJoin(io: std.Io, unload: Core.Unload) !void {
 }
 
 test "a message makes a job only for a recipient below the sender, and wakes no other agent" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         try messageOwnership(io, .never);
         try messageOwnership(io, .immediately);
     }
@@ -17328,10 +17328,10 @@ fn messageOwnership(io: std.Io, unload: Core.Unload) !void {
 }
 
 test "wait, interrupt, stop and an interrupting message follow the permission rule" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         try operationPermissions(io, .never);
         try operationPermissions(io, .immediately);
     }
@@ -17498,10 +17498,10 @@ fn notBelow(comptime agent: u32, comptime above: u32) []const u8 {
 }
 
 test "agent__message with interrupt steers a running child agent" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -17549,10 +17549,10 @@ test "agent__message with interrupt steers a running child agent" {
 }
 
 test "agent__interrupt ends a child agent's run and returns its queued prompts" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -17745,10 +17745,10 @@ test "spawnFrom and agent__spawn accept optional cwd and reject invalid director
 }
 
 test "stop action returns queued prompt text only to the sending UI" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.init(io, &.{
             .{ .text = &.{"working"}, .wait_for_abort = true, .prompt = "first" },
@@ -17802,10 +17802,10 @@ test "stop action returns queued prompt text only to the sending UI" {
 }
 
 test "root messaging a grandchild waits for it in a job without waking its parent" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         try grandchildMessage(io, .never);
         try grandchildMessage(io, .immediately);
     }
@@ -17872,10 +17872,10 @@ fn grandchildMessage(io: std.Io, unload: Core.Unload) !void {
 }
 
 test "stop on an agent stops every busy agent below it, and interrupt leaves them running" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         for ([_]Core.Unload{ .never, .immediately }) |unload| {
             try stopReach(io, unload, .stop);
             try stopReach(io, unload, .interrupt);
@@ -17965,10 +17965,10 @@ fn stopReach(io: std.Io, unload: Core.Unload, first: enum { stop, interrupt }) !
 }
 
 test "interrupt returns a typed prompt and an agent message in queue order, the message in its frame" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         try interruptReturns(io, .never);
         try interruptReturns(io, .immediately);
     }
@@ -18042,10 +18042,10 @@ fn interruptReturns(io: std.Io, unload: Core.Unload) !void {
 }
 
 test "a prompt queued on a child agent at run end keeps its owner job active until the next run finishes" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -18149,10 +18149,10 @@ test "interrupting a running agent leaves its running bash job alive" {
 }
 
 test "readHistory and setTitle work on an unloaded quiescent child agent" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -18206,10 +18206,10 @@ test "readHistory and setTitle work on an unloaded quiescent child agent" {
 }
 
 test "stopping a quiescent child preserves its finished wait outcome and a second run clears prior failure" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -18267,10 +18267,10 @@ test "stopping a quiescent child preserves its finished wait outcome and a secon
 }
 
 test "an interrupted agent becomes quiescent after its remaining background job finishes" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -18328,10 +18328,10 @@ test "an interrupted agent becomes quiescent after its remaining background job 
 }
 
 test "a message reaches a running child agent, a message to an unknown number fails, and job stop ends a child agent" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -18401,10 +18401,10 @@ test "a message reaches a running child agent, a message to an unknown number fa
 }
 
 test "a message to a running child agent reaches it at its next turn boundary and stays when the user recalls" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -18466,10 +18466,10 @@ test "a message to a running child agent reaches it at its next turn boundary an
 }
 
 test "a child agent's message to its parent runs the parent with the prompt and makes no job" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -18529,10 +18529,10 @@ test "a child agent's message to its parent runs the parent with the prompt and 
 }
 
 test "when job limit is full, agent__message to parent succeeds while agent__spawn fails without spawning" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -18841,10 +18841,10 @@ test "the root and a child agent are idle while their jobs run and quiescent aft
 }
 
 test "a prompt queued when a run ends starts the next run without an idle state between" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var gate: std.Io.Event = .unset;
         defer gate.set(io);
         var harness: Harness = undefined;
@@ -19133,7 +19133,7 @@ test "waitAgent returns a markdown body even when the agent is already quiescent
     var sim: helpers.Sim = undefined;
     try sim.init(.{});
     defer sim.deinit();
-    const io = sim.io(0);
+    const io = try sim.io(0);
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -19174,10 +19174,10 @@ test "waitAgent returns a markdown body even when the agent is already quiescent
 }
 
 test "a nested child agent's reply goes to the agent that started it, whatever its call id" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -19300,10 +19300,10 @@ test "consecutive read-only tool calls run concurrently while mutating calls run
         }
     };
 
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
 
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
@@ -19360,10 +19360,10 @@ test "consecutive read-only tool calls run concurrently while mutating calls run
 }
 
 test "each agent holds the state of its own run" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         var kinds: tools.agent.Agents = .{};
@@ -19406,10 +19406,10 @@ test "each agent holds the state of its own run" {
 }
 
 test "an interrupt ends the run of any agent and leaves the agents below it running" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         for ([_]?[]const u8{ null, "s/1" }) |target| {
             var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
             defer arena_state.deinit();
@@ -19454,10 +19454,10 @@ test "an interrupt ends the run of any agent and leaves the agents below it runn
 }
 
 test "after a restart, the child agents of the session's files are in the tree, replay and run with their history" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -19566,10 +19566,10 @@ test "after a restart, the child agents of the session's files are in the tree, 
 }
 
 test "a message is a prompt from its sender, framed only in the model request, and keeps its sender after a restart" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         try messageFromSender(io, .never);
         try messageFromSender(io, .immediately);
     }
@@ -19650,10 +19650,10 @@ fn expectPrompts(log: *const EventLog, root_id: []const u8) !void {
 }
 
 test "UIs learn when an agent joins the tree, and it stays after its work ends" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -19762,10 +19762,10 @@ test "UIs learn when an agent joins the tree, and it stays after its work ends" 
 }
 
 test "agent_update updates an agent's title for every UI, updates status, persists across resume, and rejects bad ids" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
         const sid = "20260102T030405-0123abcd";
@@ -19855,10 +19855,10 @@ test "agent_update updates an agent's title for every UI, updates status, persis
 }
 
 test "Core.chat resolves models, applies max_output and thinking, records usage, and returns errors" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -19924,10 +19924,10 @@ test "Core.chat resolves models, applies max_output and thinking, records usage,
 }
 
 test "invalid UTF-8 in a tool result reaches the model and the UI as U+FFFD" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -19957,10 +19957,10 @@ test "invalid UTF-8 in a tool result reaches the model and the UI as U+FFFD" {
 }
 
 test "a failed tool call is a result for the model, not the end of the run" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -20085,10 +20085,10 @@ fn callStep(session: *Session, index: ?u32, step: Session.Batch.Step) Run.Event 
 }
 
 test "allocation failure during a run leaks nothing" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var fail_index: usize = 0;
         while (true) : (fail_index += 1) {
             var failing: OneFailure = .{ .fail_index = fail_index };
@@ -20127,10 +20127,10 @@ test "allocation failure during a run leaks nothing" {
 }
 
 test "truncated and filtered replies answer tool calls without running them" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -20199,10 +20199,10 @@ test "truncated and filtered replies answer tool calls without running them" {
 }
 
 test "abnormal reply endings and provider errors end the run with an error notice" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -20244,10 +20244,10 @@ test "abnormal reply endings and provider errors end the run with an error notic
 }
 
 test "a run goes on until the model answers without a call" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         const step: Scripted.Step = .{ .calls = &.{toolCall("call-1", "nope", "{}")}, .finish = .tool_calls };
         var steps: [61]Scripted.Step = @splat(step);
@@ -20263,10 +20263,10 @@ test "a run goes on until the model answers without a call" {
 }
 
 test "an interrupt while streaming keeps the partial text without the thinking" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -20317,10 +20317,10 @@ test "an interrupt while streaming keeps the partial text without the thinking" 
 }
 
 test "an interrupt that the provider does not report keeps the text and drops the calls" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -20458,10 +20458,10 @@ test "an interrupt during a tool call keeps its own result and skips the calls a
 }
 
 test "thinking and the state of the provider go back to the model with their reply" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -20511,10 +20511,10 @@ test "thinking and the state of the provider go back to the model with their rep
 }
 
 test "each request names the model and a reasoning level that the model supports" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const leveled: models.Entry = .{
             .name = "leveled",
             .id = "provider/leveled",
@@ -20600,10 +20600,10 @@ fn noticeTexts(harness: *Harness, arena: std.mem.Allocator) ![]const []const u8 
 }
 
 test "replaceModels keeps selection by full name and notifies UI of selectable models" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -20633,10 +20633,10 @@ test "replaceModels keeps selection by full name and notifies UI of selectable m
 }
 
 test "core without a model refuses work until models arrive" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -20668,10 +20668,10 @@ test "core without a model refuses work until models arrive" {
 }
 
 test "core without a model restarts with null model" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var restart: FailingRestart = .{ .io = io };
         var options = testOptions(&.{});
         options.models = &.{};
@@ -20698,10 +20698,10 @@ const late_pending: models.Entry = .{
 const late_came: models.Entry = .{ .name = "late", .id = "vendor/late", .provider = "fake", .max_output = 0 };
 
 test "prompt waits for a pending model and runs once it arrives" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -20731,10 +20731,10 @@ test "prompt waits for a pending model and runs once it arrives" {
 }
 
 test "prompt for a missing pending model emits notice and falls back to default" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -20759,10 +20759,10 @@ test "prompt for a missing pending model emits notice and falls back to default"
 }
 
 test "prompt for a missing pending model emits notice when no fallback model exists" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -20787,10 +20787,10 @@ test "prompt for a missing pending model emits notice when no fallback model exi
 }
 
 test "degraded model states handle prompt, resume, compact, and text without panicking" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -20874,10 +20874,10 @@ test "degraded model states handle prompt, resume, compact, and text without pan
 }
 
 test "interrupt ends a prompt waiting on a pending model" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -20915,10 +20915,10 @@ const RunGate = struct {
 };
 
 test "stop ends a child agent that waits for a pending model along with its idle parent" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -20968,10 +20968,10 @@ test "stop ends a child agent that waits for a pending model along with its idle
 }
 
 test "subscribing after a detached interrupt delivers the notice once and returns queued prompts" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -21003,10 +21003,10 @@ test "subscribing after a detached interrupt delivers the notice once and return
 }
 
 test "the calls of a reply that failed show as not run" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.init(io, &.{.{ .calls = &.{toolCall("call-1", "nope", "{}")}, .fail = error.Provider }});
         defer harness.deinit();
@@ -21115,10 +21115,10 @@ const Late = struct {
 };
 
 test "stop cancels open dialogs and waits for the functions of actions" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var received: DialogReplies = .{ .io = io };
         defer received.deinit();
         var late: Late = .{ .holding = .{ .io = io } };
@@ -21152,10 +21152,10 @@ test "stop cancels open dialogs and waits for the functions of actions" {
 }
 
 test "notices that come while no client subscribes reach the next client that subscribes" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -21189,10 +21189,10 @@ test "notices that come while no client subscribes reach the next client that su
 }
 
 test "a UI receives catalog download progress" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const options = testOptions(&.{});
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{}, options);
@@ -21213,10 +21213,10 @@ fn expectSelection(harness: *Harness, model: []const u8, level: ?protocol.Level)
 }
 
 test "attach reports model catalog and reasoning level, and selection validates agent ids" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var log: EventLog = .{ .io = io, .skip = helpers.isState };
         defer log.deinit();
         var second: EventLog = .{ .io = io, .skip = helpers.isState };
@@ -21281,10 +21281,10 @@ test "attach reports model catalog and reasoning level, and selection validates 
 }
 
 test "model and thinking selection clamp levels, preserve requested level, and reject unknown models" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.initModels(io, &.{}, &choices, .high);
         defer harness.deinit();
@@ -21314,10 +21314,10 @@ test "model and thinking selection clamp levels, preserve requested level, and r
 }
 
 test "external model choice notifies UI and applies to next request" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.initModels(io, &.{.{ .text = &.{"a"} }}, &choices, .high);
         defer harness.deinit();
@@ -21346,10 +21346,10 @@ test "external model choice notifies UI and applies to next request" {
 }
 
 test "a change during a request applies from the next request of the same prompt" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.initModels(io, &.{
             .{ .text = &.{"a"}, .calls = &.{toolCall("call-1", "nope", "{}")}, .hold = true, .finish = .tool_calls },
@@ -21381,10 +21381,10 @@ const priced_model: models.Entry = .{
 };
 
 test "each request reports its usage, what each model used in the session and its cost" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -21441,10 +21441,10 @@ test "each request reports its usage, what each model used in the session and it
 }
 
 test "an agent's usage counts its child agents' and keeps its own context size" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -21503,10 +21503,10 @@ test "an agent's usage counts its child agents' and keeps its own context size" 
 }
 
 test "usage arrives after the reply it belongs to and before the tool results" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -21545,10 +21545,10 @@ test "usage arrives after the reply it belongs to and before the tool results" {
 }
 
 test "a model without a price leaves its use out of the cost until it has a price" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -21580,10 +21580,10 @@ test "a model without a price leaves its use out of the cost until it has a pric
 }
 
 test "an interrupted request and a failed request still report their usage" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -21692,10 +21692,10 @@ fn agentRunsRegistry(arena: std.mem.Allocator, runs: *AgentRuns) !Registry {
 }
 
 test "the run hooks fire for each agent's run and name its agent" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -21727,10 +21727,10 @@ test "the run hooks fire for each agent's run and name its agent" {
 }
 
 test "a before_run_end hook continues a child agent's run" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -21778,10 +21778,10 @@ const ChildGate = struct {
 };
 
 test "a child agent interrupted during its run_start hooks ends its run" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         var gate: ChildGate = .{ .io = io };
@@ -21830,10 +21830,10 @@ const StartSelect = struct {
 };
 
 test "a run_start hook can select the model of its agent" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         var select: StartSelect = .{};
@@ -21863,10 +21863,10 @@ test "a run_start hook can select the model of its agent" {
 }
 
 test "prompts queued during the last reply of a run continue the run" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -21960,10 +21960,10 @@ fn continuingRegistry(arena: std.mem.Allocator, counts: *RunCounts, continuer: *
 }
 
 test "a before_run_end hook continues the run with its prompt" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -21997,10 +21997,10 @@ test "a before_run_end hook continues the run with its prompt" {
 }
 
 test "before_run_end hooks continue any agent's run a limited number of times in a row" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const call: Scripted.Step = .{
             .calls = &.{toolCall("call-1", "agent__spawn", "{\"title\":\"look\",\"prompt\":\"find x\"}")},
             .finish = .tool_calls,
@@ -22062,10 +22062,10 @@ test "before_run_end hooks continue any agent's run a limited number of times in
 }
 
 test "a new run of any agent resets how often before_run_end hooks continued it" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const twice = 2 * (Loop.max_continues + 1);
         const goes: [twice]Scripted.Step = @splat(.{ .text = &.{"more"}, .prompt = "go" });
         const looks: [twice]Scripted.Step = @splat(.{ .text = &.{"more"}, .prompt = "find x" });
@@ -22136,10 +22136,10 @@ fn firstNotice(log: *EventLog) ?[]const u8 {
 }
 
 test "an interrupted run ends without the before_run_end hooks" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -22190,10 +22190,10 @@ const HeldEnd = struct {
 };
 
 test "a prompt queued during before_run_end hooks continues the run" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -22271,10 +22271,10 @@ const Stating = struct {
 };
 
 test "tool activity text reaches current and attaching UIs without persisting across runs" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         var stating: Stating = .{ .io = io };
@@ -22325,10 +22325,10 @@ test "tool activity text reaches current and attaching UIs without persisting ac
 }
 
 test "a UI that attaches during a run gets the activity, and a repeated activity is sent once" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const Repeating = struct {
             const Self = @This();
             io: std.Io,
@@ -22397,10 +22397,10 @@ test "a UI that attaches during a run gets the activity, and a repeated activity
 }
 
 test "prompts submitted during a call join the next request of the same run, in order" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -22469,10 +22469,10 @@ test "prompts submitted during a call join the next request of the same run, in 
 }
 
 test "an interrupt during a call returns the prompts that wait for its next request" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -22508,10 +22508,10 @@ test "an interrupt during a call returns the prompts that wait for its next requ
 }
 
 test "recall returns queued prompts to editor while run continues" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -22551,10 +22551,10 @@ test "recall returns queued prompts to editor while run continues" {
 }
 
 test "submit with interrupt redirects a stream mid-turn without an interrupted notice" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.init(io, &.{
             .{ .text = &.{"partial"}, .wait_for_abort = true },
@@ -22585,10 +22585,10 @@ test "submit with interrupt redirects a stream mid-turn without an interrupted n
 }
 
 test "send_now interrupts a running tool call and sends queued prompts in the same run" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -22658,10 +22658,10 @@ test "send_now interrupts a running tool call and sends queued prompts in the sa
 }
 
 test "submit with interrupt starts a normal run when idle" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.init(io, &.{.{ .text = &.{"ok"} }});
         defer harness.deinit();
@@ -22691,10 +22691,10 @@ fn sendEvent(targets: []const []const u8, interrupt: bool, run_if_idle: bool) !R
 }
 
 test "event_send with visible false delivers to the model while skipping live UI and replay" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
@@ -22743,10 +22743,10 @@ test "event_send with visible false delivers to the model while skipping live UI
 }
 
 test "event_send to an idle agent starts a run" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.init(io, &.{.{ .text = &.{"seen"} }});
         defer harness.deinit();
@@ -22760,10 +22760,10 @@ test "event_send to an idle agent starts a run" {
 }
 
 test "event_send without run_if_idle waits for the next run" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.init(io, &.{.{ .text = &.{"answer"} }});
         defer harness.deinit();
@@ -22780,10 +22780,10 @@ test "event_send without run_if_idle waits for the next run" {
 }
 
 test "event_send with an unknown agent delivers to no agent" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.init(io, &.{});
         defer harness.deinit();
@@ -22805,10 +22805,10 @@ test "event_send with an unknown agent delivers to no agent" {
 }
 
 test "event_send to an agent whose event list is full is refused with busy" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -22833,10 +22833,10 @@ test "event_send to an agent whose event list is full is refused with busy" {
 }
 
 test "event_send with interrupt steers a running agent" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.init(io, &.{
             .{ .text = &.{"partial"}, .wait_for_abort = true },
@@ -22858,10 +22858,10 @@ test "event_send with interrupt steers a running agent" {
 }
 
 test "event_send reaches every agent it names" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -22901,10 +22901,10 @@ test "event_send reaches every agent it names" {
 }
 
 test "sendPayloadFrom with run_if_idle false to a quiescent child ignores agent limit and creates no work" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -22960,10 +22960,10 @@ test "sendPayloadFrom with run_if_idle false to a quiescent child ignores agent 
 }
 
 test "event_send without run_if_idle during manual compaction does not start a run" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
             .{ .text = &.{"first"} },
@@ -22996,10 +22996,10 @@ test "event_send without run_if_idle during manual compaction does not start a r
 }
 
 test "event_send without run_if_idle keeps FIFO order behind a held event" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.init(io, &.{
             .{ .text = &.{"partial"}, .wait_for_abort = true },
@@ -23040,10 +23040,10 @@ test "event_send without run_if_idle keeps FIFO order behind a held event" {
 }
 
 test "an event sent to an agent whose event list is full is refused" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -23071,10 +23071,10 @@ test "an event sent to an agent whose event list is full is refused" {
 }
 
 test "interruptFrom supports custom reason and sendPayloadFrom supports urgent event steering" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -23158,10 +23158,10 @@ test "interruptFrom supports custom reason and sendPayloadFrom supports urgent e
 }
 
 test "a full queue refuses a prompt" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.init(io, &.{.{ .text = &.{"a"}, .hold = true }});
         defer harness.deinit();
@@ -23182,10 +23182,10 @@ test "a full queue refuses a prompt" {
 }
 
 test "an interrupt returns the queued prompts in order and runs none of them" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -23227,10 +23227,10 @@ test "an interrupt returns the queued prompts in order and runs none of them" {
 }
 
 test "stopping the agent during a run ends the run and drops queued prompts" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.init(io, &.{.{ .text = &.{"par"}, .wait_for_abort = true }});
         defer harness.deinit();
@@ -23249,10 +23249,10 @@ test "stopping the agent during a run ends the run and drops queued prompts" {
 }
 
 test "an event with bytes that are not UTF-8 reaches the user, the provider and the session file as text" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -23298,10 +23298,10 @@ fn eventTag(message: Message) ?[]const u8 {
 }
 
 test "an event starts a run on an idle agent and goes into the history as an event, not as a prompt" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -23349,10 +23349,10 @@ const Raiser = struct {
 };
 
 test "an event during a run reaches the model in the same run, after the result of the call that raised it" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -23390,10 +23390,10 @@ test "an event during a run reaches the model in the same run, after the result 
 }
 
 test "an event that comes as a run ends starts another request" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -23417,10 +23417,10 @@ test "an event that comes as a run ends starts another request" {
 }
 
 test "RetryPolicy computes exponential backoff, honors Retry-After and enforces caps" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const fixed: Core.RetryPolicy = .{
             .max_retries = 3,
             .base_delay_ms = 1_000,
@@ -23454,10 +23454,10 @@ test "RetryPolicy computes exponential backoff, honors Retry-After and enforces 
 }
 
 test "retryable mid-stream failure discards partial output, retries and succeeds without error notice" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -23510,10 +23510,10 @@ test "retryable mid-stream failure discards partial output, retries and succeeds
 }
 
 test "retryable failure stops immediately when Retry-After exceeds cap or retries are exhausted" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness_cap: Harness = undefined;
         try harness_cap.init(io, &.{
             .{
@@ -23571,10 +23571,10 @@ test "retryable failure stops immediately when Retry-After exceeds cap or retrie
 }
 
 test "interrupt during retry wait cancels immediately" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var options = testOptions(&.{});
         options.retry = .{ .max_retries = 2, .base_delay_ms = 10_000, .jitter = false };
         var harness: Harness = undefined;
@@ -23609,10 +23609,10 @@ test "interrupt during retry wait cancels immediately" {
 }
 
 test "interrupt while retried request is connecting cancels immediately" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var options = testOptions(&.{});
         options.retry = .{ .max_retries = 2, .base_delay_ms = 0, .jitter = false };
         var harness: Harness = undefined;
@@ -23644,10 +23644,10 @@ test "interrupt while retried request is connecting cancels immediately" {
 }
 
 test "retry status clears when reply arrives without replacing tool activity" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var stating: Stating = .{ .io = io };
@@ -23704,10 +23704,10 @@ test "retry status clears when reply arrives without replacing tool activity" {
 }
 
 test "compaction retries transient provider failures" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var options = testOptions(&.{});
         var small = test_model;
         small.context_window = 1000;
@@ -23753,10 +23753,10 @@ test "compaction retries transient provider failures" {
 }
 
 test "after an interrupt, an event waits for the next prompt and comes before it" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -23788,10 +23788,10 @@ fn putLater(queue: *Doorbell.Queue(u32), io: std.Io, items: []const u32) void {
 }
 
 test "Doorbell.Queue preserves select order, wakes waiters, enforces capacity, and drains after close" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         {
             var doorbell: Doorbell = .{};
             var req_buf: [2]u32 = undefined;
@@ -23849,10 +23849,10 @@ test "Doorbell.Queue preserves select order, wakes waiters, enforces capacity, a
 }
 
 test "attach accept lists filter tool bodies per connection on live messages and replays" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -24071,10 +24071,10 @@ test "attach accept lists filter tool bodies per connection on live messages and
 }
 
 test "replay paginates with before and limit and sets prepend and cursor" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
@@ -24147,10 +24147,10 @@ test "replay paginates with before and limit and sets prepend and cursor" {
 }
 
 test "display tool saves artifacts, runs converters, negotiates per UI, and replays" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const Renderer = struct {
             fn convert(
                 _: ?*anyopaque,
@@ -24930,10 +24930,10 @@ test "persisted surface queued immediately before core.stop is flushed to journa
 }
 
 test "concurrent jig.parallel display calls record cleanly without races" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
@@ -25011,10 +25011,10 @@ test "concurrent jig.parallel display calls record cleanly without races" {
 }
 
 test "background lua script can call jig.tools.display for inline and surface updates" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
@@ -25491,10 +25491,10 @@ test "concurrent jig.ui.surfaces and background dialog wait drain safely across 
     retained.dialogClose(1);
 }
 test "Session.create, Session.sendStart, and Core job callbacks clean up on tripwire errors" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const DummyTool = struct {
             fn exec(_: *const tools.Tool, _: tools.Context, _: std.mem.Allocator, _: []const u8) tools.Result {
                 return .{ .text = "ok" };
@@ -25573,10 +25573,10 @@ test "Session.create, Session.sendStart, and Core job callbacks clean up on trip
 }
 
 test "core emits tool_progress for foreground, background, and custom render_progress" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
 
@@ -25666,10 +25666,10 @@ test "core emits tool_progress for foreground, background, and custom render_pro
 }
 
 test "tool.stop and tool.background work generically for running tools and respect background = false" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
 
@@ -25789,10 +25789,10 @@ test "tool.stop and tool.background work generically for running tools and respe
 }
 
 test "unsubscribe with the /0 root form stops root events" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.init(io, &.{
             .{ .text = &.{"first"} },
@@ -25812,10 +25812,10 @@ test "unsubscribe with the /0 root form stops root events" {
 }
 
 test "unseen child notices stay out of root peers and flush to a late child subscriber" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -25863,10 +25863,10 @@ test "unseen child notices stay out of root peers and flush to a late child subs
 }
 
 test "message with duplicate recipient numbers sends once" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -25918,10 +25918,10 @@ test "message with duplicate recipient numbers sends once" {
 }
 
 test "a run's first agent update reports it running with its activity before its prompt" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.init(io, &.{
             .{ .calls = &.{toolCall("call-1", "missing", "{}")}, .finish = .tool_calls },
@@ -25959,10 +25959,10 @@ test "a run's first agent update reports it running with its activity before its
 }
 
 test "a run end reports interrupted, failed, and paused reasons" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         {
             var harness: Harness = undefined;
             try harness.init(io, &.{.{ .text = &.{"working"}, .wait_for_abort = true }});
@@ -26013,10 +26013,10 @@ test "a run end reports interrupted, failed, and paused reasons" {
 }
 
 test "journalInfo returns a path that frees cleanly under the caller allocator" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
         try tmp.dir.writeFile(io, .{ .sub_path = "s.jsonl", .data = "{}\n" });
@@ -26036,10 +26036,10 @@ test "journalInfo returns a path that frees cleanly under the caller allocator" 
 }
 
 test "streaming tool calls emit placeholder, progress, completed replacement, and skip non-streaming clients" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const Echo = struct {
             fn execute(_: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
                 return .{ .text = "ok", .summary = tools.content.text(arena, "ok") catch &.{} };
@@ -26131,10 +26131,10 @@ test "streaming tool calls emit placeholder, progress, completed replacement, an
 }
 
 test "fast streaming tool calls are debounced without emitting streaming placeholders" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
             .{
@@ -26171,10 +26171,10 @@ test "fast streaming tool calls are debounced without emitting streaming placeho
 }
 
 test "slow streaming built-in tool call renders partial arguments live" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         var builder: Registry.Builder = try .init(arena_state.allocator());
@@ -26244,10 +26244,10 @@ test "slow streaming built-in tool call renders partial arguments live" {
 }
 
 test "streaming hidden tool call never emits a placeholder when render_call returns null" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const Hidden = struct {
             fn execute(_: *const tools.Tool, _: tools.Context, _: std.mem.Allocator, _: []const u8) tools.Result {
                 return .{ .text = "ok" };
@@ -26309,10 +26309,10 @@ test "streaming hidden tool call never emits a placeholder when render_call retu
 }
 
 test "retryable stream failure discards streaming tool calls without not-run results" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var options = testOptions(&.{});
         options.retry = .{ .max_retries = 1, .base_delay_ms = 1, .max_delay_ms = 1 };
         var harness: Harness = undefined;
@@ -26349,10 +26349,10 @@ test "retryable stream failure discards streaming tool calls without not-run res
 }
 
 test "mid-stream attach replays an in-progress streaming tool call and its progress" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var big: [1500]u8 = undefined;
         @memset(&big, 'b');
         var late: EventLog = .{ .io = io };
@@ -26526,7 +26526,7 @@ fn answerRandomRequests(seed: u64, smith: *testing.Smith) anyerror!void {
     options.registry = &registry;
     const script: RandomSteps = .{ .smith = smith, .arena = arena };
     var harness: Harness = undefined;
-    try harness.initOptions(sim.io(0), try script.steps(), options);
+    try harness.initOptions(try sim.io(0), try script.steps(), options);
     defer harness.deinit();
 
     const random: RandomRequests = .{ .smith = smith, .agent = harness.core.id };
@@ -26571,7 +26571,7 @@ fn answerRandomRequests(seed: u64, smith: *testing.Smith) anyerror!void {
 }
 
 test "random requests and model replies get one response each and leave no run running" {
-    try testing.fuzz(helpers.Sim.Seeds.selected.next_seed, answerRandomRequests, .{ .corpus = &.{
+    try testing.fuzz(helpers.Sim.first_seed, answerRandomRequests, .{ .corpus = &.{
         "\x00\x01",
         "\x05\x00\x00\x00\x01\x02",
         "\xff\xff\xff\xff\xff\xff\xff\xff",
@@ -26602,10 +26602,10 @@ test "a wait on a reply ends when its waiter aborts" {
 }
 
 test "a full-queue send failure from an ancestor cleans up safely" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -26668,10 +26668,10 @@ test "a full-queue send failure from an ancestor cleans up safely" {
 }
 
 test "cancelling a pending restart resumes a paused run and runs waking events" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -26743,10 +26743,10 @@ test "cancelling a pending restart resumes a paused run and runs waking events" 
 }
 
 test "an event held while no model is selected runs once a model is picked" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -26776,10 +26776,10 @@ test "an event held while no model is selected runs once a model is picked" {
 }
 
 test "idle cache warming pings at interval until break-even or max_idle_s without polluting history" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const warm_model = [_]models.Entry{.{
             .name = "opus",
             .id = "claude-opus",
@@ -26850,10 +26850,10 @@ test "idle cache warming pings at interval until break-even or max_idle_s withou
 }
 
 test "idle cache warming stops on cache miss and cancels immediately on new prompt" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const warm_model = [_]models.Entry{.{
             .name = "opus",
             .id = "claude-opus",
@@ -26920,10 +26920,10 @@ test "idle cache warming stops on cache miss and cancels immediately on new prom
 }
 
 test "agent_update cwd succeeds while idle cache warming is waiting and disarms it" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         var tmp = try helpers.TempDir.init(io);
@@ -26988,10 +26988,10 @@ test "agent_update cwd succeeds while idle cache warming is waiting and disarms 
 }
 
 test "stopping core while idle cache warming is waiting drains warm_workers cleanly" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const warm_model = [_]models.Entry{.{
             .name = "opus",
             .id = "claude-opus",
@@ -27022,10 +27022,10 @@ test "stopping core while idle cache warming is waiting drains warm_workers clea
 }
 
 test "agent_update applies model, level, and title together and rejects invalid cwd without partial updates" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var harness: Harness = undefined;
         try harness.initModels(io, &.{}, &choices, .low);
         defer harness.deinit();
@@ -27056,10 +27056,10 @@ test "agent_update applies model, level, and title together and rejects invalid 
 }
 
 test "surface_remove request removes surfaces, broadcasts removal, persists, and is idempotent" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
         const sid = "20260102T030405-0123abcd";
@@ -27278,20 +27278,20 @@ fn testIdleCompressRootAndChild(io: std.Io, unload: Core.Unload) !void {
 }
 
 test "idle compression trims and compresses root and child, replays gz, and inflates on resume" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         try testIdleCompressRootAndChild(io, .immediately);
         try testIdleCompressRootAndChild(io, .never);
     }
 }
 
 test "idle compression pauses while root cache warming is active and arms once warming stops" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var tmp = try helpers.TempDir.init(io);
         defer tmp.cleanup();
         try tmp.dir.createDirPath(io, "sessions");

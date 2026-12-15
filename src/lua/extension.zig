@@ -7493,10 +7493,10 @@ pub fn waitForFile(t: *TestHost, name: []const u8) !void {
 }
 
 test "Lua tool exposes schema, receives table args and returns text" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -7545,10 +7545,10 @@ test "Lua tool exposes schema, receives table args and returns text" {
 }
 
 test "a failed execute returns its message and keeps its result, and forwards ctx.tools" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -7571,10 +7571,10 @@ test "a failed execute returns its message and keeps its result, and forwards ct
 }
 
 test "execute error returns traceback and leaves VM usable" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -7598,10 +7598,10 @@ test "execute error returns traceback and leaves VM usable" {
 }
 
 test "init file error reports notice while keeping earlier registrations" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -7624,10 +7624,10 @@ test "init file error reports notice while keeping earlier registrations" {
 }
 
 test "a wrong argument to a jig function is an error that names the function and the field" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -7651,10 +7651,10 @@ test "a wrong argument to a jig function is an error that names the function and
 }
 
 test "interrupted Lua tool stops promptly and leaves VM usable" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -7685,10 +7685,10 @@ test "interrupted Lua tool stops promptly and leaves VM usable" {
 }
 
 test "Lua tool exceeding memory limit fails cleanly and leaves VM usable" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{ .memory_limit = 512 * 1024 });
         defer t.deinit();
@@ -7707,10 +7707,10 @@ test "Lua tool exceeding memory limit fails cleanly and leaves VM usable" {
 }
 
 test "jig.json round-trips Lua values and JSON text" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -7756,10 +7756,10 @@ const Shown = struct {
 };
 
 test "the output of a tool that a Lua tool runs shows in the call of the Lua tool" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -7780,10 +7780,10 @@ test "the output of a tool that a Lua tool runs shows in the call of the Lua too
 }
 
 test "jig.tool extends inherits renderers and plain replacement does not" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -7818,10 +7818,10 @@ test "jig.tool extends inherits renderers and plain replacement does not" {
 }
 
 test "a Lua tool that returns what ctx.tools gave passes on its images" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -7835,10 +7835,10 @@ test "a Lua tool that returns what ctx.tools gave passes on its images" {
 }
 
 test "ctx.tools exposes tool renderers as functions returning spans" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -7875,10 +7875,10 @@ test "ctx.tools exposes tool renderers as functions returning spans" {
 }
 
 test "ctx.tools own name renders as replaced tool and defaults to raw without renderers" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -7921,10 +7921,10 @@ test "ctx.tools own name renders as replaced tool and defaults to raw without re
 }
 
 test "ctx.tools in a render function blocks execute and filters to allowed tools" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -7968,10 +7968,10 @@ test "ctx.tools in a render function blocks execute and filters to allowed tools
 }
 
 test "replacement Lua tool runs in place of read and calls original via ctx.tools" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -8007,10 +8007,10 @@ test "replacement Lua tool runs in place of read and calls original via ctx.tool
 }
 
 test "replacement Lua tool for lua preserves nested call reporting and journal records" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -8076,10 +8076,10 @@ test "replacement Lua tool for lua preserves nested call reporting and journal r
 }
 
 test "ctx.tools runs allowed tools through hooks without UI output" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -8123,10 +8123,10 @@ test "ctx.tools runs allowed tools through hooks without UI output" {
 }
 
 test "ctx.set activity updates agent activity in tools and hooks and clears with nil" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -8277,10 +8277,10 @@ fn noopTool(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const
 }
 
 test "a Lua tool's execute and ctx.tools calls return the result first and the model's text last" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -8373,10 +8373,10 @@ test "a Lua tool's execute and ctx.tools calls return the result first and the m
 }
 
 test "a Lua tool declares a result schema that jig.tools and its definition report" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -8398,10 +8398,10 @@ test "a Lua tool declares a result schema that jig.tools and its definition repo
 }
 
 test "rendercall and renderresult customize collapsed, open, nil and default tool display" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -8465,10 +8465,10 @@ test "rendercall and renderresult customize collapsed, open, nil and default too
 }
 
 test "a render function that fails shows as a tool without one, with a notice" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -8565,10 +8565,10 @@ test "a render function that fails shows as a tool without one, with a notice" {
 }
 
 test "rendercall runs while a Lua tool waits in a call of ctx.tools" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -8598,10 +8598,10 @@ test "rendercall runs while a Lua tool waits in a call of ctx.tools" {
 }
 
 test "a render task that is canceled stays canceled" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -8625,10 +8625,10 @@ test "a render task that is canceled stays canceled" {
 }
 
 test "a Lua tool runs while another waits in a call of ctx.tools, from the task that waits or another" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -8666,10 +8666,10 @@ test "a Lua tool runs while another waits in a call of ctx.tools, from the task 
 }
 
 test "a Lua tool that waits in a call of ctx.tools and a Lua request that comes meanwhile both finish" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -8704,10 +8704,10 @@ test "a Lua tool that waits in a call of ctx.tools and a Lua request that comes 
 }
 
 test "Lua tool hook runs while another Lua tool waits in ctx.tools" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -8774,10 +8774,10 @@ const Notices = struct {
 };
 
 test "Lua hooks handle turn_start, turn_end, tool_call, tool_result, run_start, before_run_end and run_end events" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -8842,10 +8842,10 @@ test "Lua hooks handle turn_start, turn_end, tool_call, tool_result, run_start, 
 }
 
 test "ui_attach hooks update default UI options in order and ignore failing hooks" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -8885,10 +8885,10 @@ test "ui_attach hooks update default UI options in order and ignore failing hook
 }
 
 test "a function in UI options fails the ui_attach hook and leaves the options as they were" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -8924,10 +8924,10 @@ test "a hook waits for a command while other Lua code runs" {
 }
 
 test "failing Lua hook reports its location and failed tool_result withholds result" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -8976,10 +8976,10 @@ fn renderRequest(made: registry.Registry, arena: Allocator, notices: ?tools.Noti
 }
 
 test "turn_start hooks edit event.prompt and jig.prompt adds sections per request" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -9024,10 +9024,10 @@ test "turn_start hooks edit event.prompt and jig.prompt adds sections per reques
 }
 
 test "turn_start hooks remove or edit tools in event.tools" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -9067,10 +9067,10 @@ test "turn_start hooks remove or edit tools in event.tools" {
 }
 
 test "turn_start parameter edits update lua_parameters_json and strip lua-only properties" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -9119,10 +9119,10 @@ test "turn_start parameter edits update lua_parameters_json and strip lua-only p
 }
 
 test "Lua tool schemas order properties by required first then alphabetically" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -9183,10 +9183,10 @@ test "Lua tool schemas order properties by required first then alphabetically" {
 }
 
 test "invalid prompt section fails turn_start hook without mutating prompt" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const cases = [_]struct { []const u8, []const u8 }{
             .{
                 "jig.prompt.jig = 'mine'",
@@ -9247,10 +9247,10 @@ test "invalid prompt section fails turn_start hook without mutating prompt" {
 }
 
 test "turn_start does not parse or encode untouched tool schemas" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const CountingAllocator = @import("../base/CountingAllocator.zig");
 
         var t: TestHost = undefined;
@@ -9307,10 +9307,10 @@ test "turn_start does not parse or encode untouched tool schemas" {
 }
 
 test "lazy turn_start event supports pairs, replacements, nil validation, and post-hook access" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -9389,10 +9389,10 @@ test "lazy turn_start event supports pairs, replacements, nil validation, and po
 }
 
 test "a Lua tool_call hook that fails keeps the call from running" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -9422,10 +9422,10 @@ fn interruptAndLeak(tool_: *const tools.Tool, ctx: tools.Context, arena: Allocat
 }
 
 test "short tool_result hook runs after interrupt while slow hook withholds result" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -9467,10 +9467,10 @@ test "short tool_result hook runs after interrupt while slow hook withholds resu
 }
 
 test "a Lua tool_result hook that catches the interrupt withholds the result" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -9502,10 +9502,10 @@ test "a Lua tool_result hook that catches the interrupt withholds the result" {
 }
 
 test "jig.notify buffers notices during init and sends immediately once running" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -9536,10 +9536,10 @@ test "jig.notify buffers notices during init and sends immediately once running"
 }
 
 test "jig.providers seeds core defaults and lets Lua add, edit or remove entries" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -9651,10 +9651,10 @@ test "jig.providers seeds core defaults and lets Lua add, edit or remove entries
 }
 
 test "provider catalog parse function builds models and survives round trip" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -9745,10 +9745,10 @@ test "provider catalog parse function builds models and survives round trip" {
 }
 
 test "jig.models.catalog round-trips and keeps the functions of jig.models" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -9792,10 +9792,10 @@ test "jig.models.catalog round-trips and keeps the functions of jig.models" {
 }
 
 test "jig.auth seeds core sources and lets Lua add or edit them" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -9839,10 +9839,10 @@ test "jig.auth seeds core sources and lets Lua add or edit them" {
 }
 
 test "ctx.set updates title, model, and thinking for the agent and ctx.title reads it back" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -9939,10 +9939,10 @@ test "ctx.set updates title, model, and thinking for the agent and ctx.title rea
 }
 
 test "unreadable provider or model emits notice and keeps defaults" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -9986,10 +9986,10 @@ test "unreadable provider or model emits notice and keeps defaults" {
 }
 
 test "jig settings seed defaults and read back init.lua changes" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -10021,10 +10021,10 @@ test "jig settings seed defaults and read back init.lua changes" {
 }
 
 test "jig.compaction reads defaults and per-model overrides" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -10053,10 +10053,10 @@ test "jig.compaction reads defaults and per-model overrides" {
 }
 
 test "provider and model cache_ttl round-trip through Lua configuration" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -10081,10 +10081,10 @@ test "provider and model cache_ttl round-trip through Lua configuration" {
 }
 
 test "jig.mcp sorts servers by name and reports missing url or command field" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -10150,10 +10150,10 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
 }
 
 test "jig.agents reads agents by name" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -10204,10 +10204,10 @@ test "jig.agents reads agents by name" {
 }
 
 test "jig.limits reads its defaults and updated limits" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -10225,10 +10225,10 @@ test "jig.limits reads its defaults and updated limits" {
 }
 
 test "jig.limits treats nil fields and table replacement omissions as unlimited" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -10252,10 +10252,10 @@ test "jig.limits treats nil fields and table replacement omissions as unlimited"
 }
 
 test "jig.compaction with a field that jig does not know gives a notice and the defaults" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -10268,10 +10268,10 @@ test "jig.compaction with a field that jig does not know gives a notice and the 
 }
 
 test "jig.lua reads lua tool limit defaults and overrides" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -10297,10 +10297,10 @@ test "jig.lua reads lua tool limit defaults and overrides" {
 }
 
 test "jig.sandbox.commands gives each command its rules or a deny with a reason, sorted by name" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -10333,10 +10333,10 @@ test "jig.sandbox.commands gives each command its rules or a deny with a reason,
 }
 
 test "a command of the sandbox can ask the user, with or without command rules, or be a function" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -10358,10 +10358,10 @@ test "a command of the sandbox can ask the user, with or without command rules, 
 }
 
 test "a function of the sandbox decides each run from its arguments and directory" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -10429,10 +10429,10 @@ test "a function of the sandbox decides each run from its arguments and director
 }
 
 test "a function of the sandbox gets the context of the agent whose call runs the command" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -10470,10 +10470,10 @@ test "a function of the sandbox gets the context of the agent whose call runs th
 }
 
 test "a function of the sandbox decides while a Lua tool runs the tool that it replaced" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -10513,10 +10513,10 @@ test "a function of the sandbox decides while a Lua tool runs the tool that it r
 }
 
 test "unreadable sandbox command emits notice and clears rules" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -10572,10 +10572,10 @@ test "unreadable sandbox command emits notice and clears rules" {
 }
 
 test "invalid settings fall back to defaults with notices and nil clears lists" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -10605,10 +10605,10 @@ test "invalid settings fall back to defaults with notices and nil clears lists" 
 }
 
 test "invalid jig.sandbox enables sandbox with no rules and reports notice" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -10626,10 +10626,10 @@ test "invalid jig.sandbox enables sandbox with no rules and reports notice" {
 }
 
 test "jig.paths holds the places of jig, for rules that keep the agent out of them" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -10665,10 +10665,10 @@ test "jig.paths holds the places of jig, for rules that keep the agent out of th
 }
 
 test "jig.platform exposes the compile-time host OS and architecture" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -10681,10 +10681,10 @@ test "jig.platform exposes the compile-time host OS and architecture" {
 }
 
 test "a Lua tool can have guidelines for the system prompt" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -10861,10 +10861,10 @@ test "example extensions load and run their tools and hooks" {
 }
 
 test "Lua tools declare a background flag, run in background as coroutines, and read ctx.jobs" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -10977,10 +10977,10 @@ test "Lua tools declare a background flag, run in background as coroutines, and 
 }
 
 test "jig.tool extends allows background = false on a base tool that owns a background parameter" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -11015,10 +11015,10 @@ test "jig.tool extends allows background = false on a base tool that owns a back
 }
 
 test "Lua tool sees ctx.background and does not leak background to sub-tool calls" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -11114,10 +11114,10 @@ test "Lua wrapper replacing bash runs background=true via handoff without timeou
 }
 
 test "Lua tool prompt function builds guidelines from ctx.tools and falls back on error" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -11183,10 +11183,10 @@ test "Lua tool prompt function builds guidelines from ctx.tools and falls back o
 }
 
 test "jig.tool sets, inherits, and clears opaque icon names" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -11230,10 +11230,10 @@ test "jig.tool sets, inherits, and clears opaque icon names" {
 }
 
 test "a jig.tool call runs continue steps from the state of ctx.continue" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -11301,10 +11301,10 @@ test "a jig.tool call runs continue steps from the state of ctx.continue" {
 }
 
 test "ctx.continue rejects oversized state and returns error cleanly when paired with an error" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -11354,10 +11354,10 @@ test "jig.tool two-level extends inherits continue and runs derived renderresult
         }
     };
 
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -11608,10 +11608,10 @@ test "ctx.tools hides namespaces without usable tools while keeping extends and 
 }
 
 test "jig.tool extends inherits all omitted fields, supports derived names, and rejects unknown base" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -11769,10 +11769,10 @@ const FixedUsage = struct {
 };
 
 test "jig.usage reports session and per-model metrics and zeros before core runs" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -11884,10 +11884,10 @@ test "ctx.fs and ctx.exec start at ctx.cwd while jig.fs starts at the core's dir
 }
 
 test "ctx.agent is a copy of the agent of the call" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -12047,10 +12047,10 @@ test "custom events run namespaced handlers in order, isolate errors, yield, and
 }
 
 test "custom event emit propagates hook timeouts instead of swallowing them" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -12075,10 +12075,10 @@ test "custom event emit propagates hook timeouts instead of swallowing them" {
 }
 
 test "jig.converter matches MIME types, supports data/path/string/fallthrough, and validates specs" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -12186,10 +12186,10 @@ test "jig.converter matches MIME types, supports data/path/string/fallthrough, a
 }
 
 test "the example project extension finds the main workspace of jj and the main worktree of git" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -12215,7 +12215,6 @@ test "the example project extension finds the main workspace of jj and the main 
             );
             try t.loadClean(script);
         }
-
         const state = t.host.vm.state;
         try t.loadClean(
             \\local function git(...)
@@ -12245,10 +12244,10 @@ test "the example project extension finds the main workspace of jj and the main 
 }
 
 test "a change_directory hook gets the old and new directory and the ctx of the agent that moved" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -12325,10 +12324,10 @@ const FakeActor = struct {
 };
 
 test "jig.vars gets, sets, lists, and marks persisted values" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -12472,10 +12471,10 @@ test "jig.ui.surfaces sets, gets, lists, removes, and validates options in exten
 }
 
 test "an action that fails gives a notice" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -12489,10 +12488,10 @@ test "an action that fails gives a notice" {
 }
 
 test "jig.action returns JSON-encoded value and reports Lua errors to caller" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -12615,10 +12614,10 @@ const EndedEvent = struct {
 };
 
 test "the function of an action runs until it is stopped" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -12639,10 +12638,10 @@ test "the function of an action runs until it is stopped" {
 }
 
 test "the function of an action gets the context of the agent that runs it" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -12683,10 +12682,10 @@ test "the function of an action gets the context of the agent that runs it" {
 }
 
 test "the host stops the functions of actions that run when it ends" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         try t.loadClean("jig.action { name = 'spin', label = 'Spin', execute = function() while true do end end }");
@@ -12716,10 +12715,10 @@ test "an action waits for a command while other Lua code runs" {
 }
 
 test "ctx.actions lists the actions of the agent of ctx and runs them for it" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -12758,10 +12757,10 @@ test "ctx.actions lists the actions of the agent of ctx and runs them for it" {
 }
 
 test "ctx.calls lists the running calls of the agent of ctx and runs their actions" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -12799,10 +12798,10 @@ test "ctx.calls lists the running calls of the agent of ctx and runs their actio
 }
 
 test "jig.action registers, replaces, validates and exposes custom actions" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -12954,10 +12953,10 @@ const FakeUiCore = struct {
 };
 
 test "jig.ui.action validates name/args and forwards invoking peer" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var fake: FakeUiCore = .{ .io = io };
         defer fake.deinit();
 
@@ -13015,10 +13014,10 @@ test "jig.ui.action validates name/args and forwards invoking peer" {
 }
 
 test "a tool iterates the results of a UI action in arrival order" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var fake: FakeUiCore = .{ .io = io, .targets = 2 };
         defer fake.deinit();
         var t: TestHost = undefined;
@@ -13053,10 +13052,10 @@ test "a tool iterates the results of a UI action in arrival order" {
 }
 
 test "leaving the loop over the results of a UI action cancels the call" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var fake: FakeUiCore = .{ .io = io, .targets = 2 };
         defer fake.deinit();
         var t: TestHost = undefined;
@@ -13087,10 +13086,10 @@ test "leaving the loop over the results of a UI action cancels the call" {
 }
 
 test "a stopped wait for the results of a UI action cancels the call" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var fake: FakeUiCore = .{ .io = io };
         defer fake.deinit();
         var t: TestHost = undefined;
@@ -13128,10 +13127,10 @@ test "a stopped wait for the results of a UI action cancels the call" {
 }
 
 test "cancelling a UI action wakes a waiting call:results() loop" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var fake: FakeUiCore = .{ .io = io };
         defer fake.deinit();
         var t: TestHost = undefined;
@@ -13172,10 +13171,10 @@ test "cancelling a UI action wakes a waiting call:results() loop" {
 }
 
 test "concurrent call:results() waits on the same call handle fail" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var fake: FakeUiCore = .{ .io = io };
         defer fake.deinit();
         var t: TestHost = undefined;
@@ -13223,10 +13222,10 @@ test "concurrent call:results() waits on the same call handle fail" {
 }
 
 test "the execute function of a UI action runs for each result" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var fake: FakeUiCore = .{ .io = io, .targets = 2 };
         defer fake.deinit();
         var t: TestHost = undefined;
@@ -13352,10 +13351,10 @@ test "a dialog function waits for a command while other Lua code runs" {
 }
 
 test "dialogs preserve non-UTF-8 text and item values" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -13391,10 +13390,10 @@ test "dialogs preserve non-UTF-8 text and item values" {
 }
 
 test "a dialog that jig cannot read is an error that says why" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -13444,10 +13443,10 @@ test "a dialog that jig cannot read is an error that says why" {
 }
 
 test "the dialogs answer through their function once" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -13521,10 +13520,10 @@ test "the dialogs answer through their function once" {
 }
 
 test "a dialog's function gets the context of the agent that opened the dialog" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -13557,10 +13556,10 @@ test "a dialog's function gets the context of the agent that opened the dialog" 
 }
 
 test "a tool waits for the answers of its dialogs" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -13622,10 +13621,10 @@ test "a tool waits for the answers of its dialogs" {
 }
 
 test "without a core, a dialog is cancelled at once" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -13638,10 +13637,10 @@ test "without a core, a dialog is cancelled at once" {
 }
 
 test "the dialogs of jig send their semantic shape and activity to the UI" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -13686,10 +13685,10 @@ test "the dialogs of jig send their semantic shape and activity to the UI" {
 }
 
 test "tool_call hook returning a dialog awaits and applies its answer" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -13734,10 +13733,10 @@ test "tool_call hook returning a dialog awaits and applies its answer" {
 }
 
 test "a dialog that a tool_call hook waits for blocks the call once unless it gave the answer to run" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -13811,10 +13810,10 @@ test "a dialog that a tool_call hook waits for blocks the call once unless it ga
 }
 
 test "only a stop of the calling agent ends the wait of a tool_call hook for its dialog" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -13853,10 +13852,10 @@ test "only a stop of the calling agent ends the wait of a tool_call hook for its
 }
 
 test "a dialog opened from a tool_call hook carries the calling agent id" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -13890,10 +13889,10 @@ test "a dialog opened from a tool_call hook carries the calling agent id" {
 }
 
 test "a tool_call hook that returns a dialog that already ended blocks the call" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -13919,10 +13918,10 @@ test "a tool_call hook that returns a dialog that already ended blocks the call"
 }
 
 test "a dialog that a hook cannot wait for is closed and blocks the call" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -13951,10 +13950,10 @@ test "a dialog that a hook cannot wait for is closed and blocks the call" {
 }
 
 test "a run hook stops when the agent of its run stops" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -13996,10 +13995,10 @@ test "a run hook stops when the agent of its run stops" {
 }
 
 test "a tool_call hook that catches the interrupt stops before its dialog" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -14025,10 +14024,10 @@ test "a tool_call hook that catches the interrupt stops before its dialog" {
 }
 
 test "an answer that cannot be kept blocks the call" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -14057,10 +14056,10 @@ test "an answer that cannot be kept blocks the call" {
 }
 
 test "a canceled wait for a dialog's answer stays canceled" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -14079,10 +14078,10 @@ test "a canceled wait for a dialog's answer stays canceled" {
 }
 
 test "without memory for a dialog reply, the delivery fails and the waiting hook gets a refusal" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -14103,10 +14102,10 @@ test "without memory for a dialog reply, the delivery fails and the waiting hook
 }
 
 test "wrapper failing after calling wrapped tool stops without re-running" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -14134,10 +14133,10 @@ test "wrapper failing after calling wrapped tool stops without re-running" {
 }
 
 test "the type definitions have an entry for every function of jig" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         inline for (functions) |entry| {
             try testing.expect(std.mem.find(u8, types, "\nfunction jig." ++ entry[0] ++ "(") != null);
         }
@@ -14240,10 +14239,10 @@ test "the type definitions have an entry for every function of jig" {
 }
 
 test "jig.models.text asks for the agent of the callback that calls it" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -14276,10 +14275,10 @@ test "jig.models.text asks for the agent of the callback that calls it" {
 }
 
 test "jig.models.text validates args, returns reply or nil+err, and yields for other hooks" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -14365,10 +14364,10 @@ test "jig.models.text validates args, returns reply or nil+err, and yields for o
 }
 
 test "Lua tool and hook participate in an agent run" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -14567,10 +14566,10 @@ test "sandbox command function receives command and call, yields on wait, and st
 }
 
 test "sandbox command function can return a dialog with or without rules and closes it on abandon" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -14727,10 +14726,10 @@ test "sandbox command function can return a dialog with or without rules and clo
 }
 
 test "ctx.history filters by kind and tool, slices by position or id, omits image bytes" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -15083,10 +15082,10 @@ test "turn_start event.events appends ephemeral events to one request without en
 }
 
 test "examples/tools/question.lua asks the user and returns the answers" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -15145,10 +15144,10 @@ test "examples/tools/question.lua asks the user and returns the answers" {
 }
 
 test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, text reset, child agents, and toggle" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const hasProgress = struct {
             fn check(messages: []const provider.Message) bool {
                 for (messages) |msg| switch (msg) {
@@ -15421,10 +15420,10 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
 }
 
 test "examples/hooks/changed-files.lua notes files that changed since the model read them" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const note = struct {
             fn of(messages: []const provider.Message) ?[]const u8 {
                 var found: ?[]const u8 = null;
@@ -15538,10 +15537,10 @@ test "examples/hooks/changed-files.lua notes files that changed since the model 
 }
 
 test "examples/hooks/auto-title.lua titles on first prompt, trims output, respects existing title, and ignores errors" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const runCase = struct {
             fn run(
                 fn_io: Io,
@@ -15650,10 +15649,10 @@ test "examples/hooks/auto-title.lua titles on first prompt, trims output, respec
 }
 
 test "ctx.interrupt parses agent and reason and rejects invalid options" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const Capture = struct {
             called: bool = false,
             caller: ?[]const u8 = null,
@@ -15851,10 +15850,10 @@ const TestNoticeWaiter = struct {
 };
 
 test "jig.after runs its callback once with current ctx.now and no ctx.agent" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -15884,10 +15883,10 @@ test "jig.after runs its callback once with current ctx.now and no ctx.agent" {
 }
 
 test "jig.every repeats until cancel and missed ticks run once" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -15926,10 +15925,10 @@ test "jig.every repeats until cancel and missed ticks run once" {
 }
 
 test "canceling jig.after before it fires prevents execution" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -15949,10 +15948,10 @@ test "canceling jig.after before it fires prevents execution" {
 }
 
 test "a timer error reports a notice and jig.every keeps ticking" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -15986,10 +15985,10 @@ test "a timer error reports a notice and jig.every keeps ticking" {
 }
 
 test "timers reject bad arguments, enforce the active cap, and stop on host destroy" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -16016,10 +16015,10 @@ test "timers reject bad arguments, enforce the active cap, and stop on host dest
 }
 
 test "timers registered before startTimers do not fire until startTimers is called" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var builder = try registry.Registry.Builder.init(arena_state.allocator());
@@ -16050,10 +16049,10 @@ test "timers registered before startTimers do not fire until startTimers is call
 }
 
 test "ctx.after is absent without an agent and delivers agent context when bound" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -16150,10 +16149,10 @@ test "ctx.after is absent without an agent and delivers agent context when bound
 }
 
 test "ctx.usage returns usage for the agent's tree and nil outside an agent" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -16219,10 +16218,10 @@ test "ctx.usage returns usage for the agent's tree and nil outside an agent" {
 }
 
 test "ctx.send sends to a number or a list and returns the result or nil and the error" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -16323,10 +16322,10 @@ test "ctx.send sends to a number or a list and returns the result or nil and the
 }
 
 test "ctx.compact validates options, returns false without an agent, and forwards instructions" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -16399,10 +16398,10 @@ test "ctx.compact validates options, returns false without an agent, and forward
 }
 
 test "ctx.compact compacts an idle tree with instructions and returns false while busy" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -16494,10 +16493,10 @@ test "ctx.compact compacts an idle tree with instructions and returns false whil
 }
 
 test "examples/hooks/idle-compact.lua compacts each agent after idle delay, cancels on prompt, skips small runs" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         {
             var t: TestHost = undefined;
             try t.init(io, .{});
@@ -16686,10 +16685,10 @@ test "examples/hooks/idle-compact.lua compacts each agent after idle delay, canc
 }
 
 test "tool ctx.progress reports live progress, rejects calls after return, and renderprogress inherits via extends" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -16790,10 +16789,10 @@ test "tool ctx.progress reports live progress, rejects calls after return, and r
 }
 
 test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.send work and validate options" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
@@ -16965,10 +16964,10 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.send work and 
 }
 
 test "Lua tool composing ctx.spawn and ctx.wait matches agent__spawn" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         const Mode = enum { compose_spawn, agent_start };
         const Runner = struct {
             fn run(mode: Mode, arena: Allocator, fn_io: Io) ![]const u8 {
@@ -17105,10 +17104,10 @@ test "Lua tool composing ctx.spawn and ctx.wait matches agent__spawn" {
 }
 
 test "Lua ctx permissions table, self-wait refusal, a hook's message, action stop, and depth limit" {
-    var seeds: helpers.Sim.Seeds = .selected;
+    var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
-        const io = sim.io(0);
+        const io = try sim.io(0);
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();

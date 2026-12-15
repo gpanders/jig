@@ -369,7 +369,7 @@ test "a probe of a core that does not answer gives up after its timeout" {
     var sim: helpers.Sim = undefined;
     try sim.init(.{});
     defer sim.deinit();
-    const io = sim.io(0);
+    const io = try sim.io(0);
     try Io.Dir.cwd().createDirPath(io, "run");
     var server = try (try runtime.unixAddress("run/sock")).listen(io, .{});
     defer server.deinit(io);
