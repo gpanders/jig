@@ -12,7 +12,13 @@
 
   const pane = usePane();
   const visible = $derived(group.calls.some(tool => tool.held !== "hidden"));
-  const segments = $derived(partitionToolGroup(group.calls, group.current && pane.feed.running));
+  const segments = $derived(
+    partitionToolGroup(
+      group.calls,
+      group.current && pane.feed.running,
+      (tool) => shownState(pane.connection.jobs, tool) === "failed",
+    ),
+  );
 
   function setOpen(calls: Tool[], open: boolean) {
     for (const tool of calls) {

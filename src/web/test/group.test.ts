@@ -81,3 +81,13 @@ test("an active group keeps failures visible until settlement", () => {
   assert.equal(settled[0].kind, "group");
   assert.equal(partitionToolGroup(calls.slice(0, 1), false)[0].kind, "single");
 });
+
+test("an active group pops out calls whose background job failed and folds them on settlement", () => {
+  const calls = Array.from({ length: 6 }, (_, i) => fakeTool(String(i), "bash", "done"));
+  const failedIds = new Set(["2"]);
+  const isFailed = (tool: Tool) => tool.state === "failed" || failedIds.has(tool.call.id);
+  const rows = (active: boolean) => partitionToolGroup(calls, active, isFailed)
+    .map(s => s.kind === "group" ? s.calls.length : s.tool.call.id);
+  assert.deepEqual(rows(true), [2, "2", "3", "4", "5"]);
+  assert.deepEqual(rows(false), [6]);
+});

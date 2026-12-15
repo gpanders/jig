@@ -15,7 +15,11 @@ export function toolLabel(mode: Options["tool_presentation"], name: string, icon
 const threshold = 5;
 const tail = 2;
 
-export function partitionToolGroup(calls: Tool[], active: boolean): GroupSegment[] {
+export function partitionToolGroup(
+  calls: Tool[],
+  active: boolean,
+  isFailed: (tool: Tool) => boolean = (tool) => tool.state === "failed",
+): GroupSegment[] {
   const segments: GroupSegment[] = [];
   let run: Tool[] = [];
 
@@ -37,7 +41,7 @@ export function partitionToolGroup(calls: Tool[], active: boolean): GroupSegment
     const recent = active && remaining <= keep;
     const done = completed(tool);
     if (active && done) remaining--;
-    if (!done || recent || (active && tool.state === "failed") || (tool.open && !tool.groupOpen)) {
+    if (!done || recent || (active && isFailed(tool)) || (tool.open && !tool.groupOpen)) {
       flush();
       segments.push({ kind: "single", tool });
     } else {

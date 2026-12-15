@@ -1043,7 +1043,7 @@ pub const Transcript = struct {
                 if (self.transcript.skipInGroup(item)) continue;
                 if (item == .tool) {
                     const tool = item.tool;
-                    if (tool.state != .running and (i < self.active or tool.state != .failed) and
+                    if (tool.state != .running and (i < self.active or tool.visualState() != .failed) and
                         (!tool.open or tool.group_open))
                     {
                         if (head == null) head = i;
@@ -2749,4 +2749,32 @@ test "rolling groups preserve invocation order across parallel results" {
     try testing.expect(!settled[2].hidden and transcript.items.items[2].tool.open);
     try testing.expect(settled[3].group.?.open);
     try testing.expectEqual(7, settled[3].group.?.last);
+}
+
+test "a failed background job pops out of an active group and folds on settlement" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var transcript: Transcript = .init(gpa);
+    defer transcript.deinit();
+    transcript.setRunning(true);
+    for ([_][]const u8{ "a", "b", "c", "d", "e", "f" }) |id| {
+        transcript.apply(try makeCall(gpa, id));
+        transcript.apply(try makeResult(gpa, id, "ok", "", false));
+    }
+    transcript.startJob("c", null, null, &.{});
+    const running_job = try transcript.places(arena.allocator());
+    try testing.expectEqual(3, running_job[0].group.?.last);
+    try testing.expect(running_job[2].hidden);
+
+    transcript.endJob("c", .exited, 1, &.{});
+    const failed_job = try transcript.places(arena.allocator());
+    try testing.expectEqual(1, failed_job[0].group.?.last);
+    try testing.expectEqual(null, failed_job[2].group);
+    try testing.expect(!failed_job[2].hidden);
+
+    transcript.setRunning(false);
+    const settled = try transcript.places(arena.allocator());
+    try testing.expectEqual(5, settled[0].group.?.last);
+    try testing.expect(settled[2].hidden);
 }
