@@ -8206,17 +8206,14 @@ test "jig.tools returns a fresh schema copy on each access" {
         \\local parameters = bash.parameters
         \\parameters.properties.reason = { type = "string" }
         \\assert(jig.tools.bash.parameters.properties.reason == nil)
-        \\assert(bash.actions == nil)
         \\assert(bash.read_only == false and next(bash.annotations) == nil)
         \\assert(jig.tools.read.read_only == true and jig.tools.read.annotations.read_only == true)
         \\assert(jig.tools.read.visibility == "both" and jig.tools.cd.visibility == "direct")
         \\assert(jig.tools.lua.visibility == "direct")
         \\assert(jig.tools.read.annotations ~= jig.tools.read.annotations)
         \\jig.tool { name = "lookup", read_only = true, visibility = "lua",
-        \\  actions = { { name = "pause", label = "Pause" } },
         \\  execute = function() return "ok" end }
         \\assert(jig.tools.lookup.read_only == true and jig.tools.lookup.visibility == "lua")
-        \\assert(jig.tools.lookup.actions == nil)
         \\jig.tool { name = "plain", execute = function() return "ok" end }
         \\assert(jig.tools.plain.read_only == false and next(jig.tools.plain.annotations) == nil)
         \\jig.tool { name = "bash", description = bash.description, prompt = bash.prompt, parameters = parameters,

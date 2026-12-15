@@ -2973,19 +2973,13 @@ fn runAction(
         return self.startCompact(agent, args_json);
     }
     const call = self.calls.find(agent, call_id) orelse return false;
-    if (std.mem.eql(u8, name, actions.tool_stop.name)) {
-        for (call.actions) |action| {
-            if (std.mem.eql(u8, action.name, actions.tool_stop.name)) {
-                return agent.call_controls.stop(core.io, call.id);
-            }
+    for (call.actions) |action| {
+        if (!std.mem.eql(u8, action.name, name)) continue;
+        if (std.mem.eql(u8, name, actions.tool_stop.name)) {
+            return agent.call_controls.stop(core.io, call.id);
         }
-        return false;
-    }
-    if (std.mem.eql(u8, name, actions.tool_background.name)) {
-        for (call.actions) |action| {
-            if (std.mem.eql(u8, action.name, actions.tool_background.name)) {
-                return agent.call_controls.background(core.io, call.id);
-            }
+        if (std.mem.eql(u8, name, actions.tool_background.name)) {
+            return agent.call_controls.background(core.io, call.id);
         }
         return false;
     }

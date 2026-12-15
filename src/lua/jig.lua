@@ -771,7 +771,7 @@ function jig.ui.list() end
 ---@class jig.RunningCall A running call in `ctx.calls`.
 ---@field id string The call's id.
 ---@field name string The name of the tool.
----@field actions table<string, table<string, jig.Action>> The call's actions: `tool.stop`, `tool.background` when the tool can run in the background.
+---@field actions table<string, table<string, jig.Action>> The call's actions: `tool.stop`, and `tool.background` when the tool can run in the background.
 
 ---@class jig.ActionSpec Definition passed to `jig.action`.
 ---@field name string Unique action name (must be non-empty, without empty `.` segments or built-in core names).
