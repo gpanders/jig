@@ -83,17 +83,17 @@
     <span class="mark {state}">{marks[state]}</span>
     {#if icon}<Icon name={tool.call.icon} class="tool-icon" />{/if}
     {#if name}<span class="name">{name}</span>{/if}
-    <span class="call"><Block block={tool.call.summary} /></span>
+    {#if tool.call.summary.text}<span class="call"><Block block={tool.call.summary} /></span>{/if}
     {#if (state === "running" || tool.streaming) && (tool.progressDisplay || tool.progress)}
-      <span class="muted">{#if tool.progressDisplay}<Block block={tool.progressDisplay} />{:else}{tool.progress}{/if}</span>
+      <span class="muted detail">{#if tool.progressDisplay}<Block block={tool.progressDisplay} />{:else}{tool.progress}{/if}</span>
     {:else if tool.streaming}
-      <span class="muted">generating…</span>
+      <span class="muted detail">generating…</span>
     {:else if job && !job.status && (job.display.text || job.progress)}
-      <span class="muted">{#if job.display.text}<Block block={job.display} />{:else}{job.progress}{/if} · {label}</span>
+      <span class="muted detail">{#if job.display.text}<Block block={job.display} />{:else}{job.progress}{/if} · {label}</span>
     {:else if label}
-      <span class="muted">{label}</span>
-    {:else if summary && !job}
-      <span class="muted"><Block block={summary} /></span>
+      <span class="muted detail">{label}</span>
+    {:else if summary?.text && !job}
+      <span class="muted detail"><Block block={summary} /></span>
     {/if}
     {#if elapsed}<span class="muted elapsed">{label || summary?.text ? `· ${elapsed}` : elapsed}</span>{/if}
     {#if calls > 0}<span class="muted">{calls} {calls === 1 ? "call" : "calls"}</span>{/if}
@@ -179,14 +179,15 @@
     list-style: none;
   }
   summary::-webkit-details-marker { display: none; }
-  .name { font-weight: 600; }
+  .name { font-weight: 600; flex-shrink: 0; }
   .call {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     min-width: 0;
   }
-  .muted { color: var(--muted); font-size: var(--smaller); white-space: nowrap; }
+  .muted { color: var(--muted); font-size: var(--smaller); white-space: nowrap; flex-shrink: 0; }
+  .detail { flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .elapsed { font-variant-numeric: tabular-nums; }
   .actions {
     margin-left: auto;

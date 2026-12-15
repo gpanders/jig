@@ -111,7 +111,7 @@ pre { font: var(--code-size)/1.5 var(--mono); margin: 0; white-space: pre-wrap; 
 .hljs-title, .hljs-title.function_, .hljs-function, .hljs-section { color: var(--syn-function); }
 
 .chevron { width: 14px; height: 14px; flex-shrink: 0; color: var(--muted); }
-.mark { width: 1em; text-align: center; }
+.mark { width: 1em; text-align: center; flex-shrink: 0; }
 .mark.running { color: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
 .mark.done { color: var(--added); }
 .mark.failed { color: var(--error); }

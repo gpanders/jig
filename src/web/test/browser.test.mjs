@@ -406,6 +406,10 @@ test("grouped calls retain order, nesting and presentation across replay", { ski
       ["write", "read", "edit", "bash"]);
     assert.equal(await evaluate(`document.querySelectorAll(".tool .tool-icon").length`), 4);
     assert.deepEqual(
+      await evaluate(`Array.from(document.querySelectorAll(".tool > summary > span.muted"), e => e.textContent).filter(t => t === "")`),
+      [],
+    );
+    assert.deepEqual(
       await evaluate(`Array.from(document.querySelectorAll(".group .tool > summary .elapsed"), e => e.textContent.trim()).filter(t => /^0(\\.0)?s$/.test(t))`),
       [],
     );
