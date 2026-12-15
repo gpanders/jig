@@ -213,9 +213,17 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "execute?: fun(ctx: table, answer: any[]?): string? }}\n" ++
             "---@return jig.Dialog\n" ++
             "function jig.ui.dialog(spec) end\n" ++
+            "---@type {{ id?: string, session?: string, number?: integer, parent?: string, name?: string, " ++
+            "model?: string, thinking?: string, cwd?: string }}\n" ++
+            "jig.agent = {{}}\n" ++
+            "---@alias jig.CatalogEntry {{ name: string, description: string, signature: string }}\n" ++
             "---@param opts? {{ limit?: integer, prefix?: string }}\n" ++
+            "---@return jig.CatalogEntry[]\n" ++
             "function jig.catalog.search(query, opts) end\n" ++
+            "---@return {{ name: string, description: string, signature: string, parameters: table, " ++
+            "result?: table, read_only: boolean }}?\n" ++
             "function jig.catalog.describe(name) end\n" ++
+            "---@return jig.CatalogEntry[]\n" ++
             "function jig.catalog.list(prefix) end\n",
         .{ mem_text, limits.calls, limits.model_calls, store_text, out_text, limits.output_lines },
     );
@@ -254,7 +262,11 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
         );
         for (namespaces.keys(), namespaces.values()) |name, count| {
             const noun = if (count == 1) "tool" else "tools";
-            try out.print(arena, "- {s} ({d} {s})\n", .{ name, count, noun });
+            if (isLuaIdentifier(name)) {
+                try out.print(arena, "- jig.tools.{s} ({d} {s})\n", .{ name, count, noun });
+            } else {
+                try out.print(arena, "- jig.tools[\"{s}\"] ({d} {s})\n", .{ name, count, noun });
+            }
         }
     }
     return out.items;
@@ -4296,7 +4308,14 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
     try testing.expect(std.mem.find(u8, desc, "jig.json") != null);
     try testing.expect(std.mem.find(u8, desc, "jig.catalog.search") != null);
     try testing.expect(std.mem.find(u8, desc, "jig.catalog.describe") != null);
-    try testing.expect(std.mem.find(u8, desc, "jig.catalog.list") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        desc,
+        "---@return jig.CatalogEntry[]\nfunction jig.catalog.list(prefix) end",
+    ) != null);
+    try testing.expect(std.mem.find(u8, desc, "---@return jig.CatalogEntry[]\nfunction jig.catalog.search") != null);
+    try testing.expect(std.mem.find(u8, desc, "read_only: boolean }?\nfunction jig.catalog.describe") != null);
+    try testing.expect(std.mem.find(u8, desc, "---@type { id?: string, session?: string,") != null);
     try testing.expect(std.mem.find(u8, desc, "200 tool calls") != null);
     try testing.expect(
         std.mem.find(
@@ -4350,10 +4369,15 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
         });
     }
     try many.put(arena, "alpha__one", many.values()[0]);
+    try many.put(arena, "cf-portal__one", many.values()[0]);
     const many_desc = try describe(arena, many, .{});
-    try testing.expect(std.mem.find(u8, many_desc, "- alpha (1 tool)\n- portal (300 tools)") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        many_desc,
+        "- jig.tools.alpha (1 tool)\n- jig.tools[\"cf-portal\"] (1 tool)\n- jig.tools.portal (300 tools)",
+    ) != null);
     try testing.expect(std.mem.find(u8, many_desc, "portal.tool_0") == null);
-    try testing.expect(many_desc.len < 3800);
+    try testing.expect(many_desc.len < 4300);
 }
 
 test "lua tool description lists lua-eligible built-in tools and stays compact" {
@@ -4414,7 +4438,7 @@ test "lua tool description lists lua-eligible built-in tools and stays compact" 
     try testing.expect(std.mem.find(u8, custom_desc, "---@alias jig.result.dash-one") == null);
     try testing.expect(std.mem.find(u8, custom_desc, "---@alias jig.result.dash-two") == null);
     try testing.expect(std.mem.find(u8, desc, "Additional tools") == null);
-    try testing.expect(desc.len < 5700);
+    try testing.expect(desc.len < 6100);
 }
 
 test "catalog discovers, describes, lists, and filters lua-only tools" {
