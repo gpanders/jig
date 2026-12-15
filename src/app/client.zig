@@ -955,7 +955,6 @@ pub fn startDetached(
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,
-        .pgid = 0,
     });
     const child_pid: u32 = if (child.id) |pid| @intCast(pid) else 0;
 

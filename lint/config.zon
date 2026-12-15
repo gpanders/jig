@@ -100,7 +100,7 @@
             .{ .path = "net/http.zig", .uses = 60 },
             .{ .path = "providers/auth.zig", .uses = 1 },
             .{ .path = "runtime/peer.zig", .uses = 16 },
-            .{ .path = "runtime/runtime.zig", .uses = 20 },
+            .{ .path = "runtime/runtime.zig", .uses = 21 },
             .{ .path = "sandbox/denials.zig", .uses = 5 },
             .{ .path = "sandbox/sandbox.zig", .uses = 26 },
             .{ .path = "sandbox/shims.zig", .uses = 3 },

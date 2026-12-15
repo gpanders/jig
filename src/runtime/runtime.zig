@@ -77,6 +77,13 @@ pub const Runtime = struct {
     }
 };
 
+/// Moves the process into a new session, so that it and the processes it
+/// starts have no controlling terminal. Does nothing when the process leads a
+/// process group, as a shell's job does.
+pub fn startSession() void {
+    _ = std.c.setsid();
+}
+
 pub fn writePid(io: Io, root: []const u8, pid: std.c.pid_t) !void {
     var data_buf: [32]u8 = undefined;
     const data = try std.mem.print(&data_buf, "{d}", .{pid});

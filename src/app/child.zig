@@ -76,9 +76,6 @@ pub const Child = struct {
             .stdin = .{ .file = theirs },
             .stdout = .{ .file = theirs },
             .stderr = .pipe,
-            // A UI that reads the terminal from the background, as a suspended
-            // one does, stops its whole process group.
-            .pgid = 0,
         }) catch |err| {
             ours.close(io);
             theirs.close(io);
@@ -795,6 +792,18 @@ const TestCore = struct {
     }
 };
 
+test "the built jig serve --stdio leads its own session" {
+    var tc: TestCore = undefined;
+    try tc.init(testing.io);
+    defer tc.deinit();
+    try tc.start(&.{ "serve", "--stdio", "--no-session", "--no-init", "--model", "fake" });
+    try tc.attachAndRun("ping");
+    const pid = tc.child.?.process.id orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(pid, getsid(pid));
+}
+
+extern "c" fn getsid(pid: std.c.pid_t) std.c.pid_t;
+
 test "the built jig serve --stdio is a core that answers a prompt and ends on stop" {
     var tc: TestCore = undefined;
     try tc.init(testing.io);
@@ -1057,29 +1066,6 @@ test "the built jig serve runs without a client until a stop" {
     try client.send(.stop);
     try testing.expectEqualStrings("", try ending.wait());
 }
-
-test "a core runs in a new process group" {
-    var messages: Messages = .{ .io = testing.io };
-    defer messages.deinit();
-    var ending: Ending = .{ .io = testing.io };
-    defer ending.deinit();
-
-    const child = try Child.start(
-        testing.allocator,
-        testing.io,
-        &.{ "/bin/sh", "-c", "read line" },
-        .inherit,
-        null,
-        null,
-        messages.deliveries(),
-        ending.sink(),
-    );
-    defer child.stop();
-    const pid = child.process.id.?;
-    try testing.expectEqual(pid, getpgid(pid));
-}
-
-extern "c" fn getpgid(pid: std.c.pid_t) std.c.pid_t;
 
 test "a core that cannot start reports why" {
     var tc: TestCore = undefined;

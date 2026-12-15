@@ -149,6 +149,7 @@ pub fn main(init: std.process.Init) !void {
         error.UnknownAddress => fail("jig attach requires a session ID, unix://PATH, or fd://N with N >= 3", .{}),
     } else null;
     const serves = args.len > 1 and std.mem.eql(u8, args[1], "serve");
+    if (serves) runtime.startSession();
     const own_args = if (serves) try std.mem.concat(arena, []const u8, &.{ args[0..1], args[2..] }) else args;
     var unknown: []const u8 = undefined;
     const parsed = flags.parseFlagsNaming(
