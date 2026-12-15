@@ -15459,6 +15459,7 @@ test "a subscriber to a child agent gets its actions, and its interrupt ends the
         defer harness.deinit();
 
         try harness.run("go");
+        const ends = harness.log.runEnds();
         const id = try arena.print("{s}/1", .{harness.core.id});
         try harness.sendFrom(sub.deliveries(), .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, id) } });
         try sub.waitFor(.actions, 1);
@@ -15475,7 +15476,7 @@ test "a subscriber to a child agent gets its actions, and its interrupt ends the
             .name = try testing.allocator.dupe(u8, actions.interrupt.name),
         } }));
         try sub.waitForRunEnds(1);
-        try harness.log.waitForRunEnds(harness.log.runEnds() + 1);
+        try harness.log.waitForRunEnds(ends + 1);
         try sub.waitFor(.notice, 1);
         try testing.expectEqual(0, harness.log.count(.notice));
     }
