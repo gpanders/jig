@@ -162,7 +162,7 @@ The table lists the template variables. In an editor border, agent variables com
 | `$usage.input`, `$usage.output`, `$usage.cache_read`, `$usage.cache_write` | Formatted token counts for the agent and its child agents, or empty when zero. |
 | `$usage.cache_hit` | Integer cache hit percentage, or empty with no prompt tokens. |
 | `$usage.cost` | USD cost for the agent and its child agents (`"0.012"` or `"0.012+"` with unpriced turns), or empty when zero. |
-| `$usage.context.tokens`, `$usage.context.window`, `$usage.context.percent` | The agent's context size after its last request, its model's window, and the percentage. |
+| `$usage.context.tokens`, `$usage.context.window`, `$usage.context.percent`, `$usage.context.ring` | The agent's context size after its last request, its model's window, the percentage, and a radial progress ring icon. |
 | `$usage.context.role` | `"normal"`, `"warning"` (>70%), or `"error"` (>90%). |
 | `$activity.text`, `$activity.progress` | Current activity label and integer progress percentage. |
 | `$run.started` | When the run started, in Unix milliseconds, or empty when idle. Use `${run.started\|elapsed}` to show how long the run takes. |

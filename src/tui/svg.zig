@@ -28,6 +28,9 @@ const PaintStyle = struct {
     stroke_width: f64 = 1.0,
     line_cap: z2d.options.CapMode = .butt,
     line_join: z2d.options.JoinMode = .miter,
+    opacity: f64 = 1.0,
+    fill_opacity: f64 = 1.0,
+    stroke_opacity: f64 = 1.0,
 
     const bare_path: PaintStyle = .{
         .fill = false,
@@ -326,6 +329,10 @@ fn renderToSurface(
     return saw_svg and painted;
 }
 
+fn alphaByte(opacity: f64) u8 {
+    return @intFromFloat(@round(std.math.clamp(opacity, 0.0, 1.0) * 255.0));
+}
+
 fn paintPath(
     gpa: Allocator,
     surface: *z2d.Surface,
@@ -334,9 +341,10 @@ fn paintPath(
     scale: f64,
 ) Allocator.Error!bool {
     if (path.nodes.items.len == 0) return false;
-    const solid: z2d.Pattern = .{ .opaque_pattern = .{ .pixel = .{ .alpha8 = .{ .a = 255 } } } };
     var did = false;
-    if (style.fill) {
+    const fill_alpha = alphaByte(style.opacity * style.fill_opacity);
+    if (style.fill and fill_alpha > 0) {
+        const solid: z2d.Pattern = .{ .opaque_pattern = .{ .pixel = .{ .alpha8 = .{ .a = fill_alpha } } } };
         z2d.painter.fill(gpa, surface, &solid, path.nodes.items, .{
             .fill_rule = style.fill_rule,
             .anti_aliasing_mode = .supersample_4x,
@@ -346,7 +354,9 @@ fn paintPath(
         };
         did = true;
     }
-    if (style.stroke and style.stroke_width > 0) {
+    const stroke_alpha = alphaByte(style.opacity * style.stroke_opacity);
+    if (style.stroke and style.stroke_width > 0 and stroke_alpha > 0) {
+        const solid: z2d.Pattern = .{ .opaque_pattern = .{ .pixel = .{ .alpha8 = .{ .a = stroke_alpha } } } };
         z2d.painter.stroke(gpa, surface, &solid, path.nodes.items, .{
             .line_width = @max(1.2, style.stroke_width * scale),
             .line_cap_mode = style.line_cap,
@@ -413,6 +423,15 @@ fn applyStyleAttrs(style: *PaintStyle, attrs: []const u8) void {
         } else if (std.ascii.eqlIgnoreCase(t, "miter")) {
             style.line_join = .miter;
         }
+    }
+    if (parseLengthAttr(attrs, "opacity")) |v| {
+        style.opacity *= std.math.clamp(v, 0.0, 1.0);
+    }
+    if (parseLengthAttr(attrs, "fill-opacity")) |v| {
+        style.fill_opacity = std.math.clamp(v, 0.0, 1.0);
+    }
+    if (parseLengthAttr(attrs, "stroke-opacity")) |v| {
+        style.stroke_opacity = std.math.clamp(v, 0.0, 1.0);
     }
 }
 
@@ -1115,4 +1134,39 @@ test "rasterizeBase64 rejects empty and malformed inputs" {
             try rasterizeBase64(testing.allocator, bad, .{ 1, 2, 3 }, 16, 16),
         );
     }
+}
+
+test "rasterizeBase64 scales alpha with opacity, fill-opacity, and stroke-opacity" {
+    const dim_svg =
+        \\<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="4">
+        \\  <circle cx="10" cy="10" r="6" stroke-opacity="0.25"/>
+        \\</svg>
+    ;
+    const solid_svg =
+        \\<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="4">
+        \\  <circle cx="10" cy="10" r="6"/>
+        \\</svg>
+    ;
+    const dim_b64 = (try rasterizeBase64(testing.allocator, dim_svg, .{ 0x88, 0xc0, 0xd0 }, 24, 24)).?;
+    defer testing.allocator.free(dim_b64);
+    const solid_b64 = (try rasterizeBase64(testing.allocator, solid_svg, .{ 0x88, 0xc0, 0xd0 }, 24, 24)).?;
+    defer testing.allocator.free(solid_b64);
+
+    const maxAlpha = struct {
+        fn of(gpa: Allocator, b64: []const u8) !u8 {
+            const len = try base64.Decoder.calcSizeForSlice(b64);
+            const rgba = try gpa.alloc(u8, len);
+            defer gpa.free(rgba);
+            try base64.Decoder.decode(rgba, b64);
+            var peak: u8 = 0;
+            var i: usize = 3;
+            while (i < rgba.len) : (i += 4) peak = @max(peak, rgba[i]);
+            return peak;
+        }
+    }.of;
+
+    const dim_peak = try maxAlpha(testing.allocator, dim_b64);
+    const solid_peak = try maxAlpha(testing.allocator, solid_b64);
+    try testing.expect(solid_peak >= 240);
+    try testing.expect(dim_peak >= 40 and dim_peak <= 90);
 }

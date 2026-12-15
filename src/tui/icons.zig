@@ -763,11 +763,43 @@ pub fn ringName(percent: f64) []const u8 {
     return ring_names[index];
 }
 
+const ring_svgs: [ring_steps + 1][]const u8 = blk: {
+    @setEvalBranchQuota(20_000);
+    var svgs: [ring_steps + 1][]const u8 = undefined;
+    svgs[0] = "<svg viewBox=\"0 0 20 20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.6\">" ++
+        "<circle cx=\"10\" cy=\"10\" r=\"7\" stroke-opacity=\"0.28\"/></svg>";
+    const cx: f64 = 10.0;
+    const cy: f64 = 10.0;
+    const r: f64 = 7.0;
+    const steps: f64 = @floatFromInt(ring_steps);
+    for (1..ring_steps) |i| {
+        const angle = -std.math.pi / 2.0 + std.math.tau * @as(f64, @floatFromInt(i)) / steps;
+        const ex = cx + r * @cos(angle);
+        const ey = cy + r * @sin(angle);
+        const large: u8 = if (i * 2 > ring_steps) 1 else 0;
+        svgs[i] = std.fmt.comptimePrint(
+            "<svg viewBox=\"0 0 20 20\" fill=\"none\" stroke=\"currentColor\" " ++
+                "stroke-width=\"2.6\" stroke-linecap=\"round\">" ++
+                "<circle cx=\"10\" cy=\"10\" r=\"7\" stroke-opacity=\"0.28\"/>" ++
+                "<path d=\"M10 3A7 7 0 {d} 1 {d:.3} {d:.3}\"/></svg>",
+            .{ large, ex, ey },
+        );
+    }
+    svgs[ring_steps] = "<svg viewBox=\"0 0 20 20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.6\">" ++
+        "<circle cx=\"10\" cy=\"10\" r=\"7\"/></svg>";
+    break :blk svgs;
+};
+
 /// Returns the built-in monochrome SVG source for `name`, or `null` when unknown.
 pub fn builtinSource(name: []const u8) ?[]const u8 {
     if (std.mem.startsWith(u8, name, "spinner-")) {
         const idx = std.fmt.parseInt(usize, name["spinner-".len..], 10) catch return null;
         if (idx < spinner_frame_count) return spinner_frame_svgs[idx];
+        return null;
+    }
+    if (std.mem.startsWith(u8, name, "ring-")) {
+        const idx = std.fmt.parseInt(usize, name["ring-".len..], 10) catch return null;
+        if (idx <= ring_steps) return ring_svgs[idx];
         return null;
     }
     return builtins.get(name);
@@ -782,12 +814,6 @@ fn svg24(comptime body: []const u8) []const u8 {
 fn borderSvg(comptime d: []const u8) []const u8 {
     return "<svg viewBox=\"0 0 12 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.4\">" ++
         "<path d=\"" ++ d ++ "\"/></svg>";
-}
-
-fn ringSvg(comptime arc: []const u8) []const u8 {
-    return "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-linecap=\"round\">" ++
-        "<circle cx=\"12\" cy=\"12\" r=\"8.5\" stroke-width=\"1.0\"/>" ++
-        "<path d=\"" ++ arc ++ "\" stroke-width=\"3.4\"/></svg>";
 }
 
 const builtins = std.StaticStringMap([]const u8).initComptime(.{
@@ -923,27 +949,6 @@ const builtins = std.StaticStringMap([]const u8).initComptime(.{
         "dot-hollow",
         "<svg viewBox=\"0 0 12 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\">" ++
             "<circle cx=\"6\" cy=\"12\" r=\"4.2\"/></svg>",
-    },
-    .{
-        "ring-0",
-        "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.2\">" ++
-            "<circle cx=\"12\" cy=\"12\" r=\"8.5\"/></svg>",
-    },
-    .{ "ring-1", ringSvg("M12 3.5A8.5 8.5 0 0 1 16.25 4.64") },
-    .{ "ring-2", ringSvg("M12 3.5A8.5 8.5 0 0 1 19.36 7.75") },
-    .{ "ring-3", ringSvg("M12 3.5A8.5 8.5 0 0 1 20.5 12") },
-    .{ "ring-4", ringSvg("M12 3.5A8.5 8.5 0 0 1 19.36 16.25") },
-    .{ "ring-5", ringSvg("M12 3.5A8.5 8.5 0 0 1 16.25 19.36") },
-    .{ "ring-6", ringSvg("M12 3.5A8.5 8.5 0 0 1 12 20.5") },
-    .{ "ring-7", ringSvg("M12 3.5A8.5 8.5 0 1 1 7.75 19.36") },
-    .{ "ring-8", ringSvg("M12 3.5A8.5 8.5 0 1 1 4.64 16.25") },
-    .{ "ring-9", ringSvg("M12 3.5A8.5 8.5 0 1 1 3.5 12") },
-    .{ "ring-10", ringSvg("M12 3.5A8.5 8.5 0 1 1 4.64 7.75") },
-    .{ "ring-11", ringSvg("M12 3.5A8.5 8.5 0 1 1 7.75 4.64") },
-    .{
-        "ring-12",
-        "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"3.4\">" ++
-            "<circle cx=\"12\" cy=\"12\" r=\"8.5\"/></svg>",
     },
     .{
         "chevron-right",

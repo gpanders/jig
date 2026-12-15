@@ -271,7 +271,7 @@ fn appendSpans(
     added: []const Span,
 ) Allocator.Error!void {
     for (added) |span| {
-        if (span.animation == .none and std.meta.eql(span.style, base_style)) {
+        if (span.animation == .none and span.icon == null and std.meta.eql(span.style, base_style)) {
             try literal.appendSlice(arena, span.text);
         } else {
             try flushLiteral(arena, literal, base_style, spans);
@@ -280,6 +280,7 @@ fn appendSpans(
                 .style = span.style,
                 .resolved = span.resolved,
                 .animation = span.animation,
+                .icon = span.icon,
             });
         }
     }
@@ -782,4 +783,24 @@ test "template variable jobs hides when zero and formats the running count" {
     try expectTemplateRows(&.{&.{""}}, row, status);
     status.jobs = 3;
     try expectTemplateRows(&.{&.{"3 bg"}}, row, status);
+}
+
+test "conditional groups preserve span icons such as usage.context.ring" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var empty_ctx = sample;
+    empty_ctx.context = null;
+    var empty_spans: std.ArrayList(Span) = .empty;
+    try expandText(arena, "( $usage.context.ring)", .{}, empty_ctx, &empty_spans);
+    try testing.expectEqual(@as(usize, 0), empty_spans.items.len);
+
+    var spans: std.ArrayList(Span) = .empty;
+    try expandText(arena, "( $usage.context.ring)", .{}, sample, &spans);
+    try testing.expectEqual(@as(usize, 2), spans.items.len);
+    try testing.expectEqualStrings(" ", spans.items[0].text);
+    try testing.expectEqual(@as(?[]const u8, null), spans.items[0].icon);
+    try testing.expectEqualStrings("", spans.items[1].text);
+    try testing.expectEqualStrings("ring-1", spans.items[1].icon orelse "");
 }
