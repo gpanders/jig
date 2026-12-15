@@ -1105,19 +1105,10 @@ const Item = struct {
                     .warning => self.theme.notice_warning,
                     .info => self.theme.notice_info,
                 };
-                const notice_mark: gutters.Mark = .{
-                    .glyph = " ",
-                    .style = style,
-                    .icon = switch (notice.kind) {
-                        .err => "error",
-                        .warning => "warning",
-                        .info => null,
-                    },
-                };
                 if (notice.content.markdown()) |md| {
-                    return try gutters.gutterStyled(
+                    return try gutters.gutter(
                         arena,
-                        notice_mark,
+                        null,
                         try view_markdown.widgetWithVisuals(
                             arena,
                             md,
@@ -1128,8 +1119,6 @@ const Item = struct {
                             self.sources,
                             .{ .icons = self.icons, .palette = self.palette },
                         ),
-                        self.icons,
-                        self.palette,
                     );
                 }
                 const segments = if (notice.content.segments()) |block|
@@ -1141,12 +1130,10 @@ const Item = struct {
                         style,
                         view_theme.merge(style, self.theme.link),
                     );
-                return try gutters.gutterStyled(
+                return try gutters.gutter(
                     arena,
-                    notice_mark,
+                    null,
                     try view_text.text(arena, segments, style, true),
-                    self.icons,
-                    self.palette,
                 );
             },
             .tool => |tool| {
