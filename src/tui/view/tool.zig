@@ -1077,9 +1077,31 @@ const Header = struct {
         var summary_width: usize = 0;
         for (summary) |segment| summary_width += ctx.stringWidth(segment.text);
 
+        const has_expander = expandable(tool) or self.children > 0;
+        const chevron_icon: ?tui_icons.Placement = if (has_expander)
+            if (self.icons) |cache|
+                try cache.resolveCols(
+                    if (tool.open) "chevron-down" else "chevron-right",
+                    1,
+                    tui_icons.styleForeground(theme.decoration, self.palette),
+                    self.palette,
+                    ctx.cell_size,
+                )
+            else
+                null
+        else
+            null;
         const expander = expander: {
-            const segment: vaxis.Segment = if (expandable(tool) or self.children > 0)
-                .{ .text = if (tool.open) " ▾" else " ▸", .style = theme.decoration }
+            const segment: vaxis.Segment = if (has_expander)
+                .{
+                    .text = if (chevron_icon != null)
+                        "  "
+                    else if (tool.open)
+                        " \u{25be}"
+                    else
+                        " \u{25b8}",
+                    .style = theme.decoration,
+                }
             else
                 .{
                     .text = "",
@@ -1128,6 +1150,8 @@ const Header = struct {
             call_width += 1;
         }
 
+        var chevron_col: usize = 0;
+        for (segments.items) |segment| chevron_col += ctx.stringWidth(segment.text);
         try segments.append(arena, expander);
         try segments.append(arena, icon);
         var icon_col: usize = 0;
@@ -1148,6 +1172,14 @@ const Header = struct {
         if (tool_icon) |placed| {
             if (row.buffer.len >= placed.cols) {
                 row.buffer[0].image = .{
+                    .img_id = placed.id,
+                    .options = .{ .size = .{ .rows = placed.rows, .cols = placed.cols } },
+                };
+            }
+        }
+        if (chevron_icon) |placed| {
+            if (chevron_col + 1 < row.buffer.len) {
+                row.buffer[chevron_col + 1].image = .{
                     .img_id = placed.id,
                     .options = .{ .size = .{ .rows = placed.rows, .cols = placed.cols } },
                 };

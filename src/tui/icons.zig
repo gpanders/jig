@@ -609,6 +609,27 @@ const builtins = std.StaticStringMap([]const u8).initComptime(.{
     },
     .{ "error", svg24("<circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M15 9l-6 6M9 9l6 6\"/>") },
     .{ "arrow-down", "M12 5v14M19 12l-7 7-7-7" },
+    .{ "chevron-right", "M9 6L15 12L9 18" },
+    .{ "chevron-down", "M6 9L12 15L18 9" },
+    .{
+        "bullet-solid",
+        "<svg viewBox=\"0 0 24 24\" fill=\"currentColor\">" ++
+            "<circle cx=\"12\" cy=\"12\" r=\"4.5\"/></svg>",
+    },
+    .{ "bullet-hollow", svg24("<circle cx=\"12\" cy=\"12\" r=\"4.5\"/>") },
+    .{
+        "bullet-square",
+        "<svg viewBox=\"0 0 24 24\" fill=\"currentColor\">" ++
+            "<rect x=\"8\" y=\"8\" width=\"8\" height=\"8\" rx=\"1.5\"/></svg>",
+    },
+    .{ "checkbox-empty", svg24("<rect x=\"4\" y=\"4\" width=\"16\" height=\"16\" rx=\"3\"/>") },
+    .{
+        "checkbox-checked",
+        svg24(
+            "<rect x=\"4\" y=\"4\" width=\"16\" height=\"16\" rx=\"3\"/>" ++
+                "<path d=\"M8 12.5L11 15.5L16.5 9\"/>",
+        ),
+    },
     .{
         "pill-left",
         "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++

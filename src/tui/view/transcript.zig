@@ -830,10 +830,25 @@ const Item = struct {
                 col += ctx.stringWidth(badge);
             }
         }
-        try segments.append(arena, .{
-            .text = if (group.open) " \u{25be}" else " \u{25b8}",
-            .style = self.theme.decoration,
-        });
+        const chevron_icon: ?tui_icons.Placement = if (self.icons) |cache|
+            try cache.resolveCols(
+                if (group.open) "chevron-down" else "chevron-right",
+                1,
+                tui_icons.styleForeground(self.theme.decoration, self.palette),
+                self.palette,
+                ctx.cell_size,
+            )
+        else
+            null;
+        if (chevron_icon) |placed| {
+            try icon_spans.append(arena, .{ .col = col + 1, .placed = placed });
+            try segments.append(arena, .{ .text = "  ", .style = self.theme.decoration });
+        } else {
+            try segments.append(arena, .{
+                .text = if (group.open) " \u{25be}" else " \u{25b8}",
+                .style = self.theme.decoration,
+            });
+        }
         const content_widget = if (icon_spans.items.len > 0) blk: {
             const icon_row = try arena.create(IconRow);
             icon_row.* = .{ .segments = segments.items, .icons = icon_spans.items };
@@ -3318,5 +3333,5 @@ test "coalesced tool group row renders tool icons when icons are enabled" {
             if (cell.image != null) image_cols += 1;
         }
     }
-    try testing.expectEqual(@as(usize, 2), image_cols);
+    try testing.expectEqual(@as(usize, 3), image_cols);
 }

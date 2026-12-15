@@ -343,6 +343,7 @@ fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxf
         },
         .list => |list| {
             const bullets = [_][]const u8{ "\u{2022} ", "\u{25e6} ", "\u{25aa} " };
+            const bullet_icons = [_][]const u8{ "bullet-solid", "bullet-hollow", "bullet-square" };
             const last = list.start + @as(u32, @intCast(list.items.len)) -| 1;
             const number_width = std.fmt.count("{d}", .{last});
             var inner = ctx;
@@ -350,6 +351,37 @@ fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxf
             var items: std.ArrayList(vxfw.Widget) = .empty;
             for (list.items, 0..) |item, index| {
                 if (!list.tight and index > 0) try items.append(arena, blank());
+                if (!list.ordered and ctx.icons != null) {
+                    if (taskCheckbox(arena, item)) |task| {
+                        const content = if (task.blocks.len == 0)
+                            blank()
+                        else
+                            try column(arena, task.blocks, inner, !list.tight);
+                        const box = try arena.create(IconPrefix);
+                        box.* = .{
+                            .fallback = if (task.checked) "\u{2611} " else "\u{2610} ",
+                            .icon_name = if (task.checked) "checkbox-checked" else "checkbox-empty",
+                            .style = if (task.checked) theme.role(.added) else theme.decoration,
+                            .child = content,
+                            .icons = ctx.icons,
+                            .palette = ctx.palette,
+                        };
+                        try items.append(arena, box.widget());
+                        continue;
+                    }
+                    const content = if (item.len == 0) blank() else try column(arena, item, inner, !list.tight);
+                    const box = try arena.create(IconPrefix);
+                    box.* = .{
+                        .fallback = bullets[ctx.depth % bullets.len],
+                        .icon_name = bullet_icons[ctx.depth % bullet_icons.len],
+                        .style = theme.decoration,
+                        .child = content,
+                        .icons = ctx.icons,
+                        .palette = ctx.palette,
+                    };
+                    try items.append(arena, box.widget());
+                    continue;
+                }
                 const marker = if (list.ordered)
                     try arena.print("{d: >[1]}. ", .{ list.start + index, number_width })
                 else
@@ -428,6 +460,69 @@ fn appendInlines(
 }
 
 /// A line across the width.
+const TaskItem = struct {
+    checked: bool,
+    blocks: []const Block,
+};
+
+fn taskCheckbox(arena: Allocator, item: []const Block) ?TaskItem {
+    if (item.len == 0 or item[0] != .paragraph) return null;
+    const inlines = item[0].paragraph;
+    if (inlines.len == 0 or inlines[0] != .text) return null;
+    const head = inlines[0].text.text;
+    const checked = if (std.mem.startsWith(u8, head, "[ ] "))
+        false
+    else if (std.mem.startsWith(u8, head, "[x] ") or std.mem.startsWith(u8, head, "[X] "))
+        true
+    else
+        return null;
+    const next_inlines = arena.dupe(Inline, inlines) catch return null;
+    next_inlines[0] = .{ .text = .{ .text = head[4..], .pieces = inlines[0].text.pieces } };
+    const next_blocks = arena.dupe(Block, item) catch return null;
+    next_blocks[0] = .{ .paragraph = next_inlines };
+    return .{ .checked = checked, .blocks = next_blocks };
+}
+
+const IconPrefix = struct {
+    fallback: []const u8,
+    icon_name: []const u8,
+    style: vaxis.Style,
+    child: vxfw.Widget,
+    icons: ?*tui_icons.Icons = null,
+    palette: *const ui_spinner.Palette = &.{},
+
+    fn widget(self: *const IconPrefix) vxfw.Widget {
+        return .{ .userdata = @constCast(self), .drawFn = draw };
+    }
+
+    fn draw(ptr: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
+        const self: *const IconPrefix = @ptrCast(@alignCast(ptr));
+        const width = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
+        if (width > 2) if (self.icons) |cache| {
+            const color = tui_icons.styleForeground(self.style, self.palette);
+            if (try cache.resolveCols(self.icon_name, 1, color, self.palette, ctx.cell_size)) |placed| {
+                const padding = try ctx.arena.create(vxfw.Padding);
+                padding.* = .{ .child = self.child, .padding = .{ .left = 2 } };
+                const padded = try padding.widget().draw(ctx);
+                if (padded.size.height == 0) return vxfw.Surface.empty(self.widget());
+                const icon_surf = try tui_icons.iconSurface(ctx.arena, self.widget(), placed, self.style);
+                return .{
+                    .size = padded.size,
+                    .widget = self.widget(),
+                    .buffer = &.{},
+                    .children = try ctx.arena.dupe(vxfw.SubSurface, &.{
+                        .{ .origin = .{ .row = 0, .col = 0 }, .surface = padded },
+                        .{ .origin = .{ .row = 0, .col = 0 }, .surface = icon_surf },
+                    }),
+                };
+            }
+        };
+        const pref = try ctx.arena.create(view_text.Prefixed);
+        pref.* = .{ .prefix = self.fallback, .repeat = false, .style = self.style, .child = self.child };
+        return pref.widget().draw(ctx);
+    }
+};
+
 const QuoteBar = struct {
     style: vaxis.Style,
     child: vxfw.Widget,
@@ -1216,6 +1311,42 @@ test "lists hang wrapped lines under text and nest" {
     const ordered = try drawText(arena, "9. nine\n10. ten", 20);
     try testing.expectEqualStrings(" 9. nine", try rowText(arena, ordered, 0));
     try testing.expectEqualStrings("10. ten", try rowText(arena, ordered, 1));
+}
+
+test "markdown list bullets and task checkboxes render as vector icons when icons are enabled" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+    var icons: tui_icons.Icons = .init(testing.allocator);
+    defer icons.deinit();
+    var palette: ui_spinner.Palette = .{};
+
+    const doc = "- plain\n  - nested\n- [ ] todo\n- [x] done";
+    const built = try widgetWithVisuals(
+        arena,
+        doc,
+        &themes.default,
+        null,
+        .{},
+        .join,
+        false,
+        .{ .icons = &icons, .palette = &palette },
+    );
+    const surface = try built.draw(.{
+        .arena = arena,
+        .min = .{},
+        .max = .{ .width = 30, .height = null },
+        .cell_size = .{ .width = 10, .height = 20 },
+    });
+    const b0 = cellAt(surface, 0, 0).?.image orelse return error.TestUnexpectedResult;
+    const b1 = cellAt(surface, 2, 1).?.image orelse return error.TestUnexpectedResult;
+    const c0 = cellAt(surface, 0, 2).?.image orelse return error.TestUnexpectedResult;
+    const c1 = cellAt(surface, 0, 3).?.image orelse return error.TestUnexpectedResult;
+    try testing.expect(b0.img_id != b1.img_id);
+    try testing.expect(c0.img_id != c1.img_id);
+    try testing.expectStringStartsWith(try rowText(arena, surface, 2), "  todo");
+    try testing.expectStringStartsWith(try rowText(arena, surface, 3), "  done");
 }
 
 test "code blocks preserve lines with language while quotes get a gutter" {
