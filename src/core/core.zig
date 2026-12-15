@@ -11236,7 +11236,7 @@ test "a restart whose answer the UI refused is cancelled when the UI's connectio
     }
 }
 
-test "restart and stop are busy while a restart waits for its UI" {
+test "restart, stop, and attach are busy while a restart waits for its UI" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -11246,6 +11246,8 @@ test "restart and stop are busy while a restart waits for its UI" {
         options.restart = restart.hook();
         var held: EventLog = .{ .io = io, .skip = helpers.isState };
         defer held.deinit();
+        var late: EventLog = .{ .io = io, .skip = helpers.isState };
+        defer late.deinit();
         var valve: Valve = .{ .io = io, .log = &held };
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{}, options);
@@ -11257,6 +11259,9 @@ test "restart and stop are busy while a restart waits for its UI" {
         try harness.sendFrom(valve.sink(), .{ .restart = .{} });
         try testing.expectEqual(.busy, try harness.roundTrip(.{ .restart = .{} }));
         try testing.expectEqual(.busy, try harness.roundTrip(.stop));
+        try harness.sendFrom(late.deliveries(), .{ .attach = .{ .version = protocol.version } });
+        try late.waitFor(.response, 1);
+        try testing.expectEqual(.busy, late.events.items[0].response.outcome.err.code);
         valve.open.set(io);
 
         try restart.called.waitTimeout(io, within);

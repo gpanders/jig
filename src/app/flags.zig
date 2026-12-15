@@ -264,7 +264,21 @@ pub const Attach = struct {
         session: []const u8,
     };
 
-    const listen_timeout_ms = 5000;
+    pub const listen_timeout_ms = 10_000;
+
+    pub fn connectUnixUntil(io: std.Io, path: []const u8, deadline: std.Io.Timestamp) !std.Io.net.Stream {
+        const address = try runtime.unixAddress(path);
+        while (true) {
+            return address.connect(io) catch |err| switch (err) {
+                error.FileNotFound, error.ConnectionRefused => {
+                    if (std.Io.Clock.awake.now(io).compare(.gt, deadline)) return err;
+                    try std.Io.sleep(io, .fromMilliseconds(20), .awake);
+                    continue;
+                },
+                else => return err,
+            };
+        }
+    }
 
     pub fn connect(self: Attach, io: std.Io) !std.Io.net.Stream {
         switch (self.address) {
@@ -275,18 +289,8 @@ pub const Attach = struct {
                 return streamOf(fd);
             },
             .unix => |path| {
-                const address = try runtime.unixAddress(path);
                 const deadline = std.Io.Clock.awake.now(io).addDuration(.fromMilliseconds(listen_timeout_ms));
-                while (true) {
-                    return address.connect(io) catch |err| switch (err) {
-                        error.FileNotFound, error.ConnectionRefused => {
-                            if (std.Io.Clock.awake.now(io).compare(.gt, deadline)) return err;
-                            try std.Io.sleep(io, .fromMilliseconds(20), .awake);
-                            continue;
-                        },
-                        else => return err,
-                    };
-                }
+                return connectUnixUntil(io, path, deadline);
             },
             .session => return error.UnknownAddress,
         }

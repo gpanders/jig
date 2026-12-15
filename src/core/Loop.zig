@@ -4327,6 +4327,8 @@ fn attach(self: *Loop, reply: Reply, request: @FieldType(Request.Method, "attach
     const id = reply.id;
     const refused: ?protocol.Response.Error.Code = if (request.version != protocol.version)
         .incompatible
+    else if (self.isRestarting())
+        .busy
     else if (self.clients.isAttached(reply.to))
         .already_attached
     else

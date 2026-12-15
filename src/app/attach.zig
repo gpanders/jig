@@ -320,6 +320,12 @@ fn connectUnixSocket(io: std.Io, path: []const u8) ?std.Io.net.Stream {
     return attach.connect(io) catch null;
 }
 
+fn retryUnixSocket(io: std.Io, path: []const u8, deadline: std.Io.Timestamp) ?std.Io.net.Stream {
+    if (std.Io.Clock.awake.now(io).compare(.gt, deadline)) return null;
+    std.Io.sleep(io, .fromMilliseconds(20), .awake) catch return null;
+    return flags.Attach.connectUnixUntil(io, path, deadline) catch null;
+}
+
 pub const AttachSession = struct {
     id: []const u8,
     cwd: []const u8,
@@ -400,6 +406,7 @@ pub fn runUi(
 
     var fallback: ?*SessionSlot = null;
     var rapid = false;
+    var unix_retry_deadline: ?std.Io.Timestamp = null;
     while (true) {
         const started = std.Io.Timestamp.now(io, .awake);
         const outcome = ui.run(active.child.sink()) catch |err| switch (err) {
@@ -426,6 +433,7 @@ pub fn runUi(
         };
         active.updateIdentity(ui.session);
         const output = ui.end_reason orelse "";
+        if (outcome != .core_failed) unix_retry_deadline = null;
         switch (outcome) {
             .quit => return .{
                 .session_id = try sessionId(arena, io, init.environ_map, ui.session, saved),
@@ -573,7 +581,22 @@ pub fn runUi(
             },
             .core_failed => {
                 if (output.len > 0) logging.writeFileOnly(.err, .tui, "core failed: {s}", .{output});
+                const retry_path: ?[]const u8 = if (fallback == null and output.len == 0)
+                    if (active.socket) |path| try arena.dupe(u8, path) else null
+                else
+                    null;
                 pool.remove(active, false);
+                if (retry_path) |path| {
+                    const deadline = unix_retry_deadline orelse std.Io.Clock.awake.now(io).addDuration(
+                        .fromMilliseconds(flags.Attach.listen_timeout_ms),
+                    );
+                    unix_retry_deadline = deadline;
+                    if (retryUnixSocket(io, path, deadline)) |conn| {
+                        active = try pool.openSlot(own_log, .{ .adopt = .{ .connection = conn, .socket = path } });
+                        continue;
+                    }
+                    unix_retry_deadline = null;
+                }
                 if (fallback) |prev| if (!prev.isEnded()) {
                     fallback = null;
                     prev.setActive(true);
@@ -1041,6 +1064,35 @@ test "SessionPool keeps background core alive across adopt and reaps its PID" {
     try testing.expectEqual(bg_slot, pool.findAlive("20261202T190000-abcdef01").?);
     pool.remove(bg_slot, false);
     try testing.expectError(error.ProcessNotFound, std.posix.kill(bg_pid, @fromBackingInt(0)));
+}
+
+test "retryUnixSocket reconnects when a restarting socket binds before the deadline" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        const path = "restarting.sock";
+        const Binder = struct {
+            fn run(binder_io: std.Io, socket_path: []const u8) !void {
+                try std.Io.sleep(binder_io, .fromMilliseconds(200), .awake);
+                const address = try runtime.unixAddress(socket_path);
+                var server = try address.listen(binder_io, .{});
+                defer server.deinit(binder_io);
+                var peer = try server.accept(binder_io);
+                peer.close(binder_io);
+            }
+        };
+        var binder = try io.concurrent(Binder.run, .{ io, path });
+        defer binder.cancel(io) catch {};
+
+        const deadline = std.Io.Clock.awake.now(io).addDuration(.fromMilliseconds(1000));
+        const connected = retryUnixSocket(io, path, deadline) orelse return error.TestUnexpectedResult;
+        connected.close(io);
+        try binder.await(io);
+
+        const short_deadline = std.Io.Clock.awake.now(io).addDuration(.fromMilliseconds(50));
+        try testing.expectEqual(@as(?std.Io.net.Stream, null), retryUnixSocket(io, "never.sock", short_deadline));
+    }
 }
 
 const testing = std.testing;
