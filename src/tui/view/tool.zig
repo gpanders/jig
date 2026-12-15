@@ -629,13 +629,29 @@ const Region = struct {
             .origin = .{ .row = row, .col = 1 },
             .surface = selections.clip(.{ .width = width - 2, .height = visible }, clipped),
         });
-        const bar = try vxfw.Surface.init(ctx.arena, decoration, .{ .width = 1, .height = visible });
+        var bar = try vxfw.Surface.init(ctx.arena, decoration, .{ .width = 1, .height = visible });
         if (visible > 0 and self.max > 0) {
             const thumb = thumbOf(visible, height, scroll);
-            @memset(bar.buffer[thumb.top..][0..thumb.len], .{
-                .char = .{ .grapheme = "\u{2590}", .width = 1 },
-                .style = self.theme.scrollbar,
-            });
+            const painted = if (self.icons) |cache|
+                try tui_icons.paintScrollbar(
+                    cache,
+                    self.palette,
+                    ctx.cell_size,
+                    &bar,
+                    0,
+                    thumb.top,
+                    thumb.len,
+                    self.theme.scrollbar,
+                    false,
+                )
+            else
+                false;
+            if (!painted) {
+                @memset(bar.buffer[thumb.top..][0..thumb.len], .{
+                    .char = .{ .grapheme = "\u{2590}", .width = 1 },
+                    .style = self.theme.scrollbar,
+                });
+            }
         }
         children.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = width - 2 }, .surface = bar });
         children.appendAssumeCapacity(.{

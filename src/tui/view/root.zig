@@ -667,10 +667,30 @@ pub const View = struct {
         self.viewport = list_rows;
 
         // The scroll view always leaves the last column to the scrollbar, so text does not move when it shows.
-        const bars = try self.bars.draw(ctx.withConstraints(
+        var bars = try self.bars.draw(ctx.withConstraints(
             .{ .width = size.width, .height = list_rows },
             .{ .width = size.width, .height = list_rows },
         ));
+        if (bars.children.len > 1) if (self.builder.icons) |cache| {
+            const top = self.bars.vertical_thumb_top_row;
+            const bottom = self.bars.vertical_thumb_bottom_row;
+            const wide = self.bars.is_dragging_vertical_thumb or self.bars.is_hovering_vertical_thumb;
+            const sb_style = if (self.bars.is_dragging_vertical_thumb)
+                self.theme.scrollbar_drag
+            else
+                self.theme.scrollbar;
+            _ = try tui_icons.paintScrollbar(
+                cache,
+                self.builder.palette,
+                ctx.cell_size,
+                &bars.children[1].surface,
+                0,
+                top,
+                bottom -| top,
+                sb_style,
+                wide,
+            );
+        };
         const list = bars.children[0].surface;
         // New output does not move text that a selection or focus cursor holds.
         const at_bottom = self.atBottom(list, list_rows);
@@ -2280,6 +2300,31 @@ fn thumbRows(draw_state: *Draw) usize {
         )) rows += 1;
     }
     return rows;
+}
+
+test "vector scrollbar paints rounded thumb cells when icons are enabled" {
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 12, 20);
+    defer draw_state.deinit();
+    var icons: tui_icons.Icons = .init(testing.allocator);
+    defer icons.deinit();
+    draw_state.screen.icons = &icons;
+    for (0..6) |_| draw_state.assistant("line");
+    try draw_state.redraw();
+
+    var image_cells: usize = 0;
+    var first_id: ?u32 = null;
+    var last_id: ?u32 = null;
+    for (0..8) |r| {
+        const cell = draw_state.fixture.screen.readCell(19, @intCast(r)).?;
+        if (cell.image) |img| {
+            image_cells += 1;
+            if (first_id == null) first_id = img.img_id;
+            last_id = img.img_id;
+        }
+    }
+    try testing.expect(image_cells >= 2);
+    try testing.expect(first_id != last_id);
 }
 
 test "the thumb of the scrollbar keeps its height over items of different heights" {

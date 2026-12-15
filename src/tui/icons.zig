@@ -294,14 +294,70 @@ pub fn iconSurface(
 }
 
 /// Resolves the visible foreground color of `style` for icon tinting,
-/// swapping foreground and background when `style.reverse` is set.
+/// swapping foreground and background when `style.reverse` is set and dimming
+/// toward the terminal background when `style.dim` is set.
 pub fn styleForeground(style: vaxis.Style, palette: *const ui_spinner.Palette) vaxis.Color {
     if (style.reverse) {
         if (style.bg != .default) return style.bg;
         if (palette.bg) |bg| return .{ .rgb = bg };
         return .{ .rgb = .{ 30, 34, 42 } };
     }
+    if (style.dim) {
+        const fg = colorToRgb(style.fg, palette);
+        const bg = palette.bg orelse palette.ansi[0] orelse [3]u8{ 30, 34, 42 };
+        return .{ .rgb = .{
+            @intCast((@as(u16, fg[0]) + bg[0]) / 2),
+            @intCast((@as(u16, fg[1]) + bg[1]) / 2),
+            @intCast((@as(u16, fg[2]) + bg[2]) / 2),
+        } };
+    }
     return style.fg;
+}
+
+/// Paints a vertical rounded vector scrollbar thumb into column `col` of `surface`
+/// for rows `top..top + len`. Returns true when vector placements were written.
+pub fn paintScrollbar(
+    cache: *Icons,
+    palette: *const ui_spinner.Palette,
+    cell_size: vxfw.Size,
+    surface: *vxfw.Surface,
+    col: u16,
+    top: usize,
+    len: usize,
+    style: vaxis.Style,
+    wide: bool,
+) Allocator.Error!bool {
+    if (len == 0 or col >= surface.size.width) return false;
+    const fg = styleForeground(style, palette);
+    const single_name: []const u8 = if (wide) "scroll-wide-single" else "scroll-single";
+    const top_name: []const u8 = if (wide) "scroll-wide-top" else "scroll-top";
+    const mid_name: []const u8 = if (wide) "scroll-wide-mid" else "scroll-mid";
+    const bot_name: []const u8 = if (wide) "scroll-wide-bottom" else "scroll-bottom";
+    if (len == 1) {
+        const placed = try cache.resolveBleed(single_name, 1, fg, palette, cell_size) orelse return false;
+        if (top < surface.size.height) {
+            surface.writeCell(col, @intCast(top), .{
+                .char = .{ .grapheme = " ", .width = 1 },
+                .style = style,
+                .image = .{ .img_id = placed.id, .options = .{ .size = .{ .rows = 1, .cols = 1 } } },
+            });
+        }
+        return true;
+    }
+    const p_top = try cache.resolveBleed(top_name, 1, fg, palette, cell_size) orelse return false;
+    const p_mid = try cache.resolveBleed(mid_name, 1, fg, palette, cell_size) orelse return false;
+    const p_bot = try cache.resolveBleed(bot_name, 1, fg, palette, cell_size) orelse return false;
+    for (0..len) |offset| {
+        const row = top + offset;
+        if (row >= surface.size.height) break;
+        const id = if (offset == 0) p_top.id else if (offset + 1 == len) p_bot.id else p_mid.id;
+        surface.writeCell(col, @intCast(row), .{
+            .char = .{ .grapheme = " ", .width = 1 },
+            .style = style,
+            .image = .{ .img_id = id, .options = .{ .size = .{ .rows = 1, .cols = 1 } } },
+        });
+    }
+    return true;
 }
 
 /// Resolves the visible background color of `style` for capsule endcaps,
@@ -436,6 +492,51 @@ const builtins = std.StaticStringMap([]const u8).initComptime(.{
         "pill-right",
         "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
             "<path d=\"M0 0A12 12 0 0 1 0 24Z\"/></svg>",
+    },
+    .{
+        "scroll-single",
+        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
+            "<rect x=\"4\" y=\"2\" width=\"4\" height=\"20\" rx=\"2\"/></svg>",
+    },
+    .{
+        "scroll-top",
+        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
+            "<path d=\"M4 24V4A2 2 0 0 1 8 4V24Z\"/></svg>",
+    },
+    .{
+        "scroll-mid",
+        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
+            "<rect x=\"4\" y=\"0\" width=\"4\" height=\"24\"/></svg>",
+    },
+    .{
+        "scroll-bottom",
+        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
+            "<path d=\"M4 0V20A2 2 0 0 0 8 20V0Z\"/></svg>",
+    },
+    .{
+        "scroll-wide-single",
+        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
+            "<rect x=\"2.5\" y=\"2\" width=\"7\" height=\"20\" rx=\"3.5\"/></svg>",
+    },
+    .{
+        "scroll-wide-top",
+        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
+            "<path d=\"M2.5 24V5.5A3.5 3.5 0 0 1 9.5 5.5V24Z\"/></svg>",
+    },
+    .{
+        "scroll-wide-mid",
+        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
+            "<rect x=\"2.5\" y=\"0\" width=\"7\" height=\"24\"/></svg>",
+    },
+    .{
+        "scroll-wide-bottom",
+        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
+            "<path d=\"M2.5 0V18.5A3.5 3.5 0 0 0 9.5 18.5V0Z\"/></svg>",
+    },
+    .{
+        "scroll-track",
+        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
+            "<rect x=\"5.4\" y=\"0\" width=\"1.2\" height=\"24\"/></svg>",
     },
     .{
         "quote-bar",

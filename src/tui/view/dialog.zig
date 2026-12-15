@@ -899,12 +899,50 @@ const Drawer = struct {
             else
                 (first * (list_h - thumb_h)) / max_scroll;
             const sb_col = inner - 1;
+            const cache = if (self.dialogs) |set| set.icons else null;
+            const palette: *const ui_spinner.Palette = if (self.dialogs) |set| set.palette else &.{};
+            const track: ?tui_icons.Placement = if (cache) |icons|
+                try icons.resolveBleed(
+                    "scroll-track",
+                    1,
+                    tui_icons.styleForeground(self.theme.border, palette),
+                    palette,
+                    self.ctx.cell_size,
+                )
+            else
+                null;
             for (0..list_h) |r| {
                 const in_thumb = r >= thumb_top and r < thumb_top + thumb_h;
-                list_surface.writeCell(sb_col, @intCast(r), .{
-                    .char = .{ .grapheme = if (in_thumb) "\u{2590}" else "\u{2502}", .width = 1 },
-                    .style = if (in_thumb) self.theme.scrollbar else self.theme.border,
-                });
+                if (in_thumb) {
+                    list_surface.writeCell(sb_col, @intCast(r), .{
+                        .char = .{ .grapheme = "\u{2590}", .width = 1 },
+                        .style = self.theme.scrollbar,
+                    });
+                } else if (track) |placed| {
+                    list_surface.writeCell(sb_col, @intCast(r), .{
+                        .char = .{ .grapheme = " ", .width = 1 },
+                        .style = self.theme.border,
+                        .image = .{ .img_id = placed.id, .options = .{ .size = .{ .rows = 1, .cols = 1 } } },
+                    });
+                } else {
+                    list_surface.writeCell(sb_col, @intCast(r), .{
+                        .char = .{ .grapheme = "\u{2502}", .width = 1 },
+                        .style = self.theme.border,
+                    });
+                }
+            }
+            if (cache) |icons| {
+                _ = try tui_icons.paintScrollbar(
+                    icons,
+                    palette,
+                    self.ctx.cell_size,
+                    &list_surface,
+                    sb_col,
+                    thumb_top,
+                    thumb_h,
+                    self.theme.scrollbar,
+                    false,
+                );
             }
         }
         list_surface.children = rows.items;
