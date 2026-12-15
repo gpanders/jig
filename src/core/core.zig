@@ -27206,6 +27206,7 @@ fn testIdleCompressRootAndChild(io: std.Io, unload: Core.Unload) !void {
     _ = try waitForStep(io, &harness.script, 1);
     harness.script.release();
     try harness.script.waitForCount(4);
+    harness.script.released.reset();
     try harness.waitIdle(child_id);
     try harness.waitIdle(sid);
 
