@@ -335,6 +335,13 @@ pub const Heights = struct {
         return sum;
     }
 
+    /// Records that `count` items were inserted before the first item. The
+    /// next `total` estimates them.
+    pub fn insertedBefore(self: *Heights, count: usize) std.mem.Allocator.Error!void {
+        const slots = try self.items.addManyAt(self.gpa, 0, count);
+        @memset(slots, .{ .width = 0, .open = false, .limit = 0, .bytes = 0, .rows = 0 });
+    }
+
     /// Row positions for the scroll bar, valid until the next `total`.
     pub fn positions(self: *const Heights) vxfw.ScrollView.Heights {
         return .{ .userdata = self, .rowsBeforeFn = rowsBefore };
@@ -2399,6 +2406,26 @@ test "the estimate of an open call counts at most its limit, unless it shows all
     try testing.expectEqual(@as(u32, 8), try heights.total(&owned, &.{}, 20, 4));
     owned.items.items[0].tool.full = true;
     try testing.expect(try heights.total(&owned, &.{}, 20, 4) >= 12);
+}
+
+test "heights keep the estimates of items when earlier items arrive" {
+    var owned: transcripts.Transcript = .init(testing.allocator);
+    defer owned.deinit();
+    try owned.items.append(
+        testing.allocator,
+        .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, "later")) } },
+    );
+    var heights: Heights = .init(testing.allocator);
+    defer heights.deinit();
+    _ = try heights.total(&owned, &.{}, 20, 4);
+    heights.items.items[0].rows = 99;
+    try owned.items.insert(
+        testing.allocator,
+        0,
+        .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, "earlier")) } },
+    );
+    try heights.insertedBefore(1);
+    try testing.expectEqual(@as(u32, 2 + 99), try heights.total(&owned, &.{}, 20, 4));
 }
 
 test "scrolling an open call lays out its row again and not its body" {

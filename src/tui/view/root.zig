@@ -1315,7 +1315,7 @@ pub const View = struct {
         if (count == 0) return;
         self.last = null;
         self.memo.clear();
-        self.heights.items.clearRetainingCapacity();
+        self.heights.insertedBefore(count) catch self.heights.items.clearRetainingCapacity();
         if (!self.follow) {
             self.bars.scroll_view.insertedBefore(std.math.cast(u32, count) orelse std.math.maxInt(u32));
         }
