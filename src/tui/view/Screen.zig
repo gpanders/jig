@@ -278,14 +278,48 @@ fn overlaid(self: *const Screen) bool {
 fn drawTabBar(self: *Screen, ctx: vxfw.DrawContext, width: u16) std.mem.Allocator.Error!vxfw.Surface {
     const arena = ctx.arena;
     const text = try arena.alloc(vaxis.Segment, self.tabs.len);
+    var dot_spans: std.ArrayList(keycaps.Span) = .empty;
+    var col: usize = 0;
     for (self.tabs, text, 1..) |tab, *segment, number| {
         var style = self.theme.footer;
         style.reverse = tab.current;
-        segment.* = .{ .text = try tab.text(arena, number), .style = style };
+        const tab_w = tab.width(number, self.width_method);
+        const dot_icon: ?ui_icons.Placement = if (tab.running)
+            if (self.icons) |cache|
+                try cache.resolveCols(
+                    "dot-filled",
+                    1,
+                    ui_icons.styleForeground(style, self.palette),
+                    self.palette,
+                    ctx.cell_size,
+                )
+            else
+                null
+        else
+            null;
+        if (dot_icon) |placed| {
+            segment.* = .{
+                .text = try arena.print(" {d} {s}   ", .{ number, tab.label }),
+                .style = style,
+            };
+            const dot_col = col + tab_w - 2;
+            if (dot_col < width) {
+                try dot_spans.append(arena, .{ .col = @intCast(dot_col), .placed = placed });
+            }
+        } else {
+            segment.* = .{ .text = try tab.text(arena, number), .style = style };
+        }
+        col += tab_w;
     }
     const rich = try arena.create(vxfw.RichText);
     rich.* = .{ .text = text, .softwrap = false, .overflow = .clip, .width_basis = .parent };
-    return rich.widget().draw(ctx.withConstraints(.{ .width = width, .height = 1 }, .{ .width = width, .height = 1 }));
+    var surf = try rich.widget().draw(
+        ctx.withConstraints(.{ .width = width, .height = 1 }, .{ .width = width, .height = 1 }),
+    );
+    if (dot_spans.items.len > 0) {
+        keycaps.applySpans(&surf, 0, 0, width, dot_spans.items);
+    }
+    return surf;
 }
 
 fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {

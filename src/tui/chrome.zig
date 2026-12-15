@@ -3,6 +3,7 @@
 const std = @import("std");
 
 const content = @import("../protocol/content.zig");
+const tui_icons = @import("icons.zig");
 const ui_spinner = @import("spinner.zig");
 const ui_status = @import("../protocol/status.zig");
 const tui_options = @import("options.zig");
@@ -222,6 +223,15 @@ fn evalSlice(
                             try spans.append(arena, span);
                         }
                     },
+                    .icon_text => |item| {
+                        truthy = true;
+                        try flushLiteral(arena, &literal, base_style, &spans);
+                        try spans.append(arena, .{
+                            .text = item.text,
+                            .style = base_style,
+                            .icon = item.icon,
+                        });
+                    },
                     .spinner => {
                         truthy = true;
                         try flushLiteral(arena, &literal, base_style, &spans);
@@ -312,6 +322,7 @@ fn isValidVarName(name: []const u8) bool {
 const VarValue = union(enum) {
     empty,
     text: []const u8,
+    icon_text: struct { icon: []const u8, text: []const u8 },
     spans: tui_options.Segment,
     spinner,
 };
@@ -428,7 +439,16 @@ fn resolveUsageVar(arena: Allocator, field: []const u8, status: Status) Allocato
         if (std.mem.eql(u8, sub, "window")) return formatTokens(arena, context.window);
         const percent = @as(f64, @floatFromInt(context.tokens)) * 100 / @as(f64, @floatFromInt(context.window));
         if (std.mem.eql(u8, sub, "percent")) {
-            return .{ .text = try arena.print("{d:.1}", .{percent}) };
+            return .{ .icon_text = .{
+                .icon = tui_icons.ringName(percent),
+                .text = try arena.print("{d:.1}", .{percent}),
+            } };
+        }
+        if (std.mem.eql(u8, sub, "ring")) {
+            return .{ .icon_text = .{
+                .icon = tui_icons.ringName(percent),
+                .text = "",
+            } };
         }
         if (std.mem.eql(u8, sub, "role")) {
             const role: content.Role = if (percent > 90) .err else if (percent > 70) .warning else .normal;

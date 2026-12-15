@@ -481,6 +481,34 @@ pub fn spinnerFrameName(interval_ms: u16, now_ms: i64) []const u8 {
     return spinner_frame_names[index];
 }
 
+/// Number of steps in the built-in radial progress ring (`ring-0`..`ring-12`).
+pub const ring_steps: usize = 12;
+
+const ring_names = [ring_steps + 1][]const u8{
+    "ring-0",
+    "ring-1",
+    "ring-2",
+    "ring-3",
+    "ring-4",
+    "ring-5",
+    "ring-6",
+    "ring-7",
+    "ring-8",
+    "ring-9",
+    "ring-10",
+    "ring-11",
+    "ring-12",
+};
+
+/// Returns the built-in radial progress ring icon name for `percent` in `0..100`.
+pub fn ringName(percent: f64) []const u8 {
+    if (percent <= 0 or std.math.isNan(percent)) return ring_names[0];
+    if (percent >= 100) return ring_names[ring_steps];
+    const scaled = @ceil(percent * @as(f64, @floatFromInt(ring_steps)) / 100.0);
+    const index: usize = @intFromFloat(std.math.clamp(scaled, 1.0, @as(f64, @floatFromInt(ring_steps))));
+    return ring_names[index];
+}
+
 /// Returns the built-in monochrome SVG source for `name`, or `null` when unknown.
 pub fn builtinSource(name: []const u8) ?[]const u8 {
     return builtins.get(name);
@@ -490,6 +518,12 @@ fn svg24(comptime body: []const u8) []const u8 {
     return "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" " ++
         "stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">" ++
         body ++ "</svg>";
+}
+
+fn ringSvg(comptime arc: []const u8) []const u8 {
+    return "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-linecap=\"round\">" ++
+        "<circle cx=\"12\" cy=\"12\" r=\"8.5\" stroke-width=\"1.0\"/>" ++
+        "<path d=\"" ++ arc ++ "\" stroke-width=\"3.4\"/></svg>";
 }
 
 fn spinnerSvg(comptime d: []const u8) []const u8 {
@@ -609,6 +643,33 @@ const builtins = std.StaticStringMap([]const u8).initComptime(.{
     },
     .{ "error", svg24("<circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M15 9l-6 6M9 9l6 6\"/>") },
     .{ "arrow-down", "M12 5v14M19 12l-7 7-7-7" },
+    .{
+        "dot-filled",
+        "<svg viewBox=\"0 0 24 24\" fill=\"currentColor\">" ++
+            "<circle cx=\"12\" cy=\"12\" r=\"5.5\"/></svg>",
+    },
+    .{ "dot-hollow", svg24("<circle cx=\"12\" cy=\"12\" r=\"5.5\"/>") },
+    .{
+        "ring-0",
+        "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.2\">" ++
+            "<circle cx=\"12\" cy=\"12\" r=\"8.5\"/></svg>",
+    },
+    .{ "ring-1", ringSvg("M12 3.5A8.5 8.5 0 0 1 16.25 4.64") },
+    .{ "ring-2", ringSvg("M12 3.5A8.5 8.5 0 0 1 19.36 7.75") },
+    .{ "ring-3", ringSvg("M12 3.5A8.5 8.5 0 0 1 20.5 12") },
+    .{ "ring-4", ringSvg("M12 3.5A8.5 8.5 0 0 1 19.36 16.25") },
+    .{ "ring-5", ringSvg("M12 3.5A8.5 8.5 0 0 1 16.25 19.36") },
+    .{ "ring-6", ringSvg("M12 3.5A8.5 8.5 0 0 1 12 20.5") },
+    .{ "ring-7", ringSvg("M12 3.5A8.5 8.5 0 1 1 7.75 19.36") },
+    .{ "ring-8", ringSvg("M12 3.5A8.5 8.5 0 1 1 4.64 16.25") },
+    .{ "ring-9", ringSvg("M12 3.5A8.5 8.5 0 1 1 3.5 12") },
+    .{ "ring-10", ringSvg("M12 3.5A8.5 8.5 0 1 1 4.64 7.75") },
+    .{ "ring-11", ringSvg("M12 3.5A8.5 8.5 0 1 1 7.75 4.64") },
+    .{
+        "ring-12",
+        "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"3.4\">" ++
+            "<circle cx=\"12\" cy=\"12\" r=\"8.5\"/></svg>",
+    },
     .{ "chevron-right", "M9 6L15 12L9 18" },
     .{ "chevron-down", "M6 9L12 15L18 9" },
     .{

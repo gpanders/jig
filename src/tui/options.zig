@@ -1131,6 +1131,12 @@ pub const AnimMark = struct {
             .pulse => |ms| .{
                 .glyph = self.text,
                 .style = ui_spinner.pulseStyle(self.style, ms, now_ms, palette),
+                .icon = if (std.mem.eql(u8, self.text, "\u{25cf}"))
+                    "dot-filled"
+                else if (std.mem.eql(u8, self.text, "\u{25cb}"))
+                    "dot-hollow"
+                else
+                    null,
             },
         };
     }

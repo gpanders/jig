@@ -203,19 +203,38 @@ fn pieceOf(
         if (span.icon) |icon_name| {
             if (frame.icons) |cache| {
                 const fg = tui_icons.styleForeground(rendered_style, frame.palette);
-                if (try cache.resolve(icon_name, fg, frame.palette, ctx.cell_size)) |placed| {
+                const compact = std.mem.startsWith(u8, icon_name, "ring-");
+                const cols: u16 = if (compact) 1 else tui_icons.icon_cols;
+                if (try cache.resolveCols(icon_name, cols, fg, frame.palette, ctx.cell_size)) |placed| {
                     try key_spans.append(ctx.arena, .{
                         .col = @intCast(@min(width, std.math.maxInt(u16))),
                         .placed = placed,
                     });
-                    text.appendAssumeCapacity(.{ .text = "   ", .style = rendered_style });
-                    width += 3;
+                    const pad_str = if (compact) "  " else "   ";
+                    text.appendAssumeCapacity(.{ .text = pad_str, .style = rendered_style });
+                    width += pad_str.len;
                 }
             }
         }
         const whole = span.text;
         const line = whole[0 .. std.mem.findScalar(u8, whole, '\n') orelse whole.len];
         if (line.len > 0) {
+            if (span.icon == null and (std.mem.eql(u8, line, "\u{25cf}") or std.mem.eql(u8, line, "\u{25cb}"))) {
+                if (frame.icons) |cache| {
+                    const dot_name: []const u8 = if (std.mem.eql(u8, line, "\u{25cf}")) "dot-filled" else "dot-hollow";
+                    const fg = tui_icons.styleForeground(rendered_style, frame.palette);
+                    if (try cache.resolveCols(dot_name, 1, fg, frame.palette, ctx.cell_size)) |placed| {
+                        try key_spans.append(ctx.arena, .{
+                            .col = @intCast(@min(width, std.math.maxInt(u16))),
+                            .placed = placed,
+                        });
+                        text.appendAssumeCapacity(.{ .text = " ", .style = rendered_style });
+                        width += 1;
+                        if (line.len < whole.len) break;
+                        continue;
+                    }
+                }
+            }
             if (span.style.role == .hint and span.animation == .none) {
                 if (try keycaps.renderHintLine(
                     ctx.arena,
@@ -248,6 +267,35 @@ fn pieceOf(
 }
 
 const testing = std.testing;
+
+test "status dot spans and radial context ring icons render via vector cache" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+    var icons: tui_icons.Icons = .init(testing.allocator);
+    defer icons.deinit();
+    const owner: vxfw.Widget = .{ .userdata = undefined, .drawFn = undefined };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena,
+        .min = .{},
+        .max = .{ .width = 30, .height = 1 },
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+    const seg: Segment = &.{
+        .{ .text = "\u{25cf}" },
+        .{ .text = " " },
+        .{ .text = "50.0%", .icon = tui_icons.ringName(50.0) },
+    };
+    const surface = try row(ctx, owner, &themes.default, 30, &.{seg}, .{ .icons = &icons });
+    const buf = surface.children[0].surface.buffer;
+    const dot = buf[0].image orelse return error.TestUnexpectedResult;
+    const ring = buf[2].image orelse return error.TestUnexpectedResult;
+    try testing.expect(dot.img_id != ring.img_id);
+    try testing.expectEqualStrings("ring-0", tui_icons.ringName(0));
+    try testing.expectEqualStrings("ring-6", tui_icons.ringName(50));
+    try testing.expectEqualStrings("ring-12", tui_icons.ringName(100));
+}
 
 test "default spinner span renders rotating and native-animated vector frames when icons are enabled" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
