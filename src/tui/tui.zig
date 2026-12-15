@@ -1452,16 +1452,16 @@ pub const Tui = struct {
                         self.outcome = .restart;
                         return false;
                     },
-                    .prompt_started => |started| for (feed.queued.items, 0..) |queued, index| {
-                        if (queued.id != started.id) continue;
+                    .prompt_started => |started| for (feed.queued.items, 0..) |entry, index| {
+                        if (entry.prompt.id != started.id) continue;
                         _ = feed.queued.orderedRemove(index);
                         feed.transcript.release();
-                        try feed.transcript.addUser(.{
-                            .text = queued.text,
-                            .from = queued.from,
-                            .images = queued.images,
+                        try feed.transcript.addUserPictures(.{
+                            .text = entry.prompt.text,
+                            .from = entry.prompt.from,
+                            .images = entry.prompt.images,
                             .time = started.time,
-                        }, self.opened and self.vx.caps.kitty_graphics);
+                        }, entry.pictures);
                         self.toBottom(feed);
                         break;
                     },
@@ -1557,9 +1557,19 @@ pub const Tui = struct {
                             try self.loadEarlier(feed);
                         }
                     },
-                    .queued_prompt => |prompt| feed.queued.append(self.gpa, prompt) catch |err| {
-                        Feed.freeQueued(self.gpa, prompt);
-                        return err;
+                    .queued_prompt => |prompt| {
+                        const show_images = self.opened and self.vx.caps.kitty_graphics;
+                        const pictures = if (show_images)
+                            feed.transcript.decodePictures(prompt.images) catch |err| {
+                                owned.deinit(self.gpa, prompt);
+                                return err;
+                            }
+                        else
+                            &.{};
+                        feed.queued.append(self.gpa, .{ .prompt = prompt, .pictures = pictures }) catch |err| {
+                            Feed.freeQueued(self.gpa, .{ .prompt = prompt, .pictures = pictures });
+                            return err;
+                        };
                     },
                     .user_message => |prompt| {
                         feed.transcript.release();
@@ -2112,7 +2122,8 @@ pub const Tui = struct {
             waiting_images.deinit(self.gpa);
         }
         if (feed) |shown| {
-            for (shown.queued.items) |prompt| {
+            for (shown.queued.items) |entry| {
+                const prompt = entry.prompt;
                 if (prompt.from.len > 0) continue;
                 if (std.mem.trim(u8, prompt.text, &std.ascii.whitespace).len > 0) {
                     try waiting.print(self.gpa, "{s}{s}", .{ if (waiting.items.len == 0) "" else "\n\n", prompt.text });
@@ -2121,7 +2132,7 @@ pub const Tui = struct {
                     try waiting_images.append(self.gpa, try owned.dupe(self.gpa, img));
                 }
             }
-            for (shown.queued.items) |prompt| Feed.freeQueued(self.gpa, prompt);
+            for (shown.queued.items) |entry| Feed.freeQueued(self.gpa, entry);
             shown.queued.clearRetainingCapacity();
         }
         for (self.pending.items) |sent| if (sent.prompt) |prompt| {
@@ -7288,7 +7299,7 @@ test "prompt_started moves the queued prompt with its id into the transcript" {
     try harness.apply(.{ .prompt_started = .{ .id = 2, .time = 0 } });
 
     try testing.expectEqual(1, tui.pane.feed.queued.items.len);
-    try testing.expectEqualStrings("first", tui.pane.feed.queued.items[0].text);
+    try testing.expectEqualStrings("first", tui.pane.feed.queued.items[0].prompt.text);
     const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqualStrings("second", items[items.len - 1].user.prompt.text);
 }
@@ -7301,7 +7312,7 @@ test "the prompts in the transcript and the queue keep their images" {
 
     try harness.apply(.{ .user_message = .{ .text = try dupe("old"), .images = try dupeImages(), .time = 0 } });
     try harness.apply(.{ .queued_prompt = .{ .id = 1, .text = try dupe("new"), .images = try dupeImages() } });
-    try testing.expectEqual(1, tui.pane.feed.queued.items[0].images.len);
+    try testing.expectEqual(1, tui.pane.feed.queued.items[0].prompt.images.len);
     try harness.apply(.{ .prompt_started = .{ .id = 1, .time = 0 } });
     const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqual(@as(usize, 1), items[items.len - 1].user.image_count);
@@ -9541,7 +9552,7 @@ test "a prompt submitted during a run waits below the transcript and then runs" 
     try harness.expectSubmitted(&.{ "first", "second" });
     try testing.expect(tui.pane.editor.isEmpty());
     try testing.expectEqual(@as(usize, 1), tui.pane.feed.queued.items.len);
-    try testing.expectEqualStrings("second", tui.pane.feed.queued.items[0].text);
+    try testing.expectEqualStrings("second", tui.pane.feed.queued.items[0].prompt.text);
     try testing.expectEqualStrings("first", tui.pane.feed.transcript.items.items[0].user.prompt.text);
     try testing.expectEqual(@as(usize, 2), tui.pane.feed.transcript.items.items.len);
 
@@ -9550,11 +9561,13 @@ test "a prompt submitted during a run waits below the transcript and then runs" 
     defer screen.deinit();
     try tui.draw(screen.win);
     var line: u16 = 0;
-    while (line < 10 and !std.mem.startsWith(u8, try screen.row(line, arena_state.allocator()), "\u{21b3} second")) {
+    while (line < 10 and !std.mem.startsWith(u8, try screen.row(line, arena_state.allocator()), "\u{2503} second")) {
         line += 1;
     }
     try testing.expect(line < 10);
-    try testing.expectEqual(view_theme.default.queued.fg, screen.style(2, line).fg);
+    try testing.expectEqual(view_theme.default.queued.fg, screen.style(0, line).fg);
+    try testing.expect(screen.style(2, line).dim);
+    try testing.expect(screen.style(2, line).italic);
     var reply: u16 = 0;
     while (reply < 10 and !std.mem.startsWith(u8, try screen.row(reply, arena_state.allocator()), "  one")) {
         reply += 1;
@@ -10133,7 +10146,7 @@ test "a replay takes the place of the queue" {
     try harness.apply(.{ .queued_prompt = .{ .id = 8, .text = try dupe("next") } });
     try harness.apply(.{ .replay_ended = .{} });
     try testing.expectEqual(1, tui.pane.feed.queued.items.len);
-    try testing.expectEqualStrings("next", tui.pane.feed.queued.items[0].text);
+    try testing.expectEqualStrings("next", tui.pane.feed.queued.items[0].prompt.text);
 }
 
 test "a replay updates running tools' action hints only on replay_ended" {
@@ -10304,7 +10317,7 @@ test "prepend replay preserves queued prompts and live transcript items" {
     try harness.apply(.{ .replay_ended = .{ .cursor = 7 } });
 
     try testing.expectEqual(@as(usize, 1), tui.pane.feed.queued.items.len);
-    try testing.expectEqualStrings("waiting", tui.pane.feed.queued.items[0].text);
+    try testing.expectEqualStrings("waiting", tui.pane.feed.queued.items[0].prompt.text);
     try testing.expectEqual(@as(usize, 2), tui.pane.feed.transcript.items.items.len);
     try testing.expectEqualStrings("earlier", tui.pane.feed.transcript.items.items[0].user.prompt.text);
     try testing.expectEqualStrings("current", tui.pane.feed.transcript.items.items[1].user.prompt.text);
@@ -10454,7 +10467,7 @@ test "a replay brings back the prompts that wait and the run that goes on" {
     try harness.apply(.{ .replay_ended = .{} });
 
     try testing.expectEqual(1, tui.pane.feed.queued.items.len);
-    try testing.expectEqualStrings("next", tui.pane.feed.queued.items[0].text);
+    try testing.expectEqualStrings("next", tui.pane.feed.queued.items[0].prompt.text);
     try testing.expect(tui.feedRun(tui.pane.feed).started_ms != null);
     try testing.expectEqualStrings("draft", tui.pane.editor.slice());
     try harness.apply(.{ .prompt_started = .{ .id = 8, .time = 0 } });

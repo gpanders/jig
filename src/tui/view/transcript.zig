@@ -571,6 +571,11 @@ const HeaderHit = struct {
 
 /// One item, with the blank row that separates it from the item above. It holds
 /// its place in the transcript, not a copy, so a click can change the item.
+/// Renders a user prompt's Markdown text and expands `[image #N ...]` markers
+/// inline when decoded `pictures` are present.
+pub const PromptContent = Item.PromptContent;
+pub const promptContentWidget = Item.promptContentWidget;
+
 const Item = struct {
     transcript: *transcripts.Transcript,
     index: usize,
@@ -1282,39 +1287,73 @@ const Item = struct {
         arena: std.mem.Allocator,
         user: transcripts.User,
     ) std.mem.Allocator.Error!vxfw.Widget {
-        if (user.pictures.len == 0) {
-            const display_text = if (user.prompt.text.len == 0 and user.image_count > 0)
-                if (user.image_count == 1)
+        return Item.promptContentWidget(arena, .{
+            .text = user.prompt.text,
+            .image_count = user.image_count,
+            .pictures = user.pictures,
+            .theme = self.theme,
+            .languages = self.transcript.languages,
+            .base = self.theme.user,
+            .sources = self.sources,
+            .placeholders = self.placeholders,
+            .icons = self.icons,
+            .palette = self.palette,
+        });
+    }
+
+    pub const PromptContent = struct {
+        text: []const u8,
+        image_count: usize = 0,
+        pictures: @FieldType(transcripts.User, "pictures") = &.{},
+        theme: *const Theme,
+        languages: ?*syntax.Languages = null,
+        base: vaxis.Style = .{},
+        sources: bool = false,
+        placeholders: bool = false,
+        icons: ?*tui_icons.Icons = null,
+        palette: *const ui_spinner.Palette = &.{},
+    };
+
+    /// Renders a user prompt's Markdown text and expands `[image #N ...]` markers
+    /// inline when decoded `pictures` are present.
+    pub fn promptContentWidget(
+        arena: std.mem.Allocator,
+        opts: Item.PromptContent,
+    ) std.mem.Allocator.Error!vxfw.Widget {
+        if (opts.pictures.len == 0) {
+            const empty_with_images = opts.text.len == 0 and opts.image_count > 0;
+            const display_text = if (empty_with_images)
+                if (opts.image_count == 1)
                     "[image]"
                 else
-                    try arena.print("[{d} images]", .{user.image_count})
+                    try arena.print("[{d} images]", .{opts.image_count})
             else
-                user.prompt.text;
-            const style = if (user.prompt.text.len == 0 and user.image_count > 0)
-                self.theme.roles.get(.muted)
+                opts.text;
+            const style = if (empty_with_images)
+                view_theme.merge(opts.base, opts.theme.roles.get(.muted))
             else
-                self.theme.user;
+                opts.base;
             return markdownWidget(
                 arena,
                 display_text,
                 null,
-                self.theme,
-                self.transcript.languages,
+                opts.theme,
+                opts.languages,
                 style,
                 .keep,
-                self.sources,
-                .{ .icons = self.icons, .palette = self.palette },
+                opts.sources,
+                .{ .icons = opts.icons, .palette = opts.palette },
             );
         }
 
         var children: std.ArrayList(vxfw.Widget) = .empty;
-        const prompt_text = user.prompt.text;
+        const prompt_text = opts.text;
         var chunk_start: usize = 0;
         var scan_pos: usize = 0;
         var img_index: usize = 0;
-        while (img_index < user.pictures.len) {
+        while (img_index < opts.pictures.len) {
             const marker = findImageMarker(prompt_text, scan_pos) orelse break;
-            const picture = user.pictures[img_index];
+            const picture = opts.pictures[img_index];
             img_index += 1;
             scan_pos = marker.end;
             if (picture) |pic| {
@@ -1322,27 +1361,27 @@ const Item = struct {
                 const before = trimAroundMarker(raw_before, chunk_start > 0, true);
                 if (before.len > 0) {
                     if (chunk_start > 0 and hasLeadingBlankLine(raw_before)) {
-                        try children.append(arena, try textWidget(arena, " ", self.theme.user, false));
+                        try children.append(arena, try textWidget(arena, " ", opts.base, false));
                     }
                     try children.append(arena, try markdownWidget(
                         arena,
                         before,
                         null,
-                        self.theme,
-                        self.transcript.languages,
-                        self.theme.user,
+                        opts.theme,
+                        opts.languages,
+                        opts.base,
                         .keep,
-                        self.sources,
-                        .{ .icons = self.icons, .palette = self.palette },
+                        opts.sources,
+                        .{ .icons = opts.icons, .palette = opts.palette },
                     ));
                     if (hasTrailingBlankLine(raw_before)) {
-                        try children.append(arena, try textWidget(arena, " ", self.theme.user, false));
+                        try children.append(arena, try textWidget(arena, " ", opts.base, false));
                     }
                 } else if (children.items.len > 0 and hasBlankLine(raw_before)) {
-                    try children.append(arena, try textWidget(arena, " ", self.theme.user, false));
+                    try children.append(arena, try textWidget(arena, " ", opts.base, false));
                 }
                 const shown = try arena.create(view_picture.Picture);
-                shown.* = .{ .picture = pic, .placeholder = self.placeholders };
+                shown.* = .{ .picture = pic, .placeholder = opts.placeholders };
                 try children.append(arena, shown.widget());
                 chunk_start = marker.end;
             }
@@ -1351,24 +1390,24 @@ const Item = struct {
         const tail = trimAroundMarker(raw_tail, chunk_start > 0, false);
         if (tail.len > 0) {
             if (chunk_start > 0 and hasLeadingBlankLine(raw_tail)) {
-                try children.append(arena, try textWidget(arena, " ", self.theme.user, false));
+                try children.append(arena, try textWidget(arena, " ", opts.base, false));
             }
             try children.append(arena, try markdownWidget(
                 arena,
                 tail,
                 null,
-                self.theme,
-                self.transcript.languages,
-                self.theme.user,
+                opts.theme,
+                opts.languages,
+                opts.base,
                 .keep,
-                self.sources,
-                .{ .icons = self.icons, .palette = self.palette },
+                opts.sources,
+                .{ .icons = opts.icons, .palette = opts.palette },
             ));
         }
-        for (user.pictures[img_index..]) |maybe_pic| {
+        for (opts.pictures[img_index..]) |maybe_pic| {
             const pic = maybe_pic orelse continue;
             const shown = try arena.create(view_picture.Picture);
-            shown.* = .{ .picture = pic, .placeholder = self.placeholders };
+            shown.* = .{ .picture = pic, .placeholder = opts.placeholders };
             try children.append(arena, shown.widget());
         }
         if (children.items.len == 1) return children.items[0];

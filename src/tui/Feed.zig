@@ -20,7 +20,7 @@ transcript: transcripts.Transcript,
 /// The transcript's images that the terminal holds.
 uploads: images.Uploads = .{},
 /// Prompts that wait to run, in queue order.
-queued: std.ArrayList(protocol.QueuedPrompt) = .empty,
+queued: std.ArrayList(transcripts.Queued) = .empty,
 /// The activity that shows. A short activity never shows, and one that
 /// shows stays long enough to read.
 activity: ui_status.ActivityDisplay = .{},
@@ -63,6 +63,7 @@ pub fn destroy(self: *Feed, gpa: std.mem.Allocator) void {
     gpa.destroy(self);
 }
 
-pub fn freeQueued(gpa: std.mem.Allocator, prompt: protocol.QueuedPrompt) void {
-    owned.deinit(gpa, prompt);
+pub fn freeQueued(gpa: std.mem.Allocator, item: transcripts.Queued) void {
+    if (item.pictures.len > 0) gpa.free(item.pictures);
+    owned.deinit(gpa, item.prompt);
 }

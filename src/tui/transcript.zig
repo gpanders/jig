@@ -175,6 +175,11 @@ pub const ToolPresentation = enum {
     }
 };
 
+pub const Queued = struct {
+    prompt: protocol.QueuedPrompt,
+    pictures: []const ?images.Picture = &.{},
+};
+
 pub const ToolsDisplay = enum { coalesced, collapsed, expanded };
 
 /// Where an item shows.
@@ -641,34 +646,61 @@ pub const Transcript = struct {
     /// Appends `prompt`, which it then owns. Decodes PNG images when
     /// `show_images` is true, and frees raw `prompt.images` immediately so no
     /// duplicate base64 copy stays in memory.
-    pub fn addUser(self: *Transcript, prompt: protocol.Prompt, show_images: bool) std.mem.Allocator.Error!void {
-        var stored = prompt;
-        errdefer owned.deinit(self.gpa, stored);
-        try self.items.ensureUnusedCapacity(self.gpa, 1);
-        const image_count = stored.images.len;
+    /// Decodes PNG entries in `imgs` into `self.images`. Returns an empty slice
+    /// when no image decodes as a PNG.
+    pub fn decodePictures(
+        self: *Transcript,
+        imgs: []const ui_content.Image,
+    ) std.mem.Allocator.Error![]const ?images.Picture {
+        if (imgs.len == 0) return &.{};
         var found: std.ArrayList(?images.Picture) = .empty;
         errdefer found.deinit(self.gpa);
+        try found.ensureTotalCapacity(self.gpa, imgs.len);
         var any_picture = false;
-        if (show_images and stored.images.len > 0) {
-            try found.ensureTotalCapacity(self.gpa, stored.images.len);
-            for (stored.images) |image| {
-                const picture: ?images.Picture = if (std.mem.eql(u8, image.media_type, images.mime_png))
-                    try self.images.add(self.gpa, image.data)
-                else
-                    null;
-                if (picture != null) any_picture = true;
-                found.appendAssumeCapacity(picture);
-            }
+        for (imgs) |image| {
+            const picture: ?images.Picture = if (std.mem.eql(u8, image.media_type, images.mime_png))
+                try self.images.add(self.gpa, image.data)
+            else
+                null;
+            if (picture != null) any_picture = true;
+            found.appendAssumeCapacity(picture);
         }
-        const kept = if (any_picture) try found.toOwnedSlice(self.gpa) else blk: {
+        if (!any_picture) {
             found.deinit(self.gpa);
-            break :blk &.{};
-        };
+            return &.{};
+        }
+        return try found.toOwnedSlice(self.gpa);
+    }
+
+    pub fn addUser(self: *Transcript, prompt: protocol.Prompt, show_images: bool) std.mem.Allocator.Error!void {
+        const decoded = if (show_images)
+            self.decodePictures(prompt.images) catch |err| {
+                owned.deinit(self.gpa, prompt);
+                return err;
+            }
+        else
+            &.{};
+        return self.addUserPictures(prompt, decoded);
+    }
+
+    /// Appends a user prompt taking ownership of both `prompt` and predecoded `pictures`.
+    pub fn addUserPictures(
+        self: *Transcript,
+        prompt: protocol.Prompt,
+        decoded_pictures: []const ?images.Picture,
+    ) std.mem.Allocator.Error!void {
+        var stored = prompt;
+        errdefer {
+            if (decoded_pictures.len > 0) self.gpa.free(decoded_pictures);
+            owned.deinit(self.gpa, stored);
+        }
+        try self.items.ensureUnusedCapacity(self.gpa, 1);
+        const image_count = stored.images.len;
         owned.deinit(self.gpa, stored.images);
         stored.images = &.{};
         self.items.appendAssumeCapacity(.{ .user = .{
             .prompt = stored,
-            .pictures = kept,
+            .pictures = decoded_pictures,
             .image_count = image_count,
         } });
     }

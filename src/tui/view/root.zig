@@ -284,7 +284,7 @@ pub const View = struct {
     /// The last press of the left button, which a quick press at the same
     /// place counts on from.
     last_press: ?struct { at_ms: i64, row: i16, col: i16, count: u2 } = null,
-    queued: []const protocol.QueuedPrompt = &.{},
+    queued: []const transcripts.Queued = &.{},
     queued_hint: []const u8 = "",
     retry_text: ?[]const u8 = null,
     job_rows: []const JobRow = &.{},
@@ -641,7 +641,13 @@ pub const View = struct {
         const jobs_rows: u16 = @intCast(@min(self.job_rows.len, above_editor));
         const jobs_top = above_editor - jobs_rows;
         const above_jobs = if (jobs_rows > 0 and jobs_top > 0) jobs_top - 1 else jobs_top;
-        const queued_rows: u16 = @intCast(@min(self.queued.len, above_jobs));
+        const content_w: u16 = if (size.width > 4) size.width - 2 else size.width;
+        const queued_budget: u16 = if (self.builder.transcript.items.items.len > 0 and above_jobs > 4)
+            @min(above_jobs - 2, @max(@as(u16, 4), above_jobs / 2))
+        else
+            above_jobs;
+        const queued_surface = try self.drawQueuedSection(ctx, content_w, queued_budget);
+        const queued_rows: u16 = if (queued_surface) |drawn| drawn.size.height else 0;
         const queued_top = above_jobs - queued_rows;
         const above_queued = if (queued_rows > 0 and queued_top > 0) queued_top - 1 else queued_top;
         var retry_surface: ?vxfw.Surface = null;
@@ -721,47 +727,11 @@ pub const View = struct {
                 .surface = drawn,
             });
         }
-        const content_w: u16 = if (size.width > 4) size.width - 2 else size.width;
-        for (self.queued[self.queued.len - queued_rows ..], queued_top.., 0..) |prompt, row, idx| {
-            const sender = if (prompt.from.len == 0)
-                ""
-            else
-                try ctx.arena.print("agent {s}: ", .{protocol.agentNumber(prompt.from)});
-            const first_line = prompt.text[0 .. std.mem.findScalar(u8, prompt.text, '\n') orelse prompt.text.len];
-            if (idx == 0 and self.queued_hint.len > 0) {
-                const left = try ctx.arena.dupe(row_view.Span, &.{
-                    .{ .text = "\u{21b3} ", .resolved = self.theme.queued },
-                    .{ .text = sender, .resolved = self.theme.queued },
-                    .{ .text = first_line, .resolved = self.theme.queued },
-                });
-                const right = try ctx.arena.dupe(row_view.Span, &.{
-                    .{ .text = self.queued_hint, .style = .{ .role = .hint } },
-                });
-                const row_segments = try ctx.arena.dupe(row_view.Segment, &.{ left, right });
-                try children.append(ctx.arena, .{
-                    .origin = .{ .row = @intCast(row), .col = 0 },
-                    .surface = try row_view.row(ctx, self.widget(), &self.theme, content_w, row_segments, .{
-                        .palette = self.builder.palette,
-                        .icons = self.builder.icons,
-                    }),
-                });
-            } else {
-                const segments = try ctx.arena.dupe(vaxis.Segment, &.{
-                    .{ .text = sender, .style = self.theme.queued },
-                    .{ .text = first_line, .style = self.theme.queued },
-                });
-                const text: *vxfw.RichText = try ctx.arena.create(vxfw.RichText);
-                text.* = .{ .text = segments, .softwrap = false, .overflow = .clip, .width_basis = .parent };
-                const marked = try gutters.gutter(
-                    ctx.arena,
-                    .{ .glyph = "\u{21b3}", .style = self.theme.queued },
-                    text.widget(),
-                );
-                try children.append(ctx.arena, .{
-                    .origin = .{ .row = @intCast(row), .col = 0 },
-                    .surface = try marked.draw(rowContext(ctx, content_w, 1)),
-                });
-            }
+        if (queued_surface) |drawn| {
+            try children.append(ctx.arena, .{
+                .origin = .{ .row = @intCast(queued_top), .col = 0 },
+                .surface = drawn,
+            });
         }
         for (self.job_rows[0..jobs_rows], jobs_top.., 0..) |job_row, row, idx| {
             const owner = if (job_row.kind == .toggle)
@@ -992,6 +962,105 @@ pub const View = struct {
             self.toBottom();
             ctx.consumeAndRedraw();
         }
+    }
+
+    fn drawQueuedSection(
+        self: *View,
+        ctx: vxfw.DrawContext,
+        width: u16,
+        budget: u16,
+    ) std.mem.Allocator.Error!?vxfw.Surface {
+        if (self.queued.len == 0 or budget == 0 or width == 0) return null;
+        const show_hint = self.queued_hint.len > 0 and budget > 2;
+        const prompt_budget = budget - if (show_hint) @as(u16, 2) else 0;
+        var subs: std.ArrayList(vxfw.SubSurface) = .empty;
+        var used: u16 = 0;
+        for (self.queued, 0..) |entry, idx| {
+            if (used >= prompt_budget) break;
+            if (idx > 0) {
+                if (used + 1 >= prompt_budget) break;
+                used += 1;
+            }
+            const remaining = prompt_budget - used;
+            const item = try self.queuedPromptWidget(ctx.arena, entry);
+            const drawn = try item.draw(ctx.withConstraints(
+                .{ .width = width, .height = 1 },
+                .{ .width = width, .height = remaining },
+            ));
+            const height = @min(drawn.size.height, remaining);
+            const clipped = if (drawn.size.height > remaining) blk: {
+                const inner = try ctx.arena.dupe(
+                    vxfw.SubSurface,
+                    &.{.{ .origin = .{ .row = 0, .col = 0 }, .surface = drawn }},
+                );
+                break :blk selections.clip(.{ .width = width, .height = remaining }, inner);
+            } else drawn;
+            try subs.append(ctx.arena, .{ .origin = .{ .row = @intCast(used), .col = 0 }, .surface = clipped });
+            used += height;
+        }
+        if (used == 0) return null;
+        if (show_hint and width > gutters.width) {
+            const hint_spans = try ctx.arena.dupe(row_view.Span, &.{
+                .{ .text = self.queued_hint, .style = .{ .role = .hint } },
+            });
+            const row_segments = try ctx.arena.dupe(row_view.Segment, &.{hint_spans});
+            const hint_surface = try row_view.row(
+                ctx,
+                self.widget(),
+                &self.theme,
+                width - gutters.width,
+                row_segments,
+                .{ .palette = self.builder.palette, .icons = self.builder.icons },
+            );
+            used += 1;
+            try subs.append(ctx.arena, .{
+                .origin = .{ .row = @intCast(used), .col = gutters.width },
+                .surface = hint_surface,
+            });
+            used += 1;
+        }
+        return .{
+            .size = .{ .width = width, .height = used },
+            .widget = self.widget(),
+            .buffer = &.{},
+            .children = subs.items,
+        };
+    }
+
+    fn queuedPromptWidget(
+        self: *const View,
+        arena: std.mem.Allocator,
+        entry: transcripts.Queued,
+    ) std.mem.Allocator.Error!vxfw.Widget {
+        const prompt = entry.prompt;
+        const base = themes.merge(self.theme.user, .{ .dim = true, .italic = true });
+        const md = try transcript_view.promptContentWidget(arena, .{
+            .text = prompt.text,
+            .image_count = prompt.images.len,
+            .pictures = entry.pictures,
+            .theme = &self.theme,
+            .languages = self.builder.transcript.languages,
+            .base = base,
+            .placeholders = self.builder.placeholders,
+            .icons = self.builder.icons,
+            .palette = self.builder.palette,
+        });
+        const body = if (prompt.from.len == 0) md else blk: {
+            const label = try arena.print("From agent {s}", .{protocol.agentNumber(prompt.from)});
+            const header_style = themes.merge(self.theme.link, self.theme.queued);
+            const segs = try arena.dupe(vaxis.Segment, &.{.{ .text = label, .style = header_style }});
+            const header = try arena.create(vxfw.RichText);
+            header.* = .{ .text = segs, .softwrap = false, .overflow = .clip, .width_basis = .parent };
+            const col = try arena.create(view_text.Column);
+            col.* = .{ .children = try arena.dupe(vxfw.Widget, &.{ header.widget(), md }) };
+            break :blk col.widget();
+        };
+        var mark = self.builder.look.user;
+        mark.style = self.theme.queued;
+        return if (gutters.isBar(mark.glyph) and mark.icon == null)
+            try gutters.gutterBar(arena, mark, body)
+        else
+            try gutters.gutterStyled(arena, mark, body, self.builder.icons, self.builder.palette);
     }
 
     fn drawFollowPill(
@@ -1947,32 +2016,47 @@ fn footerRows(arena: std.mem.Allocator, rows: []const []const []const u8) ![]con
     return out;
 }
 
-test "a queued prompt shows its first line and its sending agent behind a mark in the gutter, in the queued style" {
+test "queued prompts render in full with queued gutter bars, dim italic text, and hints" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(testing.io, 10, 40);
+    try draw_state.init(testing.io, 16, 40);
     defer draw_state.deinit();
-    draw_state.view.queued = &.{ .{ .id = 1, .text = "first\nmore" }, .{ .id = 2, .text = "second", .from = "s/2" } };
+    draw_state.view.queued = &.{
+        .{ .prompt = .{ .id = 1, .text = "first\nmore" } },
+        .{
+            .prompt = .{ .id = 2, .text = "[image #1 png 1 KB]\nsecond", .from = "s/2" },
+            .pictures = &.{.{ .id = 7, .width = 10, .height = 20 }},
+        },
+    };
     draw_state.view.queued_hint = "alt+up edit";
 
     try draw_state.redraw();
 
     var line: u16 = 0;
-    while (line < 10 and !std.mem.startsWith(u8, try draw_state.fixture.row(line, arena), "\u{21b3} first ")) {
+    while (line < 16 and !std.mem.startsWith(u8, try draw_state.fixture.row(line, arena), "\u{2503} first ")) {
         line += 1;
     }
-    try testing.expect(line + 1 < 10);
-    const first = try draw_state.fixture.row(line, arena);
-    try testing.expect(std.mem.find(u8, first, "alt+up edit") != null);
-    const second = try draw_state.fixture.row(line + 1, arena);
-    try testing.expectStringStartsWith(second, "\u{21b3} agent 2: second ");
+    try testing.expect(line + 7 < 16);
+    try testing.expectStringStartsWith(try draw_state.fixture.row(line + 1, arena), "\u{2503} more ");
+    try testing.expectStringStartsWith(try draw_state.fixture.row(line + 3, arena), "\u{2503} From agent 2 ");
+    try testing.expect(draw_state.fixture.win.readCell(2, line + 4).?.image != null);
+    try testing.expectStringStartsWith(try draw_state.fixture.row(line + 5, arena), "\u{2503} second ");
+    try testing.expectEqualStrings("", std.mem.trim(u8, try draw_state.fixture.row(line + 6, arena), " "));
+    try testing.expect(std.mem.find(u8, try draw_state.fixture.row(line + 7, arena), "alt+up edit") != null);
+
     try testing.expectEqual(themes.default.queued.fg, draw_state.fixture.style(0, line).fg);
-    try testing.expectEqual(themes.default.queued.fg, draw_state.fixture.style(2, line).fg);
     try testing.expectEqual(themes.default.queued.fg, draw_state.fixture.style(0, line + 1).fg);
-    try testing.expectEqual(themes.default.queued.fg, draw_state.fixture.style(2, line + 1).fg);
+    try testing.expect(draw_state.fixture.style(2, line).dim);
+    try testing.expect(draw_state.fixture.style(2, line).italic);
+    try testing.expect(draw_state.fixture.style(2, line + 1).dim);
+    try testing.expect(draw_state.fixture.style(2, line + 1).italic);
+    try testing.expectEqual(themes.default.queued.fg, draw_state.fixture.style(0, line + 3).fg);
+    try testing.expectEqual(themes.default.queued.fg, draw_state.fixture.style(0, line + 5).fg);
+    try testing.expect(draw_state.fixture.style(2, line + 5).dim);
+    try testing.expect(draw_state.fixture.style(2, line + 5).italic);
 }
 
 test "the status rows show borders, the spinner and the footer" {
@@ -3079,7 +3163,7 @@ test "job rows sit above the editor with one empty row of padding and queued pro
     draw_state.assistant("hello");
     const raw_rows = try footerRows(arena, &.{&.{ "#1  bash  build", "5s" }});
     draw_state.view.job_rows = try arena.dupe(View.JobRow, &.{.{ .segments = raw_rows[0] }});
-    draw_state.view.queued = &.{.{ .id = 1, .text = "queued follow up" }};
+    draw_state.view.queued = &.{.{ .prompt = .{ .id = 1, .text = "queued follow up" } }};
 
     try draw_state.redraw();
 
