@@ -408,9 +408,12 @@ test("grouped calls retain order, nesting and presentation across replay", { ski
     assert.equal(await evaluate(`document.querySelectorAll(".group .tool > summary .elapsed").length`), 4);
     assert.equal(await evaluate(`document.querySelectorAll(".tool .name").length`), 0);
     assert.equal(await evaluate(`getComputedStyle(document.querySelector(".group")).borderTopWidth`), "0px");
-    assert.equal(await evaluate(`getComputedStyle(document.querySelector(".tool")).marginLeft`), "16px");
+    assert.equal(await evaluate(`getComputedStyle(document.querySelector(".group")).marginLeft`), "0px");
+    assert.equal(await evaluate(`getComputedStyle(document.querySelector(".group .calls")).marginLeft`), "16px");
+    assert.equal(await evaluate(`getComputedStyle(document.querySelector(".tool")).marginLeft`), "0px");
     await evaluate(`document.querySelector('.tool summary[title="bash"]').click()`);
     await until(`document.querySelector(".tool .output")?.textContent.includes("ho")`);
+    assert.equal(await evaluate(`getComputedStyle(document.querySelector(".tool .body")).marginLeft`), "16px");
   }
 });
 

@@ -66,7 +66,7 @@
 {/if}
 
 <style>
-  .group { margin-left: 16px; font-size: var(--small); }
+  .group { font-size: var(--small); }
   summary {
     color: var(--muted);
     padding: 4px 0;
@@ -78,5 +78,6 @@
   }
   summary::-webkit-details-marker { display: none; }
   .failed { color: var(--error); }
+  .calls { margin-left: 16px; }
   .calls, .flat { display: flex; flex-direction: column; gap: 4px; }
 </style>

@@ -166,7 +166,7 @@
 {/if}
 
 <style>
-  .tool { margin-left: 16px; font-size: var(--small); min-width: 0; }
+  .tool { font-size: var(--small); min-width: 0; }
   summary.running { color: var(--fg); }
   summary :global(.tool-icon) { width: 15px; height: 15px; flex-shrink: 0; }
   summary {
@@ -201,12 +201,12 @@
   .row-action svg { width: 14px; height: 14px; }
   .row-action.stop:hover { color: var(--error); }
   .body {
+    margin-left: 16px;
     padding: 0 0 6px;
     display: flex;
     flex-direction: column;
     gap: 6px;
   }
-  .body > :not(.children) { margin-left: 16px; }
   .body > pre { padding: 6px 0; }
   .output { background: var(--soft); }
   .children { display: flex; flex-direction: column; gap: 4px; }
