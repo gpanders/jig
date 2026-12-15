@@ -216,7 +216,19 @@ pub fn draw(
 
     const body_height = @min(row, body_max);
     const height = body_height + 4;
-    const surface = try self.drawFrame(ctx, owner, theme, width, height, body_height, copies, use_icons, body.items);
+    const surface = try self.drawFrame(
+        ctx,
+        owner,
+        theme,
+        palette,
+        icons,
+        width,
+        height,
+        body_height,
+        copies,
+        use_icons,
+        body.items,
+    );
 
     const top: u16 = (size.height - height) / 2;
     const left: u16 = (size.width - width) / 2;
@@ -364,6 +376,8 @@ fn drawFrame(
     ctx: vxfw.DrawContext,
     owner: vxfw.Widget,
     theme: *const Theme,
+    palette: *const ui_spinner.Palette,
+    icons: ?*ui_icons.Icons,
     width: u16,
     height: u16,
     body_height: u16,
@@ -386,6 +400,9 @@ fn drawFrame(
     }
     surface.writeCell(width - 1, rule, .{ .char = .{ .grapheme = "\u{2524}", .width = 1 }, .style = theme.border });
 
+    if (icons) |cache| {
+        try ui_icons.paintBorders(cache, palette, ctx.cell_size, &surface);
+    }
     var children: std.ArrayList(vxfw.SubSurface) = .empty;
     for (body) |child| {
         if (child.origin.row >= body_height) continue;
@@ -596,11 +613,11 @@ test "a narrow screen keeps long labels and copy buttons inside the box without 
 }
 
 fn placedImageId(surf: vxfw.Surface) ?u32 {
-    for (surf.buffer) |cell| {
-        if (cell.image) |img| return img.img_id;
-    }
     for (surf.children) |child| {
         if (placedImageId(child.surface)) |id| return id;
+    }
+    for (surf.buffer) |cell| {
+        if (cell.image) |img| return img.img_id;
     }
     return null;
 }

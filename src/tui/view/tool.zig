@@ -600,19 +600,23 @@ const Region = struct {
     ) std.mem.Allocator.Error!vxfw.Surface {
         const style = self.theme.decoration;
         var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(ctx.arena, 10);
-        children.appendAssumeCapacity(.{
-            .origin = .{ .row = 0, .col = 0 },
-            .surface = try line(ctx.arena, width, .{ "\u{256d}", "\u{2500}", "\u{256e}" }, style),
-        });
+        var top_line = try line(ctx.arena, width, .{ "\u{256d}", "\u{2500}", "\u{256e}" }, style);
+        if (self.icons) |cache| try tui_icons.paintBorders(cache, self.palette, ctx.cell_size, &top_line);
+        children.appendAssumeCapacity(.{ .origin = .{ .row = 0, .col = 0 }, .surface = top_line });
         var row: u16 = 1;
         if (head) |part| {
+            const side_start = children.items.len;
             try sides(ctx.arena, &children, width, row, part.size.height, style);
+            if (self.icons) |cache| {
+                for (children.items[side_start..]) |*sub| {
+                    try tui_icons.paintBorders(cache, self.palette, ctx.cell_size, &sub.surface);
+                }
+            }
             children.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = 2 }, .surface = part });
             row += part.size.height;
-            children.appendAssumeCapacity(.{
-                .origin = .{ .row = row, .col = 0 },
-                .surface = try line(ctx.arena, width, .{ "\u{251c}", "\u{2500}", "\u{2524}" }, style),
-            });
+            var mid_line = try line(ctx.arena, width, .{ "\u{251c}", "\u{2500}", "\u{2524}" }, style);
+            if (self.icons) |cache| try tui_icons.paintBorders(cache, self.palette, ctx.cell_size, &mid_line);
+            children.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = 0 }, .surface = mid_line });
             row += 1;
         }
         const visible = @min(requested_visible, max_box_height -| (row + 1));
@@ -654,10 +658,9 @@ const Region = struct {
             }
         }
         children.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = width - 2 }, .surface = bar });
-        children.appendAssumeCapacity(.{
-            .origin = .{ .row = row + visible, .col = 0 },
-            .surface = try line(ctx.arena, width, .{ "\u{2570}", "\u{2500}", "\u{256f}" }, style),
-        });
+        var bot_line = try line(ctx.arena, width, .{ "\u{2570}", "\u{2500}", "\u{256f}" }, style);
+        if (self.icons) |cache| try tui_icons.paintBorders(cache, self.palette, ctx.cell_size, &bot_line);
+        children.appendAssumeCapacity(.{ .origin = .{ .row = row + visible, .col = 0 }, .surface = bot_line });
         return .{
             .size = .{ .width = width, .height = row + visible + 1 },
             .widget = self.widget(),
@@ -678,10 +681,12 @@ const Region = struct {
         scroll: u16,
     ) std.mem.Allocator.Error!void {
         const cache = self.icons orelse return sides(ctx.arena, out, width, row, height, style);
-        const left = try vxfw.Surface.init(ctx.arena, decoration, .{ .width = 1, .height = height });
-        const right = try vxfw.Surface.init(ctx.arena, decoration, .{ .width = 1, .height = height });
+        var left = try vxfw.Surface.init(ctx.arena, decoration, .{ .width = 1, .height = height });
+        var right = try vxfw.Surface.init(ctx.arena, decoration, .{ .width = 1, .height = height });
         @memset(left.buffer, .{ .char = .{ .grapheme = "\u{2502}", .width = 1 }, .style = style });
         @memset(right.buffer, .{ .char = .{ .grapheme = "\u{2502}", .width = 1 }, .style = style });
+        try tui_icons.paintBorders(cache, self.palette, ctx.cell_size, &left);
+        try tui_icons.paintBorders(cache, self.palette, ctx.cell_size, &right);
         var added_bar: ?tui_icons.Placement = null;
         var removed_bar: ?tui_icons.Placement = null;
         const added_fg = self.theme.role(.added).fg;

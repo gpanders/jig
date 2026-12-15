@@ -456,6 +456,77 @@ pub fn styleBackground(style: vaxis.Style, palette: *const ui_spinner.Palette) v
     return .{ .rgb = .{ 30, 34, 42 } };
 }
 
+/// Replaces box-drawing border cells (`╭╮╰╯┌┐└┘─│├┤`) in `surface` with
+/// seamless full-bleed vector hairline tiles.
+pub fn paintBorders(
+    cache: *Icons,
+    palette: *const ui_spinner.Palette,
+    cell_size: vxfw.Size,
+    surface: *vxfw.Surface,
+) Allocator.Error!void {
+    if (!cache.enabled) return;
+    const Cached = struct { rgb: [3]u8, id: u32 };
+    var seen: [border_names.len]?Cached = @splat(null);
+    for (surface.buffer) |*cell| {
+        if (cell.image != null) continue;
+        const idx = borderIconIndex(cell.char.grapheme) orelse continue;
+        const fg = styleForeground(cell.style, palette);
+        const rgb = colorToRgb(fg, palette);
+        const img_id = if (seen[idx]) |hit| blk: {
+            if (std.mem.eql(u8, &hit.rgb, &rgb)) break :blk hit.id;
+            const placed = try cache.resolveBleed(border_names[idx], 1, fg, palette, cell_size) orelse continue;
+            seen[idx] = .{ .rgb = rgb, .id = placed.id };
+            break :blk placed.id;
+        } else blk: {
+            const placed = try cache.resolveBleed(border_names[idx], 1, fg, palette, cell_size) orelse continue;
+            seen[idx] = .{ .rgb = rgb, .id = placed.id };
+            break :blk placed.id;
+        };
+        cell.char = .{ .grapheme = " ", .width = 1 };
+        cell.image = .{ .img_id = img_id, .options = .{ .size = .{ .rows = 1, .cols = 1 } } };
+    }
+}
+
+const border_names = [_][]const u8{
+    "border-h",
+    "border-v",
+    "border-tl",
+    "border-tr",
+    "border-bl",
+    "border-br",
+    "border-t-right",
+    "border-t-left",
+    "border-tl-sq",
+    "border-tr-sq",
+    "border-bl-sq",
+    "border-br-sq",
+};
+
+fn borderIconIndex(grapheme: []const u8) ?usize {
+    if (grapheme.len != 3 or grapheme[0] != 0xe2) return null;
+    return switch (grapheme[1]) {
+        0x94 => switch (grapheme[2]) {
+            0x80 => 0,
+            0x82 => 1,
+            0x8c => 8,
+            0x90 => 9,
+            0x94 => 10,
+            0x98 => 11,
+            0x9c => 6,
+            0xa4 => 7,
+            else => null,
+        },
+        0x95 => switch (grapheme[2]) {
+            0xad => 2,
+            0xae => 3,
+            0xb0 => 4,
+            0xaf => 5,
+            else => null,
+        },
+        else => null,
+    };
+}
+
 /// Number of frames in the built-in vector spinner cycle.
 pub const spinner_frame_count: usize = 12;
 
@@ -518,6 +589,11 @@ fn svg24(comptime body: []const u8) []const u8 {
     return "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" " ++
         "stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">" ++
         body ++ "</svg>";
+}
+
+fn borderSvg(comptime d: []const u8) []const u8 {
+    return "<svg viewBox=\"0 0 12 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.4\">" ++
+        "<path d=\"" ++ d ++ "\"/></svg>";
 }
 
 fn ringSvg(comptime arc: []const u8) []const u8 {
@@ -643,6 +719,18 @@ const builtins = std.StaticStringMap([]const u8).initComptime(.{
     },
     .{ "error", svg24("<circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M15 9l-6 6M9 9l6 6\"/>") },
     .{ "arrow-down", "M12 5v14M19 12l-7 7-7-7" },
+    .{ "border-h", borderSvg("M0 12H12") },
+    .{ "border-v", borderSvg("M6 0V24") },
+    .{ "border-tl", borderSvg("M6 24V18A6 6 0 0 1 12 12") },
+    .{ "border-tr", borderSvg("M0 12A6 6 0 0 1 6 18V24") },
+    .{ "border-bl", borderSvg("M6 0V6A6 6 0 0 0 12 12") },
+    .{ "border-br", borderSvg("M0 12A6 6 0 0 0 6 6V0") },
+    .{ "border-t-right", borderSvg("M6 0V24M6 12H12") },
+    .{ "border-t-left", borderSvg("M6 0V24M0 12H6") },
+    .{ "border-tl-sq", borderSvg("M6 24V12H12") },
+    .{ "border-tr-sq", borderSvg("M0 12H6V24") },
+    .{ "border-bl-sq", borderSvg("M6 0V12H12") },
+    .{ "border-br-sq", borderSvg("M0 12H6V0") },
     .{
         "dot-filled",
         "<svg viewBox=\"0 0 24 24\" fill=\"currentColor\">" ++
@@ -868,6 +956,35 @@ test "resolve caches named built-ins, supports overrides, and transmits on send"
 
     try testing.expect(try cache.configure(false, &.{}));
     try testing.expectEqual(@as(?Placement, null), try cache.resolve("copy", .default, &palette, cell));
+}
+
+test "paintBorders replaces rounded corners, hairlines, and tees with vector tiles" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var cache: Icons = .init(testing.allocator);
+    defer cache.deinit();
+    var palette: ui_spinner.Palette = .{};
+    const owner: vxfw.Widget = .{ .userdata = undefined, .drawFn = undefined };
+    var surface = try vxfw.Surface.init(arena_state.allocator(), owner, .{ .width = 3, .height = 3 });
+    surface.writeCell(0, 0, .{ .char = .{ .grapheme = "\u{256d}", .width = 1 } });
+    surface.writeCell(1, 0, .{ .char = .{ .grapheme = "\u{2500}", .width = 1 } });
+    surface.writeCell(2, 0, .{ .char = .{ .grapheme = "\u{256e}", .width = 1 } });
+    surface.writeCell(0, 1, .{ .char = .{ .grapheme = "\u{251c}", .width = 1 } });
+    surface.writeCell(1, 1, .{ .char = .{ .grapheme = "x", .width = 1 } });
+    surface.writeCell(2, 1, .{ .char = .{ .grapheme = "\u{2524}", .width = 1 } });
+    surface.writeCell(0, 2, .{ .char = .{ .grapheme = "\u{2570}", .width = 1 } });
+    surface.writeCell(1, 2, .{ .char = .{ .grapheme = "\u{2500}", .width = 1 } });
+    surface.writeCell(2, 2, .{ .char = .{ .grapheme = "\u{256f}", .width = 1 } });
+
+    try paintBorders(&cache, &palette, .{ .width = 10, .height = 20 }, &surface);
+    try testing.expect(surface.readCell(0, 0).image != null);
+    try testing.expect(surface.readCell(1, 0).image != null);
+    try testing.expect(surface.readCell(2, 0).image != null);
+    try testing.expect(surface.readCell(0, 1).image != null);
+    try testing.expectEqual(@as(?vaxis.Image.Placement, null), surface.readCell(1, 1).image);
+    try testing.expectEqualStrings("x", surface.readCell(1, 1).char.grapheme);
+    try testing.expectEqual(surface.readCell(1, 0).image.?.img_id, surface.readCell(1, 2).image.?.img_id);
+    try testing.expect(surface.readCell(0, 0).image.?.img_id != surface.readCell(2, 0).image.?.img_id);
 }
 
 test "all built-in icon definitions rasterize without error" {

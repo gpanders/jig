@@ -510,7 +510,7 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
     for (self.dividers) |divider| {
         const rect = clip(divider.rect, pane_bounds);
         if (rect.width == 0 or rect.height == 0) continue;
-        const bar = try vxfw.Surface.init(
+        var bar = try vxfw.Surface.init(
             ctx.arena,
             self.widget(),
             .{ .width = rect.width, .height = rect.height },
@@ -521,6 +521,9 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
                 .char = .{ .grapheme = "│", .width = 1 },
                 .style = style,
             });
+        }
+        if (self.icons) |cache| {
+            try ui_icons.paintBorders(cache, self.palette, ctx.cell_size, &bar);
         }
         try children.append(ctx.arena, .{
             .origin = .{ .row = rect.y, .col = rect.x },
@@ -694,6 +697,9 @@ fn drawKeyHints(
             view_text.writeClipped(&box, ctx, label_col, row, col_limit, entry.label, label_style);
         }
         col_x = @min(col_x + grid.col_ws[c] + 3, inner_max);
+    }
+    if (self.icons) |cache| {
+        try ui_icons.paintBorders(cache, self.palette, ctx.cell_size, &box);
     }
     return .{
         .origin = .{ .row = @intCast(max_rows - box_h), .col = @intCast(total_width - box_w) },

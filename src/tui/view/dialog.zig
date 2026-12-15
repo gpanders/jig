@@ -1261,6 +1261,9 @@ const Drawer = struct {
             try children.append(arena, .{ .origin = .{ .row = row, .col = 2 }, .surface = section });
             row += section.size.height;
         }
+        if (self.dialogs) |set| if (set.icons) |cache| {
+            try tui_icons.paintBorders(cache, set.palette, self.ctx.cell_size, &surface);
+        };
         if (title.len > 0 and width > 6) {
             const label = try arena.print(" {s} ", .{title});
             const room: u16 = @intCast(@min(self.ctx.stringWidth(label), width - 4));
@@ -1816,6 +1819,9 @@ const Drawer = struct {
         const rows = child.size.height + 2;
         var surface = try self.blank(width, rows);
         view_text.drawBorder(&surface, .{ "╭", "╮", "╰", "╯" }, self.theme.border);
+        if (self.dialogs) |set| if (set.icons) |cache| {
+            try tui_icons.paintBorders(cache, set.palette, self.ctx.cell_size, &surface);
+        };
         var children: std.ArrayList(vxfw.SubSurface) = .empty;
         try children.append(arena, .{ .origin = .{ .row = 1, .col = 2 }, .surface = child });
         if (title.len > 0 and width > 6) {
