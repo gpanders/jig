@@ -1137,6 +1137,7 @@ pub const AnimMark = struct {
                     "dot-hollow"
                 else
                     null,
+                .icon_cols = 1,
             },
         };
     }

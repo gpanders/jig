@@ -351,7 +351,7 @@ fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxf
             var items: std.ArrayList(vxfw.Widget) = .empty;
             for (list.items, 0..) |item, index| {
                 if (!list.tight and index > 0) try items.append(arena, blank());
-                if (!list.ordered and ctx.icons != null) {
+                if (!list.ordered) {
                     if (taskCheckbox(arena, item)) |task| {
                         const content = if (task.blocks.len == 0)
                             blank()

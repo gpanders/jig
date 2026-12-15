@@ -22,6 +22,8 @@ pub const Mark = struct {
     /// Optional named vector icon overriding `glyph` when the terminal supports
     /// kitty graphics and the icon resolves.
     icon: ?[]const u8 = null,
+    /// Column width for `icon` (defaults to the 2-column gutter width).
+    icon_cols: u16 = tui_icons.icon_cols,
     /// Optional vector spinner cadence and timestamp overriding `glyph`.
     spinner: ?struct { interval_ms: u16, now_ms: i64 } = null,
 };
@@ -57,7 +59,7 @@ pub const Gutter = struct {
                 const placed: ?tui_icons.Placement = if (mark.spinner) |spin|
                     try cache.resolveSpinner(spin.interval_ms, spin.now_ms, color, self.palette, ctx.cell_size)
                 else if (mark.icon) |icon_name|
-                    try cache.resolveCols(icon_name, 1, color, self.palette, ctx.cell_size)
+                    try cache.resolveCols(icon_name, mark.icon_cols, color, self.palette, ctx.cell_size)
                 else
                     null;
                 if (placed) |icon| {

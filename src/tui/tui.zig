@@ -3172,10 +3172,20 @@ pub const Tui = struct {
         return self.note(self.pane.feed, .err, text);
     }
 
+    fn notifyInfo(self: *Tui, text: []const u8) !void {
+        return self.note(self.pane.feed, .info, text);
+    }
+
     fn notifyFmt(self: *Tui, comptime fmt: []const u8, args: anytype) !void {
         const msg = try self.gpa.print(fmt, args);
         defer self.gpa.free(msg);
         try self.notify(msg);
+    }
+
+    fn notifyInfoFmt(self: *Tui, comptime fmt: []const u8, args: anytype) !void {
+        const msg = try self.gpa.print(fmt, args);
+        defer self.gpa.free(msg);
+        try self.notifyInfo(msg);
     }
 
     fn note(self: *Tui, feed: *Feed, kind: protocol.Notice.Kind, text: []const u8) !void {
@@ -3391,7 +3401,7 @@ pub const Tui = struct {
         if (std.mem.eql(u8, found.name, "jobs")) {
             if (self.pane.feed.surface != null) return;
             if (self.feedJobsCount(self.pane.feed) == 0) {
-                try self.notify("No background jobs");
+                try self.notifyInfo("No background jobs");
                 return;
             }
             self.jobs_selected = 0;
@@ -3990,7 +4000,7 @@ pub const Tui = struct {
     fn stopJob(self: *Tui, id: []const u8) !void {
         const job = self.findJobById(id) orelse return;
         if (job.status != null) {
-            try self.notify("Job already ended");
+            try self.notifyInfo("Job already ended");
             return;
         }
         try self.tryRequest(.{ .job_stop = try self.gpa.dupe(u8, job.id) });
@@ -5470,7 +5480,7 @@ pub const Tui = struct {
 
     fn copyText(self: *Tui, text: []const u8, name: []const u8) !void {
         if (self.opened) try self.vx.copyToSystemClipboard(self.tty.writer(), text, self.gpa);
-        try self.notifyFmt("copied {s}", .{name});
+        try self.notifyInfoFmt("copied {s}", .{name});
     }
 
     fn formatBytes(buf: *[32]u8, bytes: u64) []const u8 {
@@ -13651,6 +13661,7 @@ test "tui.session_info requests the agent's status and shows its details with co
     try testing.expect(tui.info.isOpen());
     const items = tui.pane.feed.transcript.items.items;
     const notice = items[items.len - 1].notice;
+    try testing.expectEqual(protocol.Notice.Kind.info, notice.kind);
     try testing.expectEqualStrings("copied session ID", notice.content.plainText());
 
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.escape } }));

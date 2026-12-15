@@ -1149,7 +1149,7 @@ const Item = struct {
                     .icon = switch (notice.kind) {
                         .err => "error",
                         .warning => "warning",
-                        .info => "info",
+                        .info => null,
                     },
                 };
                 if (notice.content.markdown()) |md| {
