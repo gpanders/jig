@@ -4445,7 +4445,7 @@ pub const Core = struct {
             /// waits for the recipient's next run.
             run_if_idle: bool = true,
             /// Whether UIs show this event in the transcript.
-            visible: bool = true,
+            visible: bool = false,
         };
 
         pub const Line = struct { number: u32, outcome: Outcome };
@@ -7976,7 +7976,7 @@ test "background lua job wakes idle agent with jig.send, or records a quiet even
             \\local ok2, err2 = jig.send({ event = { source = "watcher", text = "alert two" } })
             \\assert(ok2 ~= nil and err2 == nil)
             \\jig.tools.wait_gate({ which = "third" })
-            \\assert(jig.send({ event = { text = "quiet note" }, run_if_idle = false }))
+            \\assert(jig.send({ event = { text = "quiet note" }, run_if_idle = false, visible = true }))
             \\jig.tools.wait_gate({ which = "finish" })
             \\return "watcher stopped"
         ;
@@ -8459,7 +8459,15 @@ test "an attach while a wake event waits in held replays the event" {
 
         try harness.submit("go");
         held.entered.waitUncancelable(io);
-        harness.core.raise("", "bg", "job 1 ended");
+        const sent = harness.core.sendPayloadFrom(
+            arena_state.allocator(),
+            null,
+            &.{0},
+            .{ .event = .{ .source = "bg", .text = "job 1 ended", .visible = true } },
+            false,
+            true,
+        );
+        try testing.expect(!sent.is_error);
         try harness.log.waitFor(.event, 1);
         try harness.send(.detach);
         try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version } });
@@ -8924,7 +8932,6 @@ test "the calls of a child agent that a call shown as nothing starts show nothin
                 .agent_updated,
                 .agent_updated,
                 .job_ended,
-                .event,
                 .agent_updated,
                 .reply_started,
                 .text_delta,
@@ -11836,7 +11843,7 @@ test "a namespaced tool reaches UIs with a dot and the model with its own name" 
         }
         try testing.expectEqual(2, shown_calls);
         try testing.expectEqual(1, shown_jobs);
-        try testing.expectEqual(1, shown_events);
+        try testing.expectEqual(0, shown_events);
 
         try testing.expectEqualStrings("ns__echo", harness.request(0).tools[tools.builtin.len]);
         try expectMessages(&.{
@@ -16573,18 +16580,21 @@ test "parallel child agent calls run concurrently and each reply names its agent
         try harness.script.waitForCount(4);
         try harness.log.waitForRunEnds(1);
         harness.script.release();
-        try harness.log.waitFor(.event, 2);
+        try harness.log.waitFor(.job_ended, 2);
+        try harness.waitIdle(harness.core.id);
 
         const started = harness.script.answered(1).?.messages;
         try testing.expectEqualStrings("echo got {}", started[started.len - 1].tool_result.text);
         var texts: [2][]const u8 = undefined;
         var found: usize = 0;
-        for (harness.log.events.items) |event| if (event == .event) {
-            try testing.expectEqualStrings("agent.spawn", event.event.source);
-            const header_end = std.mem.find(u8, event.event.text, "\n\n").? + 2;
-            texts[found] = event.event.text[header_end..];
+        const final_messages = harness.script.answered(harness.script.requests.items.len - 1).?.messages;
+        for (final_messages) |msg| if (msg == .event) {
+            try testing.expectEqualStrings("agent__spawn", msg.event.source);
+            const header_end = std.mem.find(u8, msg.event.text, "\n\n").? + 2;
+            texts[found] = msg.event.text[header_end..];
             found += 1;
         };
+        try testing.expectEqual(@as(usize, 2), found);
         if (std.mem.endsWith(u8, texts[0], "second")) std.mem.swap([]const u8, &texts[0], &texts[1]);
         const first_id = texts[0]["agent ".len..][0..1];
         try testing.expect(std.mem.eql(u8, first_id, "1") or std.mem.eql(u8, first_id, "2"));
@@ -19084,7 +19094,6 @@ test "background jobs use the tool call summary for generic tools and bash, and 
 
     try harness.submit("go");
     try second.waitFor(.job_ended, 3);
-    try second.waitFor(.event, 3);
     try harness.waitIdle(harness.core.id);
     try harness.sendFrom(second.deliveries(), .detach);
     try second.waitFor(.response, 3);
@@ -19124,19 +19133,7 @@ test "background jobs use the tool call summary for generic tools and bash, and 
         }
     }
     try testing.expect(saw_build_diff and saw_agent_md);
-    var saw_build_event_diff = false;
-    var saw_agent_event_md = false;
-    for (second.events.items) |ev| {
-        if (ev != .event) continue;
-        if (std.mem.eql(u8, ev.event.source, "build")) {
-            try testing.expectEqualStrings("-old\n+new\n", ev.event.body[0].bundle.diff().?);
-            saw_build_event_diff = true;
-        } else if (std.mem.eql(u8, ev.event.source, "agent.spawn")) {
-            try testing.expectEqualStrings("sub reply", ev.event.body[0].bundle.markdown().?);
-            saw_agent_event_md = true;
-        }
-    }
-    try testing.expect(saw_build_event_diff and saw_agent_event_md);
+    try testing.expectEqual(@as(usize, 0), second.count(.event));
 }
 
 test "waitAgent returns a markdown body even when the agent is already quiescent" {
@@ -21153,8 +21150,7 @@ test "stop cancels open dialogs and waits for the functions of actions" {
         stopping.await(io);
         stopped = true;
 
-        try harness.log.waitFor(.event, 1);
-        try testing.expectEqual(1, harness.log.count(.event));
+        try testing.expectEqual(0, harness.log.count(.event));
         try testing.expectEqual(1, received.replies.items.len);
         try testing.expectEqual(open, received.replies.items[0].id);
         try testing.expectEqual(dialogs.Answer.cancel, received.replies.items[0].answer);
@@ -22700,7 +22696,7 @@ fn sendEvent(targets: []const []const u8, interrupt: bool, run_if_idle: bool) !R
     } });
 }
 
-test "event_send with visible false delivers to the model while skipping live UI and replay" {
+test "event_send defaults to hidden and shows in live UI and replay only when visible is true" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -22716,16 +22712,15 @@ test "event_send with visible false delivers to the model while skipping live UI
         options.cwd = tmp.path();
 
         var harness: Harness = undefined;
-        try harness.initOptions(io, &.{.{ .text = &.{"handled"} }}, options);
+        try harness.initOptions(io, &.{ .{ .text = &.{"handled"} }, .{ .text = &.{"shown"} } }, options);
         defer harness.deinit();
 
-        const req = try owned_mem.dupe(testing.allocator, Request.Method{ .event_send = .{
+        const hidden_req = try owned_mem.dupe(testing.allocator, Request.Method{ .event_send = .{
             .agents = &.{harness.core.id},
             .source = "watcher",
             .text = "silent signal",
-            .visible = false,
         } });
-        try testing.expectEqual(.ok, try harness.roundTrip(req));
+        try testing.expectEqual(.ok, try harness.roundTrip(hidden_req));
         try harness.log.waitForRunEnds(1);
 
         try testing.expectEqual(0, harness.log.count(.event));
@@ -22733,6 +22728,17 @@ test "event_send with visible false delivers to the model while skipping live UI
             &.{.{ .event = .{ .source = "watcher", .text = "silent signal" } }},
             harness.request(0).messages,
         );
+
+        const shown_req = try owned_mem.dupe(testing.allocator, Request.Method{ .event_send = .{
+            .agents = &.{harness.core.id},
+            .source = "watcher",
+            .text = "shown signal",
+            .visible = true,
+        } });
+        try testing.expectEqual(.ok, try harness.roundTrip(shown_req));
+        try harness.log.waitForRunEnds(2);
+
+        try testing.expectEqual(1, harness.log.count(.event));
 
         var replay_log: EventLog = .{ .io = io };
         defer replay_log.deinit();
@@ -22748,7 +22754,7 @@ test "event_send with visible false delivers to the model while skipping live UI
             .method = .{ .replay = .{ .agent = try testing.allocator.dupe(u8, harness.core.id) } },
         }));
         try replay_log.waitFor(.replay_ended, 1);
-        try testing.expectEqual(0, replay_log.count(.event));
+        try testing.expectEqual(1, replay_log.count(.event));
     }
 }
 
@@ -22779,7 +22785,7 @@ test "event_send without run_if_idle waits for the next run" {
         defer harness.deinit();
 
         try testing.expectEqual(.ok, try harness.roundTrip(try sendEvent(&.{harness.core.id}, false, false)));
-        try testing.expectEqual(1, harness.log.count(.event));
+        try testing.expectEqual(0, harness.log.count(.event));
         try testing.expectEqual(0, harness.script.requests.items.len);
         try harness.run("go");
         try expectMessages(&.{
@@ -22831,7 +22837,7 @@ test "event_send to an agent whose event list is full is refused with busy" {
 
         try harness.submit("go");
         try harness.log.waitFor(.text_delta, 1);
-        const event: Core.Sending.Payload = .{ .event = .{ .source = "watcher", .text = "changed" } };
+        const event: Core.Sending.Payload = .{ .event = .{ .source = "watcher", .text = "changed", .visible = true } };
         for (0..Core.max_events) |_| {
             try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, event, false, true).is_error);
         }
@@ -23066,7 +23072,7 @@ test "an event sent to an agent whose event list is full is refused" {
 
         try harness.submit("go");
         try harness.log.waitFor(.text_delta, 1);
-        const event: Core.Sending.Payload = .{ .event = .{ .source = "watcher", .text = "changed" } };
+        const event: Core.Sending.Payload = .{ .event = .{ .source = "watcher", .text = "changed", .visible = true } };
         for (0..Core.max_events) |_| {
             try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, event, false, true).is_error);
         }
@@ -23280,9 +23286,7 @@ test "an event with bytes that are not UTF-8 reaches the user, the provider and 
         try harness.log.waitForRunEnds(1);
         harness.core.stop();
 
-        const shown = harness.log.events.items[0].event;
-        try testing.expectEqualStrings("ba\u{FFFD}sh", shown.source);
-        try testing.expectEqualStrings("job \u{FFFD} ended \u{FFFD}", shown.text);
+        try testing.expectEqual(0, harness.log.count(.event));
         const body = try http.bodyOf(chat_completions, arena, .{
             .system = "system",
             .messages = harness.request(0).messages,
@@ -23323,11 +23327,9 @@ test "an event starts a run on an idle agent and goes into the history as an eve
         try harness.log.waitForRunEnds(1);
         try testing.expectEqualSlices(
             Tag,
-            &.{ .event, .agent_updated, .reply_started, .text_delta, .agent_updated },
+            &.{ .agent_updated, .reply_started, .text_delta, .agent_updated },
             try harness.log.tags(arena),
         );
-        try testing.expectEqualStrings("bash", harness.log.events.items[0].event.source);
-        try testing.expectEqualStrings("job 1 ended", harness.log.events.items[0].event.text);
         const sent = harness.request(0).messages;
         try testing.expectEqual(1, sent.len);
         try testing.expectEqualStrings("bash", sent[0].event.source);
@@ -23779,10 +23781,10 @@ test "after an interrupt, an event waits for the next prompt and comes before it
         try harness.interrupt();
         try harness.log.waitForRunEnds(1);
         harness.core.raise("", "bash", "job 1 ended");
-        try harness.log.waitFor(.event, 1);
         // ziglint-ignore: Z026
         _ = try harness.roundTrip(.{ .status = .{} });
         harness.log.collect();
+        try testing.expectEqual(0, harness.log.count(.event));
         try testing.expectEqual(1, countRunning(&harness.log));
 
         try harness.run("next");

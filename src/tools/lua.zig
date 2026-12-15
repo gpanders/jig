@@ -65,7 +65,7 @@ pub const SendPayload = union(enum) {
         source: []const u8,
         text: []const u8,
         run_if_idle: bool = true,
-        visible: bool = true,
+        visible: bool = false,
     },
 };
 
@@ -5404,7 +5404,7 @@ test "lua tool jig.send delivers events, validates arguments, and respects call 
         \\assert(r1.ok == true and e1 == nil and t1 == "sent")
         \\local r2, e2, t2 = jig.send({
         \\  to = { 0, 1 }, event = { source = "watch", text = "done" },
-        \\  interrupt = true, run_if_idle = false, visible = false,
+        \\  interrupt = true, run_if_idle = false, visible = true,
         \\})
         \\assert(r2.ok == true and e2 == nil and t2 == "sent")
         \\local r3, e3, t3 = jig.send({ to = 1, text = "hello" })
@@ -5423,7 +5423,7 @@ test "lua tool jig.send delivers events, validates arguments, and respects call 
     try testing.expectEqualSlices(u32, &.{2}, stub.sent.items[0].to);
     try testing.expect(stub.sent.items[0].is_event);
     try testing.expect(stub.sent.items[0].run_if_idle);
-    try testing.expect(stub.sent.items[0].visible);
+    try testing.expect(!stub.sent.items[0].visible);
     try testing.expectEqualStrings("lua", stub.sent.items[0].source);
     try testing.expectEqualStrings("ping", stub.sent.items[0].text);
     try testing.expect(!stub.sent.items[0].interrupt);
@@ -5435,7 +5435,7 @@ test "lua tool jig.send delivers events, validates arguments, and respects call 
     try testing.expectEqualStrings("done", stub.sent.items[1].text);
     try testing.expect(stub.sent.items[1].interrupt);
     try testing.expect(!stub.sent.items[1].run_if_idle);
-    try testing.expect(!stub.sent.items[1].visible);
+    try testing.expect(stub.sent.items[1].visible);
     try testing.expect(stub.sent.items[1].allow_self);
 
     try testing.expectEqualSlices(u32, &.{1}, stub.sent.items[2].to);

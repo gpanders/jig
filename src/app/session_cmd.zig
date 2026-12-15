@@ -1636,10 +1636,16 @@ test "jig session lifecycle end-to-end against a real fake-model core" {
     try testing.expect(std.mem.find(u8, event_wake.stdout, "\"quiescent\"") != null);
     const events_tail = try runInMemory(arena, io, &env, work, jig_exe, "", &.{ "tail", st.id, "--turns=3", "--json" });
     try testing.expectEqual(exit_ok, events_tail.code);
-    const quiet_at = std.mem.find(u8, events_tail.stdout, "quiet event body").?;
-    const wake_at = std.mem.find(u8, events_tail.stdout, "wake event body").?;
+    try testing.expect(std.mem.find(u8, events_tail.stdout, "quiet event body") == null);
+    try testing.expect(std.mem.find(u8, events_tail.stdout, "wake event body") == null);
+    var sess_dir = try session_dirs.openDir(io, try session_dirs.root(arena, &env), work);
+    defer sess_dir.close(io);
+    const journal_name = try arena.print("{s}.jsonl", .{st.id});
+    const journal_text = try sess_dir.readFileAlloc(io, journal_name, arena, .limited(1 << 20));
+    const quiet_at = std.mem.find(u8, journal_text, "quiet event body").?;
+    const wake_at = std.mem.find(u8, journal_text, "wake event body").?;
     try testing.expect(quiet_at < wake_at);
-    try testing.expect(std.mem.find(u8, events_tail.stdout[quiet_at..wake_at], "\"assistant\"") == null);
+    try testing.expect(std.mem.find(u8, journal_text[quiet_at..wake_at], "\"type\":\"assistant\"") == null);
 
     const events_res = try runInMemory(arena, io, &env, work, jig_exe, "", &.{
         "events", st.id, "--timeout", "0.05",

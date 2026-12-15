@@ -1213,8 +1213,8 @@ pub const Request = struct {
             interrupt: bool = false,
             /// Start idle agents. Defaults to true.
             run_if_idle: bool = true,
-            /// Show the event in the transcript. Defaults to true.
-            visible: bool = true,
+            /// Show the event in the transcript. Defaults to false.
+            visible: bool = false,
         },
         /// Ends the run of the agent with this id. The root agent's id is
         /// the session's id. The agents and the jobs that it started keep

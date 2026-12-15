@@ -1222,7 +1222,7 @@ const PendingEvent = struct {
     /// Whether this event may start a run on an idle agent.
     run_if_idle: bool = true,
     /// Whether UIs show this event in the transcript.
-    visible: bool = true,
+    visible: bool = false,
 
     fn deinit(self: PendingEvent, gpa: Allocator) void {
         self.event.deinit(gpa);
@@ -4125,6 +4125,7 @@ fn replayLiveState(self: *Loop, agent: *Node, stream: bool) void {
         agent.events.lockPointers();
         defer agent.events.unlockPointers();
         for (agent.events.items) |pending| {
+            if (!pending.visible) continue;
             const copy = wire.own(
                 @FieldType(protocol.Message, "event"),
                 gpa,

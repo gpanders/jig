@@ -606,7 +606,7 @@ pub const Event = struct {
     /// Optional MIME-bundled body for UI rendering.
     body: content.Body = &.{},
     /// Whether UIs show this event in the transcript.
-    visible: bool = true,
+    visible: bool = false,
 };
 
 /// A summary took the place of the conversation before the last `kept`

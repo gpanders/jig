@@ -31,7 +31,7 @@ jig = {}
 ---@field text? string Non-empty message text.
 ---@field event? { source: string, text: string } Non-empty `source` and `text` delivered as `<event source="...">`. Fails when 64 events already wait for a recipient.
 ---@field run_if_idle? boolean With `event` only. When false, an idle recipient does not start a run. The event waits for its next run. Defaults to true.
----@field visible? boolean With `event` only. When false, the event still enters model history and the session journal, but UIs skip it in the transcript. Defaults to true.
+---@field visible? boolean With `event` only. When true, UIs also show the event in the transcript. Defaults to false (the event still enters model history and the session journal).
 ---@field interrupt? boolean When true, ends the current turn of each running recipient, so that it reads the message at once. An agent may interrupt only itself or agents below it.
 
 ---@class jig.Context First argument to callbacks invoked by Jig (except `catalog.parse`).
