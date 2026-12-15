@@ -10660,15 +10660,9 @@ test "Session.journaled_cwd stays valid after reload frees a built Place" {
     try testing.expectEqualStrings(b_real, harness.core.root.journaled_cwd.?);
 }
 
-fn fuzzReloadSchedule(input: []const u8) !void {
-    const seed: u64 = if (input.len >= 2)
-        (@as(u64, input[0]) << 8) | input[1]
-    else if (input.len == 1)
-        input[0]
-    else
-        0;
+fn fuzzReloadSchedule(_: void, smith: *testing.Smith) !void {
     var sim: helpers.Sim = undefined;
-    try sim.init(.{ .seed = seed });
+    try sim.init(.{ .decisions = helpers.Sim.fuzzDecisions(smith) });
     defer sim.deinit();
     const io = try sim.io(0);
 
@@ -10820,12 +10814,10 @@ fn fuzzReloadSchedule(input: []const u8) !void {
     try harness.initOptions(io, &steps, options);
     defer harness.deinit();
 
-    const ops = input[if (input.len >= 2) 2 else input.len..];
-    const max_ops = @min(ops.len, 10);
     var busy = false;
     var deltas: usize = 0;
-    for (ops[0..max_ops]) |byte| {
-        switch (byte % 5) {
+    for (0..smith.valueRangeAtMost(u8, 0, 10)) |_| {
+        switch (smith.valueRangeAtMost(u8, 0, 4)) {
             0 => if (!busy and deltas < 12) {
                 harness.script.released.reset();
                 try harness.submit("step");
@@ -10869,11 +10861,11 @@ fn fuzzReloadSchedule(input: []const u8) !void {
 }
 
 test "fuzz in-place reload schedules keep places and generations sound" {
-    try helpers.fuzzBytes(32, fuzzReloadSchedule, &.{
-        &.{ 0, 0, 0, 2, 1, 0, 2, 1, 4 },
-        &.{ 0, 1, 0, 2, 3, 2, 1, 3, 4 },
-        &.{ 0, 2, 2, 2, 0, 2, 3, 1, 4 },
-    });
+    try testing.fuzz({}, fuzzReloadSchedule, .{ .corpus = &.{
+        "\x00\x00\x00\x02\x01\x00\x02\x01\x04",
+        "\x00\x01\x00\x02\x03\x02\x01\x03\x04",
+        "\x00\x02\x02\x02\x00\x02\x03\x01\x04",
+    } });
 }
 
 test "prompts submitted while a restart waits on a background job stay queued and flush on restart" {
@@ -26521,9 +26513,8 @@ const RandomSteps = struct {
 };
 
 fn answerRandomRequests(seed: u64, smith: *testing.Smith) anyerror!void {
-    errdefer std.debug.print("failed with -Dsim-seed={d}\n", .{seed});
     var sim: helpers.Sim = undefined;
-    try sim.init(.{ .seed = seed });
+    try sim.init(.{ .seed = seed, .decisions = helpers.Sim.fuzzDecisions(smith) });
     defer sim.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

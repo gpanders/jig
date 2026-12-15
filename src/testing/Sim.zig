@@ -23,11 +23,22 @@ const simulate_options: mar.World.SimulateOptions = .{ .network = .{ .nodes = 1 
 
 pub const Options = struct {
     seed: u64 = 0,
+    /// Supplies each scheduling, fault and random choice in place of the
+    /// seed, as `fuzzDecisions` does from fuzz input.
+    decisions: ?mar.World.DecisionSource = null,
 };
+
+/// Draws each choice of a world from fuzz input, so the fuzzer steers the
+/// order in which tasks run. `smith` must outlive the world.
+pub const fuzzDecisions = mar.testing.fuzzDecisions;
 
 /// Starts the world. Its clocks start at a fixed time and advance in steps of 1 ms.
 pub fn init(self: *Sim, options: Options) !void {
-    self.world = try .init(std.heap.smp_allocator, .{ .seed = options.seed, .tick_ns = tick_ns });
+    self.world = try .init(std.heap.smp_allocator, .{
+        .seed = options.seed,
+        .tick_ns = tick_ns,
+        .decision_source = options.decisions,
+    });
     errdefer self.world.deinit();
     self.simulation = try self.world.simulate(simulate_options);
 }
