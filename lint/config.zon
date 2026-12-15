@@ -108,7 +108,7 @@
             .{ .path = "testing.zig", .uses = 1 },
             .{ .path = "testing/GuardAllocator.zig", .uses = 6 },
             .{ .path = "tools/bash.zig", .uses = 44 },
-            .{ .path = "tools/mcp.zig", .uses = 3 },
+            .{ .path = "tools/mcp.zig", .uses = 1 },
             .{ .path = "tui/tui.zig", .uses = 1 },
             .{ .path = "web/Cores.zig", .uses = 10 },
             .{ .path = "web/web.zig", .uses = 18 },

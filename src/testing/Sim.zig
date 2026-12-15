@@ -59,6 +59,9 @@ pub fn seeds() mar.testing.Seeds {
     });
 }
 
+/// A Zig function that runs as a simulated child process.
+pub const Program = mar.process.Program;
+
 /// Signals for the simulated children of node 0 of `simulation`.
 pub fn signals(simulation: *const mar.Sim) Signals {
     return .{ .ptr = @constCast(simulation), .send_fn = sendSimulated };
@@ -167,12 +170,12 @@ pub fn onRealAndSimulated(real: std.Io, check: fn (std.Io, []const u8) anyerror!
     }
 }
 
-fn sleepMain(context: *mar.process.Program.Context) u8 {
+fn sleepMain(context: *Program.Context) u8 {
     context.io.sleep(.fromSeconds(30), .awake) catch return 1;
     return 0;
 }
 
-const sleep_program: mar.process.Program = .{ .name = "sleep", .main = sleepMain };
+const sleep_program: Program = .{ .name = "sleep", .main = sleepMain };
 
 fn checkTermEndsGroup(io_: std.Io, sender: Signals) !void {
     var child = try std.process.spawn(io_, .{

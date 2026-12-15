@@ -15,6 +15,7 @@ const sse = @import("../net/sse.zig");
 const helpers = @import("../testing.zig");
 const tripwire = @import("../base/tripwire.zig");
 const Latch = @import("../base/Latch.zig");
+const Signals = @import("../base/Signals.zig");
 const Pending = @import("../base/pending.zig").Pending;
 
 const Allocator = std.mem.Allocator;
@@ -92,6 +93,7 @@ pub const Servers = struct {
     shutdown_wait: Io.Duration = .fromSeconds(2),
     cwd: []const u8 = "",
     sandbox: ?*const sandbox.Sandbox = null,
+    signals: Signals = .os,
     /// Guards the state of each connection.
     lock: Io.Mutex = .init,
     /// Serializes interactive OAuth login flows so only one prompts at a time.
@@ -107,6 +109,8 @@ pub const Servers = struct {
         shutdown_wait: Io.Duration = .fromSeconds(2),
         cwd: []const u8 = "",
         sandbox: ?*const sandbox.Sandbox = null,
+        /// Stops stdio servers.
+        signals: Signals = .os,
     };
 
     const init_tw = tripwire.Module(enum {
@@ -147,6 +151,7 @@ pub const Servers = struct {
             .shutdown_wait = options.shutdown_wait,
             .cwd = cwd,
             .sandbox = options.sandbox,
+            .signals = options.signals,
         };
         for (servers, connections) |server, *connection| {
             try init_tw.check(.init_connection);
@@ -328,7 +333,7 @@ const StdioClient = struct {
             stdin.close(io);
             stdout.close(io);
             stderr.close(io);
-            stopChild(io, &child, self.owner.shutdown_wait);
+            stopChild(io, self.owner.signals, &child, self.owner.shutdown_wait);
             return failHttp(diagnostics, "stdio server closed", .{});
         }
         self.tasks.concurrent(io, stdoutReader, .{ self, stdout }) catch {
@@ -616,9 +621,9 @@ const StdioClient = struct {
             const stdin_opt = self.takeStdinLocked(io);
             if (stdin_opt) |stdin| stdin.close(io);
             self.write_lock.unlock(io);
-            if (child_opt) |*child| stopChild(io, child, self.owner.shutdown_wait);
+            if (child_opt) |*child| stopChild(io, self.owner.signals, child, self.owner.shutdown_wait);
         } else {
-            if (child_opt) |*child| stopChild(io, child, self.owner.shutdown_wait);
+            if (child_opt) |*child| stopChild(io, self.owner.signals, child, self.owner.shutdown_wait);
             self.write_lock.lockUncancelable(io);
             const stdin_opt = self.takeStdinLocked(io);
             if (stdin_opt) |stdin| stdin.close(io);
@@ -651,7 +656,7 @@ const StdioClient = struct {
 
     /// Waits for `child` to exit after stdin closes, escalating to SIGTERM then
     /// SIGKILL without canceling `Child.wait` so the child is always reaped.
-    fn stopChild(io: Io, child: *std.process.Child, wait_dur: Io.Duration) void {
+    fn stopChild(io: Io, signals: Signals, child: *std.process.Child, wait_dur: Io.Duration) void {
         const pid = child.id orelse return;
         const Done = union(enum) {
             exited: std.process.Child.WaitError!std.process.Child.Term,
@@ -661,51 +666,51 @@ const StdioClient = struct {
         var select: Io.Select(Done) = .init(io, &buf);
         defer select.cancelDiscard();
         select.concurrent(.exited, std.process.Child.wait, .{ child, io }) catch {
-            killAndReap(io, child, pid);
+            killAndReap(io, signals, child, pid);
             return;
         };
         var stage: u2 = 0;
         select.concurrent(.tick, Io.sleep, .{ io, wait_dur, .awake }) catch {
-            signalGroup(pid, .KILL);
+            signalGroup(signals, pid, .kill);
             stage = 2;
         };
         for (0..3) |_| {
             const done = select.await() catch {
                 select.cancelDiscard();
-                killAndReap(io, child, pid);
+                killAndReap(io, signals, child, pid);
                 return;
             };
             switch (done) {
                 .exited => return,
                 .tick => if (stage == 0) {
-                    signalGroup(pid, .TERM);
+                    signalGroup(signals, pid, .term);
                     stage = 1;
                     select.concurrent(.tick, Io.sleep, .{ io, wait_dur, .awake }) catch {
-                        signalGroup(pid, .KILL);
+                        signalGroup(signals, pid, .kill);
                         stage = 2;
                     };
                 } else if (stage == 1) {
-                    signalGroup(pid, .KILL);
+                    signalGroup(signals, pid, .kill);
                     stage = 2;
                 },
             }
         }
         select.cancelDiscard();
-        killAndReap(io, child, pid);
+        killAndReap(io, signals, child, pid);
     }
 
-    fn killAndReap(io: Io, child: *std.process.Child, pid: std.process.Child.Id) void {
+    fn killAndReap(io: Io, signals: Signals, child: *std.process.Child, pid: std.process.Child.Id) void {
         if (child.id == null) return;
         const prior = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(prior);
-        signalGroup(pid, .KILL);
+        signalGroup(signals, pid, .kill);
         // ziglint-ignore: Z026
         _ = child.wait(io) catch {};
     }
 
-    fn signalGroup(pid: std.process.Child.Id, sig: std.posix.SIG) void {
+    fn signalGroup(signals: Signals, pid: std.process.Child.Id, signal: Signals.Signal) void {
         // ziglint-ignore: Z026
-        std.posix.kill(-pid, sig) catch {};
+        signals.send(.{ .group = pid }, signal) catch {};
     }
 };
 
@@ -3187,6 +3192,63 @@ test "MCP stdio shutdown escalates to SIGKILL when server ignores stdin EOF and 
     const elapsed_ms = started.untilNow(testing.io, .awake).toMilliseconds();
     try testing.expect(elapsed_ms < 2000);
     try testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(0)));
+}
+
+fn stubbornMain(context: *helpers.Sim.Program.Context) u8 {
+    stubbornServe(context) catch return 1;
+    context.io.sleep(.fromSeconds(30), .awake) catch return 1;
+    return 0;
+}
+
+fn stubbornServe(context: *helpers.Sim.Program.Context) !void {
+    const Request = struct { id: ?u64 = null, method: []const u8 };
+    var in_buffer: [4096]u8 = undefined;
+    var reader = context.stdin.reader(context.io, &in_buffer);
+    var out_buffer: [512]u8 = undefined;
+    var writer = context.stdout.writer(context.io, &out_buffer);
+    while (true) {
+        const line = reader.interface.takeDelimiterInclusive('\n') catch |err| switch (err) {
+            error.EndOfStream => return,
+            else => return err,
+        };
+        const parsed = try std.json.parseFromSlice(Request, std.heap.smp_allocator, line, .{
+            .ignore_unknown_fields = true,
+        });
+        defer parsed.deinit();
+        const id = parsed.value.id orelse continue;
+        if (std.mem.eql(u8, parsed.value.method, "initialize")) {
+            try writer.interface.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":" ++
+                "{{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{{\"tools\":{{}}}}}}}}\n", .{id});
+        } else if (std.mem.eql(u8, parsed.value.method, "tools/list")) {
+            try writer.interface.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"tools\":[]}}}}\n", .{id});
+        }
+        try writer.interface.flush();
+    }
+}
+
+test "MCP stdio shutdown waits, sends SIGTERM to the server's group, then SIGKILL" {
+    const stubborn: helpers.Sim.Program = .{ .name = "stubborn", .main = stubbornMain, .ends_on_term = false };
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        sim.sim.installPrograms(&.{stubborn});
+        const signals = helpers.Sim.signals(&sim.sim);
+        var env: std.process.Environ.Map = .init(testing.allocator);
+        defer env.deinit();
+
+        const servers = try Servers.init(testing.allocator, io, &.{.{
+            .name = "stubborn",
+            .transport = .{ .stdio = .{ .command = &.{"stubborn"}, .sandbox = .disabled } },
+        }}, &env, .{ .signals = signals });
+        servers.start(null);
+        settled(servers);
+        const pid = servers.connections[0].stdio.?.child.?.id.?;
+        const started = Io.Clock.awake.now(io);
+        servers.deinit();
+        try testing.expectEqual(4, started.untilNow(io, .awake).toSeconds());
+        try testing.expectError(error.ProcessNotFound, signals.send(.{ .process = pid }, .term));
+    }
 }
 
 test "MCP toolName sanitizes unsupported characters and caps length at 64" {
