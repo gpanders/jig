@@ -361,6 +361,7 @@ fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxf
                         box.* = .{
                             .fallback = if (task.checked) "\u{2611} " else "\u{2610} ",
                             .icon_name = if (task.checked) "checkbox-checked" else "checkbox-empty",
+                            .cols = tui_icons.icon_cols,
                             .style = if (task.checked) theme.role(.added) else theme.decoration,
                             .child = content,
                             .icons = ctx.icons,
@@ -486,6 +487,7 @@ fn taskCheckbox(arena: Allocator, item: []const Block) ?TaskItem {
 const IconPrefix = struct {
     fallback: []const u8,
     icon_name: []const u8,
+    cols: u16 = 1,
     style: vaxis.Style,
     child: vxfw.Widget,
     icons: ?*tui_icons.Icons = null,
@@ -498,11 +500,12 @@ const IconPrefix = struct {
     fn draw(ptr: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
         const self: *const IconPrefix = @ptrCast(@alignCast(ptr));
         const width = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
-        if (width > 2) if (self.icons) |cache| {
+        const pad_left = self.cols + 1;
+        if (width > pad_left) if (self.icons) |cache| {
             const color = tui_icons.styleForeground(self.style, self.palette);
-            if (try cache.resolveCols(self.icon_name, 1, color, self.palette, ctx.cell_size)) |placed| {
+            if (try cache.resolveCols(self.icon_name, self.cols, color, self.palette, ctx.cell_size)) |placed| {
                 const padding = try ctx.arena.create(vxfw.Padding);
-                padding.* = .{ .child = self.child, .padding = .{ .left = 2 } };
+                padding.* = .{ .child = self.child, .padding = .{ .left = pad_left } };
                 const padded = try padding.widget().draw(ctx);
                 if (padded.size.height == 0) return vxfw.Surface.empty(self.widget());
                 const icon_surf = try tui_icons.iconSurface(ctx.arena, self.widget(), placed, self.style);
@@ -1345,8 +1348,8 @@ test "markdown list bullets and task checkboxes render as vector icons when icon
     const c1 = cellAt(surface, 0, 3).?.image orelse return error.TestUnexpectedResult;
     try testing.expect(b0.img_id != b1.img_id);
     try testing.expect(c0.img_id != c1.img_id);
-    try testing.expectStringStartsWith(try rowText(arena, surface, 2), "  todo");
-    try testing.expectStringStartsWith(try rowText(arena, surface, 3), "  done");
+    try testing.expectStringStartsWith(try rowText(arena, surface, 2), "   todo");
+    try testing.expectStringStartsWith(try rowText(arena, surface, 3), "   done");
 }
 
 test "code blocks preserve lines with language while quotes get a gutter" {

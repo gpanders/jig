@@ -254,7 +254,7 @@ pub const Icons = struct {
         return .{ .id = id, .cols = cols, .rows = 1 };
     }
 
-    /// Resolves a 1-column rotating vector spinner tinted with `color`.
+    /// Resolves a 2-column rotating vector spinner tinted with `color`.
     /// Uses one native kitty animated image when `native_animation` is true,
     /// and cycles cached static frames otherwise.
     pub fn resolveSpinner(
@@ -267,7 +267,7 @@ pub const Icons = struct {
     ) Allocator.Error!?Placement {
         if (!self.enabled) return null;
         if (!self.native_animation) {
-            return self.resolveCols(spinnerFrameName(interval_ms, now_ms), 1, color, palette, cell_size);
+            return self.resolveCols(spinnerFrameName(interval_ms, now_ms), icon_cols, color, palette, cell_size);
         }
         const cell = effectiveCell(cell_size);
         if (self.entries.items.len > 0 and
@@ -277,13 +277,13 @@ pub const Icons = struct {
             self.needs_delete = true;
         }
         self.cell_size = cell;
-        const px_w = @min(cell.width, max_canvas_px);
+        const px_w = @min(cell.width *| icon_cols, max_canvas_px);
         const px_h = @min(cell.height, max_canvas_px);
         const rgb = colorToRgb(color, palette);
         const anim_key = "spinner-anim";
         for (self.entries.items) |entry| {
             if (entry.gap_ms == @max(interval_ms, 1) and entry.key.matches(anim_key, rgb, px_w, px_h, false)) {
-                return .{ .id = entry.id, .cols = 1, .rows = 1 };
+                return .{ .id = entry.id, .cols = icon_cols, .rows = 1 };
             }
         }
         if (self.entries.items.len >= max_entries) {
@@ -315,7 +315,7 @@ pub const Icons = struct {
             .gap_ms = @max(interval_ms, 1),
         });
         self.pending_uploads += 1;
-        return .{ .id = id, .cols = 1, .rows = 1 };
+        return .{ .id = id, .cols = icon_cols, .rows = 1 };
     }
 
     /// Transmits any cached icons placed in `cells` that the terminal lacks.
@@ -735,10 +735,14 @@ const builtins = std.StaticStringMap([]const u8).initComptime(.{
     .{ "border-br-sq", borderSvg("M0 12H6V0") },
     .{
         "dot-filled",
-        "<svg viewBox=\"0 0 24 24\" fill=\"currentColor\">" ++
-            "<circle cx=\"12\" cy=\"12\" r=\"5.5\"/></svg>",
+        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
+            "<circle cx=\"6\" cy=\"12\" r=\"4.6\"/></svg>",
     },
-    .{ "dot-hollow", svg24("<circle cx=\"12\" cy=\"12\" r=\"5.5\"/>") },
+    .{
+        "dot-hollow",
+        "<svg viewBox=\"0 0 12 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\">" ++
+            "<circle cx=\"6\" cy=\"12\" r=\"4.2\"/></svg>",
+    },
     .{
         "ring-0",
         "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.2\">" ++
@@ -760,18 +764,32 @@ const builtins = std.StaticStringMap([]const u8).initComptime(.{
         "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"3.4\">" ++
             "<circle cx=\"12\" cy=\"12\" r=\"8.5\"/></svg>",
     },
-    .{ "chevron-right", "M9 6L15 12L9 18" },
-    .{ "chevron-down", "M6 9L12 15L18 9" },
+    .{
+        "chevron-right",
+        "<svg viewBox=\"0 0 12 24\" fill=\"none\" stroke=\"currentColor\" " ++
+            "stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">" ++
+            "<path d=\"M2.5 5.5L9.5 12L2.5 18.5\"/></svg>",
+    },
+    .{
+        "chevron-down",
+        "<svg viewBox=\"0 0 12 24\" fill=\"none\" stroke=\"currentColor\" " ++
+            "stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">" ++
+            "<path d=\"M1 8.5L6 14.5L11 8.5\"/></svg>",
+    },
     .{
         "bullet-solid",
-        "<svg viewBox=\"0 0 24 24\" fill=\"currentColor\">" ++
-            "<circle cx=\"12\" cy=\"12\" r=\"4.5\"/></svg>",
+        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
+            "<circle cx=\"6\" cy=\"12\" r=\"4.2\"/></svg>",
     },
-    .{ "bullet-hollow", svg24("<circle cx=\"12\" cy=\"12\" r=\"4.5\"/>") },
+    .{
+        "bullet-hollow",
+        "<svg viewBox=\"0 0 12 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\">" ++
+            "<circle cx=\"6\" cy=\"12\" r=\"3.9\"/></svg>",
+    },
     .{
         "bullet-square",
-        "<svg viewBox=\"0 0 24 24\" fill=\"currentColor\">" ++
-            "<rect x=\"8\" y=\"8\" width=\"8\" height=\"8\" rx=\"1.5\"/></svg>",
+        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
+            "<rect x=\"2.2\" y=\"8.2\" width=\"7.6\" height=\"7.6\" rx=\"1.4\"/></svg>",
     },
     .{ "checkbox-empty", svg24("<rect x=\"4\" y=\"4\" width=\"16\" height=\"16\" rx=\"3\"/>") },
     .{

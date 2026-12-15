@@ -1500,6 +1500,10 @@ fn rowEndCol(surface: vxfw.Surface, row: u16) u16 {
         var col: u16 = 0;
         while (col < surface.size.width) : (col += 1) {
             const cell = surface.readCell(col, row);
+            if (cell.image) |placement| {
+                const img_cols: u16 = if (placement.options.size) |sz| sz.cols orelse 1 else 1;
+                end = @max(end, @min(col +| @max(img_cols, 1), surface.size.width));
+            }
             if (cell.char.grapheme.len > 0 and !std.mem.eql(u8, cell.char.grapheme, " ")) {
                 const width: u16 = @max(cell.char.width, 1);
                 end = @max(end, @min(col +| width, surface.size.width));

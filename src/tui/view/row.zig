@@ -182,8 +182,8 @@ fn pieceOf(
                             .col = @intCast(@min(width, std.math.maxInt(u16))),
                             .placed = icon,
                         });
-                        text.appendAssumeCapacity(.{ .text = " ", .style = spin_style });
-                        width += 1;
+                        text.appendAssumeCapacity(.{ .text = "  ", .style = spin_style });
+                        width += 2;
                         continue;
                     }
                 };
@@ -206,16 +206,13 @@ fn pieceOf(
         if (span.icon) |icon_name| {
             if (frame.icons) |cache| {
                 const fg = tui_icons.styleForeground(rendered_style, frame.palette);
-                const compact = std.mem.startsWith(u8, icon_name, "ring-");
-                const cols: u16 = if (compact) 1 else tui_icons.icon_cols;
-                if (try cache.resolveCols(icon_name, cols, fg, frame.palette, ctx.cell_size)) |placed| {
+                if (try cache.resolve(icon_name, fg, frame.palette, ctx.cell_size)) |placed| {
                     try key_spans.append(ctx.arena, .{
                         .col = @intCast(@min(width, std.math.maxInt(u16))),
                         .placed = placed,
                     });
-                    const pad_str = if (compact) "  " else "   ";
-                    text.appendAssumeCapacity(.{ .text = pad_str, .style = rendered_style });
-                    width += pad_str.len;
+                    text.appendAssumeCapacity(.{ .text = "   ", .style = rendered_style });
+                    width += 3;
                 }
             }
         }
