@@ -601,9 +601,11 @@ export class Transcript {
       for (const message of chunk.messages) builder.handle(message);
       builder.settle();
       for (const [id, tool] of builder.tools) if (!this.tools.has(id)) this.tools.set(id, tool);
+      join(items, built, null);
       built.unshift(...items);
       count += chunk.messages.length;
     }
+    join(built, this.items, this.#main.run);
     this.items.unshift(...built);
     this.#countOlder();
     return true;
@@ -649,6 +651,40 @@ export class Transcript {
     this.resets += 1;
     this.#countOlder();
   }
+}
+
+// Puts the calls at the start of `newer` in one group with the calls at the
+// end of `older`, as a single build of both would. `run` is the run that
+// `newer` builds into, if any.
+function join(older: Item[], newer: Item[], run: Builder["run"]) {
+  const quiet = (item: Item) => item.kind === "thinking" && app.options.thinking === "hidden";
+  let last = older.length - 1;
+  while (last >= 0 && quiet(older[last])) last -= 1;
+  let first = 0;
+  while (first < newer.length && quiet(newer[first])) first += 1;
+  const before = older[last];
+  const after = newer[first];
+  if (!before || !after) return;
+  if (before.kind !== "tool" && before.kind !== "group") return;
+  if (after.kind !== "tool" && after.kind !== "group") return;
+
+  const calls = before.kind === "group" ? before.calls : [before];
+  let group: Group;
+  if (after.kind === "group") group = after;
+  else {
+    group = new Group();
+    group.current = run?.calls[0] === after;
+    group.calls.push(after);
+  }
+
+  group.calls.unshift(...calls);
+  for (const tool of group.calls) tool.group = group;
+  if (run && run.calls[0] === group.calls[calls.length]) {
+    run.calls.unshift(...calls);
+    run.group = group;
+  }
+  older[last] = group;
+  newer.splice(first, 1);
 }
 
 // Splits the messages where the builder's state starts again: at a prompt,

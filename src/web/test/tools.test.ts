@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import { MIN_RUNNING_MS, presentation, SHOW_DELAY_MS, Transcript } from "../src/transcript/model.svelte.ts";
-import type { Tool } from "../src/transcript/model.svelte.ts";
+import type { Tool, TranscriptMessage } from "../src/transcript/model.svelte.ts";
 
 import { app } from "../src/state.svelte.ts";
 
@@ -225,5 +225,59 @@ test("active groups survive model waits and settle on visible prose or idle", ()
     assert.equal(group.calls[0].groupOpen, true);
     assert.equal(group.calls[4].open, true);
     transcript.dispose();
+  }
+});
+
+test("paged replay groups calls as a single replay does", () => {
+  app.options.tools = "coalesced";
+  const messages: TranscriptMessage[] = [
+    { method: "user_message", params: { text: "go", time: 1, from: "", images: [] } },
+  ];
+  const starts = [1];
+  for (let index = 1; index <= 13; index += 1) {
+    const id = String(index);
+    if (index % 3 === 1) {
+      starts.push(messages.length);
+      messages.push({ method: "reply_started", params: { time: 1 } });
+      messages.push({ method: "thinking_delta", params: "hmm" });
+    }
+    if (index % 3 !== 1) starts.push(messages.length);
+    messages.push({ method: "tool_call", params: { id, parent: null, name: "bash", summary: empty, body: [] } });
+    messages.push({
+      method: "tool_result",
+      params: { call_id: id, is_error: index === 7, summary: empty, body: [], time: 0, elapsed_ms: null },
+    });
+  }
+  messages.push({ method: "reply", params: { text: "done", thinking: "", time: 2 } });
+
+  const shape = (transcript: Transcript) => transcript.items.map((item) =>
+    item.kind === "group" ? `group:${item.calls.map((tool) => tool.call.id).join(",")}:${item.current}`
+    : item.kind === "tool" ? `tool:${item.call.id}`
+    : item.kind
+  );
+  const replay = (transcript: Transcript, page: TranscriptMessage[], prepend: boolean, cursor: number | null) => {
+    transcript.handle({ method: "replay_started", params: { prepend } });
+    for (const message of page) transcript.handle(message);
+    transcript.handle({ method: "replay_ended", params: { cursor } });
+  };
+
+  for (const end of [messages.length, messages.length - 1]) {
+    const whole = new Transcript({ running: () => true, fetch: () => {} });
+    replay(whole, messages.slice(0, end), false, null);
+    const expected = shape(whole);
+    whole.dispose();
+
+    for (const first of starts) {
+      for (const second of starts.filter((start) => start > first)) {
+        const paged = new Transcript({ running: () => true, fetch: () => {} });
+        replay(paged, messages.slice(second, end), false, 1);
+        replay(paged, messages.slice(first, second), true, 0);
+        while (paged.buildOlder());
+        replay(paged, messages.slice(0, first), true, null);
+        while (paged.buildOlder());
+        assert.deepEqual(shape(paged), expected, `pages at ${first} and ${second}, end ${end}`);
+        paged.dispose();
+      }
+    }
   }
 });
