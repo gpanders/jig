@@ -18,7 +18,7 @@ const default_cell: vxfw.Size = .{ .width = 10, .height = 20 };
 const min_cell_w: u16 = 4;
 const min_cell_h: u16 = 8;
 const max_canvas_px: u16 = 128;
-const max_entries: usize = 256;
+const max_entries: usize = 1024;
 
 /// One user-configured icon override from `ui.options.icons`.
 /// A null `source` disables the named icon.
@@ -67,12 +67,15 @@ const OwnedOverride = struct {
 /// Cache of rasterized UI icons, user overrides, and kitty graphics upload state.
 pub const Icons = struct {
     gpa: Allocator,
+    ids: images.IdAllocator = .{},
     enabled: bool = true,
     native_animation: bool = false,
     overrides: std.ArrayList(OwnedOverride) = .empty,
     entries: std.ArrayList(Entry) = .empty,
+    by_id: std.AutoHashMapUnmanaged(u32, usize) = .empty,
+    retired_ids: std.ArrayList(u32) = .empty,
     cell_size: vxfw.Size = .{},
-    needs_delete: bool = false,
+    generation: u32 = 0,
     pending_uploads: usize = 0,
 
     pub fn init(gpa: Allocator) Icons {
@@ -82,20 +85,36 @@ pub const Icons = struct {
     pub fn deinit(self: *Icons) void {
         self.clearEntries();
         self.entries.deinit(self.gpa);
+        self.by_id.deinit(self.gpa);
+        self.retired_ids.deinit(self.gpa);
         self.clearOverrides();
         self.overrides.deinit(self.gpa);
         self.* = undefined;
     }
 
     fn clearEntries(self: *Icons) void {
+        const dropped = self.entries.items.len;
         for (self.entries.items) |entry| {
+            if (entry.uploaded) self.retired_ids.appendAssumeCapacity(entry.id);
             self.gpa.free(entry.key.name);
             self.gpa.free(entry.rgba_b64);
             for (entry.extra_frames) |frame| self.gpa.free(frame);
             if (entry.extra_frames.len > 0) self.gpa.free(entry.extra_frames);
         }
         self.entries.clearRetainingCapacity();
+        self.by_id.clearRetainingCapacity();
         self.pending_uploads = 0;
+        if (dropped > 0) self.generation +%= 1;
+    }
+
+    fn appendEntry(self: *Icons, entry: Entry) Allocator.Error!void {
+        const index = self.entries.items.len;
+        try self.entries.ensureUnusedCapacity(self.gpa, 1);
+        try self.by_id.ensureUnusedCapacity(self.gpa, 1);
+        try self.retired_ids.ensureTotalCapacity(self.gpa, self.retired_ids.items.len + self.entries.items.len + 1);
+        self.entries.appendAssumeCapacity(entry);
+        self.by_id.putAssumeCapacityNoClobber(entry.id, index);
+        self.pending_uploads += 1;
     }
 
     fn clearOverrides(self: *Icons) void {
@@ -130,7 +149,6 @@ pub const Icons = struct {
         self.enabled = enabled;
         if (self.entries.items.len > 0) {
             self.clearEntries();
-            self.needs_delete = true;
         }
         return true;
     }
@@ -178,7 +196,7 @@ pub const Icons = struct {
     }
 
     /// Returns a cached or freshly rasterized icon placement sized to `cols`
-    /// terminal columns, tinted with `color`.
+    /// terminal columns and 1 row, tinted with `color`.
     pub fn resolveCols(
         self: *Icons,
         name: []const u8,
@@ -187,7 +205,20 @@ pub const Icons = struct {
         palette: *const ui_spinner.Palette,
         cell_size: vxfw.Size,
     ) Allocator.Error!?Placement {
-        return self.resolveInner(name, cols, color, palette, cell_size, false);
+        return self.resolveInner(name, cols, 1, color, palette, cell_size, false);
+    }
+
+    /// Returns a cached or freshly rasterized icon placement sized to `icon_cols`
+    /// by `rows` terminal cells, tinted with `color`.
+    pub fn resolveRows(
+        self: *Icons,
+        name: []const u8,
+        rows: u16,
+        color: vaxis.Color,
+        palette: *const ui_spinner.Palette,
+        cell_size: vxfw.Size,
+    ) Allocator.Error!?Placement {
+        return self.resolveInner(name, icon_cols, rows, color, palette, cell_size, false);
     }
 
     /// Like `resolveCols`, but renders the SVG edge-to-edge without icon margin
@@ -200,40 +231,52 @@ pub const Icons = struct {
         palette: *const ui_spinner.Palette,
         cell_size: vxfw.Size,
     ) Allocator.Error!?Placement {
-        return self.resolveInner(name, cols, color, palette, cell_size, true);
+        return self.resolveInner(name, cols, 1, color, palette, cell_size, true);
+    }
+
+    /// Like `resolveBleed`, sized to `cols` by `rows` terminal cells.
+    pub fn resolveBleedRows(
+        self: *Icons,
+        name: []const u8,
+        cols: u16,
+        rows: u16,
+        color: vaxis.Color,
+        palette: *const ui_spinner.Palette,
+        cell_size: vxfw.Size,
+    ) Allocator.Error!?Placement {
+        return self.resolveInner(name, cols, rows, color, palette, cell_size, true);
     }
 
     fn resolveInner(
         self: *Icons,
         name: []const u8,
         cols: u16,
+        rows: u16,
         color: vaxis.Color,
         palette: *const ui_spinner.Palette,
         cell_size: vxfw.Size,
         bleed: bool,
     ) Allocator.Error!?Placement {
-        if (cols == 0) return null;
+        if (cols == 0 or rows == 0) return null;
         const source = self.sourceFor(name) orelse return null;
         const cell = effectiveCell(cell_size);
         if (self.entries.items.len > 0 and
             (self.cell_size.width != cell.width or self.cell_size.height != cell.height))
         {
             self.clearEntries();
-            self.needs_delete = true;
         }
         self.cell_size = cell;
 
         const px_w = @min(cell.width *| cols, max_canvas_px);
-        const px_h = @min(cell.height, max_canvas_px);
+        const px_h = @min(cell.height *| rows, max_canvas_px);
         const rgb = colorToRgb(color, palette);
         for (self.entries.items) |entry| {
             if (entry.gap_ms == 0 and entry.key.matches(name, rgb, px_w, px_h, bleed)) {
-                return .{ .id = entry.id, .cols = cols, .rows = 1 };
+                return .{ .id = entry.id, .cols = cols, .rows = rows };
             }
         }
         if (self.entries.items.len >= max_entries) {
             self.clearEntries();
-            self.needs_delete = true;
         }
 
         const rgba_b64 = (if (bleed)
@@ -244,14 +287,13 @@ pub const Icons = struct {
         const name_copy = try self.gpa.dupe(u8, name);
         errdefer self.gpa.free(name_copy);
 
-        const id = images.ui_base + @as(u32, @intCast(self.entries.items.len)) + 1;
-        try self.entries.append(self.gpa, .{
+        const id = self.ids.next();
+        try self.appendEntry(.{
             .id = id,
             .key = .{ .name = name_copy, .rgb = rgb, .width = px_w, .height = px_h, .bleed = bleed },
             .rgba_b64 = rgba_b64,
         });
-        self.pending_uploads += 1;
-        return .{ .id = id, .cols = cols, .rows = 1 };
+        return .{ .id = id, .cols = cols, .rows = rows };
     }
 
     /// Resolves a 2-column rotating vector spinner tinted with `color`.
@@ -265,31 +307,42 @@ pub const Icons = struct {
         palette: *const ui_spinner.Palette,
         cell_size: vxfw.Size,
     ) Allocator.Error!?Placement {
-        if (!self.enabled) return null;
+        return self.resolveSpinnerRows(interval_ms, now_ms, 1, color, palette, cell_size);
+    }
+
+    /// Like `resolveSpinner`, sized to `rows` terminal rows.
+    pub fn resolveSpinnerRows(
+        self: *Icons,
+        interval_ms: u16,
+        now_ms: i64,
+        rows: u16,
+        color: vaxis.Color,
+        palette: *const ui_spinner.Palette,
+        cell_size: vxfw.Size,
+    ) Allocator.Error!?Placement {
+        if (!self.enabled or rows == 0) return null;
         const effective_ms = spinnerStepMs(interval_ms);
         if (!self.native_animation) {
-            return self.resolveCols(spinnerFrameName(effective_ms, now_ms), icon_cols, color, palette, cell_size);
+            return self.resolveRows(spinnerFrameName(effective_ms, now_ms), rows, color, palette, cell_size);
         }
         const cell = effectiveCell(cell_size);
         if (self.entries.items.len > 0 and
             (self.cell_size.width != cell.width or self.cell_size.height != cell.height))
         {
             self.clearEntries();
-            self.needs_delete = true;
         }
         self.cell_size = cell;
         const px_w = @min(cell.width *| icon_cols, max_canvas_px);
-        const px_h = @min(cell.height, max_canvas_px);
+        const px_h = @min(cell.height *| rows, max_canvas_px);
         const rgb = colorToRgb(color, palette);
         const anim_key = "spinner-anim";
         for (self.entries.items) |entry| {
             if (entry.gap_ms == effective_ms and entry.key.matches(anim_key, rgb, px_w, px_h, false)) {
-                return .{ .id = entry.id, .cols = icon_cols, .rows = 1 };
+                return .{ .id = entry.id, .cols = icon_cols, .rows = rows };
             }
         }
         if (self.entries.items.len >= max_entries) {
             self.clearEntries();
-            self.needs_delete = true;
         }
         const first_src = self.sourceFor(spinner_frame_names[0]) orelse return null;
         const first_b64 = (try svg.rasterizeBase64(self.gpa, first_src, rgb, px_w, px_h)) orelse return null;
@@ -307,16 +360,15 @@ pub const Icons = struct {
         }
         const name_copy = try self.gpa.dupe(u8, anim_key);
         errdefer self.gpa.free(name_copy);
-        const id = images.ui_base + @as(u32, @intCast(self.entries.items.len)) + 1;
-        try self.entries.append(self.gpa, .{
+        const id = self.ids.next();
+        try self.appendEntry(.{
             .id = id,
             .key = .{ .name = name_copy, .rgb = rgb, .width = px_w, .height = px_h, .bleed = false },
             .rgba_b64 = first_b64,
             .extra_frames = extras,
             .gap_ms = effective_ms,
         });
-        self.pending_uploads += 1;
-        return .{ .id = id, .cols = icon_cols, .rows = 1 };
+        return .{ .id = id, .cols = icon_cols, .rows = rows };
     }
 
     /// Resolves a 1-column native kitty animated pulsing vector icon tinted with
@@ -330,28 +382,39 @@ pub const Icons = struct {
         palette: *const ui_spinner.Palette,
         cell_size: vxfw.Size,
     ) Allocator.Error!?Placement {
-        if (!self.enabled or !self.native_animation) return null;
+        return self.resolvePulseRows(name, period_ms, 1, color, palette, cell_size);
+    }
+
+    /// Like `resolvePulse`, sized to `rows` terminal rows.
+    pub fn resolvePulseRows(
+        self: *Icons,
+        name: []const u8,
+        period_ms: u16,
+        rows: u16,
+        color: vaxis.Color,
+        palette: *const ui_spinner.Palette,
+        cell_size: vxfw.Size,
+    ) Allocator.Error!?Placement {
+        if (!self.enabled or !self.native_animation or rows == 0) return null;
         const source = self.sourceFor(name) orelse return null;
         const cell = effectiveCell(cell_size);
         if (self.entries.items.len > 0 and
             (self.cell_size.width != cell.width or self.cell_size.height != cell.height))
         {
             self.clearEntries();
-            self.needs_delete = true;
         }
         self.cell_size = cell;
         const px_w = @min(cell.width, max_canvas_px);
-        const px_h = @min(cell.height, max_canvas_px);
+        const px_h = @min(cell.height *| rows, max_canvas_px);
         const rgb = colorToRgb(color, palette);
         const gap_ms = pulseGapMs(period_ms);
         for (self.entries.items) |entry| {
             if (entry.gap_ms == gap_ms and entry.key.matches(name, rgb, px_w, px_h, false)) {
-                return .{ .id = entry.id, .cols = 1, .rows = 1 };
+                return .{ .id = entry.id, .cols = 1, .rows = rows };
             }
         }
         if (self.entries.items.len >= max_entries) {
             self.clearEntries();
-            self.needs_delete = true;
         }
         var factors: [pulse_frame_count]f64 = undefined;
         for (0..pulse_frame_count) |i| {
@@ -374,39 +437,47 @@ pub const Icons = struct {
         }
         const name_copy = try self.gpa.dupe(u8, name);
         errdefer self.gpa.free(name_copy);
-        const id = images.ui_base + @as(u32, @intCast(self.entries.items.len)) + 1;
-        try self.entries.append(self.gpa, .{
+        const id = self.ids.next();
+        try self.appendEntry(.{
             .id = id,
             .key = .{ .name = name_copy, .rgb = rgb, .width = px_w, .height = px_h, .bleed = false },
             .rgba_b64 = series.first,
             .extra_frames = series.extras,
             .gap_ms = gap_ms,
         });
-        self.pending_uploads += 1;
-        return .{ .id = id, .cols = 1, .rows = 1 };
+        return .{ .id = id, .cols = 1, .rows = rows };
     }
 
-    /// Transmits any cached icons placed in `cells` that the terminal lacks.
+    /// Transmits any cached icons placed in `cells` that the terminal lacks,
+    /// and deletes previously uploaded icons evicted since the last frame.
     pub fn send(
         self: *Icons,
         vx: ?*vaxis.Vaxis,
         writer: *std.Io.Writer,
         cells: []const vaxis.Cell,
     ) (Allocator.Error || std.Io.Writer.Error)!void {
-        if (!self.needs_delete and self.pending_uploads == 0) return;
-        if (self.needs_delete) {
-            self.needs_delete = false;
-            try images.Uploads.deleteRange(vx, writer, images.ui_base);
+        if (self.retired_ids.items.len == 0 and self.pending_uploads == 0) return;
+        if (self.retired_ids.items.len > 0) {
+            for (self.retired_ids.items) |id| {
+                try images.freeImage(vx, writer, id);
+            }
+            self.retired_ids.clearRetainingCapacity();
         }
         if (self.pending_uploads == 0) return;
         for (cells) |cell| {
             const placement = cell.image orelse continue;
-            if (placement.img_id <= images.ui_base) continue;
-            const index = placement.img_id - images.ui_base - 1;
-            if (index >= self.entries.items.len) continue;
+            const index = self.by_id.get(placement.img_id) orelse continue;
             const entry = &self.entries.items[index];
             if (entry.uploaded) continue;
-            try images.transmitRgba(writer, entry.id, entry.key.width, entry.key.height, entry.rgba_b64);
+            try images.transmitRgba(
+                vx,
+                self.gpa,
+                writer,
+                entry.id,
+                entry.key.width,
+                entry.key.height,
+                entry.rgba_b64,
+            );
             if (entry.extra_frames.len > 0) {
                 for (entry.extra_frames) |frame_b64| {
                     try images.transmitFrame(
@@ -742,6 +813,7 @@ const builtins = std.StaticStringMap([]const u8).initComptime(.{
     },
     .{ "check", "M4.5 12.5L9.5 17.5L19.5 6.5" },
     .{ "close", "M6 6L18 18M18 6L6 18" },
+    .{ "plus", "M12 5V19M5 12H19" },
     .{ "maximize", "M14 4H20V10M20 4L13.5 10.5M10 20H4V14M4 20L10.5 13.5" },
     .{ "minimize", "M4 14H10V20M10 14L4 20M20 10H14V4M14 10L20 4" },
     .{
@@ -919,6 +991,25 @@ const builtins = std.StaticStringMap([]const u8).initComptime(.{
             "<path d=\"M0 0A12 12 0 0 1 0 24Z\"/></svg>",
     },
     .{
+        "pane-focus",
+        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
+            "<rect x=\"0\" y=\"0\" width=\"3.5\" height=\"24\"/></svg>",
+    },
+    .{
+        "split-right",
+        "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" " ++
+            "stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\">" ++
+            "<rect x=\"3\" y=\"4\" width=\"18\" height=\"16\" rx=\"2\"/>" ++
+            "<path d=\"M12 4v16\"/></svg>",
+    },
+    .{
+        "split-down",
+        "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" " ++
+            "stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\">" ++
+            "<rect x=\"3\" y=\"4\" width=\"18\" height=\"16\" rx=\"2\"/>" ++
+            "<path d=\"M3 12h18\"/></svg>",
+    },
+    .{
         "scroll-single",
         "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
             "<rect x=\"4\" y=\"2\" width=\"4\" height=\"20\" rx=\"2\"/></svg>",
@@ -1078,13 +1169,49 @@ test "resolve caches named built-ins, supports overrides, and transmits on send"
         .{ .name = "terminal", .source = null },
         .{ .name = "custom", .source = "M4 4L20 20" },
     }));
-    try testing.expect(cache.needs_delete);
+    try testing.expectEqual(@as(usize, 1), cache.retired_ids.items.len);
     try testing.expectEqual(@as(?Placement, null), try cache.resolve("terminal", .default, &palette, cell));
     const custom = (try cache.resolve("custom", .default, &palette, cell)).?;
-    try testing.expect(custom.id > images.ui_base);
+    try testing.expect(custom.id != term.id);
 
     try testing.expect(try cache.configure(false, &.{}));
     try testing.expectEqual(@as(?Placement, null), try cache.resolve("copy", .default, &palette, cell));
+}
+
+test "clearing the icon cache reserves fresh ids from vaxis and frees retired uploads" {
+    var env_map = try std.testing.environ.createMap(testing.allocator);
+    defer env_map.deinit();
+    var vx = try vaxis.init(testing.io, testing.allocator, &env_map, .{});
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    defer vx.deinit(testing.allocator, &out.writer);
+    vx.caps.kitty_graphics = true;
+
+    var cache: Icons = .init(testing.allocator);
+    defer cache.deinit();
+    cache.ids.vx = &vx;
+    const palette: ui_spinner.Palette = .{};
+    const cell1: vxfw.Size = .{ .width = 10, .height = 20 };
+    const cell2: vxfw.Size = .{ .width = 12, .height = 24 };
+
+    const bullet = (try cache.resolveCols("bullet-solid", 1, .default, &palette, cell1)).?;
+    const bullet_cells = [_]vaxis.Cell{.{
+        .char = .{ .grapheme = " ", .width = 1 },
+        .image = .{ .img_id = bullet.id, .options = .{} },
+    }};
+    try cache.send(&vx, &out.writer, &bullet_cells);
+    try testing.expect(std.mem.find(u8, out.written(), "f=32") != null);
+
+    out.clearRetainingCapacity();
+    const gen0 = cache.generation;
+    const pill = (try cache.resolveBleed("pill-right", 1, .default, &palette, cell2)).?;
+    try testing.expect(cache.generation != gen0);
+    try testing.expect(pill.id != bullet.id);
+
+    try cache.send(&vx, &out.writer, &bullet_cells);
+    const want_del = try testing.allocator.print("\x1b_Ga=d,d=I,i={d},q=1\x1b\\", .{bullet.id});
+    defer testing.allocator.free(want_del);
+    try testing.expectEqualStrings(want_del, out.written());
 }
 
 test "paintBorders replaces rounded corners, hairlines, and tees with vector tiles" {

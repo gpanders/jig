@@ -530,6 +530,12 @@ pub const Tui = struct {
         errdefer self.tty.deinit();
         self.vx = try vaxis.init(self.io, self.gpa, env_map, .{});
         errdefer self.vx.deinit(self.gpa, self.tty.writer());
+        self.icons.ids.vx = &self.vx;
+        self.workspace.attachVaxis(&self.vx);
+        errdefer {
+            self.icons.ids.vx = null;
+            self.workspace.attachVaxis(null);
+        }
         self.vx.setPasteAllocator(self.gpa);
         self.env_map = env_map;
         self.home = env_map.get("HOME");
@@ -859,6 +865,8 @@ pub const Tui = struct {
         }
         self.loop.stop();
         self.loop.queue.close(error.Closed);
+        self.icons.ids.vx = null;
+        self.workspace.attachVaxis(null);
         self.vx.deinit(self.gpa, writer);
         self.tty.deinit();
     }
@@ -2379,9 +2387,9 @@ pub const Tui = struct {
                 if (prompt.feed == feed) prompt.feed = null;
             }
         }
-        if (self.opened and self.vx.caps.kitty_graphics and feed.transcript.images.data.items.len > 0) {
+        if (self.opened and self.vx.caps.kitty_graphics) {
             // ziglint-ignore: Z026 -- best-effort kitty graphics cleanup on feed drop
-            images.Uploads.deleteRange(&self.vx, self.tty.writer(), feed.transcript.images.base) catch {};
+            feed.uploads.deleteAll(&self.vx, self.tty.writer()) catch {};
         }
         self.workspace.dropFeed(self.gpa, feed);
     }
@@ -6521,9 +6529,14 @@ pub const Tui = struct {
         }
         self.screen.dividers = screen_divs;
         defer self.screen.dividers = &.{};
+        const icon_gen_before = self.icons.generation;
         self.screen.tabs = if (self.workspace.tabs.items.len > 1) try self.tabBar(arena) else &.{};
         defer self.screen.tabs = &.{};
         try self.screen.render(win, panes);
+        if (self.icons.generation != icon_gen_before) {
+            self.dirty = true;
+            self.urgent_frame = true;
+        }
     }
 };
 

@@ -155,7 +155,7 @@ test "each row of a picture shows its own slice of the image" {
 test "picture renders Unicode placeholder cells when placeholder mode is enabled" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const id: u32 = images.first_base + 1;
+    const id: u32 = 0x0100_0101;
     const picture: Picture = .{ .picture = .{ .id = id, .width = 40, .height = 40 }, .placeholder = true };
     const surface = try picture.widget().draw(.{
         .arena = arena_state.allocator(),

@@ -254,6 +254,8 @@ pub const View = struct {
     theme: themes.Theme = themes.default,
     builder: transcript_view.Builder,
     memo: Memo,
+    /// Last seen `Icons.generation`, used to drop memoized surfaces after icon cache resets.
+    icons_generation: u32 = 0,
     look: Look = .default,
     heights: transcript_view.Heights,
     prompt: Prompt,
@@ -1231,6 +1233,11 @@ pub const View = struct {
 
         self.prompt.editor.width_method = width_method;
         self.memo.width_method = width_method;
+        const icon_gen = if (self.builder.icons) |icons| icons.generation else 0;
+        if (icon_gen != self.icons_generation) {
+            self.icons_generation = icon_gen;
+            self.clearMemo();
+        }
     }
 
     /// Keeps `drawn` as the last frame and highlights the selection on it in

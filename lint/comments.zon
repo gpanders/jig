@@ -58,7 +58,6 @@
         .{ .path = "tui/chrome.zig", .lines = 6 },
         .{ .path = "tui/clipboard.zig", .lines = 2 },
         .{ .path = "tui/editor.zig", .lines = 4 },
-        .{ .path = "tui/images.zig", .lines = 1 },
         .{ .path = "tui/layout.zig", .lines = 1 },
         .{ .path = "tui/local_time.zig", .lines = 1 },
         .{ .path = "tui/options.zig", .lines = 7 },

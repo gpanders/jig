@@ -1,16 +1,15 @@
-//! Tabs, panes, feeds, saved session layouts, layout placement, and image id
-//! slot allocation for the TUI.
+//! Tabs, panes, feeds, saved session layouts, and layout placement for the TUI.
 
 const Workspace = @This();
 
 const std = @import("std");
 const testing = std.testing;
+const vaxis = @import("vaxis");
 const protocol = @import("../protocol/protocol.zig");
 const tripwire = @import("../base/tripwire.zig");
 const Feed = @import("Feed.zig");
 const Pane = @import("Pane.zig");
 const layout = @import("layout.zig");
-const images = @import("images.zig");
 const syntax = @import("text/syntax.zig");
 const transcripts = @import("transcript.zig");
 const tui_options = @import("options.zig");
@@ -26,8 +25,8 @@ tabs: std.ArrayList(Tab) = .empty,
 tab: u16 = 0,
 /// The tabs of the sessions that showed before, oldest first.
 saved: std.ArrayList(Saved) = .empty,
-/// The image id base of the next feed.
-image_base: u32 = images.first_base,
+/// Connected vaxis instance used to reserve kitty graphics image IDs.
+vx: ?*vaxis.Vaxis = null,
 
 pub const saved_max = 8;
 pub const min_pane_width = 20;
@@ -127,7 +126,7 @@ pub const place_tw = tripwire.Module(enum {
 /// Creates the initial root feed, pane, and tab.
 pub fn initRoot(self: *Workspace, gpa: std.mem.Allocator, io: std.Io, languages: *syntax.Languages) !void {
     const feed = try Feed.create(gpa, languages);
-    feed.transcript.images.base = self.nextImageBase();
+    feed.transcript.images.ids.vx = self.vx;
     self.feeds.append(gpa, feed) catch |err| {
         feed.destroy(gpa);
         return err;
@@ -275,32 +274,13 @@ pub fn setLanguages(self: *Workspace, languages: *syntax.Languages) void {
     }
 }
 
-pub fn nextImageBase(self: *Workspace) u32 {
-    const span = images.Images.span;
-    const min_base = images.first_base;
-    const max_base = images.ui_base - span;
-    var candidate = self.image_base;
-    if (candidate < min_base or candidate > max_base) candidate = min_base;
-    var attempts: u32 = 0;
-    const slots = (max_base - min_base) / span + 1;
-    while (attempts < slots) : (attempts += 1) {
-        if ((candidate & 0x00ff_ff00) != 0 and !self.imageBaseInUse(candidate)) break;
-        candidate = if (candidate <= max_base - span) candidate + span else min_base;
-    }
-    var next = if (candidate <= max_base - span) candidate + span else min_base;
-    if ((next & 0x00ff_ff00) == 0) {
-        next = if (next <= max_base - span) next + span else min_base;
-    }
-    self.image_base = next;
-    return candidate;
-}
-
-pub fn imageBaseInUse(self: *const Workspace, base: u32) bool {
-    for (self.feeds.items) |feed| if (feed.transcript.images.base == base) return true;
+/// Connects or disconnects `vx` on every live and saved feed's image ID allocator.
+pub fn attachVaxis(self: *Workspace, vx: ?*vaxis.Vaxis) void {
+    self.vx = vx;
+    for (self.feeds.items) |feed| feed.transcript.images.ids.vx = vx;
     for (self.saved.items) |saved| {
-        for (saved.feeds.items) |feed| if (feed.transcript.images.base == base) return true;
+        for (saved.feeds.items) |feed| feed.transcript.images.ids.vx = vx;
     }
-    return false;
 }
 
 /// The part of `screen_area` that the panes of a tab share, reserving a top
@@ -433,7 +413,7 @@ pub fn addFeed(
     const feed = try Feed.create(gpa, defaults.languages);
     errdefer feed.destroy(gpa);
     if (stored.len > 0) feed.agent = try gpa.dupe(u8, stored);
-    feed.transcript.images.base = self.nextImageBase();
+    feed.transcript.images.ids.vx = self.vx;
     feed.transcript.setThinking(defaults.thinking);
     feed.transcript.setTools(defaults.tools);
     feed.activity.timing = .{ .delay_ms = self.pane.feed.activity.timing.delay_ms };
@@ -572,7 +552,7 @@ fn addSurfaceFeed(
     const feed = try Feed.create(gpa, defaults.languages);
     errdefer feed.destroy(gpa);
     feed.surface = try gpa.dupe(u8, surface_id);
-    feed.transcript.images.base = self.nextImageBase();
+    feed.transcript.images.ids.vx = self.vx;
     feed.transcript.setThinking(defaults.thinking);
     feed.transcript.setTools(defaults.tools);
     try self.feeds.append(gpa, feed);
@@ -753,7 +733,7 @@ fn rootLayout(self: *Workspace, gpa: std.mem.Allocator, io: std.Io, defaults: De
     try shown.tabs.ensureTotalCapacity(gpa, 1);
     const feed = try Feed.create(gpa, defaults.languages);
     shown.feeds.appendAssumeCapacity(feed);
-    feed.transcript.images.base = self.nextImageBase();
+    feed.transcript.images.ids.vx = self.vx;
     feed.transcript.setThinking(defaults.thinking);
     feed.transcript.setTools(defaults.tools);
     feed.activity.timing = self.pane.feed.activity.timing;
@@ -810,13 +790,10 @@ test "Workspace opens, shares feeds, switches sessions, and avoids image base co
     try testing.expectEqual(first.pane.feed, second.pane.feed);
     try testing.expectEqual(@as(usize, 2), ws.tabs.items.len);
 
-    const prev_base = ws.feeds.items[0].transcript.images.base;
     const next_tab = (try ws.showSession(testing.allocator, testing.io, "s", "s2", defaults)).?;
     try testing.expectEqual(@as(u16, 0), next_tab);
     try testing.expectEqual(@as(usize, 1), ws.saved.items.len);
     try testing.expectEqual(@as(usize, 1), ws.panes.items.len);
-    try testing.expect(ws.feeds.items[0].transcript.images.base != prev_base);
-    try testing.expect(ws.imageBaseInUse(prev_base));
 
     const restored_tab = (try ws.showSession(testing.allocator, testing.io, "s2", "s", defaults)).?;
     try testing.expectEqual(@as(u16, 1), restored_tab);
