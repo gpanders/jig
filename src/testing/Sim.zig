@@ -8,6 +8,7 @@ const testing = std.testing;
 
 const mar = @import("marionette");
 
+const Signals = @import("../base/Signals.zig");
 const helpers = @import("../testing.zig");
 const test_options = @import("test_options");
 
@@ -56,6 +57,29 @@ pub fn seeds() mar.testing.Seeds {
         .world = .{ .tick_ns = tick_ns },
         .simulate = simulate_options,
     });
+}
+
+/// Signals for the simulated children of node 0 of `simulation`.
+pub fn signals(simulation: *const mar.Sim) Signals {
+    return .{ .ptr = @constCast(simulation), .send_fn = sendSimulated };
+}
+
+fn sendSimulated(ptr: ?*anyopaque, target: Signals.Target, signal: Signals.Signal) Signals.Error!void {
+    const simulation: *const mar.Sim = @ptrCast(@alignCast(ptr));
+    const which: mar.process.Signal = switch (signal) {
+        .hup => .hup,
+        .int => .int,
+        .term => .term,
+        .kill => .kill,
+    };
+    const selected: mar.process.SignalTarget = switch (target) {
+        .process => |pid| .{ .process = pid },
+        .group => |pid| .{ .group = pid },
+    };
+    simulation.signal(0, selected, which) catch |err| return switch (err) {
+        error.ProcessNotFound => error.ProcessNotFound,
+        error.InvalidNode => error.Unexpected,
+    };
 }
 
 /// A peer check that admits every client. A simulated socket has no peer
@@ -140,6 +164,37 @@ pub fn onRealAndSimulated(real: std.Io, check: fn (std.Io, []const u8) anyerror!
         const io_ = try sim.io(0);
         try std.Io.Dir.cwd().createDirPath(io_, "run");
         try check(io_, "run");
+    }
+}
+
+fn sleepMain(context: *mar.process.Program.Context) u8 {
+    context.io.sleep(.fromSeconds(30), .awake) catch return 1;
+    return 0;
+}
+
+const sleep_program: mar.process.Program = .{ .name = "sleep", .main = sleepMain };
+
+fn checkTermEndsGroup(io_: std.Io, sender: Signals) !void {
+    var child = try std.process.spawn(io_, .{
+        .argv = &.{ "sleep", "30" },
+        .pgid = 0,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    const id = child.id orelse return error.TestUnexpectedResult;
+    try sender.send(.{ .group = id }, .term);
+    try testing.expectEqual(std.process.Child.Term{ .signal = .TERM }, try child.wait(io_));
+    try testing.expectError(error.ProcessNotFound, sender.send(.{ .process = id }, .term));
+}
+
+test "a term signal to a child's group ends it, and a reaped child is not found" {
+    try checkTermEndsGroup(testing.io, .os);
+    var cases = seeds();
+    defer cases.deinit();
+    while (try cases.next()) |sim| {
+        sim.sim.installPrograms(&.{sleep_program});
+        try checkTermEndsGroup(try sim.io(0), signals(&sim.sim));
     }
 }
 

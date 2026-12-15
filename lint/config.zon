@@ -88,6 +88,7 @@
             .{ .path = "app/flags.zig", .uses = 3 },
             .{ .path = "app/remote.zig", .uses = 1 },
             .{ .path = "base/Latch.zig", .uses = 1 },
+            .{ .path = "base/Signals.zig", .uses = 2 },
             .{ .path = "base/log.zig", .uses = 7 },
             .{ .path = "base/pending.zig", .uses = 2 },
             .{ .path = "base/termios.zig", .uses = 15 },
