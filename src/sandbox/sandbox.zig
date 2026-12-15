@@ -401,11 +401,10 @@ pub const Hints = struct {
 /// Whether this system has a kernel sandbox that jig can use.
 pub const supported = builtin.os.tag.isDarwin();
 
-/// The program name that makes jig a launcher: `jig-sandbox PROGRAM ARGS...`
-/// reads a profile from `profile_fd`, applies it and runs the program. It is
-/// a program name so that the launcher is not among the flags of jig.
+/// The program name that makes jig a launcher: `jig-sandbox FD PROGRAM ARGS...`
+/// reads a profile from the descriptor FD, applies it and runs the program. It
+/// is a program name so that the launcher is not among the flags of jig.
 pub const launcher_name = "jig-sandbox";
-pub const profile_fd = 3;
 
 extern "c" fn sandbox_init(profile: [*:0]const u8, flags: u64, errorbuf: *?[*:0]u8) c_int;
 
@@ -441,138 +440,52 @@ pub const LaunchFailure = struct {
     err: anyerror,
 };
 
-pub const DarwinSpawn = struct {
-    exe: [*:0]const u8,
-    argv: [*:null]const ?[*:0]const u8,
-    envp: [*:null]const ?[*:0]const u8,
-    dir: std.posix.fd_t,
-    stdin: std.posix.fd_t,
-    stdout: std.posix.fd_t,
-    stderr: std.posix.fd_t,
-    profile: ?[]const u8 = null,
-};
-
-/// Spawns a process in a new session on macOS with `SETSID`, `fchdir`, stdio
-/// redirection, and an optional Seatbelt profile written over `profile_fd`.
-pub fn spawnDarwin(io: Io, opts: DarwinSpawn) !std.posix.pid_t {
-    if (comptime !supported) return error.Unsupported;
-    const c = std.c;
-    var actions: c.posix_spawn_file_actions_t = undefined;
-    if (c.posix_spawn_file_actions_init(&actions) != 0) return error.SystemResources;
-    defer _ = c.posix_spawn_file_actions_destroy(&actions);
-    var attr: c.posix_spawnattr_t = undefined;
-    if (c.posix_spawnattr_init(&attr) != 0) return error.SystemResources;
-    defer _ = c.posix_spawnattr_destroy(&attr);
-    if (c.posix_spawnattr_setflags(&attr, .{ .SETSID = true }) != 0 or
-        c.posix_spawn_file_actions_addfchdir_np(&actions, opts.dir) != 0 or
-        c.posix_spawn_file_actions_adddup2(&actions, opts.stdin, 0) != 0 or
-        c.posix_spawn_file_actions_adddup2(&actions, opts.stdout, 1) != 0 or
-        c.posix_spawn_file_actions_adddup2(&actions, opts.stderr, 2) != 0)
-    {
-        return error.SystemResources;
-    }
-    var prof: ?[2]Io.File = null;
-    defer if (prof) |ends| for (ends) |end| if (end.handle != -1) end.close(io);
-    if (opts.profile != null) {
-        const fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
-        prof = .{
-            .{ .handle = fds[0], .flags = .{ .nonblocking = false } },
-            .{ .handle = fds[1], .flags = .{ .nonblocking = false } },
-        };
-        // Set last because `profile_fd` can collide with an earlier target fd.
-        if (c.posix_spawn_file_actions_adddup2(&actions, fds[0], profile_fd) != 0) {
-            return error.SystemResources;
-        }
-    }
-    var pid: std.posix.pid_t = undefined;
-    const rc = c.posix_spawn(&pid, opts.exe, &actions, &attr, opts.argv, opts.envp);
-    if (rc != 0) {
-        return switch (@as(std.posix.E, @fromBackingInt(@intCast(rc)))) {
-            .AGAIN, .NOMEM => error.SystemResources,
-            .NOENT => error.FileNotFound,
-            .ACCES => error.AccessDenied,
-            else => |err| std.posix.unexpectedErrno(err),
-        };
-    }
-    if (prof) |*ends| {
-        ends[0].close(io);
-        ends[0].handle = -1;
-        // ziglint-ignore: Z026
-        ends[1].writeStreamingAll(io, opts.profile.?) catch {};
-    }
-    return pid;
-}
-
-/// Spawns `args` under the Seatbelt `profile` via `launcher` in a new session
-/// with separate stdin, stdout, and stderr pipes.
-pub fn spawnPiped(
+/// Spawns `options` under the Seatbelt `profile` through `launcher`, in a new
+/// process group. `options.argv` is the program and its arguments.
+pub fn spawn(
     arena: Allocator,
     io: Io,
-    launcher: [:0]const u8,
-    profile: [:0]const u8,
-    args: []const []const u8,
-    cwd: []const u8,
-    envp: [*:null]const ?[*:0]const u8,
+    launcher: []const u8,
+    profile: []const u8,
+    options: std.process.SpawnOptions,
 ) !std.process.Child {
     if (comptime !supported) return error.Unsupported;
-    const argv = try arena.allocSentinel(?[*:0]const u8, args.len + 1, null);
+    const fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const read_end: Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+    const write_end: Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
+    defer read_end.close(io);
+    defer write_end.close(io);
+
+    const argv = try arena.alloc([]const u8, options.argv.len + 2);
     argv[0] = launcher_name;
-    for (args, 1..) |arg, idx| argv[idx] = try arena.dupeSentinel(u8, arg, 0);
-
-    var dir = try Io.Dir.cwd().openDir(io, if (cwd.len > 0) cwd else ".", .{});
-    defer dir.close(io);
-
-    const stdin_fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
-    const stdin_r: Io.File = .{ .handle = stdin_fds[0], .flags = .{ .nonblocking = false } };
-    const stdin_w: Io.File = .{ .handle = stdin_fds[1], .flags = .{ .nonblocking = false } };
-    defer stdin_r.close(io);
-    errdefer stdin_w.close(io);
-
-    const stdout_fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
-    const stdout_r: Io.File = .{ .handle = stdout_fds[0], .flags = .{ .nonblocking = false } };
-    const stdout_w: Io.File = .{ .handle = stdout_fds[1], .flags = .{ .nonblocking = false } };
-    errdefer stdout_r.close(io);
-    defer stdout_w.close(io);
-
-    const stderr_fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
-    const stderr_r: Io.File = .{ .handle = stderr_fds[0], .flags = .{ .nonblocking = false } };
-    const stderr_w: Io.File = .{ .handle = stderr_fds[1], .flags = .{ .nonblocking = false } };
-    errdefer stderr_r.close(io);
-    defer stderr_w.close(io);
-
-    const pid = try spawnDarwin(io, .{
-        .exe = launcher,
-        .argv = argv.ptr,
-        .envp = envp,
-        .dir = dir.handle,
-        .stdin = stdin_r.handle,
-        .stdout = stdout_w.handle,
-        .stderr = stderr_w.handle,
-        .profile = profile,
-    });
-    return .{
-        .id = pid,
-        .thread_handle = {},
-        .stdin = stdin_w,
-        .stdout = stdout_r,
-        .stderr = stderr_r,
-        .request_resource_usage_statistics = false,
-    };
+    argv[1] = try arena.print("{d}", .{read_end.handle});
+    @memcpy(argv[2..], options.argv);
+    var launched = options;
+    launched.exe = .{ .explicit = .{ .dir = .cwd(), .path = launcher } };
+    launched.argv = argv;
+    launched.inherit_files = &.{read_end};
+    launched.pgid = 0;
+    const child = try std.process.spawn(io, launched);
+    // ziglint-ignore: Z026 -- the launcher fails without the whole profile
+    write_end.writeStreamingAll(io, profile) catch {};
+    return child;
 }
 
-/// Runs `args` in the sandbox of the profile on `profile_fd`, in the place
-/// of this process. Returns only when it fails, with the reason in `detail`.
+/// Runs `args[1..]` in the sandbox of the profile on the descriptor that
+/// `args[0]` names, in the place of this process. Returns only when it fails,
+/// with the reason in `detail`.
 pub fn launch(arena: Allocator, io: Io, args: []const []const u8, detail: *[]const u8) LaunchFailure {
-    const profile = readProfile(arena, io) catch |err| return .{ .stage = .sandbox, .err = err };
-    if (args.len == 0) {
+    if (args.len < 2) {
         return .{ .stage = .sandbox, .err = error.MissingProgram };
     }
+    const handle = std.fmt.parseInt(Io.File.Handle, args[0], 10) catch |err| return .{ .stage = .sandbox, .err = err };
+    const profile = readProfile(arena, io, handle) catch |err| return .{ .stage = .sandbox, .err = err };
     enter(profile, detail) catch |err| return .{ .stage = .sandbox, .err = err };
-    return .{ .stage = .start, .err = std.process.replace(io, .{ .argv = args }) };
+    return .{ .stage = .start, .err = std.process.replace(io, .{ .argv = args[1..] }) };
 }
 
-fn readProfile(arena: Allocator, io: Io) ![:0]const u8 {
-    const file: Io.File = .{ .handle = profile_fd, .flags = .{ .nonblocking = false } };
+fn readProfile(arena: Allocator, io: Io, handle: Io.File.Handle) ![:0]const u8 {
+    const file: Io.File = .{ .handle = handle, .flags = .{ .nonblocking = false } };
     // The program must not inherit the profile's descriptor.
     defer file.close(io);
     var buffer: [4096]u8 = undefined;

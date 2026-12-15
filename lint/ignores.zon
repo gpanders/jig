@@ -24,7 +24,6 @@
         .{ .path = "providers/http.zig", .bare = 2 },
         .{ .path = "runtime/runtime.zig", .bare = 5 },
         .{ .path = "sandbox/denials.zig", .bare = 4 },
-        .{ .path = "sandbox/sandbox.zig", .bare = 1 },
         .{ .path = "sandbox/shims.zig", .bare = 4 },
         .{ .path = "session/Journal.zig", .bare = 3 },
         .{ .path = "session/Store.zig", .bare = 1 },

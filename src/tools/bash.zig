@@ -324,134 +324,66 @@ fn environOf(
     ctx: tools.Context,
     arena: std.mem.Allocator,
     call: ?u64,
-) ![*:null]const ?[*:0]const u8 {
+) !std.process.Environ.Map {
+    var map: std.process.Environ.Map = .init(arena);
+    try map.putPosixBlock(ctx.env.environ.block.view());
+    _ = map.swapRemove(sandbox.call_variable);
     const names = [_][]const u8{ "JIG_SESSION_ID", "JIG_MODEL", "JIG_THINKING" };
     const values = [_]?[]const u8{
         ctx.env.metadata.session,
         ctx.env.metadata.model,
         ctx.env.metadata.thinking,
     };
-    const given = ctx.env.environ.block.slice;
-    var out: std.ArrayList(?[*:0]const u8) = try .initCapacity(arena, given.len + names.len + 1);
-    next: for (given) |entry| {
-        const text = std.mem.span(entry.?);
-        for (names ++ [_][]const u8{sandbox.call_variable}) |name| {
-            if (std.mem.startsWith(u8, text, name) and
-                std.mem.startsWith(u8, text[name.len..], "="))
-            {
-                continue :next;
-            }
-        }
-        out.appendAssumeCapacity(entry);
-    }
     for (names, values) |name, value| {
-        const shown = value orelse continue;
-        out.appendAssumeCapacity(try arena.printSentinel("{s}={s}", .{ name, shown }, 0));
+        if (value) |shown| try map.put(name, shown) else _ = map.swapRemove(name);
     }
-    if (call) |id| {
-        out.appendAssumeCapacity(
-            try arena.printSentinel("{s}={d}", .{ sandbox.call_variable, id }, 0),
-        );
-    }
-    return (try out.toOwnedSliceSentinel(arena, null)).ptr;
+    if (call) |id| try map.put(sandbox.call_variable, try arena.print("{d}", .{id}));
+    return map;
 }
 
-/// Starts `bash -c command` as the leader of a new session, so it has no
-/// controlling terminal and its pid is its process group id.
-// std.process.spawn has no setsid option; replace this with std once it does.
+/// Starts `bash -c command` as the leader of a new process group.
 fn spawnSession(
     ctx: tools.Context,
     arena: std.mem.Allocator,
     command: []const u8,
     cwd: []const u8,
-    output: std.posix.fd_t,
+    output: std.Io.File,
     call: u64,
 ) !std.posix.pid_t {
-    const shell = try findBash(arena, ctx.env.io, ctx.env.environ.getPosix("PATH") orelse "/usr/bin:/bin");
-    const script = try arena.dupeSentinel(u8, command, 0);
-    var exe = shell;
-    var argv_buffer: [4:null]?[*:0]const u8 = @splat(null);
+    const io = ctx.env.io;
+    const shell = try findBash(arena, io, ctx.env.environ.getPosix("PATH") orelse "/usr/bin:/bin");
     const launcher = if (ctx.env.sandbox) |limits| limits.launcher else null;
-    if (launcher) |jig| {
-        // Only the process that asks for a sandbox gets one, so jig asks and then becomes bash.
-        exe = jig;
-        argv_buffer = .{ sandbox.launcher_name, shell, "-c", script };
-    } else {
-        argv_buffer[0..3].* = .{ "bash", "-c", script };
-    }
-    const argv = &argv_buffer;
-    const envp = try environOf(ctx, arena, if (launcher != null) call else null);
-    var profile_text: []const u8 = "";
-    if (launcher != null) {
-        var tag_buffer: [denials.max_tag]u8 = undefined;
-        const limits = ctx.env.sandbox.?;
-        const pid = if (limits.watch) |watch| watch.pid else std.c.getpid();
-        profile_text = try sandbox.tagged(
-            arena,
-            limits.profile,
-            denials.tag(&tag_buffer, pid, call),
-        );
-    }
-    var dir = std.Io.Dir.cwd().openDir(ctx.env.io, cwd, .{}) catch |err| {
+    const environ = try environOf(ctx, arena, if (launcher != null) call else null);
+    var dir = std.Io.Dir.cwd().openDir(io, cwd, .{}) catch |err| {
         return tools.pathError(ctx.detail(), arena, cwd, err);
     };
-    defer dir.close(ctx.env.io);
-    const null_file = try std.Io.Dir.cwd().openFile(ctx.env.io, "/dev/null", .{});
-    defer null_file.close(ctx.env.io);
-
-    if (builtin.os.tag.isDarwin()) {
-        return sandbox.spawnDarwin(ctx.env.io, .{
-            .exe = exe,
-            .argv = argv,
-            .envp = envp,
-            .dir = dir.handle,
-            .stdin = null_file.handle,
-            .stdout = output,
-            .stderr = output,
-            .profile = if (launcher != null) profile_text else null,
+    defer dir.close(io);
+    const child = if (launcher) |jig| child: {
+        var tag_buffer: [denials.max_tag]u8 = undefined;
+        // lint-ignore: J011 -- the launcher exists only with a sandbox
+        const limits = ctx.env.sandbox.?;
+        const pid = if (limits.watch) |watch| watch.pid else std.c.getpid();
+        const profile = try sandbox.tagged(arena, limits.profile, denials.tag(&tag_buffer, pid, call));
+        break :child try sandbox.spawn(arena, io, jig, profile, .{
+            .argv = &.{ shell, "-c", command },
+            .cwd = .{ .dir = dir },
+            .environ_map = &environ,
+            .stdin = .ignore,
+            .stdout = .{ .file = output },
+            .stderr = .{ .file = output },
         });
-    }
-
-    // The launcher exists only on systems that take the branch above.
-    std.debug.assert(launcher == null);
-    const system = std.posix.system;
-    // Closes when the child runs bash or fails, and so after setsid: until then
-    // the pid is no process group, and a kill of the group would miss it.
-    const started = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
-    defer std.Io.File.close(.{ .handle = started[0], .flags = .{ .nonblocking = false } }, ctx.env.io);
-    const rc = system.fork();
-    switch (std.posix.errno(rc)) {
-        .SUCCESS => {},
-        else => |err| {
-            std.Io.File.close(.{ .handle = started[1], .flags = .{ .nonblocking = false } }, ctx.env.io);
-            return std.posix.unexpectedErrno(err);
-        },
-    }
-    if (rc != 0) {
-        std.Io.File.close(.{ .handle = started[1], .flags = .{ .nonblocking = false } }, ctx.env.io);
-        var byte: [1]u8 = undefined;
-        while (true) {
-            const got = system.read(started[0], &byte, 1);
-            if (std.posix.errno(got) != .INTR) break;
-        }
-    }
-    if (rc == 0) {
-        // Only async-signal-safe calls between fork and exec.
-        if (std.posix.errno(system.setsid()) == .SUCCESS and
-            std.posix.errno(system.fchdir(dir.handle)) == .SUCCESS and
-            std.posix.errno(system.dup2(null_file.handle, 0)) == .SUCCESS and
-            std.posix.errno(system.dup2(output, 1)) == .SUCCESS and
-            std.posix.errno(system.dup2(output, 2)) == .SUCCESS)
-        {
-            _ = system.execve(exe, argv, envp);
-        }
-        if (builtin.link_libc) {
-            std.c._exit(127);
-        } else {
-            std.os.linux.exit_group(127);
-        }
-    }
-    return @intCast(rc);
+    } else try std.process.spawn(io, .{
+        .exe = .{ .explicit = .{ .dir = .cwd(), .path = shell } },
+        .argv = &.{ "bash", "-c", command },
+        .cwd = .{ .dir = dir },
+        .environ_map = &environ,
+        .stdin = .ignore,
+        .stdout = .{ .file = output },
+        .stderr = .{ .file = output },
+        .pgid = 0,
+    });
+    // lint-ignore: J011 -- a spawned child has an id until it is waited for
+    return child.id.?;
 }
 
 /// Fails the call with `text` as the reason.
@@ -647,7 +579,7 @@ fn spawn(
     errdefer output.close(ctx.env.io);
     const write_end: std.Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
     defer write_end.close(ctx.env.io);
-    const pid = try spawnSession(ctx, arena, command, cwd, write_end.handle, call.id);
+    const pid = try spawnSession(ctx, arena, command, cwd, write_end, call.id);
     return .{ .pid = pid, .output = output, .call = call };
 }
 
@@ -1374,15 +1306,14 @@ test "bash merges stderr into the output in order, including a syntax error on t
     try testing.expect(std.mem.find(u8, syntax.text, "syntax error") != null);
 }
 
-test "bash runs the command in a new session with no terminal" {
+test "bash runs the command as the leader of a new process group" {
     var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
 
-    const result = bash(&dir, "python3 -c 'import os; print(os.getsid(0))'; echo $$; exec 3</dev/tty || exit 9", 10);
+    const result = bash(&dir, "python3 -c 'import os; print(os.getpgid(0))'; echo $$", 10);
     try testing.expect(!result.is_error);
     var lines = std.mem.splitScalar(u8, result.text, '\n');
     try testing.expectEqualStrings(lines.next().?, lines.next().?);
-    _ = try expectStatus(result.text, "[exit code 9, elapsed ");
 }
 
 test "bash removes terminal escape sequences from the output" {

@@ -397,22 +397,7 @@ const StdioClient = struct {
         }
         for (self.extra_env) |entry| try env_map.put(entry.name, entry.value);
 
-        if (sandbox.supported and sb_policy != null) {
-            if (self.owner.sandbox.?.launcher) |launcher| {
-                const tagged_profile = try sandbox.tagged(arena, sb_profile, "mcp");
-                const env_block = try env_map.createPosixBlock(arena, .{});
-                return sandbox.spawnPiped(
-                    arena,
-                    io,
-                    launcher,
-                    tagged_profile,
-                    self.command,
-                    effective_cwd,
-                    env_block.slice.ptr,
-                );
-            }
-        }
-        return std.process.spawn(io, .{
+        const options: std.process.SpawnOptions = .{
             .argv = self.command,
             .cwd = if (effective_cwd.len > 0) .{ .path = effective_cwd } else .inherit,
             .environ_map = &env_map,
@@ -420,7 +405,14 @@ const StdioClient = struct {
             .stdout = .pipe,
             .stderr = .pipe,
             .pgid = 0,
-        });
+        };
+        if (sandbox.supported and sb_policy != null) {
+            if (self.owner.sandbox.?.launcher) |launcher| {
+                const tagged_profile = try sandbox.tagged(arena, sb_profile, "mcp");
+                return sandbox.spawn(arena, io, launcher, tagged_profile, options);
+            }
+        }
+        return std.process.spawn(io, options);
     }
 
     fn writeLine(self: *StdioClient, line: []const u8) !void {

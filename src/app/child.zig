@@ -2264,7 +2264,7 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
     try testing.expectError(error.FileNotFound, tc.tmp.dir.statFile(testing.io, "fake.txt", .{}));
 }
 
-test "jig named jig-sandbox runs a program in the sandbox of the profile on fd 3" {
+test "jig named jig-sandbox runs a program in the sandbox of the profile on the descriptor it names" {
     if (!sandbox.supported) {
         return error.SkipZigTest;
     }
@@ -2281,7 +2281,7 @@ test "jig named jig-sandbox runs a program in the sandbox of the profile on fd 3
     const profile = "(version 1)(allow default)(deny file-write*)(allow file-write* (literal \"/dev/null\"))";
 
     const script = try arena.print(
-        "exec 3>&- ; printf '%s' '{s}' > profile; exec 3<profile; exec -a jig-sandbox {s} /bin/sh -c 'touch {s} " ++
+        "exec 3>&- ; printf '%s' '{s}' > profile; exec 3<profile; exec -a jig-sandbox {s} 3 /bin/sh -c 'touch {s} " ++
             "2>&1; echo \"fd3: $(ls /dev/fd/3 2>&1 | head -c 2)\"'",
         .{ profile, jig, blocked },
     );
@@ -2299,7 +2299,7 @@ test "jig named jig-sandbox runs a program in the sandbox of the profile on fd 3
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "blocked", .{}));
 
     const bad = try std.process.run(arena, io, .{
-        .argv = &.{ "/bin/bash", "-c", try arena.print("exec -a jig-sandbox {s} /bin/true 3</dev/null", .{jig}) },
+        .argv = &.{ "/bin/bash", "-c", try arena.print("exec -a jig-sandbox {s} 3 /bin/true 3</dev/null", .{jig}) },
         .cwd = .{ .dir = tmp.dir },
         .environ_map = &environ,
     });
