@@ -1008,16 +1008,7 @@ pub const Tui = struct {
             }
             self.vx.setMouseShape(self.mouse_shape);
             if (self.vx.caps.kitty_graphics) {
-                for (self.workspace.panes.items) |pane| if (self.shows(pane)) {
-                    const feed = pane.feed;
-                    try feed.uploads.send(
-                        self.gpa,
-                        &self.vx,
-                        self.tty.writer(),
-                        &feed.transcript.images,
-                        self.vx.screen.buf,
-                    );
-                };
+                try self.syncFeedUploads(self.tty.writer());
                 try self.icons.send(&self.vx, self.tty.writer(), self.vx.screen.buf);
             }
             const span = trace.begin("tui.render");
@@ -2514,6 +2505,25 @@ pub const Tui = struct {
     const Tab = Workspace.Tab;
     pub const Split = Workspace.Split;
 
+    fn syncFeedUploads(self: *Tui, writer: *std.Io.Writer) !void {
+        const vx: ?*vaxis.Vaxis = if (self.opened) &self.vx else null;
+        const cells: []const vaxis.Cell = if (self.opened) self.vx.screen.buf else &.{};
+        for (self.workspace.feeds.items) |feed| {
+            if (self.showsFeed(feed)) {
+                try feed.uploads.send(self.gpa, vx, writer, &feed.transcript.images, cells);
+            } else if (feed.uploads.sent.count() > 0) {
+                try feed.uploads.deleteAll(vx, writer);
+            }
+        }
+    }
+
+    fn showsFeed(self: *const Tui, feed: *const Feed) bool {
+        for (self.workspace.panes.items) |pane| {
+            if (pane.feed == feed and self.shows(pane)) return true;
+        }
+        return false;
+    }
+
     /// Keeps the tabs of the session `previous` and shows the tabs that the
     /// current session had when it last showed, or one pane on its root.
     fn showSession(self: *Tui, previous: []const u8) !void {
@@ -2524,6 +2534,13 @@ pub const Tui = struct {
             self.rootId(),
             self.workspaceDefaults(),
         ) orelse return;
+        if (self.opened and self.vx.caps.kitty_graphics and self.workspace.saved.items.len > 0) {
+            const stashed = &self.workspace.saved.items[self.workspace.saved.items.len - 1];
+            for (stashed.feeds.items) |feed| {
+                // ziglint-ignore: Z026 -- best-effort kitty graphics cleanup on session switch
+                feed.uploads.deleteAll(&self.vx, self.tty.writer()) catch {};
+            }
+        }
         self.clearDividerState();
         try self.showTab(tab_index);
     }
@@ -9765,6 +9782,28 @@ test "panes on two agents number their images apart" {
     const first = (try root.feed.transcript.images.add(testing.allocator, images.test_png)).?;
     const second = (try tui.pane.feed.transcript.images.add(testing.allocator, images.test_png)).?;
     try testing.expect(first.id != second.id);
+}
+
+test "syncFeedUploads frees uploaded images of hidden tabs" {
+    var harness: Harness = undefined;
+    try splitHarness(testing.io, &harness);
+    defer harness.deinit();
+    const tui = harness.tui;
+    const root_feed = tui.pane.feed;
+    const pic = (try root_feed.transcript.images.add(testing.allocator, images.test_png)).?;
+
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const cell = [_]vaxis.Cell{.{ .image = .{ .img_id = pic.id, .options = .{} } }};
+    try root_feed.uploads.send(testing.allocator, null, &out.writer, &root_feed.transcript.images, &cell);
+    try testing.expectEqual(@as(usize, 1), root_feed.uploads.sent.count());
+
+    try tui.openPane("s/1", .tab);
+    out.clearRetainingCapacity();
+    try tui.syncFeedUploads(&out.writer);
+    try testing.expectEqual(@as(usize, 0), root_feed.uploads.sent.count());
+    try testing.expectEqual(@as(u64, 0), root_feed.uploads.total_bytes);
+    try testing.expect(std.mem.find(u8, out.written(), "a=d,d=I") != null);
 }
 
 test "a call that runs in a pane without the focus turns the spinner" {

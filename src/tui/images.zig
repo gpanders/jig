@@ -33,14 +33,19 @@ pub const Picture = struct {
 /// The images of a transcript, as base64 PNG data keyed by their reserved
 /// kitty image ID.
 pub const Images = struct {
+    pub const Entry = struct {
+        data: []const u8,
+        bytes: u64,
+    };
+
     ids: IdAllocator = .{},
-    entries: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
+    entries: std.AutoHashMapUnmanaged(u32, Entry) = .empty,
     /// Counts the times the store emptied, so a terminal can drop its copies.
     epoch: u32 = 0,
 
     pub fn deinit(self: *Images, gpa: Allocator) void {
         var it = self.entries.valueIterator();
-        while (it.next()) |item| gpa.free(item.*);
+        while (it.next()) |item| gpa.free(item.data);
         self.entries.deinit(gpa);
         self.* = undefined;
     }
@@ -56,17 +61,23 @@ pub const Images = struct {
         const copy = try gpa.dupe(u8, png);
         errdefer gpa.free(copy);
         const id = self.ids.next();
-        try self.entries.put(gpa, id, copy);
+        const bytes: u64 = @as(u64, size.width) * size.height * 4;
+        try self.entries.put(gpa, id, .{ .data = copy, .bytes = bytes });
         return .{ .id = id, .width = size.width, .height = size.height };
     }
 
     pub fn get(self: *const Images, id: u32) ?[]const u8 {
+        const entry = self.entries.get(id) orelse return null;
+        return entry.data;
+    }
+
+    pub fn getEntry(self: *const Images, id: u32) ?Entry {
         return self.entries.get(id);
     }
 
     pub fn clear(self: *Images, gpa: Allocator) void {
         var it = self.entries.valueIterator();
-        while (it.next()) |item| gpa.free(item.*);
+        while (it.next()) |item| gpa.free(item.data);
         self.entries.clearRetainingCapacity();
         self.epoch +%= 1;
     }
@@ -103,6 +114,7 @@ pub fn transmit(
             .height = 1,
             .quiet = .all,
             .id = id,
+            .transient = v.caps.kitty_graphics_features.transient_hint,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.WriteFailed => return error.WriteFailed,
@@ -235,9 +247,21 @@ pub fn animateLoop(vx: ?*vaxis.Vaxis, writer: *std.Io.Writer, id: u32, gap_ms: u
     try cmd.write(writer, null);
 }
 
-/// Which images of one store the terminal holds.
+/// Which images of one store the terminal holds, bounded by an uncompressed
+/// RGBA byte budget for off-screen images so large transcript screenshots do
+/// not exhaust the terminal's image storage quota and evict UI icons.
 pub const Uploads = struct {
-    sent: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    pub const default_max_bytes: u64 = 8 * 1024 * 1024;
+
+    const Sent = struct {
+        bytes: u64,
+        last_frame: u64,
+    };
+
+    sent: std.AutoHashMapUnmanaged(u32, Sent) = .empty,
+    total_bytes: u64 = 0,
+    max_bytes: u64 = default_max_bytes,
+    frame: u64 = 0,
     epoch: u32 = 0,
 
     pub fn deinit(self: *Uploads, gpa: Allocator) void {
@@ -247,6 +271,7 @@ pub const Uploads = struct {
 
     pub fn markMissing(self: *Uploads) void {
         self.sent.clearRetainingCapacity();
+        self.total_bytes = 0;
     }
 
     /// Deletes every uploaded image tracked for this store from the terminal.
@@ -256,11 +281,49 @@ pub const Uploads = struct {
             try freeImage(vx, writer, id.*);
         }
         self.sent.clearRetainingCapacity();
+        self.total_bytes = 0;
     }
 
-    /// Sends each image of `images` that `cells` place and the terminal
-    /// lacks. When the store emptied since the last call, first deletes the
-    /// terminal's previously uploaded copies.
+    fn advanceFrame(self: *Uploads) void {
+        self.frame +%= 1;
+        if (self.frame == 0) {
+            var it = self.sent.valueIterator();
+            while (it.next()) |entry| entry.last_frame = 0;
+            self.frame = 1;
+        }
+    }
+
+    fn evictOffscreen(
+        self: *Uploads,
+        vx: ?*vaxis.Vaxis,
+        writer: *std.Io.Writer,
+        incoming_bytes: u64,
+    ) std.Io.Writer.Error!void {
+        while (self.total_bytes +| incoming_bytes > self.max_bytes) {
+            var victim_id: ?u32 = null;
+            var victim_frame: u64 = std.math.maxInt(u64);
+            var victim_bytes: u64 = 0;
+            var it = self.sent.iterator();
+            while (it.next()) |kv| {
+                if (kv.value_ptr.last_frame == self.frame) continue;
+                if (victim_id == null or kv.value_ptr.last_frame < victim_frame) {
+                    victim_id = kv.key_ptr.*;
+                    victim_frame = kv.value_ptr.last_frame;
+                    victim_bytes = kv.value_ptr.bytes;
+                }
+            }
+            const id = victim_id orelse break;
+            try freeImage(vx, writer, id);
+            _ = self.sent.remove(id);
+            std.debug.assert(self.total_bytes >= victim_bytes);
+            self.total_bytes -= victim_bytes;
+        }
+    }
+
+    /// Sends each image of `images` that `cells` place and the terminal lacks.
+    /// Evicts oldest off-screen images before transmitting new ones when the
+    /// byte budget would be exceeded. When the store emptied since the last
+    /// call, first deletes the terminal's previously uploaded copies.
     pub fn send(
         self: *Uploads,
         gpa: Allocator,
@@ -273,13 +336,35 @@ pub const Uploads = struct {
             self.epoch = images.epoch;
             try self.deleteAll(vx, writer);
         }
+        if (images.count() == 0 and self.sent.count() == 0) return;
+        self.advanceFrame();
+
+        var missing: std.ArrayList(u32) = .empty;
+        defer missing.deinit(gpa);
+        var incoming_bytes: u64 = 0;
+
         for (cells) |cell| {
             const placement = cell.image orelse continue;
             const id = placement.img_id;
-            const png = images.get(id) orelse continue;
-            if (self.sent.contains(id)) continue;
-            try transmit(vx, gpa, writer, id, png);
-            try self.sent.put(gpa, id, {});
+            if (self.sent.getPtr(id)) |entry| {
+                entry.last_frame = self.frame;
+                continue;
+            }
+            const entry = images.getEntry(id) orelse continue;
+            if (std.mem.findScalar(u32, missing.items, id) != null) continue;
+            try missing.append(gpa, id);
+            incoming_bytes +|= entry.bytes;
+        }
+
+        if (self.total_bytes +| incoming_bytes > self.max_bytes) {
+            try self.evictOffscreen(vx, writer, incoming_bytes);
+        }
+
+        for (missing.items) |id| {
+            const entry = images.getEntry(id) orelse continue;
+            try transmit(vx, gpa, writer, id, entry.data);
+            try self.sent.put(gpa, id, .{ .bytes = entry.bytes, .last_frame = self.frame });
+            self.total_bytes += entry.bytes;
         }
     }
 };
@@ -428,4 +513,65 @@ test "transmitFrame and animateLoop emit kitty animation commands" {
     try testing.expect(std.mem.find(u8, out.written(), "z=83") != null);
     try testing.expect(std.mem.find(u8, out.written(), "a=a,") != null);
     try testing.expect(std.mem.find(u8, out.written(), "s=3,v=1") != null);
+}
+
+test "uploads evicts oldest off-screen images before transmitting new ones within its byte budget" {
+    var store: Images = .{};
+    defer store.deinit(testing.allocator);
+    const a = (try store.add(testing.allocator, test_png)).?;
+    const b = (try store.add(testing.allocator, test_png)).?;
+    const c = (try store.add(testing.allocator, test_png)).?;
+
+    var uploads: Uploads = .{ .max_bytes = 48 };
+    defer uploads.deinit(testing.allocator);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+
+    const cell_a = [_]vaxis.Cell{.{ .image = .{ .img_id = a.id, .options = .{} } }};
+    const cell_b = [_]vaxis.Cell{.{ .image = .{ .img_id = b.id, .options = .{} } }};
+    const cell_c = [_]vaxis.Cell{.{ .image = .{ .img_id = c.id, .options = .{} } }};
+    const cells_ac = [_]vaxis.Cell{
+        .{ .image = .{ .img_id = a.id, .options = .{} } },
+        .{ .image = .{ .img_id = c.id, .options = .{} } },
+    };
+
+    try uploads.send(testing.allocator, null, &out.writer, &store, &cell_a);
+    try testing.expectEqual(@as(u64, 24), uploads.total_bytes);
+
+    out.clearRetainingCapacity();
+    try uploads.send(testing.allocator, null, &out.writer, &store, &cell_b);
+    try testing.expectEqual(@as(u64, 48), uploads.total_bytes);
+
+    out.clearRetainingCapacity();
+    try uploads.send(testing.allocator, null, &out.writer, &store, &cell_a);
+    try testing.expectEqualStrings("", out.written());
+
+    out.clearRetainingCapacity();
+    try uploads.send(testing.allocator, null, &out.writer, &store, &cell_c);
+    const want_evict_then_tx = try testing.allocator.print(
+        "\x1b_Ga=d,d=I,i={d},q=2\x1b\\\x1b_Gf=100,i={d},q=2;" ++ test_png ++ "\x1b\\",
+        .{ b.id, c.id },
+    );
+    defer testing.allocator.free(want_evict_then_tx);
+    try testing.expectEqualStrings(want_evict_then_tx, out.written());
+    try testing.expectEqual(@as(u64, 48), uploads.total_bytes);
+
+    out.clearRetainingCapacity();
+    uploads.max_bytes = 24;
+    try uploads.send(testing.allocator, null, &out.writer, &store, &cells_ac);
+    try testing.expectEqualStrings("", out.written());
+    try testing.expectEqual(@as(u64, 48), uploads.total_bytes);
+
+    out.clearRetainingCapacity();
+    try uploads.send(testing.allocator, null, &out.writer, &store, &.{});
+    try testing.expectEqual(@as(u64, 24), uploads.total_bytes);
+
+    out.clearRetainingCapacity();
+    try uploads.send(testing.allocator, null, &out.writer, &store, &cell_b);
+    try testing.expect(std.mem.find(u8, out.written(), "a=d,d=I") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "f=100,") != null);
+    try testing.expectEqual(@as(u64, 24), uploads.total_bytes);
+
+    uploads.markMissing();
+    try testing.expectEqual(@as(u64, 0), uploads.total_bytes);
 }
