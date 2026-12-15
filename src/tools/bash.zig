@@ -2,6 +2,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const tools = @import("tools.zig");
 const Latch = @import("../base/Latch.zig");
+const Signals = @import("../base/Signals.zig");
+const workaround = @import("../base/workaround.zig");
 const schema = @import("schema.zig");
 const sandbox = @import("../sandbox/sandbox.zig");
 const denials = @import("../sandbox/denials.zig");
@@ -534,9 +536,9 @@ pub fn statusLine(buffer: []u8, id: u32, status: Jobs.Status, seconds: f64) []co
     } catch buffer[0..0];
 }
 
-fn killGroup(pid: std.posix.pid_t) void {
-    // ziglint-ignore: Z026
-    std.posix.kill(-pid, .KILL) catch {};
+fn killGroup(signals: Signals, pid: std.posix.pid_t) void {
+    // ziglint-ignore: Z026 -- the group may already be gone
+    signals.send(.{ .group = pid }, .kill) catch {};
 }
 
 /// A pipe for the output of a command: one for stdout and stderr keeps their
@@ -545,6 +547,7 @@ const Spawned = struct {
     pid: std.posix.pid_t,
     output: std.Io.File,
     call: sandbox.Call,
+    signals: Signals,
 
     fn childOf(pid: std.posix.pid_t) std.process.Child {
         return .{
@@ -574,19 +577,21 @@ fn spawn(
     else
         .{};
     errdefer call.end(ctx.env.io);
+    comptime workaround.recheckAfter("0.17.1", "std.Io cannot create a pipe");
     const fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     const output: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
     errdefer output.close(ctx.env.io);
     const write_end: std.Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
     defer write_end.close(ctx.env.io);
     const pid = try spawnSession(ctx, arena, command, cwd, write_end, call.id);
-    return .{ .pid = pid, .output = output, .call = call };
+    return .{ .pid = pid, .output = output, .call = call, .signals = ctx.env.signals };
 }
 
 const DetachedProcess = struct {
     pid: std.posix.pid_t,
     output: std.Io.File,
     call: sandbox.Call,
+    signals: Signals,
     drained: std.Io.Event = .unset,
     file_lock: std.Io.Mutex = .init,
     file: ?OutputFile = null,
@@ -608,6 +613,7 @@ const DetachedProcess = struct {
             .pid = spawned.pid,
             .output = spawned.output,
             .call = spawned.call,
+            .signals = spawned.signals,
             .lines = std.mem.countScalar(u8, seen, '\n'),
             .total = @max(total, seen.len),
         };
@@ -703,7 +709,7 @@ const DetachedProcess = struct {
     }
 
     fn abortStart(self: *DetachedProcess, io: std.Io) Jobs.Outcome {
-        killGroup(self.pid);
+        killGroup(self.signals, self.pid);
         self.output.close(io);
         self.call.end(io);
         return .{ .status = .{ .exited = 1 }, .incomplete = true, .command_event = true };
@@ -722,7 +728,7 @@ const DetachedProcess = struct {
         var select: std.Io.Select(Event) = .init(io, &ev_buf);
         defer select.cancelDiscard();
         select.concurrent(.exited, std.process.Child.wait, .{ &child, io }) catch {
-            killGroup(self.pid);
+            killGroup(self.signals, self.pid);
             _ = reader.cancel(io);
             return self.abortStart(io);
         };
@@ -733,11 +739,11 @@ const DetachedProcess = struct {
         while (term == null) {
             switch (select.await() catch break) {
                 .exited => |got| term = got,
-                .stopped => killGroup(self.pid),
+                .stopped => killGroup(self.signals, self.pid),
             }
         }
         // Any grandchildren that survived the command still belong to its group.
-        killGroup(self.pid);
+        killGroup(self.signals, self.pid);
         // ziglint-ignore: Z026
         self.drained.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } }) catch {};
         const incomplete = !reader.cancel(io);
@@ -779,7 +785,7 @@ fn handoffJob(
         null;
     const spawned = try spawn(ctx, arena, command, cwd);
     const state = DetachedProcess.create(handle.gpa(), spawned, "", 0, file) catch |err| {
-        killGroup(spawned.pid);
+        killGroup(spawned.signals, spawned.pid);
         var child = spawned.child();
         child.kill(ctx.env.io);
         spawned.output.close(ctx.env.io);
@@ -794,7 +800,7 @@ fn handoffJob(
         .run = DetachedProcess.run,
         .deinit = DetachedProcess.deinit,
     }) catch |err| {
-        killGroup(spawned.pid);
+        killGroup(spawned.signals, spawned.pid);
         var child = spawned.child();
         child.kill(ctx.env.io);
         spawned.output.close(ctx.env.io);
@@ -860,7 +866,7 @@ fn runCommand(
     // Canceling a wait loses the child unreaped, so an error kills the group
     // and lets the wait finish.
     errdefer if (!handed and exited == null) {
-        std.posix.kill(-pid, .KILL) catch {};
+        killGroup(spawned.signals, pid);
         if (waiting) {
             while (select.await()) |done| {
                 if (done == .exited) {
@@ -896,7 +902,7 @@ fn runCommand(
             },
             .stop => |why| if (exited == null) {
                 killed = why;
-                killGroup(pid);
+                killGroup(spawned.signals, pid);
             } else {
                 graced = true;
             },
@@ -929,7 +935,7 @@ fn runCommand(
         }
         const spilled = if (tail.file) |*file| try file.spilled(arena, tail.total) else null;
         const jobs_lease = (if (ctx.runtime) |rt| rt.acquireJobs() else null) orelse {
-            killGroup(pid);
+            killGroup(spawned.signals, pid);
             // ziglint-ignore: Z026 -- best-effort reap after killing process group
             _ = child.wait(ctx.env.io) catch {};
             handed = true;
@@ -948,7 +954,7 @@ fn runCommand(
             tail.file,
         ) catch |err| switch (err) {
             error.TooManyJobs => {
-                killGroup(pid);
+                killGroup(spawned.signals, pid);
                 // ziglint-ignore: Z026
                 _ = child.wait(ctx.env.io) catch {};
                 handed = true;
@@ -1961,7 +1967,7 @@ test "a job finishes when its leader exits but another writer holds the pipe ope
         "",
         "",
         "echo one",
-        .{ .pid = child.id.?, .output = output, .call = .{} },
+        .{ .pid = child.id.?, .output = output, .call = .{}, .signals = .os },
         "",
         0,
         std.Io.Clock.awake.now(testing.io),
@@ -2218,7 +2224,7 @@ test "a job reads again the start of a character that the output before it ends 
         "",
         "",
         "true",
-        .{ .pid = child.id.?, .output = output, .call = .{} },
+        .{ .pid = child.id.?, .output = output, .call = .{}, .signals = .os },
         "a\xe2\x82",
         3,
         started,

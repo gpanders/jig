@@ -3,6 +3,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const Latch = @import("../base/Latch.zig");
+const Signals = @import("../base/Signals.zig");
 const owned = @import("../base/owned.zig");
 
 pub const read = @import("read.zig");
@@ -65,6 +66,8 @@ pub const Env = struct {
     lua: lua.Limits = .{},
     /// The depth of the calling agent in the agent tree. The root agent is at 0.
     depth: u32 = 0,
+    /// Signals the processes that tools start.
+    signals: Signals = .os,
 
     pub const Skills = struct {
         dirs: []const []const u8,
@@ -169,7 +172,7 @@ pub const Env = struct {
         inline for (comptime std.meta.tags(std.meta.FieldEnum(Env))) |tag| {
             const name = @tagName(tag);
             @field(out, name) = switch (tag) {
-                .io, .gpa, .environ, .depth, .lua => @field(self, name),
+                .io, .gpa, .environ, .depth, .lua, .signals => @field(self, name),
                 .sandbox => if (self.sandbox) |sb| blk: {
                     const cloned = try arena.create(sandbox.Sandbox);
                     cloned.* = try sb.dupe(arena);

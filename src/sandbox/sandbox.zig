@@ -5,6 +5,7 @@ const std = @import("std");
 const owned = @import("../base/owned.zig");
 const denials = @import("denials.zig");
 const Latch = @import("../base/Latch.zig");
+const workaround = @import("../base/workaround.zig");
 const builtin = @import("builtin");
 
 const Allocator = std.mem.Allocator;
@@ -450,6 +451,7 @@ pub fn spawn(
     options: std.process.SpawnOptions,
 ) !std.process.Child {
     if (comptime !supported) return error.Unsupported;
+    comptime workaround.recheckAfter("0.17.1", "std.Io cannot create a pipe");
     const fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
     const read_end: Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
     const write_end: Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };

@@ -29,7 +29,7 @@
         .{ .path = "session/Store.zig", .bare = 1 },
         .{ .path = "session/list.zig", .bare = 1 },
         .{ .path = "testing.zig", .bare = 2 },
-        .{ .path = "tools/bash.zig", .bare = 12 },
+        .{ .path = "tools/bash.zig", .bare = 11 },
         .{ .path = "tools/bash/OutputFile.zig", .bare = 1 },
         .{ .path = "tools/edit.zig", .bare = 1 },
         .{ .path = "tools/job.zig", .bare = 4 },
