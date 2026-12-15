@@ -3110,28 +3110,80 @@ fn isValidationError(text: []const u8) bool {
         std.mem.find(u8, text, "MCP error -32602") != null;
 }
 
-fn missingToolName(script: []const u8, message: []const u8, field: []const u8) []const u8 {
-    if (!std.mem.startsWith(u8, message, "script:")) return field;
+const NilAccess = enum { call, index };
+
+/// The dotted tool name in a `jig.tools` access on the failing line of
+/// `script` that ends at `field` for a call, or passes through it for an index.
+/// Null when no access on that line matches.
+fn missingToolName(
+    arena: Allocator,
+    script: []const u8,
+    message: []const u8,
+    field: []const u8,
+    access: NilAccess,
+) Allocator.Error!?[]const u8 {
+    if (!std.mem.startsWith(u8, message, "script:")) return null;
     const location = message["script:".len..];
-    const end = std.mem.findScalar(u8, location, ':') orelse return field;
-    const number = std.fmt.parseInt(u32, location[0..end], 10) catch return field;
+    const end = std.mem.findScalar(u8, location, ':') orelse return null;
+    const number = std.fmt.parseInt(u32, location[0..end], 10) catch return null;
     var lines = std.mem.splitScalar(u8, script, '\n');
-    for (1..@max(1, number)) |_| _ = lines.next() orelse return field;
-    const line = lines.next() orelse return field;
-    var calls = std.mem.splitSequence(u8, line, "jig.tools.");
-    _ = calls.first();
+    for (1..@max(1, number)) |_| _ = lines.next() orelse return null;
+    var rest = lines.next() orelse return null;
+
     var candidate: ?[]const u8 = null;
-    while (calls.next()) |call| {
-        const dot = std.mem.findScalar(u8, call, '.') orelse continue;
-        if (!isLuaIdentifier(call[0..dot])) continue;
-        const member = call[dot + 1 ..];
-        if (!std.mem.startsWith(u8, member, field)) continue;
-        const suffix = std.mem.trimStart(u8, member[field.len..], " \t");
-        if (suffix.len == 0 or (suffix[0] != '(' and suffix[0] != '{')) continue;
-        if (candidate != null) return field;
-        candidate = call[0 .. dot + 1 + field.len];
+    while (std.mem.find(u8, rest, "jig.tools")) |at| {
+        rest = rest["jig.tools".len + at ..];
+        var segments: [3][]const u8 = undefined;
+        var count: usize = 0;
+        while (count < segments.len) {
+            const segment = nextToolSegment(&rest) orelse break;
+            segments[count] = segment;
+            count += 1;
+        }
+        const after = std.mem.trimStart(u8, rest, " \t");
+        const matched: ?[]const []const u8 = switch (access) {
+            .call => if (count > 0 and std.mem.eql(u8, segments[count - 1], field) and after.len > 0 and
+                (after[0] == '(' or after[0] == '{' or after[0] == '"' or after[0] == '\''))
+                segments[0..count]
+            else
+                null,
+            .index => if (count > 1 and std.mem.eql(u8, segments[0], field)) segments[0..2] else null,
+        };
+        const parts = matched orelse continue;
+        const name = try std.mem.join(arena, ".", parts);
+        if (candidate) |previous| {
+            if (!std.mem.eql(u8, previous, name)) return field;
+        }
+        candidate = name;
     }
-    return candidate orelse field;
+    return candidate;
+}
+
+/// Consumes one `.name`, `["name"]` or `['name']` segment from the start of
+/// `rest`.
+fn nextToolSegment(rest: *[]const u8) ?[]const u8 {
+    const text = rest.*;
+    if (text.len < 2) return null;
+    if (text[0] == '.') {
+        var len: usize = 1;
+        while (len < text.len and (std.ascii.isAlphanumeric(text[len]) or text[len] == '_')) len += 1;
+        if (len == 1) return null;
+        rest.* = text[len..];
+        return text[1..len];
+    }
+    if (text[0] != '[' or (text[1] != '"' and text[1] != '\'')) return null;
+    const close = std.mem.findScalarPos(u8, text, 2, text[1]) orelse return null;
+    if (close + 1 >= text.len or text[close + 1] != ']') return null;
+    rest.* = text[close + 2 ..];
+    return text[2..close];
+}
+
+/// `prefix` when an offered tool starts with it, otherwise an empty prefix.
+fn offeredNamespace(offered: []const Offered, prefix: []const u8) []const u8 {
+    for (offered) |tool| {
+        if (std.mem.startsWith(u8, tool.name, prefix)) return prefix;
+    }
+    return "";
 }
 
 fn suggestUnknownTool(
@@ -3140,14 +3192,24 @@ fn suggestUnknownTool(
     script: []const u8,
     message: []const u8,
 ) Allocator.Error![]const u8 {
-    const marker = "attempt to call a nil value (field '";
-    const start_idx = std.mem.find(u8, message, marker) orelse return message;
-    const rest = message[start_idx + marker.len ..];
-    const end_idx = std.mem.findScalar(u8, rest, '\'') orelse return message;
-    const missing = missingToolName(script, message, rest[0..end_idx]);
+    const access: NilAccess, const field = for ([_]struct { NilAccess, []const u8 }{
+        .{ .call, "attempt to call a nil value (field '" },
+        .{ .index, "attempt to index a nil value (field '" },
+    }) |marker| {
+        const start_idx = std.mem.find(u8, message, marker[1]) orelse continue;
+        const rest = message[start_idx + marker[1].len ..];
+        const end_idx = std.mem.findScalar(u8, rest, '\'') orelse return message;
+        break .{ marker[0], rest[0..end_idx] };
+    } else return message;
+    const missing = try missingToolName(arena, script, message, field, access) orelse return message;
     if (missing.len == 0 or offered.len == 0) return message;
 
-    const ns_prefix: []const u8 = if (std.mem.findScalar(u8, missing, '.')) |sep| missing[0 .. sep + 1] else "";
+    const ns_prefix: []const u8 = if (access == .index)
+        ""
+    else if (std.mem.findScalar(u8, missing, '.')) |sep|
+        offeredNamespace(offered, missing[0 .. sep + 1])
+    else
+        "";
     var token_buf: [max_search_tokens][]const u8 = undefined;
     const tokens = tokenizeQuery(missing, &token_buf);
     if (tokens.len == 0) return message;
@@ -4491,6 +4553,13 @@ test "catalog discovers, describes, lists, and filters lua-only tools" {
         .execute = Handlers.echo,
     });
     try builder.register(.{
+        .name = "cf-portal__get_zone",
+        .description = "Fetch one zone.",
+        .parameters_json = "{\"type\":\"object\"}",
+        .visibility = .lua,
+        .execute = Handlers.echo,
+    });
+    try builder.register(.{
         .name = "deferred_only",
         .description = "Deferred tool should stay hidden.",
         .parameters_json = "{\"type\":\"object\"}",
@@ -4605,6 +4674,42 @@ test "catalog discovers, describes, lists, and filters lua-only tools" {
     try testing.expect(bad_res.is_error);
     try testing.expect(std.mem.find(u8, bad_res.text, "hint: unknown tool 'tracker.get_issue'; similar:") != null);
     try testing.expect(std.mem.find(u8, bad_res.text, "tracker.get_ticket") != null);
+
+    const Case = struct { script: []const u8, hint: ?[]const u8 };
+    const cases = [_]Case{
+        .{
+            .script = "jig.tools[\"cf-portal\"].get_zon({})",
+            .hint = "hint: unknown tool 'cf-portal.get_zon'; similar: cf-portal.get_zone",
+        },
+        .{
+            .script = "jig.tools[\"cf-portal\"]['get_zon']({})",
+            .hint = "hint: unknown tool 'cf-portal.get_zon'; similar: cf-portal.get_zone",
+        },
+        .{
+            .script = "jig.tools[\"cf-portal.get_zon\"]({})",
+            .hint = "hint: unknown tool 'cf-portal.get_zon'; similar: cf-portal.get_zone",
+        },
+        .{
+            .script = "jig.tools[\"cf_portal.get_zone\"]({})",
+            .hint = "hint: unknown tool 'cf_portal.get_zone'; similar: cf-portal.get_zone",
+        },
+        .{
+            .script = "jig.tools.cf_portal.get_zone({})",
+            .hint = "hint: unknown tool 'cf_portal.get_zone'; similar: cf-portal.get_zone",
+        },
+        .{ .script = "local t = {}\nt.search()", .hint = null },
+        .{ .script = "local t = {}\nt.docs.search()", .hint = null },
+    };
+    for (cases) |case| {
+        const case_args = try std.json.Stringify.valueAlloc(arena, .{ .script = case.script }, .{});
+        const case_res = registry.call(ctx, arena, "lua", case_args);
+        try testing.expect(case_res.is_error);
+        if (case.hint) |hint| {
+            try testing.expect(std.mem.find(u8, case_res.text, hint) != null);
+        } else {
+            try testing.expect(std.mem.find(u8, case_res.text, "hint:") == null);
+        }
+    }
 }
 
 test "nested tool validation errors include expected parameter signature" {
