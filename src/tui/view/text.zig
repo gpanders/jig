@@ -481,7 +481,7 @@ pub const Column = struct {
         var children: std.ArrayList(vxfw.SubSurface) = .empty;
         var height: u16 = 0;
         for (self.children) |child| {
-            if (height == limit) {
+            if (height >= limit) {
                 break;
             }
             const surface = try child.draw(ctx.withConstraints(
@@ -489,7 +489,7 @@ pub const Column = struct {
                 .{ .width = width, .height = limit - height },
             ));
             try children.append(ctx.arena, .{ .origin = .{ .row = height, .col = 0 }, .surface = surface });
-            height += surface.size.height;
+            height = @min(limit, height +| surface.size.height);
         }
         if (height == 0) {
             return vxfw.Surface.empty(self.widget());
@@ -651,4 +651,29 @@ pub fn writeClipped(
         box.writeCell(col, row, .{ .char = .{ .grapheme = shown, .width = gw }, .style = style });
         col += gw;
     }
+}
+
+test "Column.draw clamps child heights that exceed the height limit instead of underflowing" {
+    const Tall = struct {
+        fn draw(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+            return vxfw.Surface.init(ctx.arena, .{ .userdata = ptr, .drawFn = draw }, .{ .width = 10, .height = 10 });
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var dummy: u8 = 0;
+    const child: vxfw.Widget = .{ .userdata = &dummy, .drawFn = Tall.draw };
+    const col: Column = .{ .children = &.{ child, child } };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena,
+        .min = .{},
+        .max = .{ .width = 10, .height = 4 },
+        .cell_size = .{},
+    };
+    const surface = try col.draw(ctx);
+    try testing.expectEqual(@as(u16, 4), surface.size.height);
+    try testing.expectEqual(@as(usize, 1), surface.children.len);
 }
