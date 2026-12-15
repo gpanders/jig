@@ -14058,7 +14058,7 @@ test "interrupt stops the function of an action while no prompt runs" {
 
         try expectActions(&harness, &.{"compact"});
         try hold(&harness, &holding);
-        try expectActions(&harness, &.{"interrupt"});
+        try expectActions(&harness, &.{ "interrupt", "compact" });
         try testing.expectEqual(.ok, try harness.roundTrip(try runAction("interrupt", "")));
         try holding.stopped.waitTimeout(io, within);
         try expectActions(&harness, &.{"compact"});

@@ -2801,7 +2801,7 @@ fn hasUserPrompts(agent: *const Node) bool {
 }
 
 /// Contextual core actions that `agent` can run now: `recall`, `send_now`,
-/// `interrupt` or `compact`, and `stop`.
+/// `interrupt`, `compact`, and `stop`.
 fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) []const actions.Available {
     assert(buffer.len >= 5);
     var count: usize = 0;
@@ -2826,7 +2826,8 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
     if (agent.isActive() or self.functions > 0) {
         buffer[count] = actions.interrupt;
         count += 1;
-    } else if (self.selectionUsable(agent)) {
+    }
+    if (!agent.isActive() and self.selectionUsable(agent)) {
         buffer[count] = actions.compact;
         count += 1;
     }
