@@ -298,6 +298,7 @@ pub const Heights = struct {
         self: *Heights,
         transcript: *const transcripts.Transcript,
         places: []const transcripts.Place,
+        rules: []const ?Divider,
         width: u16,
         rows: u16,
     ) std.mem.Allocator.Error!u32 {
@@ -306,8 +307,12 @@ pub const Heights = struct {
         try self.items.ensureTotalCapacity(self.gpa, items.len);
         self.before.clearRetainingCapacity();
         try self.before.ensureTotalCapacity(self.gpa, items.len + 1);
+        var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch.deinit();
         var sum: u32 = 0;
+        var last: ?usize = null;
         for (items, 0..) |*item, index| {
+            _ = scratch.reset(.retain_capacity);
             const text, const open = shown(item);
             const limit = if (item.* == .tool and !item.tool.full) rows else 0;
             const fresh: Estimate = .{
@@ -319,17 +324,26 @@ pub const Heights = struct {
             };
             if (index == self.items.items.len) {
                 self.items.appendAssumeCapacity(fresh);
-                self.items.items[index].rows = estimate(item, width, limit);
+                self.items.items[index].rows = try estimate(scratch.allocator(), item, width, limit);
             } else {
                 const known = &self.items.items[index];
                 if (known.width != width or known.open != open or known.limit != limit or known.bytes != text.len) {
                     known.* = fresh;
-                    known.rows = estimate(item, width, limit);
+                    known.rows = try estimate(scratch.allocator(), item, width, limit);
                 }
             }
             self.before.appendAssumeCapacity(sum);
             const hidden = index < places.len and places[index].hidden;
-            if (!hidden and !transcript.hides(item)) sum +|= self.items.items[index].rows;
+            if (hidden or transcript.hides(item)) continue;
+            var shown_rows = self.items.items[index].rows;
+            const above = last orelse items.len;
+            if (above == items.len or (item.* == .tool and items[above] == .tool)) {
+                shown_rows -|= 1;
+            } else if (index < rules.len and rules[index] != null) {
+                shown_rows += 2;
+            }
+            sum +|= shown_rows;
+            last = index;
         }
         self.before.appendAssumeCapacity(sum);
         return sum;
@@ -379,12 +393,24 @@ pub const Heights = struct {
 
     /// Estimates item height at `width` (including top separator row), capping
     /// open tool calls at `limit` rows.
-    fn estimate(item: *const transcripts.Transcript.Item, width: u16, limit: u16) u32 {
+    fn estimate(
+        scratch: std.mem.Allocator,
+        item: *const transcripts.Transcript.Item,
+        width: u16,
+        limit: u16,
+    ) std.mem.Allocator.Error!u32 {
         const text, const open = shown(item);
         if (!open) return 2;
+        switch (item.*) {
+            .assistant, .thinking => return 1 + try view_markdown.rowCount(scratch, text, width, .join),
+            .user => |user| if (user.pictures.len == 0 and text.len > 0) {
+                const from: u32 = if (user.prompt.from.len > 0) 2 else 0;
+                return 1 + from + try view_markdown.rowCount(scratch, text, width, .keep);
+            },
+            else => {},
+        }
         const lines: u32 = @intCast(std.mem.count(u8, text, "\n") + 1 + text.len / @max(width, 1));
         const rows: u32 = switch (item.*) {
-            .thinking => lines,
             .event => if (item.event.expanded.runs.len > 0) 3 + lines else lines,
             .display => blk: {
                 if (!item.display.expandable()) break :blk 1;
@@ -2402,10 +2428,32 @@ test "the estimate of an open call counts at most its limit, unless it shows all
     });
     var heights: Heights = .init(testing.allocator);
     defer heights.deinit();
-    // The separator and the row of the call, then its body in a box.
-    try testing.expectEqual(@as(u32, 8), try heights.total(&owned, &.{}, 20, 4));
+    // The row of the call, then its body in a box.
+    try testing.expectEqual(@as(u32, 7), try heights.total(&owned, &.{}, &.{}, 20, 4));
     owned.items.items[0].tool.full = true;
-    try testing.expect(try heights.total(&owned, &.{}, 20, 4) >= 12);
+    try testing.expect(try heights.total(&owned, &.{}, &.{}, 20, 4) >= 11);
+}
+
+test "the estimate of a reply or a prompt counts its rows as markdown" {
+    var owned: transcripts.Transcript = .init(testing.allocator);
+    defer owned.deinit();
+    try owned.items.append(
+        testing.allocator,
+        .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, "a\nb\nc\nd\ne\nf")) } },
+    );
+    try owned.addUser(.{ .text = try testing.allocator.dupe(u8, "one\ntwo"), .images = &.{}, .time = 0 }, true);
+    try owned.items.append(testing.allocator, .{
+        .user = .{ .prompt = .{
+            .text = try testing.allocator.dupe(u8, "hello"),
+            .from = try testing.allocator.dupe(u8, "s/1"),
+            .time = 0,
+        } },
+    });
+    var heights: Heights = .init(testing.allocator);
+    defer heights.deinit();
+    try testing.expectEqual(@as(u32, 1 + 3 + 4), try heights.total(&owned, &.{}, &.{}, 20, 4));
+    const paused: Divider = .{ .time = 0, .new_day = false };
+    try testing.expectEqual(@as(u32, 1 + 3 + 4 + 2), try heights.total(&owned, &.{}, &.{ null, null, paused }, 20, 4));
 }
 
 test "heights keep the estimates of items when earlier items arrive" {
@@ -2417,7 +2465,7 @@ test "heights keep the estimates of items when earlier items arrive" {
     );
     var heights: Heights = .init(testing.allocator);
     defer heights.deinit();
-    _ = try heights.total(&owned, &.{}, 20, 4);
+    _ = try heights.total(&owned, &.{}, &.{}, 20, 4);
     heights.items.items[0].rows = 99;
     try owned.items.insert(
         testing.allocator,
@@ -2425,7 +2473,7 @@ test "heights keep the estimates of items when earlier items arrive" {
         .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, "earlier")) } },
     );
     try heights.insertedBefore(1);
-    try testing.expectEqual(@as(u32, 2 + 99), try heights.total(&owned, &.{}, 20, 4));
+    try testing.expectEqual(@as(u32, 1 + 99), try heights.total(&owned, &.{}, &.{}, 20, 4));
 }
 
 test "scrolling an open call lays out its row again and not its body" {
@@ -2891,9 +2939,10 @@ test "a hidden thinking block adds no rows and no separator" {
 
     var estimates: Heights = .init(testing.allocator);
     defer estimates.deinit();
-    const hidden = try estimates.total(&transcript, &.{}, 10, 4);
+    const hidden = try estimates.total(&transcript, &.{}, &.{}, 10, 4);
+    try testing.expectEqual(@as(u32, 0 + 1 + 0 + 2), hidden);
     transcript.cycleThinking();
-    try testing.expectEqual(hidden + 4, try estimates.total(&transcript, &.{}, 10, 4));
+    try testing.expectEqual(hidden + 4, try estimates.total(&transcript, &.{}, &.{}, 10, 4));
 }
 
 test "a notice that only informs is dim" {

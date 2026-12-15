@@ -1202,6 +1202,7 @@ pub const View = struct {
             const estimated = try self.heights.total(
                 transcript,
                 places,
+                dividers,
                 text_width,
                 self.look.open_call_rows,
             );

@@ -73,6 +73,167 @@ pub fn widgetWithVisuals(
     return column(arena, document.blocks, ctx, true);
 }
 
+/// The rows `text` takes when drawn by `widget` at `width` columns.
+pub fn rowCount(scratch: Allocator, text: []const u8, width: u16, breaks: Breaks) Allocator.Error!u32 {
+    const document = try markdown.parse(scratch, text, .{ .sources = false });
+    const count: Count = .{ .scratch = scratch, .breaks = breaks };
+    return count.ofBlocks(document.blocks, width, true);
+}
+
+const Count = struct {
+    scratch: Allocator,
+    breaks: Breaks,
+
+    fn ofBlocks(self: Count, list: []const Block, width: u16, spaced: bool) Allocator.Error!u32 {
+        var total: u32 = 0;
+        for (list, 0..) |block, index| {
+            if (spaced and index > 0) total += 1;
+            total += try self.ofBlock(block, width);
+        }
+        return total;
+    }
+
+    fn ofBlock(self: Count, shown_block: Block, width: u16) Allocator.Error!u32 {
+        if (width == 0) return 0;
+        switch (shown_block) {
+            .paragraph => |content| return self.inlines(content, width),
+            .heading => |heading| return self.inlines(heading.content, width),
+            .code => |code| {
+                const end = std.mem.trimEnd(u8, code.text.text, "\n").len;
+                const text = if (end == 0) " " else code.text.text[0..end];
+                const label: u32 = if (code.info.text.len == 0) 0 else 1;
+                return label + try wrappedRows(self.scratch, text, width -| 2);
+            },
+            .quote => |inner| return if (width <= 2) 0 else self.ofBlocks(inner, width - 2, true),
+            .list => |list| {
+                const last = list.start + @as(u32, @intCast(list.items.len)) -| 1;
+                const marker: u16 = if (list.ordered) @intCast(std.fmt.count("{d}", .{last}) + 2) else 2;
+                var total: u32 = 0;
+                for (list.items, 0..) |item, index| {
+                    if (!list.tight and index > 0) total += 1;
+                    const content = if (list.ordered) item else if (taskCheckbox(self.scratch, item)) |task|
+                        task.blocks
+                    else
+                        item;
+                    total += if (content.len == 0) 1 else try self.ofBlocks(content, width -| marker, !list.tight);
+                }
+                return total;
+            },
+            .rule => return 1,
+            .table => |table| return @intCast(table.rows.len + 4),
+        }
+    }
+
+    fn inlines(self: Count, content: []const Inline, width: u16) Allocator.Error!u32 {
+        var text: std.ArrayList(u8) = .empty;
+        try self.appendText(&text, content);
+        if (text.items.len == 0) return 1;
+        return wrappedRows(self.scratch, text.items, width);
+    }
+
+    fn appendText(self: Count, text: *std.ArrayList(u8), content: []const Inline) Allocator.Error!void {
+        for (content) |piece| switch (piece) {
+            .text, .code => |shown_text| try text.appendSlice(self.scratch, shown_text.text),
+            .emphasis, .strong, .strike => |inner| try self.appendText(text, inner),
+            .link => |target| try self.appendText(text, target.content),
+            .soft_break => try text.append(self.scratch, if (self.breaks == .keep) '\n' else ' '),
+            .hard_break => try text.append(self.scratch, '\n'),
+        };
+    }
+};
+
+/// The rows `text` takes when soft wrapped by `vxfw.RichText` at `width`.
+fn wrappedRows(scratch: Allocator, text: []const u8, width: u16) Allocator.Error!u32 {
+    if (width == 0) return 0;
+    var units: std.ArrayList(Unit) = .empty;
+    var total: u32 = 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, std.mem.trimEnd(u8, raw, "\r"), " \t");
+        if (plain(line)) {
+            total += lineRows(Ascii{ .bytes = line }, width);
+            continue;
+        }
+        units.clearRetainingCapacity();
+        var view = std.unicode.Utf8View.initUnchecked(line).iterator();
+        while (view.nextCodepointSlice()) |bytes| {
+            if (bytes[0] == '\t') {
+                try units.appendNTimes(scratch, .{ .width = 1, .space = true }, 8);
+                continue;
+            }
+            const cell: u16 = if (bytes.len == 1) 1 else @intCast(vaxis.gwidth.gwidth(bytes, .wcwidth));
+            try units.append(scratch, .{ .width = cell, .space = bytes[0] == ' ' });
+        }
+        total += lineRows(Wide{ .units = units.items }, width);
+    }
+    return total;
+}
+
+fn plain(line: []const u8) bool {
+    for (line) |byte| if (byte >= 0x80 or byte == '\t') return false;
+    return true;
+}
+
+const Unit = struct { width: u16, space: bool };
+
+const Ascii = struct {
+    bytes: []const u8,
+    fn len(self: Ascii) usize {
+        return self.bytes.len;
+    }
+    fn width(_: Ascii, _: usize) u16 {
+        return 1;
+    }
+    fn space(self: Ascii, index: usize) bool {
+        return self.bytes[index] == ' ';
+    }
+};
+
+const Wide = struct {
+    units: []const Unit,
+    fn len(self: Wide) usize {
+        return self.units.len;
+    }
+    fn width(self: Wide, index: usize) u16 {
+        return self.units[index].width;
+    }
+    fn space(self: Wide, index: usize) bool {
+        return self.units[index].space;
+    }
+};
+
+fn lineRows(line: anytype, width: u16) u32 {
+    var total: u32 = 1;
+    var index: usize = 0;
+    var used: u32 = 0;
+    const count = line.len();
+    while (index < count) {
+        var end = index;
+        while (end < count and line.space(end)) end += 1;
+        const lead = end - index;
+        while (end < count and !line.space(end)) end += 1;
+        var word: u32 = 0;
+        for (index..end) |at| word += line.width(at);
+        if (used + word <= width) {
+            used += word;
+            index = end;
+            continue;
+        }
+        if (word - lead > width) {
+            while (index < end and used + line.width(index) <= width) {
+                used += line.width(index);
+                index += 1;
+            }
+            if (used == 0) index += 1;
+        } else {
+            index += lead;
+        }
+        total += 1;
+        used = 0;
+    }
+    return total;
+}
+
 /// Renders `text` blocks like `widget` without source mapping. Finished blocks
 /// are memoized in `scope` starting on their second layout.
 pub fn memoized(
@@ -1297,6 +1458,44 @@ test "paragraph wraps at width while soft breaks join lines" {
     const narrow = try drawText(arena, "one two three", 8);
     try testing.expectEqualStrings("one two", try rowText(arena, narrow, 0));
     try testing.expectEqualStrings("three", try rowText(arena, narrow, 1));
+}
+
+test "rows match the drawn height of each kind of block" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    const cases = [_][]const u8{
+        "a\nb\nc\nd\ne\nf",
+        "Some prose that runs long enough to wrap twice at this width, with words of uneven length.",
+        "First paragraph.\n\nSecond paragraph,\nwith a soft break.",
+        "# Heading\n\nBody text.\n\n### Smaller heading that wraps at a narrow width",
+        "- one\n- two that is long enough to wrap under its bullet\n  - nested item\n- three",
+        "- loose\n\n- list",
+        "1. one\n2. two\n3. three\n4. four\n5. five\n6. six\n7. seven\n8. eight\n9. nine\n10. ten that wraps here",
+        "- [ ] task\n- [x] done task with a long description",
+        "```zig\nconst x = 1;\n\nconst long_name = some_function(argument_one, argument_two);\n```",
+        "```\nplain\n```",
+        "> quoted text that is long enough to wrap\n>\n> second quote paragraph",
+        "Above\n\n---\n\nBelow",
+        "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |",
+        "Text with `code`, **bold** and [a link](https://example.com/a/very/long/path) that wraps.",
+        "Line one  \nhard break",
+        "",
+    };
+    for (cases) |text| {
+        for ([_]u16{ 20, 40, 80 }) |width| {
+            const surface = try drawText(arena, text, width);
+            testing.expectEqual(@as(u32, surface.size.height), try rowCount(arena, text, width, .join)) catch |err| {
+                std.debug.print("width {d}: {s}\n", .{ width, text });
+                return err;
+            };
+        }
+    }
+    const kept = try (try widget(arena, "one\ntwo\nthree", default_theme, null, .{}, .keep, false))
+        .draw(testContext(arena, 40));
+    try testing.expectEqual(@as(u32, kept.size.height), try rowCount(arena, "one\ntwo\nthree", 40, .keep));
 }
 
 test "lists hang wrapped lines under text and nest" {
