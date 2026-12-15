@@ -76,6 +76,7 @@ pub fn widget(
                 .theme = theme,
                 .languages = options.languages,
                 .sources = options.sources,
+                .palette = options.palette,
             },
             .rows = if (options.rows == 0) 0 else @min(options.rows, Region.max_box_height),
             .scroll = tool.scroll,
@@ -240,6 +241,7 @@ const Body = struct {
     part: Part = .both,
     languages: ?*syntax.Languages = null,
     sources: bool = false,
+    palette: *const ui_spinner.Palette = &.{},
 
     const Part = enum { call, result, both };
 
@@ -262,11 +264,12 @@ const Body = struct {
                     self.sources,
                 ));
             } else if (tool.call_expanded.runs.len > 0) {
-                if (try view_text.layoutStyled(
+                if (try view_text.layoutStyledWithDiffBg(
                     arena,
                     tool.call_expanded,
                     tool.call_tokens,
                     theme,
+                    diffBg(theme, self.palette),
                 )) |call| try out.append(arena, call);
             } else if (longCall(tool)) {
                 // The row shows only the first line of a long call.
@@ -292,11 +295,12 @@ const Body = struct {
                         .join,
                         self.sources,
                     ));
-                } else if (try view_text.layoutStyled(
+                } else if (try view_text.layoutStyledWithDiffBg(
                     arena,
                     tool.expanded,
                     tool.tokens,
                     theme,
+                    diffBg(theme, self.palette),
                 )) |expanded| try out.append(arena, expanded);
                 for (tool.pictures) |picture| {
                     const shown = try arena.create(view_picture.Picture);
@@ -336,6 +340,24 @@ const Body = struct {
         ));
     }
 };
+
+fn diffBg(theme: *const Theme, palette: *const ui_spinner.Palette) view_text.DiffBg {
+    const bg = tui_icons.colorToRgb(tui_icons.styleBackground(theme.role(.normal), palette), palette);
+    const add = tui_icons.colorToRgb(tui_icons.styleForeground(theme.role(.added), palette), palette);
+    const rem = tui_icons.colorToRgb(tui_icons.styleForeground(theme.role(.removed), palette), palette);
+    return .{
+        .added = .{ .rgb = blendRgb(bg, add) },
+        .removed = .{ .rgb = blendRgb(bg, rem) },
+    };
+}
+
+fn blendRgb(bg: [3]u8, fg: [3]u8) [3]u8 {
+    return .{
+        @intCast((@as(u16, bg[0]) * 5 + fg[0]) / 6),
+        @intCast((@as(u16, bg[1]) * 5 + fg[1]) / 6),
+        @intCast((@as(u16, bg[2]) * 5 + fg[2]) / 6),
+    };
+}
 
 /// The row of an open call over its body. The body is laid out first, so
 /// the row can show whether the body is taller than its limit.
@@ -573,6 +595,7 @@ const Region = struct {
             .part = part,
             .languages = self.body.languages,
             .sources = self.body.sources,
+            .palette = self.palette,
         };
         const scope = self.scope orelse return body.layout(ctx, width, null);
         return scope.memo.memoize(
@@ -601,7 +624,7 @@ const Region = struct {
         requested_visible: u16,
     ) std.mem.Allocator.Error!vxfw.Surface {
         const style = self.theme.decoration;
-        var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(ctx.arena, 10);
+        var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(ctx.arena, 11);
         var top_line = try line(ctx.arena, width, .{ "\u{256d}", "\u{2500}", "\u{256e}" }, style);
         if (self.icons) |cache| try tui_icons.paintBorders(cache, self.palette, ctx.cell_size, &top_line);
         children.appendAssumeCapacity(.{ .origin = .{ .row = 0, .col = 0 }, .surface = top_line });
@@ -630,11 +653,13 @@ const Region = struct {
             .{ .origin = .{ .row = -@as(i17, scroll), .col = 1 }, .surface = body },
         });
         self.start = row;
-        try self.bodySides(ctx, &children, width, row, visible, style, body, scroll);
-        children.appendAssumeCapacity(.{
-            .origin = .{ .row = row, .col = 1 },
-            .surface = selections.clip(.{ .width = width - 2, .height = visible }, clipped),
-        });
+        const body_side_start = children.items.len;
+        try sides(ctx.arena, &children, width, row, visible, style);
+        if (self.icons) |cache| {
+            for (children.items[body_side_start..]) |*sub| {
+                try tui_icons.paintBorders(cache, self.palette, ctx.cell_size, &sub.surface);
+            }
+        }
         var bar = try vxfw.Surface.init(ctx.arena, decoration, .{ .width = 1, .height = visible });
         if (visible > 0 and self.max > 0) {
             const thumb = thumbOf(visible, height, scroll);
@@ -659,6 +684,20 @@ const Region = struct {
                 });
             }
         }
+        try paintDiffMargins(
+            ctx.arena,
+            &children,
+            body,
+            scroll,
+            visible,
+            row,
+            diffBg(self.theme, self.palette),
+            &bar,
+        );
+        children.appendAssumeCapacity(.{
+            .origin = .{ .row = row, .col = 1 },
+            .surface = selections.clip(.{ .width = width - 2, .height = visible }, clipped),
+        });
         children.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = width - 2 }, .surface = bar });
         var bot_line = try line(ctx.arena, width, .{ "\u{2570}", "\u{2500}", "\u{256f}" }, style);
         if (self.icons) |cache| try tui_icons.paintBorders(cache, self.palette, ctx.cell_size, &bot_line);
@@ -671,90 +710,30 @@ const Region = struct {
         };
     }
 
-    fn bodySides(
-        self: *const Region,
-        ctx: vxfw.DrawContext,
+    fn paintDiffMargins(
+        arena: std.mem.Allocator,
         out: *std.ArrayList(vxfw.SubSurface),
-        width: u16,
-        row: u16,
-        height: u16,
-        style: vaxis.Style,
         body: vxfw.Surface,
         scroll: u16,
-    ) std.mem.Allocator.Error!void {
-        const cache = self.icons orelse return sides(ctx.arena, out, width, row, height, style);
-        var left = try vxfw.Surface.init(ctx.arena, decoration, .{ .width = 1, .height = height });
-        var right = try vxfw.Surface.init(ctx.arena, decoration, .{ .width = 1, .height = height });
-        @memset(left.buffer, .{ .char = .{ .grapheme = "\u{2502}", .width = 1 }, .style = style });
-        @memset(right.buffer, .{ .char = .{ .grapheme = "\u{2502}", .width = 1 }, .style = style });
-        try tui_icons.paintBorders(cache, self.palette, ctx.cell_size, &left);
-        try tui_icons.paintBorders(cache, self.palette, ctx.cell_size, &right);
-        var added_bar: ?tui_icons.Placement = null;
-        var removed_bar: ?tui_icons.Placement = null;
-        const added_fg = self.theme.role(.added).fg;
-        const removed_fg = self.theme.role(.removed).fg;
-        for (0..height) |r| {
-            const body_row = scroll + @as(u16, @intCast(r));
-            const kind = diffRowKind(body, body_row, added_fg, removed_fg) orelse continue;
-            const placed = switch (kind) {
-                .added => blk: {
-                    if (added_bar == null) {
-                        added_bar = try cache.resolveBleed(
-                            "quote-bar",
-                            1,
-                            tui_icons.styleForeground(self.theme.role(.added), self.palette),
-                            self.palette,
-                            ctx.cell_size,
-                        );
-                    }
-                    break :blk added_bar;
-                },
-                .removed => blk: {
-                    if (removed_bar == null) {
-                        removed_bar = try cache.resolveBleed(
-                            "quote-bar",
-                            1,
-                            tui_icons.styleForeground(self.theme.role(.removed), self.palette),
-                            self.palette,
-                            ctx.cell_size,
-                        );
-                    }
-                    break :blk removed_bar;
-                },
-            } orelse continue;
-            left.buffer[r] = .{
-                .char = .{ .grapheme = " ", .width = 1 },
-                .style = style,
-                .image = .{
-                    .img_id = placed.id,
-                    .options = .{ .size = .{ .rows = 1, .cols = 1 } },
-                },
-            };
-        }
-        out.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = 0 }, .surface = left });
-        out.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = width - 1 }, .surface = right });
-    }
-
-    const DiffChange = enum { added, removed };
-
-    fn diffRowKind(
-        body: vxfw.Surface,
+        visible: u16,
         row: u16,
-        added_fg: vaxis.Color,
-        removed_fg: vaxis.Color,
-    ) ?DiffChange {
-        if (row >= body.size.height) return null;
-        const max_col: u16 = @min(body.size.width, 12);
-        for (0..max_col) |col| {
-            const cell = surfaceCellAt(body, @intCast(col), row) orelse continue;
-            const g = cell.char.grapheme;
-            if (g.len == 0 or std.mem.eql(u8, g, " ")) continue;
-            if (g.len == 1 and std.ascii.isDigit(g[0])) continue;
-            if (std.mem.eql(u8, g, "+") and std.meta.eql(cell.style.fg, added_fg)) return .added;
-            if (std.mem.eql(u8, g, "-") and std.meta.eql(cell.style.fg, removed_fg)) return .removed;
-            return null;
+        diff_bg: view_text.DiffBg,
+        bar: *vxfw.Surface,
+    ) std.mem.Allocator.Error!void {
+        if (visible == 0) return;
+        var has_tint = false;
+        var left = try vxfw.Surface.init(arena, decoration, .{ .width = 1, .height = visible });
+        for (0..visible) |r| {
+            const body_row = scroll + @as(u16, @intCast(r));
+            const cell = surfaceCellAt(body, 0, body_row) orelse continue;
+            const is_diff = std.meta.eql(cell.style.bg, diff_bg.added) or
+                std.meta.eql(cell.style.bg, diff_bg.removed);
+            if (!is_diff) continue;
+            has_tint = true;
+            left.buffer[r] = .{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .bg = cell.style.bg } };
+            bar.buffer[r].style.bg = cell.style.bg;
         }
-        return null;
+        if (has_tint) out.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = 1 }, .surface = left });
     }
 
     fn surfaceCellAt(surface: vxfw.Surface, col: u16, row: u16) ?vaxis.Cell {
@@ -2109,4 +2088,91 @@ test "compact tool headers use the icon when available" {
     );
     try testing.expect(cellAt(plain, 0, 0).?.image == null);
     try testing.expectEqualStrings("b", cellAt(plain, 0, 0).?.char.grapheme);
+}
+
+test "diff lines tint the full box interior and keep an unbroken left border" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var tool: transcripts.ToolResult = .{
+        .id = "edit-1",
+        .name = "edit",
+        .call = .{ .text = "a.zig" },
+        .state = .ok,
+        .open = true,
+        .expanded = try Block.init(arena, &.{
+            .{ .text = "1 ", .style = .{ .role = .muted, .prefix = true } },
+            .{ .text = "  ", .style = .{ .role = .normal, .prefix = true } },
+            .{ .text = "ctx\n" },
+            .{ .text = "2 ", .style = .{ .role = .muted, .prefix = true } },
+            .{ .text = "- ", .style = .{ .role = .removed, .prefix = true } },
+            .{ .text = "old line\n", .style = .{ .role = .removed } },
+            .{ .text = "2 ", .style = .{ .role = .muted, .prefix = true } },
+            .{ .text = "+ ", .style = .{ .role = .added, .prefix = true } },
+            .{ .text = "added line that wraps cleanly", .style = .{ .role = .added } },
+        }),
+    };
+
+    const width: u16 = 24;
+    const w = try widget(arena, &tool, default_theme, 0, .{});
+    const surface = try w.draw(
+        context(arena).withConstraints(.{ .width = width, .height = 0 }, .{ .width = width, .height = null }),
+    );
+    const expected = diffBg(default_theme, &.{});
+
+    try testing.expectEqual(@as(u16, 7), surface.size.height);
+    for (2..6) |r| {
+        const left_border = cellAt(surface, 0, @intCast(r)).?;
+        try testing.expectEqualStrings("\u{2502}", left_border.char.grapheme);
+        try testing.expectEqual(vaxis.Color.default, left_border.style.bg);
+    }
+
+    for (1..width - 1) |col| {
+        try testing.expectEqual(vaxis.Color.default, cellAt(surface, @intCast(col), 2).?.style.bg);
+        try testing.expectEqual(expected.removed, cellAt(surface, @intCast(col), 3).?.style.bg);
+        try testing.expectEqual(expected.added, cellAt(surface, @intCast(col), 4).?.style.bg);
+        try testing.expectEqual(expected.added, cellAt(surface, @intCast(col), 5).?.style.bg);
+    }
+
+    var cache: tui_icons.Icons = .init(testing.allocator);
+    defer cache.deinit();
+    const with_icons = try (try widget(arena, &tool, default_theme, 0, .{ .icons = &cache })).draw(
+        context(arena).withConstraints(.{ .width = width, .height = 0 }, .{ .width = width, .height = null }),
+    );
+    for (2..6) |r| {
+        const left = cellAt(with_icons, 0, @intCast(r)).?;
+        const right = cellAt(with_icons, width - 1, @intCast(r)).?;
+        try testing.expectEqual(right.image.?.img_id, left.image.?.img_id);
+    }
+
+    var rgb_theme = default_theme.*;
+    const canvas_bg: vaxis.Color = .{ .rgb = .{ 0x2e, 0x34, 0x40 } };
+    rgb_theme.roles.set(.normal, .{ .fg = .{ .rgb = .{ 0xd8, 0xde, 0xe9 } }, .bg = canvas_bg });
+    rgb_theme.roles.set(.added, .{ .fg = .{ .rgb = .{ 0xa3, 0xbe, 0x8c } } });
+    rgb_theme.roles.set(.removed, .{ .fg = .{ .rgb = .{ 0xbf, 0x61, 0x6a } } });
+    rgb_theme.syntax.set(.keyword, .{ .fg = .{ .rgb = .{ 0x81, 0xa1, 0xc1 } }, .bg = canvas_bg });
+    var highlighted: transcripts.ToolResult = .{
+        .id = "edit-2",
+        .name = "edit",
+        .call = .{ .text = "a.zig" },
+        .state = .ok,
+        .open = true,
+        .expanded = try Block.init(arena, &.{
+            .{ .text = "1 ", .style = .{ .role = .muted, .prefix = true } },
+            .{ .text = "+ ", .style = .{ .role = .added, .prefix = true } },
+            .{ .text = "    " },
+            .{ .text = "try" },
+            .{ .text = " ok();" },
+        }),
+        .tokens = &.{ null, null, null, .keyword, null },
+    };
+    const rgb_expected = diffBg(&rgb_theme, &.{});
+    const rgb_surf = try (try widget(arena, &highlighted, &rgb_theme, 0, .{})).draw(
+        context(arena).withConstraints(.{ .width = width, .height = 0 }, .{ .width = width, .height = null }),
+    );
+    for (1..width - 1) |col| {
+        try testing.expectEqual(rgb_expected.added, cellAt(rgb_surf, @intCast(col), 2).?.style.bg);
+    }
 }

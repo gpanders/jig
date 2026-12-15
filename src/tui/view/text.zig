@@ -100,12 +100,30 @@ pub fn layout(
     return layoutStyled(arena, block, &.{}, theme);
 }
 
+/// Background tints applied across full diff lines when prefix spans carry
+/// `.added` or `.removed` roles.
+pub const DiffBg = struct {
+    added: vaxis.Color = .default,
+    removed: vaxis.Color = .default,
+};
+
 /// Like `layout`, applying optional per-run syntax highlight kinds when `tokens` is non-empty.
 pub fn layoutStyled(
     arena: std.mem.Allocator,
     block: Block,
     tokens: []const ?syntax.Kind,
     theme: *const Theme,
+) std.mem.Allocator.Error!?vxfw.Widget {
+    return layoutStyledWithDiffBg(arena, block, tokens, theme, .{});
+}
+
+/// Like `layoutStyled`, tinting full lines whose prefix spans carry `.added` or `.removed`.
+pub fn layoutStyledWithDiffBg(
+    arena: std.mem.Allocator,
+    block: Block,
+    tokens: []const ?syntax.Kind,
+    theme: *const Theme,
+    diff_bg: DiffBg,
 ) std.mem.Allocator.Error!?vxfw.Widget {
     if (block.runs.len == 0) {
         return null;
@@ -117,14 +135,20 @@ pub fn layoutStyled(
         return try text(arena, segments, .{}, true);
     }
 
-    var lines: Lines = .{ .arena = arena };
+    var lines: Lines = .{ .arena = arena, .diff_bg = diff_bg };
     for (block.runs, segments) |run, segment| {
         var rest = segment.text;
         while (true) {
             const newline = std.mem.findScalar(u8, rest, '\n');
             const piece = rest[0 .. newline orelse rest.len];
             if (piece.len > 0) {
-                const line = if (run.style.prefix and lines.body.items.len == 0) &lines.prefix else &lines.body;
+                const is_prefix = run.style.prefix and lines.body.items.len == 0;
+                if (is_prefix) switch (run.style.role) {
+                    .added => lines.line_bg = lines.diff_bg.added,
+                    .removed => lines.line_bg = lines.diff_bg.removed,
+                    else => {},
+                };
+                const line = if (is_prefix) &lines.prefix else &lines.body;
                 try line.append(arena, .{ .text = piece, .style = segment.style, .link = segment.link });
             }
             const end = newline orelse break;
@@ -143,15 +167,19 @@ pub fn layoutStyled(
 /// unprefixed lines together.
 const Lines = struct {
     arena: std.mem.Allocator,
+    diff_bg: DiffBg = .{},
+    line_bg: vaxis.Color = .default,
     rows: std.ArrayList(vxfw.Widget) = .empty,
     plain: std.ArrayList(vaxis.Segment) = .empty,
     prefix: std.ArrayList(vaxis.Segment) = .empty,
     body: std.ArrayList(vaxis.Segment) = .empty,
 
     fn end(self: *Lines, newline: bool) std.mem.Allocator.Error!void {
+        const bg = self.line_bg;
         defer {
             self.prefix = .empty;
             self.body = .empty;
+            self.line_bg = .default;
         }
         if (self.prefix.items.len == 0) {
             try self.plain.appendSlice(self.arena, self.body.items);
@@ -159,8 +187,16 @@ const Lines = struct {
             return;
         }
         try self.flush();
+        if (bg != .default) {
+            for (self.prefix.items) |*segment| segment.style.bg = bg;
+            for (self.body.items) |*segment| segment.style.bg = bg;
+        }
         const hanging = try self.arena.create(Hanging);
-        hanging.* = .{ .prefix = self.prefix.items, .child = try text(self.arena, self.body.items, .{}, true) };
+        hanging.* = .{
+            .prefix = self.prefix.items,
+            .child = try text(self.arena, self.body.items, .{ .bg = bg }, true),
+            .bg = bg,
+        };
         try self.rows.append(self.arena, hanging.widget());
     }
 
@@ -177,6 +213,7 @@ const Lines = struct {
 pub const Hanging = struct {
     prefix: []const vaxis.Segment,
     child: vxfw.Widget,
+    bg: vaxis.Color = .default,
 
     pub fn widget(self: *const Hanging) vxfw.Widget {
         return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
@@ -189,7 +226,13 @@ pub const Hanging = struct {
         for (self.prefix) |segment| columns +|= @intCast(ctx.stringWidth(segment.text));
         columns = @min(columns, width -| 1);
         const rich = try ctx.arena.create(vxfw.RichText);
-        rich.* = .{ .text = self.prefix, .softwrap = false, .overflow = .clip, .width_basis = .parent };
+        rich.* = .{
+            .text = self.prefix,
+            .base_style = .{ .bg = self.bg },
+            .softwrap = false,
+            .overflow = .clip,
+            .width_basis = .parent,
+        };
         const prefix = try rich.widget().draw(
             ctx.withConstraints(.{ .width = columns, .height = 1 }, .{ .width = columns, .height = 1 }),
         );
@@ -197,16 +240,22 @@ pub const Hanging = struct {
             .{ .width = width - columns, .height = 0 },
             .{ .width = width - columns, .height = ctx.max.height },
         ));
+        const height = @max(child.size.height, 1);
         const children = try ctx.arena.dupe(vxfw.SubSurface, &.{
             .{ .origin = .{ .row = 0, .col = 0 }, .surface = prefix },
             .{ .origin = .{ .row = 0, .col = columns }, .surface = child },
         });
-        return .{
-            .size = .{ .width = width, .height = @max(child.size.height, 1) },
+        var surface: vxfw.Surface = .{
+            .size = .{ .width = width, .height = height },
             .widget = self.widget(),
             .buffer = &.{},
             .children = children,
         };
+        if (self.bg != .default and width > 0) {
+            surface.buffer = (try vxfw.Surface.init(ctx.arena, self.widget(), surface.size)).buffer;
+            @memset(surface.buffer, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = .{ .bg = self.bg } });
+        }
+        return surface;
     }
 };
 

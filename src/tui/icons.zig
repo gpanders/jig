@@ -936,7 +936,7 @@ fn effectiveCell(cell: vxfw.Size) vxfw.Size {
     };
 }
 
-fn colorToRgb(color: vaxis.Color, palette: *const ui_spinner.Palette) [3]u8 {
+pub fn colorToRgb(color: vaxis.Color, palette: *const ui_spinner.Palette) [3]u8 {
     if (palette.resolve(color)) |rgb| return rgb;
     return switch (color) {
         .rgb => |rgb| rgb,
