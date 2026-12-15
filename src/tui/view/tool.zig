@@ -396,8 +396,8 @@ const Toggle = struct {
 const ActionKind = enum { stop, background, other };
 
 fn actionKind(name: []const u8) ActionKind {
-    if (std.mem.eql(u8, name, "tool.stop") or std.mem.endsWith(u8, name, ".stop")) return .stop;
-    if (std.mem.eql(u8, name, "tool.background") or std.mem.endsWith(u8, name, ".background")) return .background;
+    if (std.mem.eql(u8, name, "tool.stop")) return .stop;
+    if (std.mem.eql(u8, name, "tool.background")) return .background;
     return .other;
 }
 

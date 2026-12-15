@@ -844,12 +844,6 @@ pub const Jobs = struct {
         };
         state.has_worker = true;
 
-        var actions_forwarder: ?Io.Future(void) = if (turn.actions) |fg_actions|
-            self.io.concurrent(DetachState.forwardActions, .{ self.io, fg_actions, &state.actions }) catch null
-        else
-            null;
-        defer if (actions_forwarder) |*fwd| fwd.cancel(self.io);
-
         var wake: Io.Event = .unset;
         var done_listener: Latch.Listener = .{ .event = &wake };
         var abort_listener: Latch.Listener = .{ .event = &wake };
@@ -868,7 +862,7 @@ pub const Jobs = struct {
                 state.abort.set(self.io);
             }
             if (detach.isSet() and !detach_failed and !ctx.call.abort.isSet()) {
-                const moved = self.attachRunning(state, &actions_forwarder, ctx, arena, tool, started);
+                const moved = self.attachRunning(state, ctx, arena, tool, started);
                 if (moved) |result| {
                     handed = true;
                     return result;
@@ -900,23 +894,12 @@ pub const Jobs = struct {
     fn attachRunning(
         self: *Jobs,
         state: *DetachState,
-        actions_forwarder: *?Io.Future(void),
         ctx: tools.Context,
         arena: Allocator,
         tool: *const tools.Tool,
         started: Io.Timestamp,
     ) Error!tools.Result {
         if (!self.hasCapacity()) return error.TooManyJobs;
-        if (actions_forwarder.*) |*fwd| {
-            fwd.cancel(self.io);
-            actions_forwarder.* = null;
-        }
-        errdefer if (ctx.turn) |turn| if (turn.actions) |fg_actions| {
-            actions_forwarder.* = self.io.concurrent(
-                DetachState.forwardActions,
-                .{ self.io, fg_actions, &state.actions },
-            ) catch null;
-        };
         state.pauseForeground();
         errdefer state.resumeForeground();
         state.mutex.lockUncancelable(self.io);
@@ -1598,9 +1581,6 @@ const DetachState = struct {
     gpa: Allocator,
     io: Io,
     call: CallState,
-    actions_buf: [4]u8 = undefined,
-    actions: tools.Actions = undefined,
-    has_actions: bool = false,
     abort: Latch = .{},
     stopped: Latch = .{},
     done: Latch = .{},
@@ -1660,11 +1640,6 @@ const DetachState = struct {
         self.call.ctx.call.restart = &self.call.restart_point;
         if (ctx.turn) |turn| {
             var proxied: tools.Turn = .{};
-            if (turn.actions != null) {
-                self.actions = .init(&self.actions_buf);
-                self.has_actions = true;
-                proxied.actions = &self.actions;
-            }
             if (turn.activity != null) proxied.activity = .{ .ctx = self, .set = setActivity };
             if (turn.cd != null) proxied.cd = .{ .ctx = self, .change = changeCd };
             self.call.ctx.turn = proxied;
@@ -1733,16 +1708,6 @@ const DetachState = struct {
         }
     }
 
-    fn forwardActions(io: Io, src: *tools.Actions, dst: *tools.Actions) void {
-        while (true) {
-            const index = src.getOne(io) catch |err| {
-                if (err == error.Closed) dst.close(io);
-                return;
-            };
-            dst.putOne(io, index) catch return;
-        }
-    }
-
     fn enterForeground(self: *DetachState) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -1761,7 +1726,6 @@ const DetachState = struct {
 
     fn finishInJob(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
         const self: *DetachState = @ptrCast(@alignCast(raw));
-        if (self.has_actions) self.actions.close(self.io);
         self.mutex.lockUncancelable(self.io);
         self.fg_output = null;
         self.fg_progress = null;
@@ -3901,7 +3865,6 @@ test "Jobs.runDetachable revokes Turn capabilities after detach and preserves fo
         activity_calls: usize = 0,
         before_cd_ok: bool = false,
         post_detach_cd_err: bool = false,
-        post_detach_actions_closed: bool = false,
 
         fn onCd(raw: *anyopaque, _: []const u8) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(raw));
@@ -3922,9 +3885,6 @@ test "Jobs.runDetachable revokes Turn capabilities after detach and preserves fo
                 self.post_detach_cd_err = true;
             }
             turn.activity.?.set(turn.activity.?.ctx, "after");
-            if (turn.actions.?.getOne(ctx.env.io)) |_| {} else |_| {
-                self.post_detach_actions_closed = true;
-            }
             return .{ .text = "done" };
         }
     };
@@ -3939,8 +3899,6 @@ test "Jobs.runDetachable revokes Turn capabilities after detach and preserves fo
     };
     var abort: Latch = .{};
     var detach: Latch = .{};
-    var actions_buf: [2]u8 = undefined;
-    var fg_actions: tools.Actions = .init(&actions_buf);
 
     const Detacher = struct {
         fn run(run_io: Io, p: *TurnProbe, d: *Latch) void {
@@ -3963,7 +3921,6 @@ test "Jobs.runDetachable revokes Turn capabilities after detach and preserves fo
         .turn = .{
             .cd = .{ .ctx = &probe, .change = TurnProbe.onCd },
             .activity = .{ .ctx = &probe, .set = TurnProbe.onActivity },
-            .actions = &fg_actions,
             .detach = &detach,
         },
     };
@@ -3977,7 +3934,6 @@ test "Jobs.runDetachable revokes Turn capabilities after detach and preserves fo
     try testing.expectEqual(Jobs.Status.completed, done.report.status.?);
     try testing.expect(probe.before_cd_ok);
     try testing.expect(probe.post_detach_cd_err);
-    try testing.expect(probe.post_detach_actions_closed);
     try testing.expectEqual(@as(usize, 1), probe.cd_calls);
     try testing.expectEqual(@as(usize, 1), probe.activity_calls);
 
@@ -4004,19 +3960,16 @@ test "Jobs.runDetachable revokes Turn capabilities after detach and preserves fo
     var notify_gate: NotifyGate = .{ .io = io };
     const notify_vtable: tools.Runtime.VTable = .{ .notify = NotifyGate.onNotify };
     const FullDetacher = struct {
-        fn run(run_io: Io, p: *TurnProbe, d: *Latch, gate: *NotifyGate, actions: *tools.Actions) void {
+        fn run(run_io: Io, p: *TurnProbe, d: *Latch, gate: *NotifyGate) void {
             p.started.waitUncancelable(run_io);
             d.set(run_io);
             gate.hit.waitUncancelable(run_io);
             p.proceed.set(run_io);
-            actions.close(run_io);
         }
     };
-    var full_actions_buf: [2]u8 = undefined;
-    var full_actions: tools.Actions = .init(&full_actions_buf);
     var full_detacher = try io.concurrent(
         FullDetacher.run,
-        .{ io, &full_probe, &full_detach, &notify_gate, &full_actions },
+        .{ io, &full_probe, &full_detach, &notify_gate },
     );
     defer full_detacher.await(io);
     const full_ctx: tools.Context = .{
@@ -4026,7 +3979,6 @@ test "Jobs.runDetachable revokes Turn capabilities after detach and preserves fo
         .turn = .{
             .cd = .{ .ctx = &full_probe, .change = TurnProbe.onCd },
             .activity = .{ .ctx = &full_probe, .set = TurnProbe.onActivity },
-            .actions = &full_actions,
             .detach = &full_detach,
         },
     };

@@ -984,7 +984,6 @@ pub const Core = struct {
                 .wanted = options.level,
             } else .{ .model = null, .level = options.level, .wanted = options.level },
         };
-        self.root.call_actions = .init(&self.root.call_actions_buffer);
         self.root.used = used;
         self.sessions.appendAssumeCapacity(&self.root);
         self.jobs.setMaxRunning(self.limits.jobs);
@@ -11688,7 +11687,6 @@ test "registered tool runs and sends its result to UI and model" {
             .description = "Echoes.",
             .parameters_json = "{\"type\":\"object\"}",
             .execute = echoTool,
-            .actions = &.{.{ .name = "stop", .label = "Stop" }},
         },
     );
     const registry = builder.registry();
@@ -11723,14 +11721,12 @@ test "registered tool runs and sends its result to UI and model" {
         },
         try harness.log.tags(arena),
     );
-    // The call starts after the reply, with the time it started and its actions.
     const started = harness.log.events.items[5].tool_started;
     try testing.expectEqualStrings("call-1", started.call_id);
     try testing.expect(started.started_ms > 1_700_000_000_000);
     try testing.expectEqualStrings("tool.stop", started.actions[0].name);
     try testing.expectEqualStrings("tool.background", started.actions[1].name);
-    try testing.expectEqualStrings("echo.stop", started.actions[2].name);
-    try testing.expectEqualStrings("Stop", started.actions[2].label);
+    try testing.expectEqual(2, started.actions.len);
     try testing.expect(!harness.log.events.items[6].tool_result.is_error);
     try expectMessages(&.{
         .{ .user = .{ .text = "go" } },
@@ -11767,7 +11763,6 @@ test "a namespaced tool reaches UIs with a slash and the model with its own name
                 .parameters_json = "{\"type\":\"object\"}",
                 .ctx = &quiet,
                 .execute = Quiet.run,
-                .actions = &.{.{ .name = "stop", .label = "Stop" }},
             },
         );
         const registry = builder.registry();
@@ -11815,7 +11810,7 @@ test "a namespaced tool reaches UIs with a slash and the model with its own name
                 .tool_started => |started| {
                     try testing.expectEqualStrings("tool.stop", started.actions[0].name);
                     try testing.expectEqualStrings("tool.background", started.actions[1].name);
-                    try testing.expectEqualStrings("ns/echo.stop", started.actions[2].name);
+                    try testing.expectEqual(2, started.actions.len);
                 },
                 .job_started => |job| {
                     try testing.expectEqualStrings("ns/echo", job.tool);
@@ -11847,26 +11842,9 @@ test "a namespaced tool reaches UIs with a slash and the model with its own name
     }
 }
 
-/// Waits for an action, or for the abort so that a lost action fails the test
-/// instead of holding up its shutdown.
-fn waitForAction(tool: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
-    const Done = union(enum) {
-        action: (error{Closed} || std.Io.Cancelable)!u8,
-        stop: bool,
-    };
-    var buffer: [2]Done = undefined;
-    var select: std.Io.Select(Done) = .init(ctx.env.io, &buffer);
-    defer select.cancelDiscard();
-    select.concurrent(.action, tools.Actions.getOne, .{ ctx.turn.?.actions.?, ctx.env.io }) catch
-        return tools.fail(arena, "no action", .{});
-    select.concurrent(.stop, Latch.wait, .{ ctx.call.abort, ctx.env.io, .none }) catch
-        return tools.fail(arena, "no action", .{});
-    const done = select.await() catch return tools.fail(arena, "no action", .{});
-    const index = switch (done) {
-        .action => |got| got catch return tools.fail(arena, "no action", .{}),
-        .stop => return tools.fail(arena, "aborted", .{}),
-    };
-    return tools.plainResult(arena, arena.print("got {s}", .{tool.actions[index].name}) catch "", false);
+fn waitForStop(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+    _ = ctx.call.abort.wait(ctx.env.io, .none);
+    return tools.plainResult(arena, "stopped", true);
 }
 
 /// Waits until the actions of the core that can run now are `names`.
@@ -11924,11 +11902,7 @@ test "a running call lists its actions, which run only with its call id" {
             .name = "waiter",
             .description = "Waits.",
             .parameters_json = "{\"type\":\"object\"}",
-            .execute = waitForAction,
-            .actions = &.{
-                .{ .name = "stop", .label = "stop" },
-                .{ .name = "background", .label = "run in background" },
-            },
+            .execute = waitForStop,
         });
         const registry = builder.registry();
         var options = testOptions(&.{});
@@ -11942,8 +11916,8 @@ test "a running call lists its actions, which run only with its call id" {
         defer harness.deinit();
 
         try expectActions(&harness, &.{"compact"});
-        try testing.expectEqual(.unknown_action, try harness.roundTrip(try callAction("waiter.stop", "call-1")));
-        try testing.expect(!harness.core.triggerCall("", "call-1", "waiter.stop"));
+        try testing.expectEqual(.unknown_action, try harness.roundTrip(try callAction("tool.stop", "call-1")));
+        try testing.expect(!harness.core.triggerCall("", "call-1", "tool.stop"));
         try testing.expectEqual(0, (try harness.core.callList(arena, "")).len);
 
         try harness.submit("go");
@@ -11954,28 +11928,30 @@ test "a running call lists its actions, which run only with its call id" {
         try testing.expectEqualStrings("call-1", calls[0].id);
         try testing.expectEqualStrings("waiter", calls[0].name);
         const offered = calls[0].actions;
-        try testing.expectEqual(4, offered.len);
+        try testing.expectEqual(2, offered.len);
         try testing.expectEqualStrings("tool.stop", offered[0].name);
         try testing.expectEqualStrings("tool.background", offered[1].name);
-        try testing.expectEqualStrings("waiter.stop", offered[2].name);
-        try testing.expectEqualStrings("run in background", offered[3].label);
 
         try testing.expectEqual(.unknown_action, try harness.roundTrip(try runAction("tui.quit", "")));
-        try testing.expectEqual(.unknown_action, try harness.roundTrip(try runAction("waiter.stop", "")));
+        try testing.expectEqual(.unknown_action, try harness.roundTrip(try runAction("tool.stop", "")));
         try testing.expectEqual(
             .unknown_action,
-            try harness.roundTrip(try runAction("waiter.stop", "{\"call_id\":\"call-1\"}")),
+            try harness.roundTrip(try runAction("tool.stop", "{\"call_id\":\"call-1\"}")),
         );
         try testing.expect(!harness.core.triggerCall("", "call-1", "waiter.fly"));
-        try testing.expect(!harness.core.triggerCall("", "call-9", "waiter.background"));
-        try testing.expect(!harness.core.trigger("", "waiter.background"));
+        try testing.expect(!harness.core.triggerCall("", "call-9", "tool.background"));
+        try testing.expect(!harness.core.trigger("", "tool.background"));
 
-        try testing.expect(harness.core.triggerCall("", "call-1", "waiter.background"));
+        try testing.expect(harness.core.triggerCall("", "call-1", "tool.stop"));
         try harness.log.waitFor(.tool_started, 2);
-        try testing.expectEqual(.ok, try harness.roundTrip(try callAction("waiter.stop", "call-2")));
+        try testing.expectEqual(.ok, try harness.roundTrip(try callAction("tool.stop", "call-2")));
         try harness.log.waitForRunEnds(1);
-        try testing.expectEqualStrings("got background", harness.request(1).messages[2].tool_result.text);
-        try testing.expectEqualStrings("got stop", harness.request(2).messages[4].tool_result.text);
+        const first = harness.request(1).messages[2].tool_result;
+        const second = harness.request(2).messages[4].tool_result;
+        try testing.expectEqualStrings("call-1", first.call_id);
+        try testing.expectEqualStrings("call-2", second.call_id);
+        try testing.expect(std.mem.find(u8, first.text, "stopped") != null);
+        try testing.expect(std.mem.find(u8, second.text, "stopped") != null);
         try expectActions(&harness, &.{"compact"});
     }
 }
@@ -11994,8 +11970,7 @@ test "a child agent lists and triggers the actions of its running call" {
             .name = "waiter",
             .description = "Waits.",
             .parameters_json = "{\"type\":\"object\"}",
-            .execute = waitForAction,
-            .actions = &.{.{ .name = "stop", .label = "stop" }},
+            .execute = waitForStop,
         });
         try builder.register(tools.agent.spawn_tool);
         var default = agents.default;
@@ -12025,10 +12000,11 @@ test "a child agent lists and triggers the actions of its running call" {
             try std.Io.sleep(io, .fromMilliseconds(1), .awake);
         } else return error.Timeout;
         try testing.expectEqual(0, (try harness.core.callList(arena, "")).len);
-        try testing.expect(!harness.core.triggerCall("", call_id, "waiter.stop"));
-        try testing.expect(harness.core.triggerCall("s/1", call_id, "waiter.stop"));
+        try testing.expect(!harness.core.triggerCall("", call_id, "tool.stop"));
+        try testing.expect(harness.core.triggerCall("s/1", call_id, "tool.stop"));
         try harness.script.waitForCount(5);
-        try testing.expectEqualStrings("got stop", harness.script.answered(4).?.messages[2].tool_result.text);
+        const result = harness.script.answered(4).?.messages[2].tool_result;
+        try testing.expect(std.mem.find(u8, result.text, "stopped") != null);
     }
 }
 
@@ -19273,58 +19249,6 @@ test "consecutive read-only tool calls run concurrently while mutating calls run
     }
 }
 
-test "read-only tool with interactive actions runs serially with action queue" {
-    var seeds: helpers.Sim.Seeds = .selected;
-    defer seeds.deinit();
-    while (try seeds.next()) |sim| {
-        const io = sim.io(0);
-        const State = struct {
-            const Self = @This();
-            saw_queue: std.atomic.Value(u32) = .init(0),
-            active: std.atomic.Value(u32) = .init(0),
-            overlapped: std.atomic.Value(bool) = .init(false),
-
-            fn run(tool: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
-                const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
-                if (self.active.fetchAdd(1, .acq_rel) != 0) self.overlapped.store(true, .release);
-                defer _ = self.active.fetchSub(1, .acq_rel);
-                if (ctx.turn) |turn| {
-                    if (turn.actions != null) _ = self.saw_queue.fetchAdd(1, .acq_rel);
-                }
-                return tools.plainResult(arena, "ok", false);
-            }
-        };
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        var state: State = .{};
-        var builder: Registry.Builder = try .init(arena);
-        try builder.register(.{
-            .name = "watch",
-            .description = "Watches.",
-            .parameters_json = "{}",
-            .actions = &.{.{ .name = "stop", .label = "Stop" }},
-            .annotations = .{ .read_only = true },
-            .ctx = &state,
-            .execute = State.run,
-        });
-        const registry = builder.registry();
-        var options = testOptions(&.{});
-        options.registry = &registry;
-        var harness: Harness = undefined;
-        try harness.initOptions(io, &.{
-            .{ .calls = &.{ toolCall("w1", "watch", "{}"), toolCall("w2", "watch", "{}") }, .finish = .tool_calls },
-            .{ .text = &.{"done"} },
-        }, options);
-        defer harness.deinit();
-
-        try harness.run("go");
-
-        try testing.expect(!state.overlapped.load(.acquire));
-        try testing.expectEqual(@as(u32, 2), state.saw_queue.load(.acquire));
-    }
-}
-
 test "each agent holds the state of its own run" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
@@ -25460,10 +25384,6 @@ test "Session.create, Session.sendStart, and Core job callbacks clean up on trip
     while (try seeds.next()) |sim| {
         const io = sim.io(0);
         const DummyTool = struct {
-            const tool_actions = [_]tools.Action{
-                .{ .name = "stop", .label = "Stop" },
-                .{ .name = "retry", .label = "Retry" },
-            };
             fn exec(_: *const tools.Tool, _: tools.Context, _: std.mem.Allocator, _: []const u8) tools.Result {
                 return .{ .text = "ok" };
             }
@@ -25471,7 +25391,6 @@ test "Session.create, Session.sendStart, and Core job callbacks clean up on trip
                 .name = "demo",
                 .description = "demo",
                 .parameters_json = "{}",
-                .actions = &tool_actions,
                 .execute = exec,
             };
         };

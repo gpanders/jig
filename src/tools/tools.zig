@@ -316,8 +316,6 @@ pub const Turn = struct {
     /// Sets the text of the activity that a UI shows while the run goes on.
     /// Null when the call cannot.
     activity: ?Activity = null,
-    /// Interactive action queue for a running call. Null when actions are unavailable.
-    actions: ?*Actions = null,
     /// Set when the user requests moving this running foreground call to a background job.
     detach: ?*Latch = null,
 };
@@ -452,10 +450,6 @@ pub const Tools = struct {
         return false;
     }
 };
-
-/// Interactive actions requested for a running call, identified by index in
-/// the tool's `actions` slice.
-pub const Actions = std.Io.Queue(u8);
 
 /// Moves an agent to the existing directory `cwd`, an absolute path.
 pub const Cd = struct {
@@ -699,8 +693,6 @@ pub const Tool = struct {
         arena: Allocator,
         info: ProgressInfo,
     ) Allocator.Error!?content.Content = null,
-    /// Interactive actions offered while a call of this tool runs.
-    actions: []const Action = &.{},
     /// Semantic hints about the tool's effects.
     annotations: Annotations = .{},
     /// Whether consecutive calls may run concurrently even when not read-only.
@@ -746,7 +738,6 @@ pub const Tool = struct {
     }
 
     pub fn concurrency(self: *const Tool) Concurrency {
-        if (self.actions.len > 0) return .serial;
         if (self.isReadOnly()) return .read_only;
         if (self.concurrent) return .same_tool;
         return .serial;
@@ -933,7 +924,6 @@ fn Builtin(comptime module: type) type {
             .result_json = if (hasResultData(module)) schema.schemaJson(ResultData(module)) else "",
             .prompt = if (@hasField(@TypeOf(module.definition), "prompt")) module.definition.prompt else &.{},
             .prompt_for = if (@hasDecl(module, "promptFor")) module.promptFor else null,
-            .actions = if (@hasField(@TypeOf(module.definition), "actions")) module.definition.actions else &.{},
             .annotations = if (@hasField(@TypeOf(module.definition), "annotations"))
                 module.definition.annotations
             else
@@ -1462,7 +1452,6 @@ pub const TestDir = struct {
     stopped: ?*const Latch = null,
     detach: ?*Latch = null,
     sandbox: ?*const sandbox.Sandbox = null,
-    actions: ?*Actions = null,
     jobs: ?*Jobs = null,
     output: ?Output = null,
     spill: ?Context.Spill = null,
@@ -1547,8 +1536,7 @@ pub const TestDir = struct {
                 .tools = .{ .registry = &self.registry },
                 .direct_jobs = self.jobs,
             },
-            .turn = if (self.actions != null or self.detach != null) .{
-                .actions = self.actions,
+            .turn = if (self.detach != null) .{
                 .detach = self.detach,
             } else null,
         };
@@ -1712,8 +1700,6 @@ test "Context.snapshot clears turn-scoped callbacks, retains runtime, and surviv
         const sb = try caller.create(sandbox.Sandbox);
         sb.* = .{ .cwd = try caller.dupe(u8, "/work"), .policy = .{} };
 
-        var action_buf: [1]u8 = undefined;
-        var actions: Actions = .init(&action_buf);
         const ctx: Context = .{
             .env = .{
                 .io = testing.io,
@@ -1755,7 +1741,6 @@ test "Context.snapshot clears turn-scoped callbacks, retains runtime, and surviv
             },
             .turn = .{
                 .activity = .{ .ctx = @ptrFromInt(8), .set = Stubs.activity },
-                .actions = &actions,
                 .cd = .{ .ctx = @ptrFromInt(8), .change = Stubs.cd },
             },
         };

@@ -2400,7 +2400,6 @@ fn executeNestedCall(
     child_ctx.call.call_id = if (emitted) child_id else ctx.call.call_id;
     child_ctx.call.call_summary = "";
     child_ctx.call.hidden = hidden;
-    if (child_ctx.turn) |*turn| turn.actions = null;
     child_ctx.call.output = null;
     child_ctx.call.progress = null;
     child_ctx.call.background = false;

@@ -4,7 +4,7 @@
 //! state: `interrupt` during a run, `compact` while idle, `stop` while an
 //! agent runs or has jobs, `recall` while the user's prompts are queued, and
 //! `send_now` while prompts are queued during a run. A running call offers
-//! its actions as `tool.action`.
+//! `tool.stop` and, when supported, `tool.background`.
 
 const std = @import("std");
 const owned = @import("../base/owned.zig");

@@ -932,7 +932,6 @@ const Calls = struct {
         /// The name of the tool. Empty when the call started without a `tool_call`.
         name: []const u8,
         started_ms: i64,
-        /// Named `tool.action`.
         actions: []const actions.Available,
         /// The agent that makes the call.
         agent: *const Node,
@@ -1258,8 +1257,6 @@ pub const Node = struct {
     abort: *Latch,
     /// Per-call stop and detach controls for its running batch.
     call_controls: *Session.CallControls,
-    /// The actions for its running call.
-    call_actions: *tools.Actions,
     /// Events for its model. They go into the history before its next request.
     events: std.ArrayList(PendingEvent) = .empty,
     /// Prompts for its next request.
@@ -1368,7 +1365,6 @@ pub const Node = struct {
             .name = if (session.agent) |definition| definition.name else agents.default.name,
             .abort = &session.abort,
             .call_controls = &session.call_controls,
-            .call_actions = &session.call_actions,
             .journal = if (session.number == 0) null else session.journal,
             .active_ms = session.last_active_ms,
         };
@@ -2992,16 +2988,6 @@ fn runAction(
             }
         }
         return false;
-    }
-    var custom_index: u8 = 0;
-    for (call.actions) |action| {
-        const is_generic = std.mem.eql(u8, action.name, actions.tool_stop.name) or
-            std.mem.eql(u8, action.name, actions.tool_background.name);
-        if (is_generic) continue;
-        defer custom_index += 1;
-        if (!std.mem.eql(u8, name, action.name) and !protocol.isToolName(name, action.name)) continue;
-        const put = agent.call_actions.putUncancelable(core.io, &.{custom_index}, 0) catch 0;
-        return put == 1;
     }
     return false;
 }
@@ -5834,16 +5820,11 @@ fn startCalls(self: *Loop, agent: *Node, index: u32) ?Run.Event {
 }
 
 fn continueCalls(self: *Loop, agent: *Node, step: Session.Batch.Step) ?Run.Event {
-    const core = self.core;
     const session = agent.session.require();
     const batch = &session.batch.?;
     batch.step = step;
     if (step == .run and batch.busy()) {
         assert(!session.abort.isSet());
-        // An action that came after the last call ended is not for this one. Drop it
-        // before tool_started publishes this call's actions, so no new action is dropped.
-        var stale: [4]u8 = undefined;
-        _ = session.call_actions.getUncancelable(core.io, &stale, 0) catch 0;
         // ziglint-ignore: Z026
         session.call_controls.prepare(session, batch) catch {};
         for (batch.calls, batch.results) |call, outcome| {

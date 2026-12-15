@@ -129,7 +129,7 @@ See [Compaction](configuration.md#compaction).
 
 ### Tool actions
 
-Every running foreground tool call exposes `tool.stop` (`alt+x`). Running calls whose tool allows background execution (`background` is not `false`) also expose `tool.background` (`alt+b`). A custom tool can expose additional actions named `<tool>.<action>`.
+Every running foreground tool call exposes `tool.stop` (`alt+x`). Running calls whose tool allows background execution (`background` is not `false`) also expose `tool.background` (`alt+b`).
 
 A key for a tool action acts on the one running call that offers the action. When several running calls offer it, the key opens a picker with an entry for each call and one entry for all of them. The command palette lists the actions of each running call. Each running call also shows its actions as buttons, with the key when only that call offers the action.
 

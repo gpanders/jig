@@ -422,8 +422,8 @@ test "every message is one line and reads back as the same message" {
             .call_id = "call-1",
             .started_ms = 1_794_000_000_123,
             .actions = &.{
-                .{ .name = "bash.stop", .label = "stop" },
-                .{ .name = "bash.background", .label = "run in background" },
+                .{ .name = "tool.stop", .label = "stop" },
+                .{ .name = "tool.background", .label = "run in background" },
             },
         } },
         .{ .tool_started = .{ .call_id = "call-2", .started_ms = 0, .actions = &.{} } },
@@ -496,7 +496,7 @@ test "every message is one line and reads back as the same message" {
         .{ .selection = .{ .agent = "call-1/call-2", .model = "plain", .level = null } },
         .{
             .actions = &.{
-                .{ .name = "bash.stop", .label = "stop" },
+                .{ .name = "tool.stop", .label = "stop" },
                 .{ .name = "interrupt", .label = "interrupt", .description = tricky },
             },
         },

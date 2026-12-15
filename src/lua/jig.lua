@@ -162,15 +162,14 @@ jig = {}
 ---@field tools table<string, jig.PromptTool|table<string, jig.PromptTool>> Tools offered on this turn, keyed by name.
 
 ---@class jig.Tool
----@field extends? string Existing registered tool to extend. Omitted fields inherit from that tool (including `name`, `description`, `icon`, `prompt`, `parameters`, `result`, `actions`, `read_only`, `visibility`, `background`, `execute`, `rendercall`, `renderresult`, and `renderprogress`). `continue` is inherited only when `execute` is.
+---@field extends? string Existing registered tool to extend. Omitted fields inherit from that tool (including `name`, `description`, `icon`, `prompt`, `parameters`, `result`, `read_only`, `visibility`, `background`, `execute`, `rendercall`, `renderresult`, and `renderprogress`). `continue` is inherited only when `execute` is.
 ---@field name? string Tool name. Required unless `extends` is set (defaults to the extended tool's name). Reusing an existing name replaces that tool.
 ---@field description? string Tool description sent to the model.
 ---@field icon? string|false Opaque UI icon name for calls of this tool. Pass `false` to clear an inherited icon.
 ---@field prompt? string[]|fun(ctx: jig.PromptContext): string[]? Markdown guideline lines added as bullets to the system prompt while registered, or a function that builds them from the tools offered on each turn.
 ---@field parameters? table JSON Schema object for tool arguments. Each object schema's `properties` keys serialize in `required` order first, then remaining keys alphabetically. A property can set `visibility` to `"both"` (default) or `"lua"`. A `"lua"` property is left out of the schema sent to the model. A `background` property must be a boolean. Its `default` applies to calls that leave it out.
 ---@field result? table JSON Schema for `execute`'s result, emitted in the tool's Lua stubs.
----@field actions? jig.ToolAction[] Interactive actions available while the call runs (keys and hints). Using the replaced tool's name forwards its actions in the same order when invoked via `ctx.tools`.
----@field read_only? boolean Whether this tool does not modify state. Consecutive read-only calls in one reply run concurrently unless the tool declares `actions`. Default: false.
+---@field read_only? boolean Whether this tool does not modify state. Consecutive read-only calls in one reply run concurrently. Default: false.
 ---@field visibility? jig.ToolVisibility Where the tool is offered: `"both"` (default), `"direct"` (model only), `"lua"` (inside `lua` only), or `"deferred"` (hidden until discovered).
 ---@field background? boolean Whether calls can run as background jobs. `true` (default) adds a `background` boolean parameter unless `parameters` declares one. `false` runs every call in the foreground.
 ---@field execute? fun(ctx: jig.ToolContext, args: table): any, string?, string? Required unless `extends` is set. Returns the result for Lua callers and `renderresult` (a string or any `jig.json.encode`-able value), an optional failure message (sent to the model in place of the text), and the text for the model. Without the text, the model receives the result: a string unchanged, other values encoded as JSON. Raising an error produces a failed result with a traceback. Returning `ctx.continue(state)` runs `continue` next.
@@ -764,7 +763,7 @@ function jig.ui.action(name, args, opts) end
 function jig.ui.list() end
 
 ---@class jig.Action Currently available action.
----@field name string Such as `"interrupt"`, `"tool.background"`, or `"<tool>.<action>"` for a custom tool action.
+---@field name string Such as `"interrupt"` or `"tool.background"`.
 ---@field label string Human-readable label.
 ---@field description? string Optional longer description shown in UI action pickers.
 ---@field trigger? fun(): boolean Runs the action for the context's agent, or for its running call in `ctx.calls`. Returns false if it can no longer run. Only present in `ctx.actions` and `ctx.calls`.
@@ -772,7 +771,7 @@ function jig.ui.list() end
 ---@class jig.RunningCall A running call in `ctx.calls`.
 ---@field id string The call's id.
 ---@field name string The name of the tool.
----@field actions table<string, table<string, jig.Action>> The call's actions: `tool.stop`, `tool.background` when the tool can run in the background, and custom actions under the tool's name.
+---@field actions table<string, table<string, jig.Action>> The call's actions: `tool.stop`, `tool.background` when the tool can run in the background.
 
 ---@class jig.ActionSpec Definition passed to `jig.action`.
 ---@field name string Unique action name (must be non-empty, without empty `.` segments or built-in core names).
@@ -823,15 +822,10 @@ jig.platform.arch = ""
 ---@field prompt string[]|fun(ctx: jig.PromptContext): string[]?
 ---@field parameters table The JSON schema of the arguments.
 ---@field result? table JSON Schema for the result returned to Lua callers.
----@field actions jig.ToolAction[]
 ---@field read_only boolean Whether the tool is marked read-only.
 ---@field visibility jig.ToolVisibility Where the tool is offered (`"both"`, `"direct"`, `"lua"`, or `"deferred"`).
 ---@field background boolean Whether calls of the tool can run as background jobs.
 ---@field annotations jig.ToolAnnotations Semantic hints about the tool's effects.
-
----@class jig.ToolAction
----@field name string Such as "pause". Bound as the tool's name, a dot and this, such as "mytool.pause".
----@field label string Human-readable label, such as "run in background".
 
 ---Registered tools (built-in and custom) keyed by name, or nil if missing.
 ---Each access returns a fresh copy safe to mutate.

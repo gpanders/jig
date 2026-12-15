@@ -127,9 +127,6 @@ running_calls: []const Core.RunningCall = &.{},
 abort: Latch = .{},
 /// Per-call stop and detach signals for the currently running batch.
 call_controls: CallControls = .{},
-/// The actions that the loop passes to the running call.
-call_actions: tools.Actions = undefined,
-call_actions_buffer: [4]u8 = undefined,
 /// The agent's protocol id, `<session id>/<number>`, or the session id for
 /// the root. Set when the session is made and never changed.
 id: []const u8,
@@ -213,7 +210,6 @@ fn initChild(core: *Core, options: anytype) error{OutOfMemory}!*Session {
         .memory = .init(gpa),
         .place = options.place,
     };
-    self.call_actions = .init(&self.call_actions_buffer);
     errdefer self.deinit();
     const memory = self.memory.allocator();
     self.caller = try memory.dupe(u8, options.caller);
@@ -1469,7 +1465,6 @@ fn callContext(
     batch: *const Batch,
     arena: std.mem.Allocator,
     call: ToolCall,
-    queue: ?*tools.Actions,
 ) !tools.Context {
     const core = self.core;
     const run = self.metadata();
@@ -1494,7 +1489,6 @@ fn callContext(
         .turn = .{
             .cd = .{ .ctx = self, .change = changeDir },
             .activity = .{ .ctx = self, .set = setActivity },
-            .actions = queue,
         },
     };
 }
@@ -2147,7 +2141,7 @@ fn checkCall(self: *Session, batch: *const Batch, arena: std.mem.Allocator, call
     if (!batch.tools.contains(call.name)) {
         return .{ .done = tools.plainResult(arena, "not run: the request did not offer the tool", true) };
     }
-    const ctx = try self.callContext(batch, arena, call, null);
+    const ctx = try self.callContext(batch, arena, call);
     const made: HookCall = .{
         .name = call.name,
         .args_json = call.args_json,
@@ -2266,8 +2260,7 @@ fn runCall(
     const span = trace.begin("agent.tool");
     defer span.end();
     const core = self.core;
-    const queue: ?*tools.Actions = if (batch.calls.len == 1) &self.call_actions else null;
-    var ctx = try self.callContext(batch, arena, call, queue);
+    var ctx = try self.callContext(batch, arena, call);
     const index: usize = @divExact(@intFromPtr(outcome) - @intFromPtr(batch.results.ptr), @sizeOf(Batch.Outcome));
     const control: ?*CallControl = if (index < self.call_controls.items.len) &self.call_controls.items[index] else null;
     defer if (control) |ctrl| ctrl.done.store(true, .release);
@@ -2297,7 +2290,7 @@ fn changeResult(
     call: ToolCall,
     result: tools.Result,
 ) !Batch.State {
-    const ctx = try self.callContext(batch, arena, call, null);
+    const ctx = try self.callContext(batch, arena, call);
     const made: HookCall = .{
         .name = call.name,
         .args_json = call.args_json,
@@ -2321,10 +2314,9 @@ pub fn sendStart(self: *Session, stream: *const Stream, call: ToolCall) !void {
     const core = self.core;
     const gpa = core.gpa;
     const tool = core.currentRegistry().find(call.name);
-    const declared: []const tools.Action = if (tool) |found| found.actions else &.{};
     const can_bg = if (tool) |found| found.background else false;
-    const generic_count: usize = 1 + @as(usize, @intFromBool(can_bg));
-    const offered = try gpa.alloc(tools.Action, generic_count + declared.len);
+    const action_count: usize = 1 + @as(usize, @intFromBool(can_bg));
+    const offered = try gpa.alloc(tools.Action, action_count);
     var done: usize = 0;
     errdefer {
         for (offered[0..done]) |action| deep.deinit(gpa, action);
@@ -2342,13 +2334,6 @@ pub fn sendStart(self: *Session, stream: *const Stream, call: ToolCall) !void {
         const name = try gpa.dupe(u8, actions.tool_background.name);
         errdefer gpa.free(name);
         offered[done] = .{ .name = name, .label = try gpa.dupe(u8, actions.tool_background.label) };
-        done += 1;
-    }
-    for (declared) |source| {
-        try send_start_tw.check(.action_name);
-        const name = try gpa.print("{s}.{s}", .{ call.name, source.name });
-        errdefer gpa.free(name);
-        offered[done] = .{ .name = name, .label = try gpa.dupe(u8, source.label) };
         done += 1;
     }
     try send_start_tw.check(.wire_id);

@@ -11,7 +11,7 @@ A tool's `execute` function lists the capabilities it takes as parameters. jig p
 | `Env` | Files, the environment, the sandbox limits, and static configuration. | Always. |
 | `Call` | The call's id, its abort signal, and channels for output and progress. | Always. |
 | `Runtime` | Live core services: agents, jobs, Lua, and other tools. | While the core runs. |
-| `Turn` | Things that belong to the agent's current turn: its working directory, its activity line, and the call's interactive actions. | Only in the foreground. |
+| `Turn` | The agent's working directory, activity line, and signal to move the call to the background. | Only in the foreground. |
 
 jig checks the parameter list at compile time. A tool that takes `Turn` must not allow background calls, and the build fails otherwise. A background call outlives its turn, so it must not change the agent's directory or activity after that turn has ended.
 
@@ -19,7 +19,7 @@ A tool cannot reach the core except through `Runtime`. When the core stops, ever
 
 ## Calls in a batch
 
-A reply can contain several tool calls. jig runs consecutive read-only calls at the same time, and also consecutive calls to the same tool when it allows concurrency. Other calls run one at a time, in order. A tool that offers the user interactive actions while it runs, such as a stop action, always runs alone.
+A reply can contain several tool calls. jig runs consecutive read-only calls at the same time, and also consecutive calls to the same tool when it allows concurrency. Other calls run one at a time, in order.
 
 ## Background calls
 

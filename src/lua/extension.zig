@@ -2768,23 +2768,6 @@ fn readTool(state: State, ns: ?*const Namespace) tools.Tool {
         const raw = encode(state, arena, -1, who);
         break :result_schema tools.schema.orderProperties(arena, raw) catch outOfMemory(state);
     };
-    const offered = offered: {
-        const kind = c.lua_getfield(state, 1, "actions");
-        defer c.lua_settop(state, -2);
-        if (kind == c.LUA_TNIL) break :offered if (base) |b| b.actions else &.{};
-        const bad = who ++ ": actions must be a list of {{ name, label }}";
-        if (kind != c.LUA_TTABLE) lua.raise(state, bad, .{});
-        const list = arena.alloc(tools.Action, c.lua_rawlen(state, -1)) catch outOfMemory(state);
-        for (list, 1..) |*action, index| {
-            if (c.lua_rawgeti(state, -1, @intCast(index)) != c.LUA_TTABLE) lua.raise(state, bad, .{});
-            defer c.lua_settop(state, -2);
-            action.* = .{
-                .name = stringField(state, arena, -1, who ++ ".actions", "name", true).?,
-                .label = stringField(state, arena, -1, who ++ ".actions", "label", true).?,
-            };
-        }
-        break :offered list;
-    };
     const icon: ?[]const u8 = icon: {
         const kind = c.lua_getfield(state, 1, "icon");
         defer c.lua_settop(state, -2);
@@ -2843,7 +2826,6 @@ fn readTool(state: State, ns: ?*const Namespace) tools.Tool {
             buildPrompt
         else
             null,
-        .actions = offered,
         .annotations = annotations,
         .concurrent = if (base) |b| b.concurrent else false,
         .visibility = visibility,
@@ -4403,7 +4385,7 @@ fn renderToolResult(state_or_null: ?State) callconv(.c) c_int {
 }
 
 /// `jig.tools.<name>`: `{ name, description, prompt, parameters, result,
-/// actions, read_only, visibility, background, annotations }` for the tool
+/// read_only, visibility, background, annotations }` for the tool
 /// registered as `name`, constructed fresh, or nil.
 fn describeTool(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
@@ -4420,7 +4402,6 @@ fn describeTool(state_or_null: ?State) callconv(.c) c_int {
         .description = described.description,
         .icon = described.icon,
         .prompt = described.prompt,
-        .actions = described.actions,
         .read_only = described.isReadOnly(),
         .visibility = described.visibility,
         .background = described.background,
@@ -8225,7 +8206,7 @@ test "jig.tools returns a fresh schema copy on each access" {
         \\local parameters = bash.parameters
         \\parameters.properties.reason = { type = "string" }
         \\assert(jig.tools.bash.parameters.properties.reason == nil)
-        \\assert(#bash.actions == 0)
+        \\assert(bash.actions == nil)
         \\assert(bash.read_only == false and next(bash.annotations) == nil)
         \\assert(jig.tools.read.read_only == true and jig.tools.read.annotations.read_only == true)
         \\assert(jig.tools.read.visibility == "both" and jig.tools.cd.visibility == "direct")
@@ -8235,12 +8216,10 @@ test "jig.tools returns a fresh schema copy on each access" {
         \\  actions = { { name = "pause", label = "Pause" } },
         \\  execute = function() return "ok" end }
         \\assert(jig.tools.lookup.read_only == true and jig.tools.lookup.visibility == "lua")
-        \\assert(jig.tools.lookup.actions[1].name == "pause" and jig.tools.lookup.actions[1].label == "Pause")
-        \\assert(jig.tools.lookup.actions ~= jig.tools.lookup.actions)
+        \\assert(jig.tools.lookup.actions == nil)
         \\jig.tool { name = "plain", execute = function() return "ok" end }
         \\assert(jig.tools.plain.read_only == false and next(jig.tools.plain.annotations) == nil)
         \\jig.tool { name = "bash", description = bash.description, prompt = bash.prompt, parameters = parameters,
-        \\  actions = bash.actions,
         \\  execute = function(ctx, args)
         \\    args.reason = nil
         \\    return ctx.tools.bash.execute(args)
@@ -8258,14 +8237,6 @@ test "jig.tools returns a fresh schema copy on each access" {
     try testing.expectStringStartsWith(ran.text, "hi\n[exit code 0, elapsed ");
     try testing.expect(std.mem.find(u8, ran.details_json, "\"code\":0") != null);
     try testing.expect(t.call("bash", "{\"command\":5}").is_error);
-    const offered = t.builder.registry().find("lookup").?.actions;
-    try testing.expectEqual(1, offered.len);
-    try testing.expectEqualStrings("pause", offered[0].name);
-    try testing.expectEqualStrings("Pause", offered[0].label);
-
-    try t.load("jig.tool { name = \"bad\", actions = { \"stop\" }, execute = function() return \"\" end }");
-    try testing.expectEqualStrings("init.lua:1: jig.tool: actions must be a list of { name, label }", t.lastNotice());
-
     try t.load("jig.tool { name = \"bad\", read_only = \"yes\", execute = function() return \"\" end }");
     try testing.expectEqualStrings("init.lua:1: jig.tool: read_only must be a boolean", t.lastNotice());
 
@@ -10862,7 +10833,6 @@ test "example extensions load and run their tools and hooks" {
         "ls",
         try tools.content.plain(arena, (try made.renderCall(arena, .{}, "bash", "{\"command\":\"ls\"}")).?.summary),
     );
-    try testing.expectEqual(0, made.find("bash").?.actions.len);
 
     // A hook that refuses a call with a reason.
     const pushed = t.call(
@@ -11106,7 +11076,6 @@ test "Lua wrapper replacing bash runs background=true via handoff without timeou
         \\  description = bash.description,
         \\  prompt = bash.prompt,
         \\  parameters = parameters,
-        \\  actions = bash.actions,
         \\  execute = function(ctx, args)
         \\    if args.check_read then
         \\      local _, err, text = ctx.tools.read.execute({ path = args.check_read })

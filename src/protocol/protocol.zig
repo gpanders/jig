@@ -893,8 +893,7 @@ pub const Message = union(enum) {
         /// script makes. Null for a call that the agent's model makes.
         parent: ?[]const u8 = null,
         /// A namespaced tool's name has the form `namespace/tool`, as
-        /// `toolName` returns it. Tool action names and job tools follow
-        /// the same rule.
+        /// `toolName` returns it. Job tools follow the same rule.
         name: []const u8,
         /// Opaque UI icon name for this tool call, or null when unset.
         icon: ?[]const u8 = null,
@@ -909,14 +908,13 @@ pub const Message = union(enum) {
         streaming: bool = false,
     },
     /// A call started to run. `started_ms` is the wall-clock time, in
-    /// Unix milliseconds. `actions` are the actions of the call while it
-    /// runs, named `tool.action`. A replay holds one for each running call.
+    /// Unix milliseconds. A replay holds one entry per running call.
     tool_started: struct {
         /// Tool call id.
         call_id: []const u8,
         /// Start time in Unix milliseconds.
         started_ms: i64,
-        /// Actions available during execution.
+        /// Foreground calls offer `tool.stop` and, when supported, `tool.background`.
         actions: []const Action,
     },
     /// Text that a running call printed, which follows the text of the
@@ -1305,8 +1303,7 @@ test "tool names round trip across the Lua boundary" {
     }
 }
 
-/// The protocol's name of a tool, or of a tool action named
-/// `<tool>.<action>`. A namespaced tool's name has the form
+/// A namespaced tool's protocol name has the form
 /// `namespace/tool`: the first `__` of the tool's own name becomes `/`.
 pub fn toolName(gpa: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error![]u8 {
     const at = std.mem.find(u8, name, "__") orelse return gpa.dupe(u8, name);
@@ -1317,20 +1314,9 @@ pub fn toolName(gpa: std.mem.Allocator, name: []const u8) std.mem.Allocator.Erro
     return shown;
 }
 
-/// Whether `shown` is the protocol's name of the tool or tool action `name`.
-pub fn isToolName(shown: []const u8, name: []const u8) bool {
-    const at = std.mem.find(u8, name, "__") orelse return std.mem.eql(u8, shown, name);
-    return shown.len == name.len - 1 and
-        std.mem.eql(u8, shown[0..at], name[0..at]) and
-        shown[at] == '/' and
-        std.mem.eql(u8, shown[at + 1 ..], name[at + 2 ..]);
-}
-
 pub fn showToolNames(gpa: std.mem.Allocator, message: *Message) void {
     switch (message.*) {
         .tool_call => |*call| showToolName(gpa, &call.name),
-        .tool_started => |*started| showActionNames(gpa, started.actions),
-        .actions => |list| showActionNames(gpa, list),
         .job_started => |*job| showToolName(gpa, &job.tool),
         .event => |*event| showToolName(gpa, &event.source),
         .response => |*response| switch (response.outcome) {
@@ -1344,12 +1330,6 @@ pub fn showToolNames(gpa: std.mem.Allocator, message: *Message) void {
             .err => {},
         },
         else => {},
-    }
-}
-
-fn showActionNames(gpa: std.mem.Allocator, list: []const Available) void {
-    for (list) |*action| {
-        if (action.source == .core) showToolName(gpa, @constCast(&action.name));
     }
 }
 
@@ -1443,28 +1423,12 @@ test "a namespaced tool's protocol name has a slash in place of its first double
         .{ "a__b__c", "a/b__c" },
         .{ "plain", "plain" },
         .{ "__x", "/x" },
-        .{ "a__b.stop", "a/b.stop" },
     };
     for (cases) |case| {
         const shown = try toolName(testing.allocator, case[0]);
         defer testing.allocator.free(shown);
         try testing.expectEqualStrings(case[1], shown);
-        try testing.expect(isToolName(case[1], case[0]));
     }
-    try testing.expect(!isToolName("a__b", "a__b"));
-    try testing.expect(!isToolName("a/c", "a__b"));
-}
-
-test "only core actions get protocol tool names" {
-    const gpa = testing.allocator;
-    const list = try gpa.alloc(Available, 2);
-    list[0] = .{ .name = try gpa.dupe(u8, "ns__tool.stop"), .label = try gpa.dupe(u8, "Stop") };
-    list[1] = .{ .name = try gpa.dupe(u8, "my__command"), .label = try gpa.dupe(u8, "Run"), .source = .extension };
-    var message: Message = .{ .actions = list };
-    defer message.deinit(gpa);
-    showToolNames(gpa, &message);
-    try testing.expectEqualStrings("ns/tool.stop", message.actions[0].name);
-    try testing.expectEqualStrings("my__command", message.actions[1].name);
 }
 
 test "the tail of output starts at a line, or inside a line longer than the tail" {

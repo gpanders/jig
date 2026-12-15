@@ -65,8 +65,8 @@
   }
 
   function actionIcon(name: string): "stop" | "background" | null {
-    if (name === "stop" || name.endsWith(".stop")) return "stop";
-    if (name === "background" || name.endsWith(".background")) return "background";
+    if (name === "tool.stop") return "stop";
+    if (name === "tool.background") return "background";
     return null;
   }
 </script>
