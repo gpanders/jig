@@ -119,8 +119,8 @@
             .lazy = true,
         },
         .marionette = .{
-            .url = "https://github.com/sb2bg/marionette/archive/a9a03869d9685c9b07041d0e41a671950eb9296b.tar.gz",
-            .hash = "marionette-0.10.0-jTrEFMMaGwCYHsHDF3y7yW2hk8-L4AlsmyNfbnHc8_IO",
+            .url = "https://github.com/sb2bg/marionette/archive/4ce8df9fea498d5726b35d60d549e4cda85410a7.tar.gz",
+            .hash = "marionette-0.12.0-jTrEFDu8HABChBrF8AAUHkfE-XHR1ZnUR157s6jtNeab",
         },
         .ziglint = .{
             .url = "https://github.com/baskingspot/ziglint/archive/d24901cf438641773e60496ad50210e4fc729252.tar.gz",
