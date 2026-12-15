@@ -63,6 +63,7 @@ pub fn widget(
         .theme = theme,
         .now_ms = now_ms,
         .children = options.children,
+        .presentation = options.presentation,
         .place = options.place,
         .icons = options.icons,
         .palette = options.palette,
@@ -96,6 +97,7 @@ const call_part = body_part - 1;
 
 /// How the open body of a call shows.
 pub const Options = struct {
+    presentation: transcripts.ToolPresentation = .compact,
     /// The most rows it shows. 0 shows all.
     rows: u16 = 0,
     /// Memoizes the body as a part of the item.
@@ -871,6 +873,7 @@ const Drawn = struct {
 /// Single-line tool call header: name, truncated first line of arguments and
 /// trailing summary.
 const Header = struct {
+    presentation: transcripts.ToolPresentation = .compact,
     tool: *const transcripts.ToolResult,
     theme: *const Theme,
     now_ms: i64,
@@ -900,7 +903,8 @@ const Header = struct {
             .failed => .{ theme.tool_failed, theme.tool_failed_name },
             .ok => .{ theme.tool_done, theme.tool_done_name },
         };
-        const tool_icon: ?tui_icons.Placement = if (self.icons) |cache|
+        const show_icon = self.presentation == .compact or self.presentation == .both;
+        const tool_icon: ?tui_icons.Placement = if (!show_icon) null else if (self.icons) |cache|
             if (tool.icon) |icon_name|
                 try cache.resolve(
                     icon_name,
@@ -916,8 +920,9 @@ const Header = struct {
         if (tool_icon != null) {
             try segments.append(arena, .{ .text = "   ", .style = row_style });
         }
-        try segments.appendSlice(arena, &.{
-            .{ .text = tool.name, .style = name_style },
+        const name = if (tool.open) tool.name else self.presentation.label(tool.name, tool_icon != null);
+        if (name.len > 0) try segments.appendSlice(arena, &.{
+            .{ .text = name, .style = name_style },
             .{ .text = " ", .style = row_style },
         });
         var used: usize = 0;
@@ -1008,18 +1013,16 @@ const Header = struct {
         } else {
             try summary_segments.appendSlice(
                 arena,
-                try segmentsOfBase(arena, try oneLine(arena, tool.summary), theme, row_style),
+                try segmentsOfBase(arena, try oneLine(arena, tool.summary), theme, theme.role(.muted)),
             );
-            if (tool.parent != null) {
-                if (tool.elapsed_ms) |elapsed_ms| {
-                    if (summary_segments.items.len > 0) {
-                        try summary_segments.append(arena, .{ .text = " \u{b7} ", .style = theme.role(.muted) });
-                    }
-                    try summary_segments.append(arena, .{
-                        .text = try ui_status.formatElapsedTenths(arena, elapsed_ms),
-                        .style = theme.role(.muted),
-                    });
+            if (tool.elapsed_ms) |elapsed_ms| {
+                if (summary_segments.items.len > 0) {
+                    try summary_segments.append(arena, .{ .text = " \u{b7} ", .style = theme.role(.muted) });
                 }
+                try summary_segments.append(arena, .{
+                    .text = try ui_status.formatElapsedTenths(arena, elapsed_ms),
+                    .style = theme.role(.muted),
+                });
             }
             try appendAgentLine(arena, &summary_segments, tool, theme);
         }
@@ -1155,19 +1158,17 @@ const Header = struct {
             call_width += 1;
         }
 
-        var chevron_col: usize = 0;
-        for (segments.items) |segment| chevron_col += ctx.stringWidth(segment.text);
-        try segments.append(arena, expander);
-        try segments.append(arena, icon);
-        var icon_col: usize = 0;
-        for (segments.items) |segment| icon_col += ctx.stringWidth(segment.text);
-
         const drew_summary = summary_width > 0 and used + call_width + 2 + summary_width <= width;
-        const summary_col: usize = icon_col + 2;
+        var summary_col: usize = 2;
+        for (segments.items) |segment| summary_col += ctx.stringWidth(segment.text);
         if (drew_summary) {
             try segments.append(arena, .{ .text = "  " });
             try segments.appendSlice(arena, summary);
         }
+        const chevron_col = if (drew_summary) summary_col + summary_width else summary_col - 2;
+        try segments.append(arena, expander);
+        try segments.append(arena, icon);
+        const icon_col = chevron_col + ctx.stringWidth(expander.text) + ctx.stringWidth(icon.text);
 
         const rich = try arena.create(vxfw.RichText);
         rich.* = .{ .text = segments.items, .softwrap = false, .width_basis = .parent };
@@ -1358,14 +1359,14 @@ test "a collapsed call is one row: the mark of its state, the name, the call and
     );
     const surface = try done.draw(arena, 30);
     try testing.expectEqual(@as(u16, 1), surface.size.height);
-    try testing.expectEqualStrings("\u{2713} bash echo hi \u{25b8}  1.23s", try rowText(arena, surface, 0));
+    try testing.expectEqualStrings("\u{2713} bash echo hi  1.23s \u{25b8}", try rowText(arena, surface, 0));
     try testing.expectEqual(default_theme.done.fg, cellAt(surface, 0, 0).?.style.fg);
     try testing.expect(cellAt(surface, 0, 0).?.style.dim);
     try testing.expect(!cellAt(surface, 2, 0).?.style.bold);
     try testing.expect(cellAt(surface, 2, 0).?.style.dim);
     try testing.expect(!cellAt(surface, 8, 0).?.style.bold);
     try testing.expect(cellAt(surface, 8, 0).?.style.dim);
-    try testing.expect(cellAt(surface, 19, 0).?.style.dim);
+    try testing.expectEqual(default_theme.role(.muted), cellAt(surface, 17, 0).?.style);
 
     const running = try TestTool.init(arena, .running, "sleep 9", &.{}, "", false);
     const running_surface = try running.draw(arena, 30);
@@ -1562,7 +1563,7 @@ test "an agent call row does not duplicate progress when agent_line is set" {
     vxfw.DrawContext.init(.wcwidth);
 
     var agent_call = try TestTool.init(arena, .ok, "reviewer: Audit", &.{}, "", false);
-    agent_call.tool.name = "agent/spawn";
+    agent_call.tool.name = "agent.spawn";
     agent_call.tool.job_running = true;
     agent_call.tool.agent_line = "Reading src \u{b7} 3 calls";
     agent_call.tool.progress = "Reading src";
@@ -1854,7 +1855,7 @@ test "a parent call shows its nested call count and stays expandable even with e
     const single = try single_w.draw(
         context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }),
     );
-    try testing.expectEqualStrings("\u{2713} lua run() \u{25b8}  1 call", try rowText(arena, single, 0));
+    try testing.expectEqualStrings("\u{2713} lua run()  1 call \u{25b8}", try rowText(arena, single, 0));
 
     parent.tool.summary = try .init(arena, &.{.{ .text = "ok" }});
     const summary_w = try gutters.gutter(
@@ -1866,7 +1867,7 @@ test "a parent call shows its nested call count and stays expandable even with e
         context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }),
     );
     try testing.expectEqualStrings(
-        "\u{2713} lua run() \u{25b8}  ok \u{b7} 3 calls",
+        "\u{2713} lua run()  ok \u{b7} 3 calls \u{25b8}",
         try rowText(arena, with_summary, 0),
     );
 
@@ -1880,10 +1881,10 @@ test "a parent call shows its nested call count and stays expandable even with e
     const running = try running_w.draw(
         context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }),
     );
-    try testing.expectEqualStrings("  lua run() \u{25b8}  2s \u{b7} 2 calls", try rowText(arena, running, 0));
+    try testing.expectEqualStrings("  lua run()  2s \u{b7} 2 calls \u{25b8}", try rowText(arena, running, 0));
 }
 
-test "completed nested tool call shows elapsed time in tenths while top-level call omits it" {
+test "completed top-level and nested calls show elapsed time in tenths" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1898,7 +1899,7 @@ test "completed nested tool call shows elapsed time in tenths while top-level ca
         mark(&nested.tool, &Look.default),
         try widget(arena, &nested.tool, default_theme, 0, .{}),
     )).draw(context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }));
-    try testing.expectEqualStrings("\u{2713} read a.txt \u{25b8}  0.3s", try rowText(arena, only_elapsed, 0));
+    try testing.expectEqualStrings("\u{2713} read a.txt  0.3s \u{25b8}", try rowText(arena, only_elapsed, 0));
 
     nested.tool.summary = try .init(arena, &.{.{ .text = "12 lines" }});
     nested.tool.elapsed_ms = 1240;
@@ -1908,7 +1909,7 @@ test "completed nested tool call shows elapsed time in tenths while top-level ca
         try widget(arena, &nested.tool, default_theme, 0, .{}),
     )).draw(context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }));
     try testing.expectEqualStrings(
-        "\u{2713} read a.txt \u{25b8}  12 lines \u{b7} 1.2s",
+        "\u{2713} read a.txt  12 lines \u{b7} 1.2s \u{25b8}",
         try rowText(arena, with_summary, 0),
     );
 
@@ -1920,7 +1921,7 @@ test "completed nested tool call shows elapsed time in tenths while top-level ca
         mark(&nested.tool, &Look.default),
         try widget(arena, &nested.tool, default_theme, 0, .{}),
     )).draw(context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }));
-    try testing.expectEqualStrings("\u{2717} read a.txt \u{25b8}  exit 1 \u{b7} 0.1s", try rowText(arena, failed, 0));
+    try testing.expectEqualStrings("\u{2717} read a.txt  exit 1 \u{b7} 0.1s \u{25b8}", try rowText(arena, failed, 0));
 
     nested.tool.state = .ok;
     nested.tool.parent = null;
@@ -1931,7 +1932,10 @@ test "completed nested tool call shows elapsed time in tenths while top-level ca
         mark(&nested.tool, &Look.default),
         try widget(arena, &nested.tool, default_theme, 0, .{}),
     )).draw(context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }));
-    try testing.expectEqualStrings("\u{2713} read a.txt \u{25b8}  12 lines", try rowText(arena, top_level, 0));
+    try testing.expectEqualStrings(
+        "\u{2713} read a.txt  12 lines \u{b7} 0.3s \u{25b8}",
+        try rowText(arena, top_level, 0),
+    );
 }
 
 test "a finished call held as running withholds final summary, elapsed time, and result body" {
@@ -1979,7 +1983,7 @@ test "a finished call held as running withholds final summary, elapsed time, and
     try testing.expect(expandable(&held.tool));
     const settled = try held.draw(arena, 40);
     try testing.expectEqualStrings(
-        "\u{2713} bash echo hi \u{25be}  1 line \u{b7} 0.3s",
+        "\u{2713} bash echo hi  1 line \u{b7} 0.3s \u{25be}",
         try rowText(arena, settled, 0),
     );
     try testing.expect(std.mem.find(u8, try rowText(arena, settled, 2), "final result") != null);
@@ -1992,7 +1996,7 @@ test "markdown tool result renders formatted markdown inside the box" {
 
     var tool: transcripts.ToolResult = .{
         .id = "c1",
-        .name = "agent/spawn",
+        .name = "agent.spawn",
         .call = .{ .text = "check" },
         .state = .ok,
         .open = true,
@@ -2017,7 +2021,7 @@ test "markdown tool call body renders formatted markdown inside the box" {
 
     var tool: transcripts.ToolResult = .{
         .id = "c1",
-        .name = "agent/spawn",
+        .name = "agent.spawn",
         .call = .{ .text = "researcher: check" },
         .state = .ok,
         .open = true,
@@ -2034,7 +2038,7 @@ test "markdown tool call body renders formatted markdown inside the box" {
     try testing.expect(std.mem.find(u8, line, "`") == null);
 }
 
-test "tool header places vector icon before name when icons cache is active" {
+test "compact tool headers use the icon when available" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2046,7 +2050,7 @@ test "tool header places vector icon before name when icons cache is active" {
         .id = "c1",
         .name = "bash",
         .icon = "terminal",
-        .call = .{ .text = "ls -la" },
+        .call = try .init(arena, &.{.{ .text = "ls -la" }}),
         .state = .ok,
     };
     const with_icon = try widget(arena, &tool, default_theme, 0, .{ .icons = &cache });
@@ -2054,7 +2058,7 @@ test "tool header places vector icon before name when icons cache is active" {
         context(arena).withConstraints(.{ .width = 40, .height = 1 }, .{ .width = 40, .height = 1 }),
     );
     try testing.expect(cellAt(surf, 0, 0).?.image != null);
-    try testing.expectEqualStrings("b", cellAt(surf, 3, 0).?.char.grapheme);
+    try testing.expectEqualStrings("l", cellAt(surf, 3, 0).?.char.grapheme);
 
     const no_icon = try widget(arena, &tool, default_theme, 0, .{});
     const plain = try no_icon.draw(

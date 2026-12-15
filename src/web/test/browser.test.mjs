@@ -392,6 +392,28 @@ test("quiescent child agents collapse behind a toggle and open from their spawn 
   await until(`paneText(0).includes("slow") && document.querySelector(".session.agent.current")`);
 });
 
+test("grouped calls retain order, nesting and presentation across replay", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, "tools")`);
+  const summary = 'document.querySelector(".group > summary")';
+  for (const replay of [false, true]) {
+    if (replay) await devtools.send("Page.reload", {}, session);
+    await until(`${summary}?.textContent.trim() === "4 tool calls"`);
+    assert.equal(await evaluate(`${summary}.querySelector(".mark, .tool-icon")`), null);
+    await evaluate(`${summary}.click()`);
+    await until(`document.querySelectorAll(".group .tool").length === 4`);
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll(".tool > summary"), s => s.title)`),
+      ["write", "read", "edit", "bash"]);
+    assert.equal(await evaluate(`document.querySelectorAll(".tool .tool-icon").length`), 4);
+    assert.equal(await evaluate(`document.querySelectorAll(".group .tool > summary .elapsed").length`), 4);
+    assert.equal(await evaluate(`document.querySelectorAll(".tool .name").length`), 0);
+    assert.equal(await evaluate(`getComputedStyle(document.querySelector(".group")).borderTopWidth`), "0px");
+    assert.equal(await evaluate(`getComputedStyle(document.querySelector(".tool")).marginLeft`), "16px");
+    await evaluate(`document.querySelector('.tool summary[title="bash"]').click()`);
+    await until(`document.querySelector(".tool .output")?.textContent.includes("ho")`);
+  }
+});
+
 test("tool call and job actions use right-aligned icon buttons", { skip }, async () => {
   await load();
   await evaluate(`send(0, "$ sleep 30")`);

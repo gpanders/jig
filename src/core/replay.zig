@@ -248,6 +248,7 @@ fn emitRecord(
                     .summary = summary,
                     .body = hydrated,
                     .time = result.time,
+                    .elapsed_ms = result.elapsed_ms,
                 } });
                 return;
             }
@@ -274,6 +275,7 @@ fn emitRecord(
                 .summary = result.summary,
                 .body = ui_body,
                 .time = result.time,
+                .elapsed_ms = result.elapsed_ms,
             }) });
         },
         .nested_call => |*nested| switch (nested.shown) {

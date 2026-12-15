@@ -76,10 +76,10 @@ export type Held = "none" | "hidden" | "running";
  * when that changes next unless the call ends first. A call that ends within
  * the show delay never looks as if it runs.
  */
-export function presentation(seen: number, done: number | null, now: number): { held: Held; next: number | null } {
+export function presentation(seen: number, done: number | null, now: number, grouped = false): { held: Held; next: number | null } {
   const shown = seen + SHOW_DELAY_MS;
   if (done === null) return now < shown ? { held: "hidden", next: shown } : { held: "none", next: null };
-  if (done < shown) return { held: "none", next: null };
+  if (done < shown || grouped) return { held: "none", next: null };
   const until = Math.max(done, shown + MIN_RUNNING_MS);
   return now < until ? { held: "running", next: until } : { held: "none", next: null };
 }
@@ -102,6 +102,7 @@ export class Tool {
   actions = $state.raw<Available[]>([]);
   children = $state<Tool[]>([]);
   group: Group | null = null;
+  groupOpen = $state(false);
   held = $state<Held>("none");
   readonly live: boolean;
   readonly seenAt: number;
@@ -129,7 +130,7 @@ export class Tool {
     if (!this.live) return;
     const now = performance.now();
     if ((this.state === "done" || this.state === "failed") && this.doneAt === null) this.doneAt = now;
-    const shown = presentation(this.seenAt, this.doneAt, now);
+    const shown = presentation(this.seenAt, this.doneAt, now, app.options.tools === "coalesced");
     this.held = shown.held;
     clearTimeout(this.timer);
     this.timer = undefined;
@@ -141,7 +142,7 @@ export class Tool {
 export class Group {
   readonly kind = "group";
   calls = $state<Tool[]>([]);
-  open = $state(app.options.tools !== "coalesced");
+  current = $state(true);
 }
 
 export type Item = User | Divider | Notice | Event | Display | Text | Tool | Group;
@@ -202,7 +203,13 @@ class Builder {
     readonly items: Item[],
     public latest: number,
     public streaming: boolean,
+    readonly tools = owner.tools,
   ) {}
+
+  settle() {
+    if (this.run?.group) this.run.group.current = false;
+    this.run = null;
+  }
 
   handle(message: Built) {
     switch (message.method) {
@@ -241,12 +248,10 @@ class Builder {
         break;
       case "event": this.aside(new Event(message.params.source, message.params.text, message.params.body)); break;
       case "display":
-        this.run = null;
         this.seen(message.params.time);
         this.aside(new Display(message.params.parts, message.params.time));
         break;
       case "compaction":
-        this.run = null;
         this.aside(new Divider(formatCompaction(message.params)));
         break;
     }
@@ -269,6 +274,7 @@ class Builder {
 
   // A notice that arrives while a reply streams waits below it.
   aside(item: Item) {
+    this.settle();
     if (this.streaming && this.owner.host.running() && this.open) {
       this.held.push(item);
       return;
@@ -280,7 +286,7 @@ class Builder {
   user(text: string, time: number, from = "", images: Image[] = []) {
     this.open = null;
     this.release();
-    this.run = null;
+    this.settle();
     const divider = app.options.divider;
     if (divider > 0 && this.latest > 0 && time - this.latest > divider * 1000) {
       const newDay = new Date(this.latest).toDateString() !== new Date(time).toDateString();
@@ -291,7 +297,7 @@ class Builder {
   }
 
   delta(kind: Text["kind"], text: string) {
-    if (kind === "assistant" || app.options.thinking !== "hidden") this.run = null;
+    if (kind === "assistant" || app.options.thinking !== "hidden") this.settle();
     if (this.open?.kind !== kind) {
       this.release();
       this.open = new Text(kind, kind === "assistant" ? this.replyTime : 0);
@@ -314,12 +320,12 @@ class Builder {
 
   discardCalls(ids: string[]) {
     for (const id of ids) {
-      const tool = this.owner.tools.get(id);
+      const tool = this.tools.get(id);
       if (!tool) continue;
       tool.dispose();
-      this.owner.tools.delete(id);
+      this.tools.delete(id);
       if (tool.call.parent) {
-        const parent = this.owner.tools.get(tool.call.parent);
+        const parent = this.tools.get(tool.call.parent);
         if (parent) {
           const at = parent.children.indexOf(tool);
           if (at >= 0) parent.children.splice(at, 1);
@@ -343,19 +349,19 @@ class Builder {
           if (this.run?.group === group) this.run.group = null;
         } else if (group.calls.length === 0) {
           if (groupIndex >= 0) this.items.splice(groupIndex, 1);
-          if (this.run?.group === group) this.run = null;
+          if (this.run?.group === group) this.settle();
         }
       } else {
         const at = this.items.indexOf(tool);
         if (at >= 0) this.items.splice(at, 1);
-        if (this.run && this.run.calls.length === 0) this.run = null;
+        if (this.run && this.run.calls.length === 0) this.settle();
       }
     }
   }
 
   call(call: Call) {
-    const existing = this.owner.tools.get(call.id);
-    if (existing) {
+    const existing = this.tools.get(call.id);
+    if (existing && (existing.state === "pending" || existing.state === "running")) {
       existing.call = call;
       existing.streaming = Boolean(call.streaming);
       if (!existing.streaming) {
@@ -364,9 +370,10 @@ class Builder {
       }
       return;
     }
+    existing?.dispose();
     const tool = new Tool(call, this.streaming);
-    this.owner.tools.set(call.id, tool);
-    const parent = call.parent ? this.owner.tools.get(call.parent) : undefined;
+    this.tools.set(call.id, tool);
+    const parent = call.parent ? this.tools.get(call.parent) : undefined;
     if (parent) {
       parent.children.push(tool);
       return;
@@ -393,7 +400,7 @@ class Builder {
   }
 
   start(start: Notifications["tool_started"]) {
-    const tool = this.owner.tools.get(start.call_id);
+    const tool = this.tools.get(start.call_id);
     if (!tool) return;
     tool.state = "running";
     tool.time = start.started_ms;
@@ -403,7 +410,7 @@ class Builder {
   }
 
   output(call: string, text: string) {
-    const tool = this.owner.tools.get(call);
+    const tool = this.tools.get(call);
     if (!tool) return;
     tool.raw += text;
     if (this.streaming) schedule(tool);
@@ -411,14 +418,14 @@ class Builder {
   }
 
   progress(update: Notifications["tool_progress"]) {
-    const tool = this.owner.tools.get(update.call_id);
+    const tool = this.tools.get(update.call_id);
     if (!tool) return;
     tool.progress = update.text;
     tool.progressDisplay = update.display.text ? update.display : null;
   }
 
   result(result: Notifications["tool_result"]) {
-    const tool = this.owner.tools.get(result.call_id);
+    const tool = this.tools.get(result.call_id);
     if (!tool) return;
     tool.time ||= result.time;
     tool.elapsedMs = result.elapsed_ms;
@@ -498,6 +505,8 @@ export class Transcript {
         const open = (calls: Tool[]) => {
           for (const tool of calls) {
             tool.open = expanded;
+            tool.groupOpen = false;
+            if (grouped) tool.present();
             open(tool.children);
           }
         };
@@ -505,7 +514,6 @@ export class Transcript {
           for (const item of this.items) {
             if (item.kind === "tool") open([item]);
             else if (item.kind === "group") {
-              item.open = !grouped;
               open(item.calls);
             }
           }
@@ -556,6 +564,7 @@ export class Transcript {
   endRun() {
     flush();
     this.#main.open = null;
+    this.#main.settle();
     this.#main.release();
   }
 
@@ -567,7 +576,6 @@ export class Transcript {
   async showTool(id: string, root: ParentNode = document) {
     const tool = this.tools.get(id);
     if (!tool) return;
-    if (tool.group) tool.group.open = true;
     tool.open = true;
     await tick();
     root.querySelector(`[data-call="${CSS.escape(id)}"]`)?.scrollIntoView({ block: "nearest" });
@@ -589,8 +597,10 @@ export class Transcript {
     for (let count = 0; this.#chunks.length > 0 && (built.length === 0 || count < REPLAY_PAGE);) {
       const chunk = this.#chunks.pop()!;
       const items: Item[] = [];
-      const builder = new Builder(this, items, chunk.latest, false);
+      const builder = new Builder(this, items, chunk.latest, false, new Map());
       for (const message of chunk.messages) builder.handle(message);
+      builder.settle();
+      for (const [id, tool] of builder.tools) if (!this.tools.has(id)) this.tools.set(id, tool);
       built.unshift(...items);
       count += chunk.messages.length;
     }

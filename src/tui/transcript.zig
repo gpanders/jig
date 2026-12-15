@@ -104,14 +104,14 @@ pub const ToolResult = struct {
     /// Returns how a call that was seen at `seen` and ended at `done`
     /// shows at `now`. A call that ends within the show delay never looks
     /// as if it runs.
-    pub fn presentation(seen: i64, done: ?i64, now: i64) Presentation {
+    pub fn presentation(seen: i64, done: ?i64, now: i64, tools: ToolsDisplay) Presentation {
         const shown = seen + show_delay_ms;
         const end = done orelse return if (now < shown)
             .{ .held = .hidden, .next = shown }
         else
             .{ .held = .none, .next = null };
 
-        if (end < shown) return .{ .held = .none, .next = null };
+        if (end < shown or tools == .coalesced) return .{ .held = .none, .next = null };
         const until = @max(end, shown + min_running_ms);
         return if (now < until) .{ .held = .running, .next = until } else .{ .held = .none, .next = null };
     }
@@ -160,8 +160,21 @@ pub const ToolResult = struct {
 /// How thinking blocks show: not at all, as one label each, or in full.
 pub const ThinkingDisplay = enum { hidden, collapsed, expanded };
 
-/// How tool calls show: the calls between two replies as one row, each call
-/// as one row, or each call open.
+/// Controls the icon and name on individual tool rows.
+pub const ToolPresentation = enum {
+    compact,
+    name,
+    both,
+    neither,
+
+    pub fn label(self: ToolPresentation, full: []const u8, icon: bool) []const u8 {
+        if (self == .neither) return "";
+        if (self != .compact or !icon) return full;
+        const dot = std.mem.findScalar(u8, full, '.') orelse return "";
+        return full[dot + 1 ..];
+    }
+};
+
 pub const ToolsDisplay = enum { coalesced, collapsed, expanded };
 
 /// Where an item shows.
@@ -172,7 +185,7 @@ pub const Place = struct {
     hidden: bool = false,
     /// Direct nested calls under this tool call.
     children: u32 = 0,
-    /// The group of calls that it heads. Null when it heads none.
+    /// The group header at this item, if any.
     group: ?Group = null,
 };
 
@@ -441,6 +454,7 @@ pub const Transcript = struct {
 
     /// Holds asides while a run is active, and shows them when it ends.
     pub fn setRunning(self: *Transcript, running: bool) void {
+        if (self.running != running) self.generation +%= 1;
         self.running = running;
         if (!running) {
             self.open_kind = null;
@@ -470,8 +484,10 @@ pub const Transcript = struct {
             },
             .tool_call => |call| {
                 if (self.findToolResult(call.id)) |existing| {
-                    self.updateToolCall(existing, call);
-                    return;
+                    if (existing.state == .running) {
+                        self.updateToolCall(existing, call);
+                        return;
+                    }
                 }
                 const placed = if (call.parent != null) self.placeOf(call.parent) else self.items.items.len;
                 const nested = call.parent != null and placed < self.items.items.len;
@@ -954,22 +970,24 @@ pub const Transcript = struct {
         for (self.items.items) |*item| switch (item.*) {
             .tool => |tool| {
                 tool.open = tools == .expanded;
-                if (tools == .coalesced) tool.group_open = false;
+                if (tools == .coalesced) {
+                    tool.group_open = false;
+                    if (tool.held == .running) tool.held = .none;
+                }
             },
             else => {},
         };
     }
 
-    /// Where each item shows, by index. A nested call nests under the call
-    /// that it runs inside, and shows only while that call shows and is
-    /// open. The model's calls between two replies make one group. Hidden
-    /// thinking, notices and events do not end a group.
+    /// Returns the visible rows and nesting depth for each transcript item.
     pub fn places(self: *const Transcript, arena: std.mem.Allocator) std.mem.Allocator.Error![]const Place {
         const items = self.items.items;
         const out = try arena.alloc(Place, items.len);
         @memset(out, .{});
-        if (self.tools == .coalesced) self.findGroups(out);
-        // The depth of each call's own row, and whether that row shows.
+        if (self.tools == .coalesced) {
+            var it = self.groups();
+            while (it.next()) |entry| out[entry.head].group = entry.group;
+        }
         const rows = try arena.alloc(struct { depth: u8, shown: bool }, items.len);
         var seen: std.StringHashMapUnmanaged(usize) = .empty;
         var group: ?Group = null;
@@ -1006,60 +1024,88 @@ pub const Transcript = struct {
         return out;
     }
 
-    fn groupable(tool: *const ToolResult) bool {
-        return tool.parent == null and tool.held != .hidden and tool.visualState() == .ok;
-    }
+    const GroupRange = struct { head: usize, group: Group };
+    const Groups = struct {
+        transcript: *const Transcript,
+        active: usize,
+        tail: usize,
+        index: usize = 0,
 
-    fn findGroups(self: *const Transcript, out: []Place) void {
-        const items = self.items.items;
-        var index: usize = 0;
-        while (index < items.len) : (index += 1) {
-            const head = switch (items[index]) {
-                .tool => |tool| if (groupable(tool)) tool else continue,
-                else => continue,
-            };
-            const last = self.groupEnd(index);
-            if (last > index) out[index].group = .{ .last = last, .open = head.group_open };
-            index = last;
-        }
-    }
-
-    fn groupEnd(self: *const Transcript, index: usize) usize {
-        const items = self.items.items;
-        var last = index;
-        var next = index + 1;
-        while (next < items.len) : (next += 1) switch (items[next]) {
-            .tool => |tool| if (tool.parent == null and tool.held != .hidden) {
-                if (!groupable(tool)) break;
-                last = next;
-            },
-            .notice, .event => {},
-            .thinking => if (self.thinking != .hidden) break,
-            .user, .assistant, .compaction, .display => break,
-        };
-        return last;
-    }
-
-    /// Returns the index of the first call in the group containing `index`.
-    fn groupHead(self: *const Transcript, index: usize) usize {
-        const items = self.items.items;
-        std.debug.assert(index < items.len);
-        std.debug.assert(items[index] == .tool);
-        var head = index;
-        var at = index;
-        while (at > 0) {
-            at -= 1;
-            switch (items[at]) {
-                .tool => |tool| if (tool.parent == null and tool.held != .hidden) {
-                    if (!groupable(tool)) break;
-                    head = at;
-                },
-                .notice, .event => {},
-                .thinking => if (self.thinking != .hidden) break,
-                .user, .assistant, .compaction, .display => break,
+        fn next(self: *Groups) ?GroupRange {
+            const items = self.transcript.items.items;
+            var head: ?usize = null;
+            var last: usize = 0;
+            var open = false;
+            while (self.index < self.tail) {
+                const i = self.index;
+                self.index += 1;
+                const item = items[i];
+                if (self.transcript.skipInGroup(item)) continue;
+                if (item == .tool) {
+                    const tool = item.tool;
+                    if (tool.state != .running and (i < self.active or tool.state != .failed) and
+                        (!tool.open or tool.group_open))
+                    {
+                        if (head == null) head = i;
+                        last = i;
+                        open = open or tool.group_open;
+                        continue;
+                    }
+                }
+                if (head) |first| if (first < last) break;
+                head = null;
+                open = false;
             }
+            const first = head orelse return null;
+            if (first == last) return null;
+            return .{ .head = first, .group = .{ .last = last, .open = open } };
         }
-        return head;
+    };
+
+    fn skipInGroup(self: *const Transcript, item: Item) bool {
+        return switch (item) {
+            .thinking => self.thinking == .hidden,
+            .tool => |tool| tool.parent != null,
+            else => false,
+        };
+    }
+
+    fn groups(self: *const Transcript) Groups {
+        const threshold = 5;
+        const tail = 2;
+        const items = self.items.items;
+        var result: Groups = .{ .transcript = self, .active = items.len, .tail = items.len };
+        if (!self.running) return result;
+        var completed: usize = 0;
+        while (result.active > 0) {
+            const item = items[result.active - 1];
+            if (!self.skipInGroup(item)) {
+                if (item != .tool) break;
+                if (item.tool.state != .running) {
+                    completed += 1;
+                    if (completed == tail) result.tail = result.active - 1;
+                }
+            }
+            result.active -= 1;
+        }
+        if (completed < threshold) result.tail = result.active;
+        return result;
+    }
+
+    fn setGroupOpen(self: *Transcript, index: usize, change: enum { toggle, open }) void {
+        if (self.tools != .coalesced) return;
+        var it = self.groups();
+        while (it.next()) |entry| {
+            if (index < entry.head) return;
+            if (index > entry.group.last) continue;
+            const open = change == .open or !entry.group.open;
+            for (self.items.items[entry.head .. entry.group.last + 1]) |item| {
+                if (item != .tool or item.tool.parent != null) continue;
+                item.tool.group_open = open;
+                if (!open) item.tool.open = false;
+            }
+            return;
+        }
     }
 
     fn indexOfTool(self: *const Transcript, tool: *const ToolResult) ?usize {
@@ -1078,8 +1124,8 @@ pub const Transcript = struct {
     pub fn toggleGroup(self: *Transcript, index: usize) void {
         if (index >= self.items.items.len) return;
         switch (self.items.items[index]) {
-            .tool => |tool| {
-                tool.group_open = !tool.group_open;
+            .tool => {
+                self.setGroupOpen(index, .toggle);
                 self.generation +%= 1;
             },
             else => {},
@@ -1093,6 +1139,7 @@ pub const Transcript = struct {
         }
         switch (self.items.items[index]) {
             .tool => |tool| {
+                if (!tool.open) self.setGroupOpen(index, .open);
                 tool.open = !tool.open;
                 self.generation +%= 1;
             },
@@ -1287,11 +1334,8 @@ pub const Transcript = struct {
         if (call_id.len == 0) return null;
         const tool = self.tools_by_id.get(call_id) orelse return null;
         const target = self.indexOfTool(tool) orelse return null;
+        self.setGroupOpen(target, .open);
         tool.open = true;
-        if (groupable(tool)) {
-            const head = self.groupHead(target);
-            self.items.items[head].tool.group_open = true;
-        }
         self.generation +%= 1;
         return target;
     }
@@ -1339,10 +1383,7 @@ pub const Transcript = struct {
         return self.insertTool(self.items.items.len, tool);
     }
 
-    /// Updates how each live call looks at `now_ms` on the awake clock: a
-    /// call shows nothing until it has run for `ToolResult.show_delay_ms`,
-    /// and a call that showed as running keeps that look for at least
-    /// `ToolResult.min_running_ms`. Returns when a look changes next.
+    /// Returns the next update time on the awake clock.
     pub fn present(self: *Transcript, now_ms: i64) std.mem.Allocator.Error!?i64 {
         for (self.running_tools.items) |tool| {
             if (tool.seen_ms != null) continue;
@@ -1355,7 +1396,7 @@ pub const Transcript = struct {
         while (index < self.presented_tools.items.len) {
             const tool = self.presented_tools.items[index];
             if (tool.state != .running and tool.done_ms == null) tool.done_ms = now_ms;
-            const shown = ToolResult.presentation(tool.seen_ms.?, tool.done_ms, now_ms);
+            const shown = ToolResult.presentation(tool.seen_ms.?, tool.done_ms, now_ms, self.tools);
             if (shown.held != tool.held) {
                 tool.held = shown.held;
                 self.generation +%= 1;
@@ -1661,7 +1702,7 @@ test "consecutive replies separated only by reply_started stay distinct and flus
     transcript.apply(.{ .reply_started = .{ .time = 10 } });
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "first reply.") });
     transcript.apply(.{ .event = .{
-        .source = try gpa.dupe(u8, "agent/spawn"),
+        .source = try gpa.dupe(u8, "agent.spawn"),
         .text = try gpa.dupe(u8, "agent 4 finished"),
         .body = &.{},
     } });
@@ -1878,7 +1919,7 @@ test "nested calls arriving during streaming do not split assistant text, thinki
     try testing.expectEqualStrings("aside", transcript.items.items[5].notice.text());
 }
 
-test "the calls between two replies make one group, which a reply ends" {
+test "events and visible replies split tool groups" {
     const gpa = testing.allocator;
     var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
@@ -1907,10 +1948,10 @@ test "the calls between two replies make one group, which a reply ends" {
     // one, a, b, event, c, two, d, thinking, e, three, f
     try testing.expectEqualSlices(Place, &.{
         .{},
-        .{ .group = .{ .last = 4 } },
+        .{ .group = .{ .last = 2 } },
         .{ .hidden = true },
         .{},
-        .{ .hidden = true },
+        .{},
         .{},
         .{ .group = .{ .last = 8 } },
         .{ .hidden = true },
@@ -1921,9 +1962,9 @@ test "the calls between two replies make one group, which a reply ends" {
 
     transcript.toggleGroup(1);
     const open = try transcript.places(arena);
-    try testing.expectEqual(Place{ .group = .{ .last = 4, .open = true } }, open[1]);
+    try testing.expectEqual(Place{ .group = .{ .last = 2, .open = true } }, open[1]);
     try testing.expectEqual(Place{ .depth = 1 }, open[2]);
-    try testing.expectEqual(Place{ .depth = 1 }, open[4]);
+    try testing.expectEqual(Place{}, open[4]);
 
     transcript.setTools(.collapsed);
     for (try transcript.places(arena), transcript.items.items) |place, item| {
@@ -2420,7 +2461,32 @@ test "prepend replay preserves running_tools order, newest-wins tools_by_id, and
     try testing.expectEqual(@as(?usize, 3), if (transcript.tool_action_hover) |h| h.index else null);
 }
 
-test "running tool calls stay outside coalesced groups and fold in once completed" {
+test "active calls roll after five results and settle on idle" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var transcript: Transcript = .init(gpa);
+    defer transcript.deinit();
+    transcript.setRunning(true);
+    for ([_][]const u8{ "a", "b", "c", "d", "e", "f" }, 0..) |id, i| {
+        transcript.apply(try makeCall(gpa, id));
+        transcript.apply(try makeResult(gpa, id, "ok", "ok", i == 3));
+        const places = try transcript.places(arena.allocator());
+        if (i < 4) {
+            for (places) |place| try testing.expectEqual(null, place.group);
+        } else {
+            try testing.expectEqual(2, places[0].group.?.last);
+            for (places[3..]) |place| try testing.expect(!place.hidden);
+        }
+    }
+    transcript.toggleGroup(0);
+    transcript.setRunning(false);
+    const settled = try transcript.places(arena.allocator());
+    try testing.expectEqual(5, settled[0].group.?.last);
+    try testing.expect(settled[0].group.?.open);
+}
+
+test "running tool calls stay outside coalesced groups and calls with background jobs fold in" {
     const gpa = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -2448,12 +2514,8 @@ test "running tool calls stay outside coalesced groups and fold in once complete
 
     transcript.items.items[1].tool.job_running = true;
     const bg = try transcript.places(arena);
-    try testing.expectEqual(@as(?Group, null), bg[0].group);
-    try testing.expectEqual(@as(?Group, null), bg[1].group);
-    try testing.expectEqual(@as(?Group, null), bg[2].group);
-    try testing.expect(!bg[0].hidden);
-    try testing.expect(!bg[1].hidden);
-    try testing.expect(!bg[2].hidden);
+    try testing.expectEqual(2, bg[0].group.?.last);
+    try testing.expect(bg[1].hidden);
 
     transcript.items.items[1].tool.job_running = false;
     const settled = try transcript.places(arena);
@@ -2475,7 +2537,7 @@ test "a call shows nothing until it has run for the show delay" {
         .{ .done = 1900, .now = 1900, .held = .none, .next = null },
     };
     for (cases) |case| {
-        const shown = ToolResult.presentation(1000, case.done, case.now);
+        const shown = ToolResult.presentation(1000, case.done, case.now, .collapsed);
         try testing.expectEqual(case.held, shown.held);
         try testing.expectEqual(case.next, shown.next);
     }
@@ -2489,6 +2551,7 @@ test "a fast call appears done and a slow call keeps its running look for the mi
 
     var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
+    transcript.setTools(.collapsed);
 
     transcript.apply(try makeCall(gpa, "fast"));
     try testing.expectEqual(@as(?i64, 1200), try transcript.present(1000));
@@ -2510,7 +2573,7 @@ test "a fast call appears done and a slow call keeps its running look for the mi
     try testing.expectEqual(ToolResult.VisualState.failed, transcript.items.items[1].tool.visualState());
 }
 
-test "a pending call does not split a coalesced group" {
+test "a pending call splits a coalesced group" {
     const gpa = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -2531,12 +2594,16 @@ test "a pending call does not split a coalesced group" {
     _ = try transcript.present(1050);
 
     const pending = try transcript.places(arena);
-    try testing.expectEqual(@as(?usize, 3), if (pending[0].group) |g| g.last else null);
+    try testing.expectEqual(@as(?usize, 1), if (pending[0].group) |g| g.last else null);
     try testing.expectEqual(@as(?Group, null), pending[2].group);
 
+    try testing.expect(pending[2].hidden);
+    transcript.apply(try makeResult(gpa, "c3", "ok", "ok", false));
+    try testing.expectEqual(null, try transcript.present(1100));
+    try testing.expectEqual(3, (try transcript.places(arena))[0].group.?.last);
     transcript.setTools(.collapsed);
     const ungrouped = try transcript.places(arena);
-    try testing.expect(ungrouped[2].hidden);
+    try testing.expect(!ungrouped[2].hidden);
     try testing.expect(!ungrouped[3].hidden);
 }
 
@@ -2548,6 +2615,7 @@ test "hidden child calls are not counted on their parent until shown" {
 
     var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
+    transcript.setTools(.collapsed);
 
     transcript.apply(try makeCall(gpa, "parent"));
     _ = try transcript.present(1000);
@@ -2619,4 +2687,66 @@ test "stream_discarded removes discarded streaming tool calls without leaking" {
     try testing.expectEqual(@as(usize, 0), transcript.items.items.len);
     try testing.expectEqual(@as(usize, 0), transcript.runningTools().len);
     try testing.expect(!transcript.hasCall("c1"));
+}
+
+test "a reused call ID preserves the previous result and expansion" {
+    const gpa = testing.allocator;
+    var transcript: Transcript = .init(gpa);
+    defer transcript.deinit();
+    transcript.apply(try makeCall(gpa, "id"));
+    transcript.apply(try makeResult(gpa, "id", "first", "first", true));
+    transcript.toggleItem(0);
+    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "reply") });
+    transcript.apply(try makeCall(gpa, "id"));
+    transcript.apply(try makeResult(gpa, "id", "second", "second", false));
+    const items = transcript.items.items;
+    try testing.expectEqual(3, items.len);
+    try testing.expect(items[0].tool.open);
+    try testing.expectEqualStrings("first", items[0].tool.summary.text);
+    try testing.expect(!items[2].tool.open);
+    try testing.expectEqualStrings("second", items[2].tool.summary.text);
+}
+
+test "compact labels keep the local name and respect icon fallback" {
+    const compact: ToolPresentation = .compact;
+    try testing.expectEqualStrings("", compact.label("bash", true));
+    try testing.expectEqualStrings("bash", compact.label("bash", false));
+    for ([_][]const u8{ "db.list", "db.search" }) |full| {
+        try testing.expectEqualStrings(full[3..], compact.label(full, true));
+        try testing.expectEqualStrings(full, compact.label(full, false));
+        try testing.expectEqualStrings(full, ToolPresentation.name.label(full, true));
+        try testing.expectEqualStrings(full, ToolPresentation.both.label(full, true));
+        try testing.expectEqualStrings("", ToolPresentation.neither.label(full, true));
+    }
+}
+
+test "rolling groups preserve invocation order across parallel results" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var transcript: Transcript = .init(gpa);
+    defer transcript.deinit();
+    transcript.setRunning(true);
+    const ids = [_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h" };
+    for (ids) |id| transcript.apply(try makeCall(gpa, id));
+    try testing.expectEqual(300, try transcript.present(100));
+    try testing.expectEqual(null, try transcript.present(300));
+    for ([_]usize{ 7, 5, 6, 3, 4, 0, 1 }) |index| {
+        transcript.apply(try makeResult(gpa, ids[index], "ok", "", false));
+    }
+    try testing.expectEqual(null, try transcript.present(301));
+    const active = try transcript.places(arena.allocator());
+    try testing.expectEqual(1, active[0].group.?.last);
+    try testing.expect(!active[2].hidden);
+    try testing.expectEqual(5, active[3].group.?.last);
+    try testing.expect(!active[6].hidden and !active[7].hidden);
+    transcript.toggleGroup(3);
+    transcript.toggleItem(2);
+    transcript.apply(try makeResult(gpa, "c", "error", "output", true));
+    transcript.setRunning(false);
+    const settled = try transcript.places(arena.allocator());
+    try testing.expectEqual(1, settled[0].group.?.last);
+    try testing.expect(!settled[2].hidden and transcript.items.items[2].tool.open);
+    try testing.expect(settled[3].group.?.open);
+    try testing.expectEqual(7, settled[3].group.?.last);
 }

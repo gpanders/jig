@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { SvelteMap } from "svelte/reactivity";
   import Icon from "../Icon.svelte";
   import { usePane } from "../context.ts";
   import { app } from "../state.svelte.ts";
@@ -12,62 +11,36 @@
   let { group }: { group: Group } = $props();
 
   const pane = usePane();
-  const segments = $derived(
-    partitionToolGroup(group.calls, (tool) => shownState(pane.connection.jobs, tool) !== "done"),
-  );
-  const openOverrides = new SvelteMap<string, boolean>();
+  const visible = $derived(group.calls.some(tool => tool.held !== "hidden"));
+  const segments = $derived(partitionToolGroup(group.calls, group.current && pane.feed.running));
 
-  $effect(() => {
-    void group.open;
-    openOverrides.clear();
-  });
-
-  function isOpen(key: string): boolean {
-    return openOverrides.get(key) ?? group.open;
-  }
-
-  function setOpen(key: string, value: boolean) {
-    if (segments.length === 1 && segments[0].kind === "group") {
-      group.open = value;
-      return;
-    }
-    openOverrides.set(key, value);
-  }
-
-  function countCalls(calls: Tool[]): { name: string; icon?: string | null; calls: number }[] {
-    const counts = new Map<string, { name: string; icon?: string | null; calls: number }>();
+  function setOpen(calls: Tool[], open: boolean) {
     for (const tool of calls) {
-      const existing = counts.get(tool.call.name);
-      if (existing) {
-        existing.calls += 1;
-        if (!existing.icon && tool.call.icon) existing.icon = tool.call.icon;
-      } else {
-        counts.set(tool.call.name, { name: tool.call.name, icon: tool.call.icon, calls: 1 });
-      }
+      tool.groupOpen = open;
+      if (!open) tool.open = false;
     }
-    return [...counts.values()];
   }
 </script>
 
 {#if app.options.tools === "coalesced"}
-  {#if segments.length > 0}
+  {#if visible}
     <div class="flat">
-      {#each segments as segment (segment.key)}
+      {#each segments as segment (segment.kind === "single" ? segment.tool : segment.calls[0])}
         {#if segment.kind === "single"}
           <ToolCall tool={segment.tool} />
         {:else}
-          {@const counts = countCalls(segment.calls)}
-          {@const open = isOpen(segment.key)}
+          {@const failed = segment.calls.filter(tool => shownState(pane.connection.jobs, tool) === "failed").length}
+          {@const open = segment.calls.some(tool => tool.groupOpen)}
           <details
             class="group"
             {open}
-            ontoggle={(event) => setOpen(segment.key, (event.currentTarget as HTMLDetailsElement).open)}
+            ontoggle={(event) => {
+              if (event.currentTarget.open !== open) setOpen(segment.calls, event.currentTarget.open);
+            }}
           >
             <summary>
-              <span class="mark done">✓</span>
-              <span class="group-names">
-                {#each counts as entry, index (entry.name)}{#if index > 0}{", "}{/if}<span class="group-tool"><Icon name={entry.icon} class="tool-icon" /><span class="name">{entry.name}</span>{#if entry.calls > 1}{` ×${entry.calls}`}{/if}</span>{/each}
-              </span>
+              <span>{segment.calls.length} tool calls{#if failed} · <span class="failed">{failed} failed</span>{/if}</span>
+              <Icon name={open ? "chevron-down" : "chevron-right"} class="chevron" />
               <Stamp time={segment.calls[0].time} />
             </summary>
             {#if open}
@@ -80,45 +53,24 @@
       {/each}
     </div>
   {/if}
-{:else if group.calls.some((tool) => tool.held !== "hidden")}
+{:else if visible}
   <div class="flat">
     {#each group.calls as tool (tool)}<ToolCall {tool} />{/each}
   </div>
 {/if}
 
 <style>
-  .group {
-    border: 1px solid var(--tool-border);
-    background: var(--tool-bg);
-    border-radius: 8px;
-    font-size: var(--small);
-  }
-  .group :global(.tool) { background: transparent; }
-  :global([data-theme="warm"]) .group :global(.tool) { border-color: var(--line); }
+  .group { margin-left: 16px; font-size: var(--small); }
   summary {
-    padding: 6px 11px;
+    color: var(--muted);
+    padding: 4px 0;
     cursor: pointer;
     display: flex;
-    flex-wrap: wrap;
-    gap: 0 8px;
-    align-items: baseline;
+    gap: 6px;
+    align-items: center;
     list-style: none;
   }
   summary::-webkit-details-marker { display: none; }
-  .name { font-weight: 600; }
-  .group-tool {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-  }
-  .group-tool :global(.tool-icon) {
-    width: 13px;
-    height: 13px;
-    flex-shrink: 0;
-    color: var(--muted);
-    vertical-align: -2px;
-  }
-  .calls { padding: 2px 11px 10px; display: flex; flex-direction: column; gap: 6px; }
-  .flat { display: flex; flex-direction: column; gap: 8px; }
-  :global([data-theme="warm"]) .flat > :global(.tool) { border-color: transparent; }
+  .failed { color: var(--error); }
+  .calls, .flat { display: flex; flex-direction: column; gap: 4px; }
 </style>

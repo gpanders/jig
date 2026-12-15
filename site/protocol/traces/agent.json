@@ -273,7 +273,7 @@
    "params": {
     "id": "call-agent",
     "parent": null,
-    "name": "agent/spawn",
+    "name": "agent.spawn",
     "summary": {
      "text": "default: Count slowly",
      "runs": [
@@ -382,7 +382,7 @@
     "id": "20260101T120000-5e55a1d0/1",
     "agent": "20260101T120000-5e55a1d0",
     "call_id": "call-agent",
-    "tool": "agent/spawn",
+    "tool": "agent.spawn",
     "summary": "default: Count slowly",
     "progress": "",
     "display": {

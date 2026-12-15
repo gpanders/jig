@@ -8981,6 +8981,7 @@ test "a running call shows after the show delay and keeps its running look for t
     try harness.init(io);
     defer harness.deinit();
     try harness.setSession("s1", "/tmp");
+    harness.tui.pane.feed.transcript.setTools(.collapsed);
     try harness.tui.timers.start(&harness.tui.loop.queue);
     const gpa = testing.allocator;
 

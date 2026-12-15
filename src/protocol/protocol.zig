@@ -892,8 +892,7 @@ pub const Message = union(enum) {
         /// The call that this call runs inside, such as a call that a Lua
         /// script makes. Null for a call that the agent's model makes.
         parent: ?[]const u8 = null,
-        /// A namespaced tool's name has the form `namespace/tool`, as
-        /// `toolName` returns it. Job tools follow the same rule.
+        /// Namespaced tools use `namespace.tool` in calls and jobs.
         name: []const u8,
         /// Opaque UI icon name for this tool call, or null when unset.
         icon: ?[]const u8 = null,
@@ -1303,17 +1302,6 @@ test "tool names round trip across the Lua boundary" {
     }
 }
 
-/// A namespaced tool's protocol name has the form
-/// `namespace/tool`: the first `__` of the tool's own name becomes `/`.
-pub fn toolName(gpa: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error![]u8 {
-    const at = std.mem.find(u8, name, "__") orelse return gpa.dupe(u8, name);
-    const shown = try gpa.alloc(u8, name.len - 1);
-    @memcpy(shown[0..at], name[0..at]);
-    shown[at] = '/';
-    @memcpy(shown[at + 1 ..], name[at + 2 ..]);
-    return shown;
-}
-
 pub fn showToolNames(gpa: std.mem.Allocator, message: *Message) void {
     switch (message.*) {
         .tool_call => |*call| showToolName(gpa, &call.name),
@@ -1334,8 +1322,8 @@ pub fn showToolNames(gpa: std.mem.Allocator, message: *Message) void {
 }
 
 fn showToolName(gpa: std.mem.Allocator, name: *[]const u8) void {
-    if (std.mem.find(u8, name.*, "__") == null) return;
-    const shown = toolName(gpa, name.*) catch return;
+    const shown = dottedToolName(gpa, name.*) catch return;
+    if (shown.ptr == name.*.ptr) return;
     gpa.free(name.*);
     name.* = shown;
 }
@@ -1417,15 +1405,16 @@ test "a sink that never waits can stand where a sink that may wait is taken, and
     try testing.expectEqual(2, counter.taken);
 }
 
-test "a namespaced tool's protocol name has a slash in place of its first double underscore" {
+test "a namespaced tool's protocol name has a dot in place of its first double underscore" {
     const cases = [_][2][]const u8{
-        .{ "a__b", "a/b" },
-        .{ "a__b__c", "a/b__c" },
+        .{ "a__b", "a.b" },
+        .{ "a__b__c", "a.b__c" },
         .{ "plain", "plain" },
-        .{ "__x", "/x" },
+        .{ "__x", ".x" },
     };
     for (cases) |case| {
-        const shown = try toolName(testing.allocator, case[0]);
+        var shown: []const u8 = try testing.allocator.dupe(u8, case[0]);
+        showToolName(testing.allocator, &shown);
         defer testing.allocator.free(shown);
         try testing.expectEqualStrings(case[1], shown);
     }

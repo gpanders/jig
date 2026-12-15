@@ -2021,6 +2021,7 @@ pub const Batch = struct {
     pub const Outcome = struct {
         arena: std.heap.ArenaAllocator,
         state: State = .unchecked,
+        elapsed_ms: ?u64 = null,
     };
 
     pub const State = union(enum) {
@@ -2109,7 +2110,7 @@ pub fn runStep(self: *Session, batch: *Batch) void {
 
 pub fn recordBatch(self: *Session, batch: *const Batch) !void {
     for (batch.calls, batch.results) |call, outcome| switch (outcome.state) {
-        .done => |result| try self.recordResult(batch.stream, call.id, result),
+        .done => |result| try self.recordResult(batch.stream, call.id, result, outcome.elapsed_ms),
         .out_of_memory => return error.OutOfMemory,
         .unchecked, .allowed, .ran => unreachable,
     };
@@ -2276,7 +2277,9 @@ fn runCall(
         return .{ .ran = tools.plainResult(arena, "[stopped by user]", true) };
     };
     const found = core.currentRegistry().find(call.name);
+    const started = std.Io.Timestamp.now(core.io, .awake);
     const result = Registry.execute(ctx, arena, call.name, found, call.args_json);
+    outcome.elapsed_ms = @intCast(@max(0, started.untilNow(core.io, .awake).toMilliseconds()));
     if (result.is_error and self.restart_interrupted.load(.acquire)) {
         return .{ .done = tools.plainResult(arena, restart_aborted, true) };
     }
@@ -2547,10 +2550,16 @@ fn skipRemaining(self: *Session, stream: *const Stream, index: u32) !void {
 fn recordPlain(self: *Session, stream: *const Stream, call_id: []const u8, text: []const u8) !void {
     var arena_state = std.heap.ArenaAllocator.init(self.core.gpa);
     defer arena_state.deinit();
-    try self.recordResult(stream, call_id, tools.plainResult(arena_state.allocator(), text, true));
+    try self.recordResult(stream, call_id, tools.plainResult(arena_state.allocator(), text, true), null);
 }
 
-fn recordResult(self: *Session, stream: *const Stream, call_id: []const u8, result: tools.Result) !void {
+fn recordResult(
+    self: *Session,
+    stream: *const Stream,
+    call_id: []const u8,
+    result: tools.Result,
+    elapsed_ms: ?u64,
+) !void {
     const gpa = self.core.gpa;
     {
         self.history_lock.lockUncancelable(self.core.io);
@@ -2568,7 +2577,7 @@ fn recordResult(self: *Session, stream: *const Stream, call_id: []const u8, resu
     const images = try provider.dupeImages(gpa, result.images);
     // A call without a result breaks every later request, so a failure here
     // only hides the result from clients.
-    const entry_id = self.showResult(stream, call_id, text, result) catch self.recordEntry(
+    const entry_id = self.showResult(stream, call_id, text, result, elapsed_ms) catch self.recordEntry(
         if (self.recorder()) |journal| blk: {
             const fallback_parts = [_]tools.content.Part{.{
                 .bundle = .{ .entries = &.{
@@ -2602,6 +2611,7 @@ fn recordResult(self: *Session, stream: *const Stream, call_id: []const u8, resu
                 ext.parts,
                 ext.artifacts,
                 self.clock(),
+                elapsed_ms,
             );
         } else null,
     );
@@ -2697,6 +2707,7 @@ fn showResult(
     call_id: []const u8,
     text: []const u8,
     result: tools.Result,
+    elapsed_ms: ?u64,
 ) !u32 {
     const gpa = self.core.gpa;
     const id = try self.wireId(call_id);
@@ -2739,7 +2750,7 @@ fn showResult(
         const ext = self.core.externalizeToolResultParts(arena_state.allocator(), parts) catch
             Core.ExternalizedParts{ .parts = parts };
         break :blk if (self.recorder()) |still|
-            still.toolResultWithArtifacts(call_id, result.is_error, summary, ext.parts, ext.artifacts, time)
+            still.toolResultWithArtifacts(call_id, result.is_error, summary, ext.parts, ext.artifacts, time, elapsed_ms)
         else
             null;
     } else null);
@@ -2750,6 +2761,7 @@ fn showResult(
             .summary = summary,
             .body = body,
             .time = time,
+            .elapsed_ms = elapsed_ms,
         },
     };
     if (self.hides(stream, call_id)) {

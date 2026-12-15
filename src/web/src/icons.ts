@@ -40,6 +40,8 @@ export const BUILTIN_ICONS: Readonly<Record<string, string>> = {
     '<rect x="8.5" y="8.5" width="11.5" height="11.5" rx="2.2"/>' +
       '<path d="M5.8 15.5H5.5A1.5 1.5 0 0 1 4 14V5.5A1.5 1.5 0 0 1 5.5 4H14A1.5 1.5 0 0 1 15.5 5.5V5.8"/>',
   ),
+  "chevron-right": "M8.5 5.5L15.5 12L8.5 18.5",
+  "chevron-down": "M7 8.5L12 14.5L17 8.5",
   check: "M4.5 12.5L9.5 17.5L19.5 6.5",
   close: "M6 6L18 18M18 6L6 18",
   maximize: "M14 4H20V10M20 4L13.5 10.5M10 20H4V14M4 20L10.5 13.5",

@@ -3,6 +3,9 @@ import { mock, test } from "node:test";
 import { MIN_RUNNING_MS, presentation, SHOW_DELAY_MS, Transcript } from "../src/transcript/model.svelte.ts";
 import type { Tool } from "../src/transcript/model.svelte.ts";
 
+import { app } from "../src/state.svelte.ts";
+
+app.options.tools = "collapsed";
 const empty = { text: "", runs: [] };
 
 function call(transcript: Transcript, id: string) {
@@ -156,6 +159,7 @@ test("replayed and older paginated calls show immediately without scheduling tim
 
 test("tool presentation uses monotonic performance.now even if wall-clock Date.now jumps backwards", () => {
   mock.timers.enable({ apis: ["setTimeout"], now: 1000 });
+  app.options.tools = "coalesced";
   let wall = 5000;
   let mono = 1000;
   const dateMock = mock.method(Date, "now", () => wall);
@@ -168,10 +172,58 @@ test("tool presentation uses monotonic performance.now even if wall-clock Date.n
     mono += SHOW_DELAY_MS;
     mock.timers.tick(SHOW_DELAY_MS);
     assert.equal(tool.held, "none");
+    result(transcript, "mono");
+    assert.equal(tool.held, "none");
     transcript.dispose();
   } finally {
     perfMock.mock.restore();
     dateMock.mock.restore();
     mock.timers.reset();
+  }
+});
+
+test("a reused call ID preserves the previous result and expansion", () => {
+  app.options.tools = "coalesced";
+  const transcript = new Transcript({ running: () => true, fetch: () => {} });
+  const first = call(transcript, "id");
+  assert.equal(first.held, "hidden");
+  first.open = true;
+  result(transcript, "id", true);
+  assert.equal(first.held, "none");
+  transcript.endRun();
+  transcript.prompt("again", 1);
+  const second = call(transcript, "id");
+  result(transcript, "id");
+  assert.equal(transcript.items.length, 3);
+  assert.equal(first.state, "failed");
+  assert.equal(first.open, true);
+  assert.equal(second.open, false);
+  assert.equal(second.state, "done");
+  transcript.dispose();
+});
+
+test("active groups survive model waits and settle on visible prose or idle", () => {
+  app.options.tools = "coalesced";
+  for (const replay of [false, true]) {
+    const transcript = new Transcript({ running: () => true, fetch: () => {} });
+    if (replay) transcript.handle({ method: "replay_started", params: { prepend: false } });
+    for (const id of ["1", "2", "3", "4", "5"]) {
+      call(transcript, id);
+      result(transcript, id);
+    }
+    transcript.handle({ method: "reply_started", params: { time: 1 } });
+    if (replay) transcript.handle({ method: "replay_ended", params: { cursor: null } });
+    const group = transcript.items[0];
+    assert.equal(group.kind, "group");
+    if (group.kind !== "group") throw new Error("expected a group");
+    assert.equal(group.current, true);
+    group.calls[0].groupOpen = true;
+    group.calls[4].open = true;
+    if (replay) transcript.endRun();
+    else transcript.handle({ method: "reply", params: { text: "done", thinking: "", time: 2 } });
+    assert.equal(group.current, false);
+    assert.equal(group.calls[0].groupOpen, true);
+    assert.equal(group.calls[4].open, true);
+    transcript.dispose();
   }
 });

@@ -34,7 +34,7 @@ When a run is active, Jig waits for the agents to pause before it restarts. Pres
 | `ctrl+l` | Open the model picker. |
 | `ctrl+p` | Switch to the next model. |
 | `ctrl+t` | Switch to the next thinking level. |
-| `ctrl+o` | Cycle the tools display: one row for the calls between two replies, one row for each call, or every call open. |
+| `ctrl+o` | Cycle the tools display: grouped calls, one row for each call, or every call open. |
 | `shift+tab` | Cycle thinking blocks: hidden, one label each, or in full. |
 | `alt+b` | Move a running call to the background. When several calls offer this, pick one. |
 | `alt+x` | Stop a running call. When several calls offer this, pick one. |
@@ -62,7 +62,10 @@ Press `alt+enter` with a prompt in the editor to interrupt the current turn and 
 ## Transcript
 
 - Click the first row of a tool call or thinking block to expand or collapse it. The pointer changes to a hand over that row.
-- The tool calls between two replies show as one row that counts each tool and the failed calls. A running call shows its own row below it. Click the group's row to show one row for each call. The `tools` [TUI option](#options) and `ctrl+o` change how calls show.
+- Each completed tool call shows its recorded duration. Group headers show only the call count and any failures.
+- Jig waits 200 ms before showing a running call. In the default mode, results appear as soon as calls finish.
+- The default `tools` mode groups consecutive calls. During a run, the first four results stay visible. At five results, the oldest three form a group. The two most recent results stay visible. Running calls, failures, and calls you open stay separate. A call whose background job still runs can join a group. Visible transcript items split groups.
+- When the assistant resumes writing or the run ends, the UI groups all consecutive results, including failures. A single call stays separate. The group shows the total and any failure count. Click to inspect calls in order. Calls and groups you open stay open.
 - An expanded tool call renders in a box showing at most 20 rows (configurable via the `open_call_rows` TUI option). Short call headers, such as a `bash` command, stay pinned in a top section while only the result scrolls. When the body exceeds the limit, a scrollbar marks the visible slice inside the right border. Use the mouse wheel over the box to scroll the body; scrolling up at the top or down at the end scrolls the transcript instead. Click `↕` on the call's header row to toggle between the row limit and the full body.
 - An expanded running call shows its output as it comes, such as the output of `bash`. The body follows the end of the output until you scroll it up. Scroll it down to the end to follow the end again.
 - An expanded `read` shows the lines read with line numbers. An expanded `write` shows the written content with line numbers. An expanded `edit` shows changes as hunks with three lines of context, like `git diff`.
@@ -110,7 +113,8 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 | `cursor.blink` | `true` | Whether the editor cursor blinks. |
 | `open_call_rows` | `20` | Maximum rows shown in an expanded tool call body (`0` shows all). |
 | `thinking` | `"hidden"` | How thinking blocks show: `"hidden"`, `"collapsed"` to one label each, or `"expanded"` in full. `tui.cycle_thinking` changes it until the option changes. |
-| `tools` | `"coalesced"` | How tool calls show: `"coalesced"` shows the calls between two replies as one row, `"collapsed"` shows one row for each call, and `"expanded"` opens every call. `tui.cycle_tools` changes it until the option changes. |
+| `tool_presentation` | `"compact"` | [Tool icons and names](ui.md#options) in individual rows. Choose `"compact"`, `"name"`, `"both"` or `"neither"`. |
+| `tools` | `"coalesced"` | How tool calls show: `"coalesced"` groups consecutive calls, `"collapsed"` shows one row for each call, and `"expanded"` opens every call. `tui.cycle_tools` changes it until the option changes. |
 | `divider` | `900` | Seconds. A prompt that comes more than this long after the latest time above it has a dim rule with its local time, and the date when the day changed. `0` shows no rules. |
 | `timestamps` | `false` | Whether each prompt, reply and tool call shows its local time at the right edge of its first row. A group of calls shows its first call's time. `tui.toggle_timestamps` changes it until the option changes. |
 | `footer` | `{}` | Rows below the editor. Empty by default. `nil` resets to the default. |

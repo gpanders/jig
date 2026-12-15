@@ -280,6 +280,7 @@ pub const ToolResult = struct {
     summary: content.Block = .{},
     parts: content.Body,
     artifacts: []const PartArtifact = &.{},
+    elapsed_ms: ?u64 = null,
 
     pub const PartArtifact = struct {
         part: u32,
@@ -293,6 +294,10 @@ pub const ToolResult = struct {
         inline for (.{ "type", "id", "parent", "time", "call_id", "is_error", "summary", "parts" }) |name| {
             try json.objectField(name);
             try json.write(@field(self, name));
+        }
+        if (self.elapsed_ms) |ms| {
+            try json.objectField("elapsed_ms");
+            try json.write(ms);
         }
         if (self.artifacts.len > 0) {
             try json.objectField("artifacts");
@@ -3930,7 +3935,7 @@ pub fn toolResult(
     parts: content.Body,
     time: i64,
 ) Error!u32 {
-    return self.toolResultWithArtifacts(call_id, is_error, summary, parts, &.{}, time);
+    return self.toolResultWithArtifacts(call_id, is_error, summary, parts, &.{}, time, null);
 }
 
 /// Records a tool result whose binary image entries may be externalized to
@@ -3943,8 +3948,10 @@ pub fn toolResultWithArtifacts(
     parts: content.Body,
     artifacts: []const ToolResult.PartArtifact,
     time: i64,
+    elapsed_ms: ?u64,
 ) Error!u32 {
     return self.appendRecord(ToolResult{
+        .elapsed_ms = elapsed_ms,
         .id = self.next_id,
         .parent = self.leaf,
         .time = time,
@@ -5458,7 +5465,7 @@ test "user and tool_result image artifacts hydrate on open and survive pruneArti
         .file = "a2.png",
         .bytes = png_bytes.len,
     }};
-    _ = try root.toolResultWithArtifacts("c1", false, .{}, &parts, &tr_arts, 3);
+    _ = try root.toolResultWithArtifacts("c1", false, .{}, &parts, &tr_arts, 3, null);
     root.close();
 
     const raw_jsonl = try tmp.dir.readFileAlloc(io, test_id ++ extension, testing.allocator, .unlimited);
@@ -5512,7 +5519,7 @@ test "branched openPath hydrates image artifacts and missing artifacts skip empt
         .file = "missing.png",
         .bytes = 12,
     }};
-    _ = try j.toolResultWithArtifacts("c1", false, .{}, &tr_parts, &tr_arts, 5);
+    _ = try j.toolResultWithArtifacts("c1", false, .{}, &tr_parts, &tr_arts, 5, null);
     j.close();
 
     var reopened: Journal = undefined;

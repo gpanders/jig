@@ -65,7 +65,7 @@
         .{ .path = "tui/text/markdown.zig", .lines = 12 },
         .{ .path = "tui/text/source.zig", .lines = 4 },
         .{ .path = "tui/text/syntax.zig", .lines = 7 },
-        .{ .path = "tui/transcript.zig", .lines = 12 },
+        .{ .path = "tui/transcript.zig", .lines = 11 },
         .{ .path = "tui/tui.zig", .lines = 145 },
         .{ .path = "tui/view/Screen.zig", .lines = 4 },
         .{ .path = "tui/view/body.zig", .lines = 4 },

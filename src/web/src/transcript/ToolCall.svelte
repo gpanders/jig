@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { app } from "../state.svelte.ts";
+  import { resolveIcon } from "../icons.ts";
+  import { toolLabel } from "./group.ts";
   import Block from "../Block.svelte";
   import Icon from "../Icon.svelte";
   import { usePane } from "../context.ts";
@@ -14,6 +17,9 @@
   let { tool }: { tool: Tool } = $props();
 
   const pane = usePane();
+  const mode = $derived(app.options.tool_presentation);
+  const icon = $derived((mode === "compact" || mode === "both") && !!resolveIcon(tool.call.icon, app.options.icons));
+  const name = $derived(toolLabel(mode, tool.call.name, icon));
   const job = $derived(jobOf(pane.connection.jobs, tool.call.id));
   const state = $derived(shownState(pane.connection.jobs, tool));
   const clock = ticker(() => tool.held !== "hidden" && state === "running" && tool.startedMs != null);
@@ -29,7 +35,7 @@
 
   const elapsed = $derived.by(() => {
     if (state === "running" && tool.startedMs != null) return formatElapsed(clock.now - tool.startedMs);
-    if (tool.call.parent && tool.elapsedMs != null) return formatElapsedTenths(tool.elapsedMs);
+    if (state !== "running" && tool.elapsedMs != null) return formatElapsedTenths(tool.elapsedMs);
     return "";
   });
 
@@ -73,10 +79,10 @@
 
 {#if tool.held !== "hidden"}
 <details class="tool" bind:open={tool.open} data-call={tool.call.id}>
-  <summary>
+  <summary class:running={state === "running"} title={tool.call.name}>
     <span class="mark {state}">{marks[state]}</span>
-    <Icon name={tool.call.icon} class="tool-icon" />
-    <span class="name">{tool.call.name}</span>
+    {#if icon}<Icon name={tool.call.icon} class="tool-icon" />{/if}
+    {#if name}<span class="name">{name}</span>{/if}
     <span class="call"><Block block={tool.call.summary} /></span>
     {#if (state === "running" || tool.streaming) && (tool.progressDisplay || tool.progress)}
       <span class="muted">{#if tool.progressDisplay}<Block block={tool.progressDisplay} />{:else}{tool.progress}{/if}</span>
@@ -89,8 +95,9 @@
     {:else if summary && !job}
       <span class="muted"><Block block={summary} /></span>
     {/if}
-    {#if elapsed}<span class="muted elapsed">{label || summary ? `· ${elapsed}` : elapsed}</span>{/if}
+    {#if elapsed}<span class="muted elapsed">{label || summary?.text ? `· ${elapsed}` : elapsed}</span>{/if}
     {#if calls > 0}<span class="muted">{calls} {calls === 1 ? "call" : "calls"}</span>{/if}
+    <Icon name={tool.open ? "chevron-down" : "chevron-right"} class="chevron" />
     <span class="actions">
       {#if spawned}
         <button
@@ -141,6 +148,7 @@
   </summary>
   {#if tool.open}
     <div class="body">
+      {#if name !== tool.call.name}<span class="muted">{tool.call.name}</span>{/if}
       <pre>{#if tool.call.body.length > 0}<Body parts={tool.call.body} />{:else}<Block block={tool.call.summary} />{/if}</pre>
       {#if tool.output}
         <pre class="output">{tool.output}</pre>
@@ -158,16 +166,12 @@
 {/if}
 
 <style>
-  .tool {
-    border: 1px solid var(--tool-border);
-    background: var(--tool-bg);
-    border-radius: 8px;
-    font-size: var(--small);
-  }
-  .tool :global(.tool) { background: transparent; }
-  :global([data-theme="warm"]) .tool :global(.tool) { border-color: var(--line); }
+  .tool { margin-left: 16px; font-size: var(--small); min-width: 0; }
+  summary.running { color: var(--fg); }
+  summary :global(.tool-icon) { width: 15px; height: 15px; flex-shrink: 0; }
   summary {
-    padding: 6px 11px;
+    color: var(--muted);
+    padding: 4px 0;
     cursor: pointer;
     display: flex;
     gap: 8px;
@@ -177,13 +181,12 @@
   summary::-webkit-details-marker { display: none; }
   .name { font-weight: 600; }
   .call {
-    font: var(--smaller) var(--mono);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     min-width: 0;
   }
-  .muted { font-size: var(--smaller); white-space: nowrap; }
+  .muted { color: var(--muted); font-size: var(--smaller); white-space: nowrap; }
   .elapsed { font-variant-numeric: tabular-nums; }
   .actions {
     margin-left: auto;
@@ -202,10 +205,9 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
-    border-top: 1px solid var(--line);
   }
-  .body > pre { padding: 6px 11px 0; }
-  .output { border-top: 1px solid var(--line); }
-  .body :global(.line) { margin: 0 -11px; padding: 0 11px; }
-  .children { margin: 0 11px; display: flex; flex-direction: column; gap: 4px; }
+  .body > :not(.children) { margin-left: 16px; }
+  .body > pre { padding: 6px 0; }
+  .output { background: var(--soft); }
+  .children { display: flex; flex-direction: column; gap: 4px; }
 </style>

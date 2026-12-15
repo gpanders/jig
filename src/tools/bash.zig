@@ -1155,9 +1155,9 @@ test "stop action kills command process group and reports it in result" {
 
     try testing.expect(result.is_error);
     try testing.expectStringStartsWith(result.text, "before\n");
-    const elapsed = try expectStatus(result.text, "[stopped by user, elapsed ");
+    _ = try expectStatus(result.text, "[stopped by user, elapsed ");
     try testing.expectEqualStrings(
-        try dir.arena().print("stopped after {d:.2}s", .{elapsed}),
+        "stopped",
         try tools.content.plain(dir.arena(), result.summary),
     );
     try testing.expectEqual(tools.content.Role.warning, result.summary[0].style.role);
@@ -1328,8 +1328,7 @@ test "bash reports a zero exit code and shows the output without its status line
     try testing.expect(!result.is_error);
     try testing.expectStringStartsWith(result.text, "hi\n[exit code 0, elapsed ");
     _ = try expectStatus(result.text, "[exit code 0, elapsed ");
-    try testing.expectStringEndsWith(try tools.content.plain(dir.arena(), result.summary), "s");
-    try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
+    try testing.expectEqual(0, result.summary.len);
     try testing.expectEqualStrings("hi\n", result.body[0].bundle.plain().?);
     try testing.expectStringStartsWith(result.details_json, "{\"output\":\"hi\\n\",\"code\":0,\"elapsed\":");
     try tools.expectStoredOnce(dir.arena(), result);
@@ -1355,9 +1354,9 @@ test "bash reports a non-zero exit code as a normal result" {
     const result = bash(&dir, "exit 3", 10);
     try testing.expect(!result.is_error);
     try testing.expectStringStartsWith(result.details_json, "{\"output\":\"\",\"code\":3,\"elapsed\":");
-    const elapsed = try expectStatus(result.text, "[exit code 3, elapsed ");
+    _ = try expectStatus(result.text, "[exit code 3, elapsed ");
     try testing.expectEqualStrings(
-        try dir.arena().print("exit 3, {d:.2}s", .{elapsed}),
+        "exit 3",
         try tools.content.plain(dir.arena(), result.summary),
     );
     try testing.expectEqual(tools.content.Role.err, result.summary[0].style.role);
@@ -1509,8 +1508,7 @@ test "bash elapsed time is measured" {
     try testing.expect(elapsed >= 0.1);
     try testing.expect(elapsed <= 5.0);
 
-    const status = try dir.arena().print("{d:.2}s", .{elapsed});
-    try testing.expectEqualStrings(status, try tools.content.plain(dir.arena(), result.summary));
+    try testing.expectEqual(0, result.summary.len);
 }
 
 const Stopped = struct {
@@ -1579,16 +1577,12 @@ test "a timeout or an interrupt stops the command, its children and a held outpu
     for (&runs, 0..) |*run, index| {
         const interrupt = index >= commands.len;
         try testing.expect(run.result.is_error);
-        const elapsed = try expectStatus(
+        _ = try expectStatus(
             run.result.text,
             if (interrupt) "[aborted by user, elapsed " else "[timed out after 1s, killed, elapsed ",
         );
-        const summary = try run.dir.arena().print(
-            "{s} {d:.2}s",
-            .{ if (interrupt) "aborted after" else "timed out after", elapsed },
-        );
         try testing.expectEqualStrings(
-            summary,
+            if (interrupt) "aborted" else "timed out",
             try tools.content.plain(run.dir.arena(), run.result.summary),
         );
         try testing.expectEqual(tools.content.Role.warning, run.result.summary[0].style.role);
@@ -1660,7 +1654,7 @@ pub fn renderCall(
     };
 }
 
-/// Formats the collapsed summary (elapsed time, non-zero exit or stop reason)
+/// Formats the collapsed summary (non-zero exit or stop reason)
 /// and expanded body (output, omission note and sandbox denials).
 pub fn renderResult(
     arena: std.mem.Allocator,
@@ -1699,35 +1693,14 @@ pub fn renderResult(
             );
         return .{ .summary = summary, .body = body };
     }
-    const seconds = data.elapsed orelse 0;
-    const summary = if (data.killed) |killed| switch (killed) {
-        .aborted => try tools.content.role(
-            arena,
-            try arena.print("aborted after {d:.2}s", .{seconds}),
-            .warning,
-        ),
-        .stopped => try tools.content.role(
-            arena,
-            try arena.print("stopped after {d:.2}s", .{seconds}),
-            .warning,
-        ),
-        .timed_out => try tools.content.role(
-            arena,
-            try arena.print("timed out after {d:.2}s", .{seconds}),
-            .warning,
-        ),
+    const summary: tools.content.Content = if (data.killed) |killed| switch (killed) {
+        .aborted => try tools.content.role(arena, "aborted", .warning),
+        .stopped => try tools.content.role(arena, "stopped", .warning),
+        .timed_out => try tools.content.role(arena, "timed out", .warning),
     } else if (data.code == 0)
-        try tools.content.role(
-            arena,
-            try arena.print("{d:.2}s", .{seconds}),
-            .muted,
-        )
+        &.{}
     else
-        try tools.content.role(
-            arena,
-            try arena.print("exit {d}, {d:.2}s", .{ data.code orelse 1, seconds }),
-            .err,
-        );
+        try tools.content.role(arena, try arena.print("exit {d}", .{data.code orelse 1}), .err);
     return .{ .summary = summary, .body = body };
 }
 

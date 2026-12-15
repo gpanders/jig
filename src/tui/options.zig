@@ -30,6 +30,7 @@ pub const Options = struct {
     cursor: Cursor = .{},
     /// The most rows that the open body of a tool call shows. 0 shows all.
     open_call_rows: u16 = 20,
+    tool_presentation: transcripts.ToolPresentation = .compact,
     /// How thinking blocks show when the UI attaches.
     thinking: transcripts.ThinkingDisplay = .hidden,
     /// How tool calls show when the UI attaches.
@@ -1173,6 +1174,7 @@ pub const Look = struct {
     background: AnimMark,
     cursor: vaxis.Cell.CursorShape,
     open_call_rows: u16,
+    tool_presentation: transcripts.ToolPresentation,
     /// The pause before a prompt that shows a rule, in milliseconds. 0
     /// shows none.
     divider_ms: i64,
@@ -1205,6 +1207,7 @@ pub const Look = struct {
             .background = animMark(marks.background, resolved.running, &resolved),
             .cursor = options.cursor.shape(),
             .open_call_rows = options.open_call_rows,
+            .tool_presentation = options.tool_presentation,
             .divider_ms = @as(i64, options.divider) * std.time.ms_per_s,
             .theme = resolved,
         };
@@ -1222,6 +1225,7 @@ pub const Look = struct {
             a.background.eql(b.background) and
             a.cursor == b.cursor and
             a.open_call_rows == b.open_call_rows and
+            a.tool_presentation == b.tool_presentation and
             a.divider_ms == b.divider_ms and
             a.theme.eql(b.theme);
     }
@@ -1239,6 +1243,7 @@ pub const Look = struct {
             .background = try self.background.clone(arena),
             .cursor = self.cursor,
             .open_call_rows = self.open_call_rows,
+            .tool_presentation = self.tool_presentation,
             .divider_ms = self.divider_ms,
             .theme = self.theme,
         };
@@ -1340,7 +1345,7 @@ test "mark parses string or span while omitted options keep defaults" {
     const options = try read(arena,
         \\{"marks":{"user":">","done":["+",{"role":"added","bold":true}],"failed":["!",{"role":"error"}],
         \\ "running":["a\nb",{"spinner":0.2}],"background":["c\nd",{"spinner":0.25}]},
-        \\ "cursor":{"style":"block","blink":false},"unknown":1,"open_call_rows":8}
+        \\ "cursor":{"style":"block","blink":false},"unknown":1,"open_call_rows":8,"tool_presentation":"both"}
     , &problem);
     try testing.expectEqual(@as(u16, 8), options.open_call_rows);
     try testing.expectEqualStrings(">", options.marks.user.span.text);
@@ -1374,6 +1379,7 @@ test "mark parses string or span while omitted options keep defaults" {
     try testing.expectEqual(ui_spinner.Animation{ .frames = 250 }, look.background.animation);
     try testing.expectEqual(vaxis.Cell.CursorShape.block, look.cursor);
     try testing.expectEqual(@as(u16, 8), look.open_call_rows);
+    try testing.expectEqual(transcripts.ToolPresentation.both, look.tool_presentation);
 }
 
 test "the footer and the borders of the editor read as rows of segments" {

@@ -8,6 +8,7 @@ export const token = new URLSearchParams(location.search).get("token") ?? "";
 export const defaults = {
   thinking: "hidden",
   tools: "coalesced",
+  tool_presentation: "compact",
   divider: 900,
   timestamps: false,
   cost: true,
@@ -17,11 +18,13 @@ export const defaults = {
 
 export const choices = {
   thinking: ["hidden", "collapsed", "expanded"],
+  tool_presentation: ["compact", "name", "both", "neither"],
   tools: ["coalesced", "collapsed", "expanded"],
 } as const;
 
 export interface Options {
   thinking: (typeof choices.thinking)[number];
+  tool_presentation: (typeof choices.tool_presentation)[number];
   tools: (typeof choices.tools)[number];
   /** Seconds between two prompts that put a divider between them. */
   divider: number;
@@ -43,6 +46,7 @@ export const lookChoices = {
 export const labels: Record<string, string> = {
   neutral: "Neutral", warm: "Warm", sans: "Sans", serif: "Serif",
   system: "System", light: "Light", dark: "Dark",
+  compact: "Compact", name: "Name", both: "Both", neither: "Neither",
   hidden: "Hidden", collapsed: "Collapsed", expanded: "Expanded", coalesced: "Grouped",
   false: "Hidden", true: "Shown",
 };

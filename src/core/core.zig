@@ -6866,6 +6866,7 @@ test "lua tool nested calls emit parent tool_call events, replay from journal, a
         try harness.run("go");
         harness.log.collect();
 
+        var parent_ms: ?u64 = null;
         var saw_nested_call = false;
         var saw_nested_start = false;
         var saw_nested_result = false;
@@ -6883,10 +6884,11 @@ test "lua tool nested calls emit parent tool_call events, replay from journal, a
                 try testing.expect(!result.is_error);
                 try testing.expect(result.elapsed_ms != null);
             } else if (std.mem.eql(u8, result.call_id, "call-cm")) {
-                try testing.expectEqual(@as(?u64, null), result.elapsed_ms);
+                parent_ms = result.elapsed_ms;
             },
             else => {},
         };
+        try testing.expect(parent_ms != null);
         try testing.expect(saw_nested_call);
         try testing.expect(saw_nested_start);
         try testing.expect(saw_nested_result);
@@ -6901,6 +6903,7 @@ test "lua tool nested calls emit parent tool_call events, replay from journal, a
         try harness.subscribeFrom(second.deliveries());
         try second.waitFor(.replay_ended, 1);
 
+        var replayed_ms: ?u64 = null;
         var replayed_call = false;
         var replayed_result = false;
         for (second.events.items) |event| switch (event) {
@@ -6913,9 +6916,12 @@ test "lua tool nested calls emit parent tool_call events, replay from journal, a
                 replayed_result = true;
                 try testing.expect(!result.is_error);
                 try testing.expect(result.elapsed_ms != null);
+            } else if (std.mem.eql(u8, result.call_id, "call-cm")) {
+                replayed_ms = result.elapsed_ms;
             },
             else => {},
         };
+        try testing.expectEqual(parent_ms, replayed_ms);
         try testing.expect(replayed_call);
         try testing.expect(replayed_result);
     }
@@ -7573,7 +7579,7 @@ test "a child agent's calls reach only its subscribers and name no parent call" 
         try testing.expectEqual(1, calls);
         try testing.expectEqual(1, starts);
         for (harness.log.events.items) |event| switch (event) {
-            .tool_call => |call| try testing.expectEqualStrings("agent/spawn", call.name),
+            .tool_call => |call| try testing.expectEqualStrings("agent.spawn", call.name),
             .tool_output => return error.TestUnexpectedResult,
             else => {},
         };
@@ -11735,7 +11741,7 @@ test "registered tool runs and sends its result to UI and model" {
     }, harness.request(1).messages);
 }
 
-test "a namespaced tool reaches UIs with a slash and the model with its own name" {
+test "a namespaced tool reaches UIs with a dot and the model with its own name" {
     var seeds: helpers.Sim.Seeds = .selected;
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -11804,7 +11810,7 @@ test "a namespaced tool reaches UIs with a slash and the model with its own name
             }
             switch (message) {
                 .tool_call => |call| {
-                    try testing.expectEqualStrings("ns/echo", call.name);
+                    try testing.expectEqualStrings("ns.echo", call.name);
                     shown_calls += 1;
                 },
                 .tool_started => |started| {
@@ -11813,11 +11819,11 @@ test "a namespaced tool reaches UIs with a slash and the model with its own name
                     try testing.expectEqual(2, started.actions.len);
                 },
                 .job_started => |job| {
-                    try testing.expectEqualStrings("ns/echo", job.tool);
+                    try testing.expectEqualStrings("ns.echo", job.tool);
                     shown_jobs += 1;
                 },
                 .event => |event| {
-                    try testing.expectEqualStrings("ns/echo", event.source);
+                    try testing.expectEqualStrings("ns.echo", event.source);
                     shown_events += 1;
                 },
                 else => {},
@@ -11837,7 +11843,7 @@ test "a namespaced tool reaches UIs with a slash and the model with its own name
         harness.core.stop();
         const text = try tmp.dir.readFileAlloc(io, session_id ++ ".jsonl", testing.allocator, .limited(1 << 20));
         defer testing.allocator.free(text);
-        try testing.expect(std.mem.find(u8, text, "ns/echo") == null);
+        try testing.expect(std.mem.find(u8, text, "ns.echo") == null);
         try testing.expectEqual(2, std.mem.count(u8, text, "\"name\":\"ns__echo\""));
     }
 }
@@ -16073,7 +16079,7 @@ test "background lua nests its tool calls under the lua call and not its child a
                         saw_lua = true;
                     } else if (std.mem.eql(u8, call.id, "l1/1")) {
                         try testing.expectEqualStrings("l1", call.parent.?);
-                        try testing.expectEqualStrings("agent/spawn", call.name);
+                        try testing.expectEqualStrings("agent.spawn", call.name);
                         saw_nested_agent = true;
                     } else if (std.mem.endsWith(u8, call.id, "/r1")) return error.TestUnexpectedResult;
                 },
@@ -16182,7 +16188,7 @@ test "a root replay during background lua shows the nested agent call and not th
                         saw_lua = true;
                     } else if (std.mem.eql(u8, call.id, "l1/1")) {
                         try testing.expectEqualStrings("l1", call.parent.?);
-                        try testing.expectEqualStrings("agent/spawn", call.name);
+                        try testing.expectEqualStrings("agent.spawn", call.name);
                         saw_nested_agent = true;
                     } else if (std.mem.endsWith(u8, call.id, "/r1")) {
                         return error.TestUnexpectedResult;
@@ -16568,7 +16574,7 @@ test "parallel child agent calls run concurrently and each reply names its agent
         var texts: [2][]const u8 = undefined;
         var found: usize = 0;
         for (harness.log.events.items) |event| if (event == .event) {
-            try testing.expectEqualStrings("agent/spawn", event.event.source);
+            try testing.expectEqualStrings("agent.spawn", event.event.source);
             const header_end = std.mem.find(u8, event.event.text, "\n\n").? + 2;
             texts[found] = event.event.text[header_end..];
             found += 1;
@@ -19115,7 +19121,7 @@ test "background jobs use the tool call summary for generic tools and bash, and 
         if (std.mem.eql(u8, ev.event.source, "build")) {
             try testing.expectEqualStrings("-old\n+new\n", ev.event.body[0].bundle.diff().?);
             saw_build_event_diff = true;
-        } else if (std.mem.eql(u8, ev.event.source, "agent/spawn")) {
+        } else if (std.mem.eql(u8, ev.event.source, "agent.spawn")) {
             try testing.expectEqualStrings("sub reply", ev.event.body[0].bundle.markdown().?);
             saw_agent_event_md = true;
         }
@@ -20433,9 +20439,11 @@ test "an interrupt during a tool call keeps its own result and skips the calls a
     const first = harness.log.events.items[9].tool_result;
     try testing.expect(first.is_error);
     try testing.expectStringStartsWith(first.body[0].bundle.plain().?, "partial\n");
-    try testing.expectStringStartsWith(first.summary.text, "aborted after ");
+    try testing.expectEqualStrings("aborted", first.summary.text);
+    try testing.expect(first.elapsed_ms != null);
     const second = harness.log.events.items[10].tool_result;
     try testing.expect(second.is_error);
+    try testing.expectEqual(null, second.elapsed_ms);
     try testing.expectEqualStrings("not run: aborted by user", second.body[0].bundle.plain().?);
 
     try harness.run("next");

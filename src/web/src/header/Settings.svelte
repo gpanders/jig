@@ -33,6 +33,7 @@
   <Segmented label="Reply font" values={lookChoices.font} bind:value={app.look.font} />
   <Segmented label="Appearance" values={lookChoices.scheme} bind:value={app.look.scheme} />
   <hr />
+  <Segmented label="Tool presentation" values={choices.tool_presentation} bind:value={app.options.tool_presentation} />
   <Segmented label="Tool calls" values={choices.tools} bind:value={app.options.tools} />
   <Segmented label="Thinking" values={choices.thinking} bind:value={app.options.thinking} />
   <Segmented label="Timestamps" values={[false, true]} bind:value={app.options.timestamps} />
