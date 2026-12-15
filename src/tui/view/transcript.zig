@@ -800,19 +800,29 @@ const Item = struct {
         const arena = ctx.arena;
         var count: usize = 0;
         var failed: usize = 0;
+        var background: usize = 0;
         for (self.transcript.items.items[self.index .. group.last + 1]) |entry| {
             if (entry != .tool or entry.tool.parent != null) continue;
             count += 1;
-            if (entry.tool.visualState() == .failed) failed += 1;
+            switch (entry.tool.visualState()) {
+                .failed => failed += 1,
+                .background => background += 1,
+                else => {},
+            }
         }
         var segments: std.ArrayList(vaxis.Segment) = .empty;
         var icon_spans: std.ArrayList(IconSpan) = .empty;
         const label = try arena.print("{d} tool calls", .{count});
         try segments.append(arena, .{ .text = label, .style = self.theme.tool_group });
         var col = ctx.stringWidth(label);
+        if (background != 0) {
+            const suffix = try arena.print(" · {d} running in background", .{background});
+            try segments.append(arena, .{ .text = suffix, .style = self.theme.tool_group_running });
+            col += ctx.stringWidth(suffix);
+        }
         if (failed != 0) {
             const suffix = try arena.print(" · {d} failed", .{failed});
-            try segments.append(arena, .{ .text = suffix, .style = self.theme.role(.err) });
+            try segments.append(arena, .{ .text = suffix, .style = self.theme.tool_group_failed });
             col += ctx.stringWidth(suffix);
         }
         const chevron_icon: ?tui_icons.Placement = if (self.icons) |cache|
@@ -2021,6 +2031,14 @@ test "active and settled groups coalesce failed calls past the tail and count fa
 
     done.items.items[1].tool.job_running = true;
     try testing.expectEqualSlices(u16, &.{ 1, 0 }, try heightsOf(arena, &done));
+    const bg_builder: Builder = .{
+        .transcript = &done,
+        .arena = arena,
+        .places = try done.places(arena),
+    };
+    const bg_source = bg_builder.source();
+    const bg_group = try bg_source.builder.buildFn(bg_source.builder.userdata, 0, 0).?.draw(context(arena, 60));
+    try testing.expectEqualStrings("  2 tool calls · 1 running in background \u{25b8}", try rowOf(arena, bg_group, 0));
     done.setTools(.collapsed);
     try testing.expectEqualSlices(u16, &.{ 1, 1 }, try heightsOf(arena, &done));
     const ok_row = try surfaceOf(arena, &done, 0);

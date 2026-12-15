@@ -35,6 +35,7 @@
           <ToolCall tool={segment.tool} />
         {:else}
           {@const failed = segment.calls.filter(tool => shownState(pane.connection.jobs, tool) === "failed").length}
+          {@const running = segment.calls.filter(tool => shownState(pane.connection.jobs, tool) === "running").length}
           {@const open = segment.calls.some(tool => tool.groupOpen)}
           <details
             class="group"
@@ -44,7 +45,7 @@
             }}
           >
             <summary>
-              <span>{segment.calls.length} tool calls{#if failed} · <span class="failed">{failed} failed</span>{/if}</span>
+              <span>{segment.calls.length} tool calls{#if running} · <span class="running">{running} running in background</span>{/if}{#if failed} · <span class="failed">{failed} failed</span>{/if}</span>
               <Icon name={open ? "chevron-down" : "chevron-right"} class="chevron" />
               <Stamp time={segment.calls[0].time} />
             </summary>
@@ -76,6 +77,7 @@
     list-style: none;
   }
   summary::-webkit-details-marker { display: none; }
+  .running { color: var(--accent); }
   .failed { color: var(--error); }
   .calls { margin-left: 16px; }
   .calls, .flat { display: flex; flex-direction: column; gap: 4px; }

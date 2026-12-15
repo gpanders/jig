@@ -85,6 +85,8 @@ pub const Theme = struct {
     tool_failed_name: vaxis.Style,
     tool_failed_icon: vaxis.Style,
     tool_group: vaxis.Style,
+    tool_group_running: vaxis.Style,
+    tool_group_failed: vaxis.Style,
     /// The mark of an event from outside the conversation.
     event: vaxis.Style,
     notice_error: vaxis.Style,
@@ -214,6 +216,8 @@ pub const default: Theme = .{
     .tool_failed_name = .{ .bold = true },
     .tool_failed_icon = .{ .bold = true },
     .tool_group = .{ .dim = true },
+    .tool_group_running = .{ .fg = color(4) },
+    .tool_group_failed = .{ .fg = color(1) },
     .event = .{ .fg = color(5) },
     .notice_error = .{ .fg = color(1) },
     .notice_warning = .{ .fg = color(3) },

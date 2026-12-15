@@ -361,6 +361,8 @@ pub const ThemeUi = struct {
     tool_failed_name: ?Style = null,
     tool_failed_icon: ?Style = null,
     tool_group: ?Style = null,
+    tool_group_running: ?Style = null,
+    tool_group_failed: ?Style = null,
     event: ?Style = null,
     notice_error: ?Style = null,
     notice_warning: ?Style = null,
@@ -410,6 +412,8 @@ pub const Theme = struct {
         const custom_accent = self.roles.accent != null;
         const md = self.markdown;
         const ui = self.ui;
+        const running = optStyle(ui.running, accent);
+        const failed = optStyle(ui.failed, roles.get(.err));
         const tool_running = optStyle(ui.tool_running, base.tool_running);
         const tool_running_name = optStyle(
             ui.tool_running_name,
@@ -443,9 +447,9 @@ pub const Theme = struct {
             .caption = optStyle(ui.caption, themes.merge(muted, .{ .italic = true })),
             .queued = optStyle(ui.queued, accent),
             .decoration = optStyle(ui.decoration, muted),
-            .running = optStyle(ui.running, accent),
+            .running = running,
             .done = optStyle(ui.done, if (self.roles.added != null) roles.get(.added) else base.done),
-            .failed = optStyle(ui.failed, roles.get(.err)),
+            .failed = failed,
             .tool_running = tool_running,
             .tool_running_name = tool_running_name,
             .tool_running_icon = optStyle(ui.tool_running_icon, tool_running_name),
@@ -456,6 +460,8 @@ pub const Theme = struct {
             .tool_failed_name = tool_failed_name,
             .tool_failed_icon = optStyle(ui.tool_failed_icon, tool_failed_name),
             .tool_group = optStyle(ui.tool_group, tool_done),
+            .tool_group_running = optStyle(ui.tool_group_running, running),
+            .tool_group_failed = optStyle(ui.tool_group_failed, failed),
             .event = optStyle(ui.event, if (custom_accent) accent else base.event),
             .notice_error = optStyle(ui.notice_error, roles.get(.err)),
             .notice_warning = optStyle(ui.notice_warning, roles.get(.warning)),

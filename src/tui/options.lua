@@ -103,6 +103,8 @@
 ---@field tool_failed_name jig.ui.TuiStyle?
 ---@field tool_failed_icon jig.ui.TuiStyle?
 ---@field tool_group jig.ui.TuiStyle?
+---@field tool_group_running jig.ui.TuiStyle?
+---@field tool_group_failed jig.ui.TuiStyle?
 ---@field event jig.ui.TuiStyle?
 ---@field notice_error jig.ui.TuiStyle?
 ---@field notice_warning jig.ui.TuiStyle?
