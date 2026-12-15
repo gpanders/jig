@@ -956,7 +956,10 @@ const Animation = struct {
             self.armed = false;
             return;
         };
-        try ctx.tick(ms, self.widget());
+        const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+        const step: i64 = @max(ms, 1);
+        const wait: u32 = @intCast(step - @mod(now_ms, step));
+        try ctx.tick(@max(wait, 1), self.widget());
         ctx.redraw = true;
     }
 

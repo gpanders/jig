@@ -2936,16 +2936,24 @@ pub const Tui = struct {
             if (tool.held == .running) break true;
         } else false;
         if (held) {
-            const ms = view.look.running.redrawInterval(&self.palette) orelse std.time.ms_per_s;
+            const ms = self.runningSpinnerMs(view.look.running.redrawInterval(&self.palette));
             return @min(ms, fastest orelse ms);
         }
         if (!pane.feed.transcript.running) return fastest;
         for (running) |tool| {
             if (tool.state != .running or tool.held == .hidden) continue;
-            const ms = view.look.running.redrawInterval(&self.palette) orelse std.time.ms_per_s;
+            const ms = self.runningSpinnerMs(view.look.running.redrawInterval(&self.palette));
             return @min(ms, fastest orelse ms);
         }
         return fastest;
+    }
+
+    fn runningSpinnerMs(self: *const Tui, raw: ?u16) u16 {
+        const ms = raw orelse std.time.ms_per_s;
+        if (self.icons.enabled and !self.icons.native_animation) {
+            return ui_icons.spinnerStepMs(ms);
+        }
+        return ms;
     }
 
     fn fastestIn(self: *const Tui, row: chrome.Row, faster: ?u16) ?u16 {
@@ -2953,7 +2961,10 @@ pub const Tui = struct {
         for (row) |segment| for (segment) |span| {
             const ms = switch (span.animation) {
                 .none => continue,
-                .frames => |s| s,
+                .frames => |s| if (self.icons.enabled and !self.icons.native_animation)
+                    ui_icons.spinnerStepMs(s)
+                else
+                    s,
                 .pulse => |p| blk: {
                     const fg = if (span.resolved) |style| style.fg else vaxis.Color.default;
                     break :blk ui_spinner.pulseInterval(p, &self.palette, fg);

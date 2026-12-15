@@ -266,8 +266,9 @@ pub const Icons = struct {
         cell_size: vxfw.Size,
     ) Allocator.Error!?Placement {
         if (!self.enabled) return null;
+        const effective_ms = spinnerStepMs(interval_ms);
         if (!self.native_animation) {
-            return self.resolveCols(spinnerFrameName(interval_ms, now_ms), icon_cols, color, palette, cell_size);
+            return self.resolveCols(spinnerFrameName(effective_ms, now_ms), icon_cols, color, palette, cell_size);
         }
         const cell = effectiveCell(cell_size);
         if (self.entries.items.len > 0 and
@@ -282,7 +283,7 @@ pub const Icons = struct {
         const rgb = colorToRgb(color, palette);
         const anim_key = "spinner-anim";
         for (self.entries.items) |entry| {
-            if (entry.gap_ms == @max(interval_ms, 1) and entry.key.matches(anim_key, rgb, px_w, px_h, false)) {
+            if (entry.gap_ms == effective_ms and entry.key.matches(anim_key, rgb, px_w, px_h, false)) {
                 return .{ .id = entry.id, .cols = icon_cols, .rows = 1 };
             }
         }
@@ -312,7 +313,7 @@ pub const Icons = struct {
             .key = .{ .name = name_copy, .rgb = rgb, .width = px_w, .height = px_h, .bleed = false },
             .rgba_b64 = first_b64,
             .extra_frames = extras,
-            .gap_ms = @max(interval_ms, 1),
+            .gap_ms = effective_ms,
         });
         self.pending_uploads += 1;
         return .{ .id = id, .cols = icon_cols, .rows = 1 };
@@ -530,21 +531,47 @@ fn borderIconIndex(grapheme: []const u8) ?usize {
 }
 
 /// Number of frames in the built-in vector spinner cycle.
-pub const spinner_frame_count: usize = 12;
+pub const spinner_frame_count: usize = 24;
 
-const spinner_frame_names = [spinner_frame_count][]const u8{
-    "spinner-0",
-    "spinner-1",
-    "spinner-2",
-    "spinner-3",
-    "spinner-4",
-    "spinner-5",
-    "spinner-6",
-    "spinner-7",
-    "spinner-8",
-    "spinner-9",
-    "spinner-10",
-    "spinner-11",
+/// Per-frame interval in milliseconds for the default 24-frame vector spinner (~29 fps).
+pub const spinner_interval_ms: u16 = 35;
+
+/// Returns the effective per-frame interval for a vector spinner configured with `interval_ms`.
+pub fn spinnerStepMs(interval_ms: u16) u16 {
+    if (interval_ms == ui_spinner.default.interval_ms) return spinner_interval_ms;
+    return @max(interval_ms, 1);
+}
+
+const spinner_frame_names: [spinner_frame_count][]const u8 = blk: {
+    var names: [spinner_frame_count][]const u8 = undefined;
+    for (0..spinner_frame_count) |i| {
+        names[i] = std.fmt.comptimePrint("spinner-{d}", .{i});
+    }
+    break :blk names;
+};
+
+const spinner_frame_svgs: [spinner_frame_count][]const u8 = blk: {
+    @setEvalBranchQuota(20_000);
+    var svgs: [spinner_frame_count][]const u8 = undefined;
+    const cx: f64 = 12.0;
+    const cy: f64 = 12.0;
+    const r: f64 = 8.5;
+    const span: f64 = std.math.tau * 2.0 / 3.0;
+    for (0..spinner_frame_count) |i| {
+        const start = std.math.tau * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(spinner_frame_count));
+        const end = start + span;
+        const sx = cx + r * @cos(start);
+        const sy = cy + r * @sin(start);
+        const ex = cx + r * @cos(end);
+        const ey = cy + r * @sin(end);
+        svgs[i] = std.fmt.comptimePrint(
+            "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" " ++
+                "stroke-width=\"2.6\" stroke-linecap=\"round\">" ++
+                "<path d=\"M{d:.3} {d:.3}A8.5 8.5 0 1 1 {d:.3} {d:.3}\"/></svg>",
+            .{ sx, sy, ex, ey },
+        );
+    }
+    break :blk svgs;
 };
 
 /// Returns the built-in vector spinner icon name for `now_ms` at `interval_ms`.
@@ -584,6 +611,11 @@ pub fn ringName(percent: f64) []const u8 {
 
 /// Returns the built-in monochrome SVG source for `name`, or `null` when unknown.
 pub fn builtinSource(name: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, name, "spinner-")) {
+        const idx = std.fmt.parseInt(usize, name["spinner-".len..], 10) catch return null;
+        if (idx < spinner_frame_count) return spinner_frame_svgs[idx];
+        return null;
+    }
     return builtins.get(name);
 }
 
@@ -604,25 +636,19 @@ fn ringSvg(comptime arc: []const u8) []const u8 {
         "<path d=\"" ++ arc ++ "\" stroke-width=\"3.4\"/></svg>";
 }
 
-fn spinnerSvg(comptime d: []const u8) []const u8 {
-    return "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" " ++
-        "stroke-width=\"2.8\" stroke-linecap=\"round\">" ++
-        "<path d=\"" ++ d ++ "\"/></svg>";
-}
-
 const builtins = std.StaticStringMap([]const u8).initComptime(.{
-    .{ "spinner-0", spinnerSvg("M20.5 12A8.5 8.5 0 1 1 7.75 4.64") },
-    .{ "spinner-1", spinnerSvg("M19.36 16.25A8.5 8.5 0 1 1 12 3.5") },
-    .{ "spinner-2", spinnerSvg("M16.25 19.36A8.5 8.5 0 1 1 16.25 4.64") },
-    .{ "spinner-3", spinnerSvg("M12 20.5A8.5 8.5 0 1 1 19.36 7.75") },
-    .{ "spinner-4", spinnerSvg("M7.75 19.36A8.5 8.5 0 1 1 20.5 12") },
-    .{ "spinner-5", spinnerSvg("M4.64 16.25A8.5 8.5 0 1 1 19.36 16.25") },
-    .{ "spinner-6", spinnerSvg("M3.5 12A8.5 8.5 0 1 1 16.25 19.36") },
-    .{ "spinner-7", spinnerSvg("M4.64 7.75A8.5 8.5 0 1 1 12 20.5") },
-    .{ "spinner-8", spinnerSvg("M7.75 4.64A8.5 8.5 0 1 1 7.75 19.36") },
-    .{ "spinner-9", spinnerSvg("M12 3.5A8.5 8.5 0 1 1 4.64 16.25") },
-    .{ "spinner-10", spinnerSvg("M16.25 4.64A8.5 8.5 0 1 1 3.5 12") },
-    .{ "spinner-11", spinnerSvg("M19.36 7.75A8.5 8.5 0 1 1 4.64 7.75") },
+    .{
+        "rule-wave-up",
+        "<svg viewBox=\"0 0 12 24\" fill=\"none\" stroke=\"currentColor\" " ++
+            "stroke-width=\"1.2\" stroke-linecap=\"butt\">" ++
+            "<path d=\"M0 12C3 10.2 9 10.2 12 12\"/></svg>",
+    },
+    .{
+        "rule-wave-down",
+        "<svg viewBox=\"0 0 12 24\" fill=\"none\" stroke=\"currentColor\" " ++
+            "stroke-width=\"1.2\" stroke-linecap=\"butt\">" ++
+            "<path d=\"M0 12C3 13.8 9 13.8 12 12\"/></svg>",
+    },
     .{
         "copy",
         svg24(

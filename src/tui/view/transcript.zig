@@ -464,16 +464,22 @@ fn drawRule(
     const style = active_theme.role(.muted);
     const label_chars = std.unicode.utf8CountCodepoints(label) catch label.len;
     const start_col: u16 = @intCast((width -| label_chars) / 2);
-    const line_icon: ?tui_icons.Placement = if (icons) |cache|
-        try cache.resolveBleed("rule-line", 1, tui_icons.styleForeground(style, palette), palette, ctx.cell_size)
+    const fg = tui_icons.styleForeground(style, palette);
+    const wave_up: ?tui_icons.Placement = if (icons) |cache|
+        try cache.resolveBleed("rule-wave-up", 1, fg, palette, ctx.cell_size)
     else
         null;
-    if (line_icon) |icon| {
+    const wave_down: ?tui_icons.Placement = if (icons) |cache|
+        try cache.resolveBleed("rule-wave-down", 1, fg, palette, ctx.cell_size)
+    else
+        null;
+    const wave: ?[2]u32 = if (wave_up) |up| if (wave_down) |down| .{ up.id, down.id } else null else null;
+    if (wave) |ids| {
         @memset(rule.buffer, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
-        if (start_col > 0 and width > 0) {
-            rule.buffer[0].image = .{
-                .img_id = icon.id,
-                .options = .{ .size = .{ .rows = 1, .cols = start_col } },
+        for (0..start_col) |c| {
+            rule.buffer[c].image = .{
+                .img_id = ids[c % 2],
+                .options = .{ .size = .{ .rows = 1, .cols = 1 } },
             };
         }
     } else {
@@ -490,11 +496,11 @@ fn drawRule(
         offset = end;
         col += 1;
     }
-    if (line_icon) |icon| {
-        if (col < width) {
-            rule.buffer[col].image = .{
-                .img_id = icon.id,
-                .options = .{ .size = .{ .rows = 1, .cols = width - col } },
+    if (wave) |ids| {
+        for (col..width) |c| {
+            rule.buffer[c].image = .{
+                .img_id = ids[c % 2],
+                .options = .{ .size = .{ .rows = 1, .cols = 1 } },
             };
         }
     }
