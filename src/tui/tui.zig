@@ -1546,7 +1546,7 @@ pub const Tui = struct {
                                 self.ended_notice = null;
                                 defer self.gpa.free(text);
                                 try self.note(feed, .err, text);
-                                try self.note(feed, .info, "the conversation above is what the session file recorded");
+                                try self.note(feed, .info, "The conversation above is what the session file recorded");
                             }
                             self.toBottom(feed);
                         }
@@ -1764,15 +1764,15 @@ pub const Tui = struct {
                         self.clearPending();
                         return error.IncompatibleCore;
                     },
-                    .refused => try self.notify("too many queued prompts; try again later"),
-                    .no_model => try self.notify("no model can be used yet"),
+                    .refused => try self.notify("Too many queued prompts; try again later"),
+                    .no_model => try self.notify("No model can be used yet"),
                     .busy => try self.notify(busy),
                     // The core sent a notice with the reason.
                     .restart_failed,
                     .action_failed,
                     => {},
-                    .unreadable => try self.notify("the core sent an answer that this UI cannot read"),
-                    .invalid => try self.notify("the core cannot read a request from this UI"),
+                    .unreadable => try self.notify("The core sent an answer that this UI cannot read"),
+                    .invalid => try self.notify("The core cannot read a request from this UI"),
                     // The action, the dialog, the run or the agent ended before the request reached the core.
                     .unknown_action,
                     .unknown_agent,
@@ -2271,7 +2271,7 @@ pub const Tui = struct {
             self.height,
         ) orelse {
             try open_pane_tw.check(.notify_refused);
-            return self.notify("the screen has no room for another pane there");
+            return self.notify("The screen has no room for another pane there");
         };
         self.clearDividerState();
         self.screen.last = null;
@@ -2489,7 +2489,7 @@ pub const Tui = struct {
         };
     }
 
-    const busy = "the agent is busy; try again";
+    const busy = "The agent is busy; try again";
 
     const SubmitMode = enum { normal, interrupt };
 
@@ -2515,7 +2515,7 @@ pub const Tui = struct {
                 owned.deinit(self.gpa, attached);
                 self.gpa.free(agent);
                 self.gpa.free(prompt);
-                try self.notify("too many images on one prompt (max 8)");
+                try self.notify("Too many images on one prompt (max 8)");
                 return;
             }
             const kept_images: []const content.Image = try self.pane.editor.images(self.gpa);
@@ -3129,7 +3129,7 @@ pub const Tui = struct {
         ) catch |err| switch (err) {
             error.OutOfMemory => return err,
             error.Invalid => blk: {
-                try self.notify(try next_arena.allocator().print("the TUI's options: {s}", .{problem}));
+                try self.notify(try next_arena.allocator().print("The TUI's options: {s}", .{problem}));
                 break :blk tui_options.Options{};
             },
         };
@@ -3393,10 +3393,10 @@ pub const Tui = struct {
         }) catch return self.note(self.pane.feed, .err, "enter_mode takes { name, once? }");
         const mode_name = parsed.name orelse return self.note(self.pane.feed, .err, "enter_mode takes { name, once? }");
         const found = Keymap.findMode(self.options.modes, mode_name) orelse {
-            return self.note(self.pane.feed, .err, try arena.print("the TUI has no mode {s}", .{mode_name}));
+            return self.note(self.pane.feed, .err, try arena.print("The TUI has no mode {s}", .{mode_name}));
         };
         if (self.keymap.mode_depth >= Keymap.max_mode_depth) {
-            return self.note(self.pane.feed, .err, "too many active modes");
+            return self.note(self.pane.feed, .err, "Too many active modes");
         }
         if (std.mem.eql(u8, found.name, "jobs")) {
             if (self.pane.feed.surface != null) return;
@@ -4026,10 +4026,10 @@ pub const Tui = struct {
             if (notify_errors) &problems else null,
         );
         for (problems.items) |problem| switch (problem) {
-            .invalid_mode => |name| try self.notifyFmt("the TUI cannot use the mode {s}", .{name}),
-            .invalid_key => |key_text| try self.notifyFmt("the TUI cannot read the key {s}", .{key_text}),
-            .unknown_mode => |name| try self.notifyFmt("the TUI has no mode {s}", .{name}),
-            .unknown_action => |name| try self.notifyFmt("the TUI has no action {s}", .{name}),
+            .invalid_mode => |name| try self.notifyFmt("The TUI cannot use the mode {s}", .{name}),
+            .invalid_key => |key_text| try self.notifyFmt("The TUI cannot read the key {s}", .{key_text}),
+            .unknown_mode => |name| try self.notifyFmt("The TUI has no mode {s}", .{name}),
+            .unknown_action => |name| try self.notifyFmt("The TUI has no action {s}", .{name}),
         };
     }
 
@@ -4358,7 +4358,7 @@ pub const Tui = struct {
                         return .handled;
                     }
                     if (choice.olderCore()) {
-                        try self.notify("cannot open session: it is held by an older jig");
+                        try self.notify("Cannot open session: it is held by an older jig");
                         return .handled;
                     }
                     const id = try self.gpa.dupe(u8, choice.id);
@@ -5480,7 +5480,7 @@ pub const Tui = struct {
 
     fn copyText(self: *Tui, text: []const u8, name: []const u8) !void {
         if (self.opened) try self.vx.copyToSystemClipboard(self.tty.writer(), text, self.gpa);
-        try self.notifyInfoFmt("copied {s}", .{name});
+        try self.notifyInfoFmt("Copied {s}", .{name});
     }
 
     fn formatBytes(buf: *[32]u8, bytes: u64) []const u8 {
@@ -5514,10 +5514,10 @@ pub const Tui = struct {
     }
 
     fn openSessions(self: *Tui, all: bool) !void {
-        const provider = self.sessions orelse return self.notify("sessions are not available");
+        const provider = self.sessions orelse return self.notify("Sessions are not available");
         const current_cwd = if (self.session) |session| session.cwd else "";
         const list = provider.list(provider.ctx, self.gpa, all, current_cwd) catch |err| {
-            return self.notifyFmt("cannot list sessions: {t}", .{err});
+            return self.notifyFmt("Cannot list sessions: {t}", .{err});
         };
         self.openSessionPicker(list, all) catch |err| {
             session_list.freeEntries(self.gpa, list);
@@ -5681,12 +5681,12 @@ pub const Tui = struct {
         if (view.thinking) |name| {
             if (std.meta.stringToEnum(transcripts.ThinkingDisplay, name)) |thinking| {
                 self.pane.feed.transcript.setThinking(thinking);
-            } else try self.note(self.pane.feed, .err, try arena.print("unknown thinking display \"{s}\"", .{name}));
+            } else try self.note(self.pane.feed, .err, try arena.print("Unknown thinking display \"{s}\"", .{name}));
         }
         if (view.tools) |name| {
             if (std.meta.stringToEnum(transcripts.ToolsDisplay, name)) |tools| {
                 self.pane.feed.transcript.setTools(tools);
-            } else try self.note(self.pane.feed, .err, try arena.print("unknown tools display \"{s}\"", .{name}));
+            } else try self.note(self.pane.feed, .err, try arena.print("Unknown tools display \"{s}\"", .{name}));
         }
     }
 
@@ -8052,7 +8052,7 @@ test "a split that leaves a pane too small is refused with a notice" {
     try testing.expectEqual(1, tui.workspace.panes.items.len);
     try testing.expectEqual(root, tui.pane);
     const items = root.feed.transcript.items.items;
-    try testing.expectEqualStrings("the screen has no room for another pane there", items[items.len - 1].notice.text());
+    try testing.expectEqualStrings("The screen has no room for another pane there", items[items.len - 1].notice.text());
 }
 
 test "opening a pane leaves every pane open or freed once after an error" {
@@ -9491,7 +9491,7 @@ test "set_view sets the thinking and tools display, also while a dialog is open"
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.f3 } }));
     try testing.expectEqual(.collapsed, tui.pane.feed.transcript.tools);
     const items = tui.pane.feed.transcript.items.items;
-    try testing.expectEqualStrings("unknown tools display \"open\"", items[items.len - 1].notice.text());
+    try testing.expectEqualStrings("Unknown tools display \"open\"", items[items.len - 1].notice.text());
 }
 
 test "a prompt submitted during a run waits below the transcript and then runs" {
@@ -9580,7 +9580,7 @@ test "a prompt that the core has no room or no model for goes back to the editor
     try harness.key(vaxis.Key.enter);
     try testing.expectEqualStrings("go", tui.pane.editor.slice());
     try testing.expectEqualStrings(
-        "the agent is busy; try again",
+        "The agent is busy; try again",
         tui.pane.feed.transcript.items.items[0].notice.text(),
     );
 
@@ -9591,7 +9591,7 @@ test "a prompt that the core has no room or no model for goes back to the editor
     try harness.respond(.{ .err = .refused });
     try testing.expectEqualStrings("go\n\ndraft", tui.pane.editor.slice());
     try testing.expectEqualStrings(
-        "too many queued prompts; try again later",
+        "Too many queued prompts; try again later",
         tui.pane.feed.transcript.items.items[1].notice.text(),
     );
     try testing.expectEqual(@as(usize, 0), tui.pane.feed.queued.items.len);
@@ -9601,7 +9601,7 @@ test "a prompt that the core has no room or no model for goes back to the editor
     try harness.key(vaxis.Key.enter);
     try harness.respond(.{ .err = .no_model });
     try testing.expectEqualStrings("again", tui.pane.editor.slice());
-    try testing.expectEqualStrings("no model can be used yet", tui.pane.feed.transcript.items.items[2].notice.text());
+    try testing.expectEqualStrings("No model can be used yet", tui.pane.feed.transcript.items.items[2].notice.text());
 }
 
 test "an interrupt puts the returned prompts before the draft in the editor" {
@@ -9629,7 +9629,7 @@ test "an interrupt puts the returned prompts before the draft in the editor" {
     tui.core = refusing;
     try harness.key(vaxis.Key.escape);
     try testing.expectEqualStrings(
-        "the agent is busy; try again",
+        "The agent is busy; try again",
         tui.pane.feed.transcript.items.items[0].notice.text(),
     );
 }
@@ -9724,11 +9724,11 @@ test "full inbox refuses interrupt while preserving prompt and detach slot" {
     try testing.expectEqual(protocol.inbox_capacity - 1, harness.sent.count(.prompt_send));
     try testing.expectEqual(0, harness.sent.count(.action_run));
     try testing.expectEqualStrings(
-        "the agent is busy; try again",
+        "The agent is busy; try again",
         tui.pane.feed.transcript.items.items[0].notice.text(),
     );
     try testing.expectEqualStrings(
-        "the agent is busy; try again",
+        "The agent is busy; try again",
         tui.pane.feed.transcript.items.items[1].notice.text(),
     );
 
@@ -9814,7 +9814,7 @@ test "core exit shows stderr notice, restores queued prompts and stops spinner" 
     try testing.expectEqual(3, items.len);
     try testing.expectEqualStrings("earlier", items[0].user.prompt.text);
     try testing.expectEqualStrings("the core stopped: warning: low\nerror: boom", items[1].notice.text());
-    try testing.expectEqualStrings("the conversation above is what the session file recorded", items[2].notice.text());
+    try testing.expectEqualStrings("The conversation above is what the session file recorded", items[2].notice.text());
     try testing.expectEqualStrings("one\n\ntwo\n\ndraft", tui.pane.editor.slice());
 }
 
@@ -10056,7 +10056,7 @@ test "TUI attaches with default options and renders with core-returned options" 
     try testing.expectEqualStrings("\u{2503}", tui.pane.view.look.user.glyph);
     const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqualStrings(
-        "the TUI's options: cursor.style must be \"block\", \"beam\" or \"underline\"",
+        "The TUI's options: cursor.style must be \"block\", \"beam\" or \"underline\"",
         items[items.len - 1].notice.text(),
     );
 }
@@ -10073,7 +10073,7 @@ test "refused restart reports reason without exiting TUI" {
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
     try testing.expectEqual(0, harness.sent.count(.prompt_send));
     try harness.respond(.{ .err = .busy });
-    try testing.expectEqualStrings("the agent is busy; try again", items.items[items.items.len - 1].notice.text());
+    try testing.expectEqualStrings("The agent is busy; try again", items.items[items.items.len - 1].notice.text());
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
     try testing.expectEqual(1, harness.sent.count(.prompt_send));
     try testing.expect(tui.outcome != .restart);
@@ -12135,8 +12135,8 @@ test "useOptions reports invalid keys and unknown TUI actions as notices" {
     });
     const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqual(@as(usize, 2), items.len);
-    try testing.expectEqualStrings("the TUI cannot read the key not-a-key", items[0].notice.text());
-    try testing.expectEqualStrings("the TUI has no action fly", items[1].notice.text());
+    try testing.expectEqualStrings("The TUI cannot read the key not-a-key", items[0].notice.text());
+    try testing.expectEqualStrings("The TUI has no action fly", items[1].notice.text());
     // Valid entries still apply.
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.f2 } }));
     try testing.expect(tui.pane.view.timestamps);
@@ -12155,7 +12155,7 @@ test "useOptions reports unknown modes and supports blocking entries" {
     });
     try testing.expectEqual(@as(usize, 1), tui.pane.feed.transcript.items.items.len);
     try testing.expectEqualStrings(
-        "the TUI has no mode missing",
+        "The TUI has no mode missing",
         tui.pane.feed.transcript.items.items[0].notice.text(),
     );
     // Blocking entry prevents older f1 binding from running.
@@ -12289,7 +12289,7 @@ test "modes shadow outside keys, enforce exclusive, support once and nested stac
     // Entering an unknown mode shows a notice.
     try harness.key(vaxis.Key.f5);
     try testing.expectEqual(@as(usize, 1), tui.pane.feed.transcript.items.items.len);
-    try testing.expectEqualStrings("the TUI has no mode ghost", tui.pane.feed.transcript.items.items[0].notice.text());
+    try testing.expectEqualStrings("The TUI has no mode ghost", tui.pane.feed.transcript.items.items[0].notice.text());
 
     // Non-exclusive mode lets unbound keys type into the editor and shadows bound keys.
     try harness.key(vaxis.Key.f3);
@@ -13662,7 +13662,7 @@ test "tui.session_info requests the agent's status and shows its details with co
     const items = tui.pane.feed.transcript.items.items;
     const notice = items[items.len - 1].notice;
     try testing.expectEqual(protocol.Notice.Kind.info, notice.kind);
-    try testing.expectEqualStrings("copied session ID", notice.content.plainText());
+    try testing.expectEqualStrings("Copied session ID", notice.content.plainText());
 
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.escape } }));
     try testing.expect(!tui.info.isOpen());

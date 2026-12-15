@@ -4676,7 +4676,7 @@ fn deliverEvent(self: *Loop, agent: *Node, pending: PendingEvent) void {
     if (self.tree.stopping) return pending.deinit(gpa);
     agent.events.append(gpa, pending) catch {
         pending.deinit(gpa);
-        return self.sendNoticeTo(agent, .err, "out of memory; an event was lost");
+        return self.sendNoticeTo(agent, .err, "Out of memory; an event was lost");
     };
     if (pending.run_if_idle) return self.advanceAgent(agent, .event_added);
     self.flushQuietEvents(agent);
@@ -4689,7 +4689,7 @@ fn flushQuietEvents(self: *Loop, agent: *Node) void {
     if (agent.events.items.len == 0 or wakingEvents(agent) > 0) return;
     if (!self.load(agent)) return;
     self.addEvents(agent) catch {
-        self.sendNoticeTo(agent, .err, "out of memory; an event was lost");
+        self.sendNoticeTo(agent, .err, "Out of memory; an event was lost");
         return;
     };
     if (agent.parent() != null and agent.machine().quiescent()) self.unload_pending = true;
@@ -5591,7 +5591,7 @@ fn executeNotice(self: *Loop, agent: *Node, problem: Agent.Problem) void {
             const reason = agent.stop_reason;
             agent.stop_reason = null;
             defer if (reason) |text| self.core.gpa.free(text);
-            agent.session.require().notify(.warning, reason orelse "interrupted");
+            agent.session.require().notify(.warning, reason orelse "Interrupted");
         },
         .out_of_memory => {
             if (agent.parent() == null) self.sendNotice(.err, "out of memory");
@@ -5731,7 +5731,7 @@ fn runCommand(self: *Loop, agent: *Node, command: Run.Command) ?Run.Event {
     const ref = handOff(agent);
     self.workers.start(io, worker, .{ agent, ref, command }) catch {
         restore(.{ .agent = agent, .session = ref });
-        ref.value.notify(.err, "no task is free to run the request");
+        ref.value.notify(.err, "No task is free to run the request");
         return .out_of_memory;
     };
     return null;
@@ -5922,9 +5922,9 @@ fn compacted(self: *Loop, agent: *Node, event: Run.Event) void {
     agent.stop_reason = null;
     defer if (reason) |text| self.core.gpa.free(text);
     if (oom) {
-        self.sendNoticeTo(agent, .err, "out of memory");
+        self.sendNoticeTo(agent, .err, "Out of memory");
     } else if (aborted and !steered) {
-        self.sendNoticeTo(agent, .warning, reason orelse "interrupted");
+        self.sendNoticeTo(agent, .warning, reason orelse "Interrupted");
     }
     agent.session.require().release();
     agent.streaming.clear(self.core.gpa);
@@ -6148,7 +6148,7 @@ fn returnQueued(self: *Loop, agent: *Node, keep_messages: bool) void {
             }
         }
         const text = std.mem.join(gpa, "\n\n", parts[0..returned]) catch text: {
-            self.sendNoticeTo(agent, .err, "out of memory; the queued prompts were lost");
+            self.sendNoticeTo(agent, .err, "Out of memory; the queued prompts were lost");
             break :text "";
         };
         const images_slice = returned_images.toOwnedSlice(gpa) catch blk: {
@@ -6315,7 +6315,7 @@ fn runChangeDirHooks(self: *Loop, agent: *Node, session: *Session, old: []const 
     self.moving = agent;
     self.workers.start(core.io, workChangeDirectory, .{ core, session, change, &self.change_dir_abort }) catch {
         self.moving = null;
-        self.sendNoticeTo(agent, .err, "cannot run the change_directory hooks");
+        self.sendNoticeTo(agent, .err, "Cannot run the change_directory hooks");
     };
 }
 

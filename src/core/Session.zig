@@ -1371,23 +1371,23 @@ fn showProblem(self: *Session, ctx: *RunContext, problem: Run.Problem) void {
     self.clearRetry(ctx);
     const detail = if (ctx.stream) |*stream| stream.diagnostics.message() else "";
     switch (problem) {
-        .interrupted => self.notify(.warning, "interrupted"),
+        .interrupted => self.notify(.warning, "Interrupted"),
         .model_unavailable => {
-            const fallback = "the prompt did not run: its model is not available";
+            const fallback = "The prompt did not run: its model is not available";
             if (ctx.unavailable.len == 0) return self.notify(.err, fallback);
             var buffer: [256]u8 = undefined;
-            const text = "the prompt did not run: the model {s} is not available";
+            const text = "The prompt did not run: the model {s} is not available";
             self.notify(.err, std.mem.print(&buffer, text, .{ctx.unavailable}) catch fallback);
         },
-        .provider_error => self.notify(.err, if (detail.len == 0) "provider error" else detail),
-        .filtered => self.notify(.err, "the provider's content filter stopped the reply"),
+        .provider_error => self.notify(.err, if (detail.len == 0) "Provider error" else detail),
+        .filtered => self.notify(.err, "The provider's content filter stopped the reply"),
         .ended_early => {
-            if (detail.len == 0) return self.notify(.err, "the reply ended early");
-            const prefix = "the reply ended early: ";
+            if (detail.len == 0) return self.notify(.err, "The reply ended early");
+            const prefix = "The reply ended early: ";
             var buffer: [prefix.len + @sizeOf(@FieldType(provider.Diagnostics, "buffer"))]u8 = undefined;
             self.notify(.err, std.mem.print(&buffer, prefix ++ "{s}", .{detail}) catch unreachable);
         },
-        .token_limit => self.notify(.err, "the reply reached the token limit"),
+        .token_limit => self.notify(.err, "The reply reached the token limit"),
     }
 }
 
@@ -2398,7 +2398,7 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
     const at = compaction.cut(self.history.items(.message), limits.keep_recent) orelse {
         self.notify(
             if (why == .manual) .info else .err,
-            "nothing to compact: the conversation is not longer than what compaction keeps",
+            "Nothing to compact: the conversation is not longer than what compaction keeps",
         );
         return false;
     };
@@ -2406,8 +2406,8 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
         .ready => |w| w,
         .unavailable => |model| {
             var buffer: [256]u8 = undefined;
-            self.notify(.err, std.mem.print(&buffer, "cannot compact: the model {s} is not available", .{model}) catch
-                "cannot compact: its model is not available");
+            self.notify(.err, std.mem.print(&buffer, "Cannot compact: the model {s} is not available", .{model}) catch
+                "Cannot compact: its model is not available");
             return false;
         },
     };
@@ -2495,7 +2495,7 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
             "the model wrote no summary")
     else |_| if (detail.len == 0) "provider error" else detail;
     var buffer: [64 + diagnostics.buffer.len]u8 = undefined;
-    self.notify(.err, std.mem.print(&buffer, "compaction failed: {s}", .{failure}) catch "compaction failed");
+    self.notify(.err, std.mem.print(&buffer, "Compaction failed: {s}", .{failure}) catch "Compaction failed");
     return false;
 }
 

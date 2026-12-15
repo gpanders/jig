@@ -12238,7 +12238,7 @@ test "an interrupted compact action keeps the history" {
             else => {},
         };
         try testing.expectEqual(protocol.AgentState.Ended.Reason.interrupted, last_ended.?.reason);
-        try testing.expect(hasNotice(&harness, "interrupted"));
+        try testing.expect(hasNotice(&harness, "Interrupted"));
         try testing.expect(!hasNotice(&harness, "compact"));
         const used = harness.core.usageReport(harness.core.id).?;
         defer (protocol.Message{ .usage = used }).deinit(testing.allocator);
@@ -12296,7 +12296,7 @@ test "tool-call compaction summary fails once without altering history" {
         try harness.run("first");
         try harness.run("second");
         try testing.expect(
-            hasNotice(&harness, "compaction failed: the model called a tool instead of writing a summary"),
+            hasNotice(&harness, "Compaction failed: the model called a tool instead of writing a summary"),
         );
         try testing.expectEqual(4, harness.script.requests.items.len);
         try testing.expectEqualStrings("first", harness.request(2).messages[0].user.text);
@@ -14290,7 +14290,7 @@ test "an interrupt during run_start hooks ends the run after they finish" {
         try testing.expectEqual(1, gate.ended.load(.seq_cst));
         try testing.expect(!gate.ended_early.load(.seq_cst));
         try testing.expectEqual(0, harness.script.requests.items.len);
-        try expectNotice(&harness, "interrupted");
+        try expectNotice(&harness, "Interrupted");
 
         try harness.run("again");
         try testing.expectEqual(2, gate.ended.load(.seq_cst));
@@ -20073,7 +20073,7 @@ test "truncated and filtered replies answer tool calls without running them" {
             );
             try testing.expectEqual(Notice.Kind.err, harness.log.events.items[7].notice.kind);
             try testing.expectEqualStrings(
-                "the provider's content filter stopped the reply",
+                "The provider's content filter stopped the reply",
                 harness.log.events.items[7].notice.text(),
             );
 
@@ -20104,7 +20104,7 @@ test "abnormal reply endings and provider errors end the run with an error notic
                     .response,   .agent_updated, .prompt_started, .reply_started,
                     .text_delta, .notice,        .agent_updated,
                 },
-                .notice = "the reply reached the token limit",
+                .notice = "The reply reached the token limit",
             },
             .{
                 .step = .{ .text = &.{"par"}, .finish = .other, .detail = "finish reason: overloaded" },
@@ -20112,7 +20112,7 @@ test "abnormal reply endings and provider errors end the run with an error notic
                     .response,   .agent_updated, .prompt_started, .reply_started,
                     .text_delta, .notice,        .agent_updated,
                 },
-                .notice = "the reply ended early: finish reason: overloaded",
+                .notice = "The reply ended early: finish reason: overloaded",
             },
             .{
                 .step = .{ .fail = error.Http, .detail = "503 overloaded \xff" },
@@ -20640,7 +20640,7 @@ test "prompt for a missing pending model emits notice and falls back to default"
         const texts = try noticeTexts(&harness, arena);
         try testing.expectEqual(2, texts.len);
         try testing.expectEqualStrings("the model fake/late is not known any more; using fake/a", texts[0]);
-        try testing.expectEqualStrings("the prompt did not run: the model fake/late is not available", texts[1]);
+        try testing.expectEqualStrings("The prompt did not run: the model fake/late is not available", texts[1]);
         try testing.expectEqual(0, harness.script.requests.items.len);
         try testing.expectEqualStrings("fake/a", harness.core.current("").model);
     }
@@ -20668,7 +20668,7 @@ test "prompt for a missing pending model emits notice when no fallback model exi
         const texts = try noticeTexts(&harness, arena);
         try testing.expectEqual(2, texts.len);
         try testing.expectEqualStrings("the model fake/late is not known any more", texts[0]);
-        try testing.expectEqualStrings("the prompt did not run: the model fake/late is not available", texts[1]);
+        try testing.expectEqualStrings("The prompt did not run: the model fake/late is not available", texts[1]);
         try testing.expectEqual(0, harness.script.requests.items.len);
         try testing.expectEqualStrings("", harness.core.current("").model);
     }
@@ -20752,7 +20752,7 @@ test "degraded model states handle prompt, resume, compact, and text without pan
                 const texts = try noticeTexts(&harness, arena);
                 try testing.expectEqual(1, texts.len);
                 try testing.expectEqualStrings(
-                    "the prompt did not run: the model gone/model is not available",
+                    "The prompt did not run: the model gone/model is not available",
                     texts[0],
                 );
             }
@@ -20782,7 +20782,7 @@ test "interrupt ends a prompt waiting on a pending model" {
         try harness.log.waitForRunEnds(1);
         const texts = try noticeTexts(&harness, arena);
         try testing.expectEqual(1, texts.len);
-        try testing.expectEqualStrings("interrupted", texts[0]);
+        try testing.expectEqualStrings("Interrupted", texts[0]);
         try testing.expectEqual(0, harness.script.requests.items.len);
     }
 }
@@ -23488,7 +23488,7 @@ test "interrupt during retry wait cancels immediately" {
         try testing.expectEqual(@as(usize, 1), harness.script.count());
         var saw_interrupted = false;
         for (harness.log.events.items) |ev| {
-            if (ev == .notice and ev.notice.kind == .warning and std.mem.eql(u8, ev.notice.text(), "interrupted")) {
+            if (ev == .notice and ev.notice.kind == .warning and std.mem.eql(u8, ev.notice.text(), "Interrupted")) {
                 saw_interrupted = true;
             }
         }
@@ -23523,7 +23523,7 @@ test "interrupt while retried request is connecting cancels immediately" {
         _ = try expectRetry(&harness.log, null);
         var saw_interrupted = false;
         for (harness.log.events.items) |ev| {
-            if (ev == .notice and ev.notice.kind == .warning and std.mem.eql(u8, ev.notice.text(), "interrupted")) {
+            if (ev == .notice and ev.notice.kind == .warning and std.mem.eql(u8, ev.notice.text(), "Interrupted")) {
                 saw_interrupted = true;
             }
         }
