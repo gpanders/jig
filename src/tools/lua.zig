@@ -438,23 +438,32 @@ fn rootParamType(arena: Allocator, parameters_json: []const u8) !ParamInfo {
     return .{ .type_text = text, .optional = !has_required };
 }
 
+const max_schema_depth = 3;
+const max_object_fields = 24;
+
 fn formatObjectSchema(arena: Allocator, obj: std.json.ObjectMap, depth: usize) Allocator.Error![]const u8 {
-    if (depth >= 2) return "table";
+    if (depth >= max_schema_depth) return "table";
     if (obj.get("anyOf") != null or obj.get("oneOf") != null or obj.get("allOf") != null) return "table";
     const props_val = obj.get("properties") orelse return "table";
     if (props_val != .object or props_val.object.count() == 0) return "table";
     const props = props_val.object;
-    if (props.count() > 16) return "table";
 
     const required_val = obj.get("required");
     var buf: std.ArrayList(u8) = .empty;
     try buf.appendSlice(arena, "{ ");
     var it = props.iterator();
-    var first = true;
+    var shown: usize = 0;
+    var elided = false;
     while (it.next()) |entry| {
-        if (!first) try buf.appendSlice(arena, ", ");
-        first = false;
         const field_name = entry.key_ptr.*;
+        const required = isRequiredField(required_val, field_name);
+        if (!required and shown >= max_object_fields) {
+            elided = true;
+            continue;
+        }
+
+        if (shown > 0) try buf.appendSlice(arena, ", ");
+        shown += 1;
         if (isLuaIdentifier(field_name)) {
             try buf.appendSlice(arena, field_name);
         } else {
@@ -462,10 +471,11 @@ fn formatObjectSchema(arena: Allocator, obj: std.json.ObjectMap, depth: usize) A
             try writeQuoted(arena, field_name, &buf);
             try buf.append(arena, ']');
         }
-        if (!isRequiredField(required_val, field_name)) try buf.append(arena, '?');
+        if (!required) try buf.append(arena, '?');
         try buf.appendSlice(arena, ": ");
         try buf.appendSlice(arena, try formatSchemaType(arena, entry.value_ptr.*, depth + 1));
     }
+    if (elided) try buf.appendSlice(arena, ", ...");
     try buf.appendSlice(arena, " }");
     return buf.items;
 }
@@ -482,15 +492,41 @@ fn isRequiredField(required_val: ?std.json.Value, name: []const u8) bool {
 fn formatSchemaType(arena: Allocator, value: std.json.Value, depth: usize) Allocator.Error![]const u8 {
     if (value != .object) return "any";
     const obj = value.object;
-    if (obj.get("anyOf") != null or obj.get("oneOf") != null or obj.get("allOf") != null) return "table";
+    if (obj.get("anyOf") orelse obj.get("oneOf")) |members| {
+        if (members != .array) return "table";
+        var union_types: Union = .{};
+        for (members.array.items) |member| {
+            try union_types.add(arena, try formatSchemaType(arena, member, depth));
+        }
+        return union_types.format(arena);
+    }
+    if (obj.get("allOf")) |members| {
+        if (members == .array and members.array.items.len == 1) {
+            return formatSchemaType(arena, members.array.items[0], depth);
+        }
+        return "table";
+    }
     if (obj.get("enum")) |enum_val| {
         if (enum_val == .array and enum_val.array.items.len > 0 and enum_val.array.items.len <= 10) {
             if (try formatEnum(arena, enum_val.array.items)) |formatted| return formatted;
         }
     }
     const kind_val = obj.get("type") orelse return "table";
-    if (kind_val != .string) return "table";
-    const kind = kind_val.string;
+    switch (kind_val) {
+        .string => |kind| return formatKind(arena, obj, kind, depth),
+        .array => |kinds| {
+            var union_types: Union = .{};
+            for (kinds.items) |kind| {
+                if (kind != .string) return "table";
+                try union_types.add(arena, try formatKind(arena, obj, kind.string, depth));
+            }
+            return union_types.format(arena);
+        },
+        else => return "table",
+    }
+}
+
+fn formatKind(arena: Allocator, obj: std.json.ObjectMap, kind: []const u8, depth: usize) Allocator.Error![]const u8 {
     if (std.mem.eql(u8, kind, "string")) return "string";
     if (std.mem.eql(u8, kind, "integer")) return "integer";
     if (std.mem.eql(u8, kind, "number")) return "number";
@@ -498,7 +534,7 @@ fn formatSchemaType(arena: Allocator, value: std.json.Value, depth: usize) Alloc
     if (std.mem.eql(u8, kind, "null")) return "nil";
     if (std.mem.eql(u8, kind, "object")) return formatObjectSchema(arena, obj, depth);
     if (std.mem.eql(u8, kind, "array")) {
-        if (depth >= 2) return "table";
+        if (depth >= max_schema_depth) return "table";
         const items = obj.get("items") orelse return "table";
         const elem = try formatSchemaType(arena, items, depth + 1);
         if (std.mem.eql(u8, elem, "table") or std.mem.eql(u8, elem, "any")) return "table";
@@ -507,6 +543,34 @@ fn formatSchemaType(arena: Allocator, value: std.json.Value, depth: usize) Alloc
     }
     return "table";
 }
+
+/// The members of a schema union. A `nil` member makes the union optional.
+const Union = struct {
+    types: std.ArrayList([]const u8) = .empty,
+    nullable: bool = false,
+
+    fn add(self: *Union, arena: Allocator, text: []const u8) Allocator.Error!void {
+        if (std.mem.eql(u8, text, "nil")) {
+            self.nullable = true;
+            return;
+        }
+        for (self.types.items) |existing| {
+            if (std.mem.eql(u8, existing, text)) return;
+        }
+        try self.types.append(arena, text);
+    }
+
+    fn format(self: Union, arena: Allocator) Allocator.Error![]const u8 {
+        if (self.types.items.len == 0) return if (self.nullable) "nil" else "table";
+        const joined = try std.mem.join(arena, "|", self.types.items);
+        if (!self.nullable) return joined;
+        const single = self.types.items[0];
+        const grouped = self.types.items.len > 1 or
+            (single[0] != '{' and std.mem.findScalar(u8, single, '|') != null);
+        if (grouped) return arena.print("({s})?", .{joined});
+        return arena.print("{s}?", .{joined});
+    }
+};
 
 fn formatEnum(arena: Allocator, items: []const std.json.Value) Allocator.Error!?[]const u8 {
     var buf: std.ArrayList(u8) = .empty;
@@ -2430,11 +2494,14 @@ fn executeNestedCall(
 
     if (result.is_error and isValidationError(result.text)) {
         if (registered) |tool| {
-            if (rootParamType(arena, tool.parameters_json)) |param_info| {
-                if (param_info.type_text.len > 0 and !std.mem.eql(u8, param_info.type_text, "table")) {
-                    result.text = try arena.print("{s}\nexpected args: {s}", .{ result.text, param_info.type_text });
-                }
-            } else |_| {} // ziglint-ignore: Z026
+            const param_info = try rootParamType(arena, tool.parameters_json);
+            result.text = if (std.mem.eql(u8, param_info.type_text, "table"))
+                try arena.print(
+                    "{s}\nexpected args: see jig.catalog.describe(\"{s}\").parameters",
+                    .{ result.text, try protocol.dottedToolName(arena, name) },
+                )
+            else
+                try arena.print("{s}\nexpected args: {s}", .{ result.text, param_info.type_text });
         }
     }
 
@@ -4500,7 +4567,7 @@ test "lua tool description lists lua-eligible built-in tools and stays compact" 
     try testing.expect(std.mem.find(u8, custom_desc, "---@alias jig.result.dash-one") == null);
     try testing.expect(std.mem.find(u8, custom_desc, "---@alias jig.result.dash-two") == null);
     try testing.expect(std.mem.find(u8, desc, "Additional tools") == null);
-    try testing.expect(desc.len < 6100);
+    try testing.expect(desc.len < 6300);
 }
 
 test "catalog discovers, describes, lists, and filters lua-only tools" {
@@ -4712,6 +4779,61 @@ test "catalog discovers, describes, lists, and filters lua-only tools" {
     }
 }
 
+test "lua signatures show nullable types, unions, nested objects, and large objects" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{
+            \\{"type":"object","properties":{"a":{"type":["string","null"]},"b":{"type":["string","integer"]}},
+            \\"required":["a"]}
+            ,
+            "{ a: string?, b?: string|integer }",
+        },
+        .{
+            \\{"type":"object","properties":{"n":{"anyOf":[{"type":"integer"},{"type":"null"}]},
+            \\"e":{"oneOf":[{"enum":["x","y"]},{"type":"null"}]},
+            \\"o":{"anyOf":[{"type":"object","properties":{"k":{"type":"string"}}},{"type":"null"}]}}}
+            ,
+            "{ n?: integer?, e?: (\"x\"|\"y\")?, o?: { k?: string }? }",
+        },
+        .{
+            \\{"type":"object","properties":{"labels":{"anyOf":[{"type":"string"},
+            \\{"type":"array","items":{"type":"string"}}]},"s":{"allOf":[{"type":"string"}]},
+            \\"id":{"anyOf":[{"type":"string","format":"uri"},{"type":"string","format":"email"},{"type":"null"}]}}}
+            ,
+            "{ labels?: string|string[], s?: string, id?: string? }",
+        },
+        .{
+            \\{"type":"object","properties":{"query":{"type":"object","properties":{
+            \\"project_id":{"type":"string"},"page":{"type":"object","properties":{"size":{"type":"integer"},
+            \\"deep":{"type":"object","properties":{"x":{"type":"integer"}}}}}},"required":["project_id"]}},
+            \\"required":["query"]}
+            ,
+            "{ query: { project_id: string, page?: { size?: integer, deep?: table } } }",
+        },
+    };
+    for (cases) |case| {
+        const info = try rootParamType(arena, case[0]);
+        try testing.expectEqualStrings(case[1], info.type_text);
+    }
+
+    var schema_text: std.ArrayList(u8) = .empty;
+    var expected: std.ArrayList(u8) = .empty;
+    try schema_text.appendSlice(arena, "{\"type\":\"object\",\"properties\":{");
+    try expected.appendSlice(arena, "{ ");
+    for (1..27) |n| {
+        if (n > 1) try schema_text.append(arena, ',');
+        try schema_text.print(arena, "\"p{d}\":{{\"type\":\"string\"}}", .{n});
+        if (n <= 24) try expected.print(arena, "p{d}?: string, ", .{n});
+    }
+    try schema_text.appendSlice(arena, "},\"required\":[\"p26\"]}");
+    try expected.appendSlice(arena, "p26: string, ... }");
+    const large = try rootParamType(arena, schema_text.items);
+    try testing.expectEqualStrings(expected.items, large.type_text);
+}
+
 test "nested tool validation errors include expected parameter signature" {
     var dir = try tools.TestDir.init(testing.io);
     defer dir.deinit();
@@ -4733,6 +4855,15 @@ test "nested tool validation errors include expected parameter signature" {
         .visibility = .lua,
         .execute = Handlers.badArgs,
     });
+    try builder.register(.{
+        .name = "notes__find",
+        .description = "Find records.",
+        .parameters_json =
+        \\{"type":"object","anyOf":[{"properties":{"a":{"type":"string"}}},{"properties":{"b":{"type":"number"}}}]}
+        ,
+        .visibility = .lua,
+        .execute = Handlers.badArgs,
+    });
     const registry = builder.registry();
 
     var ctx = dir.context();
@@ -4745,6 +4876,9 @@ test "nested tool validation errors include expected parameter signature" {
         \\assert(err:find("expected args:", 1, true) ~= nil)
         \\assert(err:find("topic: string", 1, true) ~= nil)
         \\assert(err:find("ref: string", 1, true) ~= nil)
+        \\local _, find_err = jig.tools.notes.find({ c = 1 })
+        \\local hint = '\nexpected args: see jig.catalog.describe("notes.find").parameters'
+        \\assert(find_err:sub(-#hint) == hint, find_err)
         \\return "ok"
     ;
     const args = try std.json.Stringify.valueAlloc(arena, .{ .script = script }, .{});
