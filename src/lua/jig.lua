@@ -771,11 +771,41 @@ function jig.ui.list() end
 ---@field name string The name of the tool.
 ---@field actions table<string, table<string, jig.Action>> The call's actions: `tool.stop`, and `tool.background` when the tool can run in the background.
 
+---@alias jig.ActionVisibility "both"|"user"|"lua"
+
+---@class jig.ActionOption One selectable choice for an action parameter.
+---@field label string Human-readable choice label.
+---@field detail? string Optional muted detail shown beside the label.
+---@field value? any JSON-encodable value submitted in `args[param.name]`. Defaults to `label`.
+
+---@class jig.ActionOptionsResult Dynamic choices and defaults returned by a parameter's `options` callback.
+---@field options? (string|jig.ActionOption)[] Available choices.
+---@field selected? integer|integer[] 1-based initial selection index or list of indices.
+---@field value? string Initial text value.
+---@field placeholder? string Placeholder text.
+
+---@class jig.ActionParam Declarative parameter specification for `jig.action`.
+---@field name string Key in the `args` table passed to `execute`.
+---@field label? string Prompt heading. Defaults to `name`.
+---@field description? string Optional prompt description.
+---@field kind? "text"|"choice" Prompt kind. Defaults to `"choice"` when `options` is provided, otherwise `"text"`.
+---@field required? boolean Whether callers must supply a value (default `true`).
+---@field prompt? boolean Whether interactive callers prompt for this parameter when absent (default `true`).
+---@field placeholder? string Placeholder text for text or custom input.
+---@field value? string Initial text value.
+---@field options? (string|jig.ActionOption)[]|fun(ctx: jig.Context, args: table): ((string|jig.ActionOption)[]|jig.ActionOptionsResult)? Static choices or an asynchronous resolver invoked via `action_options` with earlier parameter values in `args`.
+---@field selected? integer|integer[] 1-based initial selection index or list of indices for static choices.
+---@field multiple? boolean Whether multiple choices can be selected.
+---@field custom? boolean Whether the user may enter custom text alongside choices.
+---@field skipsingle? boolean Whether a single non-custom choice is selected automatically without prompting.
+
 ---@class jig.ActionSpec Definition passed to `jig.action`.
 ---@field name string Unique action name (must be non-empty, without empty `.` segments or built-in core names).
----@field label string Short human-readable label.
+---@field label? string Short human-readable label. Required unless `visibility` is `"lua"`.
 ---@field description? string Optional longer description.
+---@field visibility? jig.ActionVisibility Exposure scope: `"both"` (default; command palette, keybindings, `ctx.actions`, and surfaces), `"user"` (command palette and keybindings only), or `"lua"` (`ctx.actions` and allowlisted surfaces only).
 ---@field ui? string|string[] Restricts this action to UIs whose attach name matches (omitted means every UI).
+---@field params? jig.ActionParam[] Ordered declarative parameters collected by UIs before `execute` runs and validated by the core on `action_run`.
 ---@field execute fun(ctx: jig.Context, args: table?): any Runs asynchronously when invoked from a UI or `ctx.actions`. Any JSON-encodable return value is sent back in the `action_run` response.
 
 ---Registers a named action exposed to UIs and `ctx.actions`.

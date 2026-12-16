@@ -155,10 +155,19 @@ end)
 ```
 
 - `name` must be non-empty, cannot have empty `.` segments, and cannot reuse built-in core action names (`interrupt`, `stop`, `recall`, `send_now`, `compact`).
-- `label` is shown in the command palette. `description` is optional.
-- `ui` is optional: a UI name (such as `"tui"`) or a list of UI names. When set, only attached UIs whose name matches see or can run the action. Omit `ui` to expose the action to every UI.
+- `label` is shown in the command palette. `label` is optional when `visibility` is `"lua"`. `description` is optional.
+- `visibility` is optional: `"both"` (default), `"user"`, or `"lua"`.
+  - `"both"` exposes the action to UIs (command palette and keybindings), `ctx.actions`, and allowlisted surfaces.
+  - `"user"` exposes the action only to UIs. It is omitted from `ctx.actions` and rejected by surface `window.jig.action` calls.
+  - `"lua"` exposes the action only to `ctx.actions` and allowlisted surfaces. It is omitted from UI `actions_available` lists and command palettes.
+- `ui` is optional: a UI name (such as `"tui"`) or a list of UI names. When set, only attached UIs whose name matches receive or run the action. Omit `ui` to expose the action to every UI.
+- `params` is an optional ordered list of parameter specs. Before running the action from a palette or keybinding, the UI collects missing parameters in order and passes them in `args`. The core rejects `action_run` calls that omit a `required` parameter.
+  - Each parameter has `name` (the key in `args`), optional `label`, `description`, `kind` (`"text"` or `"choice"`; defaults to `"choice"` when `options` is set), `required` (default `true`), `prompt` (default `true`), `placeholder`, `value`, `selected` (1-based index or list), `multiple`, `custom`, and `skipsingle`.
+  - `options` accepts a static list of strings or `{ label, detail?, value? }` tables, or a function `function(ctx, args)` that runs asynchronously on `action_options` and returns either a choice list or `{ options?, selected?, value?, placeholder? }`. Earlier parameters are already populated in `args`.
+  - When `skipsingle = true` and a non-custom choice parameter resolves to one option, the UI selects it automatically without prompting.
+  - Keybindings with `args` prefill matching parameters and skip prompting for them.
 - `execute(ctx, args)` runs asynchronously: the editor and other keys stay responsive while it runs. `interrupt` stops it. Any JSON-encodable return value is sent back in the `action_run` response (for example, to `window.jig.action` callers on an allowlisted surface).
-- Registering an existing name replaces its label, description, and function.
+- Registering an existing name replaces its specification and function.
 
 ## Trigger actions from Lua
 

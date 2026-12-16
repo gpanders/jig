@@ -123,7 +123,7 @@ A `tool_call` hook may return a dialog handle. The tool call waits for the respo
 Named surfaces are side views displayed alongside agent transcripts in attached UIs. Both extension Lua and the sandboxed `lua` tool manage surfaces through `jig.ui.surfaces`:
 
 - `jig.ui.surfaces.set(id, surface?, opts?)`: creates or updates surface `id`, or removes it when `surface` is `nil`.
-  - `surface` is `{ title?, body, data?, actions? }`. `body` accepts plain text, styled spans, or a list of MIME-bundled parts (`jig.Part[]`). `data` is an optional JSON-encodable payload delivered incrementally to interactive HTML/SVG views via `window.jig.onUpdate` without reloading the iframe. `actions` is an allowlist of session action names callable via `window.jig.action`.
+  - `surface` is `{ title?, body, data?, actions? }`. `body` accepts plain text, styled spans, or a list of MIME-bundled parts (`jig.Part[]`). `data` is an optional JSON-encodable payload delivered incrementally to interactive HTML/SVG views via `window.jig.onUpdate` without reloading the iframe. `actions` is an allowlist of session action names callable via `window.jig.action` (actions registered with `visibility = "user"` are rejected).
   - `opts` accepts `{ persist = true }` to save the surface in the session journal across restarts. Without `persist = true`, the surface stays in memory for live UIs and does not write journal records or artifacts.
 - `jig.ui.surfaces.get(id)`: returns `{ id, agent, title, body, data?, actions, version }` or `nil`.
 - `jig.ui.surfaces.list()`: returns all live surfaces in creation order.
