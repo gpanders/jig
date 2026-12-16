@@ -3,11 +3,12 @@ import { test } from "node:test";
 import { partitionToolGroup, toolLabel } from "../src/transcript/group.ts";
 import type { Tool } from "../src/transcript/model.svelte.ts";
 
-function fakeTool(id: string, name: string, state: Tool["state"] = "done"): Tool {
+function fakeTool(id: string, name: string, state: Tool["state"] = "done", held: Tool["held"] = "none"): Tool {
   return {
     kind: "tool",
     call: { id, parent: null, name, summary: { text: "", runs: [] }, body: [] },
     state,
+    held,
   } as unknown as Tool;
 }
 
@@ -70,6 +71,25 @@ test("active groups roll after five results and coalesce failures past the tail"
   assert.deepEqual(rows(7, false), [7]);
   calls[3].open = true;
   assert.deepEqual(rows(7, false), [3, "3", 3]);
+});
+
+test("active groups coalesce the earliest tail item when a new visible call starts", () => {
+  const rows = (calls: Tool[]) => partitionToolGroup(calls, true)
+    .map((s) => s.kind === "group" ? s.calls.length : s.tool.call.id);
+
+  const fourDone = [
+    fakeTool("0", "read"),
+    fakeTool("1", "read"),
+    fakeTool("2", "read"),
+    fakeTool("3", "read"),
+  ];
+  assert.deepEqual(rows([...fourDone, fakeTool("4", "bash", "running", "hidden")]), ["0", "1", "2", "3", "4"]);
+  assert.deepEqual(rows([...fourDone, fakeTool("4", "bash", "running", "none")]), [2, "2", "3", "4"]);
+
+  const fiveDone = [...fourDone, fakeTool("4", "bash", "done", "none")];
+  assert.deepEqual(rows(fiveDone), [2, "2", "3", "4"]);
+  assert.deepEqual(rows([...fiveDone, fakeTool("5", "bash", "running", "hidden")]), [2, "2", "3", "4", "5"]);
+  assert.deepEqual(rows([...fiveDone, fakeTool("5", "bash", "running", "none")]), [3, "3", "4", "5"]);
 });
 
 test("an active group coalesces failed calls past the tail while keeping the tail standalone", () => {

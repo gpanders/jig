@@ -1146,19 +1146,19 @@ pub const Transcript = struct {
         var result: Groups = .{ .transcript = self, .tail = items.len };
         if (!self.running) return result;
         var active = items.len;
-        var completed: usize = 0;
+        var shown: usize = 0;
         while (active > 0) {
             const item = items[active - 1];
             if (!self.skipInGroup(item)) {
                 if (item != .tool) break;
-                if (item.tool.state != .running) {
-                    completed += 1;
-                    if (completed == tail) result.tail = active - 1;
+                if (item.tool.held != .hidden) {
+                    shown += 1;
+                    if (shown == tail) result.tail = active - 1;
                 }
             }
             active -= 1;
         }
-        if (completed < threshold) result.tail = active;
+        if (shown < threshold) result.tail = active;
         return result;
     }
 
@@ -2576,16 +2576,38 @@ test "prepend replay preserves running_tools order, newest-wins tools_by_id, and
     try testing.expectEqual(@as(?usize, 3), if (transcript.tool_action_hover) |h| h.index else null);
 }
 
-test "active calls roll after five results and settle on idle" {
+test "active calls roll as soon as a fifth visible call starts and settle on idle" {
     const gpa = testing.allocator;
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
     transcript.setRunning(true);
+    var now_ms: i64 = 1000;
     for ([_][]const u8{ "a", "b", "c", "d", "e", "f", "g" }, 0..) |id, i| {
         transcript.apply(try makeCall(gpa, id));
+        _ = try transcript.present(now_ms);
+        const hidden_places = try transcript.places(arena.allocator());
+        if (i < 5) {
+            for (hidden_places) |place| try testing.expectEqual(null, place.group);
+        } else {
+            const prev_last = i - 4;
+            try testing.expectEqual(prev_last, hidden_places[0].group.?.last);
+        }
+
+        now_ms += ToolResult.show_delay_ms;
+        _ = try transcript.present(now_ms);
+        const started = try transcript.places(arena.allocator());
+        if (i < 4) {
+            for (started) |place| try testing.expectEqual(null, place.group);
+        } else {
+            const last = i - 3;
+            try testing.expectEqual(last, started[0].group.?.last);
+            for (started[last + 1 ..]) |place| try testing.expect(!place.hidden);
+        }
+
         transcript.apply(try makeResult(gpa, id, "ok", "ok", i == 3));
+        _ = try transcript.present(now_ms);
         const places = try transcript.places(arena.allocator());
         if (i < 4) {
             for (places) |place| try testing.expectEqual(null, place.group);
@@ -2594,6 +2616,7 @@ test "active calls roll after five results and settle on idle" {
             try testing.expectEqual(last, places[0].group.?.last);
             for (places[last + 1 ..]) |place| try testing.expect(!place.hidden);
         }
+        now_ms += 100;
     }
     transcript.toggleGroup(0);
     transcript.setRunning(false);

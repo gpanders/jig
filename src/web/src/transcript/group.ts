@@ -33,13 +33,15 @@ export function partitionToolGroup(
   };
 
   const completed = (tool: Tool) => tool.state === "done" || tool.state === "failed";
+  const shown = (tool: Tool) => tool.held !== "hidden";
   let remaining = 0;
-  if (active) for (const tool of calls) if (completed(tool)) remaining++;
+  if (active) for (const tool of calls) if (shown(tool)) remaining++;
   const keep = remaining < threshold ? remaining : tail;
   for (const tool of calls) {
+    const visible = shown(tool);
     const recent = active && remaining <= keep;
     const done = completed(tool);
-    if (active && done) remaining--;
+    if (active && visible) remaining--;
     if (!done || recent || (tool.open && !tool.groupOpen)) {
       flush();
       segments.push({ kind: "single", tool });

@@ -2192,7 +2192,7 @@ pub const Tui = struct {
     }
 
     fn finishPrepend(self: *Tui, feed: *Feed) !void {
-        const added = try feed.transcript.finishPrepend(feed.transcript.running);
+        const added = try feed.transcript.finishPrepend(self.feedRun(feed).started_ms != null);
         for (self.workspace.panes.items) |pane| {
             if (pane.feed == feed) pane.view.prepended(added);
         }
@@ -14979,6 +14979,52 @@ test "openJob loads earlier replay pages until the job's tool call is found and 
     try testing.expectEqual(@as(?[]u8, null), tui.pane.feed.pending_open_call);
     const last = tui.pane.feed.transcript.items.items[tui.pane.feed.transcript.items.items.len - 1];
     try testing.expectEqualStrings("Job call is not in this transcript", last.notice.text());
+}
+
+test "prepend replay during an active run preserves running state and active tool grouping" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try harness.setSession("s", "/tmp");
+    try harness.startRun();
+    try testing.expect(tui.pane.feed.transcript.running);
+
+    for ([_][]const u8{ "c1", "c2" }) |id| {
+        try harness.apply(.{ .tool_call = .{
+            .id = try dupe(id),
+            .name = try dupe("edit"),
+            .summary = try .init(gpa, &.{.{ .text = id }}),
+        } });
+        try harness.apply(.{ .tool_result = .{
+            .call_id = try dupe(id),
+            .is_error = false,
+            .summary = try .init(gpa, &.{.{ .text = "ok" }}),
+            .time = 10,
+        } });
+    }
+    try harness.apply(.{ .tool_call = .{
+        .id = try dupe("c3"),
+        .name = try dupe("bash"),
+        .summary = try .init(gpa, &.{.{ .text = "check" }}),
+    } });
+    try harness.showTools();
+
+    try harness.apply(.{ .replay_started = .{ .prepend = true } });
+    try harness.apply(.{ .user_message = .{ .text = try dupe("earlier"), .time = 1 } });
+    try harness.apply(.{ .replay_ended = .{ .cursor = null } });
+
+    try testing.expect(tui.pane.feed.transcript.running);
+    const places = try tui.pane.feed.transcript.places(arena);
+    try testing.expectEqual(@as(?transcripts.Group, null), places[1].group);
+    try testing.expect(!places[1].hidden);
+    try testing.expect(!places[2].hidden);
+    try testing.expect(!places[3].hidden);
 }
 
 test "transcript mode o opens an agent pane and exits transcript mode across agent call shapes" {
