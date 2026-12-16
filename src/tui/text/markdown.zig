@@ -905,6 +905,38 @@ fn isSpace(char: u8) bool {
 }
 
 /// Parses inline elements within one block.
+/// The bytes that can start inline syntax.
+const special_bytes = blk: {
+    var table: [256]bool = @splat(false);
+    for ("\\`*_~[]<&\n") |byte| table[byte] = true;
+    break :blk table;
+};
+
+/// The index of the first byte at or after `from` that can start inline syntax, or `text.len`.
+fn nextSpecial(text: []const u8, from: usize) usize {
+    const lanes = 16;
+    const Chunk = @Vector(lanes, u8);
+    var index = from;
+    while (index + lanes <= text.len) : (index += lanes) {
+        const chunk: Chunk = text[index..][0..lanes].*;
+        var found: @Vector(lanes, bool) = @splat(false);
+        inline for ("\\`*_~[]<&\n") |byte| found = found | (chunk == @as(Chunk, @splat(byte)));
+        const mask: u16 = @bitCast(found);
+        if (mask != 0) return index + @ctz(mask);
+    }
+    while (index < text.len and !special_bytes[text[index]]) index += 1;
+    return index;
+}
+
+test "nextSpecial finds the first special byte at any offset" {
+    const text = "plain text that is long enough * for two chunks and a tail_ with [link] `code`\n&amp;";
+    for (0..text.len + 1) |from| {
+        var expected = from;
+        while (expected < text.len and std.mem.findScalar(u8, "\\`*_~[]<&\n", text[expected]) == null) expected += 1;
+        try std.testing.expectEqual(expected, nextSpecial(text, from));
+    }
+}
+
 const Inlines = struct {
     parser: *Parser,
     input: Text,
@@ -914,7 +946,7 @@ const Inlines = struct {
         const arena = self.parser.arena;
         const text = self.input.text;
         if (text.len == 0) return &.{};
-        if (std.mem.findAny(u8, text, "\\`*_~[]<&\n") == null) {
+        if (nextSpecial(text, 0) == text.len) {
             return arena.dupe(Inline, &.{.{ .text = self.input }});
         }
         var plain_start: usize = 0;
@@ -1055,7 +1087,7 @@ const Inlines = struct {
                 },
                 else => {},
             }
-            index += 1;
+            index = nextSpecial(text, index + 1);
         }
         try self.flush(plain_start, text.len);
         try self.processEmphasis(0);
