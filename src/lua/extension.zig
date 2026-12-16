@@ -118,15 +118,12 @@ pub const Host = struct {
     lua_actor: LuaActor,
     stage: Stage = .serving,
     /// Active fire-and-forget jobs posted to `lua_actor`.
-    posted: std.DoublyLinkedList = .{},
-    posted_lock: Io.Mutex = .init,
+    posted: Locked(std.DoublyLinkedList) = .init(.{}),
     /// Notices buffered before `sink` is attached.
     notices: std.ArrayList(Notice) = .empty,
     sink: ?tools.Notify = null,
     core: CoreHooks = .{},
     jobs: ?*tools.Jobs = null,
-    /// Callback invoked when custom actions are registered.
-    actions_changed: ?actions.Caller.Changed = null,
     /// Session variables exposed via `jig.vars`.
     vars: Vars,
     /// Lua registry table of open dialogs keyed by dialog ID.
@@ -134,10 +131,8 @@ pub const Host = struct {
     /// The handles of UI action calls that wait for results, by id.
     open_calls: c_int = c.LUA_NOREF,
     /// Pending hook waits keyed by dialog ID.
-    waits: std.AutoHashMapUnmanaged(u32, Wait) = .empty,
-    waits_lock: Io.Mutex = .init,
-    custom_actions: std.ArrayList(CustomAction) = .empty,
-    custom_actions_lock: Io.Mutex = .init,
+    waits: Locked(std.AutoHashMapUnmanaged(u32, Wait)) = .init(.empty),
+    custom_actions: Locked(CustomActionsState) = .init(.{}),
     /// The working directory of callbacks outside an agent's run.
     cwd: []const u8 = "",
     environ: ?*const std.process.Environ.Map = null,
@@ -162,6 +157,12 @@ pub const Host = struct {
 
     const Rendering = struct {
         ctx: tools.RenderContext,
+    };
+
+    const CustomActionsState = struct {
+        entries: std.ArrayList(CustomAction) = .empty,
+        /// Callback invoked when custom actions are registered.
+        changed: ?actions.Caller.Changed = null,
     };
 
     const TimerState = struct {
@@ -872,11 +873,11 @@ pub const Host = struct {
             if (timer.agent_id) |id| self.gpa.free(id);
         }
         self.timers.inner.entries.deinit(self.gpa);
-        var waits = self.waits.valueIterator();
+        var waits = self.waits.inner.valueIterator();
         while (waits.next()) |wait| if (wait.reason) |reason| self.gpa.free(reason);
-        self.waits.deinit(self.gpa);
-        for (self.custom_actions.items) |entry| entry.deinit(self.gpa);
-        self.custom_actions.deinit(self.gpa);
+        self.waits.inner.deinit(self.gpa);
+        for (self.custom_actions.inner.entries.items) |entry| entry.deinit(self.gpa);
+        self.custom_actions.inner.entries.deinit(self.gpa);
         self.pending_tools.deinit(self.gpa);
         self.parse_refs.deinit(self.gpa);
         self.vm.destroy();
@@ -1982,17 +1983,18 @@ pub const Host = struct {
 
     fn setActionsChanged(ctx: *anyopaque, changed: ?actions.Caller.Changed) void {
         const self: *Host = @ptrCast(@alignCast(ctx));
-        self.custom_actions_lock.lockUncancelable(self.io);
-        defer self.custom_actions_lock.unlock(self.io);
-        self.actions_changed = changed;
+        const guard = self.custom_actions.lock(self.io);
+        defer guard.unlock(self.io);
+        guard.value.changed = changed;
     }
 
     fn listCustomActions(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const actions.Scoped {
         const self: *Host = @ptrCast(@alignCast(ctx));
-        self.custom_actions_lock.lockUncancelable(self.io);
-        defer self.custom_actions_lock.unlock(self.io);
-        const out = try arena.alloc(actions.Scoped, self.custom_actions.items.len);
-        for (self.custom_actions.items, out) |entry, *dst| {
+        const guard = self.custom_actions.lock(self.io);
+        defer guard.unlock(self.io);
+        const entries = guard.value.entries.items;
+        const out = try arena.alloc(actions.Scoped, entries.len);
+        for (entries, out) |entry, *dst| {
             const ui = try arena.alloc([]const u8, entry.ui.len);
             for (entry.ui, ui) |name, *ui_dst| ui_dst.* = try arena.dupe(u8, name);
             const params = try arena.alloc(actions.Param, entry.params.len);
@@ -2014,9 +2016,9 @@ pub const Host = struct {
 
     fn lookupCustomAction(ctx: *anyopaque, name: []const u8) ?i32 {
         const self: *Host = @ptrCast(@alignCast(ctx));
-        self.custom_actions_lock.lockUncancelable(self.io);
-        defer self.custom_actions_lock.unlock(self.io);
-        for (self.custom_actions.items) |entry| {
+        const guard = self.custom_actions.lock(self.io);
+        defer guard.unlock(self.io);
+        for (guard.value.entries.items) |entry| {
             if (std.mem.eql(u8, entry.name, name)) return entry.function;
         }
         return null;
@@ -2024,9 +2026,9 @@ pub const Host = struct {
 
     fn lookupCustomActionParam(ctx: *anyopaque, name: []const u8, param: []const u8) ?i32 {
         const self: *Host = @ptrCast(@alignCast(ctx));
-        self.custom_actions_lock.lockUncancelable(self.io);
-        defer self.custom_actions_lock.unlock(self.io);
-        for (self.custom_actions.items) |entry| {
+        const guard = self.custom_actions.lock(self.io);
+        defer guard.unlock(self.io);
+        for (guard.value.entries.items) |entry| {
             if (!std.mem.eql(u8, entry.name, name)) continue;
             for (entry.params) |p| {
                 if (std.mem.eql(u8, p.param.name, param)) return p.options_ref;
@@ -2143,9 +2145,9 @@ pub const Host = struct {
             const self: *Posted = @fieldParentPtr("work", work);
             const host = work.host;
             {
-                host.posted_lock.lockUncancelable(host.io);
-                defer host.posted_lock.unlock(host.io);
-                host.posted.remove(&self.node);
+                const guard = host.posted.lock(host.io);
+                defer guard.unlock(host.io);
+                guard.value.remove(&self.node);
             }
             if (request.failure != null) switch (self.run) {
                 .key, .ui_result => host.showLine(.err, work.message()),
@@ -2325,17 +2327,17 @@ pub const Host = struct {
         request.finish = T.finish;
         request.ended = Posted.end;
         {
-            self.posted_lock.lockUncancelable(self.io);
-            defer self.posted_lock.unlock(self.io);
-            self.posted.append(&posted.node);
+            const guard = self.posted.lock(self.io);
+            defer guard.unlock(self.io);
+            guard.value.append(&posted.node);
         }
         self.lua_actor.post(request);
     }
 
     fn stopPosted(self: *Host, only: ?std.meta.Tag(@FieldType(Posted, "run"))) void {
-        self.posted_lock.lockUncancelable(self.io);
-        defer self.posted_lock.unlock(self.io);
-        var next = self.posted.first;
+        const guard = self.posted.lock(self.io);
+        defer guard.unlock(self.io);
+        var next = guard.value.first;
         while (next) |node| : (next = node.next) {
             const posted: *Posted = @alignCast(@fieldParentPtr("node", node));
             if (only == null or posted.run == only.?) posted.work.request.cancel.set(self.io);
@@ -2379,9 +2381,9 @@ pub const Host = struct {
     };
 
     fn awaitedBy(self: *Host, id: u32) ?[]const u8 {
-        self.waits_lock.lockUncancelable(self.io);
-        defer self.waits_lock.unlock(self.io);
-        const wait = self.waits.get(id) orelse return null;
+        const guard = self.waits.lock(self.io);
+        defer guard.unlock(self.io);
+        const wait = guard.value.get(id) orelse return null;
         return wait.hook;
     }
 
@@ -2392,9 +2394,9 @@ pub const Host = struct {
         c.lua_pushnil(state);
         c.lua_rawseti(state, -2, id);
         c.lua_settop(state, -2);
-        self.waits_lock.lockUncancelable(self.io);
-        defer self.waits_lock.unlock(self.io);
-        const wait = self.waits.getPtr(id) orelse return;
+        const guard = self.waits.lock(self.io);
+        defer guard.unlock(self.io);
+        const wait = guard.value.getPtr(id) orelse return;
         if (wait.done) return;
         wait.done = true;
         defer wait.answered.set(self.io);
@@ -2424,9 +2426,9 @@ pub const Host = struct {
         const kept: error{ Interrupted, Taken, OutOfMemory }!void = kept: {
             if (self.vm.stopped != null) break :kept error.Interrupted;
             if (self.lua_actor.running.?.stopped != null) break :kept error.Interrupted;
-            self.waits_lock.lockUncancelable(self.io);
-            defer self.waits_lock.unlock(self.io);
-            const entry = self.waits.getOrPut(self.gpa, id) catch |err| break :kept err;
+            const guard = self.waits.lock(self.io);
+            defer guard.unlock(self.io);
+            const entry = guard.value.getOrPut(self.gpa, id) catch |err| break :kept err;
             if (entry.found_existing) break :kept error.Taken;
             entry.value_ptr.* = .{ .hook = hook_name, .answered = answered };
             break :kept {};
@@ -2468,13 +2470,12 @@ pub const Host = struct {
             answered.waitUncancelable(self.io);
         }
         const ended = blk: {
-            self.waits_lock.lockUncancelable(self.io);
-            defer self.waits_lock.unlock(self.io);
-            const wait = self.waits.get(id).?;
+            const guard = self.waits.lock(self.io);
+            defer guard.unlock(self.io);
+            const wait = guard.value.get(id).?;
             if (!wait.done) break :blk null;
-            break :blk self.waits.fetchRemove(id).?.value;
+            break :blk guard.value.fetchRemove(id).?.value;
         } orelse {
-            // Drop before recanceling so `removeDialog` runs on the actor.
             self.dropWait(id);
             if (canceled) self.io.recancel();
             return "interrupted by the user";
@@ -2487,9 +2488,9 @@ pub const Host = struct {
 
     /// Refuses the wait for dialog `id` with `reason`, from any task.
     fn refuseWait(self: *Host, id: u32, reason: []const u8) void {
-        self.waits_lock.lockUncancelable(self.io);
-        defer self.waits_lock.unlock(self.io);
-        const wait = self.waits.getPtr(id) orelse return;
+        const guard = self.waits.lock(self.io);
+        defer guard.unlock(self.io);
+        const wait = guard.value.getPtr(id) orelse return;
         if (wait.done) return;
         wait.done = true;
         wait.refused = reason;
@@ -2500,9 +2501,9 @@ pub const Host = struct {
     fn dropWait(self: *Host, id: u32) void {
         if (self.core.close_dialog) |close| close(self.core.ctx, id);
         self.removeDialog(id);
-        self.waits_lock.lockUncancelable(self.io);
-        defer self.waits_lock.unlock(self.io);
-        const ended = self.waits.fetchRemove(id).?.value;
+        const guard = self.waits.lock(self.io);
+        defer guard.unlock(self.io);
+        const ended = guard.value.fetchRemove(id).?.value;
         if (ended.reason) |text| self.gpa.free(text);
     }
 
@@ -5460,11 +5461,7 @@ fn registerAction(state_or_null: ?State) callconv(.c) c_int {
         c.luaL_unref(state, c.LUA_REGISTRYINDEX, ref);
         outOfMemory(state);
     };
-    const changed = blk: {
-        host.custom_actions_lock.lockUncancelable(host.io);
-        defer host.custom_actions_lock.unlock(host.io);
-        break :blk host.actions_changed;
-    };
+    const changed = host.custom_actions.load(host.io).changed;
     if (changed) |cb| cb.notify(cb.ctx);
     return 0;
 }
@@ -5542,9 +5539,10 @@ fn storeCustomAction(
         params_done += 1;
     }
 
-    host.custom_actions_lock.lockUncancelable(host.io);
-    defer host.custom_actions_lock.unlock(host.io);
-    for (host.custom_actions.items) |*existing| {
+    const guard = host.custom_actions.lock(host.io);
+    defer guard.unlock(host.io);
+    const entries = &guard.value.entries;
+    for (entries.items) |*existing| {
         if (!std.mem.eql(u8, existing.name, owned_name)) continue;
         existing.deinit(host.gpa);
         existing.* = .{
@@ -5558,7 +5556,7 @@ fn storeCustomAction(
         };
         return;
     }
-    try host.custom_actions.append(host.gpa, .{
+    try entries.append(host.gpa, .{
         .name = owned_name,
         .label = owned_label,
         .description = owned_desc,
@@ -11246,7 +11244,7 @@ test "example extensions load and run their tools and hooks" {
 
     // An extension action that launches the web UI.
     var saw_web = false;
-    for (t.host.custom_actions.items) |action| {
+    for (t.host.custom_actions.inner.entries.items) |action| {
         if (std.mem.eql(u8, action.name, "web")) saw_web = true;
     }
     try testing.expect(saw_web);
@@ -14653,7 +14651,7 @@ test "a tool_call hook that catches the interrupt stops before its dialog" {
         const blocked = t.call("act", "{}");
         try testing.expectEqualStrings("not run: the hook init.lua:3 failed in tool_call", blocked.text);
         try testing.expectEqual(0, fake.opened.items.len);
-        try testing.expectEqual(0, t.host.waits.count());
+        try testing.expectEqual(0, t.host.waits.inner.count());
         t.dir.abort.reset();
         try t.loadClean("assert(not ran)");
     }
@@ -14668,7 +14666,7 @@ test "an answer that cannot be kept blocks the call" {
         try t.init(io, .{});
         defer t.deinit();
         var answered: Io.Event = .unset;
-        try t.host.waits.put(t.host.gpa, 7, .{ .hook = "test", .answered = &answered });
+        try t.host.waits.inner.put(t.host.gpa, 7, .{ .hook = "test", .answered = &answered });
         const gpa = t.host.gpa;
         var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
         const Finish = struct {
@@ -14700,7 +14698,7 @@ test "a canceled wait for a dialog's answer stays canceled" {
         try t.init(io, .{});
         defer t.deinit();
         var answered: Io.Event = .unset;
-        try t.host.waits.put(t.host.gpa, 7, .{ .hook = "test", .answered = &answered });
+        try t.host.waits.inner.put(t.host.gpa, 7, .{ .hook = "test", .answered = &answered });
         const Waiter = struct {
             fn run(host: *Host, answer: *Io.Event, abort: *const Latch) error{Canceled}!void {
                 _ = host.awaitDialog(testing.allocator, 7, answer, abort);
@@ -14709,7 +14707,7 @@ test "a canceled wait for a dialog's answer stays canceled" {
         };
         var waiting = try io.concurrent(Waiter.run, .{ t.host, &answered, &t.dir.abort });
         try testing.expectError(error.Canceled, waiting.cancel(io));
-        try testing.expectEqual(0, t.host.waits.count());
+        try testing.expectEqual(0, t.host.waits.inner.count());
     }
 }
 
@@ -14722,7 +14720,7 @@ test "without memory for a dialog reply, the delivery fails and the waiting hook
         try t.init(io, .{});
         defer t.deinit();
         var answered: Io.Event = .unset;
-        try t.host.waits.put(t.host.gpa, 7, .{ .hook = "test", .answered = &answered });
+        try t.host.waits.inner.put(t.host.gpa, 7, .{ .hook = "test", .answered = &answered });
         const gpa = t.host.gpa;
         var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
         var ended: EndedEvent = .{ .io = io };
@@ -15250,9 +15248,11 @@ test "sandbox command function can return a dialog with or without rules and clo
         const RunDialog = struct {
             fn waitForWait(host: *Host, id: u32) !void {
                 for (0..500) |_| {
-                    host.waits_lock.lockUncancelable(host.io);
-                    const waiting = host.waits.contains(id);
-                    host.waits_lock.unlock(host.io);
+                    const waiting = blk: {
+                        const guard = host.waits.lock(host.io);
+                        defer guard.unlock(host.io);
+                        break :blk guard.value.contains(id);
+                    };
                     if (waiting) return;
                     try host.io.sleep(.fromMilliseconds(2), .awake);
                 }
@@ -15337,7 +15337,7 @@ test "sandbox command function can return a dialog with or without rules and clo
             abandoned.set(io);
             try testing.expectEqual(@as(?sandbox.Decision, null), try task.await(io));
             try testing.expect(fake.closedContains(id));
-            try testing.expectEqual(@as(usize, 0), t.host.waits.count());
+            try testing.expectEqual(@as(usize, 0), t.host.waits.inner.count());
         }
 
         for ([_][]const u8{ "bad_rules", "bad_field" }) |mode| {
@@ -15356,7 +15356,7 @@ test "sandbox command function can return a dialog with or without rules and clo
             try testing.expectEqual(notices_before + 1, t.host.notices.items.len);
             try testing.expectEqual(opened_before + 1, fake.openedCount());
             try testing.expect(fake.closedContains(fake.last().id));
-            try testing.expectEqual(@as(usize, 0), t.host.waits.count());
+            try testing.expectEqual(@as(usize, 0), t.host.waits.inner.count());
         }
     }
 }

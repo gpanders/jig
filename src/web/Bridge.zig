@@ -38,7 +38,7 @@ pub const Client = struct {
     sock_path: []u8,
     session_id: []u8,
     was_spawned: bool,
-    write_lock: Io.Mutex = .init,
+    write_lock: Locked(void) = .init({}),
     queue: Locked(QueueState) = .init(.{}),
     closed: std.atomic.Value(bool) = .init(false),
     disconnect_started: std.atomic.Value(bool) = .init(false),
@@ -160,8 +160,8 @@ pub const Client = struct {
     }
 
     fn writeLine(self: *Client, json_line: []const u8) bool {
-        self.write_lock.lockUncancelable(self.io);
-        defer self.write_lock.unlock(self.io);
+        const guard = self.write_lock.lock(self.io);
+        defer guard.unlock(self.io);
         if (self.closed.load(.acquire)) return false;
         var buf: [4096]u8 = undefined;
         var writer = self.stream.writer(self.io, &buf);
@@ -214,8 +214,7 @@ io: Io,
 runtime_parent: []const u8,
 cores: ?*Cores = null,
 disconnect_grace_ms: u64 = 2_000,
-lock: Io.Mutex = .init,
-clients: std.array_hash_map.String(*Client) = .empty,
+clients: Locked(std.array_hash_map.String(*Client)) = .init(.empty),
 stopping: std.atomic.Value(bool) = .init(false),
 grace: Io.Group = .init,
 
@@ -230,7 +229,7 @@ pub fn init(target: *Bridge, gpa: Allocator, io: Io, runtime_parent: []const u8)
 pub fn deinit(self: *Bridge) void {
     self.closeAll();
     self.grace.cancel(self.io);
-    self.clients.deinit(self.gpa);
+    self.clients.inner.deinit(self.gpa);
     self.* = undefined;
 }
 
@@ -275,36 +274,26 @@ pub fn connect(self: *Bridge, arena: Allocator, sid: []const u8, target: Cores.T
     };
     errdefer client.release();
 
-    self.lock.lockUncancelable(self.io);
-    if (self.stopping.load(.acquire)) {
-        self.lock.unlock(self.io);
-        return error.Stopping;
+    {
+        const guard = self.clients.lock(self.io);
+        defer guard.unlock(self.io);
+        if (self.stopping.load(.acquire)) return error.Stopping;
+        try connect_tw.check(.stopping);
+        try connect_tw.check(.clients_put);
+        try guard.value.put(self.gpa, client.tokenSlice(), client);
     }
-    connect_tw.check(.stopping) catch |err| {
-        self.lock.unlock(self.io);
-        return err;
-    };
-    connect_tw.check(.clients_put) catch |err| {
-        self.lock.unlock(self.io);
-        return err;
-    };
-    self.clients.put(self.gpa, client.tokenSlice(), client) catch |err| {
-        self.lock.unlock(self.io);
-        return err;
-    };
-    self.lock.unlock(self.io);
 
     client.reader_task = blk: {
         connect_tw.check(.spawn_reader) catch |err| {
-            self.lock.lockUncancelable(self.io);
-            _ = self.clients.swapRemove(client.tokenSlice());
-            self.lock.unlock(self.io);
+            const guard = self.clients.lock(self.io);
+            defer guard.unlock(self.io);
+            _ = guard.value.swapRemove(client.tokenSlice());
             return err;
         };
         break :blk self.io.concurrent(Client.readLoop, .{client}) catch |err| {
-            self.lock.lockUncancelable(self.io);
-            _ = self.clients.swapRemove(client.tokenSlice());
-            self.lock.unlock(self.io);
+            const guard = self.clients.lock(self.io);
+            defer guard.unlock(self.io);
+            _ = guard.value.swapRemove(client.tokenSlice());
             return err;
         };
     };
@@ -318,10 +307,13 @@ pub const SendResult = enum {
 };
 
 pub fn send(self: *Bridge, client_token: []const u8, json_line: []const u8) SendResult {
-    self.lock.lockUncancelable(self.io);
-    const client = self.clients.get(client_token);
-    if (client) |c| c.retain();
-    self.lock.unlock(self.io);
+    const client = blk: {
+        const guard = self.clients.lock(self.io);
+        defer guard.unlock(self.io);
+        const found = guard.value.get(client_token);
+        if (found) |c| c.retain();
+        break :blk found;
+    };
 
     const found = client orelse return .unknown_client;
     defer found.release();
@@ -329,11 +321,15 @@ pub fn send(self: *Bridge, client_token: []const u8, json_line: []const u8) Send
 }
 
 pub fn disconnect(self: *Bridge, client: *Client) void {
-    self.lock.lockUncancelable(self.io);
-    _ = self.clients.swapRemove(client.tokenSlice());
-    const already = client.disconnect_started.swap(true, .acq_rel);
-    const immediate = self.stopping.load(.acquire) or self.disconnect_grace_ms == 0;
-    self.lock.unlock(self.io);
+    const already, const immediate = blk: {
+        const guard = self.clients.lock(self.io);
+        defer guard.unlock(self.io);
+        _ = guard.value.swapRemove(client.tokenSlice());
+        break :blk .{
+            client.disconnect_started.swap(true, .acq_rel),
+            self.stopping.load(.acquire) or self.disconnect_grace_ms == 0,
+        };
+    };
     if (already) return;
 
     if (immediate) {
@@ -362,9 +358,9 @@ fn finishClient(client: *Client) void {
 }
 
 pub fn hasClients(self: *Bridge) bool {
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
-    return self.clients.count() > 0;
+    const guard = self.clients.lock(self.io);
+    defer guard.unlock(self.io);
+    return guard.value.count() > 0;
 }
 
 pub fn notifyReload(self: *Bridge, timeout_ms: u64) void {
@@ -411,10 +407,10 @@ pub fn closeAll(self: *Bridge) void {
 }
 
 fn snapshotClients(self: *Bridge) []*Client {
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
-    const list = self.gpa.alloc(*Client, self.clients.count()) catch return &.{};
-    for (self.clients.values(), 0..) |client, i| {
+    const guard = self.clients.lock(self.io);
+    defer guard.unlock(self.io);
+    const list = self.gpa.alloc(*Client, guard.value.count()) catch return &.{};
+    for (guard.value.values(), 0..) |client, i| {
         client.retain();
         list[i] = client;
     }

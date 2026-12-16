@@ -5,6 +5,7 @@ const std = @import("std");
 
 const Bridge = @import("Bridge.zig");
 const Cores = @import("Cores.zig");
+const Locked = @import("../base/Locked.zig").Locked;
 const browser = @import("../base/browser.zig");
 const cli = @import("../base/cli.zig");
 const workaround = @import("../base/workaround.zig");
@@ -651,12 +652,15 @@ pub const App = struct {
     cores: Cores,
     bridge: Bridge,
     connections: Io.Group = .init,
-    streams_lock: Io.Mutex = .init,
-    active_streams: std.ArrayList(Io.net.Stream) = .empty,
-    closing_streams: bool = false,
+    streams: Locked(StreamsState) = .init(.{}),
     stop_requested: std.atomic.Value(bool) = .init(false),
     reload_requested: std.atomic.Value(bool) = .init(false),
     wake: Io.Event = .unset,
+
+    const StreamsState = struct {
+        active: std.ArrayList(Io.net.Stream) = .empty,
+        closing: bool = false,
+    };
 
     pub fn init(
         self: *App,
@@ -686,7 +690,7 @@ pub const App = struct {
     }
 
     pub fn close(self: *App) u8 {
-        self.active_streams.deinit(self.gpa);
+        self.streams.inner.active.deinit(self.gpa);
         self.bridge.deinit();
         self.listener.deinit(self.io);
         const code = self.cores.close();
@@ -695,7 +699,7 @@ pub const App = struct {
     }
 
     pub fn prepareReload(self: *App, arena: Allocator) !Cores.ReloadHandover {
-        self.active_streams.deinit(self.gpa);
+        self.streams.inner.active.deinit(self.gpa);
         self.bridge.deinit();
         self.listener.deinit(self.io);
         const handover = try self.cores.prepareReload(arena);
@@ -734,29 +738,29 @@ pub const App = struct {
     }
 
     fn registerStream(self: *App, stream: Io.net.Stream) bool {
-        self.streams_lock.lockUncancelable(self.io);
-        defer self.streams_lock.unlock(self.io);
-        if (self.closing_streams) return false;
-        self.active_streams.append(self.gpa, stream) catch return false;
+        const guard = self.streams.lock(self.io);
+        defer guard.unlock(self.io);
+        if (guard.value.closing) return false;
+        guard.value.active.append(self.gpa, stream) catch return false;
         return true;
     }
 
     fn unregisterStream(self: *App, stream: Io.net.Stream) void {
-        self.streams_lock.lockUncancelable(self.io);
-        defer self.streams_lock.unlock(self.io);
-        for (self.active_streams.items, 0..) |item, idx| {
+        const guard = self.streams.lock(self.io);
+        defer guard.unlock(self.io);
+        for (guard.value.active.items, 0..) |item, idx| {
             if (item.socket.handle == stream.socket.handle) {
-                _ = self.active_streams.swapRemove(idx);
+                _ = guard.value.active.swapRemove(idx);
                 return;
             }
         }
     }
 
     fn shutdownStreams(self: *App) void {
-        self.streams_lock.lockUncancelable(self.io);
-        defer self.streams_lock.unlock(self.io);
-        self.closing_streams = true;
-        for (self.active_streams.items) |stream| {
+        const guard = self.streams.lock(self.io);
+        defer guard.unlock(self.io);
+        guard.value.closing = true;
+        for (guard.value.active.items) |stream| {
             // ziglint-ignore: Z026
             stream.shutdown(self.io, .both) catch {};
         }

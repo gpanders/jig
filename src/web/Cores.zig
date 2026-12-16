@@ -44,9 +44,8 @@ pub const SpawnedCore = struct {
     gpa: Allocator,
     io: Io,
     process: std.process.Child,
-    stdin: ?Io.File,
+    stdin: Locked(?Io.File),
     stdout: Io.File,
-    stdin_lock: Io.Mutex = .init,
     state: Locked(State) = .init(.{}),
     keep_fds: std.atomic.Value(bool) = .init(false),
     changed: *Io.Event,
@@ -125,7 +124,7 @@ pub const SpawnedCore = struct {
             .gpa = gpa,
             .io = io,
             .process = child,
-            .stdin = stdin,
+            .stdin = .init(stdin),
             .stdout = stdout,
             .changed = changed,
         };
@@ -174,7 +173,7 @@ pub const SpawnedCore = struct {
             .gpa = gpa,
             .io = io,
             .process = process,
-            .stdin = stdin_file,
+            .stdin = .init(stdin_file),
             .stdout = stdout_file,
             .changed = changed,
             .state = .init(.{ .id = owned_id }),
@@ -289,9 +288,9 @@ pub const SpawnedCore = struct {
     }
 
     fn writeStatusRequest(self: *SpawnedCore, req_id: u32) bool {
-        self.stdin_lock.lockUncancelable(self.io);
-        defer self.stdin_lock.unlock(self.io);
-        const stdin = self.stdin orelse return false;
+        const guard = self.stdin.lock(self.io);
+        defer guard.unlock(self.io);
+        const stdin = guard.value.* orelse return false;
         var buf: [128]u8 = undefined;
         var writer = stdin.writerStreaming(self.io, &buf);
         wire.writeRequest(&writer.interface, .{ .id = req_id, .method = .{ .status = .{} } }) catch return false;
@@ -340,12 +339,9 @@ pub const SpawnedCore = struct {
     }
 
     pub fn closeAndDestroy(self: *SpawnedCore) u8 {
-        self.stdin_lock.lockUncancelable(self.io);
-        if (self.stdin) |stdin| {
+        if (self.stdin.swap(self.io, null)) |stdin| {
             stdin.close(self.io);
-            self.stdin = null;
         }
-        self.stdin_lock.unlock(self.io);
 
         const timed_out = wait: {
             const deadline_ms = Io.Clock.awake.now(self.io).toMilliseconds() + 5_000;
@@ -401,9 +397,8 @@ base_args: []const []const u8,
 runtime_parent: []const u8,
 sessions_root: ?[]const u8,
 first: ?First = null,
-started: std.ArrayList(*SpawnedCore) = .empty,
-lock: Io.Mutex = .init,
-open_lock: Io.Mutex = .init,
+started: Locked(std.ArrayList(*SpawnedCore)) = .init(.empty),
+open_lock: Locked(void) = .init({}),
 changed: Io.Event = .unset,
 
 pub fn init(
@@ -430,9 +425,11 @@ pub fn init(
 
 pub fn close(self: *Cores) u8 {
     const gpa = self.gpa;
-    self.lock.lockUncancelable(self.io);
-    const list = self.started.toOwnedSlice(gpa) catch &.{};
-    self.lock.unlock(self.io);
+    const list = blk: {
+        const guard = self.started.lock(self.io);
+        defer guard.unlock(self.io);
+        break :blk guard.value.toOwnedSlice(gpa) catch &.{};
+    };
     defer gpa.free(list);
 
     var first_code: u8 = 0;
@@ -452,9 +449,11 @@ pub const ReloadHandover = struct {
 
 pub fn prepareReload(self: *Cores, arena: Allocator) !ReloadHandover {
     const gpa = self.gpa;
-    self.lock.lockUncancelable(self.io);
-    const list = self.started.toOwnedSlice(gpa) catch &.{};
-    self.lock.unlock(self.io);
+    const list = blk: {
+        const guard = self.started.lock(self.io);
+        defer guard.unlock(self.io);
+        break :blk guard.value.toOwnedSlice(gpa) catch &.{};
+    };
     defer gpa.free(list);
 
     var kept: std.ArrayList(KeptCore) = .empty;
@@ -462,7 +461,7 @@ pub fn prepareReload(self: *Cores, arena: Allocator) !ReloadHandover {
     errdefer for (files.items) |file| file.close(self.io);
 
     for (list) |core| {
-        if (!core.isRunning() or core.stdin == null) {
+        if (!core.isRunning() or core.stdin.inner == null) {
             _ = core.closeAndDestroy();
             continue;
         }
@@ -473,7 +472,7 @@ pub fn prepareReload(self: *Cores, arena: Allocator) !ReloadHandover {
             _ = core.closeAndDestroy();
             continue;
         }
-        const stdin_file = core.stdin.?;
+        const stdin_file = core.stdin.inner.?;
         const stdout_file = core.stdout;
         const pid: u32 = if (core.process.id) |id| std.math.cast(u32, id) orelse 0 else 0;
         const sid = if (core.state.inner.id) |s| try arena.dupe(u8, s) else "";
@@ -498,9 +497,9 @@ pub fn prepareReload(self: *Cores, arena: Allocator) !ReloadHandover {
 pub fn adoptCore(self: *Cores, kept: KeptCore) !*SpawnedCore {
     const core = try SpawnedCore.adopt(self.gpa, self.io, kept, &self.changed);
     errdefer _ = core.closeAndDestroy();
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
-    try self.started.append(self.gpa, core);
+    const guard = self.started.lock(self.io);
+    defer guard.unlock(self.io);
+    try guard.value.append(self.gpa, core);
     return core;
 }
 
@@ -520,17 +519,17 @@ pub fn startCore(self: *Cores, extra_args: []const []const u8, cwd_path: ?[]cons
     const core = try SpawnedCore.start(self.gpa, self.io, argv.items, cwd_path, self.env, &self.changed);
     errdefer _ = core.closeAndDestroy();
     _ = try core.socketPath(arena, self.runtime_parent, 10_000);
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
+    const guard = self.started.lock(self.io);
+    defer guard.unlock(self.io);
     try start_core_tw.check(.append_started);
-    try self.started.append(self.gpa, core);
+    try guard.value.append(self.gpa, core);
     return core;
 }
 
 pub fn running(self: *Cores) bool {
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
-    for (self.started.items) |core| {
+    const guard = self.started.lock(self.io);
+    defer guard.unlock(self.io);
+    for (guard.value.items) |core| {
         if (core.isRunning()) return true;
     }
     return false;
@@ -545,14 +544,14 @@ pub fn firstLiveAlive(self: *const Cores) bool {
 }
 
 pub fn findSpawned(self: *Cores, sid: []const u8) ?*SpawnedCore {
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
-    for (self.started.items) |core| {
+    const guard = self.started.lock(self.io);
+    defer guard.unlock(self.io);
+    for (guard.value.items) |core| {
         const matches = blk: {
-            const guard = core.state.lock(self.io);
-            defer guard.unlock(self.io);
-            if (guard.value.ended) break :blk false;
-            break :blk if (guard.value.id) |id| std.mem.eql(u8, id, sid) else false;
+            const state_guard = core.state.lock(self.io);
+            defer state_guard.unlock(self.io);
+            if (state_guard.value.ended) break :blk false;
+            break :blk if (state_guard.value.id) |id| std.mem.eql(u8, id, sid) else false;
         };
         if (matches) return core;
     }
@@ -578,8 +577,8 @@ pub const OpenError = error{ NotFound, Unavailable, OutOfMemory };
 /// Ensures a core is running `sid` (or picks a default session when `sid` is empty).
 /// Returns null when no live session exists and no target core is attached.
 pub fn openSession(self: *Cores, arena: Allocator, sid: []const u8, cwd: ?[]const u8) OpenError!?[]const u8 {
-    self.open_lock.lockUncancelable(self.io);
-    defer self.open_lock.unlock(self.io);
+    const open_guard = self.open_lock.lock(self.io);
+    defer open_guard.unlock(self.io);
 
     if (sid.len == 0) return self.openDefault(arena);
     if (std.mem.eql(u8, sid, "new")) {
@@ -644,31 +643,33 @@ pub fn unloadSession(
     ctx: *anyopaque,
     on_disconnect: *const fn (*anyopaque, []const u8) void,
 ) UnloadError!void {
-    self.open_lock.lockUncancelable(self.io);
-    defer self.open_lock.unlock(self.io);
+    const open_guard = self.open_lock.lock(self.io);
+    defer open_guard.unlock(self.io);
 
     if (!session_dirs.validSessionId(sid)) return error.NotFound;
 
-    self.lock.lockUncancelable(self.io);
-    var found: ?*SpawnedCore = null;
-    for (self.started.items, 0..) |core, idx| {
-        const matches = blk: {
-            const guard = core.state.lock(self.io);
-            defer guard.unlock(self.io);
-            break :blk if (guard.value.id) |id| std.mem.eql(u8, id, sid) else false;
-        };
-        if (matches) {
-            found = self.started.swapRemove(idx);
-            if (self.first) |first| switch (first) {
-                .spawned => |first_core| if (first_core == found.?) {
-                    self.first = null;
-                },
-                .live => {},
+    const found = blk: {
+        const guard = self.started.lock(self.io);
+        defer guard.unlock(self.io);
+        for (guard.value.items, 0..) |core, idx| {
+            const matches = match: {
+                const state_guard = core.state.lock(self.io);
+                defer state_guard.unlock(self.io);
+                break :match if (state_guard.value.id) |id| std.mem.eql(u8, id, sid) else false;
             };
-            break;
+            if (matches) {
+                const removed = guard.value.swapRemove(idx);
+                if (self.first) |first| switch (first) {
+                    .spawned => |first_core| if (first_core == removed) {
+                        self.first = null;
+                    },
+                    .live => {},
+                };
+                break :blk removed;
+            }
         }
-    }
-    self.lock.unlock(self.io);
+        break :blk null;
+    };
 
     if (found) |core| {
         on_disconnect(ctx, sid);
@@ -680,14 +681,16 @@ pub fn unloadSession(
     const sock = try Io.Dir.path.join(arena, &.{ self.runtime_parent, sid, "sock" });
     if (!socketAccepts(self.io, sock)) return error.NotLoaded;
 
-    self.lock.lockUncancelable(self.io);
-    if (self.first) |first| switch (first) {
-        .live => |first_sock| if (std.mem.eql(u8, first_sock, sock)) {
-            self.first = null;
-        },
-        .spawned => {},
-    };
-    self.lock.unlock(self.io);
+    {
+        const guard = self.started.lock(self.io);
+        defer guard.unlock(self.io);
+        if (self.first) |first| switch (first) {
+            .live => |first_sock| if (std.mem.eql(u8, first_sock, sock)) {
+                self.first = null;
+            },
+            .spawned => {},
+        };
+    }
 
     on_disconnect(ctx, sid);
     try stopLiveSocket(self.gpa, self.io, sock);
@@ -764,8 +767,8 @@ pub const DeleteError = error{ NotFound, Busy, Failed, OutOfMemory };
 
 /// Deletes the saved session `sid` from disk when no live core holds it.
 pub fn deleteSession(self: *Cores, arena: Allocator, sid: []const u8) DeleteError!void {
-    self.open_lock.lockUncancelable(self.io);
-    defer self.open_lock.unlock(self.io);
+    const open_guard = self.open_lock.lock(self.io);
+    defer open_guard.unlock(self.io);
 
     if (!session_dirs.validSessionId(sid)) return error.NotFound;
     if (self.findSpawned(sid) != null) return error.Busy;
