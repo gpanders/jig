@@ -12370,7 +12370,7 @@ test "interrupt and stop run only during a run while compact runs only while idl
 /// Collects copies of the results of UI actions.
 const UiResults = struct {
     io: std.Io,
-    mutex: std.Io.Mutex = .init,
+    mutex: Locked(void) = .init({}),
     results: std.ArrayList(Core.UiResult) = .empty,
 
     fn handler(self: *UiResults) Core.UiResultHandler {
@@ -12381,8 +12381,8 @@ const UiResults = struct {
         const self: *UiResults = @ptrCast(@alignCast(ctx));
         defer ended.call();
         const copy = try result.dupe(testing.allocator);
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        const guard = self.mutex.lock(self.io);
+        defer guard.unlock(self.io);
         self.results.append(testing.allocator, copy) catch {
             copy.deinit(testing.allocator);
             return error.OutOfMemory;
@@ -12396,8 +12396,8 @@ const UiResults = struct {
     }
 
     fn count(self: *UiResults) usize {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        const guard = self.mutex.lock(self.io);
+        defer guard.unlock(self.io);
         return self.results.items.len;
     }
 
@@ -12406,8 +12406,8 @@ const UiResults = struct {
         const deadline = std.Io.Clock.awake.now(self.io).addDuration(.fromSeconds(5));
         while (std.Io.Clock.awake.now(self.io).compare(.lt, deadline)) {
             {
-                self.mutex.lockUncancelable(self.io);
-                defer self.mutex.unlock(self.io);
+                const guard = self.mutex.lock(self.io);
+                defer guard.unlock(self.io);
                 if (self.results.items.len >= wanted) return self.results.items[wanted - 1];
             }
             try std.Io.sleep(self.io, .fromMilliseconds(1), .awake);
@@ -12461,7 +12461,7 @@ fn lastOf(
 
 const DialogReplies = struct {
     io: std.Io,
-    mutex: std.Io.Mutex = .init,
+    mutex: Locked(void) = .init({}),
     replies: std.ArrayList(dialogs.Reply) = .empty,
 
     fn handler(self: *DialogReplies) Core.DialogHandler {
@@ -12471,8 +12471,8 @@ const DialogReplies = struct {
     fn deliver(ctx: *anyopaque, reply: dialogs.Reply, ended: dialogs.Ended) error{OutOfMemory}!void {
         const self: *DialogReplies = @ptrCast(@alignCast(ctx));
         defer ended.call();
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        const guard = self.mutex.lock(self.io);
+        defer guard.unlock(self.io);
         // ziglint-ignore: Z026
         self.replies.append(testing.allocator, reply.dupe(testing.allocator) catch return) catch {};
     }
@@ -12488,8 +12488,8 @@ const DialogReplies = struct {
         const deadline = std.Io.Clock.awake.now(self.io).addDuration(.fromSeconds(5));
         while (std.Io.Clock.awake.now(self.io).compare(.lt, deadline)) {
             {
-                self.mutex.lockUncancelable(self.io);
-                defer self.mutex.unlock(self.io);
+                const guard = self.mutex.lock(self.io);
+                defer guard.unlock(self.io);
                 if (self.replies.items.len >= count) return self.replies.items[count - 1];
             }
             try std.Io.sleep(self.io, .fromMilliseconds(1), .awake);
@@ -21251,7 +21251,7 @@ const Holding = struct {
     io: std.Io,
     entered: std.Io.Event = .unset,
     stopped: std.Io.Event = .unset,
-    mutex: std.Io.Mutex = .init,
+    mutex: Locked(void) = .init({}),
     ended: ?actions.Caller.Done = null,
 
     fn caller(self: *Holding) actions.Caller {
@@ -21272,8 +21272,8 @@ const Holding = struct {
     ) error{OutOfMemory}!void {
         const self: *Holding = @ptrCast(@alignCast(ctx));
         {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
+            const guard = self.mutex.lock(self.io);
+            defer guard.unlock(self.io);
             self.ended = done;
         }
         self.entered.set(self.io);
@@ -21288,8 +21288,8 @@ const Holding = struct {
     /// Ends the function that runs, if one runs.
     fn finish(self: *Holding) void {
         const done = done: {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
+            const guard = self.mutex.lock(self.io);
+            defer guard.unlock(self.io);
             const done = self.ended orelse return;
             self.ended = null;
             break :done done;
@@ -21859,7 +21859,7 @@ const RunCounts = struct {
 const AgentRuns = struct {
     io: std.Io,
     again: ?[]const u8 = null,
-    lock: std.Io.Mutex = .init,
+    lock: Locked(void) = .init({}),
     buffer: [1024]u8 = undefined,
     log: std.ArrayList(u8) = .empty,
     continued: bool = false,
@@ -21882,8 +21882,8 @@ const AgentRuns = struct {
         _: *Diagnostics,
     ) !?[]const u8 {
         const self: *AgentRuns = @ptrCast(@alignCast(ctx.?));
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        const guard = self.lock.lock(self.io);
+        defer guard.unlock(self.io);
         const again = self.again orelse return null;
         if (self.continued or !std.mem.eql(u8, run.agent_id.?, again)) return null;
         self.continued = true;
@@ -21896,14 +21896,14 @@ const AgentRuns = struct {
     }
 
     fn note(self: *AgentRuns, what: []const u8, run: tools.Context.Metadata) void {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        const guard = self.lock.lock(self.io);
+        defer guard.unlock(self.io);
         self.log.printAssumeCapacity("{s} {s};", .{ what, run.agent_id.? });
     }
 
     fn count(self: *AgentRuns, entry: []const u8) usize {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        const guard = self.lock.lock(self.io);
+        defer guard.unlock(self.io);
         return std.mem.count(u8, self.log.items, entry);
     }
 };

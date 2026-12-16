@@ -84,6 +84,7 @@ Normal builds (`zig build` and `bs build`) run `ziglint` and the checks in `lint
 - Build cross-task snapshots and deep copies via an exhaustive `switch` on `std.meta.FieldEnum(T)` instead of copying and patching fields, so new fields require explicit lifetime handling.
 - Keep arena-backed caches self-contained: copy borrowed slices into the arena and clear exposed pointers whenever the arena resets.
 - Use `Pending` (`src/base/pending.zig`) for ID-keyed cross-task request/reply tables instead of hand-rolling a mutex, map, and event waiter.
+- Wrap mutex-guarded state (and condition waits) in `Locked(T)` (`src/base/Locked.zig`) instead of bare `std.Io.Mutex` and `std.Io.Condition`. Use `Locked(void)` when a lock serializes external operations or guards fields across multiple objects. Pair every `lock`, `lockCancelable`, or `tryLock` with an immediate `defer guard.unlock(io);`, scoping the critical section in a block (`{ ... }` or `blk: { ... break :blk value; }`) when it does not span the whole function.
 - Prefer `std.Io.Event` over sleep-polling, and wake waiters on EOF or early exit. When a wrapper shell starts a background child whose pipe you read, close that descriptor in the wrapper (`exec >&-`) so an early child exit delivers EOF immediately.
 
 ## Docs

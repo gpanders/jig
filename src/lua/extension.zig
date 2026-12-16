@@ -13514,7 +13514,7 @@ test "jig.action supports visibility and declarative params with static and dyna
 /// Records the UI actions that a host runs and delivers their results.
 const FakeUiCore = struct {
     io: Io,
-    lock: Io.Mutex = .init,
+    lock: Locked(void) = .init({}),
     targets: u32 = 1,
     next: u32 = 1,
     handler: ?Core.UiResultHandler = null,
@@ -13534,8 +13534,8 @@ const FakeUiCore = struct {
         handler: ?Core.UiResultHandler,
     ) ?Core.UiCall {
         const self: *FakeUiCore = @ptrCast(@alignCast(ctx));
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        const guard = self.lock.lock(self.io);
+        defer guard.unlock(self.io);
         self.calls.print(testing.allocator, "{?d}|{s}|{s}|{s};", .{ peer, ui, name, args }) catch unreachable;
         if (self.targets == 0) return null;
         self.handler = handler;
@@ -13546,8 +13546,8 @@ const FakeUiCore = struct {
 
     fn cancel(ctx: *anyopaque, id: u32) void {
         const self: *FakeUiCore = @ptrCast(@alignCast(ctx));
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        const guard = self.lock.lock(self.io);
+        defer guard.unlock(self.io);
         self.cancelled.append(testing.allocator, id) catch unreachable;
     }
 
@@ -13568,8 +13568,8 @@ const FakeUiCore = struct {
     fn deliver(self: *FakeUiCore, result: Core.UiResult) !void {
         const handler = for (0..2000) |_| {
             {
-                self.lock.lockUncancelable(self.io);
-                defer self.lock.unlock(self.io);
+                const guard = self.lock.lock(self.io);
+                defer guard.unlock(self.io);
                 if (self.handler) |found| break found;
             }
             try Io.sleep(self.io, .fromMilliseconds(1), .awake);
@@ -13580,8 +13580,8 @@ const FakeUiCore = struct {
     }
 
     fn cancelledIds(self: *FakeUiCore) []const u32 {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        const guard = self.lock.lock(self.io);
+        defer guard.unlock(self.io);
         return self.cancelled.items;
     }
 };
@@ -13746,9 +13746,11 @@ test "a stopped wait for the results of a UI action cancels the call" {
         var answer: tools.Result = .{ .text = "unset", .is_error = false };
         var waiting = try io.concurrent(Check.run, .{ &t, &answer });
         for (0..2000) |_| {
-            fake.lock.lockUncancelable(io);
-            const started = fake.handler != null;
-            fake.lock.unlock(io);
+            const started = blk: {
+                const guard = fake.lock.lock(io);
+                defer guard.unlock(io);
+                break :blk fake.handler != null;
+            };
             if (started) break;
             try Io.sleep(io, .fromMilliseconds(1), .awake);
         }
@@ -13790,9 +13792,11 @@ test "cancelling a UI action wakes a waiting call:results() loop" {
         var answer: tools.Result = .{ .text = "unset", .is_error = false };
         var waiting = try io.concurrent(Check.run, .{ &t, &answer });
         for (0..2000) |_| {
-            fake.lock.lockUncancelable(io);
-            const started = fake.handler != null;
-            fake.lock.unlock(io);
+            const started = blk: {
+                const guard = fake.lock.lock(io);
+                defer guard.unlock(io);
+                break :blk fake.handler != null;
+            };
             if (started) break;
             try Io.sleep(io, .fromMilliseconds(1), .awake);
         }
@@ -13840,9 +13844,11 @@ test "concurrent call:results() waits on the same call handle fail" {
         var first_answer: tools.Result = .{ .text = "unset", .is_error = false };
         var first = try io.concurrent(Check.run, .{ &t, "first_wait", &first_answer });
         for (0..2000) |_| {
-            fake.lock.lockUncancelable(io);
-            const started = fake.handler != null;
-            fake.lock.unlock(io);
+            const started = blk: {
+                const guard = fake.lock.lock(io);
+                defer guard.unlock(io);
+                break :blk fake.handler != null;
+            };
             if (started) break;
             try Io.sleep(io, .fromMilliseconds(1), .awake);
         }
@@ -13897,7 +13903,7 @@ test "jig.ui.list returns the attached UIs and their actions" {
 /// Records the dialogs that a host opens and closes.
 const FakeDialoger = struct {
     io: Io,
-    lock: Io.Mutex = .init,
+    lock: Locked(void) = .init({}),
     arena: std.heap.ArenaAllocator = .init(testing.allocator),
     next: u32 = 1,
     opened: std.ArrayList(dialogs.Dialog) = .empty,
@@ -13909,8 +13915,8 @@ const FakeDialoger = struct {
 
     fn open(ctx: *anyopaque, dialog: dialogs.Dialog, _: dialogs.Handler) Allocator.Error!u32 {
         const self: *FakeDialoger = @ptrCast(@alignCast(ctx));
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        const guard = self.lock.lock(self.io);
+        defer guard.unlock(self.io);
         var copy = try dialog.dupe(self.arena.allocator());
         copy.id = self.next;
         self.next += 1;
@@ -13920,8 +13926,8 @@ const FakeDialoger = struct {
 
     fn close(ctx: *anyopaque, id: u32) void {
         const self: *FakeDialoger = @ptrCast(@alignCast(ctx));
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        const guard = self.lock.lock(self.io);
+        defer guard.unlock(self.io);
         self.closed.append(self.arena.allocator(), id) catch {}; // ziglint-ignore: Z026
     }
 
@@ -13931,20 +13937,20 @@ const FakeDialoger = struct {
     }
 
     fn last(self: *FakeDialoger) dialogs.Dialog {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        const guard = self.lock.lock(self.io);
+        defer guard.unlock(self.io);
         return self.opened.items[self.opened.items.len - 1];
     }
 
     fn openedCount(self: *FakeDialoger) usize {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        const guard = self.lock.lock(self.io);
+        defer guard.unlock(self.io);
         return self.opened.items.len;
     }
 
     fn closedContains(self: *FakeDialoger, id: u32) bool {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        const guard = self.lock.lock(self.io);
+        defer guard.unlock(self.io);
         return std.mem.findScalar(u32, self.closed.items, id) != null;
     }
 };
@@ -16438,8 +16444,7 @@ test "turn_end and run_end hooks run Lua loops and jig.exec after an interrupt" 
 
 const TestNoticeWaiter = struct {
     io: Io,
-    lock: Io.Mutex = .init,
-    cond: Io.Condition = .init,
+    lock: Locked(void) = .init({}),
     infos: usize = 0,
     errors: usize = 0,
     last_err: [128]u8 = undefined,
@@ -16447,8 +16452,8 @@ const TestNoticeWaiter = struct {
 
     fn send(ctx: *anyopaque, level: tools.Notify.Level, text: []const u8) void {
         const self: *TestNoticeWaiter = @ptrCast(@alignCast(ctx));
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        const guard = self.lock.lock(self.io);
+        defer guard.unlock(self.io);
         if (level == .err) {
             self.errors += 1;
             const n = @min(text.len, self.last_err.len);
@@ -16457,30 +16462,30 @@ const TestNoticeWaiter = struct {
         } else {
             self.infos += 1;
         }
-        self.cond.broadcast(self.io);
+        guard.broadcast(self.io);
     }
 
     fn waitInfos(self: *TestNoticeWaiter, target: usize) !void {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        const guard = self.lock.lock(self.io);
+        defer guard.unlock(self.io);
         const deadline: Io.Clock.Timestamp = .{
             .raw = Io.Timestamp.now(self.io, .awake).addDuration(.fromSeconds(5)),
             .clock = .awake,
         };
         while (self.infos < target) {
-            try self.cond.waitTimeout(self.io, &self.lock, .{ .deadline = deadline });
+            try guard.waitTimeout(self.io, .{ .deadline = deadline });
         }
     }
 
     fn waitErrors(self: *TestNoticeWaiter, target: usize) !void {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        const guard = self.lock.lock(self.io);
+        defer guard.unlock(self.io);
         const deadline: Io.Clock.Timestamp = .{
             .raw = Io.Timestamp.now(self.io, .awake).addDuration(.fromSeconds(5)),
             .clock = .awake,
         };
         while (self.errors < target) {
-            try self.cond.waitTimeout(self.io, &self.lock, .{ .deadline = deadline });
+            try guard.waitTimeout(self.io, .{ .deadline = deadline });
         }
     }
 };

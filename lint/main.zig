@@ -10,6 +10,7 @@ const platform = @import("platform.zig");
 const test_io = @import("test_io.zig");
 const ignores = @import("ignores.zig");
 const unwraps = @import("unwraps.zig");
+const locks = @import("locks.zig");
 
 const checkers = .{
     imports,
@@ -21,6 +22,7 @@ const checkers = .{
     test_io,
     ignores,
     unwraps,
+    locks,
 };
 
 const Config = config: {

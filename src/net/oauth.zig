@@ -1258,7 +1258,7 @@ const FakeOAuthServer = struct {
     task: Io.Future(void),
     clients: Io.Group = .init,
     stopped: std.atomic.Value(bool) = .init(false),
-    lock: Io.Mutex = .init,
+    lock: Locked(void) = .init({}),
     omit_s256: bool = false,
     advertise_iss: bool = true,
     rotate_refresh: bool = true,
@@ -1366,8 +1366,8 @@ const FakeOAuthServer = struct {
                 const doc = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
                 const redir = doc.object.get("redirect_uris").?.array.items[0].string;
                 {
-                    self.lock.lockUncancelable(self.io);
-                    defer self.lock.unlock(self.io);
+                    const guard = self.lock.lock(self.io);
+                    defer guard.unlock(self.io);
                     if (self.registered_redirect.len > 0) testing.allocator.free(self.registered_redirect);
                     self.registered_redirect = try testing.allocator.dupe(u8, redir);
                 }
@@ -1400,8 +1400,8 @@ const FakeOAuthServer = struct {
             if (std.mem.eql(u8, k, "resource")) resource = v;
         }
         {
-            self.lock.lockUncancelable(self.io);
-            defer self.lock.unlock(self.io);
+            const guard = self.lock.lock(self.io);
+            defer guard.unlock(self.io);
             if (verifier.len > 0) {
                 if (self.last_verifier.len > 0) testing.allocator.free(self.last_verifier);
                 self.last_verifier = try testing.allocator.dupe(u8, verifier);
@@ -1420,10 +1420,12 @@ const FakeOAuthServer = struct {
                 .{ .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} },
             );
         } else if (std.mem.eql(u8, grant, "refresh_token")) {
-            self.lock.lockUncancelable(self.io);
-            self.refresh_count += 1;
-            const count = self.refresh_count;
-            self.lock.unlock(self.io);
+            const count = blk: {
+                const guard = self.lock.lock(self.io);
+                defer guard.unlock(self.io);
+                self.refresh_count += 1;
+                break :blk self.refresh_count;
+            };
             const body = if (self.rotate_refresh)
                 try arena.print(
                     "{{\"access_token\":\"acc-{d}\",\"refresh_token\":\"ref-{d}\"," ++

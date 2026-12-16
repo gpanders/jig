@@ -131,4 +131,16 @@
             "tui/view/testing.zig",
         },
     },
+    .locks = .{
+        .root = "src",
+        .skip = .{
+            "base/Locked.zig",
+            "testing.zig",
+            "testing/Sim.zig",
+            "testing/GuardAllocator.zig",
+            "test_runner.zig",
+            "test_timing.zig",
+            "tui/view/testing.zig",
+        },
+    },
 }
