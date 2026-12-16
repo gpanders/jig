@@ -5,6 +5,7 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const protocol = @import("../protocol/protocol.zig");
+const Locked = @import("../base/Locked.zig").Locked;
 const owned = @import("../base/owned.zig");
 const trace = @import("../base/trace.zig");
 const tripwire = @import("../base/tripwire.zig");
@@ -6906,9 +6907,7 @@ const Timers = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     queue: *Queue = undefined,
-    armed: std.ArrayList(vxfw.Tick) = .empty,
-    mutex: std.Io.Mutex = .init,
-    changed: std.Io.Condition = .init,
+    armed: Locked(std.ArrayList(vxfw.Tick)) = .init(.empty),
     task: ?std.Io.Future(std.Io.Cancelable!void) = null,
 
     fn init(gpa: std.mem.Allocator, io: std.Io) Timers {
@@ -6917,7 +6916,7 @@ const Timers = struct {
 
     fn deinit(self: *Timers) void {
         self.stop();
-        self.armed.deinit(self.gpa);
+        self.armed.inner.deinit(self.gpa);
         self.* = undefined;
     }
 
@@ -6936,47 +6935,47 @@ const Timers = struct {
     }
 
     fn arm(self: *Timers, tick: vxfw.Tick) !void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        for (self.armed.items) |*armed| {
+        const guard = self.armed.lock(self.io);
+        defer guard.unlock(self.io);
+        for (guard.value.items) |*armed| {
             if (sameTimer(armed.widget, tick.widget)) {
                 armed.deadline = tick.deadline;
                 break;
             }
-        } else try self.armed.append(self.gpa, tick);
-        self.changed.signal(self.io);
+        } else try guard.value.append(self.gpa, tick);
+        guard.signal(self.io);
     }
 
     fn taskMain(self: *Timers) std.Io.Cancelable!void {
-        try self.mutex.lock(self.io);
-        defer self.mutex.unlock(self.io);
         while (true) {
-            if (self.armed.items.len == 0) {
-                try self.changed.wait(self.io, &self.mutex);
-                continue;
-            }
-            var first: usize = 0;
-            for (self.armed.items, 0..) |armed, index| {
-                if (armed.deadline.nanoseconds < self.armed.items[first].deadline.nanoseconds) {
-                    first = index;
+            const due = next: {
+                const guard = try self.armed.lockCancelable(self.io);
+                defer guard.unlock(self.io);
+                while (true) {
+                    if (guard.value.items.len == 0) {
+                        try guard.wait(self.io);
+                        continue;
+                    }
+                    var first: usize = 0;
+                    for (guard.value.items, 0..) |armed, index| {
+                        if (armed.deadline.nanoseconds < guard.value.items[first].deadline.nanoseconds) {
+                            first = index;
+                        }
+                    }
+                    const candidate = guard.value.items[first];
+                    if (std.Io.Timestamp.now(self.io, .awake).durationTo(candidate.deadline).nanoseconds > 0) {
+                        guard.waitTimeout(
+                            self.io,
+                            .{ .deadline = .{ .raw = candidate.deadline, .clock = .awake } },
+                        ) catch |err| switch (err) {
+                            error.Canceled => return error.Canceled,
+                            error.Timeout => {},
+                        };
+                        continue;
+                    }
+                    break :next guard.value.swapRemove(first);
                 }
-            }
-            const due = self.armed.items[first];
-            if (std.Io.Timestamp.now(self.io, .awake).durationTo(due.deadline).nanoseconds > 0) {
-                // Wakes early when a timer changes; a spurious wakeup only loops.
-                self.changed.waitTimeout(
-                    self.io,
-                    &self.mutex,
-                    .{ .deadline = .{ .raw = due.deadline, .clock = .awake } },
-                ) catch |err| switch (err) {
-                    error.Canceled => return error.Canceled,
-                    error.Timeout => {},
-                };
-                continue;
-            }
-            _ = self.armed.swapRemove(first);
-            self.mutex.unlock(self.io);
-            defer self.mutex.lockUncancelable(self.io);
+            };
             self.queue.push(.{ .tick = due.widget }) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 else => return,

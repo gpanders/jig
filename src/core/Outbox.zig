@@ -17,6 +17,7 @@
 const std = @import("std");
 
 const protocol = @import("../protocol/protocol.zig");
+const Locked = @import("../base/Locked.zig").Locked;
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -33,18 +34,19 @@ io: Io,
 client: ClientSink,
 limit_bytes: u32,
 report: Report,
-/// Guards the fields below.
-lock: Io.Mutex = .init,
-changed: Io.Condition = .init,
-entries: std.ArrayList(Entry) = .empty,
-bytes: u32 = 0,
-queued: u64 = 0,
-closed: bool = false,
-/// A `mark` waits for the messages queued before it.
-marked: bool = false,
-sync: Sync = .current,
-/// Set by `put` once the queue passed the hard limit. Later messages are freed.
-gave_up: bool = false,
+state: Locked(State) = .init(.{}),
+
+const State = struct {
+    entries: std.ArrayList(Entry) = .empty,
+    bytes: u32 = 0,
+    queued: u64 = 0,
+    closed: bool = false,
+    /// A `mark` waits for the messages queued before it.
+    marked: bool = false,
+    sync: Sync = .current,
+    /// Set by `put` once the queue passed the hard limit. Later messages are freed.
+    gave_up: bool = false,
+};
 
 /// Whether a message counts toward `limit_bytes`.
 pub const Budget = enum {
@@ -118,8 +120,8 @@ pub fn create(gpa: Allocator, io: Io, client: ClientSink, limit_bytes: u32, repo
 
 /// Frees the outbox once its writer returned, or when it never started.
 pub fn destroy(self: *Outbox) void {
-    for (self.entries.items) |*entry| entry.deinit(self.gpa);
-    self.entries.deinit(self.gpa);
+    for (self.state.inner.entries.items) |*entry| entry.deinit(self.gpa);
+    self.state.inner.entries.deinit(self.gpa);
     self.gpa.destroy(self);
 }
 
@@ -137,14 +139,14 @@ pub fn put(self: *Outbox, agent: ?[]const u8, message: Message, budget: Budget) 
 /// abandons the client and reports `gave_up`.
 pub fn lose(self: *Outbox, tag: std.meta.Tag(Message)) void {
     const gave_up = gave_up: {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
-        if (self.gave_up or self.closed) return;
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        if (guard.value.gave_up or guard.value.closed) return;
         if (canDrop(tag)) {
-            self.markMissed();
+            self.markMissed(guard);
             return;
         }
-        self.abandon();
+        self.abandon(guard.value);
         break :gave_up true;
     };
     if (gave_up) self.report.deliver(.gave_up);
@@ -153,65 +155,74 @@ pub fn lose(self: *Outbox, tag: std.meta.Tag(Message)) void {
 /// Asks the writer for `marked` once the messages queued before now went to
 /// the client. An outbox that gave up reports no mark.
 pub fn mark(self: *Outbox) void {
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
-    assert(!self.closed);
-    if (self.gave_up) return;
-    self.marked = true;
-    self.changed.signal(self.io);
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    assert(!guard.value.closed);
+    if (guard.value.gave_up) return;
+    guard.value.marked = true;
+    guard.signal(self.io);
 }
 
 const Queued = enum { queued, gave_up };
 
 fn queue(self: *Outbox, agent: ?[]const u8, message: Message, budget: Budget) Queued {
     const full = sizeOf(message);
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
-    assert(!self.closed);
-    if (self.gave_up) {
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    const state = guard.value;
+    assert(!state.closed);
+    if (state.gave_up) {
         message.deinit(self.gpa);
         return .queued;
     }
-    if (self.queued + full > @as(u64, self.limit_bytes) * hard_factor) {
-        self.abandon();
+    if (state.queued + full > @as(u64, self.limit_bytes) * hard_factor) {
+        self.abandon(state);
         message.deinit(self.gpa);
         return .gave_up;
     }
-    if (message == .resync) self.sync = .current;
-    return self.enqueue(agent, message, budget, full);
+    if (message == .resync) state.sync = .current;
+    return self.enqueue(guard, agent, message, budget, full);
 }
 
 /// Frees the queued messages and every later one, and sets `gave_up`.
-fn abandon(self: *Outbox) void {
-    for (self.entries.items) |*entry| entry.deinit(self.gpa);
-    self.entries.clearRetainingCapacity();
-    self.bytes = 0;
-    self.queued = 0;
-    self.marked = false;
-    self.gave_up = true;
+fn abandon(self: *Outbox, state: *State) void {
+    for (state.entries.items) |*entry| entry.deinit(self.gpa);
+    state.entries.clearRetainingCapacity();
+    state.bytes = 0;
+    state.queued = 0;
+    state.marked = false;
+    state.gave_up = true;
 }
 
-fn enqueue(self: *Outbox, agent: ?[]const u8, message: Message, budget: Budget, full: u32) Queued {
+fn enqueue(
+    self: *Outbox,
+    guard: Locked(State).Guard,
+    agent: ?[]const u8,
+    message: Message,
+    budget: Budget,
+    full: u32,
+) Queued {
+    const state = guard.value;
     const droppable = budget == .limited and canDrop(message);
-    if (droppable and self.sync != .current) {
+    if (droppable and state.sync != .current) {
         message.deinit(self.gpa);
         return .queued;
     }
     const size: u32 = if (budget == .limited) full else 0;
-    if (self.limit_bytes -| self.bytes < size) {
-        const dropped = self.dropAll();
-        if (dropped > 0 or droppable) self.markMissed();
+    if (self.limit_bytes -| state.bytes < size) {
+        const dropped = self.dropAll(state);
+        if (dropped > 0 or droppable) self.markMissed(guard);
         if (droppable) {
             message.deinit(self.gpa);
             return .queued;
         }
     }
-    defer self.changed.signal(self.io);
-    if (self.join(agent, message, budget, size, full)) return .queued;
+    defer guard.signal(self.io);
+    if (self.join(state, agent, message, budget, size, full)) return .queued;
     const owned = if (agent) |name| self.gpa.dupe(u8, name) catch {
-        return self.lost(message, droppable);
+        return self.lost(guard, message, droppable);
     } else null;
-    self.entries.append(self.gpa, .{
+    state.entries.append(self.gpa, .{
         .message = message,
         .agent = owned,
         .budget = budget,
@@ -219,32 +230,32 @@ fn enqueue(self: *Outbox, agent: ?[]const u8, message: Message, budget: Budget, 
         .size = full,
     }) catch {
         if (owned) |name| self.gpa.free(name);
-        return self.lost(message, droppable);
+        return self.lost(guard, message, droppable);
     };
-    self.bytes +|= size;
-    self.queued += full;
+    state.bytes +|= size;
+    state.queued += full;
     return .queued;
 }
 
 /// Frees `message`, which could not be queued, and marks the client stale
 /// or abandons it.
-fn lost(self: *Outbox, message: Message, droppable: bool) Queued {
+fn lost(self: *Outbox, guard: Locked(State).Guard, message: Message, droppable: bool) Queued {
     message.deinit(self.gpa);
     if (droppable) {
-        self.markMissed();
+        self.markMissed(guard);
         return .queued;
     }
-    self.abandon();
+    self.abandon(guard.value);
     return .gave_up;
 }
 
 /// Closes the outbox so the writer drains remaining messages and returns.
 pub fn close(self: *Outbox) void {
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
-    assert(!self.closed);
-    self.closed = true;
-    self.changed.signal(self.io);
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    assert(!guard.value.closed);
+    guard.value.closed = true;
+    guard.signal(self.io);
 }
 
 /// Drains queued messages to the client until closed and empty.
@@ -283,58 +294,67 @@ const Next = union(enum) {
 
 fn next(self: *Outbox, batch: *std.ArrayList(Entry)) Next {
     assert(batch.items.len == 0);
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    const state = guard.value;
     while (true) {
-        if (self.entries.items.len > 0 or self.marked) {
-            std.mem.swap(std.ArrayList(Entry), batch, &self.entries);
-            self.bytes = 0;
-            self.queued = 0;
-            defer self.marked = false;
-            return .{ .batch = self.marked };
+        if (state.entries.items.len > 0 or state.marked) {
+            std.mem.swap(std.ArrayList(Entry), batch, &state.entries);
+            state.bytes = 0;
+            state.queued = 0;
+            defer state.marked = false;
+            return .{ .batch = state.marked };
         }
-        if (self.closed) return .end;
-        if (self.sync == .lost and !self.gave_up) {
-            self.sync = .asked;
+        if (state.closed) return .end;
+        if (state.sync == .lost and !state.gave_up) {
+            state.sync = .asked;
             return .stale;
         }
-        self.changed.waitUncancelable(self.io, &self.lock);
+        guard.waitUncancelable(self.io);
     }
 }
 
 /// Returns how many limited messages it dropped.
-fn dropAll(self: *Outbox) u32 {
+fn dropAll(self: *Outbox, state: *State) u32 {
     var kept: u32 = 0;
     var dropped: u32 = 0;
-    self.bytes = 0;
-    self.queued = 0;
-    for (self.entries.items) |*entry| {
+    state.bytes = 0;
+    state.queued = 0;
+    for (state.entries.items) |*entry| {
         if (entry.budget == .limited and canDrop(entry.message)) {
             entry.deinit(self.gpa);
             dropped += 1;
             continue;
         }
-        self.entries.items[kept] = entry.*;
-        self.bytes += entry.bytes;
-        self.queued += entry.size;
+        state.entries.items[kept] = entry.*;
+        state.bytes += entry.bytes;
+        state.queued += entry.size;
         kept += 1;
     }
-    self.entries.shrinkRetainingCapacity(kept);
+    state.entries.shrinkRetainingCapacity(kept);
     return dropped;
 }
 
 /// Notes that the client misses messages. Once the writer reported `stale`,
 /// the state that the loop sends covers them.
-fn markMissed(self: *Outbox) void {
-    if (self.sync == .current) {
-        self.sync = .lost;
-        self.changed.signal(self.io);
+fn markMissed(self: *Outbox, guard: Locked(State).Guard) void {
+    if (guard.value.sync == .current) {
+        guard.value.sync = .lost;
+        guard.signal(self.io);
     }
 }
 
-fn join(self: *Outbox, agent: ?[]const u8, message: Message, budget: Budget, size: u32, full: u32) bool {
-    if (self.entries.items.len == 0) return false;
-    const last = &self.entries.items[self.entries.items.len - 1];
+fn join(
+    self: *Outbox,
+    state: *State,
+    agent: ?[]const u8,
+    message: Message,
+    budget: Budget,
+    size: u32,
+    full: u32,
+) bool {
+    if (state.entries.items.len == 0) return false;
+    const last = &state.entries.items[state.entries.items.len - 1];
     if (last.budget != budget) return false;
     if ((last.agent == null) != (agent == null)) return false;
     if (last.agent) |before| if (!std.mem.eql(u8, before, agent.?)) return false;
@@ -354,8 +374,8 @@ fn join(self: *Outbox, agent: ?[]const u8, message: Message, budget: Budget, siz
     message.deinit(self.gpa);
     last.bytes += size;
     last.size +|= full;
-    self.bytes +|= size;
-    self.queued += full;
+    state.bytes +|= size;
+    state.queued += full;
     return true;
 }
 
@@ -700,14 +720,14 @@ test "an outbox gives up on a client once what it cannot drop passes a hard limi
     const outbox: *Outbox = try .create(testing.allocator, testing.io, log.deliveries(), 64, reports.report());
     defer outbox.destroy();
     var sent: u32 = 0;
-    while (!outbox.gave_up and sent < 2_000) : (sent += 1) {
+    while (!outbox.state.inner.gave_up and sent < 2_000) : (sent += 1) {
         outbox.put(null, .{ .response = .{ .id = sent, .outcome = .{ .result = .prompt_send } } }, .limited);
         outbox.put(null, .{ .user_message = .{ .text = dupe("a prompt from the replay"), .time = 0 } }, .exempt);
     }
-    try testing.expect(outbox.gave_up);
-    try testing.expectEqual(0, outbox.entries.items.len);
+    try testing.expect(outbox.state.inner.gave_up);
+    try testing.expectEqual(0, outbox.state.inner.entries.items.len);
     outbox.put(null, .{ .user_message = .{ .text = dupe("after"), .time = 0 } }, .exempt);
-    try testing.expectEqual(0, outbox.entries.items.len);
+    try testing.expectEqual(0, outbox.state.inner.entries.items.len);
     outbox.mark();
     var writer = try testing.io.concurrent(write, .{outbox});
     outbox.close();

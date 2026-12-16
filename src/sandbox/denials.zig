@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const Locked = @import("../base/Locked.zig").Locked;
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -56,15 +57,24 @@ fn callOf(text: []const u8, pid: std.posix.pid_t) ?u64 {
 pub const Record = struct {
     gpa: Allocator,
     io: Io,
-    lock: Io.Mutex = .init,
-    changed: Io.Condition = .init,
-    closed: bool = false,
-    calls: std.ArrayList(Call) = .empty,
+    state: Locked(State) = .init(.{}),
 
     /// A call that is never taken, such as one that was interrupted, makes
     /// room for newer ones.
     const max_calls = 64;
     const max_denials = 32;
+
+    const State = struct {
+        closed: bool = false,
+        calls: std.ArrayList(Call) = .empty,
+
+        fn has(self: *const State, call: u64) bool {
+            for (self.calls.items) |item| {
+                if (item.id == call) return item.denials.items.len > 0;
+            }
+            return false;
+        }
+    };
 
     const Call = struct {
         id: u64,
@@ -77,24 +87,25 @@ pub const Record = struct {
     }
 
     pub fn deinit(self: *Record) void {
-        for (self.calls.items) |*call| call.arena.deinit();
-        self.calls.deinit(self.gpa);
+        for (self.state.inner.calls.items) |*call| call.arena.deinit();
+        self.state.inner.calls.deinit(self.gpa);
         self.* = undefined;
     }
 
     /// Keeps `denial` for `call`, once.
     pub fn add(self: *Record, call: u64, denial: Denial) void {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
-        const found = for (self.calls.items) |*item| {
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        const state = guard.value;
+        const found = for (state.calls.items) |*item| {
             if (item.id == call) break item;
         } else found: {
-            if (self.calls.items.len == max_calls) {
-                var oldest = self.calls.orderedRemove(0);
+            if (state.calls.items.len == max_calls) {
+                var oldest = state.calls.orderedRemove(0);
                 oldest.arena.deinit();
             }
-            self.calls.append(self.gpa, .{ .id = call, .arena = .init(self.gpa) }) catch return;
-            break :found &self.calls.items[self.calls.items.len - 1];
+            state.calls.append(self.gpa, .{ .id = call, .arena = .init(self.gpa) }) catch return;
+            break :found &state.calls.items[state.calls.items.len - 1];
         };
         if (found.denials.items.len == max_denials) return;
         for (found.denials.items) |known| {
@@ -115,33 +126,26 @@ pub const Record = struct {
             .target = arena.dupe(u8, denial.target) catch return,
         };
         found.denials.append(arena, copy) catch return;
-        self.changed.broadcast(self.io);
+        guard.broadcast(self.io);
     }
 
     pub fn close(self: *Record) void {
-        self.lock.lockUncancelable(self.io);
-        self.closed = true;
-        self.changed.broadcast(self.io);
-        self.lock.unlock(self.io);
-    }
-
-    fn hasLocked(self: *const Record, call: u64) bool {
-        for (self.calls.items) |item| {
-            if (item.id == call) return item.denials.items.len > 0;
-        }
-        return false;
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        guard.value.closed = true;
+        guard.broadcast(self.io);
     }
 
     /// Waits until a denial arrives for `call`, the record closes, or `timeout` elapses.
     pub fn waitFor(self: *Record, call: u64, timeout: Io.Duration) void {
         const deadline = Io.Clock.awake.now(self.io).addDuration(timeout);
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
-        while (!self.closed and !self.hasLocked(call)) {
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        while (!guard.value.closed and !guard.value.has(call)) {
             const now = Io.Clock.awake.now(self.io);
             const remaining = now.durationTo(deadline);
             if (remaining.nanoseconds <= 0) break;
-            self.changed.waitTimeout(self.io, &self.lock, .{
+            guard.waitTimeout(self.io, .{
                 .duration = .{ .raw = remaining, .clock = .awake },
             }) catch break;
         }
@@ -149,12 +153,13 @@ pub const Record = struct {
 
     /// Removes the denials of `call` and returns them in `arena`.
     pub fn take(self: *Record, arena: Allocator, call: u64) Allocator.Error![]const Denial {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
-        const index = for (self.calls.items, 0..) |item, index| {
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        const state = guard.value;
+        const index = for (state.calls.items, 0..) |item, index| {
             if (item.id == call) break index;
         } else return &.{};
-        var found = self.calls.orderedRemove(index);
+        var found = state.calls.orderedRemove(index);
         defer found.arena.deinit();
         const denials = try arena.alloc(Denial, found.denials.items.len);
         for (found.denials.items, denials) |denial, *copy| copy.* = .{

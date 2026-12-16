@@ -64,9 +64,10 @@ export fn read() usize {
     const self = outbox.?;
     self.close();
     self.write();
-    self.closed = false;
-    if (self.sync == .lost and !self.gave_up) {
-        self.sync = .asked;
+    const state = &self.state.inner;
+    state.closed = false;
+    if (state.sync == .lost and !state.gave_up) {
+        state.sync = .asked;
         report(undefined, .stale);
     }
     return show();
@@ -139,12 +140,13 @@ fn show() usize {
 
 fn writeShow() void {
     const self = outbox.?;
+    const state = &self.state.inner;
     var out: std.Io.Writer.Allocating = .fromArrayList(gpa, &output);
     defer output = out.toArrayList();
     out.clearRetainingCapacity();
     var queue: std.ArrayList(Queued) = .empty;
     defer queue.deinit(gpa);
-    for (self.entries.items) |entry| {
+    for (state.entries.items) |entry| {
         const text = if (entry.joined.capacity > 0) entry.joined.items else textOf(entry.message) orelse "";
         queue.append(gpa, .{
             .tag = @tagName(entry.message),
@@ -156,11 +158,11 @@ fn writeShow() void {
     }
     std.json.Stringify.value(.{
         .limit = self.limit_bytes,
-        .bytes = self.bytes,
-        .queued = self.queued,
+        .bytes = state.bytes,
+        .queued = state.queued,
         .hard = @as(u64, self.limit_bytes) * Outbox.hard_factor,
-        .stale = self.sync != .current,
-        .gave_up = self.gave_up,
+        .stale = state.sync != .current,
+        .gave_up = state.gave_up,
         .queue = queue.items,
         .sent = sent.items,
         .news = news.items,

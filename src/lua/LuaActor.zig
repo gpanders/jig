@@ -6,6 +6,7 @@
 const std = @import("std");
 const lua = @import("lua.zig");
 const Latch = @import("../base/Latch.zig");
+const Locked = @import("../base/Locked.zig").Locked;
 
 const assert = std.debug.assert;
 const mem = std.mem;
@@ -204,12 +205,14 @@ fn main(self: *LuaActor) void {
 
 /// Unbounded FIFO queue so background wait tasks can re-enqueue without deadlocking.
 const Inbox = struct {
-    mutex: Io.Mutex = .init,
-    ready: Io.Condition = .init,
-    first: ?*Request = null,
-    last: ?*Request = null,
-    woken: bool = false,
-    closed: bool = false,
+    state: Locked(QueueState) = .init(.{}),
+
+    const QueueState = struct {
+        first: ?*Request = null,
+        last: ?*Request = null,
+        woken: bool = false,
+        closed: bool = false,
+    };
 
     const Take = union(enum) {
         request: *Request,
@@ -220,48 +223,50 @@ const Inbox = struct {
 
     /// After `close`, only resuming `.waiting` requests may be re-enqueued.
     fn put(self: *Inbox, io: Io, request: *Request) void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        if (self.closed) {
+        const guard = self.state.lock(io);
+        defer guard.unlock(io);
+        const q = guard.value;
+        if (q.closed) {
             assert(request.phase == .waiting);
         }
         assert(request.next == null);
-        if (self.last) |last| {
+        if (q.last) |last| {
             last.next = request;
         } else {
-            self.first = request;
+            q.first = request;
         }
-        self.last = request;
-        self.ready.signal(io);
+        q.last = request;
+        guard.signal(io);
     }
 
     fn wake(self: *Inbox, io: Io) void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        self.woken = true;
-        self.ready.signal(io);
+        const guard = self.state.lock(io);
+        defer guard.unlock(io);
+        guard.value.woken = true;
+        guard.signal(io);
     }
 
     /// Returns the next request, a timer/wake notification, or `.closed` once
     /// closed with no `active` requests remaining.
     fn take(self: *Inbox, io: Io, active: u32, deadline: ?Io.Timestamp) Take {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
+        const guard = self.state.lock(io);
+        defer guard.unlock(io);
+        const q = guard.value;
         while (true) {
-            if (self.first) |request| {
-                self.first = request.next;
-                if (self.first == null) self.last = null;
+            if (q.first) |request| {
+                q.first = request.next;
+                if (q.first == null) q.last = null;
                 request.next = null;
                 return .{ .request = request };
             }
-            if (self.closed) {
+            if (q.closed) {
                 if (active == 0) return .closed;
-                self.woken = false;
-                self.ready.waitUncancelable(io, &self.mutex);
+                q.woken = false;
+                guard.waitUncancelable(io);
                 continue;
             }
-            if (self.woken) {
-                self.woken = false;
+            if (q.woken) {
+                q.woken = false;
                 return .woken;
             }
             if (deadline) |at| {
@@ -269,24 +274,24 @@ const Inbox = struct {
                 const prev = io.swapCancelProtection(.blocked);
                 defer _ = io.swapCancelProtection(prev);
                 const timeout: Io.Timeout = .{ .deadline = .{ .raw = at, .clock = .awake } };
-                self.ready.waitTimeout(io, &self.mutex, timeout) catch |err| switch (err) {
+                guard.waitTimeout(io, timeout) catch |err| switch (err) {
                     error.Timeout => {
-                        if (self.closed) continue;
+                        if (q.closed) continue;
                         return .timeout;
                     },
                     error.Canceled => unreachable,
                 };
             } else {
-                self.ready.waitUncancelable(io, &self.mutex);
+                guard.waitUncancelable(io);
             }
         }
     }
 
     fn close(self: *Inbox, io: Io) void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        self.closed = true;
-        self.ready.signal(io);
+        const guard = self.state.lock(io);
+        defer guard.unlock(io);
+        guard.value.closed = true;
+        guard.signal(io);
     }
 };
 
