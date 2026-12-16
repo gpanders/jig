@@ -5,7 +5,6 @@ const std = @import("std");
 const z2d = @import("z2d");
 
 const Allocator = std.mem.Allocator;
-const base64 = std.base64.standard;
 
 const max_source_bytes: usize = 16 * 1024;
 const max_elements: usize = 64;
@@ -92,39 +91,46 @@ const Transform = struct {
     }
 };
 
+/// Rasterized straight-alpha RGBA image and its pixel dimensions.
+pub const Raster = struct {
+    width: u16,
+    height: u16,
+    pixels: []u8,
+};
+
 /// Rasterizes an SVG icon or bare SVG path `d` string tinted with `rgb` into a
-/// base64-encoded straight-alpha RGBA buffer of `px_w` by `px_h` pixels.
+/// straight-alpha RGBA buffer of `px_w` by `px_h` pixels.
 /// Returns `null` when `source` is empty or malformed.
-pub fn rasterizeBase64(
+pub fn rasterizeRgba(
     gpa: Allocator,
     source: []const u8,
     rgb: [3]u8,
     px_w: u16,
     px_h: u16,
-) Allocator.Error!?[]u8 {
-    return rasterizeAlphaBase64(gpa, source, rgb, px_w, px_h, false);
+) Allocator.Error!?Raster {
+    return rasterizeAlphaRgba(gpa, source, rgb, px_w, px_h, false);
 }
 
-/// Like `rasterizeBase64`, but maps the SVG viewBox edge-to-edge without icon
-/// margin padding so tiled rules and vertical accent bars join seamlessly.
-pub fn rasterizeFullBleedBase64(
+/// Like `rasterizeRgba`, mapping the SVG viewBox edge-to-edge without icon
+/// margin padding and collapsing uniform columns or rows to 1-pixel strips.
+pub fn rasterizeFullBleedRgba(
     gpa: Allocator,
     source: []const u8,
     rgb: [3]u8,
     px_w: u16,
     px_h: u16,
-) Allocator.Error!?[]u8 {
-    return rasterizeAlphaBase64(gpa, source, rgb, px_w, px_h, true);
+) Allocator.Error!?Raster {
+    return rasterizeAlphaRgba(gpa, source, rgb, px_w, px_h, true);
 }
 
-fn rasterizeAlphaBase64(
+fn rasterizeAlphaRgba(
     gpa: Allocator,
     source: []const u8,
     rgb: [3]u8,
     px_w: u16,
     px_h: u16,
     full_bleed: bool,
-) Allocator.Error!?[]u8 {
+) Allocator.Error!?Raster {
     const trimmed = std.mem.trim(u8, source, " \t\r\n");
     if (trimmed.len == 0 or trimmed.len > max_source_bytes or px_w == 0 or px_h == 0) return null;
 
@@ -145,30 +151,36 @@ fn rasterizeAlphaBase64(
     var surface: z2d.Surface = .{ .image_surface_alpha8 = alpha_surface };
     if (!try renderToSurface(arena, &surface, trimmed, px_w, px_h, full_bleed)) return null;
 
-    const rgba = try tintRgba(arena, &surface.image_surface_alpha8, rgb);
-    std.debug.assert(rgba.len == @as(usize, px_w) * px_h * 4);
-    const encoded = try gpa.alloc(u8, base64.Encoder.calcSize(rgba.len));
-    _ = base64.Encoder.encode(encoded, rgba);
-    return encoded;
+    const dims = if (full_bleed)
+        collapsedDimensions(&surface.image_surface_alpha8)
+    else
+        CollapsedSize{ .width = px_w, .height = px_h };
+    const pixels = try tintRgbaRect(gpa, &surface.image_surface_alpha8, rgb, dims.width, dims.height);
+    std.debug.assert(pixels.len == @as(usize, dims.width) * dims.height * 4);
+    return .{
+        .width = dims.width,
+        .height = dims.height,
+        .pixels = pixels,
+    };
 }
 
-/// Base64-encoded straight-alpha RGBA frames sharing one rasterized mask.
-pub const AlphaSeries = struct {
+/// Straight-alpha RGBA frames sharing one rasterized mask.
+pub const PixelSeries = struct {
     first: []u8,
     extras: [][]u8,
 };
 
-/// Rasterizes `source` once and returns straight-alpha RGBA base64 frames tinted
-/// with `rgb`, multiplying each pixel's alpha by the matching entry of `factors`.
+/// Rasterizes `source` once and returns straight-alpha RGBA frames tinted with
+/// `rgb`, multiplying each pixel's alpha by the matching entry of `factors`.
 /// Returns null when `source` cannot be parsed.
-pub fn rasterizeAlphaSeriesBase64(
+pub fn rasterizeAlphaSeriesRgba(
     gpa: Allocator,
     source: []const u8,
     rgb: [3]u8,
     px_w: u16,
     px_h: u16,
     factors: []const f64,
-) Allocator.Error!?AlphaSeries {
+) Allocator.Error!?PixelSeries {
     std.debug.assert(factors.len >= 2);
     const trimmed = std.mem.trim(u8, source, " \t\r\n");
     if (trimmed.len == 0 or trimmed.len > max_source_bytes or px_w == 0 or px_h == 0) return null;
@@ -191,13 +203,9 @@ pub fn rasterizeAlphaSeriesBase64(
     if (!try renderToSurface(arena, &surface, trimmed, px_w, px_h, false)) return null;
 
     const rgba_len = @as(usize, px_w) * px_h * 4;
-    const rgba = try arena.alloc(u8, rgba_len);
-    const b64_len = base64.Encoder.calcSize(rgba_len);
-
-    const first = try gpa.alloc(u8, b64_len);
+    const first = try gpa.alloc(u8, rgba_len);
     errdefer gpa.free(first);
-    tintRgbaInto(rgba, &surface.image_surface_alpha8, rgb, factors[0]);
-    _ = base64.Encoder.encode(first, rgba);
+    tintRgbaInto(first, &surface.image_surface_alpha8, rgb, factors[0]);
 
     const extras = try gpa.alloc([]u8, factors.len - 1);
     var built: usize = 0;
@@ -206,20 +214,19 @@ pub fn rasterizeAlphaSeriesBase64(
         gpa.free(extras);
     }
     for (factors[1..], 0..) |factor, i| {
-        const encoded = try gpa.alloc(u8, b64_len);
-        tintRgbaInto(rgba, &surface.image_surface_alpha8, rgb, factor);
-        _ = base64.Encoder.encode(encoded, rgba);
-        extras[i] = encoded;
+        const frame = try gpa.alloc(u8, rgba_len);
+        tintRgbaInto(frame, &surface.image_surface_alpha8, rgb, factor);
+        extras[i] = frame;
         built += 1;
     }
     return .{ .first = first, .extras = extras };
 }
 
 /// Rasterizes `from_source` (tinted `from_rgb`) and `to_source` (tinted `to_rgb`)
-/// once each and returns straight-alpha RGBA base64 frames blended according to
-/// each `{ from_alpha, to_alpha }` entry in `weights`. Returns null when either
+/// once each and returns straight-alpha RGBA frames blended according to each
+/// `{ from_alpha, to_alpha }` entry in `weights`. Returns null when either
 /// source cannot be parsed.
-pub fn rasterizeTransitionBase64(
+pub fn rasterizeTransitionRgba(
     gpa: Allocator,
     from_source: []const u8,
     from_rgb: [3]u8,
@@ -228,7 +235,7 @@ pub fn rasterizeTransitionBase64(
     px_w: u16,
     px_h: u16,
     weights: []const [2]f64,
-) Allocator.Error!?AlphaSeries {
+) Allocator.Error!?PixelSeries {
     std.debug.assert(weights.len >= 2);
     const from_trimmed = std.mem.trim(u8, from_source, " \t\r\n");
     const to_trimmed = std.mem.trim(u8, to_source, " \t\r\n");
@@ -268,13 +275,10 @@ pub fn rasterizeTransitionBase64(
     if (!try renderToSurface(arena, &to_surface, to_trimmed, px_w, px_h, false)) return null;
 
     const rgba_len = @as(usize, px_w) * px_h * 4;
-    const rgba = try arena.alloc(u8, rgba_len);
-    const b64_len = base64.Encoder.calcSize(rgba_len);
-
-    const first = try gpa.alloc(u8, b64_len);
+    const first = try gpa.alloc(u8, rgba_len);
     errdefer gpa.free(first);
     blendRgbaInto(
-        rgba,
+        first,
         &from_surface.image_surface_alpha8,
         from_rgb,
         weights[0][0],
@@ -282,7 +286,6 @@ pub fn rasterizeTransitionBase64(
         to_rgb,
         weights[0][1],
     );
-    _ = base64.Encoder.encode(first, rgba);
 
     const extras = try gpa.alloc([]u8, weights.len - 1);
     var built: usize = 0;
@@ -291,9 +294,9 @@ pub fn rasterizeTransitionBase64(
         gpa.free(extras);
     }
     for (weights[1..], 0..) |weight, i| {
-        const encoded = try gpa.alloc(u8, b64_len);
+        const frame = try gpa.alloc(u8, rgba_len);
         blendRgbaInto(
-            rgba,
+            frame,
             &from_surface.image_surface_alpha8,
             from_rgb,
             weight[0],
@@ -301,8 +304,7 @@ pub fn rasterizeTransitionBase64(
             to_rgb,
             weight[1],
         );
-        _ = base64.Encoder.encode(encoded, rgba);
-        extras[i] = encoded;
+        extras[i] = frame;
         built += 1;
     }
     return .{ .first = first, .extras = extras };
@@ -384,17 +386,71 @@ fn tintRgbaInto(
     }
 }
 
-fn tintRgba(
-    arena: Allocator,
-    alpha_surface: *const z2d.surface.ImageSurface(z2d.pixel.Alpha8),
-    rgb: [3]u8,
-) Allocator.Error![]u8 {
+const CollapsedSize = struct {
+    width: u16,
+    height: u16,
+};
+
+fn collapsedDimensions(alpha_surface: *const z2d.surface.ImageSurface(z2d.pixel.Alpha8)) CollapsedSize {
     std.debug.assert(alpha_surface.width > 0);
     std.debug.assert(alpha_surface.height > 0);
     const width: usize = @intCast(alpha_surface.width);
     const height: usize = @intCast(alpha_surface.height);
-    const rgba = try arena.alloc(u8, width * height * 4);
-    tintRgbaInto(rgba, alpha_surface, rgb, 1.0);
+    const pitch: usize = @intCast(alpha_surface.pitch);
+    std.debug.assert(pitch >= width);
+    std.debug.assert(alpha_surface.buf.len >= height * pitch);
+
+    var cols_uniform = width > 1;
+    var rows_uniform = height > 1;
+    const first_row = alpha_surface.buf[0..width];
+    for (0..height) |row| {
+        const line = alpha_surface.buf[row * pitch ..][0..width];
+        if (cols_uniform) {
+            const first = line[0];
+            for (line[1..]) |a| {
+                if (a != first) {
+                    cols_uniform = false;
+                    break;
+                }
+            }
+        }
+        if (rows_uniform and row > 0 and !std.mem.eql(u8, line, first_row)) {
+            rows_uniform = false;
+        }
+        if (!cols_uniform and !rows_uniform) break;
+    }
+    return .{
+        .width = if (cols_uniform) 1 else @intCast(width),
+        .height = if (rows_uniform) 1 else @intCast(height),
+    };
+}
+
+fn tintRgbaRect(
+    gpa: Allocator,
+    alpha_surface: *const z2d.surface.ImageSurface(z2d.pixel.Alpha8),
+    rgb: [3]u8,
+    out_w: u16,
+    out_h: u16,
+) Allocator.Error![]u8 {
+    std.debug.assert(out_w > 0);
+    std.debug.assert(out_w <= alpha_surface.width);
+    std.debug.assert(out_h > 0);
+    std.debug.assert(out_h <= alpha_surface.height);
+    const width: usize = out_w;
+    const height: usize = out_h;
+    const pitch: usize = @intCast(alpha_surface.pitch);
+    const rgba = try gpa.alloc(u8, width * height * 4);
+    var dst: usize = 0;
+    for (0..height) |row| {
+        const src = alpha_surface.buf[row * pitch ..][0..width];
+        for (src) |alpha| {
+            rgba[dst + 0] = if (alpha == 0) 0 else rgb[0];
+            rgba[dst + 1] = if (alpha == 0) 0 else rgb[1];
+            rgba[dst + 2] = if (alpha == 0) 0 else rgb[2];
+            rgba[dst + 3] = alpha;
+            dst += 4;
+        }
+    }
     return rgba;
 }
 
@@ -1200,11 +1256,7 @@ fn isSpace(ch: u8) bool {
 
 const testing = std.testing;
 
-fn decodeAndCountCoverage(gpa: Allocator, b64: []const u8) !usize {
-    const len = try base64.Decoder.calcSizeForSlice(b64);
-    const rgba = try gpa.alloc(u8, len);
-    defer gpa.free(rgba);
-    try base64.Decoder.decode(rgba, b64);
+fn countCoverage(rgba: []const u8) usize {
     var covered: usize = 0;
     var i: usize = 0;
     while (i + 3 < rgba.len) : (i += 4) {
@@ -1213,10 +1265,12 @@ fn decodeAndCountCoverage(gpa: Allocator, b64: []const u8) !usize {
     return covered;
 }
 
-test "rasterizeBase64 renders bare path d strings and full svg markup" {
-    const bare = (try rasterizeBase64(testing.allocator, "M4 17l6-6-6-6M12 19h8", .{ 0x80, 0xc0, 0xff }, 20, 20)).?;
-    defer testing.allocator.free(bare);
-    try testing.expect(try decodeAndCountCoverage(testing.allocator, bare) > 20);
+test "rasterizeRgba renders bare path d strings and full svg markup" {
+    const bare = (try rasterizeRgba(testing.allocator, "M4 17l6-6-6-6M12 19h8", .{ 0x80, 0xc0, 0xff }, 20, 20)).?;
+    defer testing.allocator.free(bare.pixels);
+    try testing.expectEqual(@as(u16, 20), bare.width);
+    try testing.expectEqual(@as(u16, 20), bare.height);
+    try testing.expect(countCoverage(bare.pixels) > 20);
 
     const svg_doc =
         \\<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
@@ -1226,54 +1280,93 @@ test "rasterizeBase64 renders bare path d strings and full svg markup" {
         \\  <line x1="4" y1="20" x2="20" y2="4"/>
         \\</svg>
     ;
-    const full = (try rasterizeBase64(testing.allocator, svg_doc, .{ 0xff, 0xaa, 0x33 }, 20, 20)).?;
-    defer testing.allocator.free(full);
-    try testing.expect(try decodeAndCountCoverage(testing.allocator, full) > 50);
+    const full = (try rasterizeRgba(testing.allocator, svg_doc, .{ 0xff, 0xaa, 0x33 }, 20, 20)).?;
+    defer testing.allocator.free(full.pixels);
+    try testing.expect(countCoverage(full.pixels) > 50);
 }
 
-test "rasterizeBase64 supports arcs, curves, polygons, and fill" {
+test "rasterizeRgba supports arcs, curves, polygons, and fill" {
     const arc_svg =
         \\<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
         \\  <path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2Z"/>
         \\  <polygon points="12,6 16,14 8,14" fill="currentColor" stroke="none"/>
         \\</svg>
     ;
-    const out = (try rasterizeBase64(testing.allocator, arc_svg, .{ 0x22, 0xee, 0x88 }, 24, 24)).?;
-    defer testing.allocator.free(out);
-    try testing.expect(try decodeAndCountCoverage(testing.allocator, out) > 80);
+    const out = (try rasterizeRgba(testing.allocator, arc_svg, .{ 0x22, 0xee, 0x88 }, 24, 24)).?;
+    defer testing.allocator.free(out.pixels);
+    try testing.expect(countCoverage(out.pixels) > 80);
 }
 
-test "rasterizeBase64 packs tight RGBA rows when width is not a multiple of 4" {
+test "rasterizeRgba packs tight RGBA rows when width is not a multiple of 4" {
     const cases = [_]struct { w: u16, h: u16 }{
         .{ .w = 19, .h = 36 },
         .{ .w = 38, .h = 36 },
         .{ .w = 37, .h = 21 },
     };
     for (cases) |c| {
-        const b64 = (try rasterizeBase64(
+        const out = (try rasterizeRgba(
             testing.allocator,
             "M4 17l6-6-6-6M12 19h8",
             .{ 0x80, 0xc0, 0xff },
             c.w,
             c.h,
         )).?;
-        defer testing.allocator.free(b64);
-        const decoded_len = try base64.Decoder.calcSizeForSlice(b64);
-        try testing.expectEqual(@as(usize, c.w) * c.h * 4, decoded_len);
-        try testing.expect(try decodeAndCountCoverage(testing.allocator, b64) > 20);
+        defer testing.allocator.free(out.pixels);
+        try testing.expectEqual(@as(usize, c.w) * c.h * 4, out.pixels.len);
+        try testing.expect(countCoverage(out.pixels) > 20);
     }
 }
 
-test "rasterizeBase64 rejects empty and malformed inputs" {
+test "rasterizeFullBleedRgba collapses uniform strips to 1D while preserving 2D corners" {
+    const horiz_svg =
+        "<svg viewBox=\"0 0 12 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.4\">" ++
+        "<path d=\"M0 12H12\"/></svg>";
+    const horiz = (try rasterizeFullBleedRgba(testing.allocator, horiz_svg, .{ 0x80, 0x90, 0xa0 }, 19, 36)).?;
+    defer testing.allocator.free(horiz.pixels);
+    try testing.expectEqual(@as(u16, 1), horiz.width);
+    try testing.expectEqual(@as(u16, 36), horiz.height);
+    try testing.expect(countCoverage(horiz.pixels) > 0);
+
+    const vert_svg =
+        "<svg viewBox=\"0 0 12 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.4\">" ++
+        "<path d=\"M6 0V24\"/></svg>";
+    const vert = (try rasterizeFullBleedRgba(testing.allocator, vert_svg, .{ 0x80, 0x90, 0xa0 }, 19, 36)).?;
+    defer testing.allocator.free(vert.pixels);
+    try testing.expectEqual(@as(u16, 19), vert.width);
+    try testing.expectEqual(@as(u16, 1), vert.height);
+    try testing.expect(countCoverage(vert.pixels) > 0);
+
+    const solid = (try rasterizeFullBleedRgba(
+        testing.allocator,
+        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\"><rect x=\"0\" y=\"0\" width=\"12\" height=\"24\"/></svg>",
+        .{ 0x80, 0x90, 0xa0 },
+        19,
+        36,
+    )).?;
+    defer testing.allocator.free(solid.pixels);
+    try testing.expectEqual(@as(u16, 1), solid.width);
+    try testing.expectEqual(@as(u16, 1), solid.height);
+    try testing.expectEqual(@as(usize, 4), solid.pixels.len);
+
+    const corner_svg =
+        "<svg viewBox=\"0 0 12 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.4\">" ++
+        "<path d=\"M6 24V18A6 6 0 0 1 12 12\"/></svg>";
+    const corner = (try rasterizeFullBleedRgba(testing.allocator, corner_svg, .{ 0x80, 0x90, 0xa0 }, 19, 36)).?;
+    defer testing.allocator.free(corner.pixels);
+    try testing.expectEqual(@as(u16, 19), corner.width);
+    try testing.expectEqual(@as(u16, 36), corner.height);
+}
+
+test "rasterizeRgba rejects empty and malformed inputs" {
     for ([_][]const u8{ "", "   ", "<not-svg/>", "123 invalid" }) |bad| {
         try testing.expectEqual(
-            @as(?[]u8, null),
-            try rasterizeBase64(testing.allocator, bad, .{ 1, 2, 3 }, 16, 16),
+            @as(?Raster, null),
+            try rasterizeRgba(testing.allocator, bad, .{ 1, 2, 3 }, 16, 16),
         );
     }
 }
 
-test "rasterizeBase64 scales alpha with opacity, fill-opacity, and stroke-opacity" {
+test "rasterizeRgba scales alpha with opacity, fill-opacity, and stroke-opacity" {
     const dim_svg =
         \\<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="4">
         \\  <circle cx="10" cy="10" r="6" stroke-opacity="0.25"/>
@@ -1284,17 +1377,13 @@ test "rasterizeBase64 scales alpha with opacity, fill-opacity, and stroke-opacit
         \\  <circle cx="10" cy="10" r="6"/>
         \\</svg>
     ;
-    const dim_b64 = (try rasterizeBase64(testing.allocator, dim_svg, .{ 0x88, 0xc0, 0xd0 }, 24, 24)).?;
-    defer testing.allocator.free(dim_b64);
-    const solid_b64 = (try rasterizeBase64(testing.allocator, solid_svg, .{ 0x88, 0xc0, 0xd0 }, 24, 24)).?;
-    defer testing.allocator.free(solid_b64);
+    const dim = (try rasterizeRgba(testing.allocator, dim_svg, .{ 0x88, 0xc0, 0xd0 }, 24, 24)).?;
+    defer testing.allocator.free(dim.pixels);
+    const solid = (try rasterizeRgba(testing.allocator, solid_svg, .{ 0x88, 0xc0, 0xd0 }, 24, 24)).?;
+    defer testing.allocator.free(solid.pixels);
 
     const maxAlpha = struct {
-        fn of(gpa: Allocator, b64: []const u8) !u8 {
-            const len = try base64.Decoder.calcSizeForSlice(b64);
-            const rgba = try gpa.alloc(u8, len);
-            defer gpa.free(rgba);
-            try base64.Decoder.decode(rgba, b64);
+        fn of(rgba: []const u8) u8 {
             var peak: u8 = 0;
             var i: usize = 3;
             while (i < rgba.len) : (i += 4) peak = @max(peak, rgba[i]);
@@ -1302,19 +1391,19 @@ test "rasterizeBase64 scales alpha with opacity, fill-opacity, and stroke-opacit
         }
     }.of;
 
-    const dim_peak = try maxAlpha(testing.allocator, dim_b64);
-    const solid_peak = try maxAlpha(testing.allocator, solid_b64);
+    const dim_peak = maxAlpha(dim.pixels);
+    const solid_peak = maxAlpha(solid.pixels);
     try testing.expect(solid_peak >= 240);
     try testing.expect(dim_peak >= 40 and dim_peak <= 90);
 }
 
-test "rasterizeTransitionBase64 blends two icons across transition weights" {
+test "rasterizeTransitionRgba blends two icons across transition weights" {
     const weights = [_][2]f64{
         .{ 1.0, 0.0 },
         .{ 0.5, 0.5 },
         .{ 0.0, 1.0 },
     };
-    const series = (try rasterizeTransitionBase64(
+    const series = (try rasterizeTransitionRgba(
         testing.allocator,
         "M4 4H20V20H4Z",
         .{ 0x40, 0x80, 0xc0 },
@@ -1332,6 +1421,6 @@ test "rasterizeTransitionBase64 blends two icons across transition weights" {
     try testing.expectEqual(@as(usize, 2), series.extras.len);
     try testing.expect(!std.mem.eql(u8, series.first, series.extras[0]));
     try testing.expect(!std.mem.eql(u8, series.extras[0], series.extras[1]));
-    try testing.expect(try decodeAndCountCoverage(testing.allocator, series.first) > 20);
-    try testing.expect(try decodeAndCountCoverage(testing.allocator, series.extras[1]) > 10);
+    try testing.expect(countCoverage(series.first) > 20);
+    try testing.expect(countCoverage(series.extras[1]) > 10);
 }

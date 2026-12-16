@@ -127,9 +127,6 @@ pub fn row(
     if (frame.fill) |fill| {
         surface.buffer = (try vxfw.Surface.init(arena, owner, surface.size)).buffer;
         @memset(surface.buffer, .{ .char = .{ .grapheme = fill, .width = 1 }, .style = frame.style });
-        if (frame.icons) |cache| {
-            try tui_icons.paintBorders(cache, frame.palette, ctx.cell_size, &surface);
-        }
     }
     return surface;
 }

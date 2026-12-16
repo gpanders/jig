@@ -72,10 +72,21 @@ const Key = struct {
     }
 };
 
+const EntryKind = enum {
+    static,
+    spinner,
+    pulse,
+    transition,
+};
+
 const Entry = struct {
     id: u32,
+    kind: EntryKind = .static,
     key: Key,
-    rgba_b64: []u8,
+    px_w: u16,
+    px_h: u16,
+    terminal_bytes: u64,
+    rgba: []u8 = &.{},
     extra_frames: [][]u8 = &.{},
     extra_gaps: []u16 = &.{},
     gap_ms: u16 = 0,
@@ -83,6 +94,7 @@ const Entry = struct {
     replay_seq: u32 = 0,
     replay_pending: bool = false,
     uploaded: bool = false,
+    last_frame: u64 = 0,
 };
 
 const OwnedOverride = struct {
@@ -92,6 +104,8 @@ const OwnedOverride = struct {
 
 /// Cache of rasterized UI icons, user overrides, and kitty graphics upload state.
 pub const Icons = struct {
+    pub const default_max_bytes: u64 = 512 * 1024;
+
     gpa: Allocator,
     ids: images.IdAllocator = .{},
     enabled: bool = true,
@@ -102,6 +116,9 @@ pub const Icons = struct {
     retired_ids: std.ArrayList(u32) = .empty,
     cell_size: vxfw.Size = .{},
     generation: u32 = 0,
+    max_bytes: u64 = default_max_bytes,
+    uploaded_bytes: u64 = 0,
+    frame: u64 = 0,
     pending_uploads: usize = 0,
     pending_replays: usize = 0,
 
@@ -119,32 +136,53 @@ pub const Icons = struct {
         self.* = undefined;
     }
 
-    fn freeEntry(self: *Icons, entry: Entry) void {
+    fn freeEntryPixels(self: *Icons, entry: *Entry) void {
+        if (entry.rgba.len > 0) {
+            self.gpa.free(entry.rgba);
+            entry.rgba = &.{};
+        }
+        for (entry.extra_frames) |frame| self.gpa.free(frame);
+        if (entry.extra_frames.len > 0) {
+            self.gpa.free(entry.extra_frames);
+            entry.extra_frames = &.{};
+        }
+    }
+
+    fn freeEntry(self: *Icons, entry: *Entry) void {
         self.gpa.free(entry.key.name);
         if (entry.key.to_name.len > 0) self.gpa.free(entry.key.to_name);
-        self.gpa.free(entry.rgba_b64);
-        for (entry.extra_frames) |frame| self.gpa.free(frame);
-        if (entry.extra_frames.len > 0) self.gpa.free(entry.extra_frames);
+        self.freeEntryPixels(entry);
         if (entry.extra_gaps.len > 0) self.gpa.free(entry.extra_gaps);
     }
 
     fn clearEntries(self: *Icons) void {
         const dropped = self.entries.items.len;
-        for (self.entries.items) |entry| {
+        for (self.entries.items) |*entry| {
             if (entry.uploaded) self.retired_ids.appendAssumeCapacity(entry.id);
             self.freeEntry(entry);
         }
         self.entries.clearRetainingCapacity();
         self.by_id.clearRetainingCapacity();
+        self.uploaded_bytes = 0;
         self.pending_uploads = 0;
         self.pending_replays = 0;
         if (dropped > 0) self.generation +%= 1;
     }
 
+    /// Returns total pixel buffer bytes currently held in heap memory by cached entries.
+    pub fn retainedPixelBytes(self: *const Icons) usize {
+        var total: usize = 0;
+        for (self.entries.items) |entry| {
+            total += entry.rgba.len;
+            for (entry.extra_frames) |frame| total += frame.len;
+        }
+        return total;
+    }
+
     /// Reports whether `id` belongs to a cached native animated icon.
     pub fn isAnimatedImage(self: *const Icons, id: u32) bool {
         const index = self.by_id.get(id) orelse return false;
-        return self.entries.items[index].extra_frames.len > 0;
+        return self.entries.items[index].kind != .static;
     }
 
     fn appendEntry(self: *Icons, entry: Entry) Allocator.Error!void {
@@ -223,6 +261,7 @@ pub const Icons = struct {
             entry.uploaded = false;
             entry.replay_pending = false;
         }
+        self.uploaded_bytes = 0;
         self.pending_uploads = self.entries.items.len;
         self.pending_replays = 0;
     }
@@ -266,7 +305,7 @@ pub const Icons = struct {
     }
 
     /// Like `resolveCols`, but renders the SVG edge-to-edge without icon margin
-    /// padding for continuous vertical accent bars and horizontal hairlines.
+    /// padding for continuous scrollbar segments and pill endcaps.
     pub fn resolveBleed(
         self: *Icons,
         name: []const u8,
@@ -276,19 +315,6 @@ pub const Icons = struct {
         cell_size: vxfw.Size,
     ) Allocator.Error!?Placement {
         return self.resolveInner(name, cols, 1, color, palette, cell_size, true);
-    }
-
-    /// Like `resolveBleed`, sized to `cols` by `rows` terminal cells.
-    pub fn resolveBleedRows(
-        self: *Icons,
-        name: []const u8,
-        cols: u16,
-        rows: u16,
-        color: vaxis.Color,
-        palette: *const ui_spinner.Palette,
-        cell_size: vxfw.Size,
-    ) Allocator.Error!?Placement {
-        return self.resolveInner(name, cols, rows, color, palette, cell_size, true);
     }
 
     fn resolveInner(
@@ -315,7 +341,7 @@ pub const Icons = struct {
         const px_h = @min(cell.height *| rows, max_canvas_px);
         const rgb = colorToRgb(color, palette);
         for (self.entries.items) |entry| {
-            if (entry.gap_ms == 0 and entry.key.matches(name, rgb, px_w, px_h, bleed)) {
+            if (entry.kind == .static and entry.key.matches(name, rgb, px_w, px_h, bleed)) {
                 return .{ .id = entry.id, .cols = cols, .rows = rows };
             }
         }
@@ -323,21 +349,44 @@ pub const Icons = struct {
             self.clearEntries();
         }
 
-        const rgba_b64 = (if (bleed)
-            try svg.rasterizeFullBleedBase64(self.gpa, source, rgb, px_w, px_h)
+        const raster = (if (bleed)
+            try svg.rasterizeFullBleedRgba(self.gpa, source, rgb, px_w, px_h)
         else
-            try svg.rasterizeBase64(self.gpa, source, rgb, px_w, px_h)) orelse return null;
-        errdefer self.gpa.free(rgba_b64);
+            try svg.rasterizeRgba(self.gpa, source, rgb, px_w, px_h)) orelse return null;
+        errdefer self.gpa.free(raster.pixels);
         const name_copy = try self.gpa.dupe(u8, name);
         errdefer self.gpa.free(name_copy);
 
         const id = self.ids.next();
         try self.appendEntry(.{
             .id = id,
+            .kind = .static,
             .key = .{ .name = name_copy, .rgb = rgb, .width = px_w, .height = px_h, .bleed = bleed },
-            .rgba_b64 = rgba_b64,
+            .px_w = raster.width,
+            .px_h = raster.height,
+            .terminal_bytes = raster.pixels.len,
+            .rgba = raster.pixels,
         });
         return .{ .id = id, .cols = cols, .rows = rows };
+    }
+
+    fn rasterizeSpinnerFrames(self: *const Icons, rgb: [3]u8, px_w: u16, px_h: u16) Allocator.Error!?svg.PixelSeries {
+        const first_src = self.sourceFor(spinner_frame_names[0]) orelse return null;
+        const first = (try svg.rasterizeRgba(self.gpa, first_src, rgb, px_w, px_h)) orelse return null;
+        errdefer self.gpa.free(first.pixels);
+        const extras = try self.gpa.alloc([]u8, spinner_frame_count - 1);
+        var built: usize = 0;
+        errdefer {
+            for (extras[0..built]) |frame| self.gpa.free(frame);
+            self.gpa.free(extras);
+        }
+        for (spinner_frame_names[1..], 0..) |fname, i| {
+            const src = self.sourceFor(fname) orelse return null;
+            const raster = (try svg.rasterizeRgba(self.gpa, src, rgb, px_w, px_h)) orelse return null;
+            extras[i] = raster.pixels;
+            built += 1;
+        }
+        return .{ .first = first.pixels, .extras = extras };
     }
 
     /// Resolves a 2-column rotating vector spinner tinted with `color`.
@@ -381,38 +430,48 @@ pub const Icons = struct {
         const rgb = colorToRgb(color, palette);
         const anim_key = "spinner-anim";
         for (self.entries.items) |entry| {
-            if (entry.gap_ms == effective_ms and entry.key.matches(anim_key, rgb, px_w, px_h, false)) {
+            if (entry.kind == .spinner and
+                entry.gap_ms == effective_ms and
+                entry.key.matches(anim_key, rgb, px_w, px_h, false))
+            {
                 return .{ .id = entry.id, .cols = icon_cols, .rows = rows };
             }
         }
         if (self.entries.items.len >= max_entries) {
             self.clearEntries();
         }
-        const first_src = self.sourceFor(spinner_frame_names[0]) orelse return null;
-        const first_b64 = (try svg.rasterizeBase64(self.gpa, first_src, rgb, px_w, px_h)) orelse return null;
-        errdefer self.gpa.free(first_b64);
-        const extras = try self.gpa.alloc([]u8, spinner_frame_count - 1);
-        var built: usize = 0;
+        const series = (try self.rasterizeSpinnerFrames(rgb, px_w, px_h)) orelse return null;
         errdefer {
-            for (extras[0..built]) |frame| self.gpa.free(frame);
-            self.gpa.free(extras);
-        }
-        for (spinner_frame_names[1..], 0..) |fname, i| {
-            const src = self.sourceFor(fname) orelse return null;
-            extras[i] = (try svg.rasterizeBase64(self.gpa, src, rgb, px_w, px_h)) orelse return null;
-            built += 1;
+            self.gpa.free(series.first);
+            for (series.extras) |frame| self.gpa.free(frame);
+            self.gpa.free(series.extras);
         }
         const name_copy = try self.gpa.dupe(u8, anim_key);
         errdefer self.gpa.free(name_copy);
         const id = self.ids.next();
+        const frame_bytes: u64 = @as(u64, px_w) * px_h * 4;
         try self.appendEntry(.{
             .id = id,
+            .kind = .spinner,
             .key = .{ .name = name_copy, .rgb = rgb, .width = px_w, .height = px_h, .bleed = false },
-            .rgba_b64 = first_b64,
-            .extra_frames = extras,
+            .px_w = px_w,
+            .px_h = px_h,
+            .terminal_bytes = frame_bytes * spinner_frame_count,
+            .rgba = series.first,
+            .extra_frames = series.extras,
             .gap_ms = effective_ms,
         });
         return .{ .id = id, .cols = icon_cols, .rows = rows };
+    }
+
+    fn pulseFactors() [pulse_frame_count]f64 {
+        var factors: [pulse_frame_count]f64 = undefined;
+        for (0..pulse_frame_count) |i| {
+            const phase = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(pulse_frame_count));
+            const wave = 0.5 + 0.5 * @cos(2.0 * std.math.pi * phase);
+            factors[i] = 0.25 + 0.75 * wave;
+        }
+        return factors;
     }
 
     /// Resolves a 1-column native kitty animated pulsing vector icon tinted with
@@ -453,20 +512,15 @@ pub const Icons = struct {
         const rgb = colorToRgb(color, palette);
         const gap_ms = pulseGapMs(period_ms);
         for (self.entries.items) |entry| {
-            if (entry.gap_ms == gap_ms and entry.key.matches(name, rgb, px_w, px_h, false)) {
+            if (entry.kind == .pulse and entry.gap_ms == gap_ms and entry.key.matches(name, rgb, px_w, px_h, false)) {
                 return .{ .id = entry.id, .cols = 1, .rows = rows };
             }
         }
         if (self.entries.items.len >= max_entries) {
             self.clearEntries();
         }
-        var factors: [pulse_frame_count]f64 = undefined;
-        for (0..pulse_frame_count) |i| {
-            const phase = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(pulse_frame_count));
-            const wave = 0.5 + 0.5 * @cos(2.0 * std.math.pi * phase);
-            factors[i] = 0.25 + 0.75 * wave;
-        }
-        const series = (try svg.rasterizeAlphaSeriesBase64(
+        const factors = pulseFactors();
+        const series = (try svg.rasterizeAlphaSeriesRgba(
             self.gpa,
             source,
             rgb,
@@ -482,10 +536,15 @@ pub const Icons = struct {
         const name_copy = try self.gpa.dupe(u8, name);
         errdefer self.gpa.free(name_copy);
         const id = self.ids.next();
+        const frame_bytes: u64 = @as(u64, px_w) * px_h * 4;
         try self.appendEntry(.{
             .id = id,
+            .kind = .pulse,
             .key = .{ .name = name_copy, .rgb = rgb, .width = px_w, .height = px_h, .bleed = false },
-            .rgba_b64 = series.first,
+            .px_w = px_w,
+            .px_h = px_h,
+            .terminal_bytes = frame_bytes * pulse_frame_count,
+            .rgba = series.first,
             .extra_frames = series.extras,
             .gap_ms = gap_ms,
         });
@@ -534,7 +593,9 @@ pub const Icons = struct {
         const from_rgb = colorToRgb(from_color, palette);
         const to_rgb = colorToRgb(to_color, palette);
         for (self.entries.items) |*entry| {
-            if (entry.key.matchesTransition(from_name, from_rgb, to_name, to_rgb, px_w, px_h)) {
+            if (entry.kind == .transition and
+                entry.key.matchesTransition(from_name, from_rgb, to_name, to_rgb, px_w, px_h))
+            {
                 if (trigger_seq != 0 and entry.replay_seq != trigger_seq) {
                     entry.replay_seq = trigger_seq;
                     if (entry.uploaded and !entry.replay_pending) {
@@ -548,7 +609,7 @@ pub const Icons = struct {
         if (self.entries.items.len >= max_entries) {
             self.clearEntries();
         }
-        const series = (try svg.rasterizeTransitionBase64(
+        const series = (try svg.rasterizeTransitionRgba(
             self.gpa,
             from_src,
             from_rgb,
@@ -570,8 +631,10 @@ pub const Icons = struct {
         const gaps_copy = try self.gpa.dupe(u16, transition_gaps[1..]);
         errdefer self.gpa.free(gaps_copy);
         const id = self.ids.next();
+        const frame_bytes: u64 = @as(u64, px_w) * px_h * 4;
         try self.appendEntry(.{
             .id = id,
+            .kind = .transition,
             .key = .{
                 .name = from_copy,
                 .rgb = from_rgb,
@@ -581,7 +644,10 @@ pub const Icons = struct {
                 .height = px_h,
                 .bleed = false,
             },
-            .rgba_b64 = series.first,
+            .px_w = px_w,
+            .px_h = px_h,
+            .terminal_bytes = frame_bytes * transition_weights.len,
+            .rgba = series.first,
             .extra_frames = series.extras,
             .extra_gaps = gaps_copy,
             .gap_ms = transition_gaps[0],
@@ -591,8 +657,120 @@ pub const Icons = struct {
         return .{ .id = id, .cols = icon_cols, .rows = 1 };
     }
 
+    fn ensureEntryPixels(self: *Icons, entry: *Entry) Allocator.Error!bool {
+        if (entry.rgba.len > 0) return true;
+        switch (entry.kind) {
+            .static => {
+                const source = self.sourceFor(entry.key.name) orelse return false;
+                const maybe = if (entry.key.bleed)
+                    try svg.rasterizeFullBleedRgba(
+                        self.gpa,
+                        source,
+                        entry.key.rgb,
+                        entry.key.width,
+                        entry.key.height,
+                    )
+                else
+                    try svg.rasterizeRgba(
+                        self.gpa,
+                        source,
+                        entry.key.rgb,
+                        entry.key.width,
+                        entry.key.height,
+                    );
+                const raster = maybe orelse return false;
+                entry.px_w = raster.width;
+                entry.px_h = raster.height;
+                entry.terminal_bytes = raster.pixels.len;
+                entry.rgba = raster.pixels;
+                return true;
+            },
+            .spinner => {
+                const series = (try self.rasterizeSpinnerFrames(
+                    entry.key.rgb,
+                    entry.key.width,
+                    entry.key.height,
+                )) orelse return false;
+                entry.rgba = series.first;
+                entry.extra_frames = series.extras;
+                return true;
+            },
+            .pulse => {
+                const source = self.sourceFor(entry.key.name) orelse return false;
+                const factors = pulseFactors();
+                const series = (try svg.rasterizeAlphaSeriesRgba(
+                    self.gpa,
+                    source,
+                    entry.key.rgb,
+                    entry.key.width,
+                    entry.key.height,
+                    &factors,
+                )) orelse return false;
+                entry.rgba = series.first;
+                entry.extra_frames = series.extras;
+                return true;
+            },
+            .transition => {
+                const from_src = self.sourceFor(entry.key.name) orelse return false;
+                const to_src = self.sourceFor(entry.key.to_name) orelse return false;
+                const series = (try svg.rasterizeTransitionRgba(
+                    self.gpa,
+                    from_src,
+                    entry.key.rgb,
+                    to_src,
+                    entry.key.to_rgb,
+                    entry.key.width,
+                    entry.key.height,
+                    &transition_weights,
+                )) orelse return false;
+                entry.rgba = series.first;
+                entry.extra_frames = series.extras;
+                return true;
+            },
+        }
+    }
+
+    fn advanceFrame(self: *Icons) void {
+        self.frame +%= 1;
+        if (self.frame == 0) {
+            for (self.entries.items) |*entry| entry.last_frame = 0;
+            self.frame = 1;
+        }
+    }
+
+    fn evictOffscreen(
+        self: *Icons,
+        vx: ?*vaxis.Vaxis,
+        writer: *std.Io.Writer,
+        incoming_bytes: u64,
+    ) std.Io.Writer.Error!void {
+        while (self.uploaded_bytes +| incoming_bytes > self.max_bytes) {
+            var victim: ?usize = null;
+            var victim_frame: u64 = std.math.maxInt(u64);
+            for (self.entries.items, 0..) |entry, idx| {
+                if (!entry.uploaded or entry.last_frame == self.frame) continue;
+                if (victim == null or entry.last_frame < victim_frame) {
+                    victim = idx;
+                    victim_frame = entry.last_frame;
+                }
+            }
+            const idx = victim orelse break;
+            const entry = &self.entries.items[idx];
+            try images.freeImage(vx, writer, entry.id);
+            entry.uploaded = false;
+            if (entry.replay_pending) {
+                entry.replay_pending = false;
+                self.pending_replays -= 1;
+            }
+            std.debug.assert(self.uploaded_bytes >= entry.terminal_bytes);
+            self.uploaded_bytes -= entry.terminal_bytes;
+            self.pending_uploads += 1;
+        }
+    }
+
     /// Transmits any cached icons placed in `cells` that the terminal lacks,
-    /// and deletes previously uploaded icons evicted since the last frame.
+    /// evicts oldest off-screen uploads when `max_bytes` would be exceeded,
+    /// releases heap pixel buffers once uploaded, and deletes retired uploads.
     pub fn send(
         self: *Icons,
         vx: ?*vaxis.Vaxis,
@@ -607,50 +785,82 @@ pub const Icons = struct {
             self.retired_ids.clearRetainingCapacity();
         }
         if (self.pending_uploads == 0 and self.pending_replays == 0) return;
+
+        self.advanceFrame();
+        var to_upload: std.ArrayList(usize) = .empty;
+        defer to_upload.deinit(self.gpa);
+        var to_replay: std.ArrayList(usize) = .empty;
+        defer to_replay.deinit(self.gpa);
+        var incoming_bytes: u64 = 0;
+
         for (cells) |cell| {
             const placement = cell.image orelse continue;
             const index = self.by_id.get(placement.img_id) orelse continue;
             const entry = &self.entries.items[index];
+            const first_seen = entry.last_frame != self.frame;
+            entry.last_frame = self.frame;
+            if (!first_seen) continue;
             if (!entry.uploaded) {
-                try images.transmitRgba(
-                    vx,
-                    self.gpa,
-                    writer,
-                    entry.id,
-                    entry.key.width,
-                    entry.key.height,
-                    entry.rgba_b64,
-                );
-                if (entry.extra_frames.len > 0) {
-                    for (entry.extra_frames, 0..) |frame_b64, i| {
-                        const frame_gap = if (i < entry.extra_gaps.len) entry.extra_gaps[i] else entry.gap_ms;
-                        try images.transmitFrame(
-                            vx,
-                            self.gpa,
-                            writer,
-                            entry.id,
-                            entry.key.width,
-                            entry.key.height,
-                            frame_b64,
-                            frame_gap,
-                        );
-                    }
-                    try images.animate(vx, writer, entry.id, entry.gap_ms, entry.loops, false);
-                }
-                entry.uploaded = true;
-                self.pending_uploads -= 1;
-                if (entry.replay_pending) {
-                    entry.replay_pending = false;
-                    self.pending_replays -= 1;
-                }
+                try to_upload.append(self.gpa, index);
+                incoming_bytes +|= entry.terminal_bytes;
             } else if (entry.replay_pending) {
-                if (entry.extra_frames.len > 0) {
-                    try images.animate(vx, writer, entry.id, entry.gap_ms, entry.loops, true);
+                try to_replay.append(self.gpa, index);
+            }
+        }
+
+        if (to_upload.items.len > 0 and self.uploaded_bytes +| incoming_bytes > self.max_bytes) {
+            try self.evictOffscreen(vx, writer, incoming_bytes);
+        }
+
+        for (to_upload.items) |index| {
+            const entry = &self.entries.items[index];
+            if (!try self.ensureEntryPixels(entry)) continue;
+            defer self.freeEntryPixels(entry);
+            try images.transmitRgba(
+                vx,
+                self.gpa,
+                writer,
+                entry.id,
+                entry.px_w,
+                entry.px_h,
+                entry.rgba,
+            );
+            if (entry.extra_frames.len > 0) {
+                for (entry.extra_frames, 0..) |frame_rgba, i| {
+                    const frame_gap = if (i < entry.extra_gaps.len) entry.extra_gaps[i] else entry.gap_ms;
+                    try images.transmitFrame(
+                        vx,
+                        self.gpa,
+                        writer,
+                        entry.id,
+                        entry.px_w,
+                        entry.px_h,
+                        frame_rgba,
+                        frame_gap,
+                    );
                 }
+                try images.animate(vx, writer, entry.id, entry.gap_ms, entry.loops, false);
+            }
+            entry.uploaded = true;
+            self.uploaded_bytes += entry.terminal_bytes;
+            self.pending_uploads -= 1;
+            if (entry.replay_pending) {
                 entry.replay_pending = false;
                 self.pending_replays -= 1;
             }
-            if (self.pending_uploads == 0 and self.pending_replays == 0) break;
+        }
+
+        for (to_replay.items) |index| {
+            const entry = &self.entries.items[index];
+            if (entry.kind != .static) {
+                try images.animate(vx, writer, entry.id, entry.gap_ms, entry.loops, true);
+            }
+            entry.replay_pending = false;
+            self.pending_replays -= 1;
+        }
+
+        for (self.entries.items) |*entry| {
+            if (entry.rgba.len > 0) self.freeEntryPixels(entry);
         }
     }
 };
@@ -752,122 +962,6 @@ pub fn styleBackground(style: vaxis.Style, palette: *const ui_spinner.Palette) v
     return .{ .rgb = .{ 30, 34, 42 } };
 }
 
-/// Replaces box-drawing border cells (`╭╮╰╯┌┐└┘─│├┤`) in `surface` with
-/// seamless full-bleed vector hairline tiles.
-pub fn paintBorders(
-    cache: *Icons,
-    palette: *const ui_spinner.Palette,
-    cell_size: vxfw.Size,
-    surface: *vxfw.Surface,
-) Allocator.Error!void {
-    if (!cache.enabled or surface.buffer.len == 0) return;
-    const width: usize = surface.size.width;
-    const height: usize = surface.size.height;
-    if (width == 0 or height == 0) return;
-    std.debug.assert(surface.buffer.len >= width * height);
-
-    const Cached = struct { rgb: [3]u8, id: u32 };
-    var seen: [border_names.len]?Cached = @splat(null);
-    for (0..height) |row| {
-        const row_cells = surface.buffer[row * width ..][0..width];
-        var col: usize = 0;
-        while (col < width) {
-            const cell = &row_cells[col];
-            if (cell.image != null) {
-                col += 1;
-                continue;
-            }
-            const idx = borderIconIndex(cell.char.grapheme) orelse {
-                col += 1;
-                continue;
-            };
-            const fg = styleForeground(cell.style, palette);
-            const rgb = colorToRgb(fg, palette);
-            const img_id = if (seen[idx]) |hit| blk: {
-                if (std.mem.eql(u8, &hit.rgb, &rgb)) break :blk hit.id;
-                const placed = try cache.resolveBleed(border_names[idx], 1, fg, palette, cell_size) orelse {
-                    col += 1;
-                    continue;
-                };
-                seen[idx] = .{ .rgb = rgb, .id = placed.id };
-                break :blk placed.id;
-            } else blk: {
-                const placed = try cache.resolveBleed(border_names[idx], 1, fg, palette, cell_size) orelse {
-                    col += 1;
-                    continue;
-                };
-                seen[idx] = .{ .rgb = rgb, .id = placed.id };
-                break :blk placed.id;
-            };
-            if (idx == 0) {
-                var end = col + 1;
-                while (end < width) : (end += 1) {
-                    const next = &row_cells[end];
-                    if (next.image != null) break;
-                    if (borderIconIndex(next.char.grapheme) != 0) break;
-                    const next_rgb = colorToRgb(styleForeground(next.style, palette), palette);
-                    if (!std.mem.eql(u8, &next_rgb, &rgb)) break;
-                }
-                for (row_cells[col..end]) |*run_cell| {
-                    run_cell.char = .{ .grapheme = " ", .width = 1 };
-                }
-                cell.image = .{
-                    .img_id = img_id,
-                    .options = .{
-                        .scale = .fill,
-                        .size = .{ .rows = 1, .cols = @intCast(end - col) },
-                    },
-                };
-                col = end;
-            } else {
-                cell.char = .{ .grapheme = " ", .width = 1 };
-                cell.image = .{ .img_id = img_id, .options = .{ .size = .{ .rows = 1, .cols = 1 } } };
-                col += 1;
-            }
-        }
-    }
-}
-
-const border_names = [_][]const u8{
-    "border-h",
-    "border-v",
-    "border-tl",
-    "border-tr",
-    "border-bl",
-    "border-br",
-    "border-t-right",
-    "border-t-left",
-    "border-tl-sq",
-    "border-tr-sq",
-    "border-bl-sq",
-    "border-br-sq",
-};
-
-fn borderIconIndex(grapheme: []const u8) ?usize {
-    if (grapheme.len != 3 or grapheme[0] != 0xe2) return null;
-    return switch (grapheme[1]) {
-        0x94 => switch (grapheme[2]) {
-            0x80 => 0,
-            0x82 => 1,
-            0x8c => 8,
-            0x90 => 9,
-            0x94 => 10,
-            0x98 => 11,
-            0x9c => 6,
-            0xa4 => 7,
-            else => null,
-        },
-        0x95 => switch (grapheme[2]) {
-            0xad => 2,
-            0xae => 3,
-            0xb0 => 4,
-            0xaf => 5,
-            else => null,
-        },
-        else => null,
-    };
-}
-
 /// Number of frames in a native kitty pulse animation cycle.
 pub const pulse_frame_count: usize = 24;
 
@@ -887,7 +981,7 @@ fn pulseGapMs(period_ms: u16) u16 {
 /// Number of frames in the built-in vector spinner cycle.
 pub const spinner_frame_count: usize = 24;
 
-/// Per-frame interval in milliseconds for the default 24-frame vector spinner (~29 fps).
+/// Per-frame interval in milliseconds for the default 24-frame vector spinner.
 pub const spinner_interval_ms: u16 = 35;
 
 /// Returns the effective per-frame interval for a vector spinner configured with `interval_ms`.
@@ -1011,11 +1105,6 @@ fn svg24(comptime body: []const u8) []const u8 {
         body ++ "</svg>";
 }
 
-fn borderSvg(comptime d: []const u8) []const u8 {
-    return "<svg viewBox=\"0 0 12 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.4\">" ++
-        "<path d=\"" ++ d ++ "\"/></svg>";
-}
-
 const builtins = std.StaticStringMap([]const u8).initComptime(.{
     .{
         "rule-wave-up",
@@ -1128,18 +1217,6 @@ const builtins = std.StaticStringMap([]const u8).initComptime(.{
     },
     .{ "error", svg24("<circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M15 9l-6 6M9 9l6 6\"/>") },
     .{ "arrow-down", "M12 5v14M19 12l-7 7-7-7" },
-    .{ "border-h", borderSvg("M0 12H12") },
-    .{ "border-v", borderSvg("M6 0V24") },
-    .{ "border-tl", borderSvg("M6 24V18A6 6 0 0 1 12 12") },
-    .{ "border-tr", borderSvg("M0 12A6 6 0 0 1 6 18V24") },
-    .{ "border-bl", borderSvg("M6 0V6A6 6 0 0 0 12 12") },
-    .{ "border-br", borderSvg("M0 12A6 6 0 0 0 6 6V0") },
-    .{ "border-t-right", borderSvg("M6 0V24M6 12H12") },
-    .{ "border-t-left", borderSvg("M6 0V24M0 12H6") },
-    .{ "border-tl-sq", borderSvg("M6 24V12H12") },
-    .{ "border-tr-sq", borderSvg("M0 12H6V24") },
-    .{ "border-bl-sq", borderSvg("M6 0V12H12") },
-    .{ "border-br-sq", borderSvg("M0 12H6V0") },
     .{
         "dot-filled",
         "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
@@ -1162,21 +1239,6 @@ const builtins = std.StaticStringMap([]const u8).initComptime(.{
             "stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">" ++
             "<path d=\"M1 8.5L6 14.5L11 8.5\"/></svg>",
     },
-    .{
-        "bullet-solid",
-        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
-            "<circle cx=\"6\" cy=\"12\" r=\"4.2\"/></svg>",
-    },
-    .{
-        "bullet-dash",
-        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
-            "<rect x=\"1.5\" y=\"10.4\" width=\"9\" height=\"3.2\" rx=\"1.6\"/></svg>",
-    },
-    .{
-        "bullet-square",
-        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
-            "<rect x=\"2.2\" y=\"8.2\" width=\"7.6\" height=\"7.6\" rx=\"1.4\"/></svg>",
-    },
     .{ "checkbox-empty", svg24("<rect x=\"4\" y=\"4\" width=\"16\" height=\"16\" rx=\"3\"/>") },
     .{
         "checkbox-checked",
@@ -1194,11 +1256,6 @@ const builtins = std.StaticStringMap([]const u8).initComptime(.{
         "pill-right",
         "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
             "<path d=\"M0 0A12 12 0 0 1 0 24Z\"/></svg>",
-    },
-    .{
-        "pane-focus",
-        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
-            "<rect x=\"0\" y=\"0\" width=\"3.5\" height=\"24\"/></svg>",
     },
     .{
         "split-right",
@@ -1253,21 +1310,6 @@ const builtins = std.StaticStringMap([]const u8).initComptime(.{
         "scroll-wide-bottom",
         "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
             "<path d=\"M2.5 0V18.5A3.5 3.5 0 0 0 9.5 18.5V0Z\"/></svg>",
-    },
-    .{
-        "scroll-track",
-        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
-            "<rect x=\"5.4\" y=\"0\" width=\"1.2\" height=\"24\"/></svg>",
-    },
-    .{
-        "quote-bar",
-        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
-            "<rect x=\"2\" y=\"0\" width=\"3\" height=\"24\"/></svg>",
-    },
-    .{
-        "rule-line",
-        "<svg viewBox=\"0 0 24 24\" fill=\"currentColor\">" ++
-            "<rect x=\"0\" y=\"11\" width=\"24\" height=\"1.8\"/></svg>",
     },
     .{ "key-ctrl", "M5 14.5L12 7.5L19 14.5" },
     .{ "key-alt", "M3.5 7H8.5L15.5 17H20.5M14 7H20.5" },
@@ -1399,122 +1441,24 @@ test "clearing the icon cache reserves fresh ids from vaxis and frees retired up
     const cell1: vxfw.Size = .{ .width = 10, .height = 20 };
     const cell2: vxfw.Size = .{ .width = 12, .height = 24 };
 
-    const bullet = (try cache.resolveCols("bullet-solid", 1, .default, &palette, cell1)).?;
-    const bullet_cells = [_]vaxis.Cell{.{
+    const dot = (try cache.resolveCols("dot-filled", 1, .default, &palette, cell1)).?;
+    const dot_cells = [_]vaxis.Cell{.{
         .char = .{ .grapheme = " ", .width = 1 },
-        .image = .{ .img_id = bullet.id, .options = .{} },
+        .image = .{ .img_id = dot.id, .options = .{} },
     }};
-    try cache.send(&vx, &out.writer, &bullet_cells);
+    try cache.send(&vx, &out.writer, &dot_cells);
     try testing.expect(std.mem.find(u8, out.written(), "f=32") != null);
 
     out.clearRetainingCapacity();
     const gen0 = cache.generation;
     const pill = (try cache.resolveBleed("pill-right", 1, .default, &palette, cell2)).?;
     try testing.expect(cache.generation != gen0);
-    try testing.expect(pill.id != bullet.id);
+    try testing.expect(pill.id != dot.id);
 
-    try cache.send(&vx, &out.writer, &bullet_cells);
-    const want_del = try testing.allocator.print("\x1b_Ga=d,d=I,i={d},q=1\x1b\\", .{bullet.id});
+    try cache.send(&vx, &out.writer, &dot_cells);
+    const want_del = try testing.allocator.print("\x1b_Ga=d,d=I,i={d},q=1\x1b\\", .{dot.id});
     defer testing.allocator.free(want_del);
     try testing.expectEqualStrings(want_del, out.written());
-}
-
-test "paintBorders replaces rounded corners, hairlines, and tees with vector tiles" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    var cache: Icons = .init(testing.allocator);
-    defer cache.deinit();
-    var palette: ui_spinner.Palette = .{};
-    const owner: vxfw.Widget = .{ .userdata = undefined, .drawFn = undefined };
-    var surface = try vxfw.Surface.init(arena_state.allocator(), owner, .{ .width = 3, .height = 3 });
-    surface.writeCell(0, 0, .{ .char = .{ .grapheme = "\u{256d}", .width = 1 } });
-    surface.writeCell(1, 0, .{ .char = .{ .grapheme = "\u{2500}", .width = 1 } });
-    surface.writeCell(2, 0, .{ .char = .{ .grapheme = "\u{256e}", .width = 1 } });
-    surface.writeCell(0, 1, .{ .char = .{ .grapheme = "\u{251c}", .width = 1 } });
-    surface.writeCell(1, 1, .{ .char = .{ .grapheme = "x", .width = 1 } });
-    surface.writeCell(2, 1, .{ .char = .{ .grapheme = "\u{2524}", .width = 1 } });
-    surface.writeCell(0, 2, .{ .char = .{ .grapheme = "\u{2570}", .width = 1 } });
-    surface.writeCell(1, 2, .{ .char = .{ .grapheme = "\u{2500}", .width = 1 } });
-    surface.writeCell(2, 2, .{ .char = .{ .grapheme = "\u{256f}", .width = 1 } });
-
-    try paintBorders(&cache, &palette, .{ .width = 10, .height = 20 }, &surface);
-    try testing.expect(surface.readCell(0, 0).image != null);
-    try testing.expect(surface.readCell(1, 0).image != null);
-    try testing.expect(surface.readCell(2, 0).image != null);
-    try testing.expect(surface.readCell(0, 1).image != null);
-    try testing.expectEqual(@as(?vaxis.Image.Placement, null), surface.readCell(1, 1).image);
-    try testing.expectEqualStrings("x", surface.readCell(1, 1).char.grapheme);
-    try testing.expectEqual(surface.readCell(1, 0).image.?.img_id, surface.readCell(1, 2).image.?.img_id);
-    try testing.expect(surface.readCell(0, 0).image.?.img_id != surface.readCell(2, 0).image.?.img_id);
-}
-
-test "paintBorders coalesces contiguous same-color horizontal runs into spanning placements" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    var cache: Icons = .init(testing.allocator);
-    defer cache.deinit();
-    const palette: ui_spinner.Palette = .{};
-    const owner: vxfw.Widget = .{ .userdata = undefined, .drawFn = undefined };
-    var surface = try vxfw.Surface.init(arena_state.allocator(), owner, .{ .width = 8, .height = 3 });
-
-    const color_a: vaxis.Style = .{ .fg = .{ .rgb = .{ 0x80, 0x90, 0xa0 } } };
-    const color_b: vaxis.Style = .{ .fg = .{ .rgb = .{ 0xc0, 0x60, 0x70 } } };
-
-    surface.writeCell(0, 0, .{ .char = .{ .grapheme = "\u{256d}", .width = 1 }, .style = color_a });
-    for (1..7) |col| {
-        surface.writeCell(@intCast(col), 0, .{ .char = .{ .grapheme = "\u{2500}", .width = 1 }, .style = color_a });
-    }
-    surface.writeCell(7, 0, .{ .char = .{ .grapheme = "\u{256e}", .width = 1 }, .style = color_a });
-
-    surface.writeCell(0, 1, .{ .char = .{ .grapheme = "\u{2500}", .width = 1 }, .style = color_a });
-    surface.writeCell(1, 1, .{ .char = .{ .grapheme = "\u{2500}", .width = 1 }, .style = color_a });
-    surface.writeCell(2, 1, .{ .char = .{ .grapheme = "\u{2500}", .width = 1 }, .style = color_b });
-    surface.writeCell(3, 1, .{ .char = .{ .grapheme = "\u{2500}", .width = 1 }, .style = color_b });
-    surface.writeCell(4, 1, .{ .char = .{ .grapheme = "x", .width = 1 }, .style = color_a });
-    for (5..8) |col| {
-        surface.writeCell(@intCast(col), 1, .{ .char = .{ .grapheme = "\u{2500}", .width = 1 }, .style = color_a });
-    }
-
-    for (0..8) |col| {
-        surface.writeCell(@intCast(col), 2, .{ .char = .{ .grapheme = "\u{2500}", .width = 1 }, .style = color_a });
-    }
-
-    try paintBorders(&cache, &palette, .{ .width = 10, .height = 20 }, &surface);
-
-    const row0_run = surface.readCell(1, 0).image.?;
-    try testing.expectEqual(@as(?u16, 1), row0_run.options.size.?.rows);
-    try testing.expectEqual(@as(?u16, 6), row0_run.options.size.?.cols);
-    try testing.expectEqual(.fill, row0_run.options.scale);
-    for (2..7) |col| {
-        try testing.expectEqual(@as(?vaxis.Image.Placement, null), surface.readCell(@intCast(col), 0).image);
-        try testing.expectEqualStrings(" ", surface.readCell(@intCast(col), 0).char.grapheme);
-    }
-
-    const r1_a = surface.readCell(0, 1).image.?;
-    try testing.expectEqual(@as(?u16, 2), r1_a.options.size.?.cols);
-    try testing.expectEqual(row0_run.img_id, r1_a.img_id);
-    try testing.expectEqual(@as(?vaxis.Image.Placement, null), surface.readCell(1, 1).image);
-
-    const r1_b = surface.readCell(2, 1).image.?;
-    try testing.expectEqual(@as(?u16, 2), r1_b.options.size.?.cols);
-    try testing.expect(r1_b.img_id != r1_a.img_id);
-    try testing.expectEqual(@as(?vaxis.Image.Placement, null), surface.readCell(3, 1).image);
-
-    try testing.expectEqual(@as(?vaxis.Image.Placement, null), surface.readCell(4, 1).image);
-    try testing.expectEqualStrings("x", surface.readCell(4, 1).char.grapheme);
-
-    const r1_tail = surface.readCell(5, 1).image.?;
-    try testing.expectEqual(@as(?u16, 3), r1_tail.options.size.?.cols);
-    try testing.expectEqual(r1_a.img_id, r1_tail.img_id);
-    try testing.expectEqual(@as(?vaxis.Image.Placement, null), surface.readCell(6, 1).image);
-    try testing.expectEqual(@as(?vaxis.Image.Placement, null), surface.readCell(7, 1).image);
-
-    const row2_run = surface.readCell(0, 2).image.?;
-    try testing.expectEqual(@as(?u16, 8), row2_run.options.size.?.cols);
-    try testing.expectEqual(row0_run.img_id, row2_run.img_id);
-    for (1..8) |col| {
-        try testing.expectEqual(@as(?vaxis.Image.Placement, null), surface.readCell(@intCast(col), 2).image);
-    }
 }
 
 test "all built-in icon definitions rasterize without error" {
@@ -1601,4 +1545,95 @@ test "resolveTransition uploads a one-shot variable-gap animation and replays on
     try cache.send(null, &out.writer, &cells);
     try testing.expect(std.mem.find(u8, out.written(), "a=f,") == null);
     try testing.expect(std.mem.find(u8, out.written(), "s=3,v=2,c=1") != null);
+}
+
+test "full-bleed uniform tiles collapse to 1D pixel strips on transmit" {
+    var cache: Icons = .init(testing.allocator);
+    defer cache.deinit();
+    const palette: ui_spinner.Palette = .{};
+    const cell: vxfw.Size = .{ .width = 10, .height = 20 };
+
+    const vert = (try cache.resolveBleed("scroll-mid", 1, .default, &palette, cell)).?;
+    const cap = (try cache.resolveBleed("scroll-top", 1, .default, &palette, cell)).?;
+    const cells = [_]vaxis.Cell{
+        .{ .image = .{ .img_id = vert.id, .options = .{ .size = .{ .rows = 1, .cols = 1 } } } },
+        .{ .image = .{ .img_id = cap.id, .options = .{ .size = .{ .rows = 1, .cols = 1 } } } },
+    };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try cache.send(null, &out.writer, &cells);
+    try testing.expect(std.mem.find(u8, out.written(), "f=32,s=10,v=1,") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "f=32,s=10,v=20,") != null);
+}
+
+test "icons free heap pixel buffers after upload and lazily re-rasterize on markMissing" {
+    var cache: Icons = .init(testing.allocator);
+    defer cache.deinit();
+    cache.native_animation = true;
+    const palette: ui_spinner.Palette = .{};
+    const cell: vxfw.Size = .{ .width = 10, .height = 20 };
+    const color: vaxis.Color = .{ .rgb = .{ 0x80, 0xc0, 0xff } };
+
+    const spin = (try cache.resolveSpinner(80, 0, color, &palette, cell)).?;
+    try testing.expect(cache.isAnimatedImage(spin.id));
+
+    const cells = [_]vaxis.Cell{.{
+        .image = .{ .img_id = spin.id, .options = .{ .size = .{ .rows = 1, .cols = icon_cols } } },
+    }};
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try cache.send(null, &out.writer, &cells);
+    try testing.expect(out.written().len > 0);
+    try testing.expectEqual(@as(usize, 0), cache.retainedPixelBytes());
+    try testing.expect(cache.isAnimatedImage(spin.id));
+
+    out.clearRetainingCapacity();
+    cache.markMissing();
+    try cache.send(null, &out.writer, &cells);
+    try testing.expect(std.mem.find(u8, out.written(), "a=f,") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "a=a,") != null);
+    try testing.expectEqual(@as(usize, 0), cache.retainedPixelBytes());
+}
+
+test "icons evicts least-recently-used off-screen uploads within max_bytes and re-uploads when visible again" {
+    var cache: Icons = .init(testing.allocator);
+    defer cache.deinit();
+    const palette: ui_spinner.Palette = .{};
+    const cell: vxfw.Size = .{ .width = 10, .height = 20 };
+    const icon_bytes: u64 = 20 * 20 * 4;
+    cache.max_bytes = icon_bytes * 2;
+
+    const a = (try cache.resolve("terminal", .default, &palette, cell)).?;
+    const b = (try cache.resolve("file", .default, &palette, cell)).?;
+    const c = (try cache.resolve("folder", .default, &palette, cell)).?;
+
+    const cell_a = [_]vaxis.Cell{.{ .image = .{ .img_id = a.id, .options = .{ .size = .{ .rows = 1, .cols = 2 } } } }};
+    const cell_b = [_]vaxis.Cell{.{ .image = .{ .img_id = b.id, .options = .{ .size = .{ .rows = 1, .cols = 2 } } } }};
+    const cell_c = [_]vaxis.Cell{.{ .image = .{ .img_id = c.id, .options = .{ .size = .{ .rows = 1, .cols = 2 } } } }};
+
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try cache.send(null, &out.writer, &cell_a);
+    try testing.expectEqual(icon_bytes, cache.uploaded_bytes);
+
+    out.clearRetainingCapacity();
+    try cache.send(null, &out.writer, &cell_b);
+    try testing.expectEqual(icon_bytes * 2, cache.uploaded_bytes);
+
+    out.clearRetainingCapacity();
+    try cache.send(null, &out.writer, &cell_c);
+    const want_del_a = try testing.allocator.print("\x1b_Ga=d,d=I,i={d},q=2\x1b\\", .{a.id});
+    defer testing.allocator.free(want_del_a);
+    try testing.expect(std.mem.find(u8, out.written(), want_del_a) != null);
+    try testing.expectEqual(icon_bytes * 2, cache.uploaded_bytes);
+
+    out.clearRetainingCapacity();
+    try cache.send(null, &out.writer, &cell_a);
+    const want_del_b = try testing.allocator.print("\x1b_Ga=d,d=I,i={d},q=2\x1b\\", .{b.id});
+    defer testing.allocator.free(want_del_b);
+    try testing.expect(std.mem.find(u8, out.written(), want_del_b) != null);
+    const want_tx_a = try testing.allocator.print("f=32,s=20,v=20,i={d},q=2;", .{a.id});
+    defer testing.allocator.free(want_tx_a);
+    try testing.expect(std.mem.find(u8, out.written(), want_tx_a) != null);
+    try testing.expectEqual(icon_bytes * 2, cache.uploaded_bytes);
 }

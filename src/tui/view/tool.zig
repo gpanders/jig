@@ -666,22 +666,14 @@ const Region = struct {
     ) std.mem.Allocator.Error!vxfw.Surface {
         const style = self.theme.decoration;
         var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(ctx.arena, 11);
-        var top_line = try line(ctx.arena, width, .{ "\u{256d}", "\u{2500}", "\u{256e}" }, style);
-        if (self.icons) |cache| try tui_icons.paintBorders(cache, self.palette, ctx.cell_size, &top_line);
+        const top_line = try line(ctx.arena, width, .{ "\u{256d}", "\u{2500}", "\u{256e}" }, style);
         children.appendAssumeCapacity(.{ .origin = .{ .row = 0, .col = 0 }, .surface = top_line });
         var row: u16 = 1;
         if (head) |part| {
-            const side_start = children.items.len;
             try sides(ctx.arena, &children, width, row, part.size.height, style);
-            if (self.icons) |cache| {
-                for (children.items[side_start..]) |*sub| {
-                    try tui_icons.paintBorders(cache, self.palette, ctx.cell_size, &sub.surface);
-                }
-            }
             children.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = 2 }, .surface = part });
             row += part.size.height;
-            var mid_line = try line(ctx.arena, width, .{ "\u{251c}", "\u{2500}", "\u{2524}" }, style);
-            if (self.icons) |cache| try tui_icons.paintBorders(cache, self.palette, ctx.cell_size, &mid_line);
+            const mid_line = try line(ctx.arena, width, .{ "\u{251c}", "\u{2500}", "\u{2524}" }, style);
             children.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = 0 }, .surface = mid_line });
             row += 1;
         }
@@ -694,13 +686,7 @@ const Region = struct {
             .{ .origin = .{ .row = -@as(i17, scroll), .col = 1 }, .surface = body },
         });
         self.start = row;
-        const body_side_start = children.items.len;
         try sides(ctx.arena, &children, width, row, visible, style);
-        if (self.icons) |cache| {
-            for (children.items[body_side_start..]) |*sub| {
-                try tui_icons.paintBorders(cache, self.palette, ctx.cell_size, &sub.surface);
-            }
-        }
         var bar = try vxfw.Surface.init(ctx.arena, decoration, .{ .width = 1, .height = visible });
         if (visible > 0 and self.max > 0) {
             const thumb = thumbOf(visible, height, scroll);
@@ -740,8 +726,7 @@ const Region = struct {
             .surface = selections.clip(.{ .width = width - 2, .height = visible }, clipped),
         });
         children.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = width - 2 }, .surface = bar });
-        var bot_line = try line(ctx.arena, width, .{ "\u{2570}", "\u{2500}", "\u{256f}" }, style);
-        if (self.icons) |cache| try tui_icons.paintBorders(cache, self.palette, ctx.cell_size, &bot_line);
+        const bot_line = try line(ctx.arena, width, .{ "\u{2570}", "\u{2500}", "\u{256f}" }, style);
         children.appendAssumeCapacity(.{ .origin = .{ .row = row + visible, .col = 0 }, .surface = bot_line });
         return .{
             .size = .{ .width = width, .height = row + visible + 1 },
@@ -2358,7 +2343,10 @@ test "diff lines tint the full box interior and keep an unbroken left border" {
     for (2..6) |r| {
         const left = cellAt(with_icons, 0, @intCast(r)).?;
         const right = cellAt(with_icons, width - 1, @intCast(r)).?;
-        try testing.expectEqual(right.image.?.img_id, left.image.?.img_id);
+        try testing.expectEqual(@as(?vaxis.Image.Placement, null), left.image);
+        try testing.expectEqual(@as(?vaxis.Image.Placement, null), right.image);
+        try testing.expectEqualStrings("\u{2502}", left.char.grapheme);
+        try testing.expectEqualStrings("\u{2502}", right.char.grapheme);
     }
 
     var rgb_theme = default_theme.*;

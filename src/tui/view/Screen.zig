@@ -392,28 +392,14 @@ fn paneBarColors(self: *const Screen, focused: bool) PaneBarColors {
 }
 
 fn drawPaneFocusPip(
-    self: *Screen,
     surf: *vxfw.Surface,
-    ctx: vxfw.DrawContext,
     bar_rows: u16,
     colors: PaneBarColors,
-) std.mem.Allocator.Error!void {
+) void {
     const pip_style: vaxis.Style = .{ .fg = colors.accent, .bg = colors.bg };
-    if (self.icons) |cache| {
-        const fg = ui_icons.styleForeground(pip_style, self.palette);
-        if (try cache.resolveBleedRows("pane-focus", 1, bar_rows, fg, self.palette, ctx.cell_size)) |placed| {
-            surf.writeCell(0, 0, .{
-                .char = .{ .grapheme = " ", .width = 1 },
-                .style = pip_style,
-                .image = .{
-                    .img_id = placed.id,
-                    .options = .{ .size = .{ .rows = placed.rows, .cols = placed.cols } },
-                },
-            });
-            return;
-        }
+    for (0..bar_rows) |row| {
+        surf.writeCell(0, @intCast(row), .{ .char = .{ .grapheme = "\u{258e}", .width = 1 }, .style = pip_style });
     }
-    surf.writeCell(0, 0, .{ .char = .{ .grapheme = "\u{258e}", .width = 1 }, .style = pip_style });
 }
 
 fn drawPaneStatusMark(
@@ -518,7 +504,7 @@ fn drawPaneBar(
     var surf = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = rect.width, .height = 1 });
     @memset(surf.buffer, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
     if (pane.focused and rect.width > 0) {
-        try self.drawPaneFocusPip(&surf, ctx, bar_rows, colors);
+        drawPaneFocusPip(&surf, bar_rows, colors);
     }
     if (show_mark) {
         try self.drawPaneStatusMark(&surf, ctx, 1, bar_rows, pane.bar_state, pane.view.builder.now_ms, colors);
@@ -786,9 +772,6 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
                 .style = style,
             });
         }
-        if (self.icons) |cache| {
-            try ui_icons.paintBorders(cache, self.palette, ctx.cell_size, &bar);
-        }
         try children.append(ctx.arena, .{
             .origin = .{ .row = rect.y, .col = rect.x },
             .surface = bar,
@@ -962,9 +945,6 @@ fn drawKeyHints(
             view_text.writeClipped(&box, ctx, label_col, row, col_limit, entry.label, label_style);
         }
         col_x = @min(col_x + grid.col_ws[c] + 3, inner_max);
-    }
-    if (self.icons) |cache| {
-        try ui_icons.paintBorders(cache, self.palette, ctx.cell_size, &box);
     }
     return .{
         .origin = .{ .row = @intCast(max_rows - box_h), .col = @intCast(total_width - box_w) },

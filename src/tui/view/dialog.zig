@@ -897,28 +897,12 @@ const Drawer = struct {
             const sb_col = inner - 1;
             const cache = if (self.dialogs) |set| set.icons else null;
             const palette: *const ui_spinner.Palette = if (self.dialogs) |set| set.palette else &.{};
-            const track: ?tui_icons.Placement = if (cache) |icons|
-                try icons.resolveBleed(
-                    "scroll-track",
-                    1,
-                    tui_icons.styleForeground(self.theme.border, palette),
-                    palette,
-                    self.ctx.cell_size,
-                )
-            else
-                null;
             for (0..list_h) |r| {
                 const in_thumb = r >= thumb_top and r < thumb_top + thumb_h;
                 if (in_thumb) {
                     list_surface.writeCell(sb_col, @intCast(r), .{
                         .char = .{ .grapheme = "\u{2590}", .width = 1 },
                         .style = self.theme.scrollbar,
-                    });
-                } else if (track) |placed| {
-                    list_surface.writeCell(sb_col, @intCast(r), .{
-                        .char = .{ .grapheme = " ", .width = 1 },
-                        .style = self.theme.border,
-                        .image = .{ .img_id = placed.id, .options = .{ .size = .{ .rows = 1, .cols = 1 } } },
                     });
                 } else {
                     list_surface.writeCell(sb_col, @intCast(r), .{
@@ -1257,9 +1241,6 @@ const Drawer = struct {
             try children.append(arena, .{ .origin = .{ .row = row, .col = 2 }, .surface = section });
             row += section.size.height;
         }
-        if (self.dialogs) |set| if (set.icons) |cache| {
-            try tui_icons.paintBorders(cache, set.palette, self.ctx.cell_size, &surface);
-        };
         if (title.len > 0 and width > 6) {
             const label = try arena.print(" {s} ", .{title});
             const room: u16 = @intCast(@min(self.ctx.stringWidth(label), width - 4));
@@ -1815,9 +1796,6 @@ const Drawer = struct {
         const rows = child.size.height + 2;
         var surface = try self.blank(width, rows);
         view_text.drawBorder(&surface, .{ "╭", "╮", "╰", "╯" }, self.theme.border);
-        if (self.dialogs) |set| if (set.icons) |cache| {
-            try tui_icons.paintBorders(cache, set.palette, self.ctx.cell_size, &surface);
-        };
         var children: std.ArrayList(vxfw.SubSurface) = .empty;
         try children.append(arena, .{ .origin = .{ .row = 1, .col = 2 }, .surface = child });
         if (title.len > 0 and width > 6) {

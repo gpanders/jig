@@ -207,8 +207,6 @@ pub fn draw(
         ctx,
         owner,
         theme,
-        palette,
-        icons,
         width,
         height,
         body_height,
@@ -353,8 +351,6 @@ fn drawFrame(
     ctx: vxfw.DrawContext,
     owner: vxfw.Widget,
     theme: *const Theme,
-    palette: *const ui_spinner.Palette,
-    icons: ?*ui_icons.Icons,
     width: u16,
     height: u16,
     body_height: u16,
@@ -377,9 +373,6 @@ fn drawFrame(
     }
     surface.writeCell(width - 1, rule, .{ .char = .{ .grapheme = "\u{2524}", .width = 1 }, .style = theme.border });
 
-    if (icons) |cache| {
-        try ui_icons.paintBorders(cache, palette, ctx.cell_size, &surface);
-    }
     var children: std.ArrayList(vxfw.SubSurface) = .empty;
     for (body) |child| {
         if (child.origin.row >= body_height) continue;

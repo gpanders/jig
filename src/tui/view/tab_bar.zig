@@ -460,7 +460,7 @@ fn drawOneTab(
     }
     if (opts.scaled_text and rect.width > 0 and (tab.current or is_drag or tab.states.blocked)) {
         const pip_fg: vaxis.Color = if (tab.current or is_drag) colors.active_ul else opts.theme.role(.warning).fg;
-        try drawTabAccentPip(surf, ctx, rect.col, bg, pip_fg, opts, icon_spans);
+        drawTabAccentPip(surf, rect.col, bg, pip_fg, opts);
     } else if (left_sep and rect.width > 0) {
         const sep_top: vaxis.Style = .{
             .fg = opts.theme.decoration.fg,
@@ -476,23 +476,15 @@ fn drawOneTab(
 
 fn drawTabAccentPip(
     surf: *vxfw.Surface,
-    ctx: vxfw.DrawContext,
     col: u16,
     bg: vaxis.Color,
     fg: vaxis.Color,
     opts: DrawOptions,
-    icon_spans: *std.ArrayList(keycaps.Span),
-) std.mem.Allocator.Error!void {
+) void {
     const pip_style: vaxis.Style = .{ .fg = fg, .bg = bg };
-    if (opts.icons) |cache| {
-        const color = ui_icons.styleForeground(pip_style, opts.palette);
-        const rows_n = rowCount(opts.scaled_text);
-        if (try cache.resolveBleedRows("pane-focus", 1, rows_n, color, opts.palette, ctx.cell_size)) |placed| {
-            try icon_spans.append(ctx.arena, .{ .col = col, .placed = placed });
-            return;
-        }
+    for (0..rowCount(opts.scaled_text)) |row| {
+        surf.writeCell(col, @intCast(row), .{ .char = .{ .grapheme = "\u{258e}", .width = 1 }, .style = pip_style });
     }
-    surf.writeCell(col, 0, .{ .char = .{ .grapheme = "\u{258e}", .width = 1 }, .style = pip_style });
 }
 
 fn drawTabContent(

@@ -345,14 +345,11 @@ fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxf
             quote.* = .{
                 .style = theme.decoration,
                 .child = try column(arena, inner, ctx, true),
-                .icons = ctx.icons,
-                .palette = ctx.palette,
             };
             return quote.widget();
         },
         .list => |list| {
             const bullets = [_][]const u8{ "\u{2022} ", "\u{2013} ", "\u{25aa} " };
-            const bullet_icons = [_][]const u8{ "bullet-solid", "bullet-dash", "bullet-square" };
             const last = list.start + @as(u32, @intCast(list.items.len)) -| 1;
             const number_width = std.fmt.count("{d}", .{last});
             var inner = ctx;
@@ -379,18 +376,6 @@ fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxf
                         try items.append(arena, box.widget());
                         continue;
                     }
-                    const content = if (item.len == 0) blank() else try column(arena, item, inner, !list.tight);
-                    const box = try arena.create(IconPrefix);
-                    box.* = .{
-                        .fallback = bullets[ctx.depth % bullets.len],
-                        .icon_name = bullet_icons[ctx.depth % bullet_icons.len],
-                        .style = theme.decoration,
-                        .child = content,
-                        .icons = ctx.icons,
-                        .palette = ctx.palette,
-                    };
-                    try items.append(arena, box.widget());
-                    continue;
                 }
                 const marker = if (list.ordered)
                     try arena.print("{d: >[1]}. ", .{ list.start + index, number_width })
@@ -407,7 +392,7 @@ fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxf
         },
         .rule => {
             const rule = try arena.create(Rule);
-            rule.* = .{ .style = theme.decoration, .icons = ctx.icons, .palette = ctx.palette };
+            rule.* = .{ .style = theme.decoration };
             return rule.widget();
         },
         .table => |table| {
@@ -560,8 +545,6 @@ const IconPrefix = struct {
 const QuoteBar = struct {
     style: vaxis.Style,
     child: vxfw.Widget,
-    icons: ?*tui_icons.Icons = null,
-    palette: *const ui_spinner.Palette = &.{},
 
     fn widget(self: *const QuoteBar) vxfw.Widget {
         return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn, .measureFn = typeErasedMeasureFn };
@@ -591,32 +574,11 @@ const QuoteBar = struct {
         ));
         if (body.size.height == 0) return vxfw.Surface.empty(self.widget());
         const bar = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = 1, .height = body.size.height });
-        const placed: ?tui_icons.Placement = if (self.icons) |cache|
-            try cache.resolveBleed(
-                "quote-bar",
-                1,
-                tui_icons.styleForeground(self.style, self.palette),
-                self.palette,
-                ctx.cell_size,
-            )
-        else
-            null;
         for (0..body.size.height) |row| {
-            if (placed) |icon| {
-                bar.writeCell(0, @intCast(row), .{
-                    .char = .{ .grapheme = " ", .width = 1 },
-                    .style = self.style,
-                    .image = .{
-                        .img_id = icon.id,
-                        .options = .{ .size = .{ .rows = 1, .cols = 1 } },
-                    },
-                });
-            } else {
-                bar.writeCell(0, @intCast(row), .{
-                    .char = .{ .grapheme = "\u{2502}", .width = 1 },
-                    .style = self.style,
-                });
-            }
+            bar.writeCell(0, @intCast(row), .{
+                .char = .{ .grapheme = "\u{2502}", .width = 1 },
+                .style = self.style,
+            });
         }
         const children = try ctx.arena.dupe(vxfw.SubSurface, &.{
             .{ .origin = .{ .row = 0, .col = 0 }, .surface = bar },
@@ -633,8 +595,6 @@ const QuoteBar = struct {
 
 const Rule = struct {
     style: vaxis.Style,
-    icons: ?*tui_icons.Icons = null,
-    palette: *const ui_spinner.Palette = &.{},
 
     fn widget(self: *const Rule) vxfw.Widget {
         return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
@@ -645,17 +605,6 @@ const Rule = struct {
         const width = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
         if (width == 0) return vxfw.Surface.empty(self.widget());
         const surface = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = width, .height = 1 });
-        if (self.icons) |cache| {
-            const color = tui_icons.styleForeground(self.style, self.palette);
-            if (try cache.resolveBleed("rule-line", 1, color, self.palette, ctx.cell_size)) |icon| {
-                @memset(surface.buffer, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = self.style });
-                surface.buffer[0].image = .{
-                    .img_id = icon.id,
-                    .options = .{ .scale = .fill, .size = .{ .rows = 1, .cols = width } },
-                };
-                return surface;
-            }
-        }
         for (0..width) |col| surface.writeCell(
             @intCast(col),
             0,
@@ -1396,7 +1345,7 @@ test "lists hang wrapped lines under text and nest" {
     try testing.expectEqualStrings("10. ten", try rowText(arena, ordered, 1));
 }
 
-test "markdown list bullets and task checkboxes render as vector icons when icons are enabled" {
+test "markdown task checkboxes render as vector icons while list bullets stay unicode" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1422,11 +1371,14 @@ test "markdown list bullets and task checkboxes render as vector icons when icon
         .max = .{ .width = 30, .height = null },
         .cell_size = .{ .width = 10, .height = 20 },
     });
-    const b0 = cellAt(surface, 0, 0).?.image orelse return error.TestUnexpectedResult;
-    const b1 = cellAt(surface, 2, 1).?.image orelse return error.TestUnexpectedResult;
+    const b0 = cellAt(surface, 0, 0).?;
+    const b1 = cellAt(surface, 2, 1).?;
+    try testing.expectEqual(@as(?vaxis.Image.Placement, null), b0.image);
+    try testing.expectEqual(@as(?vaxis.Image.Placement, null), b1.image);
+    try testing.expectEqualStrings("\u{2022}", b0.char.grapheme);
+    try testing.expectEqualStrings("\u{2013}", b1.char.grapheme);
     const c0 = cellAt(surface, 0, 2).?.image orelse return error.TestUnexpectedResult;
     const c1 = cellAt(surface, 0, 3).?.image orelse return error.TestUnexpectedResult;
-    try testing.expect(b0.img_id != b1.img_id);
     try testing.expect(c0.img_id != c1.img_id);
     try testing.expectStringStartsWith(try rowText(arena, surface, 2), "   todo");
     try testing.expectStringStartsWith(try rowText(arena, surface, 3), "   done");
@@ -1859,11 +1811,10 @@ test "blockquote bar and horizontal rule emit vector placements when icons are a
     )).draw(testContext(arena, 30));
 
     const quote_cell = cellAt(surface, 0, 0).?;
-    try testing.expect(quote_cell.image != null);
-    try testing.expectEqual(@as(?u16, 1), quote_cell.image.?.options.size.?.cols);
+    try testing.expectEqual(@as(?vaxis.Image.Placement, null), quote_cell.image);
+    try testing.expectEqualStrings("\u{2502}", quote_cell.char.grapheme);
 
     const rule_cell = cellAt(surface, 0, 2).?;
-    try testing.expect(rule_cell.image != null);
-    try testing.expectEqual(@as(?u16, 30), rule_cell.image.?.options.size.?.cols);
-    try testing.expect(quote_cell.image.?.img_id != rule_cell.image.?.img_id);
+    try testing.expectEqual(@as(?vaxis.Image.Placement, null), rule_cell.image);
+    try testing.expectEqualStrings("\u{2500}", rule_cell.char.grapheme);
 }

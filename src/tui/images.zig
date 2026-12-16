@@ -155,8 +155,9 @@ pub fn transmit(
     try cmd.writeChunked(writer, png);
 }
 
-/// Sends straight RGBA pixels (base64) of `width` by `height` pixels to the
-/// terminal under reserved image `id` without showing it.
+/// Sends straight RGBA pixels of `width` by `height` pixels to the terminal
+/// under reserved image `id` without showing it. Uses zlib compression when
+/// supported by `vx`.
 pub fn transmitRgba(
     vx: ?*vaxis.Vaxis,
     gpa: Allocator,
@@ -164,16 +165,17 @@ pub fn transmitRgba(
     id: u32,
     width: u16,
     height: u16,
-    rgba_b64: []const u8,
+    rgba: []const u8,
 ) (Allocator.Error || std.Io.Writer.Error)!void {
     std.debug.assert(width > 0);
     std.debug.assert(height > 0);
-    std.debug.assert(rgba_b64.len == base64.Encoder.calcSize(@as(usize, width) * height * 4));
+    std.debug.assert(rgba.len == @as(usize, width) * height * 4);
     if (vx) |v| {
-        _ = v.transmit(gpa, writer, .{ .base64 = rgba_b64 }, .{
+        _ = v.transmit(gpa, writer, .{ .bytes = rgba }, .{
             .format = .rgba,
             .width = width,
             .height = height,
+            .compress = v.caps.kitty_graphics_features.compression,
             .quiet = .all,
             .id = id,
         }) catch |err| switch (err) {
@@ -183,12 +185,15 @@ pub fn transmitRgba(
         };
         return;
     }
+    const encoded = try gpa.alloc(u8, base64.Encoder.calcSize(rgba.len));
+    defer gpa.free(encoded);
+    _ = base64.Encoder.encode(encoded, rgba);
     const cmd: kitty.Command = .{
         .op = .{ .transmit = .{ .format = .rgba, .width = width, .height = height } },
         .image_id = id,
         .quiet = .all,
     };
-    try cmd.writeChunked(writer, rgba_b64);
+    try cmd.writeChunked(writer, encoded);
 }
 
 /// Deletes image `id` and its placements from the terminal.
@@ -208,8 +213,9 @@ pub fn freeImage(vx: ?*vaxis.Vaxis, writer: *std.Io.Writer, id: u32) std.Io.Writ
     try cmd.write(writer, null);
 }
 
-/// Appends one straight RGBA animation frame (base64) of `width` by `height`
-/// pixels to existing image `id` with `gap_ms` display duration (`a=f`).
+/// Appends one straight RGBA animation frame of `width` by `height` pixels to
+/// existing image `id` with `gap_ms` display duration (`a=f`). Uses zlib
+/// compression when supported by `vx`.
 pub fn transmitFrame(
     vx: ?*vaxis.Vaxis,
     gpa: Allocator,
@@ -217,19 +223,20 @@ pub fn transmitFrame(
     id: u32,
     width: u16,
     height: u16,
-    rgba_b64: []const u8,
+    rgba: []const u8,
     gap_ms: u16,
 ) (Allocator.Error || std.Io.Writer.Error)!void {
     std.debug.assert(width > 0);
     std.debug.assert(height > 0);
-    std.debug.assert(rgba_b64.len == base64.Encoder.calcSize(@as(usize, width) * height * 4));
+    std.debug.assert(rgba.len == @as(usize, width) * height * 4);
     const gap: i32 = @intCast(@max(gap_ms, 1));
     if (vx) |v| {
-        v.addFrame(gpa, writer, vaxis.Image.init(id, width, height), .{ .base64 = rgba_b64 }, .{
+        v.addFrame(gpa, writer, vaxis.Image.init(id, width, height), .{ .bytes = rgba }, .{
             .format = .rgba,
             .width = width,
             .height = height,
             .gap = gap,
+            .compress = v.caps.kitty_graphics_features.compression,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.WriteFailed => return error.WriteFailed,
@@ -237,6 +244,9 @@ pub fn transmitFrame(
         };
         return;
     }
+    const encoded = try gpa.alloc(u8, base64.Encoder.calcSize(rgba.len));
+    defer gpa.free(encoded);
+    _ = base64.Encoder.encode(encoded, rgba);
     const cmd: kitty.Command = .{
         .op = .{ .frame = .{
             .transmission = .{ .format = .rgba, .width = width, .height = height },
@@ -245,7 +255,7 @@ pub fn transmitFrame(
         .image_id = id,
         .quiet = .all,
     };
-    try cmd.writeChunked(writer, rgba_b64);
+    try cmd.writeChunked(writer, encoded);
 }
 
 /// Starts animation playback on image `id`, setting frame 1's gap to `gap_ms`.
@@ -557,22 +567,37 @@ test "each placed image goes to the terminal once, and again after the store emp
     try testing.expectEqualStrings(want_reupload, out.written());
 }
 
-test "transmitRgba emits a kitty graphics f=32 header with pixel dimensions" {
+test "transmitRgba emits a kitty graphics f=32 header with pixel dimensions and zlib when supported" {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try transmitRgba(null, testing.allocator, &out.writer, 0x0100_0101, 1, 1, "AAAAAA==");
+    const pixel = [_]u8{ 0, 0, 0, 0 };
+    try transmitRgba(null, testing.allocator, &out.writer, 0x0100_0101, 1, 1, &pixel);
     const expected = try testing.allocator.print(
         "\x1b_Gf=32,s=1,v=1,i={d},q=2;AAAAAA==\x1b\\",
         .{@as(u32, 0x0100_0101)},
     );
     defer testing.allocator.free(expected);
     try testing.expectEqualStrings(expected, out.written());
+
+    var env_map = try std.testing.environ.createMap(testing.allocator);
+    defer env_map.deinit();
+    var vx = try vaxis.init(testing.io, testing.allocator, &env_map, .{});
+    var vx_out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer vx_out.deinit();
+    defer vx.deinit(testing.allocator, &vx_out.writer);
+    vx.caps.kitty_graphics = true;
+    vx.caps.kitty_graphics_features.compression = true;
+
+    const id = vx.reserveImageId();
+    try transmitRgba(&vx, testing.allocator, &vx_out.writer, id, 1, 1, &pixel);
+    try testing.expect(std.mem.find(u8, vx_out.written(), "o=z") != null);
 }
 
 test "transmitFrame and animateLoop emit kitty animation commands" {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try transmitFrame(null, testing.allocator, &out.writer, 0x0100_0101, 1, 1, "AAAAAA==", 83);
+    const pixel = [_]u8{ 0, 0, 0, 0 };
+    try transmitFrame(null, testing.allocator, &out.writer, 0x0100_0101, 1, 1, &pixel, 83);
     try animateLoop(null, &out.writer, 0x0100_0101, 83);
     try testing.expect(std.mem.find(u8, out.written(), "a=f,") != null);
     try testing.expect(std.mem.find(u8, out.written(), "z=83") != null);
