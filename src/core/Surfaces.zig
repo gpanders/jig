@@ -4,6 +4,7 @@
 const std = @import("std");
 const content = @import("../protocol/content.zig");
 const protocol = @import("../protocol/protocol.zig");
+const Locked = @import("../base/Locked.zig").Locked;
 const Journal = @import("../session/Journal.zig");
 
 const Allocator = std.mem.Allocator;
@@ -115,36 +116,82 @@ const Entry = struct {
 
 gpa: Allocator,
 io: Io,
-lock: Io.Mutex = .init,
-entries: std.ArrayList(Entry) = .empty,
-pending: std.ArrayList(Change) = .empty,
-seq: u64 = 0,
-notified: bool = false,
-changed: ?Changed = null,
+state: Locked(State) = .init(.{}),
+
+const State = struct {
+    entries: std.ArrayList(Entry) = .empty,
+    pending: std.ArrayList(Change) = .empty,
+    seq: u64 = 0,
+    notified: bool = false,
+    changed: ?Changed = null,
+
+    fn takeNotify(self: *State) ?Changed {
+        if (self.notified) return null;
+        const cb = self.changed orelse return null;
+        self.notified = true;
+        return cb;
+    }
+
+    fn findIndex(self: *const State, id: []const u8) ?usize {
+        for (self.entries.items, 0..) |entry, idx| {
+            if (std.mem.eql(u8, entry.surface.id, id)) return idx;
+        }
+        return null;
+    }
+
+    fn findEvictionVictim(
+        self: *const State,
+        existing_idx: ?usize,
+        was_persisted: bool,
+        target_persist: bool,
+    ) ?usize {
+        const adding_to_group = existing_idx == null or was_persisted != target_persist;
+        if (!adding_to_group) return null;
+        var count: usize = 0;
+        var oldest: ?usize = null;
+        for (self.entries.items, 0..) |entry, idx| {
+            if (entry.persist != target_persist) continue;
+            count += 1;
+            if (oldest) |best| {
+                const best_entry = self.entries.items[best];
+                if (entry.surface.updated_ms < best_entry.surface.updated_ms or
+                    (entry.surface.updated_ms == best_entry.surface.updated_ms and
+                        entry.updated_seq < best_entry.updated_seq))
+                {
+                    oldest = idx;
+                }
+            } else {
+                oldest = idx;
+            }
+        }
+        return if (count >= Journal.max_surfaces) oldest else null;
+    }
+};
 
 pub fn init(gpa: Allocator, io: Io) Surfaces {
     return .{ .gpa = gpa, .io = io };
 }
 
 pub fn deinit(self: *Surfaces) void {
-    for (self.entries.items) |entry| entry.deinit(self.gpa);
-    self.entries.deinit(self.gpa);
-    for (self.pending.items) |change| change.deinit(self.gpa);
-    self.pending.deinit(self.gpa);
+    for (self.state.inner.entries.items) |entry| entry.deinit(self.gpa);
+    self.state.inner.entries.deinit(self.gpa);
+    for (self.state.inner.pending.items) |change| change.deinit(self.gpa);
+    self.state.inner.pending.deinit(self.gpa);
     self.* = undefined;
 }
 
-/// Installs or clears the change notification callback under `self.lock`.
+/// Installs or clears the change notification callback.
 pub fn setChanged(self: *Surfaces, changed: ?Changed) void {
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
-    self.changed = changed;
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    guard.value.changed = changed;
 }
 
 /// Loads hydrated persisted surfaces from a resumed journal without emitting pending changes.
 pub fn loadInitial(self: *Surfaces, initial: []const Initial) Allocator.Error!void {
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    const state = guard.value;
     for (initial) |item| {
         const surf = try item.surface.dupe(self.gpa);
         errdefer surf.deinit(self.gpa);
@@ -152,11 +199,11 @@ pub fn loadInitial(self: *Surfaces, initial: []const Initial) Allocator.Error!vo
         errdefer Journal.freeDisplayParts(self.gpa, jparts);
         const dfile: []const u8 = if (item.data_file.len > 0) try self.gpa.dupe(u8, item.data_file) else "";
         errdefer if (dfile.len > 0) self.gpa.free(dfile);
-        self.seq += 1;
-        try self.entries.append(self.gpa, .{
+        state.seq += 1;
+        try state.entries.append(self.gpa, .{
             .surface = surf,
             .persist = true,
-            .updated_seq = self.seq,
+            .updated_seq = state.seq,
             .journal_parts = jparts,
             .data_file = dfile,
         });
@@ -165,10 +212,11 @@ pub fn loadInitial(self: *Surfaces, initial: []const Initial) Allocator.Error!vo
 
 /// Checks whether an existing persisted surface matches `parts` and `data` so callers can reuse artifacts.
 pub fn matchPersisted(self: *Surfaces, id: []const u8, parts: protocol.Body, data: []const u8) PersistedMatch {
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
-    const idx = self.findIndex(id) orelse return .{};
-    const entry = self.entries.items[idx];
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    const state = guard.value;
+    const idx = state.findIndex(id) orelse return .{};
+    const entry = state.entries.items[idx];
     if (!entry.persist) return .{};
     return .{
         .reuse_body = content.eqlBody(entry.surface.parts, parts),
@@ -180,35 +228,35 @@ pub fn matchPersisted(self: *Surfaces, id: []const u8, parts: protocol.Body, dat
 pub fn commitSet(self: *Surfaces, input: CommitInput) CommitError!void {
     assert(input.id.len > 0);
     const notify_cb = blk: {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
-        break :blk try self.commitSetLocked(input);
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        break :blk try self.commitSetLocked(guard.value, input);
     };
     if (notify_cb) |cb| cb.notify(cb.ctx);
 }
 
-fn commitSetLocked(self: *Surfaces, input: CommitInput) CommitError!?Changed {
-    var existing_idx = self.findIndex(input.id);
+fn commitSetLocked(self: *Surfaces, state: *State, input: CommitInput) CommitError!?Changed {
+    var existing_idx = state.findIndex(input.id);
     if (input.persist and (input.reuse_body or input.reuse_data)) {
         const idx = existing_idx orelse return error.Retry;
-        const entry = self.entries.items[idx];
+        const entry = state.entries.items[idx];
         if (!entry.persist) return error.Retry;
         if (input.reuse_body and !content.eqlBody(entry.surface.parts, input.parts)) return error.Retry;
         if (input.reuse_data and !std.mem.eql(u8, entry.surface.data.text, input.data)) return error.Retry;
     }
 
-    const was_persisted = if (existing_idx) |idx| self.entries.items[idx].persist else false;
-    const version: u64 = if (existing_idx) |idx| self.entries.items[idx].surface.version + 1 else 1;
+    const was_persisted = if (existing_idx) |idx| state.entries.items[idx].persist else false;
+    const version: u64 = if (existing_idx) |idx| state.entries.items[idx].surface.version + 1 else 1;
     const jparts_src: []const Journal.Display.Part = if (!input.persist)
         &.{}
     else if (input.reuse_body)
-        self.entries.items[existing_idx.?].journal_parts
+        state.entries.items[existing_idx.?].journal_parts
     else
         input.journal_parts;
     const dfile_src: []const u8 = if (!input.persist)
         ""
     else if (input.reuse_data)
-        self.entries.items[existing_idx.?].data_file
+        state.entries.items[existing_idx.?].data_file
     else
         input.data_file;
 
@@ -218,38 +266,38 @@ fn commitSetLocked(self: *Surfaces, input: CommitInput) CommitError!?Changed {
     const upd_change = try buildUpdateChange(self.gpa, new_entry, was_persisted);
     errdefer (Change{ .update = upd_change }).deinit(self.gpa);
 
-    const victim_idx = self.findEvictionVictim(existing_idx, was_persisted, input.persist);
+    const victim_idx = state.findEvictionVictim(existing_idx, was_persisted, input.persist);
     const evicted_id: ?[]const u8 = if (victim_idx) |v|
-        try self.gpa.dupe(u8, self.entries.items[v].surface.id)
+        try self.gpa.dupe(u8, state.entries.items[v].surface.id)
     else
         null;
     errdefer if (evicted_id) |eid| self.gpa.free(eid);
 
-    try self.entries.ensureUnusedCapacity(self.gpa, 1);
-    try self.pending.ensureUnusedCapacity(self.gpa, if (victim_idx != null) 2 else 1);
+    try state.entries.ensureUnusedCapacity(self.gpa, 1);
+    try state.pending.ensureUnusedCapacity(self.gpa, if (victim_idx != null) 2 else 1);
 
-    self.seq += 1;
-    new_entry.updated_seq = self.seq;
+    state.seq += 1;
+    new_entry.updated_seq = state.seq;
     if (victim_idx) |v| {
-        self.entries.items[v].deinit(self.gpa);
-        _ = self.entries.orderedRemove(v);
+        state.entries.items[v].deinit(self.gpa);
+        _ = state.entries.orderedRemove(v);
         if (existing_idx) |idx| {
             if (v < idx) existing_idx = idx - 1;
         }
-        self.pending.appendAssumeCapacity(.{ .remove = .{
+        state.pending.appendAssumeCapacity(.{ .remove = .{
             .id = evicted_id.?,
             .time = input.time,
             .persist = input.persist,
         } });
     }
     if (existing_idx) |idx| {
-        self.entries.items[idx].deinit(self.gpa);
-        self.entries.items[idx] = new_entry;
+        state.entries.items[idx].deinit(self.gpa);
+        state.entries.items[idx] = new_entry;
     } else {
-        self.entries.appendAssumeCapacity(new_entry);
+        state.entries.appendAssumeCapacity(new_entry);
     }
-    self.pending.appendAssumeCapacity(.{ .update = upd_change });
-    return self.takeNotify();
+    state.pending.appendAssumeCapacity(.{ .update = upd_change });
+    return state.takeNotify();
 }
 
 /// Removes surface `id` if present and queues a removal change. Returns whether it existed.
@@ -264,21 +312,22 @@ pub fn removeQuiet(self: *Surfaces, id: []const u8, time: i64) Allocator.Error!b
 
 fn removeInternal(self: *Surfaces, id: []const u8, time: i64, notify: bool) Allocator.Error!bool {
     const result = blk: {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
-        const idx = self.findIndex(id) orelse return false;
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        const state = guard.value;
+        const idx = state.findIndex(id) orelse return false;
         const id_copy = try self.gpa.dupe(u8, id);
         errdefer self.gpa.free(id_copy);
-        try self.pending.ensureUnusedCapacity(self.gpa, 1);
-        const was_persisted = self.entries.items[idx].persist;
-        self.entries.items[idx].deinit(self.gpa);
-        _ = self.entries.orderedRemove(idx);
-        self.pending.appendAssumeCapacity(.{ .remove = .{
+        try state.pending.ensureUnusedCapacity(self.gpa, 1);
+        const was_persisted = state.entries.items[idx].persist;
+        state.entries.items[idx].deinit(self.gpa);
+        _ = state.entries.orderedRemove(idx);
+        state.pending.appendAssumeCapacity(.{ .remove = .{
             .id = id_copy,
             .time = time,
             .persist = was_persisted,
         } });
-        break :blk if (notify) self.takeNotify() else null;
+        break :blk if (notify) state.takeNotify() else null;
     };
     if (result) |cb| cb.notify(cb.ctx);
     return true;
@@ -286,24 +335,26 @@ fn removeInternal(self: *Surfaces, id: []const u8, time: i64, notify: bool) Allo
 
 /// Returns an owned copy of surface `id`, or null when absent.
 pub fn get(self: *Surfaces, gpa: Allocator, id: []const u8) Allocator.Error!?protocol.Surface {
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
-    const idx = self.findIndex(id) orelse return null;
-    return try self.entries.items[idx].surface.dupe(gpa);
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    const state = guard.value;
+    const idx = state.findIndex(id) orelse return null;
+    return try state.entries.items[idx].surface.dupe(gpa);
 }
 
 /// Returns owned copies of all active surfaces in creation order.
 pub fn list(self: *Surfaces, gpa: Allocator) Allocator.Error![]const protocol.Surface {
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
-    if (self.entries.items.len == 0) return &.{};
-    const out = try gpa.alloc(protocol.Surface, self.entries.items.len);
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    const state = guard.value;
+    if (state.entries.items.len == 0) return &.{};
+    const out = try gpa.alloc(protocol.Surface, state.entries.items.len);
     var made: usize = 0;
     errdefer {
         for (out[0..made]) |item| item.deinit(gpa);
         gpa.free(out);
     }
-    for (self.entries.items) |entry| {
+    for (state.entries.items) |entry| {
         out[made] = try entry.surface.dupe(gpa);
         made += 1;
     }
@@ -333,10 +384,11 @@ pub fn describeAll(
 
 /// Reports whether surface `surface_id` allows invoking action `name`.
 pub fn allowsAction(self: *Surfaces, surface_id: []const u8, name: []const u8) bool {
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
-    const idx = self.findIndex(surface_id) orelse return false;
-    for (self.entries.items[idx].surface.actions) |allowed| {
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    const state = guard.value;
+    const idx = state.findIndex(surface_id) orelse return false;
+    for (state.entries.items[idx].surface.actions) |allowed| {
         if (std.mem.eql(u8, allowed, name)) return true;
     }
     return false;
@@ -344,54 +396,13 @@ pub fn allowsAction(self: *Surfaces, surface_id: []const u8, name: []const u8) b
 
 /// Drains all queued changes in serialization order and re-arms notifications.
 pub fn drainPending(self: *Surfaces) std.ArrayList(Change) {
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
-    self.notified = false;
-    const out = self.pending;
-    self.pending = .empty;
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    const state = guard.value;
+    state.notified = false;
+    const out = state.pending;
+    state.pending = .empty;
     return out;
-}
-
-fn takeNotify(self: *Surfaces) ?Changed {
-    if (self.notified) return null;
-    const cb = self.changed orelse return null;
-    self.notified = true;
-    return cb;
-}
-
-fn findIndex(self: *const Surfaces, id: []const u8) ?usize {
-    for (self.entries.items, 0..) |entry, idx| {
-        if (std.mem.eql(u8, entry.surface.id, id)) return idx;
-    }
-    return null;
-}
-
-fn findEvictionVictim(
-    self: *const Surfaces,
-    existing_idx: ?usize,
-    was_persisted: bool,
-    target_persist: bool,
-) ?usize {
-    const adding_to_group = existing_idx == null or was_persisted != target_persist;
-    if (!adding_to_group) return null;
-    var count: usize = 0;
-    var oldest: ?usize = null;
-    for (self.entries.items, 0..) |entry, idx| {
-        if (entry.persist != target_persist) continue;
-        count += 1;
-        if (oldest) |best| {
-            const best_entry = self.entries.items[best];
-            if (entry.surface.updated_ms < best_entry.surface.updated_ms or
-                (entry.surface.updated_ms == best_entry.surface.updated_ms and
-                    entry.updated_seq < best_entry.updated_seq))
-            {
-                oldest = idx;
-            }
-        } else {
-            oldest = idx;
-        }
-    }
-    return if (count >= Journal.max_surfaces) oldest else null;
 }
 
 fn buildEntry(

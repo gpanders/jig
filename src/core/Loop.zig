@@ -1819,8 +1819,8 @@ pub fn main(core: *Core, root: *Session) void {
             .chosen => |agent| {
                 defer core.gpa.free(agent);
                 const selected: ?Core.Selection = selected: {
-                    core.status_lock.lockUncancelable(core.io);
-                    defer core.status_lock.unlock(core.io);
+                    const status_guard = core.status_lock.lock(core.io);
+                    defer status_guard.unlock(core.io);
                     break :selected (core.sessionWith(agent) orelse break :selected null).selection;
                 };
                 if (std.mem.eql(u8, agent, core.id)) self.disarmCacheWarm();
@@ -2267,8 +2267,8 @@ fn sessionInfo(self: *Loop) protocol.SessionInfo {
     };
     var preview: []u8 = &.{};
     {
-        self.core.root.history_lock.lockUncancelable(self.core.io);
-        defer self.core.root.history_lock.unlock(self.core.io);
+        const history_guard = self.core.root.history_lock.lock(self.core.io);
+        defer history_guard.unlock(self.core.io);
         for (self.core.root.history.items(.message)) |message| {
             if (message == .user and message.user.text.len > 0) {
                 preview = session_dirs.formatPreview(gpa, message.user.text) catch &.{};
@@ -2325,8 +2325,8 @@ fn sessionDetails(self: *Loop, agent: *const Node) protocol.AgentDetails {
     var compactions: u32 = 0;
     switch (agent.session.state) {
         .owned => |session| {
-            session.history_lock.lockUncancelable(self.core.io);
-            defer session.history_lock.unlock(self.core.io);
+            const history_guard = session.history_lock.lock(self.core.io);
+            defer history_guard.unlock(self.core.io);
             for (session.history.items(.message)) |message| switch (message) {
                 .user => user_messages += 1,
                 .assistant => |assistant| {
@@ -2894,8 +2894,8 @@ fn publishFor(self: *Loop, agent: *Node, force: bool) void {
             actions.freeList(core.gpa, copy);
             return self.lose(agent, .actions);
         };
-        core.status_lock.lockUncancelable(core.io);
-        defer core.status_lock.unlock(core.io);
+        const status_guard = core.status_lock.lock(core.io);
+        defer status_guard.unlock(core.io);
         if (core.sessionWith(agent.id)) |session| {
             actions.freeList(core.gpa, session.available);
             session.available = shared;
@@ -2911,8 +2911,8 @@ fn publishFor(self: *Loop, agent: *Node, force: bool) void {
 /// when they changed.
 fn publishCalls(self: *Loop, agent: *const Node) void {
     const core = self.core;
-    core.status_lock.lockUncancelable(core.io);
-    defer core.status_lock.unlock(core.io);
+    const status_guard = core.status_lock.lock(core.io);
+    defer status_guard.unlock(core.io);
     const session = core.sessionWith(agent.id) orelse return;
     var count: usize = 0;
     const same = for (self.calls.running.items) |call| {
@@ -3772,8 +3772,8 @@ fn forceForRestart(self: *Loop) void {
     self.cancelDialogs();
     self.failUiActions(true);
     {
-        core.status_lock.lockUncancelable(core.io);
-        defer core.status_lock.unlock(core.io);
+        const status_guard = core.status_lock.lock(core.io);
+        defer status_guard.unlock(core.io);
         for (core.sessions.items) |session| {
             session.restart_interrupted.store(true, .release);
             session.abort.set(core.io);
@@ -3996,8 +3996,8 @@ fn clearRestartState(self: *Loop, resume_paused: bool) void {
     self.core.jobs.setWatchSafeWait(false);
     self.core.jobs.setRestartYield(false);
     {
-        self.core.status_lock.lockUncancelable(self.core.io);
-        defer self.core.status_lock.unlock(self.core.io);
+        const status_guard = self.core.status_lock.lock(self.core.io);
+        defer status_guard.unlock(self.core.io);
         for (self.core.sessions.items) |session| session.restart_interrupted.store(false, .release);
     }
     self.wakeHeld();
@@ -4043,8 +4043,8 @@ fn replaceModels(
     const core = self.core;
     if (entries.len > std.math.maxInt(u16)) return self.sendNotice(.err, "the new list has too many models");
     const old_name, const kept, const selected = swap: {
-        core.status_lock.lockUncancelable(core.io);
-        defer core.status_lock.unlock(core.io);
+        const status_guard = core.status_lock.lock(core.io);
+        defer status_guard.unlock(core.io);
         const given = if (models.indexOf(entries, fallback)) |at| if (core.usable(&entries[at])) at else null else null;
         const usable = given orelse for (entries, 0..) |*entry, at| {
             if (core.usable(entry)) break at;
@@ -5904,8 +5904,8 @@ fn workEnd(core: *Core, agent: *Node, notify: tools.Notify, run: tools.Context.M
 
 fn abortAll(self: *Loop) void {
     const core = self.core;
-    core.status_lock.lockUncancelable(core.io);
-    defer core.status_lock.unlock(core.io);
+    const status_guard = core.status_lock.lock(core.io);
+    defer status_guard.unlock(core.io);
     for (core.sessions.items) |session| session.abort.set(core.io);
 }
 

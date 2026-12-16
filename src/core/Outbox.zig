@@ -450,12 +450,10 @@ const EventLog = helpers.EventLog(Message);
 
 const Reports = struct {
     io: Io,
-    lock: Io.Mutex = .init,
-    news: std.ArrayList(News) = .empty,
-    arrived: Io.Event = .unset,
+    news: Locked(std.ArrayList(News)) = .init(.empty),
 
     fn deinit(self: *Reports) void {
-        self.news.deinit(testing.allocator);
+        self.news.inner.deinit(testing.allocator);
         self.* = undefined;
     }
 
@@ -465,10 +463,31 @@ const Reports = struct {
 
     fn deliver(ctx: *anyopaque, news: News) void {
         const self: *Reports = @ptrCast(@alignCast(ctx));
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
-        self.news.append(testing.allocator, news) catch unreachable;
-        self.arrived.set(self.io);
+        const guard = self.news.lock(self.io);
+        defer guard.unlock(self.io);
+        guard.value.append(testing.allocator, news) catch unreachable;
+        guard.broadcast(self.io);
+    }
+
+    fn waitNews(self: *Reports, timeout: Io.Duration) !void {
+        const deadline = Io.Clock.awake.now(self.io).addDuration(timeout);
+        const guard = self.news.lock(self.io);
+        defer guard.unlock(self.io);
+        while (guard.value.items.len == 0) {
+            const remaining = Io.Clock.awake.now(self.io).durationTo(deadline);
+            if (remaining.nanoseconds <= 0) return error.Timeout;
+            try guard.waitTimeout(self.io, .{ .duration = .{ .raw = remaining, .clock = .awake } });
+        }
+    }
+
+    fn clearNews(self: *Reports) void {
+        const guard = self.news.lock(self.io);
+        defer guard.unlock(self.io);
+        guard.value.clearRetainingCapacity();
+    }
+
+    fn items(self: *const Reports) []const News {
+        return self.news.inner.items;
     }
 };
 
@@ -505,7 +524,7 @@ test "deltas that wait join the delta of their kind before them" {
     try testing.expectEqualStrings("d", events[2].text_delta);
     try testing.expectEqualStrings("xy", events[3].tool_output.text);
     try testing.expectEqualStrings("z", events[4].tool_output.text);
-    try testing.expectEqual(0, reports.news.items.len);
+    try testing.expectEqual(0, reports.items().len);
 }
 
 test "deltas of different agents stay apart and each keeps its agent" {
@@ -555,7 +574,7 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
         outbox.close();
         writer.await(testing.io);
     };
-    try reports.arrived.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+    try reports.waitNews(.fromSeconds(10));
 
     outbox.put(null, .resync, .exempt);
     outbox.put(null, .{ .text_delta = dupe(&@as([128]u8, @splat('c'))) }, .exempt);
@@ -573,7 +592,7 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
     try testing.expectEqualStrings("busy", events[4].restart_pending.waiting);
     try testing.expect(events[5] == .resync);
     try testing.expectEqual(128, events[6].text_delta.len);
-    try testing.expectEqualSlices(News, &.{.stale}, reports.news.items);
+    try testing.expectEqualSlices(News, &.{.stale}, reports.items());
 }
 
 test "an outbox over its limit keeps the client's state and reports stale only when it drops messages" {
@@ -596,7 +615,7 @@ test "an outbox over its limit keeps the client's state and reports stale only w
     try testing.expect(events[0] == .resync);
     try testing.expectEqualStrings("state", events[1].user_message.text);
     try testing.expect(events[2] == .response);
-    try testing.expectEqual(0, reports.news.items.len);
+    try testing.expectEqual(0, reports.items().len);
 }
 
 fn refuse(_: *anyopaque, _: protocol.Delivery) bool {
@@ -614,7 +633,7 @@ test "a client that refuses a message is reported gone once" {
     outbox.close();
     outbox.write();
     outbox.destroy();
-    try testing.expectEqualSlices(News, &.{.gone}, reports.news.items);
+    try testing.expectEqualSlices(News, &.{.gone}, reports.items());
 }
 
 /// Creates an outbox whose allocations fail from now on.
@@ -639,10 +658,10 @@ test "a message that the client can miss and that cannot be queued makes the cli
         writer.await(testing.io);
     }
     outbox.put(null, .{ .text_delta = dupe("a") }, .limited);
-    try reports.arrived.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+    try reports.waitNews(.fromSeconds(10));
 
     try testing.expect(failing.has_induced_failure);
-    try testing.expectEqualSlices(News, &.{.stale}, reports.news.items);
+    try testing.expectEqualSlices(News, &.{.stale}, reports.items());
 }
 
 test "a message that the client needs and that cannot be queued abandons the client" {
@@ -661,7 +680,7 @@ test "a message that the client needs and that cannot be queued abandons the cli
     try testing.expect(failing.has_induced_failure);
     log.collect();
     try testing.expectEqual(0, log.events.items.len);
-    try testing.expectEqualSlices(News, &.{.gave_up}, reports.news.items);
+    try testing.expectEqualSlices(News, &.{.gave_up}, reports.items());
 }
 
 test "a lost message makes the client stale when it can miss it and abandons it otherwise" {
@@ -678,7 +697,7 @@ test "a lost message makes the client stale when it can miss it and abandons it 
         writer.await(testing.io);
     };
     outbox.lose(.reply);
-    try reports.arrived.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+    try reports.waitNews(.fromSeconds(10));
     outbox.lose(.text_delta);
     outbox.lose(.response);
     outbox.lose(.text_delta);
@@ -687,7 +706,7 @@ test "a lost message makes the client stale when it can miss it and abandons it 
     writer.await(testing.io);
     joined = true;
 
-    try testing.expectEqualSlices(News, &.{ .stale, .gave_up }, reports.news.items);
+    try testing.expectEqualSlices(News, &.{ .stale, .gave_up }, reports.items());
     log.collect();
     try testing.expectEqual(0, log.events.items.len);
 }
@@ -706,10 +725,10 @@ test "a mark is reported once the messages before it went to the client" {
         outbox.close();
         writer.await(testing.io);
     }
-    try reports.arrived.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+    try reports.waitNews(.fromSeconds(10));
     log.collect();
     try testing.expectEqual(1, log.events.items.len);
-    try testing.expectEqualSlices(News, &.{.marked}, reports.news.items);
+    try testing.expectEqualSlices(News, &.{.marked}, reports.items());
 }
 
 test "an outbox gives up on a client once what it cannot drop passes a hard limit" {
@@ -732,7 +751,7 @@ test "an outbox gives up on a client once what it cannot drop passes a hard limi
     var writer = try testing.io.concurrent(write, .{outbox});
     outbox.close();
     writer.await(testing.io);
-    try testing.expectEqualSlices(News, &.{.gave_up}, reports.news.items);
+    try testing.expectEqualSlices(News, &.{.gave_up}, reports.items());
 }
 
 test "an oversized droppable message wakes a waiting writer and reports stale" {
@@ -751,18 +770,15 @@ test "an oversized droppable message wakes a waiting writer and reports stale" {
 
     // Wait for the writer to run and park on `changed`.
     outbox.mark();
-    try reports.arrived.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
-    reports.lock.lockUncancelable(testing.io);
-    reports.arrived.reset();
-    reports.news.clearRetainingCapacity();
-    reports.lock.unlock(testing.io);
+    try reports.waitNews(.fromSeconds(5));
+    reports.clearNews();
     try testing.io.sleep(.fromMilliseconds(10), .awake);
 
     outbox.put(null, .{ .text_delta = dupe(&@as([128]u8, @splat('x'))) }, .limited);
     outbox.put(null, .{ .text_delta = dupe("after") }, .limited);
-    try reports.arrived.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+    try reports.waitNews(.fromSeconds(2));
     outbox.close();
     writer.await(testing.io);
     joined = true;
-    try testing.expectEqualSlices(News, &.{.stale}, reports.news.items);
+    try testing.expectEqualSlices(News, &.{.stale}, reports.items());
 }

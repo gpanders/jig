@@ -3,6 +3,7 @@
 //! to the session journal.
 
 const std = @import("std");
+const Locked = @import("../base/Locked.zig").Locked;
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -38,78 +39,83 @@ pub const PersistedChange = struct {
 
 gpa: Allocator,
 io: Io,
-lock: Io.Mutex = .init,
-values: std.array_hash_map.String(Entry) = .empty,
-changed_names: std.array_hash_map.String(void) = .empty,
-persisted_dirty: std.array_hash_map.String(void) = .empty,
-changed: ?Changed = null,
+state: Locked(State) = .init(.{}),
+
+const State = struct {
+    values: std.array_hash_map.String(Entry) = .empty,
+    changed_names: std.array_hash_map.String(void) = .empty,
+    persisted_dirty: std.array_hash_map.String(void) = .empty,
+    changed: ?Changed = null,
+};
 
 pub fn init(gpa: Allocator, io: Io) Vars {
     return .{ .gpa = gpa, .io = io };
 }
 
 pub fn deinit(self: *Vars) void {
-    for (self.values.keys(), self.values.values()) |key, entry| {
+    const state = &self.state.inner;
+    for (state.values.keys(), state.values.values()) |key, entry| {
         self.gpa.free(key);
         self.gpa.free(entry.json);
     }
-    self.values.deinit(self.gpa);
-    for (self.changed_names.keys()) |key| self.gpa.free(key);
-    self.changed_names.deinit(self.gpa);
-    for (self.persisted_dirty.keys()) |key| self.gpa.free(key);
-    self.persisted_dirty.deinit(self.gpa);
+    state.values.deinit(self.gpa);
+    for (state.changed_names.keys()) |key| self.gpa.free(key);
+    state.changed_names.deinit(self.gpa);
+    for (state.persisted_dirty.keys()) |key| self.gpa.free(key);
+    state.persisted_dirty.deinit(self.gpa);
     self.* = undefined;
 }
 
-/// Installs or clears the change notification callback under `self.lock`.
+/// Installs or clears the change notification callback.
 pub fn setChanged(self: *Vars, changed: ?Changed) void {
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
-    self.changed = changed;
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    guard.value.changed = changed;
 }
 
 /// Sets `name` to the JSON text `json`, or removes it when `json` is null.
 /// When `persist` is true, records the change for journal persistence.
 pub fn set(self: *Vars, name: []const u8, json: ?[]const u8, persist: bool) Allocator.Error!void {
     const notify = blk: {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        const state = guard.value;
         var was_persisted = false;
         var unchanged_persisted = false;
         if (json) |text| {
             const copy = try self.gpa.dupe(u8, text);
             errdefer self.gpa.free(copy);
-            const gop = try self.values.getOrPut(self.gpa, name);
+            const gop = try state.values.getOrPut(self.gpa, name);
             if (gop.found_existing) {
                 was_persisted = gop.value_ptr.persisted;
                 unchanged_persisted = was_persisted and persist and std.mem.eql(u8, gop.value_ptr.json, text);
                 self.gpa.free(gop.value_ptr.json);
             } else {
                 gop.key_ptr.* = self.gpa.dupe(u8, name) catch |err| {
-                    self.values.swapRemoveAt(gop.index);
+                    state.values.swapRemoveAt(gop.index);
                     return err;
                 };
             }
             gop.value_ptr.* = .{ .json = copy, .persisted = persist };
-        } else if (self.values.fetchOrderedRemove(name)) |removed| {
+        } else if (state.values.fetchOrderedRemove(name)) |removed| {
             was_persisted = removed.value.persisted;
             self.gpa.free(removed.key);
             self.gpa.free(removed.value.json);
         }
-        try markKey(self.gpa, &self.changed_names, name);
+        try markKey(self.gpa, &state.changed_names, name);
         const mark_persisted = (json != null and persist and !unchanged_persisted) or
             (was_persisted and (json == null or !persist));
-        if (mark_persisted) try markKey(self.gpa, &self.persisted_dirty, name);
-        break :blk self.changed;
+        if (mark_persisted) try markKey(self.gpa, &state.persisted_dirty, name);
+        break :blk state.changed;
     };
     if (notify) |cb| cb.notify(cb.ctx);
 }
 
 /// Returns an owned copy of the JSON value for `name`, or null when unset.
 pub fn get(self: *Vars, gpa: Allocator, name: []const u8) Allocator.Error!?[]u8 {
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
-    const entry = self.values.get(name) orelse return null;
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    const entry = guard.value.values.get(name) orelse return null;
     return try gpa.dupe(u8, entry.json);
 }
 
@@ -126,17 +132,18 @@ pub fn seedFromJson(self: *Vars, json_obj: []const u8) Allocator.Error!void {
     };
     if (parsed != .object) return;
 
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    const state = guard.value;
     var it = parsed.object.iterator();
     while (it.next()) |kv| {
         var encoded: Io.Writer.Allocating = .init(arena);
         var jw: std.json.Stringify = .{ .writer = &encoded.writer };
         jw.write(kv.value_ptr.*) catch return error.OutOfMemory;
         const val_json = encoded.written();
-        if (self.values.get(kv.key_ptr.*)) |existing| {
+        if (state.values.get(kv.key_ptr.*)) |existing| {
             if (existing.persisted and std.mem.eql(u8, existing.json, val_json)) {
-                if (self.persisted_dirty.fetchOrderedRemove(kv.key_ptr.*)) |removed| {
+                if (state.persisted_dirty.fetchOrderedRemove(kv.key_ptr.*)) |removed| {
                     self.gpa.free(removed.key);
                 }
             }
@@ -146,34 +153,37 @@ pub fn seedFromJson(self: *Vars, json_obj: []const u8) Allocator.Error!void {
         errdefer self.gpa.free(key_copy);
         const val_copy = try self.gpa.dupe(u8, val_json);
         errdefer self.gpa.free(val_copy);
-        try self.values.put(self.gpa, key_copy, .{ .json = val_copy, .persisted = true });
+        try state.values.put(self.gpa, key_copy, .{ .json = val_copy, .persisted = true });
     }
 }
 
 /// Copies persisted variables from `previous` that `self` has neither set nor removed.
 pub fn mergePersistedFrom(self: *Vars, previous: *Vars) Allocator.Error!void {
     std.debug.assert(self != previous);
-    previous.lock.lockUncancelable(previous.io);
-    defer previous.lock.unlock(previous.io);
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
+    const prev_guard = previous.state.lock(previous.io);
+    defer prev_guard.unlock(previous.io);
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    const prev = prev_guard.value;
+    const state = guard.value;
 
-    for (previous.values.keys(), previous.values.values()) |key, entry| {
+    for (prev.values.keys(), prev.values.values()) |key, entry| {
         if (!entry.persisted) continue;
-        if (self.values.contains(key) or self.changed_names.contains(key)) continue;
+        if (state.values.contains(key) or state.changed_names.contains(key)) continue;
         const key_copy = try self.gpa.dupe(u8, key);
         errdefer self.gpa.free(key_copy);
         const val_copy = try self.gpa.dupe(u8, entry.json);
         errdefer self.gpa.free(val_copy);
-        try self.values.put(self.gpa, key_copy, .{ .json = val_copy, .persisted = true });
+        try state.values.put(self.gpa, key_copy, .{ .json = val_copy, .persisted = true });
     }
 }
 
 /// Drains and returns persisted variable changes since the last call.
 pub fn persistedChanges(self: *Vars, gpa: Allocator) Allocator.Error![]PersistedChange {
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
-    if (self.persisted_dirty.count() == 0) return gpa.alloc(PersistedChange, 0);
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    const state = guard.value;
+    if (state.persisted_dirty.count() == 0) return gpa.alloc(PersistedChange, 0);
 
     var out: std.ArrayList(PersistedChange) = .empty;
     errdefer {
@@ -183,40 +193,41 @@ pub fn persistedChanges(self: *Vars, gpa: Allocator) Allocator.Error![]Persisted
         }
         out.deinit(gpa);
     }
-    try out.ensureTotalCapacity(gpa, self.persisted_dirty.count());
-    for (self.persisted_dirty.keys()) |key| {
+    try out.ensureTotalCapacity(gpa, state.persisted_dirty.count());
+    for (state.persisted_dirty.keys()) |key| {
         const name_copy = try gpa.dupe(u8, key);
         errdefer gpa.free(name_copy);
-        const val_copy: ?[]u8 = if (self.values.get(key)) |entry|
+        const val_copy: ?[]u8 = if (state.values.get(key)) |entry|
             if (entry.persisted) try gpa.dupe(u8, entry.json) else null
         else
             null;
         out.appendAssumeCapacity(.{ .name = name_copy, .json = val_copy });
     }
-    for (self.persisted_dirty.keys()) |key| self.gpa.free(key);
-    self.persisted_dirty.clearRetainingCapacity();
+    for (state.persisted_dirty.keys()) |key| self.gpa.free(key);
+    state.persisted_dirty.clearRetainingCapacity();
     return out.toOwnedSlice(gpa);
 }
 
 /// Returns all current values as a JSON object in `gpa`, or an empty slice
 /// when none are set.
 pub fn snapshot(self: *Vars, gpa: Allocator) Allocator.Error![]u8 {
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
-    if (self.values.count() == 0) return gpa.alloc(u8, 0);
-    return encodeAll(gpa, &self.values);
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    if (guard.value.values.count() == 0) return gpa.alloc(u8, 0);
+    return encodeAll(gpa, &guard.value.values);
 }
 
 /// Returns the keys that changed since the last call as a JSON object in
 /// `gpa`, with `null` for each key that was removed. Returns null when
 /// nothing changed.
 pub fn changes(self: *Vars, gpa: Allocator) Allocator.Error!?[]u8 {
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
-    if (self.changed_names.count() == 0) return null;
-    const text = try encodeChanges(gpa, &self.values, self.changed_names.keys());
-    for (self.changed_names.keys()) |key| self.gpa.free(key);
-    self.changed_names.clearRetainingCapacity();
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    const state = guard.value;
+    if (state.changed_names.count() == 0) return null;
+    const text = try encodeChanges(gpa, &state.values, state.changed_names.keys());
+    for (state.changed_names.keys()) |key| self.gpa.free(key);
+    state.changed_names.clearRetainingCapacity();
     return text;
 }
 
@@ -225,20 +236,29 @@ pub fn changes(self: *Vars, gpa: Allocator) Allocator.Error!?[]u8 {
 /// `old` but absent in `new`. Returns an empty slice when both hold the same
 /// key-value pairs.
 pub fn diff(gpa: Allocator, old: ?*Vars, new: ?*Vars) Allocator.Error![]u8 {
-    if (old) |o| o.lock.lockUncancelable(o.io);
-    defer if (old) |o| o.lock.unlock(o.io);
-    if (new != null and new != old) new.?.lock.lockUncancelable(new.?.io);
-    defer if (new != null and new != old) new.?.lock.unlock(new.?.io);
+    const distinct_new: ?*Vars = if (new) |n| if (old) |o| if (n != o) n else null else n else null;
+    const old_guard = if (old) |o| o.state.lock(o.io) else null;
+    defer if (old) |o| if (old_guard) |g| g.unlock(o.io);
+    const new_guard = if (distinct_new) |n| n.state.lock(n.io) else null;
+    defer if (distinct_new) |n| if (new_guard) |g| g.unlock(n.io);
+
+    const old_values: ?*const std.array_hash_map.String(Entry) = if (old_guard) |g| &g.value.values else null;
+    const new_values: ?*const std.array_hash_map.String(Entry) = if (new_guard) |g|
+        &g.value.values
+    else if (new != null)
+        old_values
+    else
+        null;
 
     var out: Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
     var jw: std.json.Stringify = .{ .writer = &out.writer };
     var count: usize = 0;
 
-    if (new) |n| {
-        for (n.values.keys(), n.values.values()) |key, entry| {
-            const same = if (old) |o|
-                if (o.values.get(key)) |prev| std.mem.eql(u8, prev.json, entry.json) else false
+    if (new_values) |nv| {
+        for (nv.keys(), nv.values()) |key, entry| {
+            const same = if (old_values) |ov|
+                if (ov.get(key)) |prev| std.mem.eql(u8, prev.json, entry.json) else false
             else
                 false;
             if (same) continue;
@@ -247,9 +267,9 @@ pub fn diff(gpa: Allocator, old: ?*Vars, new: ?*Vars) Allocator.Error![]u8 {
             count += 1;
         }
     }
-    if (old) |o| {
-        for (o.values.keys()) |key| {
-            const present = if (new) |n| n.values.contains(key) else false;
+    if (old_values) |ov| {
+        for (ov.keys()) |key| {
+            const present = if (new_values) |nv| nv.contains(key) else false;
             if (present) continue;
             if (count == 0) jw.beginObject() catch return error.OutOfMemory;
             try writeRawField(&jw, &out.writer, key, "null");

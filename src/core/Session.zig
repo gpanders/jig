@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const deep = @import("../base/owned.zig");
+const Locked = @import("../base/Locked.zig").Locked;
 const logging = @import("../base/log.zig");
 
 const log = logging.Scoped(.session);
@@ -83,7 +84,7 @@ pub const LastPrompt = struct {
 core: *Core,
 history: Journal.History = .empty,
 /// Guards mutations and cross-task snapshots of `history`.
-history_lock: std.Io.Mutex = .init,
+history_lock: Locked(void) = .init({}),
 /// Whether `history` holds the history. Guarded by `history_lock`.
 loaded: bool = true,
 /// Next entry id when no journal records the session (or after a write error).
@@ -240,8 +241,8 @@ pub fn create(core: *Core, options: Options) error{OutOfMemory}!*Session {
         gpa.destroy(self);
     }
     try self.assignId();
-    core.status_lock.lockUncancelable(core.io);
-    defer core.status_lock.unlock(core.io);
+    const status_guard = core.status_lock.lock(core.io);
+    defer status_guard.unlock(core.io);
     try create_tw.check(.append_session);
     try core.sessions.append(gpa, self);
     return self;
@@ -263,8 +264,8 @@ pub fn restore(core: *Core, options: RestoreOptions) error{OutOfMemory}!*Session
     self.used = try meter.cloneUsed(gpa, options.loaded.used);
     if (options.loaded.last_request) |last| {
         const window = window: {
-            core.status_lock.lockUncancelable(core.io);
-            defer core.status_lock.unlock(core.io);
+            const status_guard = core.status_lock.lock(core.io);
+            defer status_guard.unlock(core.io);
             const index = models.indexOf(core.models, last.model) orelse break :window 0;
             break :window core.models[index].context_window;
         };
@@ -280,8 +281,8 @@ pub fn restore(core: *Core, options: RestoreOptions) error{OutOfMemory}!*Session
         self.moveTo(cwd) catch {};
         self.setJournaledCwd(self.place.cwd);
     }
-    core.status_lock.lockUncancelable(core.io);
-    defer core.status_lock.unlock(core.io);
+    const status_guard = core.status_lock.lock(core.io);
+    defer status_guard.unlock(core.io);
     try core.sessions.ensureUnusedCapacity(gpa, 1);
     self.useFile(options.file);
     core.sessions.appendAssumeCapacity(self);
@@ -290,8 +291,8 @@ pub fn restore(core: *Core, options: RestoreOptions) error{OutOfMemory}!*Session
 
 /// Whether the session holds its history. Callable from any task.
 pub fn isLoaded(self: *Session) bool {
-    self.history_lock.lockUncancelable(self.core.io);
-    defer self.history_lock.unlock(self.core.io);
+    const history_guard = self.history_lock.lock(self.core.io);
+    defer history_guard.unlock(self.core.io);
     return self.loaded;
 }
 
@@ -309,10 +310,10 @@ pub fn unload(self: *Session) void {
     assert(self.run_context == null);
     assert(self.batch == null);
     const io = self.core.io;
-    self.core.status_lock.lockUncancelable(io);
-    defer self.core.status_lock.unlock(io);
-    self.history_lock.lockUncancelable(io);
-    defer self.history_lock.unlock(io);
+    const status_guard = self.core.status_lock.lock(io);
+    defer status_guard.unlock(io);
+    const history_guard = self.history_lock.lock(io);
+    defer history_guard.unlock(io);
     Journal.deinitHistory(self.core.gpa, &self.history);
     self.history = .empty;
     self.journal.?.close();
@@ -325,12 +326,12 @@ pub fn load(self: *Session) !void {
     const core = self.core;
     const journal = self.journal.?;
     {
-        core.status_lock.lockUncancelable(core.io);
-        defer core.status_lock.unlock(core.io);
+        const status_guard = core.status_lock.lock(core.io);
+        defer status_guard.unlock(core.io);
         var loaded = try journal.openAgent(core.gpa, core.io, core.session_dir.?, core.id, self.number, null);
         defer loaded.deinit(core.gpa);
-        self.history_lock.lockUncancelable(core.io);
-        defer self.history_lock.unlock(core.io);
+        const history_guard = self.history_lock.lock(core.io);
+        defer history_guard.unlock(core.io);
         self.history = loaded.history.toMultiArrayList();
         loaded.history = .empty;
         self.next_id = nextId(self.history.slice(), journal);
@@ -344,8 +345,8 @@ pub fn load(self: *Session) !void {
 pub fn destroy(self: *Session) void {
     const core = self.core;
     {
-        core.status_lock.lockUncancelable(core.io);
-        defer core.status_lock.unlock(core.io);
+        const status_guard = core.status_lock.lock(core.io);
+        defer status_guard.unlock(core.io);
         const index = std.mem.findScalar(*Session, core.sessions.items, self).?;
         _ = core.sessions.orderedRemove(index);
     }
@@ -379,8 +380,8 @@ pub fn flushTitle(self: *Session) void {
     if (!self.loaded) return;
     const gpa = self.core.gpa;
     const text = blk: {
-        self.core.status_lock.lockUncancelable(self.core.io);
-        defer self.core.status_lock.unlock(self.core.io);
+        const status_guard = self.core.status_lock.lock(self.core.io);
+        defer status_guard.unlock(self.core.io);
         if (!self.title_dirty) return;
         self.title_dirty = false;
         break :blk gpa.dupe(u8, self.title) catch return;
@@ -684,8 +685,8 @@ pub fn snapshotHistory(
 ) ![]const Journal.Snapshot {
     var loaded = true;
     {
-        self.history_lock.lockUncancelable(self.core.io);
-        defer self.history_lock.unlock(self.core.io);
+        const history_guard = self.history_lock.lock(self.core.io);
+        defer history_guard.unlock(self.core.io);
         loaded = self.loaded;
         if (loaded and ((context and at == null) or !self.hasCompacted() or self.journal == null)) {
             const ids = self.history.items(.id);
@@ -754,8 +755,8 @@ fn snapshotJournalEntries(
         const text = try journal.snapshot(scratch);
         return Journal.branchEntriesWithArtifacts(scratch, text, at, context, self.artifactSource());
     }
-    self.history_lock.lockUncancelable(self.core.io);
-    defer self.history_lock.unlock(self.core.io);
+    const history_guard = self.history_lock.lock(self.core.io);
+    defer history_guard.unlock(self.core.io);
     return self.readUnrecorded(scratch, journal, at, context);
 }
 
@@ -763,8 +764,8 @@ pub fn addEvent(self: *Session, given: provider.Event, body: tools.content.Body,
     const gpa = self.core.gpa;
     var event = given;
     {
-        self.history_lock.lockUncancelable(self.core.io);
-        defer self.history_lock.unlock(self.core.io);
+        const history_guard = self.history_lock.lock(self.core.io);
+        defer history_guard.unlock(self.core.io);
         self.history.ensureUnusedCapacity(gpa, 1) catch |err| {
             event.deinit(gpa);
             return err;
@@ -776,8 +777,8 @@ pub fn addEvent(self: *Session, given: provider.Event, body: tools.content.Body,
         body,
         visible,
     ) else null);
-    self.history_lock.lockUncancelable(self.core.io);
-    defer self.history_lock.unlock(self.core.io);
+    const history_guard = self.history_lock.lock(self.core.io);
+    defer history_guard.unlock(self.core.io);
     self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .event = event } });
 }
 
@@ -785,8 +786,8 @@ pub fn addEvent(self: *Session, given: provider.Event, body: tools.content.Body,
 /// milliseconds.
 pub fn addPrompt(self: *Session, prompt: provider.Prompt, time: i64) !void {
     {
-        self.history_lock.lockUncancelable(self.core.io);
-        defer self.history_lock.unlock(self.core.io);
+        const history_guard = self.history_lock.lock(self.core.io);
+        defer history_guard.unlock(self.core.io);
         self.history.ensureUnusedCapacity(self.core.gpa, 1) catch |err| {
             prompt.deinit(self.core.gpa);
             return err;
@@ -799,8 +800,8 @@ pub fn addPrompt(self: *Session, prompt: provider.Prompt, time: i64) !void {
         const artifacts = self.core.externalizePromptImages(arena_state.allocator(), prompt.images) catch &.{};
         break :blk journal.userWithArtifacts(prompt, artifacts, time);
     } else null);
-    self.history_lock.lockUncancelable(self.core.io);
-    defer self.history_lock.unlock(self.core.io);
+    const history_guard = self.history_lock.lock(self.core.io);
+    defer history_guard.unlock(self.core.io);
     self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .user = prompt } });
 }
 
@@ -1175,8 +1176,8 @@ fn keepReply(self: *Session, ctx: *RunContext) !void {
     const gpa = self.core.gpa;
     const stream = &ctx.stream.?;
     {
-        self.history_lock.lockUncancelable(self.core.io);
-        defer self.history_lock.unlock(self.core.io);
+        const history_guard = self.history_lock.lock(self.core.io);
+        defer history_guard.unlock(self.core.io);
         try self.history.ensureUnusedCapacity(gpa, 1);
     }
     const hidden = try hiddenCalls(stream.arena.allocator(), stream.calls.items, stream.shown.items);
@@ -1197,8 +1198,8 @@ fn keepReply(self: *Session, ctx: *RunContext) !void {
     else
         null);
     {
-        self.history_lock.lockUncancelable(self.core.io);
-        defer self.history_lock.unlock(self.core.io);
+        const history_guard = self.history_lock.lock(self.core.io);
+        defer history_guard.unlock(self.core.io);
         self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .assistant = answer } });
     }
     stream.kept_calls = calls;
@@ -1213,8 +1214,8 @@ fn keepText(self: *Session, ctx: *RunContext) !void {
     // Providers reject a text block that holds only whitespace.
     if (std.mem.trim(u8, stream.text.items, &std.ascii.whitespace).len == 0) return;
     {
-        self.history_lock.lockUncancelable(self.core.io);
-        defer self.history_lock.unlock(self.core.io);
+        const history_guard = self.history_lock.lock(self.core.io);
+        defer history_guard.unlock(self.core.io);
         try self.history.ensureUnusedCapacity(gpa, 1);
     }
     const answer: provider.Assistant = .{ .text = try stream.text.toOwnedSlice(gpa), .tool_calls = &.{} };
@@ -1222,16 +1223,16 @@ fn keepText(self: *Session, ctx: *RunContext) !void {
         journal.assistant(ctx.now.name, answer, &.{}, stream.time orelse self.clock())
     else
         null);
-    self.history_lock.lockUncancelable(self.core.io);
-    defer self.history_lock.unlock(self.core.io);
+    const history_guard = self.history_lock.lock(self.core.io);
+    defer history_guard.unlock(self.core.io);
     self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .assistant = answer } });
 }
 
 pub fn recordInterrupted(self: *Session, reason: ?[]const u8) !void {
     const gpa = self.core.gpa;
     {
-        self.history_lock.lockUncancelable(self.core.io);
-        defer self.history_lock.unlock(self.core.io);
+        const history_guard = self.history_lock.lock(self.core.io);
+        defer history_guard.unlock(self.core.io);
         try self.history.ensureUnusedCapacity(gpa, 1);
     }
     const source = try gpa.dupe(u8, "user");
@@ -1240,8 +1241,8 @@ pub fn recordInterrupted(self: *Session, reason: ?[]const u8) !void {
     const text = try gpa.dupe(u8, label);
     errdefer gpa.free(text);
     const id = self.recordEntry(if (self.recorder()) |journal| journal.event(source, text, &.{}, true) else null);
-    self.history_lock.lockUncancelable(self.core.io);
-    defer self.history_lock.unlock(self.core.io);
+    const history_guard = self.history_lock.lock(self.core.io);
+    defer history_guard.unlock(self.core.io);
     self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .event = .{ .source = source, .text = text } } });
 }
 
@@ -1831,8 +1832,8 @@ pub fn pruneStaleLeft(self: *Session) void {
     var dropped: [left_places_max]*Place = undefined;
     var count: usize = 0;
     {
-        core.status_lock.lockUncancelable(core.io);
-        defer core.status_lock.unlock(core.io);
+        const status_guard = core.status_lock.lock(core.io);
+        defer status_guard.unlock(core.io);
         var i: usize = 0;
         while (i < self.left.items.len) {
             if (self.left.items[i].isStale()) {
@@ -1852,8 +1853,8 @@ fn swapPlace(self: *Session, cwd: []const u8) !void {
     const place = try core.placeFor(cwd);
     var to_leave: ?*Place = null;
     {
-        core.status_lock.lockUncancelable(core.io);
-        defer core.status_lock.unlock(core.io);
+        const status_guard = core.status_lock.lock(core.io);
+        defer status_guard.unlock(core.io);
         if (place == self.place) {
             to_leave = place;
         } else {
@@ -2166,8 +2167,7 @@ pub const CallControl = struct {
 };
 
 pub const CallControls = struct {
-    lock: std.Io.Mutex = .init,
-    items: []CallControl = &.{},
+    items: Locked([]CallControl) = .init(&.{}),
 
     pub fn prepare(self: *CallControls, session: *Session, batch: *const Batch) std.mem.Allocator.Error!void {
         const core = session.core;
@@ -2199,16 +2199,11 @@ pub const CallControls = struct {
             session.abort.listen(core.io, &item.parent_listener);
             item.listening = true;
         }
-        self.lock.lockUncancelable(core.io);
-        self.items = list;
-        self.lock.unlock(core.io);
+        _ = self.items.swap(core.io, list);
     }
 
     pub fn clear(self: *CallControls, gpa: std.mem.Allocator, io: std.Io, session_abort: *const Latch) void {
-        self.lock.lockUncancelable(io);
-        const old = self.items;
-        self.items = &.{};
-        self.lock.unlock(io);
+        const old = self.items.swap(io, &.{});
         if (old.len == 0) return;
         for (old) |*item| {
             if (item.listening) session_abort.unlisten(io, &item.parent_listener);
@@ -2218,34 +2213,34 @@ pub const CallControls = struct {
     }
 
     pub fn stop(self: *CallControls, io: std.Io, target_wire_id: ?[]const u8) bool {
-        self.lock.lockUncancelable(io);
-        defer self.lock.unlock(io);
-        const target = self.findLocked(target_wire_id) orelse return false;
+        const guard = self.items.lock(io);
+        defer guard.unlock(io);
+        const target = findIn(guard.value.*, target_wire_id) orelse return false;
         target.stopped.set(io);
         target.abort.set(io);
         return true;
     }
 
     pub fn background(self: *CallControls, io: std.Io, target_wire_id: ?[]const u8) bool {
-        self.lock.lockUncancelable(io);
-        defer self.lock.unlock(io);
-        const target = self.findLocked(target_wire_id) orelse return false;
+        const guard = self.items.lock(io);
+        defer guard.unlock(io);
+        const target = findIn(guard.value.*, target_wire_id) orelse return false;
         if (!target.can_background) return false;
         target.detach.set(io);
         return true;
     }
 
-    fn findLocked(self: *CallControls, target_wire_id: ?[]const u8) ?*CallControl {
+    fn findIn(items: []CallControl, target_wire_id: ?[]const u8) ?*CallControl {
         if (target_wire_id) |wanted| {
-            for (self.items) |*item| {
+            for (items) |*item| {
                 if (!item.done.load(.acquire) and std.mem.eql(u8, item.wire_id, wanted)) return item;
             }
             return null;
         }
-        var idx = self.items.len;
+        var idx = items.len;
         while (idx > 0) {
             idx -= 1;
-            if (!self.items[idx].done.load(.acquire)) return &self.items[idx];
+            if (!items[idx].done.load(.acquire)) return &items[idx];
         }
         return null;
     }
@@ -2263,7 +2258,8 @@ fn runCall(
     const core = self.core;
     var ctx = try self.callContext(batch, arena, call);
     const index: usize = @divExact(@intFromPtr(outcome) - @intFromPtr(batch.results.ptr), @sizeOf(Batch.Outcome));
-    const control: ?*CallControl = if (index < self.call_controls.items.len) &self.call_controls.items[index] else null;
+    const controls = self.call_controls.items.inner;
+    const control: ?*CallControl = if (index < controls.len) &controls[index] else null;
     defer if (control) |ctrl| ctrl.done.store(true, .release);
     if (control) |ctrl| {
         ctx.call.abort = &ctrl.abort;
@@ -2527,8 +2523,8 @@ fn keepSummary(self: *Session, ctx: *RunContext) void {
     else
         null);
     {
-        self.history_lock.lockUncancelable(self.core.io);
-        defer self.history_lock.unlock(self.core.io);
+        const history_guard = self.history_lock.lock(self.core.io);
+        defer history_guard.unlock(self.core.io);
         Journal.compactHistory(gpa, &self.history, summarized.at, .{ .id = id, .message = .{ .summary = text } }) catch
             unreachable;
     }
@@ -2562,8 +2558,8 @@ fn recordResult(
 ) !void {
     const gpa = self.core.gpa;
     {
-        self.history_lock.lockUncancelable(self.core.io);
-        defer self.history_lock.unlock(self.core.io);
+        const history_guard = self.history_lock.lock(self.core.io);
+        defer history_guard.unlock(self.core.io);
         try self.history.ensureUnusedCapacity(gpa, 1);
     }
     const id = try gpa.dupe(u8, call_id);
@@ -2615,8 +2611,8 @@ fn recordResult(
             );
         } else null,
     );
-    self.history_lock.lockUncancelable(self.core.io);
-    defer self.history_lock.unlock(self.core.io);
+    const history_guard = self.history_lock.lock(self.core.io);
+    defer history_guard.unlock(self.core.io);
     self.history.appendAssumeCapacity(.{
         .id = entry_id,
         .message = .{

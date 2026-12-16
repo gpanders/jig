@@ -996,11 +996,13 @@ pub const Reloader = struct {
         }
         self.active_gen = gen;
         const core = self.core.?;
-        core.places_lock.lockUncancelable(self.io);
-        self.session_env.prompt_source = &gen.prompt_source;
-        self.session_env.skill_specs = gen.skill_specs;
-        self.session_env.agent_settings = gen.agent_settings;
-        core.places_lock.unlock(self.io);
+        {
+            const guard = core.places.lock(self.io);
+            defer guard.unlock(self.io);
+            self.session_env.prompt_source = &gen.prompt_source;
+            self.session_env.skill_specs = gen.skill_specs;
+            self.session_env.agent_settings = gen.agent_settings;
+        }
         if (self.shim_set) |set| {
             const policies: *shims.Policies = @ptrCast(@alignCast(set.decider.ctx));
             policies.swapRules(&gen.shim_rules);
