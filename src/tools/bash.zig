@@ -30,7 +30,10 @@ pub const definition = .{
 const default_timeout = 120;
 
 pub const Args = struct {
-    command: schema.String(.{ .description = "The command to run with bash." }),
+    command: schema.String(.{
+        .description = "The command to run with bash. Each call starts in cwd or the session's working " ++
+            "directory. Use cwd instead of prefixing with cd.",
+    }),
     timeout: ?schema.Integer(.{
         .description = "Seconds before the process group is killed. Default: 120. A background job has none.",
         .min = 1,
