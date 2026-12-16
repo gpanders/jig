@@ -56,6 +56,13 @@ pub fn Locked(comptime T: type) type {
             return .{ .parent = self, .value = &self.inner };
         }
 
+        /// Attempts to acquire the mutex without blocking, returning a guard
+        /// on success or null if already held.
+        pub fn tryLock(self: *Self) ?Guard {
+            if (!self.mutex.tryLock()) return null;
+            return .{ .parent = self, .value = &self.inner };
+        }
+
         pub fn load(self: *Self, io: Io) T {
             const guard = self.lock(io);
             defer guard.unlock(io);
@@ -118,8 +125,17 @@ test "Locked guard waits for and broadcasts state changes" {
 
     const guard = locked.lock(io);
     defer guard.unlock(io);
+    try testing.expect(locked.tryLock() == null);
     try testing.expectError(
         error.Timeout,
         guard.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(1), .clock = .awake } }),
     );
+}
+
+test "Locked tryLock acquires when unlocked" {
+    const io = testing.io;
+    var locked: Locked(u32) = .init(7);
+    const guard = locked.tryLock() orelse return error.TestUnexpectedResult;
+    defer guard.unlock(io);
+    try testing.expectEqual(@as(u32, 7), guard.value.*);
 }

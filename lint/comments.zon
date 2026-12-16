@@ -49,7 +49,7 @@
         .{ .path = "tools/edit.zig", .lines = 2 },
         .{ .path = "tools/job.zig", .lines = 18 },
         .{ .path = "tools/lua.zig", .lines = 31 },
-        .{ .path = "tools/mcp.zig", .lines = 24 },
+        .{ .path = "tools/mcp.zig", .lines = 18 },
         .{ .path = "tools/read.zig", .lines = 4 },
         .{ .path = "tools/registry.zig", .lines = 8 },
         .{ .path = "tools/schema.zig", .lines = 2 },

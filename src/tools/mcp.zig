@@ -15,6 +15,7 @@ const sse = @import("../net/sse.zig");
 const helpers = @import("../testing.zig");
 const tripwire = @import("../base/tripwire.zig");
 const Latch = @import("../base/Latch.zig");
+const Locked = @import("../base/Locked.zig").Locked;
 const Signals = @import("../base/Signals.zig");
 const Pending = @import("../base/pending.zig").Pending;
 
@@ -95,9 +96,9 @@ pub const Servers = struct {
     sandbox: ?*const sandbox.Sandbox = null,
     signals: Signals = .os,
     /// Guards the state of each connection.
-    lock: Io.Mutex = .init,
+    lock: Locked(void) = .init({}),
     /// Serializes interactive OAuth login flows so only one prompts at a time.
-    auth_lock: Io.Mutex = .init,
+    auth_lock: Locked(void) = .init({}),
     connecting: Io.Group = .init,
     /// Set once no server is connecting.
     settled: Latch = .{},
@@ -197,8 +198,8 @@ pub const Servers = struct {
 
     fn lookup(ctx: *anyopaque, name: []const u8, match: registry.Dynamic.Match) ?*const Tool {
         const self: *Servers = @ptrCast(@alignCast(ctx));
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        const guard = self.lock.lock(self.io);
+        defer guard.unlock(self.io);
         for (self.connections) |*connection| {
             if (connection.state != .ready or connection.tools.len == 0) continue;
             switch (match) {
@@ -211,8 +212,8 @@ pub const Servers = struct {
 
     fn list(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const *const Tool {
         const self: *Servers = @ptrCast(@alignCast(ctx));
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        const guard = self.lock.lock(self.io);
+        defer guard.unlock(self.io);
         var found: std.ArrayList(*const Tool) = .empty;
         for (self.connections) |*connection| {
             if (connection.state != .ready) continue;
@@ -249,8 +250,8 @@ pub const Servers = struct {
     }
 
     fn anyConnecting(self: *Servers) bool {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        const guard = self.lock.lock(self.io);
+        defer guard.unlock(self.io);
         for (self.connections) |*connection| {
             if (connection.state == .connecting) return true;
         }
@@ -283,18 +284,21 @@ const StdioClient = struct {
     extra_env: []const config.Header,
     cwd: []const u8,
     sandbox_mode: SandboxMode,
-    write_lock: Io.Mutex = .init,
-    restart_lock: Io.Mutex = .init,
-    state_lock: Io.Mutex = .init,
-    running: bool = false,
-    closed: bool = false,
+    write_lock: Locked(void) = .init({}),
+    restart_lock: Locked(void) = .init({}),
+    state: Locked(State) = .init(.{}),
     consecutive_failures: u32 = 0,
-    child: ?std.process.Child = null,
-    stdin: ?Io.File = null,
     pending: Pending(u64, ?[]u8) = .{},
-    stderr_tail: [max_stderr_tail]u8 = undefined,
-    stderr_len: usize = 0,
     tasks: Io.Group = .init,
+
+    const State = struct {
+        running: bool = false,
+        closed: bool = false,
+        child: ?std.process.Child = null,
+        stdin: ?Io.File = null,
+        stderr_tail: [max_stderr_tail]u8 = undefined,
+        stderr_len: usize = 0,
+    };
 
     fn deinit(self: *StdioClient) void {
         self.stop();
@@ -321,12 +325,12 @@ const StdioClient = struct {
         child.stderr = null;
 
         const aborted_by_stop = blk: {
-            self.state_lock.lockUncancelable(io);
-            defer self.state_lock.unlock(io);
-            if (self.closed) break :blk true;
-            self.child = child;
-            self.stdin = stdin;
-            self.stderr_len = 0;
+            const guard = self.state.lock(io);
+            defer guard.unlock(io);
+            if (guard.value.closed) break :blk true;
+            guard.value.child = child;
+            guard.value.stdin = stdin;
+            guard.value.stderr_len = 0;
             break :blk false;
         };
         if (aborted_by_stop) {
@@ -348,10 +352,10 @@ const StdioClient = struct {
             return failHttp(diagnostics, "cannot start stderr drain task", .{});
         };
         const closed_during_start = blk: {
-            self.state_lock.lockUncancelable(io);
-            defer self.state_lock.unlock(io);
-            if (self.closed) break :blk true;
-            self.running = true;
+            const guard = self.state.lock(io);
+            defer guard.unlock(io);
+            if (guard.value.closed) break :blk true;
+            guard.value.running = true;
             break :blk false;
         };
         if (closed_during_start) {
@@ -417,12 +421,12 @@ const StdioClient = struct {
 
     fn writeLine(self: *StdioClient, line: []const u8) !void {
         const io = self.owner.io;
-        self.write_lock.lockUncancelable(io);
-        defer self.write_lock.unlock(io);
+        const write_guard = self.write_lock.lock(io);
+        defer write_guard.unlock(io);
         const stdin = blk: {
-            self.state_lock.lockUncancelable(io);
-            defer self.state_lock.unlock(io);
-            break :blk self.stdin orelse return error.Disconnected;
+            const guard = self.state.lock(io);
+            defer guard.unlock(io);
+            break :blk guard.value.stdin orelse return error.Disconnected;
         };
         try stdin.writeStreamingAll(io, line);
         try stdin.writeStreamingAll(io, "\n");
@@ -439,9 +443,11 @@ const StdioClient = struct {
         const io = self.owner.io;
         var waiter: Pending(u64, ?[]u8).Waiter = .{};
         {
-            self.state_lock.lockUncancelable(io);
-            defer self.state_lock.unlock(io);
-            if (!self.running or self.closed) return failHttp(diagnostics, "stdio server disconnected", .{});
+            const guard = self.state.lock(io);
+            defer guard.unlock(io);
+            if (!guard.value.running or guard.value.closed) {
+                return failHttp(diagnostics, "stdio server disconnected", .{});
+            }
             try self.pending.put(self.owner.gpa, io, id, &waiter);
         }
         defer if (self.pending.remove(io, id, &waiter)) |maybe_raw| {
@@ -554,16 +560,17 @@ const StdioClient = struct {
         while (true) {
             const n = stderr.readStreaming(io, &.{&buf}) catch break;
             if (n == 0) break;
-            self.state_lock.lockUncancelable(io);
+            const guard = self.state.lock(io);
+            defer guard.unlock(io);
+            const state = guard.value;
             const chunk = buf[0..n];
             const take = chunk[chunk.len - @min(chunk.len, max_stderr_tail) ..];
-            const keep = @min(self.stderr_len, max_stderr_tail - take.len);
-            if (keep > 0 and keep < self.stderr_len) {
-                @memmove(self.stderr_tail[0..keep], self.stderr_tail[self.stderr_len - keep .. self.stderr_len]);
+            const keep = @min(state.stderr_len, max_stderr_tail - take.len);
+            if (keep > 0 and keep < state.stderr_len) {
+                @memmove(state.stderr_tail[0..keep], state.stderr_tail[state.stderr_len - keep .. state.stderr_len]);
             }
-            @memcpy(self.stderr_tail[keep..][0..take.len], take);
-            self.stderr_len = keep + take.len;
-            self.state_lock.unlock(io);
+            @memcpy(state.stderr_tail[keep..][0..take.len], take);
+            state.stderr_len = keep + take.len;
         }
         self.emitStderrNotice();
     }
@@ -575,11 +582,12 @@ const StdioClient = struct {
         const io = self.owner.io;
         var raw_buf: [512]u8 = undefined;
         const tail_len = blk: {
-            self.state_lock.lockUncancelable(io);
-            defer self.state_lock.unlock(io);
-            if (self.closed) return;
-            const trimmed = std.mem.trim(u8, self.stderr_tail[0..self.stderr_len], &std.ascii.whitespace);
-            self.stderr_len = 0;
+            const guard = self.state.lock(io);
+            defer guard.unlock(io);
+            const state = guard.value;
+            if (state.closed) return;
+            const trimmed = std.mem.trim(u8, state.stderr_tail[0..state.stderr_len], &std.ascii.whitespace);
+            state.stderr_len = 0;
             if (trimmed.len == 0) return;
             const keep = trimmed[trimmed.len - @min(trimmed.len, raw_buf.len) ..];
             @memcpy(raw_buf[0..keep.len], keep);
@@ -592,43 +600,41 @@ const StdioClient = struct {
         notify.send(notify.ctx, .err, writer.buffered());
     }
 
-    fn failPendingLocked(self: *StdioClient) void {
-        self.running = false;
+    fn failPendingLocked(self: *StdioClient, state: *State) void {
+        state.running = false;
         self.pending.completeAll(self.owner.io, null);
     }
 
     fn markDisconnected(self: *StdioClient) void {
         const io = self.owner.io;
         var child_opt = blk: {
-            self.state_lock.lockUncancelable(io);
-            defer self.state_lock.unlock(io);
-            self.failPendingLocked();
-            const c = self.child;
-            self.child = null;
+            const guard = self.state.lock(io);
+            defer guard.unlock(io);
+            self.failPendingLocked(guard.value);
+            const c = guard.value.child;
+            guard.value.child = null;
             break :blk c;
         };
-        // Close stdin under `write_lock` so concurrent writers never touch a reused fd.
-        // If a writer is blocked on a full pipe, terminate the child first to wake it with EPIPE.
-        if (self.write_lock.tryLock()) {
-            const stdin_opt = self.takeStdinLocked(io);
-            if (stdin_opt) |stdin| stdin.close(io);
-            self.write_lock.unlock(io);
-            if (child_opt) |*child| stopChild(io, self.owner.signals, child, self.owner.shutdown_wait);
-        } else {
-            if (child_opt) |*child| stopChild(io, self.owner.signals, child, self.owner.shutdown_wait);
-            self.write_lock.lockUncancelable(io);
-            const stdin_opt = self.takeStdinLocked(io);
-            if (stdin_opt) |stdin| stdin.close(io);
-            self.write_lock.unlock(io);
+        const closed_stdin = blk: {
+            const write_guard = self.write_lock.tryLock() orelse break :blk false;
+            defer write_guard.unlock(io);
+            if (self.takeStdin(io)) |stdin| stdin.close(io);
+            break :blk true;
+        };
+        if (child_opt) |*child| stopChild(io, self.owner.signals, child, self.owner.shutdown_wait);
+        if (!closed_stdin) {
+            const write_guard = self.write_lock.lock(io);
+            defer write_guard.unlock(io);
+            if (self.takeStdin(io)) |stdin| stdin.close(io);
         }
     }
 
     fn stop(self: *StdioClient) void {
         const io = self.owner.io;
         {
-            self.state_lock.lockUncancelable(io);
-            defer self.state_lock.unlock(io);
-            self.closed = true;
+            const guard = self.state.lock(io);
+            defer guard.unlock(io);
+            guard.value.closed = true;
         }
         self.terminateCurrent();
     }
@@ -638,11 +644,11 @@ const StdioClient = struct {
         self.tasks.cancel(self.owner.io);
     }
 
-    fn takeStdinLocked(self: *StdioClient, io: Io) ?Io.File {
-        self.state_lock.lockUncancelable(io);
-        defer self.state_lock.unlock(io);
-        const s = self.stdin;
-        self.stdin = null;
+    fn takeStdin(self: *StdioClient, io: Io) ?Io.File {
+        const guard = self.state.lock(io);
+        defer guard.unlock(io);
+        const s = guard.value.stdin;
+        guard.value.stdin = null;
         return s;
     }
 
@@ -728,15 +734,12 @@ const Connection = struct {
     client: http_client.Client,
     /// Guarded by `Servers.lock`.
     state: State = .connecting,
-    /// Guarded by `session_lock`; allocated on `owner.gpa`.
-    session_lock: Io.Mutex = .init,
-    session: ?[]const u8 = null,
+    /// Allocated on `owner.gpa`.
+    session: Locked(?[]const u8) = .init(null),
     /// Held while a new session starts after the server lost the old one.
-    renew_lock: Io.Mutex = .init,
-    /// Guarded by `token_lock`; backed by its own arena.
-    token_lock: Io.Mutex = .init,
-    token: ?StoredToken = null,
-    refresh_failed: bool = false,
+    renew_lock: Locked(void) = .init({}),
+    /// Backed by its own arena.
+    auth: Locked(TokenState) = .init(.{}),
     version: []const u8 = protocol_version,
     tools: []Tool = &.{},
     by_name: std.StringHashMapUnmanaged(*const Tool) = .empty,
@@ -745,6 +748,11 @@ const Connection = struct {
     next_id: std.atomic.Value(u64) = .init(1),
 
     const State = enum { connecting, authorizing, ready, failed };
+
+    const TokenState = struct {
+        token: ?StoredToken = null,
+        refresh_failed: bool = false,
+    };
 
     fn init(self: *Connection, owner: *Servers, server: Server, env: *const std.process.Environ.Map) !void {
         self.* = .{
@@ -888,8 +896,8 @@ const Connection = struct {
 
     fn deinit(self: *Connection) void {
         if (self.stdio) |*st| st.deinit();
-        if (self.session) |session| self.owner.gpa.free(session);
-        if (self.token) |*tok| tok.deinit();
+        if (self.session.inner) |session| self.owner.gpa.free(session);
+        if (self.auth.inner.token) |*tok| tok.deinit();
         self.client.deinit();
         self.arena_state.deinit();
         self.* = undefined;
@@ -922,8 +930,8 @@ const Connection = struct {
     /// Wakes `settle` when the last server stops connecting.
     fn enter(self: *Connection, state: State) void {
         const owner = self.owner;
-        owner.lock.lockUncancelable(owner.io);
-        defer owner.lock.unlock(owner.io);
+        const guard = owner.lock.lock(owner.io);
+        defer guard.unlock(owner.io);
         self.state = state;
         for (owner.connections) |*connection| {
             if (connection.state == .connecting) return;
@@ -973,11 +981,11 @@ const Connection = struct {
             else => return,
         } else return;
         const token = StoredToken.init(self.owner.gpa, stored) catch return;
-        self.token_lock.lockUncancelable(self.owner.io);
-        defer self.token_lock.unlock(self.owner.io);
-        if (self.token) |*old| old.deinit();
-        self.token = token;
-        self.refresh_failed = false;
+        const guard = self.auth.lock(self.owner.io);
+        defer guard.unlock(self.owner.io);
+        if (guard.value.token) |*old| old.deinit();
+        guard.value.token = token;
+        guard.value.refresh_failed = false;
     }
 
     fn authorizeAndConnect(self: *Connection, challenge: ?oauth.Challenge) void {
@@ -1041,8 +1049,8 @@ const Connection = struct {
         diagnostics: *Diagnostics,
     ) oauth.Error!void {
         const url = self.url orelse return diagnostics.failWith(error.OAuth, "missing server URL", .{});
-        self.owner.auth_lock.lockUncancelable(self.owner.io);
-        defer self.owner.auth_lock.unlock(self.owner.io);
+        const auth_guard = self.owner.auth_lock.lock(self.owner.io);
+        defer auth_guard.unlock(self.owner.io);
         var flow = try oauth.startLogin(
             self.owner.gpa,
             self.owner.io,
@@ -1074,11 +1082,11 @@ const Connection = struct {
         );
         const token = try StoredToken.init(self.owner.gpa, stored);
         {
-            self.token_lock.lockUncancelable(self.owner.io);
-            defer self.token_lock.unlock(self.owner.io);
-            if (self.token) |*old| old.deinit();
-            self.token = token;
-            self.refresh_failed = false;
+            const guard = self.auth.lock(self.owner.io);
+            defer guard.unlock(self.owner.io);
+            if (guard.value.token) |*old| old.deinit();
+            guard.value.token = token;
+            guard.value.refresh_failed = false;
         }
         if (self.owner.auth_path) |path| if (self.resource_key) |key| {
             auth.saveEntry(
@@ -1259,18 +1267,18 @@ const Connection = struct {
     fn ensureStdioRunning(self: *Connection, st: *StdioClient, abort: ?*Latch, diagnostics: *Diagnostics) !void {
         const io = self.owner.io;
         {
-            st.state_lock.lockUncancelable(io);
-            defer st.state_lock.unlock(io);
-            if (st.running) return;
-            if (st.closed) return failHttp(diagnostics, "stdio server closed", .{});
+            const guard = st.state.lock(io);
+            defer guard.unlock(io);
+            if (guard.value.running) return;
+            if (guard.value.closed) return failHttp(diagnostics, "stdio server closed", .{});
         }
-        st.restart_lock.lockUncancelable(io);
-        defer st.restart_lock.unlock(io);
+        const restart_guard = st.restart_lock.lock(io);
+        defer restart_guard.unlock(io);
         {
-            st.state_lock.lockUncancelable(io);
-            defer st.state_lock.unlock(io);
-            if (st.running) return;
-            if (st.closed) return failHttp(diagnostics, "stdio server closed", .{});
+            const guard = st.state.lock(io);
+            defer guard.unlock(io);
+            if (guard.value.running) return;
+            if (guard.value.closed) return failHttp(diagnostics, "stdio server closed", .{});
         }
         if (st.consecutive_failures >= max_restart_failures) {
             return failHttp(diagnostics, "stdio server repeatedly crashed; restart jig to retry", .{});
@@ -1396,8 +1404,8 @@ const Connection = struct {
         abort: ?*Latch,
         diagnostics: *Diagnostics,
     ) error{ OutOfMemory, Http, Canceled, Aborted }!void {
-        self.renew_lock.lockUncancelable(self.owner.io);
-        defer self.renew_lock.unlock(self.owner.io);
+        const guard = self.renew_lock.lock(self.owner.io);
+        defer guard.unlock(self.owner.io);
         if (try self.currentSession(arena) != null) return;
         var ignored: ?oauth.Challenge = null;
         _ = self.initializeSession(arena, abort, diagnostics, arena, &ignored) catch |err| return switch (err) {
@@ -1448,8 +1456,8 @@ const Connection = struct {
 
     fn triggerReauthorize(self: *Connection) void {
         const should_start = blk: {
-            self.owner.lock.lockUncancelable(self.owner.io);
-            defer self.owner.lock.unlock(self.owner.io);
+            const guard = self.owner.lock.lock(self.owner.io);
+            defer guard.unlock(self.owner.io);
             if (self.state == .authorizing) break :blk false;
             self.state = .authorizing;
             break :blk true;
@@ -1546,39 +1554,42 @@ const Connection = struct {
 
     fn cachedBearer(self: *Connection, arena: Allocator) Allocator.Error!?[]const u8 {
         if (self.has_static_auth) return null;
-        self.token_lock.lockUncancelable(self.owner.io);
-        defer self.token_lock.unlock(self.owner.io);
-        const active = self.token orelse return null;
+        const guard = self.auth.lock(self.owner.io);
+        defer guard.unlock(self.owner.io);
+        const active = guard.value.token orelse return null;
         return try arena.print("Bearer {s}", .{active.stored.access});
     }
 
     fn currentBearer(self: *Connection, arena: Allocator) Allocator.Error!?[]const u8 {
         if (self.has_static_auth) return null;
-        self.token_lock.lockUncancelable(self.owner.io);
-        defer self.token_lock.unlock(self.owner.io);
-        const tok = self.token orelse return null;
+        const guard = self.auth.lock(self.owner.io);
+        defer guard.unlock(self.owner.io);
+        const state = guard.value;
+        const tok = state.token orelse return null;
         const now_ms: i64 = @intCast(Io.Clock.real.now(self.owner.io).toMilliseconds());
         if (tok.stored.expires) |exp| {
             if (exp -| refresh_skew_ms <= now_ms) {
-                if (try self.adoptDiskTokenLocked(now_ms, true)) {
-                    // Another session already refreshed or re-authenticated.
-                } else if (!self.refresh_failed and tok.stored.refresh != null) {
-                    if (self.refreshLocked()) |_| {} else |err| switch (err) {
+                if (!try self.adoptDiskTokenLocked(state, now_ms, true) and
+                    !state.refresh_failed and
+                    tok.stored.refresh != null)
+                {
+                    if (self.refreshLocked(state)) |_| {} else |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
-                        error.OAuth => self.refresh_failed = true,
+                        error.OAuth => state.refresh_failed = true,
                         error.Transient, error.Timeout, error.Canceled => {},
                     }
                 }
             }
         }
-        const active = self.token orelse return null;
+        const active = state.token orelse return null;
         return try arena.print("Bearer {s}", .{active.stored.access});
     }
 
     fn refreshAfter401(self: *Connection, sent_bearer: ?[]const u8) Allocator.Error!RefreshOutcome {
-        self.token_lock.lockUncancelable(self.owner.io);
-        defer self.token_lock.unlock(self.owner.io);
-        const tok = self.token orelse return .reauth;
+        const guard = self.auth.lock(self.owner.io);
+        defer guard.unlock(self.owner.io);
+        const state = guard.value;
+        const tok = state.token orelse return .reauth;
         if (sent_bearer) |sent| {
             if (std.mem.startsWith(u8, sent, "Bearer ") and
                 !std.mem.eql(u8, sent["Bearer ".len..], tok.stored.access))
@@ -1587,20 +1598,20 @@ const Connection = struct {
             }
         }
         const now_ms: i64 = @intCast(Io.Clock.real.now(self.owner.io).toMilliseconds());
-        if (try self.adoptDiskTokenLocked(now_ms, true)) {
+        if (try self.adoptDiskTokenLocked(state, now_ms, true)) {
             return .refreshed;
         }
 
-        if (self.refresh_failed or tok.stored.refresh == null) {
+        if (state.refresh_failed or tok.stored.refresh == null) {
             return .reauth;
         }
 
-        return if (self.refreshLocked()) |ok|
+        return if (self.refreshLocked(state)) |ok|
             if (ok) .refreshed else .reauth
         else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.OAuth => {
-                self.refresh_failed = true;
+                state.refresh_failed = true;
                 return .reauth;
             },
             error.Transient, error.Timeout => .transient,
@@ -1608,8 +1619,13 @@ const Connection = struct {
         };
     }
 
-    fn adoptDiskTokenLocked(self: *Connection, now_ms: i64, require_fresh: bool) Allocator.Error!bool {
-        const tok = self.token orelse return false;
+    fn adoptDiskTokenLocked(
+        self: *Connection,
+        state: *TokenState,
+        now_ms: i64,
+        require_fresh: bool,
+    ) Allocator.Error!bool {
+        const tok = state.token orelse return false;
         const path = self.owner.auth_path orelse return false;
         const key = self.resource_key orelse return false;
         var disk_arena: std.heap.ArenaAllocator = .init(self.owner.gpa);
@@ -1638,13 +1654,13 @@ const Connection = struct {
         }
 
         const adopted = try StoredToken.init(self.owner.gpa, stored);
-        if (self.token) |*old| old.deinit();
-        self.token = adopted;
-        self.refresh_failed = false;
+        if (state.token) |*old| old.deinit();
+        state.token = adopted;
+        state.refresh_failed = false;
         return true;
     }
 
-    fn refreshLocked(self: *Connection) oauth.Error!bool {
+    fn refreshLocked(self: *Connection, state: *TokenState) oauth.Error!bool {
         var diag: Diagnostics = .{};
         var save_failed = false;
         const outcome: oauth.Error!bool = locked: {
@@ -1659,22 +1675,19 @@ const Connection = struct {
             defer if (guard) |*g| g.release(self.owner.io);
 
             const now_ms: i64 = @intCast(Io.Clock.real.now(self.owner.io).toMilliseconds());
-            // Re-check auth.json under the cross-process lock so concurrent jig
-            // sessions do not send the same rotating refresh token twice, and an
-            // idle session adopts a rotated refresh token before refreshing.
-            if (try self.adoptDiskTokenLocked(now_ms, true)) break :locked true;
-            _ = try self.adoptDiskTokenLocked(now_ms, false);
+            if (try self.adoptDiskTokenLocked(state, now_ms, true)) break :locked true;
+            _ = try self.adoptDiskTokenLocked(state, now_ms, false);
 
-            const tok = self.token orelse break :locked false;
+            const tok = state.token orelse break :locked false;
             var scratch: std.heap.ArenaAllocator = .init(self.owner.gpa);
             defer scratch.deinit();
             const updated = self.refreshWithTimeout(scratch.allocator(), tok.stored, now_ms, &diag) catch |err| {
                 break :locked err;
             };
             const token = try StoredToken.init(self.owner.gpa, updated);
-            if (self.token) |*old| old.deinit();
-            self.token = token;
-            self.refresh_failed = false;
+            if (state.token) |*old| old.deinit();
+            state.token = token;
+            state.refresh_failed = false;
             if (self.owner.auth_path) |path| {
                 if (self.resource_key) |key| {
                     const saved = if (guard != null)
@@ -1754,35 +1767,35 @@ const Connection = struct {
     }
 
     fn currentSession(self: *Connection, arena: Allocator) Allocator.Error!?[]const u8 {
-        self.session_lock.lockUncancelable(self.owner.io);
-        defer self.session_lock.unlock(self.owner.io);
-        const session = self.session orelse return null;
+        const guard = self.session.lock(self.owner.io);
+        defer guard.unlock(self.owner.io);
+        const session = guard.value.* orelse return null;
         return try arena.dupe(u8, session);
     }
 
     fn clearSession(self: *Connection) void {
-        self.session_lock.lockUncancelable(self.owner.io);
-        defer self.session_lock.unlock(self.owner.io);
-        if (self.session) |existing| self.owner.gpa.free(existing);
-        self.session = null;
+        const guard = self.session.lock(self.owner.io);
+        defer guard.unlock(self.owner.io);
+        if (guard.value.*) |existing| self.owner.gpa.free(existing);
+        guard.value.* = null;
     }
 
     fn dropSession(self: *Connection, sent: []const u8) void {
-        self.session_lock.lockUncancelable(self.owner.io);
-        defer self.session_lock.unlock(self.owner.io);
-        const existing = self.session orelse return;
+        const guard = self.session.lock(self.owner.io);
+        defer guard.unlock(self.owner.io);
+        const existing = guard.value.* orelse return;
         if (!std.mem.eql(u8, existing, sent)) return;
         self.owner.gpa.free(existing);
-        self.session = null;
+        guard.value.* = null;
     }
 
     fn updateSession(self: *Connection, value: []const u8) Allocator.Error!void {
-        self.session_lock.lockUncancelable(self.owner.io);
-        defer self.session_lock.unlock(self.owner.io);
-        if (self.session) |existing| if (std.mem.eql(u8, existing, value)) return;
+        const guard = self.session.lock(self.owner.io);
+        defer guard.unlock(self.owner.io);
+        if (guard.value.*) |existing| if (std.mem.eql(u8, existing, value)) return;
         const duped = try self.owner.gpa.dupe(u8, value);
-        if (self.session) |existing| self.owner.gpa.free(existing);
-        self.session = duped;
+        if (guard.value.*) |existing| self.owner.gpa.free(existing);
+        guard.value.* = duped;
     }
 
     fn post(
@@ -2024,7 +2037,7 @@ const FakeServer = struct {
     task: Io.Future(void),
     clients: Io.Group = .init,
     stopped: std.atomic.Value(bool) = .init(false),
-    lock: Io.Mutex = .init,
+    lock: Locked(void) = .init({}),
     /// One line for each request: its method, its session and its `x-team` header.
     seen: std.ArrayList(u8) = .empty,
     url_buffer: [64]u8 = undefined,
@@ -2128,8 +2141,8 @@ const FakeServer = struct {
                 continue;
             }
             const wanted_tok = blk: {
-                self.lock.lockUncancelable(self.io);
-                defer self.lock.unlock(self.io);
+                const guard = self.lock.lock(self.io);
+                defer guard.unlock(self.io);
                 break :blk self.required_token;
             };
             if (wanted_tok) |tok| {
@@ -2157,13 +2170,13 @@ const FakeServer = struct {
             const message = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
             const method = message.object.get("method").?.string;
             {
-                self.lock.lockUncancelable(self.io);
-                defer self.lock.unlock(self.io);
+                const guard = self.lock.lock(self.io);
+                defer guard.unlock(self.io);
                 try self.seen.print(testing.allocator, "{s} {s} {s}\n", .{ method, session, team });
             }
             const live = blk: {
-                self.lock.lockUncancelable(self.io);
-                defer self.lock.unlock(self.io);
+                const guard = self.lock.lock(self.io);
+                defer guard.unlock(self.io);
                 const live = try arena.print("s-{d}", .{self.live_session});
                 const stale = self.check_session and !std.mem.eql(u8, session, "-") and
                     !std.mem.eql(u8, session, live);
@@ -2304,8 +2317,8 @@ const FakeServer = struct {
             if (std.mem.find(u8, raw, "grant_type=refresh_token") != null) {
                 _ = self.refresh_count.fetchAdd(1, .monotonic);
                 const cfg = blk: {
-                    self.lock.lockUncancelable(self.io);
-                    defer self.lock.unlock(self.io);
+                    const guard = self.lock.lock(self.io);
+                    defer guard.unlock(self.io);
                     break :blk .{ .reject = self.reject_refresh, .delay_ms = self.refresh_delay_ms };
                 };
                 if (cfg.delay_ms > 0) self.io.sleep(
@@ -2342,24 +2355,22 @@ const FakeServer = struct {
     }
 
     fn expireSession(self: *FakeServer) void {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        const guard = self.lock.lock(self.io);
+        defer guard.unlock(self.io);
         self.live_session += 1;
         self.check_session = true;
     }
 
     fn requests(self: *FakeServer) []const u8 {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        const guard = self.lock.lock(self.io);
+        defer guard.unlock(self.io);
         return self.seen.items;
     }
 };
 
 const Notices = struct {
     io: Io,
-    lock: Io.Mutex = .init,
-    texts: std.ArrayList([]const u8) = .empty,
-    changed: Io.Condition = .init,
+    texts: Locked(std.ArrayList([]const u8)) = .init(.empty),
 
     fn notify(self: *Notices) tools.Notify {
         return .{ .ctx = self, .send = send };
@@ -2367,30 +2378,29 @@ const Notices = struct {
 
     fn send(ctx: *anyopaque, _: tools.Notify.Level, text: []const u8) void {
         const self: *Notices = @ptrCast(@alignCast(ctx));
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        const guard = self.texts.lock(self.io);
+        defer guard.unlock(self.io);
         const duped = testing.allocator.dupe(u8, text) catch return;
-        self.texts.append(testing.allocator, duped) catch {
+        guard.value.append(testing.allocator, duped) catch {
             testing.allocator.free(duped);
             return;
         };
-        self.changed.broadcast(self.io);
+        guard.broadcast(self.io);
     }
 
     fn waitForSubstring(self: *Notices, needle: []const u8, start_index: usize) ![]const u8 {
         const deadline = Io.Clock.awake.now(self.io).addDuration(.fromSeconds(5));
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        const guard = self.texts.lock(self.io);
+        defer guard.unlock(self.io);
         while (true) {
-            for (self.texts.items[start_index..]) |item| {
+            for (guard.value.items[start_index..]) |item| {
                 if (std.mem.find(u8, item, needle) != null) return item;
             }
             const now = Io.Clock.awake.now(self.io);
             if (now.nanoseconds >= deadline.nanoseconds) return error.Timeout;
             const rem = Io.Duration.fromNanoseconds(deadline.nanoseconds - now.nanoseconds);
-            self.changed.waitTimeout(
+            guard.waitTimeout(
                 self.io,
-                &self.lock,
                 .{ .duration = .{ .raw = rem, .clock = .awake } },
             ) catch |err| switch (err) {
                 error.Timeout => return error.Timeout,
@@ -2399,9 +2409,15 @@ const Notices = struct {
         }
     }
 
+    fn count(self: *Notices) usize {
+        const guard = self.texts.lock(self.io);
+        defer guard.unlock(self.io);
+        return guard.value.items.len;
+    }
+
     fn deinit(self: *Notices) void {
-        for (self.texts.items) |text| testing.allocator.free(text);
-        self.texts.deinit(testing.allocator);
+        for (self.texts.inner.items) |text| testing.allocator.free(text);
+        self.texts.inner.deinit(testing.allocator);
         self.* = undefined;
     }
 };
@@ -2505,7 +2521,7 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
         \\tools/call s-1 core
         \\
     , fake.requests());
-    try testing.expectEqual(0, notices.texts.items.len);
+    try testing.expectEqual(0, notices.count());
 
     // Explicit visibility and description on Server override defaults and initialize instructions.
     fake.instructions = "Server instructions from initialize.\nSecond line.";
@@ -2664,8 +2680,8 @@ test "unreachable MCP server or unset header env var reports notice with no tool
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     try testing.expectEqual(0, (try servers.dynamic().list(servers, arena_state.allocator())).len);
-    try testing.expectEqual(2, notices.texts.items.len);
-    const both = try std.mem.join(testing.allocator, "|", notices.texts.items);
+    try testing.expectEqual(2, notices.count());
+    const both = try std.mem.join(testing.allocator, "|", notices.texts.inner.items);
     defer testing.allocator.free(both);
     try testing.expect(std.mem.find(u8, both, "the MCP server gone cannot be used: ") != null);
     const expected_missing =
@@ -2700,12 +2716,12 @@ test "MCP rejects invalid URLs and headers without leaking secret values" {
     servers.start(notices.notify());
     settled(servers);
 
-    try testing.expectEqual(3, notices.texts.items.len);
-    for (notices.texts.items) |notice| {
+    try testing.expectEqual(3, notices.count());
+    for (notices.texts.inner.items) |notice| {
         try testing.expect(std.mem.find(u8, notice, "top") == null);
         try testing.expect(std.mem.find(u8, notice, "secret") == null);
     }
-    const all = try std.mem.join(testing.allocator, "|", notices.texts.items);
+    const all = try std.mem.join(testing.allocator, "|", notices.texts.inner.items);
     defer testing.allocator.free(all);
     try testing.expect(std.mem.find(u8, all, "the MCP server scheme cannot be used: its url is not valid") != null);
     const bad_name = "the MCP server empty_hdr cannot be used: a header name is not valid";
@@ -2812,8 +2828,8 @@ test "MCP starts a new session and retries once when the server answers 404 for 
 
     const renewed_len = fake.requests().len;
     {
-        fake.lock.lockUncancelable(testing.io);
-        defer fake.lock.unlock(testing.io);
+        const guard = fake.lock.lock(testing.io);
+        defer guard.unlock(testing.io);
         fake.lose_calls = true;
     }
     const lost = tool.execute(tool, ctx, arena, "{\"q\":\"dogs\"}");
@@ -2912,9 +2928,9 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
     try testing.expectEqualStrings("acc-1", saved.map.get(fake.url()).?.kind.oauth.access);
 
     {
-        fake.lock.lockUncancelable(testing.io);
+        const guard = fake.lock.lock(testing.io);
+        defer guard.unlock(testing.io);
         fake.required_token = "acc-2";
-        fake.lock.unlock(testing.io);
     }
     var abort: Latch = .{};
     const ctx: tools.Context = .{ .env = .{ .io = testing.io, .environ = .empty }, .call = .{ .abort = &abort } };
@@ -2925,16 +2941,12 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
     const saved2 = try auth.load(arena, testing.io, auth_path);
     try testing.expectEqualStrings("acc-2", saved2.map.get(fake.url()).?.kind.oauth.access);
 
-    const notice_count = blk: {
-        notices.lock.lockUncancelable(testing.io);
-        defer notices.lock.unlock(testing.io);
-        break :blk notices.texts.items.len;
-    };
+    const notice_count = notices.count();
     {
-        fake.lock.lockUncancelable(testing.io);
+        const guard = fake.lock.lock(testing.io);
+        defer guard.unlock(testing.io);
         fake.required_token = "acc-1";
         fake.reject_refresh = true;
-        fake.lock.unlock(testing.io);
     }
     const failed_call = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"dogs\"}");
     try testing.expect(failed_call.is_error);
@@ -2959,10 +2971,10 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
 
     // After interactive re-login, silent refresh must work again (refresh_failed was cleared).
     {
-        fake.lock.lockUncancelable(testing.io);
+        const guard = fake.lock.lock(testing.io);
+        defer guard.unlock(testing.io);
         fake.reject_refresh = false;
         fake.required_token = "acc-2";
-        fake.lock.unlock(testing.io);
     }
     const refreshed_again = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"fish\"}");
     try testing.expect(!refreshed_again.is_error);
@@ -3019,9 +3031,9 @@ test "MCP OAuth serializes concurrent refreshes across sessions and adopts disk 
 
     // Expire acc-1 simultaneously for both sessions: only one HTTP refresh should occur.
     {
-        fake.lock.lockUncancelable(testing.io);
+        const guard = fake.lock.lock(testing.io);
+        defer guard.unlock(testing.io);
         fake.required_token = "acc-2";
-        fake.lock.unlock(testing.io);
     }
     const CallRunner = struct {
         fn run(io: Io, tool: *const Tool) bool {
@@ -3043,13 +3055,15 @@ test "MCP OAuth serializes concurrent refreshes across sessions and adopts disk 
 
     // from auth.json recovers without re-login.
     {
-        servers_a.connections[0].token_lock.lockUncancelable(testing.io);
-        servers_a.connections[0].refresh_failed = true;
-        servers_a.connections[0].token_lock.unlock(testing.io);
-        fake.lock.lockUncancelable(testing.io);
+        const auth_guard = servers_a.connections[0].auth.lock(testing.io);
+        defer auth_guard.unlock(testing.io);
+        auth_guard.value.refresh_failed = true;
+    }
+    {
+        const guard = fake.lock.lock(testing.io);
+        defer guard.unlock(testing.io);
         fake.required_token = "acc-3";
         fake.reject_refresh = true;
-        fake.lock.unlock(testing.io);
     }
     var external = initial;
     external.access = "acc-3";
@@ -3117,7 +3131,7 @@ test "MCP stdio server handles handshake, ping, calls, abort, crash auto-restart
     const listed = try servers.dynamic().list(servers, arena);
     try testing.expectEqual(1, listed.len);
     try testing.expectEqualStrings("local__echo", listed[0].name);
-    try testing.expectEqual(0, notices.texts.items.len);
+    try testing.expectEqual(0, notices.count());
 
     var abort: Latch = .{};
     const ctx: tools.Context = .{ .env = .{ .io = testing.io, .environ = .empty }, .call = .{ .abort = &abort } };
@@ -3178,7 +3192,7 @@ test "MCP stdio shutdown escalates to SIGKILL when server ignores stdin EOF and 
     }}, &env, .{ .shutdown_wait = .fromMilliseconds(50) });
     servers.start(null);
     settled(servers);
-    const pid = servers.connections[0].stdio.?.child.?.id.?;
+    const pid = servers.connections[0].stdio.?.state.inner.child.?.id.?;
     const started = Io.Clock.awake.now(testing.io);
     servers.deinit();
     const elapsed_ms = started.untilNow(testing.io, .awake).toMilliseconds();
@@ -3235,7 +3249,7 @@ test "MCP stdio shutdown waits, sends SIGTERM to the server's group, then SIGKIL
         }}, &env, .{ .signals = signals });
         servers.start(null);
         settled(servers);
-        const pid = servers.connections[0].stdio.?.child.?.id.?;
+        const pid = servers.connections[0].stdio.?.state.inner.child.?.id.?;
         const started = Io.Clock.awake.now(io);
         servers.deinit();
         try testing.expectEqual(4, started.untilNow(io, .awake).toSeconds());
