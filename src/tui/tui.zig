@@ -58,8 +58,8 @@ pub const Event = union(enum) {
     clipboard_write: vaxis.clipboard.WriteStatus,
     /// Terminal RGB color report from an OSC 4/10/11 query.
     color_report: vaxis.Color.Report,
-    /// Terminal reply to a Kitty graphics command.
-    graphics_reply: vaxis.graphics.kitty.Status,
+    /// Kitty graphics features confirmed after startup queries completed.
+    cap_kitty_graphics_features: vaxis.graphics.kitty.Features,
     /// A message from the core. The TUI frees it.
     core: protocol.Delivery,
     /// The core is gone. The text is the last that it wrote about its
@@ -298,8 +298,6 @@ pub const Tui = struct {
     toast: ?[]const u8 = null,
     toast_buffer: [toast_buffer_len]u8 = undefined,
     icons: ui_icons.Icons,
-    /// Set after the terminal rejects a native Kitty animation command.
-    native_animation_failed: bool = false,
     /// Where the TUI sends its requests. `attach` sets it.
     core: protocol.Sink(protocol.Request, .blocking) = undefined,
     attached: bool = false,
@@ -641,7 +639,6 @@ pub const Tui = struct {
         try self.vx.setMouseMode(writer, true);
         try self.vx.setBracketedPaste(writer, true);
         try self.vx.queryTerminal(writer, .fromSeconds(1));
-        self.native_animation_failed = false;
         self.syncGraphicsCaps();
         if (self.vx.caps.clipboard) try self.vx.setClipboardPasteEvents(writer, true);
         self.palette.rgb = self.vx.caps.rgb;
@@ -1384,7 +1381,7 @@ pub const Tui = struct {
     }
 
     pub fn handle(self: *Tui, event: Event) !bool {
-        if (event != .mouse and event != .focus_in and event != .focus_out and event != .graphics_reply) {
+        if (event != .mouse and event != .focus_in and event != .focus_out) {
             self.dirty = true;
             if (!self.isPacedEvent(event)) self.urgent_frame = true;
         }
@@ -1566,17 +1563,9 @@ pub const Tui = struct {
                 self.dirty = true;
                 try self.animate();
             },
-            .graphics_reply => |status| {
-                if (status.err != null and !self.native_animation_failed and
-                    self.icons.isAnimatedImage(status.image_id))
-                {
-                    self.native_animation_failed = true;
-                    self.syncGraphicsCaps();
-                    self.icons.retireAnimated();
-                    self.dirty = true;
-                    self.urgent_frame = true;
-                    try self.animate();
-                }
+            .cap_kitty_graphics_features => {
+                self.syncGraphicsCaps();
+                try self.animate();
             },
             .core => |delivery| {
                 defer if (delivery.agent) |agent| self.gpa.free(agent);
@@ -3418,7 +3407,7 @@ pub const Tui = struct {
         self.icons.native_animation = self.opened and
             self.vx.caps.kitty_graphics and
             self.vx.caps.kitty_graphics_features.animation and
-            !self.native_animation_failed;
+            !self.vx.caps.kitty_graphics_features_guessed;
         self.screen.icons = if (self.opened and self.vx.caps.kitty_graphics) &self.icons else null;
         self.screen.placeholders = self.opened and
             self.vx.caps.kitty_graphics and
@@ -10356,7 +10345,7 @@ test "native kitty animations suppress fast redraw ticks for border spinners, to
     try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
 }
 
-test "syncGraphicsCaps enables guessed native animations and falls back on graphics_reply errors" {
+test "cap_kitty_graphics_features enables native animations and stops fast ticks once confirmed" {
     var sim: helpers.Sim = undefined;
     try sim.init(.{});
     defer sim.deinit();
@@ -10381,40 +10370,23 @@ test "syncGraphicsCaps enables guessed native animations and falls back on graph
     harness.tui.opened = true;
     defer harness.tui.opened = false;
     harness.tui.vx.caps.kitty_graphics = true;
-    harness.tui.vx.caps.kitty_graphics_features.animation = true;
+    harness.tui.vx.caps.kitty_graphics_features = .{ .placeholders = true, .animation = true, .compose = true };
     harness.tui.vx.caps.kitty_graphics_features_guessed = true;
 
     harness.tui.syncGraphicsCaps();
-    try testing.expect(harness.tui.icons.native_animation);
-    try harness.tui.animate();
-    try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
-
-    const cell: vxfw.Size = .{ .width = 10, .height = 20 };
-    const color: vaxis.Color = .{ .rgb = .{ 110, 175, 255 } };
-    const static_icon = (try harness.tui.icons.resolveCols("dot-filled", 1, color, &harness.tui.palette, cell)).?;
-    const pulse_icon = (try harness.tui.icons.resolvePulse("dot-filled", 1400, color, &harness.tui.palette, cell)).?;
+    try testing.expect(!harness.tui.icons.native_animation);
+    try testing.expectEqual(@as(?u16, ui_spinner.pulse_redraw_ms), harness.tui.spinInterval());
 
     harness.tui.dirty = false;
     harness.tui.urgent_frame = false;
-    try testing.expect(try harness.tui.handle(.{ .graphics_reply = .{ .image_id = pulse_icon.id, .err = null } }));
+    const confirmed: vaxis.graphics.kitty.Features = .{ .animation = true };
+    harness.tui.vx.caps.kitty_graphics_features = confirmed;
+    harness.tui.vx.caps.kitty_graphics_features_guessed = false;
+    try testing.expect(try harness.tui.handle(.{ .cap_kitty_graphics_features = confirmed }));
     try testing.expect(harness.tui.icons.native_animation);
-    try testing.expect(!harness.tui.dirty);
-
-    try testing.expect(try harness.tui.handle(.{ .graphics_reply = .{ .image_id = static_icon.id, .err = .invalid } }));
-    try testing.expect(harness.tui.icons.native_animation);
-    try testing.expect(!harness.tui.dirty);
-
-    try testing.expect(try harness.tui.handle(.{ .graphics_reply = .{ .image_id = pulse_icon.id, .err = .invalid } }));
-    try testing.expect(!harness.tui.icons.native_animation);
-    try testing.expect(harness.tui.native_animation_failed);
-    try testing.expect(!harness.tui.icons.isAnimatedImage(pulse_icon.id));
     try testing.expect(harness.tui.dirty);
     try testing.expect(harness.tui.urgent_frame);
-    try testing.expectEqual(@as(?u16, ui_spinner.pulse_redraw_ms), harness.tui.spinInterval());
-    try testing.expect(harness.tui.screen.animation.armed);
-
-    harness.tui.syncGraphicsCaps();
-    try testing.expect(!harness.tui.icons.native_animation);
+    try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
 }
 
 test "a notice shows in the feeds of the agents it lists, or in every feed" {
