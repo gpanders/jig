@@ -66,7 +66,7 @@
         .{ .path = "tui/text/markdown.zig", .unwraps = 7 },
         .{ .path = "tui/text/syntax.zig", .unwraps = 4 },
         .{ .path = "tui/transcript.zig", .unwraps = 1 },
-        .{ .path = "tui/tui.zig", .unwraps = 9 },
+        .{ .path = "tui/tui.zig", .unwraps = 7 },
         .{ .path = "tui/view/Info.zig", .unwraps = 1 },
         .{ .path = "tui/view/body.zig", .unwraps = 1 },
         .{ .path = "tui/view/dialog.zig", .unwraps = 6 },

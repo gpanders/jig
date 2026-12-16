@@ -117,7 +117,6 @@ const PaletteEntry = union(enum) {
     tui: []const u8,
     core: []const u8,
     surface: []const u8,
-    compact,
     /// The action `name` of the running call `call_id`.
     call: struct { name: []const u8, call_id: []const u8 },
     /// The action with this name on each running call that offers it.
@@ -130,8 +129,79 @@ const PaletteEntry = union(enum) {
                 gpa.free(call.name);
                 gpa.free(call.call_id);
             },
-            .tui, .compact => {},
+            .tui => {},
         }
+    }
+};
+
+const ActionFlow = struct {
+    const Target = union(enum) {
+        core: []u8,
+        tui: struct {
+            action: UiAction,
+            split: ?Tui.Split = null,
+        },
+    };
+
+    target: Target,
+    params: []const actions.Param,
+    index: usize = 0,
+    interactive: bool = true,
+    collected: std.array_hash_map.String([]u8) = .empty,
+    current_options: []const actions.ParamOption = &.{},
+    custom_index: ?u32 = null,
+    pending_options_id: ?protocol.RequestId = null,
+
+    fn deinit(self: *ActionFlow, gpa: std.mem.Allocator) void {
+        switch (self.target) {
+            .core => |name| gpa.free(name),
+            .tui => {},
+        }
+        owned.deinit(gpa, self.params);
+        for (self.collected.keys(), self.collected.values()) |k, v| {
+            gpa.free(k);
+            gpa.free(v);
+        }
+        self.collected.deinit(gpa);
+        owned.deinit(gpa, self.current_options);
+        self.* = undefined;
+    }
+
+    fn setCurrentOptions(
+        self: *ActionFlow,
+        gpa: std.mem.Allocator,
+        options: []const actions.ParamOption,
+    ) !void {
+        const copy = try owned.dupe(gpa, options);
+        owned.deinit(gpa, self.current_options);
+        self.current_options = copy;
+    }
+
+    fn putArg(self: *ActionFlow, gpa: std.mem.Allocator, name: []const u8, json_val: []const u8) !void {
+        const owned_val = try gpa.dupe(u8, json_val);
+        errdefer gpa.free(owned_val);
+        if (self.collected.getPtr(name)) |slot| {
+            gpa.free(slot.*);
+            slot.* = owned_val;
+            return;
+        }
+        const owned_key = try gpa.dupe(u8, name);
+        errdefer gpa.free(owned_key);
+        try self.collected.put(gpa, owned_key, owned_val);
+    }
+
+    fn serializeArgs(self: *const ActionFlow, arena: std.mem.Allocator) ![]const u8 {
+        if (self.collected.count() == 0) return "";
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try out.writer.writeByte('{');
+        for (self.collected.keys(), self.collected.values(), 0..) |k, v, i| {
+            if (i > 0) try out.writer.writeByte(',');
+            try std.json.Stringify.value(k, .{}, &out.writer);
+            try out.writer.writeByte(':');
+            try out.writer.writeAll(v);
+        }
+        try out.writer.writeByte('}');
+        return out.written();
     }
 };
 
@@ -257,8 +327,8 @@ pub const Tui = struct {
     jobs_delay_ms: i64 = 200,
     /// The ids of the agents that the open agent picker shows. Owned.
     agent_choices: [][]const u8 = &.{},
-    /// The ids of the surfaces that the open surface picker shows. Owned.
-    surface_choices: [][]const u8 = &.{},
+    /// Active multi-step parameter collection flow for a core, extension, or UI action.
+    action_flow: ?ActionFlow = null,
     sessions_all: bool = false,
     /// Why `handle` last returned false.
     outcome: Outcome = .quit,
@@ -518,7 +588,7 @@ pub const Tui = struct {
         self.clearSessionChoices();
         if (self.switch_target) |target| target.deinit(self.gpa);
         self.clearAgentChoices();
-        self.clearSurfaceChoices();
+        self.clearActionFlow();
         self.clearPendingAlerts();
         self.pending_alerts.deinit(self.gpa);
         self.clearSurfaces();
@@ -1664,8 +1734,8 @@ pub const Tui = struct {
                     .models => |list| if (self.session) |*session| {
                         (protocol.Message{ .models = session.models }).deinit(self.gpa);
                         session.models = list;
-                        self.dialogs.close(.model_picker, 0);
-                        self.dialogs.close(.thinking_picker, 0);
+                        self.closeActionFlowIf(.pick_model);
+                        self.closeActionFlowIf(.pick_thinking);
                     } else update.deinit(self.gpa),
                     .notice => |notice| try self.showNotice(if (delivery.agent != null) feed else null, notice),
                     // The replay that follows fills the transcript again.
@@ -1814,7 +1884,12 @@ pub const Tui = struct {
         switch (response.outcome) {
             .err => |err| {
                 defer self.gpa.free(err.message);
-                // A prompt that the core did not take goes back to the editor.
+                if (self.action_flow) |*flow| {
+                    if (flow.pending_options_id == response.id) {
+                        self.clearActionFlow();
+                        if (err.message.len > 0) try self.notify(err.message);
+                    }
+                }
                 if (sent.prompt) |prompt| {
                     defer prompt.deinit(self.gpa);
                     const pane = if (prompt.feed) |feed| self.promptPane(feed) else self.pane;
@@ -1896,7 +1971,10 @@ pub const Tui = struct {
                     }
                 },
                 .action_run => |json| if (json.text.len > 0) self.gpa.free(json.text),
-                .action_options => |opts| opts.deinit(self.gpa),
+                .action_options => |opts| {
+                    defer opts.deinit(self.gpa);
+                    try self.handleActionOptions(response.id, opts);
+                },
                 .detach,
                 .subscribe,
                 .event_send,
@@ -4506,7 +4584,7 @@ pub const Tui = struct {
                     continue;
                 }
                 self.cancelPendingKeys();
-                try self.runCoreAction(act.name, act.args);
+                try self.startCoreAction(act.name, act.args, act.args.len == 0);
                 return .{ .done = .handled };
             },
         };
@@ -4647,26 +4725,7 @@ pub const Tui = struct {
                 }
                 self.dialogs.pop();
             },
-            .model_picker => {
-                defer self.dialogs.pop();
-                self.dialogs.open.lockPointers();
-                defer self.dialogs.open.unlockPointers();
-                if (answered.reply.answer.first()) |choice| {
-                    const options = self.dialogs.top().?.dialog.questions[0].options;
-                    try self.setModel(options[choice.index].label);
-                }
-            },
-            .thinking_picker => {
-                defer self.dialogs.pop();
-                self.dialogs.open.lockPointers();
-                defer self.dialogs.open.unlockPointers();
-                if (answered.reply.answer.first()) |choice| {
-                    const options = self.dialogs.top().?.dialog.questions[0].options;
-                    if (std.meta.stringToEnum(protocol.Level, options[choice.index].label)) |level| {
-                        try self.setThinking(level);
-                    }
-                }
-            },
+            .action_param => try self.handleActionParamAnswer(answered.reply.answer),
             .command_palette => {
                 self.dialogs.pop();
                 const index = if (answered.reply.answer.first()) |choice| choice.index else std.math.maxInt(u32);
@@ -4682,51 +4741,12 @@ pub const Tui = struct {
                         const result = try self.runUiAction(name, "");
                         return if (result == .passed) .handled else result;
                     },
-                    .core => |name| try self.runCoreAction(name, ""),
+                    .core => |name| try self.startCoreAction(name, "", true),
                     .surface => |sid| try self.showSurface(sid, null),
-                    .compact => try self.openCompactInput(),
                     .call => |call| try self.runCallAction(self.pane.feed, call.name, call.call_id),
                     .all_calls => |name| for (self.pane.feed.transcript.runningTools()) |tool| {
                         if (offers(tool, name)) try self.runCallAction(self.pane.feed, name, tool.id);
                     },
-                }
-            },
-            .compact_input => {
-                const text_copy: ?[]u8 = if (answered.reply.answer.first()) |choice|
-                    try self.gpa.dupe(u8, std.mem.trim(u8, choice.text orelse "", " \t\r\n"))
-                else
-                    null;
-                self.dialogs.pop();
-                const instructions = text_copy orelse return .handled;
-                defer self.gpa.free(instructions);
-                if (instructions.len == 0) {
-                    try self.runCoreAction(actions.compact.name, "");
-                } else {
-                    const args = try std.json.Stringify.valueAlloc(self.gpa, .{ .instructions = instructions }, .{});
-                    defer self.gpa.free(args);
-                    try self.runCoreAction(actions.compact.name, args);
-                }
-            },
-            .rename_session => {
-                const text_copy: ?[]u8 = if (answered.reply.answer.first()) |choice|
-                    try self.gpa.dupe(u8, std.mem.trim(u8, choice.text orelse "", " \t\r\n"))
-                else
-                    null;
-                self.dialogs.pop();
-                const title = text_copy orelse return .handled;
-                if (!self.canRequest()) {
-                    self.gpa.free(title);
-                    try self.notify(busy);
-                    return .handled;
-                }
-                const agent = self.gpa.dupe(u8, self.agentOf(self.pane.feed)) catch |err| {
-                    self.gpa.free(title);
-                    return err;
-                };
-                if (!self.request(.{ .agent_update = .{ .agent = agent, .title = title } }, null)) {
-                    self.gpa.free(agent);
-                    self.gpa.free(title);
-                    try self.notify(busy);
                 }
             },
             .agent_picker => {
@@ -4758,20 +4778,6 @@ pub const Tui = struct {
                             try self.showAgent(self.pane, id);
                         }
                     }
-                }
-            },
-            .surface_picker => {
-                self.dialogs.pop();
-                var chosen_id: ?[]u8 = null;
-                if (answered.reply.answer.first()) |choice| {
-                    if (choice.index < self.surface_choices.len) {
-                        chosen_id = try self.gpa.dupe(u8, self.surface_choices[choice.index]);
-                    }
-                }
-                self.clearSurfaceChoices();
-                if (chosen_id) |id| {
-                    defer self.gpa.free(id);
-                    try self.showSurface(id, null);
                 }
             },
             .session_picker => {
@@ -4914,7 +4920,7 @@ pub const Tui = struct {
                 break;
             }
         }
-        self.dialogs.close(.surface_picker, 0);
+        self.closeActionFlowIf(.pick_surface);
         while (self.workspace.firstPaneOnSurface(remove)) |pane| {
             self.clearDividerState();
             switch (try self.workspace.closeAnyPane(gpa, pane)) {
@@ -5123,10 +5129,392 @@ pub const Tui = struct {
         self.agent_choices = &.{};
     }
 
-    fn clearSurfaceChoices(self: *Tui) void {
-        for (self.surface_choices) |id| self.gpa.free(id);
-        self.gpa.free(self.surface_choices);
-        self.surface_choices = &.{};
+    fn clearActionFlow(self: *Tui) void {
+        if (self.action_flow) |*flow| {
+            flow.deinit(self.gpa);
+            self.action_flow = null;
+        }
+    }
+
+    fn closeActionFlowIf(self: *Tui, action: UiAction) void {
+        const flow = self.action_flow orelse return;
+        switch (flow.target) {
+            .tui => |target| if (target.action == action) {
+                self.dialogs.close(.action_param, 0);
+                self.clearActionFlow();
+            },
+            .core => {},
+        }
+    }
+
+    fn parseInitialArgs(gpa: std.mem.Allocator, flow: *ActionFlow, args_json: []const u8) !void {
+        if (args_json.len == 0) return;
+        var parsed = std.json.parseFromSlice(std.json.Value, gpa, args_json, .{}) catch return;
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+        var it = parsed.value.object.iterator();
+        while (it.next()) |entry| {
+            const val_json = try std.json.Stringify.valueAlloc(gpa, entry.value_ptr.*, .{});
+            defer gpa.free(val_json);
+            try flow.putArg(gpa, entry.key_ptr.*, val_json);
+        }
+    }
+
+    fn startCoreAction(self: *Tui, name: []const u8, args_json: []const u8, interactive: bool) !void {
+        const params: []const actions.Param = blk: {
+            if (self.pane.feed.available) |message| {
+                for (message.actions) |action| {
+                    if (std.mem.eql(u8, action.name, name)) break :blk action.params;
+                }
+            }
+            break :blk &.{};
+        };
+        var needs_flow = false;
+        for (params) |param| {
+            if (param.required or (interactive and param.prompt)) {
+                needs_flow = true;
+                break;
+            }
+        }
+        if (!needs_flow) return self.runCoreAction(name, args_json);
+
+        const owned_name = try self.gpa.dupe(u8, name);
+        errdefer self.gpa.free(owned_name);
+        const owned_params = try owned.dupe(self.gpa, params);
+        errdefer owned.deinit(self.gpa, owned_params);
+
+        var flow: ActionFlow = .{
+            .target = .{ .core = owned_name },
+            .params = owned_params,
+            .interactive = interactive,
+        };
+        errdefer flow.deinit(self.gpa);
+        try parseInitialArgs(self.gpa, &flow, args_json);
+
+        self.dialogs.close(.action_param, 0);
+        self.clearActionFlow();
+        self.action_flow = flow;
+        try self.advanceActionFlow(null);
+    }
+
+    fn startTuiParamFlow(
+        self: *Tui,
+        action: UiAction,
+        split: ?Split,
+        params: []const actions.Param,
+        args_json: []const u8,
+        hints: ?[]const []const u8,
+    ) !void {
+        const owned_params = try owned.dupe(self.gpa, params);
+        var flow: ActionFlow = .{
+            .target = .{ .tui = .{ .action = action, .split = split } },
+            .params = owned_params,
+            .interactive = args_json.len == 0,
+        };
+        errdefer flow.deinit(self.gpa);
+        try parseInitialArgs(self.gpa, &flow, args_json);
+
+        self.dialogs.close(.action_param, 0);
+        self.clearActionFlow();
+        self.action_flow = flow;
+        try self.advanceActionFlow(hints);
+    }
+
+    fn paramOptionJson(arena: std.mem.Allocator, opt: actions.ParamOption) ![]const u8 {
+        if (opt.value.text.len > 0) return opt.value.text;
+        return std.json.Stringify.valueAlloc(arena, opt.label, .{});
+    }
+
+    fn advanceActionFlow(self: *Tui, hints: ?[]const []const u8) !void {
+        while (true) {
+            const flow = if (self.action_flow) |*f| f else return;
+            if (flow.index >= flow.params.len) {
+                var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
+                defer scratch_state.deinit();
+                const args_json = try flow.serializeArgs(scratch_state.allocator());
+                const args_copy = try self.gpa.dupe(u8, args_json);
+                defer self.gpa.free(args_copy);
+                switch (flow.target) {
+                    .core => |name| {
+                        const name_copy = try self.gpa.dupe(u8, name);
+                        defer self.gpa.free(name_copy);
+                        self.clearActionFlow();
+                        try self.runCoreAction(name_copy, args_copy);
+                    },
+                    .tui => |target| {
+                        self.clearActionFlow();
+                        try self.finishTuiParamAction(target.action, target.split, args_copy);
+                    },
+                }
+                return;
+            }
+            const param = flow.params[flow.index];
+            if (flow.collected.contains(param.name) or (!param.required and !(flow.interactive and param.prompt))) {
+                flow.index += 1;
+                continue;
+            }
+            if (param.dynamic) {
+                if (!self.canRequest()) {
+                    self.clearActionFlow();
+                    try self.notify(busy);
+                    return;
+                }
+                const target_name = switch (flow.target) {
+                    .core => |n| n,
+                    .tui => {
+                        self.clearActionFlow();
+                        return;
+                    },
+                };
+                var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
+                defer scratch_state.deinit();
+                const partial = try flow.serializeArgs(scratch_state.allocator());
+                const agent = try self.gpa.dupe(u8, self.agentOf(self.pane.feed));
+                errdefer self.gpa.free(agent);
+                const owned_name = try self.gpa.dupe(u8, target_name);
+                errdefer self.gpa.free(owned_name);
+                const owned_param = try self.gpa.dupe(u8, param.name);
+                errdefer self.gpa.free(owned_param);
+                const owned_args = try self.gpa.dupe(u8, partial);
+                const req_id = self.next_id;
+                if (!self.request(.{ .action_options = .{
+                    .agent = agent,
+                    .name = owned_name,
+                    .param = owned_param,
+                    .args = .{ .text = owned_args },
+                } }, null)) {
+                    self.gpa.free(agent);
+                    self.gpa.free(owned_name);
+                    self.gpa.free(owned_param);
+                    self.gpa.free(owned_args);
+                    self.clearActionFlow();
+                    try self.notify(busy);
+                    return;
+                }
+                flow.pending_options_id = req_id;
+                return;
+            }
+            if (param.kind == .choice and param.skip_single and !param.custom and param.options.len == 1) {
+                var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
+                defer scratch_state.deinit();
+                const val = try paramOptionJson(scratch_state.allocator(), param.options[0]);
+                try flow.putArg(self.gpa, param.name, val);
+                flow.index += 1;
+                continue;
+            }
+            try self.openActionParamDialog(
+                param,
+                param.options,
+                param.selected,
+                param.value,
+                param.placeholder,
+                hints,
+            );
+            return;
+        }
+    }
+
+    fn handleActionOptions(self: *Tui, id: protocol.RequestId, result: actions.OptionsResult) !void {
+        const flow = if (self.action_flow) |*f| f else return;
+        if (flow.pending_options_id != id) return;
+        flow.pending_options_id = null;
+        if (flow.index >= flow.params.len) {
+            self.clearActionFlow();
+            return;
+        }
+        const param = flow.params[flow.index];
+        if (param.kind == .choice and param.skip_single and !param.custom and result.options.len == 1) {
+            var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
+            defer scratch_state.deinit();
+            const val = try paramOptionJson(scratch_state.allocator(), result.options[0]);
+            try flow.putArg(self.gpa, param.name, val);
+            flow.index += 1;
+            try self.advanceActionFlow(null);
+            return;
+        }
+        const init_val = if (result.value.len > 0) result.value else param.value;
+        const placeholder = if (result.placeholder.len > 0) result.placeholder else param.placeholder;
+        try self.openActionParamDialog(param, result.options, result.selected, init_val, placeholder, null);
+    }
+
+    fn openActionParamDialog(
+        self: *Tui,
+        param: actions.Param,
+        options: []const actions.ParamOption,
+        selected: []const u32,
+        init_value: []const u8,
+        placeholder: []const u8,
+        hints: ?[]const []const u8,
+    ) !void {
+        const flow = if (self.action_flow) |*f| f else return;
+        const header = if (param.label.len > 0) param.label else param.name;
+        var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch_state.deinit();
+        const arena = scratch_state.allocator();
+
+        flow.custom_index = null;
+        if (param.kind == .text or (options.len == 0 and param.custom)) {
+            try flow.setCurrentOptions(self.gpa, &.{});
+            try self.showDialog(.{ .id = 0, .questions = &.{.{
+                .header = header,
+                .text = .{ .text = param.description },
+                .options = &.{.{ .label = "", .input = .{ .value = init_value, .placeholder = placeholder } }},
+            }} }, .action_param);
+            return;
+        }
+        try flow.setCurrentOptions(self.gpa, options);
+        const extra: usize = @intFromBool(param.custom);
+        const items = try arena.alloc(dialog_view.Option, options.len + extra);
+        for (options, 0..) |opt, idx| {
+            const hint: []const u8 = if (hints) |h| (if (idx < h.len) h[idx] else "") else "";
+            items[idx] = .{ .label = opt.label, .detail = opt.detail, .hint = hint };
+        }
+        if (param.custom) {
+            flow.custom_index = @intCast(options.len);
+            items[options.len] = .{
+                .label = "Custom",
+                .input = .{ .value = init_value, .placeholder = placeholder },
+            };
+        }
+        try self.showDialog(.{ .id = 0, .questions = &.{.{
+            .header = header,
+            .text = .{ .text = param.description },
+            .options = items,
+            .multiple = param.multiple,
+            .selected = selected,
+        }} }, .action_param);
+    }
+
+    fn handleActionParamAnswer(self: *Tui, reply_answer: dialogs_ui.Answer) !void {
+        const flow = if (self.action_flow) |*f| f else {
+            self.dialogs.pop();
+            return;
+        };
+        var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch_state.deinit();
+        const arena = scratch_state.allocator();
+
+        const choices: []const dialogs_ui.Choice = switch (reply_answer) {
+            .cancel => {
+                self.dialogs.pop();
+                self.clearActionFlow();
+                return;
+            },
+            .chosen => |chosen| if (chosen.len > 0) try owned.dupe(arena, chosen[0]) else &.{},
+        };
+        self.dialogs.pop();
+
+        if (flow.index >= flow.params.len) {
+            self.clearActionFlow();
+            return;
+        }
+        const param = flow.params[flow.index];
+        const is_text = param.kind == .text or (flow.current_options.len == 0 and param.custom);
+        if (is_text) {
+            const raw = if (choices.len > 0) choices[0].text orelse "" else "";
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed.len == 0 and !param.required) {
+                if (flow.target == .tui and flow.target.tui.action == .rename_session) {
+                    try flow.putArg(self.gpa, param.name, "\"\"");
+                }
+            } else {
+                const enc = try std.json.Stringify.valueAlloc(arena, trimmed, .{});
+                try flow.putArg(self.gpa, param.name, enc);
+            }
+        } else if (param.multiple) {
+            var out: std.Io.Writer.Allocating = .init(arena);
+            try out.writer.writeByte('[');
+            var written: usize = 0;
+            for (choices) |ch| {
+                const elem_json: ?[]const u8 = if (flow.custom_index != null and ch.index == flow.custom_index)
+                    try std.json.Stringify.valueAlloc(arena, ch.text orelse "", .{})
+                else if (ch.index < flow.current_options.len)
+                    try paramOptionJson(arena, flow.current_options[ch.index])
+                else
+                    null;
+                if (elem_json) |json| {
+                    if (written > 0) try out.writer.writeByte(',');
+                    try out.writer.writeAll(json);
+                    written += 1;
+                }
+            }
+            try out.writer.writeByte(']');
+            try flow.putArg(self.gpa, param.name, out.written());
+        } else if (choices.len > 0) {
+            const ch = choices[0];
+            if (flow.custom_index != null and ch.index == flow.custom_index) {
+                const enc = try std.json.Stringify.valueAlloc(arena, ch.text orelse "", .{});
+                try flow.putArg(self.gpa, param.name, enc);
+            } else if (ch.index < flow.current_options.len) {
+                const val = try paramOptionJson(arena, flow.current_options[ch.index]);
+                try flow.putArg(self.gpa, param.name, val);
+            }
+        }
+        flow.index += 1;
+        try self.advanceActionFlow(null);
+    }
+
+    fn finishTuiParamAction(self: *Tui, action: UiAction, split: ?Split, args_json: []const u8) !void {
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const json = if (args_json.len == 0) "{}" else args_json;
+        switch (action) {
+            .pick_model => {
+                const Args = struct { model: ?[]const u8 = null };
+                const parsed = std.json.parseFromSliceLeaky(
+                    Args,
+                    arena,
+                    json,
+                    .{ .ignore_unknown_fields = true },
+                ) catch return;
+                if (parsed.model) |model| try self.setModel(model);
+            },
+            .pick_thinking => {
+                const Args = struct { level: ?[]const u8 = null };
+                const parsed = std.json.parseFromSliceLeaky(
+                    Args,
+                    arena,
+                    json,
+                    .{ .ignore_unknown_fields = true },
+                ) catch return;
+                if (parsed.level) |name| {
+                    if (std.meta.stringToEnum(protocol.Level, name)) |level| try self.setThinking(level);
+                }
+            },
+            .pick_surface => {
+                const Args = struct { id: ?[]const u8 = null };
+                const parsed = std.json.parseFromSliceLeaky(
+                    Args,
+                    arena,
+                    json,
+                    .{ .ignore_unknown_fields = true },
+                ) catch return;
+                if (parsed.id) |id| try self.showSurface(id, split);
+            },
+            .rename_session => {
+                const Args = struct { title: []const u8 = "" };
+                const parsed = std.json.parseFromSliceLeaky(
+                    Args,
+                    arena,
+                    json,
+                    .{ .ignore_unknown_fields = true },
+                ) catch return;
+                if (!self.canRequest()) {
+                    try self.notify(busy);
+                    return;
+                }
+                const title = try self.gpa.dupe(u8, parsed.title);
+                errdefer self.gpa.free(title);
+                const agent = try self.gpa.dupe(u8, self.agentOf(self.pane.feed));
+                if (!self.request(.{ .agent_update = .{ .agent = agent, .title = title } }, null)) {
+                    self.gpa.free(agent);
+                    self.gpa.free(title);
+                    try self.notify(busy);
+                }
+            },
+            else => {},
+        }
     }
 
     /// Current title of the root agent, or empty when unset.
@@ -5309,11 +5697,11 @@ pub const Tui = struct {
             return true;
         }
         if (self.surfaces.items.len == 0) return false;
-        try self.openSurfacePicker();
+        try self.openSurfacePicker(parsed.split);
         return true;
     }
 
-    fn openSurfacePicker(self: *Tui) !void {
+    fn openSurfacePicker(self: *Tui, split: ?Split) !void {
         var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch_state.deinit();
         const arena = scratch_state.allocator();
@@ -5335,12 +5723,11 @@ pub const Tui = struct {
         }
         std.sort.heap(Entry, entries, {}, lessThan);
 
-        var items: std.ArrayList(dialog_view.Option) = .empty;
-        var ids_buf: std.ArrayList([]const u8) = .empty;
+        var opts: std.ArrayList(actions.ParamOption) = .empty;
+        var hints: std.ArrayList([]const u8) = .empty;
         const tab = self.currentTab();
         for (entries) |entry| {
             const surf = entry.surf;
-            try ids_buf.append(arena, surf.id);
             const label = if (surf.title.len > 0) surf.title else surf.id;
             const detail = if (surf.title.len > 0 and !std.mem.eql(u8, surf.title, surf.id))
                 try arena.print("{s} \u{00b7} v{d}", .{ surf.id, surf.version })
@@ -5349,18 +5736,18 @@ pub const Tui = struct {
             const is_focused = if (self.pane.feed.surface) |sid| std.mem.eql(u8, sid, surf.id) else false;
             const is_open = if (self.workspace.firstPaneOnSurface(surf.id)) |p| tab.layout.contains(p) else false;
             const hint: []const u8 = if (is_focused) "current" else if (is_open) "open" else "";
-            try items.append(arena, .{ .label = label, .detail = detail, .hint = hint });
+            const val_json = try std.json.Stringify.valueAlloc(arena, surf.id, .{});
+            try opts.append(arena, .{ .label = label, .detail = detail, .value = .{ .text = val_json } });
+            try hints.append(arena, hint);
         }
 
-        const ids = try owned.dupe(self.gpa, ids_buf.items);
-        errdefer owned.deinit(self.gpa, ids);
-        self.dialogs.close(.surface_picker, 0);
-        try self.showDialog(
-            .{ .id = 0, .questions = &.{.{ .header = "Switch surface", .options = items.items }} },
-            .surface_picker,
-        );
-        self.clearSurfaceChoices();
-        self.surface_choices = ids;
+        const param: actions.Param = .{
+            .name = "id",
+            .label = "Switch surface",
+            .kind = .choice,
+            .options = opts.items,
+        };
+        try self.startTuiParamFlow(.pick_surface, split, &.{param}, "", hints.items);
     }
 
     fn shortAgentId(arena: std.mem.Allocator, session_id: []const u8, id: []const u8) ![]const u8 {
@@ -5728,11 +6115,7 @@ pub const Tui = struct {
 
         if (self.pane.feed.available) |message| {
             for (message.actions) |action| {
-                const is_compact = std.mem.eql(u8, action.name, actions.compact.name);
-                const entry: PaletteEntry = if (is_compact)
-                    .compact
-                else
-                    .{ .core = try self.gpa.dupe(u8, action.name) };
+                const entry: PaletteEntry = .{ .core = try self.gpa.dupe(u8, action.name) };
                 rows.append(arena, .{
                     .option = .{
                         .label = action.label,
@@ -5779,24 +6162,20 @@ pub const Tui = struct {
         );
     }
 
-    fn openCompactInput(self: *Tui) !void {
-        try self.showDialog(.{ .id = 0, .questions = &.{.{
-            .header = "Compact instructions (optional)",
-            .options = &.{.{ .label = "", .input = .{ .placeholder = "Enter for default compaction" } }},
-        }} }, .compact_input);
-    }
-
-    fn openRenameInput(self: *Tui) !void {
+    fn openRenameInput(self: *Tui, args: []const u8) !void {
         if (self.session == null) return;
         const root = self.pane.feed.agent.len == 0;
         const title = if (self.agentInfo(self.pane.feed)) |agent| agent.title else "";
-        try self.showDialog(.{ .id = 0, .questions = &.{.{
-            .header = if (root) "Session title" else "Agent title",
-            .options = &.{.{
-                .label = "",
-                .input = .{ .value = title, .placeholder = "Leave empty to clear" },
-            }},
-        }} }, .rename_session);
+        const param: actions.Param = .{
+            .name = "title",
+            .label = if (root) "Session title" else "Agent title",
+            .kind = .text,
+            .required = false,
+            .prompt = true,
+            .value = title,
+            .placeholder = "Leave empty to clear",
+        };
+        try self.startTuiParamFlow(.rename_session, null, &.{param}, args, null);
     }
 
     fn openSessionInfo(self: *Tui, details: protocol.AgentDetails, usage: ?protocol.UsageReport) !void {
@@ -6032,8 +6411,9 @@ pub const Tui = struct {
         return std.mem.print(buf, "{d:.1} MiB", .{@as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0)}) catch "";
     }
 
-    /// Opens a picker for the active model's supported thinking levels.
-    fn pickThinking(self: *Tui) !void {
+    /// Opens a picker for the active model's supported thinking levels, or sets
+    /// the level directly when `args` supplies `{ level = "..." }`.
+    fn pickThinking(self: *Tui, args: []const u8) !void {
         if (self.session == null) return;
         const current = self.selectionOf(self.pane.feed).level;
         const levels = self.activeModelLevels();
@@ -6041,17 +6421,23 @@ pub const Tui = struct {
         var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch_state.deinit();
         const arena = scratch_state.allocator();
-        const items = try arena.alloc(dialog_view.Option, levels.len);
+        const opts = try arena.alloc(actions.ParamOption, levels.len);
+        const hints = try arena.alloc([]const u8, levels.len);
         var selected: u32 = 0;
-        for (levels, items, 0..) |level, *item, index| {
+        for (levels, opts, hints, 0..) |level, *opt, *hint, index| {
             const is_current = current == level;
-            item.* = .{ .label = @tagName(level), .hint = if (is_current) "current" else "" };
+            opt.* = .{ .label = @tagName(level) };
+            hint.* = if (is_current) "current" else "";
             if (is_current) selected = @intCast(index);
         }
-        try self.showDialog(
-            .{ .id = 0, .questions = &.{.{ .header = "Thinking level", .options = items, .selected = &.{selected} }} },
-            .thinking_picker,
-        );
+        const param: actions.Param = .{
+            .name = "level",
+            .label = "Thinking level",
+            .kind = .choice,
+            .options = opts,
+            .selected = &.{selected},
+        };
+        try self.startTuiParamFlow(.pick_thinking, null, &.{param}, args, hints);
     }
 
     fn openSessions(self: *Tui, all: bool) !void {
@@ -6138,25 +6524,32 @@ pub const Tui = struct {
         return std.mem.print(buf, "{d}d ago", .{@divTrunc(diff_ms, 86_400_000)}) catch "now";
     }
 
-    /// Opens a picker of the models of the session.
-    fn pickModel(self: *Tui) !void {
+    /// Opens a picker of the models of the session, or sets the model directly
+    /// when `args` supplies `{ model = "..." }`.
+    fn pickModel(self: *Tui, args: []const u8) !void {
         const session = self.session orelse return;
         if (session.models.len == 0) return;
         var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch_state.deinit();
         const arena = scratch_state.allocator();
-        const items = try arena.alloc(dialog_view.Option, session.models.len);
+        const opts = try arena.alloc(actions.ParamOption, session.models.len);
+        const hints = try arena.alloc([]const u8, session.models.len);
         const current = self.selectionOf(self.pane.feed).model;
         var selected: u32 = 0;
-        for (session.models, items, 0..) |choice, *item, index| {
+        for (session.models, opts, hints, 0..) |choice, *opt, *hint, index| {
             const is_current = std.mem.eql(u8, choice.name, current);
-            item.* = .{ .label = choice.name, .hint = if (is_current) "current" else "" };
+            opt.* = .{ .label = choice.name };
+            hint.* = if (is_current) "current" else "";
             if (is_current) selected = @intCast(index);
         }
-        try self.showDialog(
-            .{ .id = 0, .questions = &.{.{ .header = "Model", .options = items, .selected = &.{selected} }} },
-            .model_picker,
-        );
+        const param: actions.Param = .{
+            .name = "model",
+            .label = "Model",
+            .kind = .choice,
+            .options = opts,
+            .selected = &.{selected},
+        };
+        try self.startTuiParamFlow(.pick_model, null, &.{param}, args, hints);
     }
 
     fn tryRequest(self: *Tui, method: protocol.Request.Method) !void {
@@ -6493,12 +6886,12 @@ pub const Tui = struct {
             },
             .cycle_level => try self.cycleLevel(),
             .cycle_model => try self.cycleModel(),
-            .pick_model => try self.pickModel(),
-            .pick_thinking => try self.pickThinking(),
+            .pick_model => try self.pickModel(args),
+            .pick_thinking => try self.pickThinking(args),
             .command_palette => try self.openCommandPalette(),
             .new_session => return .new_session,
             .resume_session => try self.openSessions(false),
-            .rename_session => try self.openRenameInput(),
+            .rename_session => try self.openRenameInput(args),
             .session_info => {
                 if (self.session == null) return .handled;
                 if (!self.canRequest()) {
@@ -7527,6 +7920,7 @@ const Harness = struct {
         /// The method of the request was done.
         ok,
         attach: protocol.Attached,
+        action_options: actions.OptionsResult,
         err: protocol.Response.Error.Code,
     };
 
@@ -7542,6 +7936,7 @@ const Harness = struct {
                     .done(sent.method),
             },
             .attach => |attached| .{ .result = .{ .attach = attached } },
+            .action_options => |opts| .{ .result = .{ .action_options = opts } },
             .err => |code| .{ .err = .{ .code = code } },
         };
         try self.apply(.{ .response = .{ .id = sent.id, .outcome = outcome } });
@@ -8088,7 +8483,7 @@ test "docked core dialogs keep transcript mouse active while modal pickers block
     try tui.dialogs.show(try (dialog_view.Dialog{
         .id = 9,
         .questions = &.{.{ .header = "Model", .options = &.{.{ .label = "a" }} }},
-    }).dupe(testing.allocator), .model_picker);
+    }).dupe(testing.allocator), .action_param);
     try tui.draw(screen.win);
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -8201,7 +8596,7 @@ test "ctrl+l opens the model picker, which sets the model it picks" {
     try testing.expect(try tui.handle(ctrl('l')));
     try harness.apply(try dialogOpen(.{ .id = 9, .questions = textQuestion("") }));
     try harness.apply(.{ .dialog_closed = 9 });
-    try testing.expectEqual(dialog_view.Source.model_picker, tui.dialogs.focused().?.source);
+    try testing.expectEqual(dialog_view.Source.action_param, tui.dialogs.focused().?.source);
     try harness.key(vaxis.Key.escape);
     try testing.expect(tui.dialogs.isEmpty());
     try testing.expectEqual(sent + 1, harness.sent.requests.items.len);
@@ -9035,14 +9430,13 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     try testing.expect(try tui.handle(palette_key));
     try typeFilter(tui, "compact");
     try harness.key(vaxis.Key.enter);
-    try testing.expectEqual(dialog_view.Source.compact_input, tui.dialogs.focused().?.source);
+    try testing.expectEqual(dialog_view.Source.action_param, tui.dialogs.focused().?.source);
     try harness.key(vaxis.Key.enter);
     const compact_empty = lastMethod(&harness).action_run;
     try testing.expectEqualStrings("compact", compact_empty.name);
     try testing.expectEqualStrings("", compact_empty.args.text);
     try harness.respond(.ok);
 
-    // Compact with custom instructions JSON-encodes them.
     try testing.expect(try tui.handle(palette_key));
     try typeFilter(tui, "compact");
     try harness.key(vaxis.Key.enter);
@@ -9053,11 +9447,10 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     try testing.expectEqualStrings("{\"instructions\":\"keep tests\"}", compact_custom.args.text);
     try harness.respond(.ok);
 
-    // Change thinking level opens thinking picker pre-selected on current level.
     try testing.expect(try tui.handle(palette_key));
     try typeFilter(tui, "thinking level");
     try harness.key(vaxis.Key.enter);
-    try testing.expectEqual(dialog_view.Source.thinking_picker, tui.dialogs.focused().?.source);
+    try testing.expectEqual(dialog_view.Source.action_param, tui.dialogs.focused().?.source);
     try testing.expectEqual(@as(u32, 1), tui.dialogs.top().?.asked[0].selected);
     try harness.key(vaxis.Key.down);
     try harness.key(vaxis.Key.enter);
@@ -9080,6 +9473,81 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     try typeFilter(tui, "stop");
     try harness.key(vaxis.Key.enter);
     try testing.expectEqualStrings("stop", lastMethod(&harness).action_run.name);
+}
+
+test "parameterized actions step through static, skip_single, and dynamic options" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    const gpa = testing.allocator;
+
+    const only_opt = [_]actions.ParamOption{.{ .label = "Only", .value = .{ .text = "\"one\"" } }};
+    const params = [_]actions.Param{
+        .{
+            .name = "space",
+            .label = "Space",
+            .kind = .choice,
+            .options = &only_opt,
+            .skip_single = true,
+        },
+        .{
+            .name = "thread",
+            .label = "Thread",
+            .kind = .choice,
+            .dynamic = true,
+        },
+        .{
+            .name = "note",
+            .label = "Note",
+            .kind = .text,
+            .required = true,
+        },
+    };
+    try harness.apply(.{ .actions = try actions.copyList(gpa, &.{.{
+        .name = "chat.reply",
+        .label = "Reply in chat",
+        .source = .extension,
+        .params = &params,
+    }}) });
+
+    try testing.expect(try tui.handle(palette_key));
+    try typeFilter(tui, "reply in chat");
+    try harness.key(vaxis.Key.enter);
+
+    const opt_req = lastMethod(&harness).action_options;
+    try testing.expectEqualStrings("chat.reply", opt_req.name);
+    try testing.expectEqualStrings("thread", opt_req.param);
+    try testing.expectEqualStrings("{\"space\":\"one\"}", opt_req.args.text);
+
+    try harness.respond(.{ .action_options = .{
+        .options = try owned.dupe(gpa, @as([]const actions.ParamOption, &.{
+            .{ .label = "Alpha", .value = .{ .text = "\"t-1\"" } },
+            .{ .label = "Beta", .value = .{ .text = "\"t-2\"" } },
+        })),
+        .selected = try gpa.dupe(u32, &.{1}),
+    } });
+
+    try testing.expectEqual(dialog_view.Source.action_param, tui.dialogs.focused().?.source);
+    try testing.expectEqual(@as(u32, 1), tui.dialogs.top().?.asked[0].selected);
+    try harness.key(vaxis.Key.enter);
+
+    try testing.expectEqual(dialog_view.Source.action_param, tui.dialogs.focused().?.source);
+    try typeFilter(tui, "hello");
+    try harness.key(vaxis.Key.enter);
+
+    const run_req = lastMethod(&harness).action_run;
+    try testing.expectEqualStrings("chat.reply", run_req.name);
+    try testing.expectEqualStrings("{\"space\":\"one\",\"thread\":\"t-2\",\"note\":\"hello\"}", run_req.args.text);
+    try harness.respond(.ok);
+
+    try harness.apply(.{ .models = try owned.dupe(gpa, @as([]const protocol.Session.Choice, &.{
+        .{ .name = "fake/a" },
+        .{ .name = "fake/b" },
+    })) });
+    try testing.expectEqual(.handled, try tui.runUiAction("pick_model", "{\"model\":\"fake/b\"}"));
+    try testing.expectEqualStrings("fake/b", lastMethod(&harness).agent_update.model.?);
+    try harness.respond(.ok);
 }
 
 test "resume session picker shows live status, rejects older-core locks, and switches cores" {
@@ -11681,7 +12149,7 @@ test "tui.rename_session pre-fills the focused agent's title and sends agent_upd
     try testing.expectEqualStrings("Old title", tui.rootTitle());
 
     try testing.expectEqual(.handled, try tui.runUiAction("rename_session", ""));
-    try testing.expectEqual(dialog_view.Source.rename_session, tui.dialogs.focused().?.source);
+    try testing.expectEqual(dialog_view.Source.action_param, tui.dialogs.focused().?.source);
     try testing.expectEqualStrings("Old title", tui.dialogs.top().?.dialog.questions[0].options[0].input.?.value);
 
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.escape } }));
@@ -14948,10 +15416,11 @@ test "tui.pick_surface opens surface picker and switches surface pane in place" 
         .key_press = .{ .codepoint = 's', .shifted_codepoint = 'S', .text = "S", .mods = .{ .shift = true } },
     }));
     try testing.expectEqualStrings("", tui.pane.editor.slice());
-    try testing.expectEqual(dialog_view.Source.surface_picker, tui.dialogs.focused().?.source);
-    try testing.expectEqual(@as(usize, 2), tui.surface_choices.len);
-    try testing.expectEqualStrings("diff-demo", tui.surface_choices[0]);
-    try testing.expectEqualStrings("walkthrough", tui.surface_choices[1]);
+    try testing.expectEqual(dialog_view.Source.action_param, tui.dialogs.focused().?.source);
+    const surf_opts = tui.action_flow.?.current_options;
+    try testing.expectEqual(@as(usize, 2), surf_opts.len);
+    try testing.expectEqualStrings("\"diff-demo\"", surf_opts[0].value.text);
+    try testing.expectEqualStrings("\"walkthrough\"", surf_opts[1].value.text);
 
     try harness.key(vaxis.Key.down);
     try harness.key(vaxis.Key.enter);
@@ -14971,7 +15440,7 @@ test "tui.pick_surface opens surface picker and switches surface pane in place" 
     try testing.expectEqualStrings("walkthrough", tui.pane.feed.surface.?);
 
     try readTerminal(tui, &.{"\x1b[115;5u\x1b[57441;2u\x1b[115:83;2u"});
-    try testing.expectEqual(dialog_view.Source.surface_picker, tui.dialogs.focused().?.source);
+    try testing.expectEqual(dialog_view.Source.action_param, tui.dialogs.focused().?.source);
     try testing.expectEqualStrings("", tui.pane.editor.slice());
 }
 

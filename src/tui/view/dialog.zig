@@ -91,14 +91,10 @@ const max_dock_width = 120;
 /// Who answers a dialog.
 pub const Source = enum {
     core,
-    model_picker,
-    thinking_picker,
+    action_param,
     command_palette,
     session_picker,
-    compact_input,
-    rename_session,
     agent_picker,
-    surface_picker,
 };
 
 /// Whether `question` is a single text field.
@@ -2139,11 +2135,11 @@ test "a long list moves its selection, filters on typing and answers on enter" {
     var set: Dialogs = .init(testing.allocator);
     defer set.deinit();
     try testing.expectEqual(Outcome.none, try press(&set, typed("a")));
-    try set.show(try owned(fruit), .model_picker);
+    try set.show(try owned(fruit), .action_param);
 
     try testing.expectEqual(Outcome.handled, try press(&set, .{ .codepoint = vaxis.Key.down }));
     const outcome = try press(&set, enter);
-    try testing.expectEqual(Source.model_picker, outcome.answered.source);
+    try testing.expectEqual(Source.action_param, outcome.answered.source);
     try testing.expectEqual(@as(u32, 7), outcome.answered.reply.id);
     try testing.expectEqual(@as(u32, 2), picked(outcome));
 
@@ -2272,12 +2268,12 @@ test "close removes only the dialog of its source" {
     var set: Dialogs = .init(testing.allocator);
     defer set.deinit();
     try set.show(try owned(fruit), .core);
-    try set.show(try owned(fruit), .model_picker);
+    try set.show(try owned(fruit), .action_param);
     try testing.expect(set.hasModal());
     try testing.expect(set.topDocked() != null);
     set.close(.core, 8);
     set.close(.core, 7);
-    try testing.expectEqual(Source.model_picker, set.focused().?.source);
+    try testing.expectEqual(Source.action_param, set.focused().?.source);
     try testing.expect(set.topDocked() == null);
     set.pop();
     try testing.expect(set.isEmpty());
@@ -2424,7 +2420,7 @@ test "a dialog that is already open from its source stays as it is" {
     try set.show(try owned(fruit), .core);
     try set.open.items[0].asked[0].filter.insert("b");
     try set.show(try owned(fruit), .core);
-    try set.show(try owned(fruit), .model_picker);
+    try set.show(try owned(fruit), .action_param);
     try testing.expectEqual(2, set.open.items.len);
     try testing.expectEqualStrings("b", set.open.items[0].asked[0].filter.slice());
 }
@@ -2578,7 +2574,7 @@ test "modal picker uses top-anchored Option A layout, multi-token filter, right-
     const clicked_detail = try set.handleModalClick(box_top + 6, box_left + 4);
     try testing.expectEqual(@as(u32, 1), picked(clicked_detail));
 
-    try set.show(try owned(fruit), .model_picker);
+    try set.show(try owned(fruit), .action_param);
     _ = try set.drawModals(ctx, owner, &nord, .beam_blink, .{ .width = 100, .height = 30 });
     const outside = try set.handleModalClick(0, 0);
     try testing.expectEqual(dialogs.Answer.cancel, outside.answered.reply.answer);
