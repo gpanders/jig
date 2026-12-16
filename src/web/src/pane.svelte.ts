@@ -169,9 +169,29 @@ export class Pane {
     }
   }
 
-  /** Runs one of the agent's actions. */
-  run(name: string) {
-    this.connection.request("action_run", { agent: this.agent, name });
+  /** Runs one of the agent's actions with optional JSON arguments. */
+  run(name: string, args?: Record<string, unknown>) {
+    const hasArgs = args !== undefined && Object.keys(args).length > 0;
+    this.connection.request("action_run", { agent: this.agent, name, ...(hasArgs && { args }) });
+  }
+
+  /** Fetches dynamic parameter choices for an extension action. */
+  actionOptions(name: string, param: string, args: Record<string, unknown>) {
+    const hasArgs = Object.keys(args).length > 0;
+    return new Promise<import("$protocol").OptionsResult>((resolve, reject) => {
+      this.connection.request(
+        "action_options",
+        { agent: this.agent, name, param, ...(hasArgs && { args }) },
+        (result, error) => {
+          if (error) {
+            reject(new Error(error.message || error.code || "failed to load options"));
+            return true;
+          }
+          resolve(result ?? { options: [], selected: [], value: "", placeholder: "" });
+          return true;
+        },
+      );
+    });
   }
 
   /** Runs an action of the agent's running call `callId`. */

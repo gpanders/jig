@@ -2,7 +2,8 @@
   import { tick } from "svelte";
   import { agentNumber, rootId } from "../ids.ts";
   import { agentHint } from "../live.ts";
-  import type { Agent } from "$protocol";
+  import type { Agent, Available } from "$protocol";
+  import { ActionParamFlow, needsParamPrompt, type ParamPromptStep } from "./actionParams.ts";
   import { MAX_FINISHED_AGENTS, partitionPickerAgents } from "../sidebar/agents.ts";
   import {
     archiveSession,
@@ -25,6 +26,7 @@
     label: string;
     hint?: string;
     run?: () => void;
+    keepOpen?: boolean;
     /** Opens a second list in place of running. */
     list?: (filtering: boolean) => Command[];
     placeholder?: string;
@@ -34,12 +36,33 @@
   let placeholder = $state("Type a command");
   let query = $state("");
   let index = $state(0);
+  let paramFlow = $state<ActionParamFlow | null>(null);
+  let paramAction = $state<Available | null>(null);
+  let paramStep = $state<ParamPromptStep | null>(null);
+  let paramPicked = $state<Set<number>>(new Set());
+  let paramLoading = $state(false);
+  let paramError = $state("");
+  let paramSeq = 0;
   let dialog: HTMLDialogElement;
   let input = $state<HTMLInputElement>();
   let list = $state<HTMLElement>();
 
   const shown = $derived.by(() => {
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+    if (paramStep) {
+      if (paramStep.kind === "text") return [];
+      const items: Array<Command & { optionIndex?: number; isCustom?: boolean }> = [];
+      paramStep.options.forEach((opt, optionIndex) => {
+        const haystack = `${opt.label} ${opt.detail}`.toLowerCase();
+        if (words.every((word) => haystack.includes(word))) {
+          items.push({ label: opt.label, hint: opt.detail, optionIndex });
+        }
+      });
+      if (paramStep.custom && query.trim().length > 0) {
+        items.push({ label: `Use "${query.trim()}"`, hint: "custom", isCustom: true });
+      }
+      return items;
+    }
     return source(words.length > 0).filter((command) => {
       const haystack = `${command.label} ${command.hint ?? ""}`.toLowerCase();
       return words.every((word) => haystack.includes(word));
@@ -47,14 +70,72 @@
   });
 
   $effect(() => {
-    if (!app.paletteOpen) return dialog.close();
+    if (!app.paletteOpen) {
+      clearParamFlow();
+      return dialog.close();
+    }
     app.settingsOpen = false;
     app.dirPickerOpen = false;
     app.sessionInfoOpen = false;
     listSessions();
     dialog.showModal();
+    clearParamFlow();
     showList(commands, "Type a command");
   });
+
+  function clearParamFlow() {
+    paramSeq += 1;
+    paramFlow = null;
+    paramAction = null;
+    paramStep = null;
+    paramPicked = new Set();
+    paramLoading = false;
+    paramError = "";
+  }
+
+  async function startActionFlow(action: Available) {
+    const pane = workspace.focused;
+    if (!pane) return;
+    const flow = new ActionParamFlow(action.params ?? [], {}, true);
+    paramFlow = flow;
+    paramAction = action;
+    paramStep = null;
+    paramPicked = new Set();
+    paramError = "";
+    await advanceParamFlow();
+  }
+
+  async function advanceParamFlow() {
+    const pane = workspace.focused;
+    if (!pane || !paramFlow || !paramAction) return;
+    const seq = ++paramSeq;
+    paramLoading = true;
+    paramError = "";
+    try {
+      const next = await paramFlow.next((param, args) => pane.actionOptions(paramAction!.name, param, args));
+      if (seq !== paramSeq) return;
+      paramLoading = false;
+      if (next.done) {
+        const name = paramAction.name;
+        const args = next.args;
+        clearParamFlow();
+        app.paletteOpen = false;
+        pane.run(name, args);
+        return;
+      }
+      paramStep = next;
+      paramPicked = new Set(next.multiple ? next.selected : []);
+      query = next.kind === "text" ? next.value : "";
+      placeholder = next.placeholder || (next.kind === "text" ? `Enter ${next.label}` : `Choose ${next.label}`);
+      index = !next.multiple && next.selected.length > 0 ? next.selected[0] : 0;
+      await tick();
+      input?.focus();
+    } catch (err) {
+      if (seq !== paramSeq) return;
+      paramLoading = false;
+      paramError = err instanceof Error ? err.message : String(err);
+    }
+  }
 
   const current = $derived(Math.min(index, Math.max(shown.length - 1, 0)));
 
@@ -73,7 +154,18 @@
     const request = connection.request;
     const choices = feed ? levels(connection.models, feed.selection.model) : [];
     if (feed) {
-      for (const action of feed.available.values()) add(action.label, () => pane.run(action.name), action.description);
+      for (const action of feed.available.values()) {
+        if (needsParamPrompt(action.params, true)) {
+          result.push({
+            label: `${action.label}…`,
+            hint: action.description,
+            keepOpen: true,
+            run: () => void startActionFlow(action),
+          });
+        } else {
+          add(action.label, () => pane.run(action.name), action.description);
+        }
+      }
       for (const tool of feed.transcript.tools.values()) {
         if (tool.state !== "running") continue;
         for (const action of tool.actions) {
@@ -239,9 +331,39 @@
   }
 
   function run(at: number) {
+    if (paramStep && paramFlow) {
+      if (paramStep.kind === "text") {
+        if (paramFlow.submitText(query)) void advanceParamFlow();
+        return;
+      }
+      const item = shown[at] as (Command & { optionIndex?: number; isCustom?: boolean }) | undefined;
+      if (!item) {
+        if (paramStep.multiple && paramFlow.submitMultiple([...paramPicked])) void advanceParamFlow();
+        return;
+      }
+      if (item.isCustom) {
+        if (paramFlow.submitCustom(query)) void advanceParamFlow();
+        return;
+      }
+      if (item.optionIndex !== undefined) {
+        if (paramStep.multiple) {
+          const next = new Set(paramPicked);
+          if (next.has(item.optionIndex)) next.delete(item.optionIndex);
+          else next.add(item.optionIndex);
+          paramPicked = next;
+          return;
+        }
+        if (paramFlow.submitChoice(item.optionIndex)) void advanceParamFlow();
+      }
+      return;
+    }
     const command = shown[at];
     if (command?.list) {
       showList(command.list, command.placeholder ?? "");
+      return;
+    }
+    if (command?.keepOpen) {
+      command.run?.();
       return;
     }
     app.paletteOpen = false;
@@ -250,6 +372,18 @@
 
   function keydown(event: KeyboardEvent) {
     if (event.isComposing) return;
+    if (paramStep?.kind === "text") {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        run(0);
+      }
+      return;
+    }
+    if (paramStep?.multiple && event.key === " " && query.length === 0 && shown.length > 0) {
+      event.preventDefault();
+      run(current);
+      return;
+    }
     const keys: Record<string, number> = { ArrowDown: 1, ArrowUp: -1 };
     const step = keys[event.key] ?? (event.ctrlKey ? ({ n: 1, p: -1 } as Record<string, number>)[event.key] : undefined);
     if (step) {
@@ -257,6 +391,16 @@
       if (shown.length > 0) index = (current + step + shown.length) % shown.length;
     } else if (event.key === "Enter") {
       event.preventDefault();
+      if (paramStep?.multiple && paramFlow) {
+        const item = shown[current] as (Command & { isCustom?: boolean }) | undefined;
+        if (item?.isCustom) {
+          run(current);
+          return;
+        }
+        if (paramPicked.size === 0 && item) run(current);
+        if (paramFlow.submitMultiple([...paramPicked])) void advanceParamFlow();
+        return;
+      }
       run(current);
     }
   }
@@ -282,32 +426,49 @@
   onclick={(event) => event.target === dialog && (app.paletteOpen = false)}
 >
   {#if app.paletteOpen}
+    {#if paramStep || paramLoading || paramError}
+      <div class="step-head">
+        <span class="step-title">{paramStep?.label ?? paramAction?.label ?? ""}</span>
+        {#if paramStep?.description}<span class="step-desc">{paramStep.description}</span>{/if}
+      </div>
+    {/if}
     <input
       bind:this={input}
       bind:value={query}
       {placeholder}
       autocomplete="off"
       spellcheck="false"
+      disabled={paramLoading}
       oninput={() => (index = 0)}
       onkeydown={keydown}
     />
-    <div class="list" role="listbox" bind:this={list}>
-      {#each shown as command, at (at)}
-        <button
-          type="button"
-          role="option"
-          aria-selected={at === current}
-          class:on={at === current}
-          onmousemove={() => (index = at)}
-          onclick={() => run(at)}
-        >
-          <span>{command.label}</span>
-          {#if command.hint}<span class="hint">{command.hint}</span>{/if}
-        </button>
-      {:else}
-        <div class="empty">No matching commands</div>
-      {/each}
-    </div>
+    {#if paramLoading}
+      <div class="empty">Loading options…</div>
+    {:else if paramError}
+      <div class="empty">{paramError}</div>
+    {:else if paramStep?.kind === "text"}
+      <div class="empty">Press Enter to submit{paramStep.param.required ? "" : " (optional)"}</div>
+    {:else}
+      <div class="list" role="listbox" bind:this={list}>
+        {#each shown as command, at (at)}
+          {@const optIdx = (command as { optionIndex?: number }).optionIndex}
+          {@const checked = paramStep?.multiple && optIdx !== undefined && paramPicked.has(optIdx)}
+          <button
+            type="button"
+            role="option"
+            aria-selected={at === current}
+            class:on={at === current}
+            onmousemove={() => (index = at)}
+            onclick={() => run(at)}
+          >
+            <span>{paramStep?.multiple ? (checked ? "☑ " : "☐ ") : ""}{command.label}</span>
+            {#if command.hint}<span class="hint">{command.hint}</span>{/if}
+          </button>
+        {:else}
+          <div class="empty">{paramStep ? "No matching options" : "No matching commands"}</div>
+        {/each}
+      </div>
+    {/if}
   {/if}
 </dialog>
 
@@ -323,6 +484,11 @@
     border: 0; border-bottom: 1px solid var(--line); border-radius: 0; padding: 12px 14px;
     font-size: 1.0625rem; outline: none;
   }
+  .step-head {
+    display: flex; flex-direction: column; gap: 2px; padding: 10px 14px 0;
+  }
+  .step-title { font-weight: 600; font-size: var(--smaller); }
+  .step-desc { color: var(--muted); font-size: var(--smaller); }
   .list { max-height: 50vh; overflow-y: auto; padding: 4px; }
   button { display: flex; gap: 10px; width: 100%; text-align: left; border: 0; border-radius: 6px; padding: 7px 10px; }
   button.on { background: var(--soft); }
