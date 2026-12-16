@@ -1035,7 +1035,16 @@ fn sliceImage(
     if (clamped_start >= clamped_end) return null;
     if (clamped_start == start_col and clamped_end == end_col) return placement;
 
-    const region = placement.options.clip_region orelse return null;
+    const region = placement.options.clip_region orelse {
+        if (placement.options.scale != .fill) return null;
+        var out = placement;
+        const rows = if (out.options.size) |s| s.rows else null;
+        out.options.size = .{
+            .rows = rows,
+            .cols = @intCast(clamped_end - clamped_start),
+        };
+        return out;
+    };
     const pixel_width: u32 = region.width orelse return null;
     if (pixel_width == 0) return null;
 
@@ -1473,4 +1482,65 @@ test "drawSurface clips image placements at left and right window edges" {
     try testing.expectEqual(@as(?u16, 4), row1.options.size.?.cols);
     try testing.expectEqual(@as(?u16, 0), row1.options.clip_region.?.x);
     try testing.expectEqual(@as(?u16, 40), row1.options.clip_region.?.width);
+}
+
+test "drawSurface slices fill-scaled horizontal placements around overlays and window edges" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var fix: view_testing.Fixture = undefined;
+    try fix.init(3, 10);
+    defer fix.deinit();
+
+    var ids: [5]u8 = .{ 0, 1, 2, 3, 4 };
+    var root = try fillSurface(arena, &ids[0], 10, 3, ".");
+
+    const makeFillRow = struct {
+        fn call(alloc: std.mem.Allocator, id_ptr: *u8, img_id: u32) !vxfw.Surface {
+            const w: vxfw.Widget = .{ .userdata = id_ptr, .drawFn = dummyDraw };
+            const surf = try vxfw.Surface.init(alloc, w, .{ .width = 10, .height = 1 });
+            @memset(surf.buffer, .{ .char = .{ .grapheme = " ", .width = 1 } });
+            surf.buffer[0].image = .{
+                .img_id = img_id,
+                .options = .{ .scale = .fill, .size = .{ .rows = 1, .cols = 10 } },
+            };
+            return surf;
+        }
+    }.call;
+
+    const full_row = try makeFillRow(arena, &ids[1], 21);
+    const left_off = try makeFillRow(arena, &ids[2], 22);
+    const right_off = try makeFillRow(arena, &ids[3], 23);
+    const cover = try fillSurface(arena, &ids[4], 4, 1, "X");
+
+    root.children = try arena.dupe(vxfw.SubSurface, &.{
+        .{ .origin = .{ .row = 0, .col = 0 }, .surface = full_row, .z_index = 0 },
+        .{ .origin = .{ .row = 0, .col = 3 }, .surface = cover, .z_index = 1 },
+        .{ .origin = .{ .row = 1, .col = -2 }, .surface = left_off, .z_index = 0 },
+        .{ .origin = .{ .row = 2, .col = 4 }, .surface = right_off, .z_index = 0 },
+    });
+
+    const focused: vxfw.Widget = .{ .userdata = &ids[0], .drawFn = dummyDraw };
+    drawSurface(root, fix.win, focused, .{});
+
+    const left_slice = fix.screen.readCell(0, 0).?.image.?;
+    try testing.expectEqual(@as(u32, 21), left_slice.img_id);
+    try testing.expectEqual(@as(?u16, 3), left_slice.options.size.?.cols);
+    try testing.expectEqual(.fill, left_slice.options.scale);
+    for (1..7) |col| {
+        try testing.expectEqual(@as(?vaxis.Image.Placement, null), fix.screen.readCell(@intCast(col), 0).?.image);
+    }
+    const right_slice = fix.screen.readCell(7, 0).?.image.?;
+    try testing.expectEqual(@as(u32, 21), right_slice.img_id);
+    try testing.expectEqual(@as(?u16, 3), right_slice.options.size.?.cols);
+    try testing.expectEqual(.fill, right_slice.options.scale);
+
+    const row1 = fix.screen.readCell(0, 1).?.image.?;
+    try testing.expectEqual(@as(u32, 22), row1.img_id);
+    try testing.expectEqual(@as(?u16, 8), row1.options.size.?.cols);
+
+    const row2 = fix.screen.readCell(4, 2).?.image.?;
+    try testing.expectEqual(@as(u32, 23), row2.img_id);
+    try testing.expectEqual(@as(?u16, 6), row2.options.size.?.cols);
 }

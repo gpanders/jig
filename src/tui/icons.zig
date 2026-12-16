@@ -605,26 +605,71 @@ pub fn paintBorders(
     cell_size: vxfw.Size,
     surface: *vxfw.Surface,
 ) Allocator.Error!void {
-    if (!cache.enabled) return;
+    if (!cache.enabled or surface.buffer.len == 0) return;
+    const width: usize = surface.size.width;
+    const height: usize = surface.size.height;
+    if (width == 0 or height == 0) return;
+    std.debug.assert(surface.buffer.len >= width * height);
+
     const Cached = struct { rgb: [3]u8, id: u32 };
     var seen: [border_names.len]?Cached = @splat(null);
-    for (surface.buffer) |*cell| {
-        if (cell.image != null) continue;
-        const idx = borderIconIndex(cell.char.grapheme) orelse continue;
-        const fg = styleForeground(cell.style, palette);
-        const rgb = colorToRgb(fg, palette);
-        const img_id = if (seen[idx]) |hit| blk: {
-            if (std.mem.eql(u8, &hit.rgb, &rgb)) break :blk hit.id;
-            const placed = try cache.resolveBleed(border_names[idx], 1, fg, palette, cell_size) orelse continue;
-            seen[idx] = .{ .rgb = rgb, .id = placed.id };
-            break :blk placed.id;
-        } else blk: {
-            const placed = try cache.resolveBleed(border_names[idx], 1, fg, palette, cell_size) orelse continue;
-            seen[idx] = .{ .rgb = rgb, .id = placed.id };
-            break :blk placed.id;
-        };
-        cell.char = .{ .grapheme = " ", .width = 1 };
-        cell.image = .{ .img_id = img_id, .options = .{ .size = .{ .rows = 1, .cols = 1 } } };
+    for (0..height) |row| {
+        const row_cells = surface.buffer[row * width ..][0..width];
+        var col: usize = 0;
+        while (col < width) {
+            const cell = &row_cells[col];
+            if (cell.image != null) {
+                col += 1;
+                continue;
+            }
+            const idx = borderIconIndex(cell.char.grapheme) orelse {
+                col += 1;
+                continue;
+            };
+            const fg = styleForeground(cell.style, palette);
+            const rgb = colorToRgb(fg, palette);
+            const img_id = if (seen[idx]) |hit| blk: {
+                if (std.mem.eql(u8, &hit.rgb, &rgb)) break :blk hit.id;
+                const placed = try cache.resolveBleed(border_names[idx], 1, fg, palette, cell_size) orelse {
+                    col += 1;
+                    continue;
+                };
+                seen[idx] = .{ .rgb = rgb, .id = placed.id };
+                break :blk placed.id;
+            } else blk: {
+                const placed = try cache.resolveBleed(border_names[idx], 1, fg, palette, cell_size) orelse {
+                    col += 1;
+                    continue;
+                };
+                seen[idx] = .{ .rgb = rgb, .id = placed.id };
+                break :blk placed.id;
+            };
+            if (idx == 0) {
+                var end = col + 1;
+                while (end < width) : (end += 1) {
+                    const next = &row_cells[end];
+                    if (next.image != null) break;
+                    if (borderIconIndex(next.char.grapheme) != 0) break;
+                    const next_rgb = colorToRgb(styleForeground(next.style, palette), palette);
+                    if (!std.mem.eql(u8, &next_rgb, &rgb)) break;
+                }
+                for (row_cells[col..end]) |*run_cell| {
+                    run_cell.char = .{ .grapheme = " ", .width = 1 };
+                }
+                cell.image = .{
+                    .img_id = img_id,
+                    .options = .{
+                        .scale = .fill,
+                        .size = .{ .rows = 1, .cols = @intCast(end - col) },
+                    },
+                };
+                col = end;
+            } else {
+                cell.char = .{ .grapheme = " ", .width = 1 };
+                cell.image = .{ .img_id = img_id, .options = .{ .size = .{ .rows = 1, .cols = 1 } } };
+                col += 1;
+            }
+        }
     }
 }
 
@@ -1246,6 +1291,75 @@ test "paintBorders replaces rounded corners, hairlines, and tees with vector til
     try testing.expectEqualStrings("x", surface.readCell(1, 1).char.grapheme);
     try testing.expectEqual(surface.readCell(1, 0).image.?.img_id, surface.readCell(1, 2).image.?.img_id);
     try testing.expect(surface.readCell(0, 0).image.?.img_id != surface.readCell(2, 0).image.?.img_id);
+}
+
+test "paintBorders coalesces contiguous same-color horizontal runs into spanning placements" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var cache: Icons = .init(testing.allocator);
+    defer cache.deinit();
+    const palette: ui_spinner.Palette = .{};
+    const owner: vxfw.Widget = .{ .userdata = undefined, .drawFn = undefined };
+    var surface = try vxfw.Surface.init(arena_state.allocator(), owner, .{ .width = 8, .height = 3 });
+
+    const color_a: vaxis.Style = .{ .fg = .{ .rgb = .{ 0x80, 0x90, 0xa0 } } };
+    const color_b: vaxis.Style = .{ .fg = .{ .rgb = .{ 0xc0, 0x60, 0x70 } } };
+
+    surface.writeCell(0, 0, .{ .char = .{ .grapheme = "\u{256d}", .width = 1 }, .style = color_a });
+    for (1..7) |col| {
+        surface.writeCell(@intCast(col), 0, .{ .char = .{ .grapheme = "\u{2500}", .width = 1 }, .style = color_a });
+    }
+    surface.writeCell(7, 0, .{ .char = .{ .grapheme = "\u{256e}", .width = 1 }, .style = color_a });
+
+    surface.writeCell(0, 1, .{ .char = .{ .grapheme = "\u{2500}", .width = 1 }, .style = color_a });
+    surface.writeCell(1, 1, .{ .char = .{ .grapheme = "\u{2500}", .width = 1 }, .style = color_a });
+    surface.writeCell(2, 1, .{ .char = .{ .grapheme = "\u{2500}", .width = 1 }, .style = color_b });
+    surface.writeCell(3, 1, .{ .char = .{ .grapheme = "\u{2500}", .width = 1 }, .style = color_b });
+    surface.writeCell(4, 1, .{ .char = .{ .grapheme = "x", .width = 1 }, .style = color_a });
+    for (5..8) |col| {
+        surface.writeCell(@intCast(col), 1, .{ .char = .{ .grapheme = "\u{2500}", .width = 1 }, .style = color_a });
+    }
+
+    for (0..8) |col| {
+        surface.writeCell(@intCast(col), 2, .{ .char = .{ .grapheme = "\u{2500}", .width = 1 }, .style = color_a });
+    }
+
+    try paintBorders(&cache, &palette, .{ .width = 10, .height = 20 }, &surface);
+
+    const row0_run = surface.readCell(1, 0).image.?;
+    try testing.expectEqual(@as(?u16, 1), row0_run.options.size.?.rows);
+    try testing.expectEqual(@as(?u16, 6), row0_run.options.size.?.cols);
+    try testing.expectEqual(.fill, row0_run.options.scale);
+    for (2..7) |col| {
+        try testing.expectEqual(@as(?vaxis.Image.Placement, null), surface.readCell(@intCast(col), 0).image);
+        try testing.expectEqualStrings(" ", surface.readCell(@intCast(col), 0).char.grapheme);
+    }
+
+    const r1_a = surface.readCell(0, 1).image.?;
+    try testing.expectEqual(@as(?u16, 2), r1_a.options.size.?.cols);
+    try testing.expectEqual(row0_run.img_id, r1_a.img_id);
+    try testing.expectEqual(@as(?vaxis.Image.Placement, null), surface.readCell(1, 1).image);
+
+    const r1_b = surface.readCell(2, 1).image.?;
+    try testing.expectEqual(@as(?u16, 2), r1_b.options.size.?.cols);
+    try testing.expect(r1_b.img_id != r1_a.img_id);
+    try testing.expectEqual(@as(?vaxis.Image.Placement, null), surface.readCell(3, 1).image);
+
+    try testing.expectEqual(@as(?vaxis.Image.Placement, null), surface.readCell(4, 1).image);
+    try testing.expectEqualStrings("x", surface.readCell(4, 1).char.grapheme);
+
+    const r1_tail = surface.readCell(5, 1).image.?;
+    try testing.expectEqual(@as(?u16, 3), r1_tail.options.size.?.cols);
+    try testing.expectEqual(r1_a.img_id, r1_tail.img_id);
+    try testing.expectEqual(@as(?vaxis.Image.Placement, null), surface.readCell(6, 1).image);
+    try testing.expectEqual(@as(?vaxis.Image.Placement, null), surface.readCell(7, 1).image);
+
+    const row2_run = surface.readCell(0, 2).image.?;
+    try testing.expectEqual(@as(?u16, 8), row2_run.options.size.?.cols);
+    try testing.expectEqual(row0_run.img_id, row2_run.img_id);
+    for (1..8) |col| {
+        try testing.expectEqual(@as(?vaxis.Image.Placement, null), surface.readCell(@intCast(col), 2).image);
+    }
 }
 
 test "all built-in icon definitions rasterize without error" {

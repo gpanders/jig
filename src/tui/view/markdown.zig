@@ -651,7 +651,7 @@ const Rule = struct {
                 @memset(surface.buffer, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = self.style });
                 surface.buffer[0].image = .{
                     .img_id = icon.id,
-                    .options = .{ .size = .{ .rows = 1, .cols = width } },
+                    .options = .{ .scale = .fill, .size = .{ .rows = 1, .cols = width } },
                 };
                 return surface;
             }
