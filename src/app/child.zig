@@ -12,6 +12,7 @@ const runtime = @import("../runtime/runtime.zig");
 const remote = @import("remote.zig");
 const Journal = @import("../session/Journal.zig");
 const logging = @import("../base/log.zig");
+const Locked = @import("../base/Locked.zig").Locked;
 const session_dirs = @import("../session/dirs.zig");
 const tools = @import("../tools/tools.zig");
 const extension = @import("../lua/extension.zig");
@@ -24,9 +25,7 @@ const Io = std.Io;
 pub const Child = struct {
     gpa: Allocator,
     io: Io,
-    process: std.process.Child,
-    process_lock: Io.Mutex = .init,
-    stopping: bool = false,
+    process: Locked(ProcessState),
     /// The client's end of the connection.
     connection: Io.net.Stream,
     stderr: ?Io.File,
@@ -50,6 +49,11 @@ pub const Child = struct {
     errors_read: Io.Event = .unset,
     /// `read` is done.
     done: Io.Event = .unset,
+
+    const ProcessState = struct {
+        child: std.process.Child,
+        stopping: bool = false,
+    };
 
     /// Starts the core in `cwd`. Null `environ` inherits the parent environment.
     /// After the last message to `client`, `ended` gets the last lines of stderr
@@ -121,6 +125,10 @@ pub const Child = struct {
 
     /// Makes `stop` reap the core of an adopted child, the process `id`,
     /// when it is a child of this process.
+    pub fn processId(self: *Child) ?std.process.Child.Id {
+        return self.process.load(self.io).child.id;
+    }
+
     pub fn claim(self: *Child, id: u32) void {
         if (id == 0) {
             return;
@@ -129,15 +137,15 @@ pub const Child = struct {
         if (pid <= 0) {
             return;
         }
-        self.process_lock.lockUncancelable(self.io);
-        defer self.process_lock.unlock(self.io);
-        if (self.stopping or self.process.id != null) return;
+        const guard = self.process.lock(self.io);
+        defer guard.unlock(self.io);
+        if (guard.value.stopping or guard.value.child.id != null) return;
         comptime workaround.recheckAfter(
             "0.17.1",
             "std.process.Child.wait treats ECHILD as a bug and cannot wait without blocking",
         );
         if (std.c.waitpid(pid, null, std.c.W.NOHANG) == 0) {
-            self.process.id = pid;
+            guard.value.child.id = pid;
         }
     }
 
@@ -157,7 +165,7 @@ pub const Child = struct {
         self.* = .{
             .gpa = gpa,
             .io = io,
-            .process = process,
+            .process = .init(.{ .child = process }),
             .connection = connection,
             .stderr = stderr,
             .log = log,
@@ -233,7 +241,7 @@ pub const Child = struct {
         self.listening.cancel(io);
         self.connection.close(io);
         if (self.stderr) |file| file.close(io);
-        if (self.process.id) |pid| {
+        if (self.process.inner.child.id) |pid| {
             _ = std.c.waitpid(pid, null, std.c.W.NOHANG);
         }
         self.end.deinit();
@@ -248,10 +256,12 @@ pub const Child = struct {
 
     fn reap(self: *Child) void {
         const io = self.io;
-        self.process_lock.lockUncancelable(io);
-        self.stopping = true;
-        const id = self.process.id;
-        self.process_lock.unlock(io);
+        const id = blk: {
+            const guard = self.process.lock(io);
+            defer guard.unlock(io);
+            guard.value.stopping = true;
+            break :blk guard.value.child.id;
+        };
         if (id == null) return;
         const Done = union(enum) {
             exited: std.process.Child.WaitError!std.process.Child.Term,
@@ -259,18 +269,15 @@ pub const Child = struct {
         };
         var buffer: [2]Done = undefined;
         var select: Io.Select(Done) = .init(io, &buffer);
-        // A canceled wait drops the id without reaping the child.
-        select.concurrent(.exited, std.process.Child.wait, .{ &self.process, io }) catch {
-            killNow(&self.process, io);
+        select.concurrent(.exited, std.process.Child.wait, .{ &self.process.inner.child, io }) catch {
+            killNow(&self.process.inner.child, io);
             return;
         };
-        // Without a timer, the wait could last forever.
         const timed = if (select.concurrent(.late, Io.sleep, .{ io, self.patience(), .awake })) |_| true else |_| false;
         var reaped = if (!timed) false else if (select.await()) |first| switch (first) {
             .exited => |result| result != error.Canceled,
             .late => false,
         } else |_| false;
-        // A wait can finish while the timer fires.
         while (select.cancel()) |pending| switch (pending) {
             .exited => |result| if (result != error.Canceled) {
                 reaped = true;
@@ -278,8 +285,8 @@ pub const Child = struct {
             .late => {},
         };
         if (reaped) return;
-        self.process.id = id;
-        killNow(&self.process, io);
+        self.process.inner.child.id = id;
+        killNow(&self.process.inner.child, io);
     }
 
     fn listen(self: *Child) void {
@@ -594,7 +601,7 @@ test "a core that does not end after its input closed is killed and reaped once 
         ending.sink(),
     );
     child.setPatience(.fromMilliseconds(100));
-    const pid = child.process.id.?;
+    const pid = child.process.inner.child.id.?;
     const started = Io.Timestamp.now(testing.io, .awake);
 
     child.stop();
@@ -646,7 +653,7 @@ test "a core whose stop cannot start a timer is killed and reaped at once" {
         messages.deliveries(),
         ending.sink(),
     );
-    const pid = child.process.id.?;
+    const pid = child.process.inner.child.id.?;
     const started = Io.Timestamp.now(testing.io, .awake);
 
     child.stop();
@@ -798,7 +805,7 @@ test "the built jig serve --stdio leads its own session" {
     defer tc.deinit();
     try tc.start(&.{ "serve", "--stdio", "--no-session", "--no-init", "--model", "fake" });
     try tc.attachAndRun("ping");
-    const pid = tc.child.?.process.id orelse return error.TestUnexpectedResult;
+    const pid = tc.child.?.process.inner.child.id orelse return error.TestUnexpectedResult;
     try testing.expectEqual(pid, getsid(pid));
 }
 
@@ -984,7 +991,7 @@ test "Child.disconnect leaves a core running for another attached client" {
     );
     var disconnected = false;
     defer if (!disconnected) child.stop();
-    const pid = child.process.id.?;
+    const pid = child.process.inner.child.id.?;
     try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{ .version = protocol.version } } }));
     const id = try arena.dupe(u8, try rootId(&messages));
 
@@ -1296,7 +1303,7 @@ test "adopted core answers requests and stop reaps its PID" {
     var stopped = false;
     defer if (!stopped) child.stop();
     child.claim(0);
-    try testing.expectEqual(@as(?std.process.Child.Id, null), child.process.id);
+    try testing.expectEqual(@as(?std.process.Child.Id, null), child.process.inner.child.id);
     try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{ .version = protocol.version } } }));
     const sid = try rootId(&messages);
     const root = try runtime.rootPath(arena_state.allocator(), testing.io, &environ, sid);
@@ -2062,7 +2069,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     const signed = try dir.statFile(io, launcher, .{});
     try testing.expect(signed.inode != (try dir.statFile(io, "program", .{})).inode);
     try dir.access(io, socket, .{});
-    try testing.expectEqual(@as(?u32, @intCast(child.process.id.?)), runtime.readPid(io, root));
+    try testing.expectEqual(@as(?u32, @intCast(child.process.inner.child.id.?)), runtime.readPid(io, root));
 
     try dir.rename("program", dir, "old-program", io);
     try expectSigned(arena, testing.io, launcher);
@@ -2108,7 +2115,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     const socket3 = try Io.Dir.path.join(arena, &.{ root3, runtime.socket_name });
     try testing.expectError(error.FileNotFound, dir.access(io, launcher3, .{}));
     try dir.access(io, socket3, .{});
-    try testing.expectEqual(@as(?u32, @intCast(child.process.id.?)), runtime.readPid(io, root3));
+    try testing.expectEqual(@as(?u32, @intCast(child.process.inner.child.id.?)), runtime.readPid(io, root3));
     try dir.access(io, sibling, .{});
 }
 

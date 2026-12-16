@@ -7,6 +7,7 @@
 //! `JIG_LOG=off` is set.
 
 const std = @import("std");
+const Locked = @import("Locked.zig").Locked;
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -55,10 +56,13 @@ pub const ProcessOptions = struct {
 var current_level: std.atomic.Value(u8) = .init(@backingInt(Level.err));
 var stderr_mode: std.atomic.Value(u8) = .init(@backingInt(StderrMode.errors_only));
 
-var file_lock: Io.Mutex = .init;
-var file_handle: ?Io.File = null;
-var context_buf: [96]u8 = undefined;
-var context_len: usize = 0;
+const FileSink = struct {
+    file: ?Io.File = null,
+    context_buf: [96]u8 = undefined,
+    context_len: usize = 0,
+};
+
+var file_sink: Locked(FileSink) = .init(.{});
 
 pub fn setLevel(level: Level) void {
     current_level.store(@backingInt(level), .release);
@@ -116,19 +120,19 @@ pub fn openFile(io: Io, path: []const u8, max_bytes: u64) !void {
     });
     enableAppend(file.handle);
 
-    file_lock.lockUncancelable(io);
-    defer file_lock.unlock(io);
-    if (file_handle) |prev| prev.close(io);
-    file_handle = file;
+    const guard = file_sink.lock(io);
+    defer guard.unlock(io);
+    if (guard.value.file) |prev| prev.close(io);
+    guard.value.file = file;
 }
 
 /// Closes the persistent log file if one is open.
 pub fn closeFile(io: Io) void {
-    file_lock.lockUncancelable(io);
-    defer file_lock.unlock(io);
-    if (file_handle) |prev| {
+    const guard = file_sink.lock(io);
+    defer guard.unlock(io);
+    if (guard.value.file) |prev| {
         prev.close(io);
-        file_handle = null;
+        guard.value.file = null;
     }
 }
 
@@ -136,24 +140,24 @@ pub fn closeFile(io: Io) void {
 /// or `[role pid=N session=ID]`).
 pub fn setContext(io: Io, role: []const u8, session_id: []const u8) void {
     const pid = std.c.getpid();
-    file_lock.lockUncancelable(io);
-    defer file_lock.unlock(io);
+    const guard = file_sink.lock(io);
+    defer guard.unlock(io);
     const written = if (session_id.len > 0)
-        std.mem.print(&context_buf, "{s} pid={d} session={s}", .{ role, pid, session_id })
+        std.mem.print(&guard.value.context_buf, "{s} pid={d} session={s}", .{ role, pid, session_id })
     else
-        std.mem.print(&context_buf, "{s} pid={d}", .{ role, pid });
+        std.mem.print(&guard.value.context_buf, "{s} pid={d}", .{ role, pid });
     if (written) |slice| {
-        context_len = slice.len;
+        guard.value.context_len = slice.len;
     } else |_| {
-        context_len = 0;
+        guard.value.context_len = 0;
     }
 }
 
 /// Clears the per-process context label.
 pub fn clearContext(io: Io) void {
-    file_lock.lockUncancelable(io);
-    defer file_lock.unlock(io);
-    context_len = 0;
+    const guard = file_sink.lock(io);
+    defer guard.unlock(io);
+    guard.value.context_len = 0;
 }
 
 /// Returns a scoped logger that checks the runtime log level before forwarding
@@ -336,10 +340,10 @@ fn writeToFile(
     now_ms: i64,
     args: anytype,
 ) void {
-    file_lock.lockUncancelable(io);
-    defer file_lock.unlock(io);
-    if (file_handle) |file| {
-        const ctx = context_buf[0..context_len];
+    const guard = file_sink.lock(io);
+    defer guard.unlock(io);
+    if (guard.value.file) |file| {
+        const ctx = guard.value.context_buf[0..guard.value.context_len];
         var buffer: [512]u8 = undefined;
         var writer = file.writerStreaming(io, &buffer);
         // ziglint-ignore: Z026

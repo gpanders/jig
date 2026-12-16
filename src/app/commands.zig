@@ -1,4 +1,5 @@
 const std = @import("std");
+const Locked = @import("../base/Locked.zig").Locked;
 
 const auth = @import("../providers/auth.zig");
 const config = @import("../providers/config.zig");
@@ -351,9 +352,8 @@ const MockOAuth = struct {
 
 const SyncWriter = struct {
     io: std.Io,
-    mutex: std.Io.Mutex = .init,
+    buf: Locked(std.ArrayList(u8)) = .init(.empty),
     ready: std.Io.Event = .unset,
-    buf: std.ArrayList(u8) = .empty,
     scratch: [256]u8 = undefined,
     writer: std.Io.Writer = undefined,
 
@@ -366,40 +366,40 @@ const SyncWriter = struct {
     }
 
     fn deinit(self: *SyncWriter) void {
-        self.buf.deinit(testing.allocator);
+        self.buf.inner.deinit(testing.allocator);
         self.* = undefined;
     }
 
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
         const self: *SyncWriter = @fieldParentPtr("writer", w);
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        const guard = self.buf.lock(self.io);
+        defer guard.unlock(self.io);
         if (w.end > 0) {
-            self.buf.appendSlice(testing.allocator, w.buffered()) catch return error.WriteFailed;
+            guard.value.appendSlice(testing.allocator, w.buffered()) catch return error.WriteFailed;
             w.end = 0;
         }
         var consumed: usize = 0;
         if (data.len > 0) {
             for (data[0 .. data.len - 1]) |chunk| {
-                self.buf.appendSlice(testing.allocator, chunk) catch return error.WriteFailed;
+                guard.value.appendSlice(testing.allocator, chunk) catch return error.WriteFailed;
                 consumed += chunk.len;
             }
             const last = data[data.len - 1];
             for (0..splat) |_| {
-                self.buf.appendSlice(testing.allocator, last) catch return error.WriteFailed;
+                guard.value.appendSlice(testing.allocator, last) catch return error.WriteFailed;
                 consumed += last.len;
             }
         }
-        if (std.mem.find(u8, self.buf.items, "Waiting for authentication...\n") != null) {
+        if (std.mem.find(u8, guard.value.items, "Waiting for authentication...\n") != null) {
             self.ready.set(self.io);
         }
         return consumed;
     }
 
     fn copyBytes(self: *SyncWriter, arena: std.mem.Allocator) ![]const u8 {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        return arena.dupe(u8, self.buf.items);
+        const guard = self.buf.lock(self.io);
+        defer guard.unlock(self.io);
+        return arena.dupe(u8, guard.value.items);
     }
 };
 

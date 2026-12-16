@@ -12,6 +12,7 @@ const session_dirs = @import("../session/dirs.zig");
 const session_list = @import("../session/list.zig");
 const runtime = @import("../runtime/runtime.zig");
 const logging = @import("../base/log.zig");
+const Locked = @import("../base/Locked.zig").Locked;
 const tui = @import("../tui/tui.zig");
 const flags = @import("flags.zig");
 const extension = @import("../lua/extension.zig");
@@ -28,14 +29,17 @@ const SessionSlot = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     ui: *tui.Tui,
-    lock: std.Io.Mutex = .init,
-    active: bool = false,
-    ended: bool = false,
+    state: Locked(State) = .init(.{}),
     id: []const u8 = "",
     cwd: []const u8 = "",
     socket: ?[]const u8 = null,
-    claim_parent: ?[]const u8 = null,
     child: *Child = undefined,
+
+    const State = struct {
+        active: bool = false,
+        ended: bool = false,
+        claim_parent: ?[]const u8 = null,
+    };
 
     fn create(gpa: std.mem.Allocator, io: std.Io, ui: *tui.Tui, socket: ?[]const u8) !*SessionSlot {
         const slot = try gpa.create(SessionSlot);
@@ -53,15 +57,13 @@ const SessionSlot = struct {
     }
 
     fn setActive(self: *SessionSlot, active: bool) void {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
-        self.active = active;
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        guard.value.active = active;
     }
 
     fn isEnded(self: *SessionSlot) bool {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
-        return self.ended;
+        return self.state.load(self.io).ended;
     }
 
     fn updateIdentity(self: *SessionSlot, session: ?protocol.Session) void {
@@ -89,13 +91,15 @@ const SessionSlot = struct {
     fn forwardDelivery(ctx: *anyopaque, delivery: protocol.Delivery) bool {
         const self: *SessionSlot = @ptrCast(@alignCast(ctx));
         const message = delivery.message;
-        self.lock.lockUncancelable(self.io);
-        const active = self.active;
-        const claim_parent = if (message == .response and
-            message.response.outcome == .result and
-            message.response.outcome.result == .attach) self.claim_parent else null;
-        if (claim_parent != null) self.claim_parent = null;
-        self.lock.unlock(self.io);
+        const active, const claim_parent = blk: {
+            const guard = self.state.lock(self.io);
+            defer guard.unlock(self.io);
+            const parent = if (message == .response and
+                message.response.outcome == .result and
+                message.response.outcome.result == .attach) guard.value.claim_parent else null;
+            if (parent != null) guard.value.claim_parent = null;
+            break :blk .{ guard.value.active, parent };
+        };
         if (claim_parent) |parent| {
             const sid = message.response.outcome.result.attach.snapshot.session.id;
             if (runtime.isSafeName(sid)) {
@@ -114,10 +118,12 @@ const SessionSlot = struct {
 
     fn forwardEnd(ctx: *anyopaque, output: []const u8) bool {
         const self: *SessionSlot = @ptrCast(@alignCast(ctx));
-        self.lock.lockUncancelable(self.io);
-        self.ended = true;
-        const active = self.active;
-        self.lock.unlock(self.io);
+        const active = blk: {
+            const guard = self.state.lock(self.io);
+            defer guard.unlock(self.io);
+            guard.value.ended = true;
+            break :blk guard.value.active;
+        };
         if (!active) {
             self.gpa.free(output);
             return true;
@@ -237,7 +243,7 @@ const SessionPool = struct {
         }
         for (self.slots.items) |slot| {
             if (slot == active or slot.isEnded()) continue;
-            const pid: u32 = if (slot.child.process.id) |id| @intCast(id) else 0;
+            const pid: u32 = if (slot.child.processId()) |id| @intCast(id) else 0;
             try saved_slots.append(arena, .{
                 .fd = slot.child.connection.socket.handle,
                 .pid = pid,
@@ -269,7 +275,11 @@ const SessionPool = struct {
         slot.setActive(true);
         switch (source) {
             .adopt => |a| {
-                slot.claim_parent = a.claim_parent;
+                {
+                    const guard = slot.state.lock(self.io);
+                    defer guard.unlock(self.io);
+                    guard.value.claim_parent = a.claim_parent;
+                }
                 slot.child = try Child.adopt(
                     self.gpa,
                     self.io,
@@ -1052,7 +1062,7 @@ test "SessionPool keeps background core alive across adopt and reaps its PID" {
     bg_slot.cwd = try testing.allocator.dupe(u8, tmp.path());
     active_slot.setActive(true);
 
-    const bg_pid = bg_slot.child.process.id.?;
+    const bg_pid = bg_slot.child.processId().?;
     const preserved = try pool.collectKeptSlots(arena, active_slot);
     try testing.expectEqual(@as(usize, 1), preserved.slots.len);
     try testing.expectEqual(@as(usize, 2), preserved.files.len);

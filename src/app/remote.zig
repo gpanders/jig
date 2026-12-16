@@ -34,11 +34,9 @@ pub const CoreEnd = struct {
     gpa: Allocator,
     io: Io,
     /// Gets each message for the client as one line.
-    out: *Io.Writer,
+    out: Locked(*Io.Writer),
     /// Gets one line of text for each problem.
     log: *Io.Writer,
-    /// Guards `out`.
-    writing: Io.Mutex = .init,
     /// The longest line that `serve` reads. It skips longer lines.
     max_line: usize = 64 << 20,
     /// A line that `serve` takes before it reads its input.
@@ -102,9 +100,9 @@ pub const CoreEnd = struct {
     fn send(ctx: *anyopaque, delivery: protocol.Delivery) bool {
         const self: *CoreEnd = @ptrCast(@alignCast(ctx));
         const message = delivery.message;
-        const written = if (self.writing.lock(self.io)) |_| locked: {
-            defer self.writing.unlock(self.io);
-            break :locked write(self.out, delivery);
+        const written = if (self.out.lockCancelable(self.io)) |guard| locked: {
+            defer guard.unlock(self.io);
+            break :locked write(guard.value.*, delivery);
         } else |_| false;
         if (!written) {
             self.onWriteFailed();
@@ -460,7 +458,7 @@ pub const SocketUi = struct {
         var end: CoreEnd = .{
             .gpa = core.gpa,
             .io = core.io,
-            .out = &out.interface,
+            .out = .init(&out.interface),
             .log = &log.interface,
             .unread = first,
         };
@@ -482,18 +480,20 @@ pub const ClientEnd = struct {
     io: Io,
     /// Gets each request for the core as one line.
     out: *Io.Writer,
-    /// The method of each request that waits for its response. A restart
-    /// result clears it, because the core that would answer the rest is gone.
-    waiting: std.AutoHashMapUnmanaged(protocol.RequestId, std.meta.Tag(Request.Method)) = .empty,
-    /// `pump` stopped, so no response can come any more.
-    closed: bool = false,
-    /// Guards `waiting` and `closed`.
-    lock: Io.Mutex = .init,
+    state: Locked(State) = .init(.{}),
     /// Maximum inbound line length in bytes. Longer lines stop `pump` with `Untrusted`.
     line_bytes_max: usize = 64 << 20,
 
+    const State = struct {
+        /// The method of each request that waits for its response. A restart
+        /// result clears it, because the core that would answer the rest is gone.
+        waiting: std.AutoHashMapUnmanaged(protocol.RequestId, std.meta.Tag(Request.Method)) = .empty,
+        /// `pump` stopped, so no response can come any more.
+        closed: bool = false,
+    };
+
     pub fn deinit(self: *ClientEnd) void {
-        self.waiting.deinit(self.gpa);
+        self.state.inner.waiting.deinit(self.gpa);
         self.* = undefined;
     }
 
@@ -507,10 +507,10 @@ pub const ClientEnd = struct {
     fn send(ctx: *anyopaque, request: Request) bool {
         const self: *ClientEnd = @ptrCast(@alignCast(ctx));
         {
-            self.lock.lockUncancelable(self.io);
-            defer self.lock.unlock(self.io);
-            if (self.closed) return false;
-            self.waiting.put(self.gpa, request.id, request.method) catch return false;
+            const guard = self.state.lock(self.io);
+            defer guard.unlock(self.io);
+            if (guard.value.closed) return false;
+            guard.value.waiting.put(self.gpa, request.id, request.method) catch return false;
         }
         written: {
             wire.writeRequest(self.out, request) catch break :written;
@@ -524,9 +524,9 @@ pub const ClientEnd = struct {
 
     pub fn pump(self: *ClientEnd, in: *Io.Reader, client: protocol.Sink(protocol.Delivery, .blocking)) ReadError!void {
         defer {
-            self.lock.lockUncancelable(self.io);
-            defer self.lock.unlock(self.io);
-            self.closed = true;
+            const guard = self.state.lock(self.io);
+            defer guard.unlock(self.io);
+            guard.value.closed = true;
         }
         var line: Io.Writer.Allocating = .init(self.gpa);
         defer line.deinit();
@@ -557,9 +557,9 @@ pub const ClientEnd = struct {
                 message.response.outcome.result == .restart and
                 message.response.outcome.result.restart == .restarting);
             if (restarting_now) {
-                self.lock.lockUncancelable(self.io);
-                defer self.lock.unlock(self.io);
-                self.waiting.clearRetainingCapacity();
+                const guard = self.state.lock(self.io);
+                defer guard.unlock(self.io);
+                guard.value.waiting.clearRetainingCapacity();
             }
             if (!client.send(delivery)) {
                 message.deinit(self.gpa);
@@ -572,9 +572,9 @@ pub const ClientEnd = struct {
 /// The method of the request `id`, which its response answers now.
 fn methodOf(ctx: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(Request.Method) {
     const self: *ClientEnd = @ptrCast(@alignCast(ctx.?));
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
-    const entry = self.waiting.fetchRemove(id) orelse return null;
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    const entry = guard.value.waiting.fetchRemove(id) orelse return null;
     return entry.value;
 }
 
@@ -622,7 +622,7 @@ const CoreFixture = struct {
     fn init(self: *CoreFixture, io: Io) void {
         self.out = .init(testing.allocator);
         self.log = .init(testing.allocator);
-        self.end = .{ .gpa = testing.allocator, .io = io, .out = &self.out.writer, .log = &self.log.writer };
+        self.end = .{ .gpa = testing.allocator, .io = io, .out = .init(&self.out.writer), .log = &self.log.writer };
     }
 
     fn deinit(self: *CoreFixture) void {
@@ -880,7 +880,7 @@ test "an in-place reload response keeps concurrent waiting requests intact" {
         protocol.Response{ .id = 1, .outcome = .{ .result = .interrupt } },
         got[1].response,
     );
-    try testing.expectEqual(0, end.waiting.count());
+    try testing.expectEqual(0, end.state.inner.waiting.count());
 }
 
 test "a restart result ends the wait for the requests that the old core did not answer" {
@@ -911,7 +911,7 @@ test "a restart result ends the wait for the requests that the old core did not 
         protocol.Response{ .id = 3, .outcome = .{ .result = .{ .restart = .restarting } } },
         got[1].response,
     );
-    try testing.expectEqual(0, end.waiting.count());
+    try testing.expectEqual(0, end.state.inner.waiting.count());
 }
 
 test "after the client's end stops reading, it refuses requests before it writes them" {
@@ -927,7 +927,7 @@ test "after the client's end stops reading, it refuses requests before it writes
 
     try testing.expect(!end.sink().send(.{ .id = 1, .method = .{ .interrupt = "" } }));
     try testing.expectEqualStrings("", out.written());
-    try testing.expectEqual(0, end.waiting.count());
+    try testing.expectEqual(0, end.state.inner.waiting.count());
 }
 
 test "a request that cannot be written waits for no response" {
@@ -937,7 +937,7 @@ test "a request that cannot be written waits for no response" {
 
     try testing.expect(!end.sink().send(.{ .id = 1, .method = .{ .interrupt = "" } }));
 
-    try testing.expectEqual(0, end.waiting.count());
+    try testing.expectEqual(0, end.state.inner.waiting.count());
 }
 
 fn refuseMessage(_: *anyopaque, _: protocol.Delivery) bool {
@@ -1016,7 +1016,7 @@ pub const TestLink = struct {
         self.core_end = .{
             .gpa = testing.allocator,
             .io = io,
-            .out = &self.core_out.interface,
+            .out = .init(&self.core_out.interface),
             .log = &self.core_log.writer,
         };
         const link = try self.core.connect(self.core_end.sink(), null);
@@ -1246,7 +1246,7 @@ test "a restart whose answer cannot be written ends the wait of the core's end" 
     var out: Io.Writer = .failing;
     var log: Io.Writer.Allocating = .init(testing.allocator);
     defer log.deinit();
-    var end: CoreEnd = .{ .gpa = testing.allocator, .io = io, .out = &out, .log = &log.writer };
+    var end: CoreEnd = .{ .gpa = testing.allocator, .io = io, .out = .init(&out), .log = &log.writer };
     var requests: Requests = .{ .io = testing.io };
     defer requests.deinit();
     var in: Io.Reader = .fixed("{\"id\":1,\"method\":\"restart\"}\n");

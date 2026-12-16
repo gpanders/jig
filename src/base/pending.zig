@@ -10,6 +10,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const Latch = @import("Latch.zig");
+const Locked = @import("Locked.zig").Locked;
 
 /// Maximum abort latches accepted by `Pending.wait`.
 pub const max_ends = 4;
@@ -19,8 +20,7 @@ pub fn Pending(comptime Id: type, comptime Value: type) type {
     return struct {
         const Self = @This();
 
-        lock: Io.Mutex = .init,
-        map: std.AutoHashMapUnmanaged(Id, *Waiter) = .empty,
+        table: Locked(std.AutoHashMapUnmanaged(Id, *Waiter)) = .init(.empty),
 
         /// Per-request wait state kept on the caller's stack until `wait` or
         /// `remove` returns.
@@ -41,17 +41,17 @@ pub fn Pending(comptime Id: type, comptime Value: type) type {
 
         /// Releases map storage. All registered waiters must be removed first.
         pub fn deinit(self: *Self, gpa: Allocator) void {
-            std.debug.assert(self.map.count() == 0);
-            self.map.deinit(gpa);
+            std.debug.assert(self.table.inner.count() == 0);
+            self.table.inner.deinit(gpa);
             self.* = undefined;
         }
 
         /// Registers `waiter` under `id`. Pair with `defer pending.remove(io, id, &waiter)`.
         pub fn put(self: *Self, gpa: Allocator, io: Io, id: Id, waiter: *Waiter) Allocator.Error!void {
             std.debug.assert(!waiter.active);
-            self.lock.lockUncancelable(io);
-            defer self.lock.unlock(io);
-            try self.map.put(gpa, id, waiter);
+            const guard = self.table.lock(io);
+            defer guard.unlock(io);
+            try guard.value.put(gpa, id, waiter);
             waiter.active = true;
         }
 
@@ -59,9 +59,9 @@ pub fn Pending(comptime Id: type, comptime Value: type) type {
         /// removal. Idempotent once `wait` or `remove` has run.
         pub fn remove(self: *Self, io: Io, id: Id, waiter: *Waiter) ?Value {
             if (!waiter.active) return null;
-            self.lock.lockUncancelable(io);
-            defer self.lock.unlock(io);
-            _ = self.map.remove(id);
+            const guard = self.table.lock(io);
+            defer guard.unlock(io);
+            _ = guard.value.remove(id);
             const value = waiter.value;
             waiter.value = null;
             waiter.active = false;
@@ -71,9 +71,9 @@ pub fn Pending(comptime Id: type, comptime Value: type) type {
         /// Delivers `value` to the waiter for `id` and wakes it. Returns false
         /// if `id` is not registered.
         pub fn complete(self: *Self, io: Io, id: Id, value: Value) bool {
-            self.lock.lockUncancelable(io);
-            defer self.lock.unlock(io);
-            const entry = self.map.fetchRemove(id) orelse return false;
+            const guard = self.table.lock(io);
+            defer guard.unlock(io);
+            const entry = guard.value.fetchRemove(id) orelse return false;
             const waiter = entry.value;
             waiter.value = value;
             waiter.done.set(io);
@@ -83,14 +83,14 @@ pub fn Pending(comptime Id: type, comptime Value: type) type {
 
         /// Delivers `value` to every registered waiter and clears the table.
         pub fn completeAll(self: *Self, io: Io, value: Value) void {
-            self.lock.lockUncancelable(io);
-            defer self.lock.unlock(io);
-            var it = self.map.valueIterator();
+            const guard = self.table.lock(io);
+            defer guard.unlock(io);
+            var it = guard.value.valueIterator();
             while (it.next()) |waiter| {
                 waiter.*.value = value;
                 waiter.*.done.set(io);
             }
-            self.map.clearRetainingCapacity();
+            guard.value.clearRetainingCapacity();
             if (builtin.is_test) std.Thread.yield() catch {}; // ziglint-ignore: Z026
         }
 

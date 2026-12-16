@@ -1,6 +1,7 @@
 //! Tree-sitter syntax highlighting with dynamic grammar loading.
 
 const std = @import("std");
+const Locked = @import("../../base/Locked.zig").Locked;
 const builtin = @import("builtin");
 const ts = @import("treesitter_c");
 const helpers = @import("../../testing.zig");
@@ -300,13 +301,16 @@ pub const Languages = struct {
     cursor: ?*ts.TSQueryCursor = null,
     entries: std.StringHashMapUnmanaged(Entry) = .empty,
     pending_notice: ?[]u8 = null,
-    on_ready: ?OnReady = null,
     group: Io.Group = .init,
-    ready_lock: Io.Mutex = .init,
-    completed: std.ArrayList(Completed) = .empty,
+    ready: Locked(ReadyState) = .init(.{}),
     in_flight: usize = 0,
     generation: u32 = 0,
-    shutting_down: bool = false,
+
+    const ReadyState = struct {
+        on_ready: ?OnReady = null,
+        completed: std.ArrayList(Completed) = .empty,
+        shutting_down: bool = false,
+    };
 
     /// Creates a highlighter searching `dirs` in order for `<dir>/<lang>/parser.{dylib,so}`
     /// and `<dir>/<lang>/highlights.scm`. Parser and grammars load lazily on first use.
@@ -327,19 +331,19 @@ pub const Languages = struct {
     /// Enables background loading and query compilation for uncached grammars.
     /// `self` must remain at a stable address until `stopAsync` or `deinit`.
     pub fn enableAsync(self: *Languages, on_ready: OnReady) void {
-        self.ready_lock.lockUncancelable(self.io);
-        defer self.ready_lock.unlock(self.io);
-        self.shutting_down = false;
-        self.on_ready = on_ready;
+        const guard = self.ready.lock(self.io);
+        defer guard.unlock(self.io);
+        guard.value.shutting_down = false;
+        guard.value.on_ready = on_ready;
     }
 
     /// Stops delivering readiness callbacks and waits for in-flight grammar loads to finish.
     pub fn stopAsync(self: *Languages) void {
         {
-            self.ready_lock.lockUncancelable(self.io);
-            defer self.ready_lock.unlock(self.io);
-            self.shutting_down = true;
-            self.on_ready = null;
+            const guard = self.ready.lock(self.io);
+            defer guard.unlock(self.io);
+            guard.value.shutting_down = true;
+            guard.value.on_ready = null;
         }
         self.group.cancel(self.io);
     }
@@ -355,9 +359,9 @@ pub const Languages = struct {
         var any_loaded = false;
         while (true) {
             const item = blk: {
-                self.ready_lock.lockUncancelable(self.io);
-                defer self.ready_lock.unlock(self.io);
-                break :blk self.completed.pop() orelse return any_loaded;
+                const guard = self.ready.lock(self.io);
+                defer guard.unlock(self.io);
+                break :blk guard.value.completed.pop() orelse return any_loaded;
             };
             defer self.gpa.free(item.canonical);
             if (item.notice) |msg| {
@@ -380,12 +384,12 @@ pub const Languages = struct {
     /// Releases cached parser, query cursor, dynamic libraries, and all compiled queries.
     pub fn deinit(self: *Languages) void {
         self.stopAsync();
-        for (self.completed.items) |*item| {
+        for (self.ready.inner.completed.items) |*item| {
             if (item.entry == .loaded) item.entry.loaded.deinit(self.gpa);
             if (item.notice) |msg| self.gpa.free(msg);
             self.gpa.free(item.canonical);
         }
-        self.completed.deinit(self.gpa);
+        self.ready.inner.completed.deinit(self.gpa);
         var iter = self.entries.iterator();
         while (iter.next()) |kv| {
             switch (kv.value_ptr.*) {
@@ -471,13 +475,15 @@ pub const Languages = struct {
 
     fn getOrLoad(self: *Languages, canonical: []const u8) Allocator.Error!*Entry {
         if (self.entries.getPtr(canonical)) |existing| return existing;
-        if (self.on_ready != null) {
+        const async_enabled = blk: {
+            const guard = self.ready.lock(self.io);
+            defer guard.unlock(self.io);
+            if (guard.value.on_ready == null) break :blk false;
             if (self.entries.count() >= entries_max) return &uncached_missing;
-            {
-                self.ready_lock.lockUncancelable(self.io);
-                defer self.ready_lock.unlock(self.io);
-                try self.completed.ensureUnusedCapacity(self.gpa, self.in_flight + 1);
-            }
+            try guard.value.completed.ensureUnusedCapacity(self.gpa, self.in_flight + 1);
+            break :blk true;
+        };
+        if (async_enabled) {
             const key = try self.gpa.dupe(u8, canonical);
             errdefer self.gpa.free(key);
             const worker_name = try self.gpa.dupe(u8, canonical);
@@ -508,14 +514,14 @@ pub const Languages = struct {
             .notice = null,
         };
         const cb = blk: {
-            self.ready_lock.lockUncancelable(self.io);
-            defer self.ready_lock.unlock(self.io);
-            self.completed.appendAssumeCapacity(.{
+            const guard = self.ready.lock(self.io);
+            defer guard.unlock(self.io);
+            guard.value.completed.appendAssumeCapacity(.{
                 .canonical = canonical,
                 .entry = loaded.entry,
                 .notice = loaded.notice,
             });
-            break :blk if (self.shutting_down) null else self.on_ready;
+            break :blk if (guard.value.shutting_down) null else guard.value.on_ready;
         };
         if (cb) |ready| ready.call(ready.ctx);
     }

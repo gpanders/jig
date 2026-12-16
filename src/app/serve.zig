@@ -1641,7 +1641,7 @@ pub fn runCore(init: std.process.Init, options: CoreSetup) !void {
     var in = std.Io.File.stdin().readerStreaming(io, &in_buffer);
     var out = std.Io.File.stdout().writerStreaming(io, &out_buffer);
     var log = std.Io.File.stderr().writerStreaming(io, &log_buffer);
-    var end: remote.CoreEnd = .{ .gpa = init.gpa, .io = io, .out = &out.interface, .log = &log.interface };
+    var end: remote.CoreEnd = .{ .gpa = init.gpa, .io = io, .out = .init(&out.interface), .log = &log.interface };
     if (options.stdio) {
         options.replacer.end = &end;
         core.on_ending = end.hangup();
@@ -1722,7 +1722,12 @@ test "a restart that cannot start the program lets the core's end read on" {
     defer out.deinit();
     var log: std.Io.Writer.Allocating = .init(testing.allocator);
     defer log.deinit();
-    var end: remote.CoreEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out.writer, .log = &log.writer };
+    var end: remote.CoreEnd = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .out = .init(&out.writer),
+        .log = &log.writer,
+    };
     var replacer: Replacer = .{
         .io = testing.io,
         .arena = arena_state.allocator(),

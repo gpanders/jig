@@ -2,25 +2,29 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const Locked = @import("Locked.zig").Locked;
 const workaround = @import("workaround.zig");
 
 const Latch = @This();
 
 event: std.Io.Event = .unset,
-lock: std.Io.Mutex = .init,
-listeners: std.DoublyLinkedList = .{},
-owner_addr: if (builtin.mode == .debug) ?usize else void = if (builtin.mode == .debug) null else {},
+state: Locked(State) = .init(.{}),
 
-fn checkAddress(self: *Latch) void {
-    if (comptime builtin.mode == .debug) {
-        const addr = @intFromPtr(self);
-        if (self.owner_addr) |expected| {
-            std.debug.assert(expected == addr);
-        } else {
-            self.owner_addr = addr;
+const State = struct {
+    listeners: std.DoublyLinkedList = .{},
+    owner_addr: if (builtin.mode == .debug) ?usize else void = if (builtin.mode == .debug) null else {},
+
+    fn checkAddress(self: *State, owner: *const Latch) void {
+        if (comptime builtin.mode == .debug) {
+            const addr = @intFromPtr(owner);
+            if (self.owner_addr) |expected| {
+                std.debug.assert(expected == addr);
+            } else {
+                self.owner_addr = addr;
+            }
         }
     }
-}
+};
 
 /// Sets `event` when the signal is set.
 ///
@@ -43,12 +47,11 @@ pub const Listener = struct {
 pub fn listen(self: *const Latch, io: std.Io, listener: *Listener) void {
     std.debug.assert(listener.node.prev == null);
     std.debug.assert(listener.node.next == null);
-    // Listening does not change the state, so read-only holders can listen.
     const latch: *Latch = @constCast(self);
-    latch.lock.lockUncancelable(io);
-    defer latch.lock.unlock(io);
-    latch.checkAddress();
-    latch.listeners.append(&listener.node);
+    const guard = latch.state.lock(io);
+    defer guard.unlock(io);
+    guard.value.checkAddress(latch);
+    guard.value.listeners.append(&listener.node);
     if (latch.event.isSet()) {
         if (listener.event) |ev| ev.set(io);
         if (listener.latch) |child| child.set(io);
@@ -57,20 +60,20 @@ pub fn listen(self: *const Latch, io: std.Io, listener: *Listener) void {
 
 pub fn unlisten(self: *const Latch, io: std.Io, listener: *Listener) void {
     const latch: *Latch = @constCast(self);
-    latch.lock.lockUncancelable(io);
-    defer latch.lock.unlock(io);
-    latch.checkAddress();
-    latch.listeners.remove(&listener.node);
+    const guard = latch.state.lock(io);
+    defer guard.unlock(io);
+    guard.value.checkAddress(latch);
+    guard.value.listeners.remove(&listener.node);
     listener.* = undefined;
 }
 
 pub fn set(self: *Latch, io: std.Io) void {
-    self.lock.lockUncancelable(io);
-    defer self.lock.unlock(io);
-    self.checkAddress();
+    const guard = self.state.lock(io);
+    defer guard.unlock(io);
+    guard.value.checkAddress(self);
     self.event.set(io);
     if (builtin.is_test) std.Thread.yield() catch {}; // ziglint-ignore: Z026
-    var next = self.listeners.first;
+    var next = guard.value.listeners.first;
     while (next) |node| : (next = node.next) {
         const listener: *Listener = @fieldParentPtr("node", node);
         if (listener.event) |ev| ev.set(io);
@@ -84,16 +87,16 @@ pub fn isSet(self: *const Latch) bool {
 
 /// Clears the signal. Call only when nothing waits or listens on it.
 pub fn reset(self: *Latch) void {
-    self.checkAddress();
-    std.debug.assert(self.listeners.first == null);
+    self.state.inner.checkAddress(self);
+    std.debug.assert(self.state.inner.listeners.first == null);
     self.event.reset();
 }
 
 /// Clears the signal under lock while listeners may still be registered.
 pub fn clear(self: *Latch, io: std.Io) void {
-    self.lock.lockUncancelable(io);
-    defer self.lock.unlock(io);
-    self.checkAddress();
+    const guard = self.state.lock(io);
+    defer guard.unlock(io);
+    guard.value.checkAddress(self);
     self.event.reset();
 }
 
@@ -114,11 +117,9 @@ pub fn wait(self: *Latch, io: std.Io, timeout: std.Io.Timeout) bool {
         break true;
     };
     if (set_now) {
-        // Wait for `set` to finish notifying listeners and release `lock` before
-        // returning so callers can safely destroy a stack-allocated latch.
-        self.lock.lockUncancelable(io);
-        self.checkAddress();
-        self.lock.unlock(io);
+        const guard = self.state.lock(io);
+        defer guard.unlock(io);
+        guard.value.checkAddress(self);
     }
     return set_now;
 }
