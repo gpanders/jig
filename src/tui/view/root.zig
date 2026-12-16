@@ -17,6 +17,7 @@ const transcripts = @import("../transcript.zig");
 const view_text = @import("text.zig");
 const view_tool = @import("tool.zig");
 const selections = @import("selection.zig");
+const clipboard = @import("../clipboard.zig");
 const gutters = @import("gutter.zig");
 const themes = @import("theme.zig");
 const tui_icons = @import("../icons.zig");
@@ -84,7 +85,6 @@ const Prompt = struct {
 };
 
 const testing = std.testing;
-const source_map = @import("../text/source.zig");
 
 const scrollbar_thumb = "\u{2590}";
 const scrollbar_hover = "\u{2588}";
@@ -289,9 +289,6 @@ pub const View = struct {
     /// The text the mouse selected, which shows until the next click. It
     /// stays with its text while the view scrolls.
     selection: ?struct { anchor: Spot, head: Spot } = null,
-    /// The last copy to the clipboard, until `takeCopied` returns it or the
-    /// next frame resets the arena.
-    copied: ?selections.Copied = null,
     /// Per-view focused transcript row (for keyboard navigation in transcript mode).
     focus: ?transcript_view.Focus = null,
     /// The press that went down cleared a selection.
@@ -530,10 +527,7 @@ pub const View = struct {
                     selection.head,
                     .source,
                 );
-                if (copied.text.len > 0) {
-                    self.copied = copied;
-                    try ctx.addCmd(.{ .copy_to_clipboard = copied.text });
-                }
+                if (copied.text.len > 0) try ctx.copyItems(try clipboard.items(arena, copied));
                 ctx.consumeEvent();
             },
             else => {},
@@ -647,15 +641,6 @@ pub const View = struct {
             .anchor = .{ .row = placed[anchor.item - low].row + anchor.row, .col = anchor.col },
             .head = .{ .row = placed[head.item - low].row + head.row, .col = head.col },
         }, how);
-    }
-
-    /// The copy whose text is `text`, once, or null if `text` is not the
-    /// view's last copy.
-    pub fn takeCopied(self: *View, text: []const u8) ?selections.Copied {
-        const copied = self.copied orelse return null;
-        if (copied.text.ptr != text.ptr or copied.text.len != text.len) return null;
-        self.copied = null;
-        return copied;
     }
 
     fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -1215,7 +1200,6 @@ pub const View = struct {
         width_method: vaxis.gwidth.Method,
     ) !void {
         self.last = null;
-        self.copied = null;
         self.builder.transcript = transcript;
         self.prompt.editor = editor;
         _ = self.arena.reset(.{ .retain_with_limit = frame_retain_bytes });
@@ -1696,6 +1680,23 @@ fn rowContext(ctx: vxfw.DrawContext, width: u16, height: u16) vxfw.DrawContext {
     );
 }
 
+/// The text of the copy command at `index`: its Markdown, or its plain text.
+fn copiedText(ctx: *const vxfw.EventContext, index: usize) []const u8 {
+    return switch (ctx.cmds.items[index].copy_to_clipboard) {
+        .text => |text| text,
+        .mime => |copy| copy.items[copy.items.len - 1].data,
+    };
+}
+
+/// Frees the commands in `ctx`, including the items of its copies.
+fn clearCommands(ctx: *vxfw.EventContext) void {
+    for (ctx.cmds.items) |cmd| switch (cmd) {
+        .copy_to_clipboard => |copy| vxfw.freeClipboardCopy(ctx.alloc, copy),
+        else => {},
+    };
+    ctx.cmds.clearRetainingCapacity();
+}
+
 const Fixture = @import("testing.zig").Fixture;
 const Screen = @import("Screen.zig");
 const content = @import("../../protocol/content.zig");
@@ -1906,6 +1907,7 @@ test "a click on a group's row opens the group, and a click on a call opens only
         .cmds = .empty,
     };
     defer ctx.cmds.deinit(testing.allocator);
+    defer clearCommands(&ctx);
     try draw_state.redraw();
     try draw_state.view.hitTest(testing.allocator, .{ .row = 0, .col = 4 }, &hits);
     const group_hit = hits.items[hits.items.len - 1];
@@ -2563,6 +2565,7 @@ test "a drag over the transcript selects its text in reverse and copies it on re
 
     var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .phase = .capturing, .cmds = .empty };
     defer ctx.cmds.deinit(testing.allocator);
+    defer clearCommands(&ctx);
     const root = draw_state.view.widget();
     try root.captureEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 2, .button = .left, .mods = .{}, .type = .press } });
     try root.captureEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 6, .button = .left, .mods = .{}, .type = .drag } });
@@ -2573,15 +2576,12 @@ test "a drag over the transcript selects its text in reverse and copies it on re
 
     try root.captureEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 6, .button = .left, .mods = .{}, .type = .release } });
     try testing.expectEqual(@as(usize, 1), ctx.cmds.items.len);
-    const copied = ctx.cmds.items[0].copy_to_clipboard;
-    try testing.expectEqualStrings("hello", copied);
-    try testing.expectEqualSlices(
-        source_map.Span,
-        &.{.{ .start = 0, .end = 5 }},
-        draw_state.view.takeCopied(copied).?.markdown,
-    );
-    try testing.expectEqual(@as(?selections.Copied, null), draw_state.view.takeCopied(copied));
-    ctx.cmds.clearRetainingCapacity();
+    const copied = ctx.cmds.items[0].copy_to_clipboard.mime.items;
+    try testing.expectEqual(2, copied.len);
+    try testing.expectEqualStrings("text/html", copied[0].mime);
+    try testing.expectEqualStrings("text/markdown", copied[1].mime);
+    try testing.expectEqualStrings("hello", copied[1].data);
+    clearCommands(&ctx);
 
     // A click without a drag clears the selection and copies nothing.
     try root.captureEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 3, .button = .left, .mods = .{}, .type = .press } });
@@ -2625,11 +2625,12 @@ test "the text regions of a drawn transcript come in the order of their rows" {
     try testing.expect(frame.regions.len > 8);
     var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .phase = .capturing, .cmds = .empty };
     defer ctx.cmds.deinit(testing.allocator);
+    defer clearCommands(&ctx);
     const root = draw_state.view.widget();
     try root.captureEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 2, .button = .left, .mods = .{}, .type = .press } });
     try root.captureEvent(&ctx, .{ .mouse = .{ .row = 30, .col = 9, .button = .left, .mods = .{}, .type = .drag } });
     try root.captureEvent(&ctx, .{ .mouse = .{ .row = 30, .col = 9, .button = .left, .mods = .{}, .type = .release } });
-    try testing.expect(std.mem.find(u8, ctx.cmds.items[0].copy_to_clipboard, "after") != null);
+    try testing.expect(std.mem.find(u8, copiedText(&ctx, 0), "after") != null);
 }
 
 test "a selection in a scrolled tool call stays with its text while the call scrolls" {
@@ -2644,6 +2645,7 @@ test "a selection in a scrolled tool call stays with its text while the call scr
 
     var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .phase = .capturing, .cmds = .empty };
     defer ctx.cmds.deinit(testing.allocator);
+    defer clearCommands(&ctx);
     const root = draw_state.view.widget();
     // The row of the call, the top of the box, then "1", "2" and "3".
     try root.captureEvent(&ctx, .{ .mouse = .{ .row = 2, .col = 6, .button = .left, .mods = .{}, .type = .press } });
@@ -2658,19 +2660,19 @@ test "a selection in a scrolled tool call stays with its text while the call scr
     try testing.expect(!draw_state.fixture.style(6, 3).reverse);
 
     try root.captureEvent(&ctx, .{ .mouse = .{ .row = 3, .col = 6, .button = .left, .mods = .{}, .type = .release } });
-    try testing.expectEqualStrings("1\n2", ctx.cmds.items[0].copy_to_clipboard);
+    try testing.expectEqualStrings("1\n2", copiedText(&ctx, 0));
 
     // Dragging past the bottom of a scrolled last item maps through its box rather than raw height.
     draw_state.view.selection = null;
     draw_state.view.last_press = null;
     draw_state.transcript.items.items[0].tool.scroll = 3;
     try draw_state.redraw();
-    ctx.cmds.clearRetainingCapacity();
+    clearCommands(&ctx);
     try root.captureEvent(&ctx, .{ .mouse = .{ .row = 2, .col = 6, .button = .left, .mods = .{}, .type = .press } });
     try root.captureEvent(&ctx, .{ .mouse = .{ .row = 7, .col = 6, .button = .left, .mods = .{}, .type = .drag } });
     try draw_state.redraw();
     try root.captureEvent(&ctx, .{ .mouse = .{ .row = 7, .col = 6, .button = .left, .mods = .{}, .type = .release } });
-    try testing.expectEqualStrings("4\n5\n6", ctx.cmds.items[0].copy_to_clipboard);
+    try testing.expectEqualStrings("4\n5\n6", copiedText(&ctx, 0));
 }
 
 test "a selection from the call of a box into its result copies both" {
@@ -2687,6 +2689,7 @@ test "a selection from the call of a box into its result copies both" {
 
     var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .phase = .capturing, .cmds = .empty };
     defer ctx.cmds.deinit(testing.allocator);
+    defer clearCommands(&ctx);
     const root = draw_state.view.widget();
     // The row of the call, the top of the box, "cd src", "seq 6", the line
     // between the parts, then "1" and "2".
@@ -2695,9 +2698,10 @@ test "a selection from the call of a box into its result copies both" {
     try draw_state.redraw();
     try testing.expect(draw_state.fixture.style(6, 2).reverse and draw_state.fixture.style(6, 6).reverse);
     try root.captureEvent(&ctx, .{ .mouse = .{ .row = 6, .col = 6, .button = .left, .mods = .{}, .type = .release } });
-    const copied = ctx.cmds.items[0].copy_to_clipboard;
-    try testing.expectEqualStrings("cd src\nseq 6\n1\n2", copied);
-    try testing.expectEqual(0, draw_state.view.takeCopied(copied).?.markdown.len);
+    const copied = ctx.cmds.items[0].copy_to_clipboard.mime.items;
+    try testing.expectEqual(1, copied.len);
+    try testing.expectEqualStrings("text/plain", copied[0].mime);
+    try testing.expectEqualStrings("cd src\nseq 6\n1\n2", copied[0].data);
 }
 
 test "selection tracks text across scrolling and copies off-screen rows" {
@@ -2715,6 +2719,7 @@ test "selection tracks text across scrolling and copies off-screen rows" {
 
     var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .phase = .capturing, .cmds = .empty };
     defer ctx.cmds.deinit(testing.allocator);
+    defer clearCommands(&ctx);
     const root = draw_state.view.widget();
     try root.captureEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 7, .button = .left, .mods = .{}, .type = .press } });
     try root.captureEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 8, .button = .left, .mods = .{}, .type = .drag } });
@@ -2741,7 +2746,7 @@ test "selection tracks text across scrolling and copies off-screen rows" {
     try testing.expectEqual(@as(usize, 1), ctx.cmds.items.len);
     try testing.expectEqualStrings(
         "0\n\nline 1\n\nline 2\n\nline 3\n\nline 4\n\nline 5\n\nline 6\n\nline 7\n\nline 8\n\nline 9\n\nline 10\n\nlin",
-        ctx.cmds.items[0].copy_to_clipboard,
+        copiedText(&ctx, 0),
     );
 
     // New output does not move the view while a selection exists.
@@ -2762,6 +2767,7 @@ test "double click copies word while triple click copies paragraph" {
 
     var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .phase = .capturing, .cmds = .empty };
     defer ctx.cmds.deinit(testing.allocator);
+    defer clearCommands(&ctx);
     const root = draw_state.view.widget();
     const press: vaxis.Mouse = .{ .row = 0, .col = 9, .button = .left, .mods = .{}, .type = .press };
     var release = press;
@@ -2771,7 +2777,7 @@ test "double click copies word while triple click copies paragraph" {
         try root.captureEvent(&ctx, .{ .mouse = release });
     }
     try testing.expectEqual(@as(usize, 1), ctx.cmds.items.len);
-    try testing.expectEqualStrings("beta", ctx.cmds.items[0].copy_to_clipboard);
+    try testing.expectEqualStrings("beta", copiedText(&ctx, 0));
     try draw_state.redraw();
     try testing.expect(draw_state.fixture.style(8, 0).reverse);
     try testing.expect(!draw_state.fixture.style(12, 0).reverse);
@@ -2779,12 +2785,12 @@ test "double click copies word while triple click copies paragraph" {
     try root.captureEvent(&ctx, .{ .mouse = press });
     try root.captureEvent(&ctx, .{ .mouse = release });
     try testing.expectEqual(@as(usize, 2), ctx.cmds.items.len);
-    try testing.expectEqualStrings("alpha beta gamma", ctx.cmds.items[1].copy_to_clipboard);
+    try testing.expectEqualStrings("alpha beta gamma", copiedText(&ctx, 1));
 
     try root.captureEvent(&ctx, .{ .mouse = press });
     try root.captureEvent(&ctx, .{ .mouse = release });
     try testing.expectEqual(@as(usize, 3), ctx.cmds.items.len);
-    try testing.expectEqualStrings("alpha beta gamma", ctx.cmds.items[2].copy_to_clipboard);
+    try testing.expectEqualStrings("alpha beta gamma", copiedText(&ctx, 2));
 }
 
 test "submitting jumps to the newest output" {

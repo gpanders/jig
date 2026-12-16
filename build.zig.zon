@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .vaxis = .{
-            .url = "https://github.com/rockorager/libvaxis/archive/cd01834d82c3068c252f5c16eae2935672350ba5.tar.gz",
-            .hash = "vaxis-0.6.0-BWNV_MXnEgC-ny2CV4nP5U0_jwPBbHXmZF8aBt4791P4",
+            .url = "https://github.com/rockorager/libvaxis/archive/4c27aba328ccc943eadf72a9e9f10cdf5371313f.tar.gz",
+            .hash = "vaxis-0.6.0-BWNV_A09EwA9Zx8rMJNCcTTvOh7S__CMYoJyvLdi_1kL",
         },
         .lua = .{
             .url = "https://www.lua.org/ftp/lua-5.5.1.tar.gz",

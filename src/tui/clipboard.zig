@@ -1,7 +1,8 @@
 //! Clipboard contents for the TUI: image encoding and dropped file paths for
-//! paste, and the HTML for a copy.
+//! paste, and the items for a copy.
 
 const std = @import("std");
+const vaxis = @import("vaxis");
 const ui_content = @import("../protocol/content.zig");
 const markdown = @import("text/markdown.zig");
 const selections = @import("view/selection.zig");
@@ -89,6 +90,18 @@ pub fn encode(gpa: Allocator, bytes: []const u8) Allocator.Error!?Image {
 const testing = std.testing;
 const test_png = "\x89PNG\r\n\x1a\nrest";
 
+/// The clipboard items for `copied`: HTML and Markdown, also offered as plain
+/// text, when it has Markdown parts, and plain text otherwise.
+pub fn items(arena: Allocator, copied: selections.Copied) Allocator.Error![]const vaxis.clipboard.Item {
+    if (copied.markdown.len == 0) {
+        return arena.dupe(vaxis.clipboard.Item, &.{.{ .mime = "text/plain", .data = copied.text }});
+    }
+    return arena.dupe(vaxis.clipboard.Item, &.{
+        .{ .mime = "text/html", .data = try html(arena, copied) },
+        .{ .mime = "text/markdown", .data = copied.text, .aliases = &.{"text/plain"} },
+    });
+}
+
 /// The HTML for `copied`: its Markdown parts rendered, and each other part
 /// as an escaped code block.
 pub fn html(arena: Allocator, copied: selections.Copied) Allocator.Error![]const u8 {
@@ -174,4 +187,23 @@ test "a copy's HTML renders its Markdown parts and escapes other parts as code" 
         "<p><em>b</em></p>\n<pre><code>out\n</code></pre>\n",
         try html(arena, .{ .text = "*b*\n\nout", .markdown = &.{.{ .start = 0, .end = 3 }} }),
     );
+}
+
+test "a copy with Markdown offers HTML and Markdown, and plain text otherwise" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const rich = try items(arena, .{ .text = "**hi**", .markdown = &.{.{ .start = 0, .end = 6 }} });
+    try std.testing.expectEqual(2, rich.len);
+    try std.testing.expectEqualStrings("text/html", rich[0].mime);
+    try std.testing.expectEqualStrings("<p><strong>hi</strong></p>\n", rich[0].data);
+    try std.testing.expectEqualStrings("text/markdown", rich[1].mime);
+    try std.testing.expectEqualStrings("**hi**", rich[1].data);
+    try std.testing.expectEqualStrings("text/plain", rich[1].aliases[0]);
+
+    const plain = try items(arena, .{ .text = "out" });
+    try std.testing.expectEqual(1, plain.len);
+    try std.testing.expectEqualStrings("text/plain", plain[0].mime);
+    try std.testing.expectEqualStrings("out", plain[0].data);
 }
