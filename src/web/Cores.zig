@@ -7,6 +7,7 @@ const protocol = @import("../protocol/protocol.zig");
 const session_dirs = @import("../session/dirs.zig");
 const session_list = @import("../session/list.zig");
 const runtime = @import("../runtime/runtime.zig");
+const Locked = @import("../base/Locked.zig").Locked;
 const tripwire = @import("../base/tripwire.zig");
 const wire = @import("../protocol/wire.zig");
 
@@ -46,16 +47,34 @@ pub const SpawnedCore = struct {
     stdin: ?Io.File,
     stdout: Io.File,
     stdin_lock: Io.Mutex = .init,
-    state_lock: Io.Mutex = .init,
-    next_id: u32 = 1,
-    waiting_id: u64 = 0,
-    waiting_session: ?[]u8 = null,
-    waiting_done: Io.Event = .unset,
-    ended: Io.Event = .unset,
+    state: Locked(State) = .init(.{}),
     keep_fds: std.atomic.Value(bool) = .init(false),
     changed: *Io.Event,
-    id: ?[]u8 = null,
     reader_task: ?Io.Future(void) = null,
+
+    const State = struct {
+        next_id: u32 = 1,
+        query: Query = .idle,
+        ended: bool = false,
+        id: ?[]u8 = null,
+
+        const Query = union(enum) {
+            idle,
+            pending: u32,
+            resolved: struct { id: u32, session: []u8 },
+
+            fn clear(self: *Query, gpa: Allocator) void {
+                if (self.* == .resolved) gpa.free(self.resolved.session);
+                self.* = .idle;
+            }
+        };
+
+        fn deinit(self: *State, gpa: Allocator) void {
+            if (self.id) |sid| gpa.free(sid);
+            self.query.clear(gpa);
+            self.* = undefined;
+        }
+    };
 
     const start_tw = tripwire.Module(enum {
         spawn_child,
@@ -158,7 +177,7 @@ pub const SpawnedCore = struct {
             .stdin = stdin_file,
             .stdout = stdout_file,
             .changed = changed,
-            .id = owned_id,
+            .state = .init(.{ .id = owned_id }),
         };
         self.reader_task = try io.concurrent(readLoop, .{self});
         return self;
@@ -168,10 +187,12 @@ pub const SpawnedCore = struct {
         defer {
             if (!self.keep_fds.load(.acquire)) {
                 self.stdout.close(self.io);
-                self.ended.set(self.io);
-                self.state_lock.lockUncancelable(self.io);
-                self.waiting_done.set(self.io);
-                self.state_lock.unlock(self.io);
+                {
+                    const guard = self.state.lock(self.io);
+                    defer guard.unlock(self.io);
+                    guard.value.ended = true;
+                    guard.broadcast(self.io);
+                }
                 self.changed.set(self.io);
             }
         }
@@ -204,12 +225,12 @@ pub const SpawnedCore = struct {
             },
             .err => return,
         };
-        self.state_lock.lockUncancelable(self.io);
-        defer self.state_lock.unlock(self.io);
-        if (self.waiting_id == resp.id and info.id.len > 0) {
-            if (self.waiting_session) |old| self.gpa.free(old);
-            self.waiting_session = self.gpa.dupe(u8, info.id) catch null;
-            self.waiting_done.set(self.io);
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        if (guard.value.query == .pending and guard.value.query.pending == resp.id and info.id.len > 0) {
+            const copy = self.gpa.dupe(u8, info.id) catch return;
+            guard.value.query = .{ .resolved = .{ .id = resp.id, .session = copy } };
+            guard.broadcast(self.io);
         }
     }
 
@@ -218,29 +239,53 @@ pub const SpawnedCore = struct {
     }
 
     fn queryStatusId(self: *SpawnedCore, arena: Allocator, timeout_ms: u64) ?[]const u8 {
-        self.state_lock.lockUncancelable(self.io);
-        const req_id = self.next_id;
-        self.next_id += 1;
-        self.waiting_id = req_id;
-        if (self.waiting_session) |old| {
-            self.gpa.free(old);
-            self.waiting_session = null;
+        const req_id = blk: {
+            const guard = self.state.lock(self.io);
+            defer guard.unlock(self.io);
+            if (guard.value.ended) return null;
+            const id = guard.value.next_id;
+            guard.value.next_id += 1;
+            guard.value.query.clear(self.gpa);
+            guard.value.query = .{ .pending = id };
+            break :blk id;
+        };
+
+        if (!self.writeStatusRequest(req_id)) {
+            const guard = self.state.lock(self.io);
+            defer guard.unlock(self.io);
+            if (guard.value.query == .pending and guard.value.query.pending == req_id) {
+                guard.value.query = .idle;
+                guard.broadcast(self.io);
+            }
+            return null;
         }
-        self.waiting_done.reset();
-        self.state_lock.unlock(self.io);
 
-        if (!self.writeStatusRequest(req_id)) return null;
-
-        self.waiting_done.waitTimeout(self.io, .{ .duration = .{
-            .raw = .fromMilliseconds(@intCast(timeout_ms)),
-            .clock = .awake,
-        } }) catch {}; // ziglint-ignore: Z026
-
-        self.state_lock.lockUncancelable(self.io);
-        defer self.state_lock.unlock(self.io);
-        self.waiting_id = 0;
-        const found = self.waiting_session orelse return null;
-        return arena.dupe(u8, found) catch null;
+        const deadline_ms = Io.Clock.awake.now(self.io).toMilliseconds() + @as(i64, @intCast(timeout_ms));
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        while (!guard.value.ended and guard.value.query == .pending and guard.value.query.pending == req_id) {
+            const now_ms = Io.Clock.awake.now(self.io).toMilliseconds();
+            if (now_ms >= deadline_ms) break;
+            const remaining_ms: u64 = @intCast(deadline_ms - now_ms);
+            guard.waitTimeout(self.io, .{ .duration = .{
+                .raw = .fromMilliseconds(@intCast(remaining_ms)),
+                .clock = .awake,
+            } }) catch |err| switch (err) {
+                error.Timeout, error.Canceled => break,
+            };
+        }
+        return switch (guard.value.query) {
+            .resolved => |resolved| blk: {
+                if (resolved.id != req_id) break :blk null;
+                defer guard.value.query.clear(self.gpa);
+                break :blk arena.dupe(u8, resolved.session) catch null;
+            },
+            .pending => |id| blk: {
+                if (id == req_id) guard.value.query = .idle;
+                break :blk null;
+            },
+            .idle => null,
+        };
     }
 
     fn writeStatusRequest(self: *SpawnedCore, req_id: u32) bool {
@@ -257,36 +302,41 @@ pub const SpawnedCore = struct {
     /// Waits until the spawned core reports a session id and accepts connections on its socket.
     pub fn socketPath(self: *SpawnedCore, arena: Allocator, runtime_parent: []const u8, timeout_ms: u64) ![]const u8 {
         const deadline_ms = Io.Clock.awake.now(self.io).toMilliseconds() + @as(i64, @intCast(timeout_ms));
-        while (!self.ended.isSet() and Io.Clock.awake.now(self.io).toMilliseconds() < deadline_ms) {
+        while (self.isRunning() and Io.Clock.awake.now(self.io).toMilliseconds() < deadline_ms) {
             if (self.queryStatusId(arena, 1000)) |sid| {
                 const path = try Io.Dir.path.join(arena, &.{ runtime_parent, sid, "sock" });
                 if (socketAccepts(self.io, path)) {
-                    self.state_lock.lockUncancelable(self.io);
-                    defer self.state_lock.unlock(self.io);
+                    const guard = self.state.lock(self.io);
+                    defer guard.unlock(self.io);
                     try socket_path_tw.check(.dupe_id);
                     const copy = try self.gpa.dupe(u8, sid);
-                    if (self.id) |old| self.gpa.free(old);
-                    self.id = copy;
+                    if (guard.value.id) |old| self.gpa.free(old);
+                    guard.value.id = copy;
                     return path;
                 }
             }
-            self.ended.waitTimeout(self.io, .{ .duration = .{
+            const guard = self.state.lock(self.io);
+            defer guard.unlock(self.io);
+            if (guard.value.ended) break;
+            guard.waitTimeout(self.io, .{ .duration = .{
                 .raw = .fromMilliseconds(50),
                 .clock = .awake,
-            } }) catch {}; // ziglint-ignore: Z026
+            } }) catch |err| switch (err) {
+                error.Timeout, error.Canceled => {},
+            };
         }
         return error.Unavailable;
     }
 
     pub fn currentId(self: *SpawnedCore, arena: Allocator) ?[]const u8 {
-        self.state_lock.lockUncancelable(self.io);
-        defer self.state_lock.unlock(self.io);
-        const sid = self.id orelse return null;
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        const sid = guard.value.id orelse return null;
         return arena.dupe(u8, sid) catch null;
     }
 
-    pub fn isRunning(self: *const SpawnedCore) bool {
-        return !self.ended.isSet();
+    pub fn isRunning(self: *SpawnedCore) bool {
+        return !self.state.load(self.io).ended;
     }
 
     pub fn closeAndDestroy(self: *SpawnedCore) u8 {
@@ -297,20 +347,31 @@ pub const SpawnedCore = struct {
         }
         self.stdin_lock.unlock(self.io);
 
-        self.ended.waitTimeout(self.io, .{ .duration = .{
-            .raw = .fromSeconds(5),
-            .clock = .awake,
-        } }) catch {
-            self.process.kill(self.io);
+        const timed_out = wait: {
+            const deadline_ms = Io.Clock.awake.now(self.io).toMilliseconds() + 5_000;
+            const guard = self.state.lock(self.io);
+            defer guard.unlock(self.io);
+            while (!guard.value.ended) {
+                const now_ms = Io.Clock.awake.now(self.io).toMilliseconds();
+                if (now_ms >= deadline_ms) break :wait true;
+                const remaining_ms: u64 = @intCast(deadline_ms - now_ms);
+                guard.waitTimeout(self.io, .{ .duration = .{
+                    .raw = .fromMilliseconds(@intCast(remaining_ms)),
+                    .clock = .awake,
+                } }) catch |err| switch (err) {
+                    error.Timeout, error.Canceled => break :wait true,
+                };
+            }
+            break :wait false;
         };
+        if (timed_out) self.process.kill(self.io);
         if (self.reader_task) |*task| task.await(self.io);
         const code: u8 = if (self.process.id != null)
             termCode(self.process.wait(self.io) catch std.process.Child.Term{ .exited = 1 })
         else
             0;
 
-        if (self.id) |sid| self.gpa.free(sid);
-        if (self.waiting_session) |sid| self.gpa.free(sid);
+        self.state.inner.deinit(self.gpa);
         const gpa = self.gpa;
         self.* = undefined;
         gpa.destroy(self);
@@ -407,7 +468,7 @@ pub fn prepareReload(self: *Cores, arena: Allocator) !ReloadHandover {
         }
         core.keep_fds.store(true, .release);
         if (core.reader_task) |*task| task.cancel(self.io);
-        if (core.ended.isSet()) {
+        if (!core.isRunning()) {
             core.keep_fds.store(false, .release);
             _ = core.closeAndDestroy();
             continue;
@@ -415,7 +476,7 @@ pub fn prepareReload(self: *Cores, arena: Allocator) !ReloadHandover {
         const stdin_file = core.stdin.?;
         const stdout_file = core.stdout;
         const pid: u32 = if (core.process.id) |id| std.math.cast(u32, id) orelse 0 else 0;
-        const sid = if (core.id) |s| try arena.dupe(u8, s) else "";
+        const sid = if (core.state.inner.id) |s| try arena.dupe(u8, s) else "";
         try kept.append(arena, .{
             .pid = pid,
             .stdin = stdin_file.handle,
@@ -424,8 +485,7 @@ pub fn prepareReload(self: *Cores, arena: Allocator) !ReloadHandover {
         });
         try files.append(arena, stdin_file);
         try files.append(arena, stdout_file);
-        if (core.id) |s| gpa.free(s);
-        if (core.waiting_session) |s| gpa.free(s);
+        core.state.inner.deinit(gpa);
         core.* = undefined;
         gpa.destroy(core);
     }
@@ -488,10 +548,12 @@ pub fn findSpawned(self: *Cores, sid: []const u8) ?*SpawnedCore {
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
     for (self.started.items) |core| {
-        if (!core.isRunning()) continue;
-        core.state_lock.lockUncancelable(self.io);
-        const matches = if (core.id) |id| std.mem.eql(u8, id, sid) else false;
-        core.state_lock.unlock(self.io);
+        const matches = blk: {
+            const guard = core.state.lock(self.io);
+            defer guard.unlock(self.io);
+            if (guard.value.ended) break :blk false;
+            break :blk if (guard.value.id) |id| std.mem.eql(u8, id, sid) else false;
+        };
         if (matches) return core;
     }
     return null;
@@ -590,9 +652,11 @@ pub fn unloadSession(
     self.lock.lockUncancelable(self.io);
     var found: ?*SpawnedCore = null;
     for (self.started.items, 0..) |core, idx| {
-        core.state_lock.lockUncancelable(self.io);
-        const matches = if (core.id) |id| std.mem.eql(u8, id, sid) else false;
-        core.state_lock.unlock(self.io);
+        const matches = blk: {
+            const guard = core.state.lock(self.io);
+            defer guard.unlock(self.io);
+            break :blk if (guard.value.id) |id| std.mem.eql(u8, id, sid) else false;
+        };
         if (matches) {
             found = self.started.swapRemove(idx);
             if (self.first) |first| switch (first) {

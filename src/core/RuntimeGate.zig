@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const Latch = @import("../base/Latch.zig");
+const Locked = @import("../base/Locked.zig").Locked;
 const RefCounted = @import("../base/RefCounted.zig").RefCounted;
 const tools = @import("../tools/tools.zig");
 const dialogs = @import("../protocol/dialog.zig");
@@ -21,18 +22,20 @@ const Io = std.Io;
 
 const RuntimeGate = @This();
 
+const State = struct {
+    core: ?*Core,
+    active: u32 = 0,
+};
+
 rc: RefCounted = .init(1),
-mutex: Io.Mutex = .init,
-active: u32 = 0,
-idle: Io.Event = .is_set,
-core: ?*Core,
+state: Locked(State),
 gpa: Allocator,
 io: Io,
 
 pub fn init(gpa: Allocator, io: Io, core: *Core) Allocator.Error!*RuntimeGate {
     const self = try gpa.create(RuntimeGate);
     self.* = .{
-        .core = core,
+        .state = .init(.{ .core = core }),
         .gpa = gpa,
         .io = io,
     };
@@ -50,47 +53,42 @@ pub fn runtime(self: *RuntimeGate, agent_id: []const u8) tools.Runtime {
 
 /// Acquires an active call guard on `Core`. Returns null once closed.
 pub fn enter(self: *RuntimeGate) ?*Core {
-    self.mutex.lockUncancelable(self.io);
-    defer self.mutex.unlock(self.io);
-    const core = self.core orelse return null;
-    self.active += 1;
-    self.idle.reset();
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    const core = guard.value.core orelse return null;
+    guard.value.active += 1;
     return core;
 }
 
 /// Releases one active call guard acquired by `enter`.
 pub fn leave(self: *RuntimeGate) void {
-    self.mutex.lockUncancelable(self.io);
-    std.debug.assert(self.active > 0);
-    self.active -= 1;
-    if (self.active == 0) self.idle.set(self.io);
-    self.mutex.unlock(self.io);
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    std.debug.assert(guard.value.active > 0);
+    guard.value.active -= 1;
+    if (guard.value.active == 0) guard.broadcast(self.io);
 }
 
 /// Stops accepting new calls through this gate and marks it stale.
 pub fn beginClose(self: *RuntimeGate) void {
-    self.mutex.lockUncancelable(self.io);
-    self.core = null;
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    guard.value.core = null;
     self.rc.markStale();
-    self.mutex.unlock(self.io);
 }
 
 /// Whether the gate accepts no new calls.
 pub fn isClosed(self: *RuntimeGate) bool {
-    self.mutex.lockUncancelable(self.io);
-    defer self.mutex.unlock(self.io);
-    return self.core == null;
+    return self.state.load(self.io).core == null;
 }
 
 /// Waits until every in-flight call guarded by `enter` has called `leave`.
 pub fn waitIdle(self: *RuntimeGate) void {
-    self.mutex.lockUncancelable(self.io);
-    while (self.active > 0) {
-        self.mutex.unlock(self.io);
-        self.idle.waitUncancelable(self.io);
-        self.mutex.lockUncancelable(self.io);
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    while (guard.value.active > 0) {
+        guard.waitUncancelable(self.io);
     }
-    self.mutex.unlock(self.io);
 }
 
 /// Closes the gate and waits until all in-flight calls drain.
@@ -106,8 +104,8 @@ pub fn retain(self: *RuntimeGate) void {
 pub fn release(self: *RuntimeGate) void {
     if (self.rc.release()) {
         self.rc.assertUnreferenced();
-        std.debug.assert(self.active == 0);
-        std.debug.assert(self.core == null);
+        std.debug.assert(self.state.inner.active == 0);
+        std.debug.assert(self.state.inner.core == null);
         const gpa = self.gpa;
         self.* = undefined;
         gpa.destroy(self);

@@ -5,6 +5,7 @@ const std = @import("std");
 
 const Cores = @import("Cores.zig");
 const runtime = @import("../runtime/runtime.zig");
+const Locked = @import("../base/Locked.zig").Locked;
 const tripwire = @import("../base/tripwire.zig");
 
 const Allocator = std.mem.Allocator;
@@ -38,17 +39,34 @@ pub const Client = struct {
     session_id: []u8,
     was_spawned: bool,
     write_lock: Io.Mutex = .init,
-    queue_lock: Io.Mutex = .init,
-    queue_ready: Io.Event = .unset,
-    queue_room: Io.Event = .unset,
-    queue: std.ArrayList(Event) = .empty,
-    queue_head: usize = 0,
-    queue_closed: bool = false,
+    queue: Locked(QueueState) = .init(.{}),
     closed: std.atomic.Value(bool) = .init(false),
     disconnect_started: std.atomic.Value(bool) = .init(false),
     refs: std.atomic.Value(u32) = .init(1),
     reader_task: ?Io.Future(void) = null,
     queue_limit: usize = max_queued_events,
+
+    const QueueState = struct {
+        items: std.ArrayList(Event) = .empty,
+        head: usize = 0,
+        closed: bool = false,
+
+        fn len(self: *const QueueState) usize {
+            return self.items.items.len - self.head;
+        }
+
+        fn pop(self: *QueueState) ?Event {
+            std.debug.assert(self.head <= self.items.items.len);
+            if (self.head >= self.items.items.len) return null;
+            const ev = self.items.items[self.head];
+            self.head += 1;
+            if (self.head == self.items.items.len) {
+                self.items.clearRetainingCapacity();
+                self.head = 0;
+            }
+            return ev;
+        }
+    };
 
     pub fn tokenSlice(self: *const Client) []const u8 {
         return &self.token;
@@ -62,8 +80,8 @@ pub const Client = struct {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
         const gpa = self.gpa;
         self.stream.close(self.io);
-        for (self.queue.items[self.queue_head..]) |ev| ev.deinit(gpa);
-        self.queue.deinit(gpa);
+        for (self.queue.inner.items.items[self.queue.inner.head..]) |ev| ev.deinit(gpa);
+        self.queue.inner.items.deinit(gpa);
         if (self.sock_path.len > 0) gpa.free(self.sock_path);
         if (self.session_id.len > 0) gpa.free(self.session_id);
         self.* = undefined;
@@ -71,46 +89,37 @@ pub const Client = struct {
     }
 
     pub fn push(self: *Client, ev: Event) void {
-        self.queue_lock.lockUncancelable(self.io);
-        defer self.queue_lock.unlock(self.io);
-        const full = self.queue.items.len - self.queue_head >= self.queue_limit;
-        if (self.queue_closed or (full and ev == .message)) {
+        const guard = self.queue.lock(self.io);
+        defer guard.unlock(self.io);
+        const full = guard.value.len() >= self.queue_limit;
+        if (guard.value.closed or (full and ev == .message)) {
             ev.deinit(self.gpa);
             return;
         }
-        self.queue.append(self.gpa, ev) catch {
+        guard.value.items.append(self.gpa, ev) catch {
             ev.deinit(self.gpa);
             return;
         };
-        self.queue_ready.set(self.io);
+        guard.broadcast(self.io);
     }
 
     pub fn closeQueue(self: *Client) void {
-        self.queue_lock.lockUncancelable(self.io);
-        defer self.queue_lock.unlock(self.io);
-        self.queue_closed = true;
-        self.queue_ready.set(self.io);
-        self.queue_room.set(self.io);
+        const guard = self.queue.lock(self.io);
+        defer guard.unlock(self.io);
+        guard.value.closed = true;
+        guard.broadcast(self.io);
     }
 
     /// Waits until the queue has room for a message, so that a browser that
     /// reads slowly slows the reads from the core instead of losing messages.
     /// Returns false when the queue closed.
     fn awaitRoom(self: *Client) bool {
-        while (true) {
-            self.queue_lock.lockUncancelable(self.io);
-            if (self.queue_closed) {
-                self.queue_lock.unlock(self.io);
-                return false;
-            }
-            if (self.queue.items.len - self.queue_head < self.queue_limit) {
-                self.queue_lock.unlock(self.io);
-                return true;
-            }
-            self.queue_room.reset();
-            self.queue_lock.unlock(self.io);
-            self.queue_room.wait(self.io) catch return false;
+        const guard = self.queue.lock(self.io);
+        defer guard.unlock(self.io);
+        while (!guard.value.closed and guard.value.len() >= self.queue_limit) {
+            guard.wait(self.io) catch return false;
         }
+        return !guard.value.closed;
     }
 
     pub const PopResult = union(enum) {
@@ -119,46 +128,28 @@ pub const Client = struct {
         closed,
     };
 
-    fn popLocked(self: *Client) ?Event {
-        std.debug.assert(self.queue_head <= self.queue.items.len);
-        if (self.queue_head < self.queue.items.len) {
-            const ev = self.queue.items[self.queue_head];
-            self.queue_head += 1;
-            self.queue_room.set(self.io);
-            if (self.queue_head == self.queue.items.len) {
-                self.queue.clearRetainingCapacity();
-                self.queue_head = 0;
-            }
-            return ev;
-        }
-        return null;
-    }
-
     pub fn tryPop(self: *Client) ?Event {
-        self.queue_lock.lockUncancelable(self.io);
-        defer self.queue_lock.unlock(self.io);
-        return self.popLocked();
+        const guard = self.queue.lock(self.io);
+        defer guard.unlock(self.io);
+        const ev = guard.value.pop() orelse return null;
+        guard.broadcast(self.io);
+        return ev;
     }
 
     pub fn popTimeout(self: *Client, timeout_ms: u64) PopResult {
         const deadline_ms = Io.Clock.awake.now(self.io).toMilliseconds() + @as(i64, @intCast(timeout_ms));
+        const guard = self.queue.lock(self.io);
+        defer guard.unlock(self.io);
         while (true) {
-            self.queue_lock.lockUncancelable(self.io);
-            if (self.popLocked()) |ev| {
-                self.queue_lock.unlock(self.io);
+            if (guard.value.pop()) |ev| {
+                guard.broadcast(self.io);
                 return .{ .event = ev };
             }
-            if (self.queue_closed) {
-                self.queue_lock.unlock(self.io);
-                return .closed;
-            }
-            self.queue_ready.reset();
-            self.queue_lock.unlock(self.io);
-
+            if (guard.value.closed) return .closed;
             const now_ms = Io.Clock.awake.now(self.io).toMilliseconds();
             if (now_ms >= deadline_ms) return .timeout;
             const remaining_ms: u64 = @intCast(deadline_ms - now_ms);
-            self.queue_ready.waitTimeout(self.io, .{ .duration = .{
+            guard.waitTimeout(self.io, .{ .duration = .{
                 .raw = .fromMilliseconds(@intCast(remaining_ms)),
                 .clock = .awake,
             } }) catch |err| switch (err) {
