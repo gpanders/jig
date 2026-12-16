@@ -2753,11 +2753,10 @@ pub const Tui = struct {
         for (self.ctx.cmds.items) |command| switch (command) {
             .tick => |next| try self.timers.arm(next),
             .set_mouse_shape => |shape| self.next_shape = shape,
-            .copy_to_clipboard => |text| if (self.opened) try self.vx.copyToSystemClipboard(
-                self.tty.writer(),
-                text,
-                self.gpa,
-            ),
+            .copy_to_clipboard => |text| {
+                const copied = self.takeCopied(text);
+                if (self.opened) try self.writeCopy(self.tty.writer(), copied);
+            },
             else => {},
         };
     }
@@ -5997,6 +5996,27 @@ pub const Tui = struct {
         return .{ .title = "By model", .rows = rows.items };
     }
 
+    fn takeCopied(self: *Tui, text: []const u8) selections.Copied {
+        for (self.workspace.panes.items) |pane| {
+            if (pane.view.takeCopied(text)) |copied| return copied;
+        }
+        return .{ .text = text };
+    }
+
+    fn writeCopy(self: *Tui, writer: *std.Io.Writer, copied: selections.Copied) !void {
+        if (!self.vx.caps.clipboard or copied.markdown.len == 0) {
+            return self.vx.copyToSystemClipboard(writer, copied.text, self.gpa);
+        }
+        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        try self.vx.writeClipboard(writer, .clipboard, &.{
+            .{ .mime = "text/html", .data = try clipboard.html(arena, copied) },
+            .{ .mime = "text/markdown", .data = copied.text },
+            .{ .mime = "text/plain", .data = copied.text },
+        });
+    }
+
     fn copyText(self: *Tui, text: []const u8, name: []const u8) !void {
         if (self.opened) try self.vx.copyToSystemClipboard(self.tty.writer(), text, self.gpa);
         try self.notifyInfoFmt("Copied {s}", .{name});
@@ -7121,6 +7141,43 @@ test "a clipboard paste reads text before an image jig can send" {
     try testing.expectEqual(
         @as(?[]const u8, null),
         Tui.selectClipboardMime(.{ .list = "text/markdownx text/plain-foo" }, false),
+    );
+}
+
+test "a copy of Markdown offers HTML, Markdown, and plain text when the terminal supports OSC 5522" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var env_map: std.process.Environ.Map = .init(testing.allocator);
+    defer env_map.deinit();
+    tui.vx = try vaxis.init(testing.io, testing.allocator, &env_map, .{});
+    defer tui.vx.deinit(testing.allocator, &out.writer);
+
+    const markdown_copy: selections.Copied = .{ .text = "**hi**", .markdown = &.{.{ .start = 0, .end = 6 }} };
+    try tui.writeCopy(&out.writer, markdown_copy);
+    try testing.expectEqualStrings("\x1b]52;c;KipoaSoq\x1b\\", out.written());
+
+    out.clearRetainingCapacity();
+    tui.vx.caps.clipboard = true;
+    try tui.writeCopy(&out.writer, .{ .text = "**hi**" });
+    try testing.expectEqualStrings("\x1b]52;c;KipoaSoq\x1b\\", out.written());
+
+    tui.pane.view.copied = markdown_copy;
+    try testing.expectEqual(1, tui.takeCopied(markdown_copy.text).markdown.len);
+    try testing.expectEqual(0, tui.takeCopied(markdown_copy.text).markdown.len);
+
+    out.clearRetainingCapacity();
+    try tui.writeCopy(&out.writer, markdown_copy);
+    try testing.expectEqualStrings(
+        "\x1b]5522;type=write\x1b\\" ++
+            "\x1b]5522;type=wdata:mime=dGV4dC9odG1s;PHA+PHN0cm9uZz5oaTwvc3Ryb25nPjwvcD4K\x1b\\" ++
+            "\x1b]5522;type=wdata:mime=dGV4dC9tYXJrZG93bg==;KipoaSoq\x1b\\" ++
+            "\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;KipoaSoq\x1b\\" ++
+            "\x1b]5522;type=wdata\x1b\\",
+        out.written(),
     );
 }
 

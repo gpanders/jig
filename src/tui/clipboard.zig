@@ -1,7 +1,10 @@
-//! Image encoding and dropped image file path loading for TUI paste.
+//! Clipboard contents for the TUI: image encoding and dropped file paths for
+//! paste, and the HTML for a copy.
 
 const std = @import("std");
 const ui_content = @import("../protocol/content.zig");
+const markdown = @import("text/markdown.zig");
+const selections = @import("view/selection.zig");
 const jig_testing = @import("../testing.zig");
 
 const Io = std.Io;
@@ -86,6 +89,30 @@ pub fn encode(gpa: Allocator, bytes: []const u8) Allocator.Error!?Image {
 const testing = std.testing;
 const test_png = "\x89PNG\r\n\x1a\nrest";
 
+/// The HTML for `copied`: its Markdown parts rendered, and each other part
+/// as an escaped code block.
+pub fn html(arena: Allocator, copied: selections.Copied) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var at: usize = 0;
+    for (copied.markdown) |span| {
+        try appendCode(arena, &out, copied.text[at..span.start]);
+        const document = try markdown.parse(arena, copied.text[span.start..span.end], .{ .sources = false });
+        try out.appendSlice(arena, try markdown.toHtml(arena, document.blocks));
+        at = span.end;
+    }
+    try appendCode(arena, &out, copied.text[at..]);
+    return out.items;
+}
+
+fn appendCode(arena: Allocator, out: *std.ArrayList(u8), text: []const u8) Allocator.Error!void {
+    const code = std.mem.trim(u8, text, "\n");
+    if (code.len == 0) return;
+    const block: markdown.Block = .{ .code = .{
+        .text = .{ .text = try std.mem.concat(arena, u8, &.{ code, "\n" }), .pieces = &.{} },
+    } };
+    try out.appendSlice(arena, try markdown.toHtml(arena, &.{block}));
+}
+
 fn freeImage(image: Image) void {
     testing.allocator.free(image.media_type);
     testing.allocator.free(image.data);
@@ -122,4 +149,29 @@ test "a pasted path of an image file gives the image" {
     try testing.expectEqual(null, try imageAtPath(testing.allocator, testing.io, tmp.path()));
     try testing.expectEqual(null, try imageAtPath(testing.allocator, testing.io, "a few words"));
     try testing.expectEqual(null, try imageAtPath(testing.allocator, testing.io, "/no/such/file.png"));
+}
+
+test "a copy's HTML renders its Markdown parts and escapes other parts as code" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expectEqualStrings(
+        "<p><strong>a</strong></p>\n<pre><code>&lt;plain&gt; &amp; more\n</code></pre>\n<p><em>b</em></p>\n",
+        try html(arena, .{
+            .text = "**a**\n\n<plain> & more\n\n*b*",
+            .markdown = &.{ .{ .start = 0, .end = 5 }, .{ .start = 23, .end = 26 } },
+        }),
+    );
+    try std.testing.expectEqualStrings(
+        "<p><em>b</em></p>\n<p><code>c</code></p>\n",
+        try html(arena, .{
+            .text = "*b*\n\n`c`",
+            .markdown = &.{ .{ .start = 0, .end = 3 }, .{ .start = 5, .end = 8 } },
+        }),
+    );
+    try std.testing.expectEqualStrings(
+        "<p><em>b</em></p>\n<pre><code>out\n</code></pre>\n",
+        try html(arena, .{ .text = "*b*\n\nout", .markdown = &.{.{ .start = 0, .end = 3 }} }),
+    );
 }

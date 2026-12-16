@@ -84,6 +84,7 @@ const Prompt = struct {
 };
 
 const testing = std.testing;
+const source_map = @import("../text/source.zig");
 
 const scrollbar_thumb = "\u{2590}";
 const scrollbar_hover = "\u{2588}";
@@ -288,6 +289,9 @@ pub const View = struct {
     /// The text the mouse selected, which shows until the next click. It
     /// stays with its text while the view scrolls.
     selection: ?struct { anchor: Spot, head: Spot } = null,
+    /// The last copy to the clipboard, until `takeCopied` returns it or the
+    /// next frame resets the arena.
+    copied: ?selections.Copied = null,
     /// Per-view focused transcript row (for keyboard navigation in transcript mode).
     focus: ?transcript_view.Focus = null,
     /// The press that went down cleared a selection.
@@ -517,7 +521,8 @@ pub const View = struct {
                     return ctx.consumeEvent();
                 }
                 const selection = self.selection orelse return;
-                const copied = if (shown.len == 0) "" else try self.copy(
+                if (shown.len == 0) return ctx.consumeEvent();
+                const copied = try self.copy(
                     arena,
                     shown[0].width,
                     shown[0].col,
@@ -525,7 +530,10 @@ pub const View = struct {
                     selection.head,
                     .source,
                 );
-                if (copied.len > 0) try ctx.addCmd(.{ .copy_to_clipboard = copied });
+                if (copied.text.len > 0) {
+                    self.copied = copied;
+                    try ctx.addCmd(.{ .copy_to_clipboard = copied.text });
+                }
                 ctx.consumeEvent();
             },
             else => {},
@@ -598,7 +606,7 @@ pub const View = struct {
             selection.head,
             how,
         );
-        return if (copied.len == 0) null else copied;
+        return if (copied.text.len == 0) null else copied.text;
     }
 
     /// Copies text from `anchor` to `head`, including off-screen items.
@@ -610,7 +618,7 @@ pub const View = struct {
         anchor: Spot,
         head: Spot,
         how: selections.Copy,
-    ) ![]const u8 {
+    ) !selections.Copied {
         const low = @min(anchor.item, head.item);
         const high = @max(anchor.item, head.item);
         // Each open call shows all of its body, so the rows of the spots hold.
@@ -624,7 +632,7 @@ pub const View = struct {
         const placed = try arena.alloc(selections.Placed, high - low + 1);
         var row: i32 = 0;
         for (placed, low..) |*out, index| {
-            const item = source.buildFn(source.userdata, index, 0) orelse return "";
+            const item = source.buildFn(source.userdata, index, 0) orelse return .{ .text = "" };
             const surface = try item.draw(.{
                 .arena = arena,
                 .min = .{ .width = width },
@@ -635,10 +643,19 @@ pub const View = struct {
             row += surface.size.height;
         }
         const frame = try selections.Frame.init(arena, placed);
-        return frame.text(arena, .{
+        return frame.copy(arena, .{
             .anchor = .{ .row = placed[anchor.item - low].row + anchor.row, .col = anchor.col },
             .head = .{ .row = placed[head.item - low].row + head.row, .col = head.col },
         }, how);
+    }
+
+    /// The copy whose text is `text`, once, or null if `text` is not the
+    /// view's last copy.
+    pub fn takeCopied(self: *View, text: []const u8) ?selections.Copied {
+        const copied = self.copied orelse return null;
+        if (copied.text.ptr != text.ptr or copied.text.len != text.len) return null;
+        self.copied = null;
+        return copied;
     }
 
     fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -1198,6 +1215,7 @@ pub const View = struct {
         width_method: vaxis.gwidth.Method,
     ) !void {
         self.last = null;
+        self.copied = null;
         self.builder.transcript = transcript;
         self.prompt.editor = editor;
         _ = self.arena.reset(.{ .retain_with_limit = frame_retain_bytes });
@@ -1603,7 +1621,7 @@ pub const View = struct {
             .{ .item = end_idx, .row = std.math.maxInt(i32) / 2, .col = std.math.maxInt(u16) },
             how,
         );
-        return if (copied.len == 0) null else copied;
+        return if (copied.text.len == 0) null else copied.text;
     }
 
     /// Scrolls the focused open tool call's body by `delta` lines (positive = down).
@@ -2555,7 +2573,14 @@ test "a drag over the transcript selects its text in reverse and copies it on re
 
     try root.captureEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 6, .button = .left, .mods = .{}, .type = .release } });
     try testing.expectEqual(@as(usize, 1), ctx.cmds.items.len);
-    try testing.expectEqualStrings("hello", ctx.cmds.items[0].copy_to_clipboard);
+    const copied = ctx.cmds.items[0].copy_to_clipboard;
+    try testing.expectEqualStrings("hello", copied);
+    try testing.expectEqualSlices(
+        source_map.Span,
+        &.{.{ .start = 0, .end = 5 }},
+        draw_state.view.takeCopied(copied).?.markdown,
+    );
+    try testing.expectEqual(@as(?selections.Copied, null), draw_state.view.takeCopied(copied));
     ctx.cmds.clearRetainingCapacity();
 
     // A click without a drag clears the selection and copies nothing.
@@ -2670,7 +2695,9 @@ test "a selection from the call of a box into its result copies both" {
     try draw_state.redraw();
     try testing.expect(draw_state.fixture.style(6, 2).reverse and draw_state.fixture.style(6, 6).reverse);
     try root.captureEvent(&ctx, .{ .mouse = .{ .row = 6, .col = 6, .button = .left, .mods = .{}, .type = .release } });
-    try testing.expectEqualStrings("cd src\nseq 6\n1\n2", ctx.cmds.items[0].copy_to_clipboard);
+    const copied = ctx.cmds.items[0].copy_to_clipboard;
+    try testing.expectEqualStrings("cd src\nseq 6\n1\n2", copied);
+    try testing.expectEqual(0, draw_state.view.takeCopied(copied).?.markdown.len);
 }
 
 test "selection tracks text across scrolling and copies off-screen rows" {

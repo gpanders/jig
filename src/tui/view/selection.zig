@@ -204,6 +204,13 @@ const Mapped = struct {
     }
 };
 
+/// Copied text and the parts of it that hold Markdown source.
+pub const Copied = struct {
+    text: []const u8,
+    /// The byte ranges of `text` that hold Markdown source, in order.
+    markdown: []const source_map.Span = &.{},
+};
+
 /// A part of the source of one region.
 const Part = struct {
     region: usize,
@@ -230,14 +237,20 @@ pub const Frame = struct {
         return .{ .regions = regions.items };
     }
 
+    /// The text of the copy for `selection` and `how`.
+    pub fn text(self: Frame, arena: Allocator, selection: Selection, how: Copy) Allocator.Error![]const u8 {
+        return (try self.copy(arena, selection, how)).text;
+    }
+
     /// Copies the selected parts of each region in order, one region per line.
     ///
     /// With `how == .source`, consecutive regions sharing a rendered origin
-    /// copy as their original source from selection start to end, widened to
-    /// include each construct whose full content is selected. A blank line
-    /// separates source blocks from adjacent text.
-    pub fn text(self: Frame, arena: Allocator, selection: Selection, how: Copy) Allocator.Error![]const u8 {
+    /// copy as their original Markdown source from selection start to end,
+    /// widened to include each construct whose full content is selected. A
+    /// blank line separates source blocks from adjacent text.
+    pub fn copy(self: Frame, arena: Allocator, selection: Selection, how: Copy) Allocator.Error!Copied {
         var out: std.ArrayList(u8) = .empty;
+        var markdown: std.ArrayList(source_map.Span) = .empty;
         const taken = try self.parts(arena, selection);
         var after_source = false;
         var index: usize = 0;
@@ -268,10 +281,12 @@ pub const Frame = struct {
             const widened = source_map.widen(from.origin.nodes, found);
             if (widened.len() == 0) continue;
             if (out.items.len > 0) try out.appendSlice(arena, "\n\n");
+            const start: u32 = @intCast(out.items.len);
             try out.appendSlice(arena, from.origin.text[widened.start..widened.end]);
+            try markdown.append(arena, .{ .start = start, .end = @intCast(out.items.len) });
             after_source = true;
         }
-        return out.items;
+        return .{ .text = out.items, .markdown = markdown.items };
     }
 
     /// Layers `style` onto the cells that `selection` takes, where they are
@@ -662,6 +677,12 @@ test "a blank line separates the source of rendered text from other text" {
     const all: Selection = .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 4, .col = 19 } };
     try testing.expectEqualStrings("**a**\n\nplain\nmore\n\n*b*\n\n`c`", try drawn.frame.text(arena, all, .source));
     try testing.expectEqualStrings("a\nplain\nmore\nb\nc", try drawn.frame.text(arena, all, .rendered));
+    try testing.expectEqualSlices(
+        source_map.Span,
+        &.{ .{ .start = 0, .end = 5 }, .{ .start = 19, .end = 22 }, .{ .start = 24, .end = 27 } },
+        (try drawn.frame.copy(arena, all, .source)).markdown,
+    );
+    try testing.expectEqual(0, (try drawn.frame.copy(arena, all, .rendered)).markdown.len);
 }
 
 test "a selection of rendered markdown copies its source" {
