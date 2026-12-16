@@ -292,3 +292,40 @@ test("formatToolElapsed hides durations that would render as zero", () => {
   assert.equal(formatToolElapsed(999, true), "");
   assert.equal(formatToolElapsed(1000, true), "1s");
 });
+
+test("whitespace-only replies and deltas do not insert empty items or split tool groups", () => {
+  const transcript = new Transcript({ running: () => true, fetch: () => {} });
+  transcript.handle({ method: "replay_started", params: { prepend: false } });
+  transcript.handle({ method: "tool_call", params: { id: "c1", parent: null, name: "bash", summary: empty, body: [] } });
+  transcript.handle({ method: "tool_result", params: { call_id: "c1", is_error: false, summary: empty, body: [], time: 1, elapsed_ms: null } });
+  transcript.handle({ method: "reply", params: { text: "\n", thinking: "  \n", time: 2 } });
+  transcript.handle({ method: "reply", params: { text: "   \n\n", thinking: "", time: 3 } });
+  transcript.handle({ method: "tool_call", params: { id: "c2", parent: null, name: "bash", summary: empty, body: [] } });
+  transcript.handle({ method: "tool_result", params: { call_id: "c2", is_error: false, summary: empty, body: [], time: 4, elapsed_ms: null } });
+  transcript.handle({ method: "replay_ended", params: { cursor: null } });
+
+  assert.deepEqual(
+    transcript.items.map((item) => item.kind),
+    ["group"],
+  );
+
+  transcript.handle({ method: "reply_started", params: { time: 5 } });
+  transcript.handle({ method: "text_delta", params: "\n" });
+  transcript.handle({ method: "thinking_delta", params: "   " });
+  assert.deepEqual(
+    transcript.items.map((item) => item.kind),
+    ["group"],
+  );
+  transcript.handle({ method: "text_delta", params: "hello" });
+  assert.deepEqual(
+    transcript.items.map((item) => item.kind),
+    ["group", "assistant"],
+  );
+
+  transcript.handle({ method: "stream_discarded", params: { text: 5, thinking: 0, calls: [] } });
+  assert.deepEqual(
+    transcript.items.map((item) => item.kind),
+    ["group"],
+  );
+  transcript.dispose();
+});

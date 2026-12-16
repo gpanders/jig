@@ -6,10 +6,12 @@
   let { item }: { item: Text } = $props();
 </script>
 
-<div class="reply">
-  <Stamp time={item.time} />
-  <Markdown text={item.text} />
-</div>
+{#if item.text.trim().length > 0}
+  <div class="reply">
+    <Stamp time={item.time} />
+    <Markdown text={item.text} />
+  </div>
+{/if}
 
 <style>
   .reply {

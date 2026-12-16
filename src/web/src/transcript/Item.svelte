@@ -20,7 +20,7 @@
 {:else if item.kind === "assistant"}
   <Reply {item} />
 {:else if item.kind === "thinking"}
-  {#if app.options.thinking !== "hidden"}
+  {#if app.options.thinking !== "hidden" && item.text.trim().length > 0}
     <details class="thinking" bind:open={item.open}>
       <summary>Thinking...</summary>
       <div class="thinking-body"><Markdown text={item.text} /></div>

@@ -218,8 +218,8 @@ class Builder {
         break;
       case "reply":
         this.#startReply(message.params.time);
-        if (message.params.thinking) this.delta("thinking", message.params.thinking);
-        if (message.params.text) this.delta("assistant", message.params.text);
+        if (message.params.thinking.trim()) this.delta("thinking", message.params.thinking);
+        if (message.params.text.trim()) this.delta("assistant", message.params.text);
         this.open = null;
         break;
       case "user_message": {
@@ -297,6 +297,7 @@ class Builder {
   }
 
   delta(kind: Text["kind"], text: string) {
+    if (this.open?.kind !== kind && !text.trim()) return;
     if (kind === "assistant" || app.options.thinking !== "hidden") this.settle();
     if (this.open?.kind !== kind) {
       this.release();
@@ -308,13 +309,18 @@ class Builder {
     else this.open.sync();
   }
 
-  // The count is UTF-8 bytes from the end of the newest text of the kind.
   discard(kind: Text["kind"], count: number) {
     if (count <= 0) return;
-    const item = this.items.findLast((item): item is Text => item.kind === kind);
-    if (!item) return;
+    const index = this.items.findLastIndex((item): item is Text => item.kind === kind);
+    if (index < 0) return;
+    const item = this.items[index] as Text;
     const bytes = encoder.encode(item.raw);
     item.raw = decoder.decode(bytes.subarray(0, Math.max(0, bytes.length - count)));
+    if (!item.raw.trim()) {
+      this.items.splice(index, 1);
+      if (this.open === item) this.open = null;
+      return;
+    }
     item.sync();
   }
 
@@ -703,7 +709,7 @@ function chunkReplay(messages: Built[]): Chunk[] {
       start = index;
       latestBefore = latestSeen;
     }
-    if (message.method === "text_delta" || message.method === "compaction" || message.method === "display") afterText = true;
+    if ((message.method === "text_delta" && message.params.trim().length > 0) || message.method === "compaction" || message.method === "display") afterText = true;
     else if (message.method === "tool_call" || prompt) afterText = false;
     const time = messageTime(message);
     if (time > 0) latestSeen = Math.max(latestSeen, time);
