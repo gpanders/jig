@@ -246,6 +246,11 @@ pub const Transcript = struct {
     /// Monotonic counter incremented on every transcript mutation so views can
     /// reuse cached layout across unchanged frames.
     generation: u64 = 0,
+    /// The generation at which each item last changed, parallel to `items`.
+    changed_generation: std.ArrayList(u64) = .empty,
+    /// The generation at which a change affected every item.
+    all_changed_generation: u64 = 0,
+    prepend_changed_generation: std.ArrayList(u64) = .empty,
 
     pub const ToolActionClick = struct {
         call_id: []const u8,
@@ -282,6 +287,7 @@ pub const Transcript = struct {
         self.discardPrepend();
         for (self.items.items) |item| item.deinit(self.gpa);
         self.items.deinit(self.gpa);
+        self.changed_generation.deinit(self.gpa);
         for (self.held.items) |item| item.deinit(self.gpa);
         self.held.deinit(self.gpa);
         self.tools_by_id.deinit(self.gpa);
@@ -296,6 +302,8 @@ pub const Transcript = struct {
     pub fn beginPrepend(self: *Transcript) void {
         self.discardPrepend();
         self.prepend_tail = self.items;
+        self.prepend_changed_generation = self.changed_generation;
+        self.changed_generation = .empty;
         self.prepend_held = self.held;
         self.prepend_running = self.running_tools;
         self.prepend_tool_count = self.tool_count;
@@ -324,6 +332,12 @@ pub const Transcript = struct {
         try self.running_tools.ensureTotalCapacity(self.gpa, self.tool_count + self.prepend_tool_count);
 
         self.items.appendSliceAssumeCapacity(self.prepend_tail.items);
+        self.markChangedFrom(added);
+        const kept = self.prepend_changed_generation.items;
+        const generations = self.changed_generation.items;
+        if (generations.len == added + kept.len) @memcpy(generations[added..], kept);
+        self.prepend_changed_generation.deinit(self.gpa);
+        self.prepend_changed_generation = .empty;
         for (self.prepend_tail.items) |item| switch (item) {
             .tool => |tool| {
                 const entry = self.tools_by_id.getOrPutAssumeCapacity(tool.id);
@@ -344,12 +358,13 @@ pub const Transcript = struct {
         self.running = running;
         if (self.tool_action_hover) |*hover| hover.index += added;
         if (self.opened) |*opened| opened.* += added;
-        self.generation +%= 1;
         return added;
     }
 
     /// Discards items saved during an unfinished prepended replay page.
     pub fn discardPrepend(self: *Transcript) void {
+        self.prepend_changed_generation.deinit(self.gpa);
+        self.prepend_changed_generation = .empty;
         for (self.prepend_tail.items) |item| self.dropItem(item);
         self.prepend_tail.deinit(self.gpa);
         self.prepend_tail = .empty;
@@ -425,7 +440,8 @@ pub const Transcript = struct {
         self.images.clear(self.gpa);
         self.running = false;
         self.open_kind = null;
-        self.generation +%= 1;
+        self.markChangedFrom(0);
+        self.markAllChanged();
     }
 
     /// Shows the events and notices held back by text that grew.
@@ -433,11 +449,12 @@ pub const Transcript = struct {
         if (self.held.items.len == 0) return;
         defer self.held.clearRetainingCapacity();
         self.open_kind = null;
+        const from = self.items.items.len;
         self.items.appendSlice(self.gpa, self.held.items) catch {
             for (self.held.items) |item| item.deinit(self.gpa);
             return;
         };
-        self.generation +%= 1;
+        self.markChangedFrom(from);
     }
 
     /// Adds an event or a notice, after the text at the end when it grows.
@@ -453,13 +470,13 @@ pub const Transcript = struct {
         };
         if (!growing) {
             self.open_kind = null;
-            self.generation +%= 1;
+            self.markChangedFrom(self.items.items.len - 1);
         }
     }
 
     /// Holds asides while a run is active, and shows them when it ends.
     pub fn setRunning(self: *Transcript, running: bool) void {
-        if (self.running != running) self.generation +%= 1;
+        if (self.running != running and self.items.items.len > 0) self.markChanged(self.items.items.len - 1);
         self.running = running;
         if (!running) {
             self.open_kind = null;
@@ -703,6 +720,7 @@ pub const Transcript = struct {
             .pictures = decoded_pictures,
             .image_count = image_count,
         } });
+        self.markChangedFrom(self.items.items.len - 1);
     }
 
     /// Stores the PNG images in `body`.
@@ -843,9 +861,10 @@ pub const Transcript = struct {
             self.items.append(self.gpa, .{ .assistant = .{ .time = self.reply_time } }) catch return;
             self.open_kind = .assistant;
         }
-        const last = &self.items.items[self.items.items.len - 1];
+        const index = self.items.items.len - 1;
+        self.markChangedFrom(index);
         // ziglint-ignore: Z026
-        last.assistant.text.appendSlice(self.gpa, text) catch {};
+        self.items.items[index].assistant.text.appendSlice(self.gpa, text) catch {};
     }
 
     fn appendThinking(self: *Transcript, text: []const u8) void {
@@ -857,9 +876,10 @@ pub const Transcript = struct {
             self.items.append(self.gpa, .{ .thinking = thinking }) catch return;
             self.open_kind = .thinking;
         }
-        const last = &self.items.items[self.items.items.len - 1];
+        const index = self.items.items.len - 1;
+        self.markChangedFrom(index);
         // ziglint-ignore: Z026
-        last.thinking.text.appendSlice(self.gpa, text) catch {};
+        self.items.items[index].thinking.text.appendSlice(self.gpa, text) catch {};
     }
 
     fn updateToolCall(
@@ -886,7 +906,6 @@ pub const Transcript = struct {
         tool.streaming = call.streaming;
         if (!call.streaming) self.clearToolProgress(tool);
         tool.revision +%= 1;
-        self.generation +%= 1;
     }
 
     fn discardStream(self: *Transcript, text_bytes: u64, thinking_bytes: u64, calls: []const []const u8) void {
@@ -907,6 +926,7 @@ pub const Transcript = struct {
                         buf.deinit(self.gpa);
                         _ = self.items.orderedRemove(i);
                     }
+                    self.markChangedFrom(i);
                 },
                 .thinking => |*thinking| {
                     if (rem_thinking == 0) continue;
@@ -917,6 +937,7 @@ pub const Transcript = struct {
                         thinking.text.deinit(self.gpa);
                         _ = self.items.orderedRemove(i);
                     }
+                    self.markChangedFrom(i);
                 },
                 .notice, .compaction, .event, .display => continue,
                 else => break,
@@ -945,7 +966,7 @@ pub const Transcript = struct {
                             if (opened.* == i) self.opened = null else if (opened.* > i) opened.* -= 1;
                         }
                     }
-                    self.generation +%= 1;
+                    self.markChangedFrom(i);
                     return;
                 },
                 else => {},
@@ -967,7 +988,7 @@ pub const Transcript = struct {
     /// expanded opens every block. Hidden blocks keep their state.
     pub fn setThinking(self: *Transcript, thinking: ThinkingDisplay) void {
         self.thinking = thinking;
-        self.generation +%= 1;
+        self.markAllChanged();
         if (thinking == .hidden) return;
         for (self.items.items) |*item| switch (item.*) {
             .thinking => |*block| block.open = thinking == .expanded,
@@ -998,7 +1019,7 @@ pub const Transcript = struct {
     /// close every call, and coalesced also closes every group.
     pub fn setTools(self: *Transcript, tools: ToolsDisplay) void {
         self.tools = tools;
-        self.generation +%= 1;
+        self.markAllChanged();
         for (self.items.items) |*item| switch (item.*) {
             .tool => |tool| {
                 tool.open = tools == .expanded;
@@ -1137,6 +1158,7 @@ pub const Transcript = struct {
             if (index < entry.head) return;
             if (index > entry.group.last) continue;
             const open = change == .open or !entry.group.open;
+            for (entry.head..entry.group.last + 1) |i| self.markChanged(i);
             for (self.items.items[entry.head .. entry.group.last + 1]) |item| {
                 if (item != .tool or item.tool.parent != null) continue;
                 item.tool.group_open = open;
@@ -1162,10 +1184,7 @@ pub const Transcript = struct {
     pub fn toggleGroup(self: *Transcript, index: usize) void {
         if (index >= self.items.items.len) return;
         switch (self.items.items[index]) {
-            .tool => {
-                self.setGroupOpen(index, .toggle);
-                self.generation +%= 1;
-            },
+            .tool => self.setGroupOpen(index, .toggle),
             else => {},
         }
     }
@@ -1175,23 +1194,18 @@ pub const Transcript = struct {
         if (index >= self.items.items.len) {
             return;
         }
+        self.markChanged(index);
         switch (self.items.items[index]) {
             .tool => |tool| {
                 if (!tool.open) self.setGroupOpen(index, .open);
                 tool.open = !tool.open;
-                self.generation +%= 1;
             },
-            .thinking => |*thinking| {
-                thinking.open = !thinking.open;
-                self.generation +%= 1;
-            },
+            .thinking => |*thinking| thinking.open = !thinking.open,
             .event => |*event| if (event.expandable()) {
                 event.open = !event.open;
-                self.generation +%= 1;
             },
             .display => |*disp| if (disp.expandable()) {
                 disp.open = !disp.open;
-                self.generation +%= 1;
             },
             else => {},
         }
@@ -1203,7 +1217,7 @@ pub const Transcript = struct {
         switch (self.items.items[index]) {
             .tool => |tool| {
                 tool.full = !tool.full;
-                self.generation +%= 1;
+                self.markChanged(index);
                 return true;
             },
             else => return false,
@@ -1235,7 +1249,6 @@ pub const Transcript = struct {
         const has_body = status != null and result.len > 0;
         if (has_body) self.setJobBody(tool, result);
         tool.revision +%= 1;
-        self.generation +%= 1;
         if (has_body) self.drainSyntaxNotice();
     }
 
@@ -1268,7 +1281,6 @@ pub const Transcript = struct {
         if (tool.agent_line.len > 0) self.gpa.free(tool.agent_line);
         tool.agent_line = copy;
         tool.revision +%= 1;
-        self.generation +%= 1;
     }
 
     pub fn takeToolActionClick(self: *Transcript) ?ToolActionClick {
@@ -1278,10 +1290,10 @@ pub const Transcript = struct {
     }
 
     pub fn bumpToolRevision(self: *Transcript, index: usize) void {
+        self.markChanged(index);
         if (index < self.items.items.len and self.items.items[index] == .tool) {
             self.items.items[index].tool.revision +%= 1;
         }
-        self.generation +%= 1;
     }
 
     pub fn setToolActionHover(self: *Transcript, next: ?ToolActionHover) bool {
@@ -1307,7 +1319,7 @@ pub const Transcript = struct {
             if (hovered and hover.action_index >= copy.len) self.tool_action_hover = null;
         };
         tool.revision +%= 1;
-        self.generation +%= 1;
+        self.markToolChanged(tool);
     }
 
     pub fn setJobProgress(self: *Transcript, call_id: []const u8, text: []const u8, display: ui_content.Block) void {
@@ -1315,7 +1327,6 @@ pub const Transcript = struct {
         const tool = self.findToolResult(call_id) orelse return;
         if (!tool.job_running) return;
         self.setToolProgress(tool, text, display);
-        self.generation +%= 1;
     }
 
     /// Settles a background job's call row when the job finishes.
@@ -1340,7 +1351,6 @@ pub const Transcript = struct {
         tool.output.clearAndFree(self.gpa);
         self.clearToolProgress(tool);
         tool.revision +%= 1;
-        self.generation +%= 1;
         if (result.len > 0) self.drainSyntaxNotice();
     }
 
@@ -1374,7 +1384,7 @@ pub const Transcript = struct {
         const target = self.indexOfTool(tool) orelse return null;
         self.setGroupOpen(target, .open);
         tool.open = true;
-        self.generation +%= 1;
+        self.markChanged(target);
         return target;
     }
 
@@ -1382,8 +1392,41 @@ pub const Transcript = struct {
         return call_id.len > 0 and self.tools_by_id.contains(call_id);
     }
 
+    /// Returns the call with `call_id` for changing, and records the change.
     fn findToolResult(self: *Transcript, call_id: []const u8) ?*ToolResult {
-        return self.tools_by_id.get(call_id);
+        const tool = self.tools_by_id.get(call_id) orelse return null;
+        self.markToolChanged(tool);
+        return tool;
+    }
+
+    /// Records a change to the item at `index`.
+    fn markChanged(self: *Transcript, index: usize) void {
+        self.generation +%= 1;
+        if (index < self.changed_generation.items.len) self.changed_generation.items[index] = self.generation;
+    }
+
+    fn markToolChanged(self: *Transcript, tool: *const ToolResult) void {
+        if (self.indexOfTool(tool)) |index| self.markChanged(index) else self.generation +%= 1;
+    }
+
+    /// Records a change that affects every item.
+    fn markAllChanged(self: *Transcript) void {
+        self.generation +%= 1;
+        self.all_changed_generation = self.generation;
+    }
+
+    /// Matches `changed_generation` to `items` after items were added or
+    /// removed, and records a change to each item from `from` on.
+    fn markChangedFrom(self: *Transcript, from: usize) void {
+        self.generation +%= 1;
+        const known = self.changed_generation.items.len;
+        self.changed_generation.resize(self.gpa, self.items.items.len) catch {
+            self.changed_generation.clearRetainingCapacity();
+            self.all_changed_generation = self.generation;
+            return;
+        };
+        const start = @min(from, known, self.items.items.len);
+        @memset(self.changed_generation.items[start..], self.generation);
     }
 
     /// Adds a tool call at `pos` in `items`. The transcript takes ownership
@@ -1413,7 +1456,13 @@ pub const Transcript = struct {
                 opened.* += 1;
             };
         }
-        self.generation +%= 1;
+        self.markChangedFrom(pos);
+    }
+
+    /// Adds `item` at the end of `items`. The transcript takes ownership of it.
+    pub fn appendItem(self: *Transcript, item: Item) std.mem.Allocator.Error!void {
+        try self.items.append(self.gpa, item);
+        self.markChangedFrom(self.items.items.len - 1);
     }
 
     /// Adds a tool call at the end of `items`.
@@ -1437,7 +1486,7 @@ pub const Transcript = struct {
             const shown = ToolResult.presentation(tool.seen_ms.?, tool.done_ms, now_ms, self.tools);
             if (shown.held != tool.held) {
                 tool.held = shown.held;
-                self.generation +%= 1;
+                self.markToolChanged(tool);
             }
 
             if (shown.next) |at| next = @min(at, next orelse at);
@@ -2241,7 +2290,7 @@ test "stream_discarded removes failed partial thinking and text without touching
     defer transcript.deinit();
 
     transcript.setRunning(true);
-    try transcript.items.append(gpa, .{ .user = .{ .prompt = .{ .text = try gpa.dupe(u8, "hello"), .time = 0 } } });
+    try transcript.appendItem(.{ .user = .{ .prompt = .{ .text = try gpa.dupe(u8, "hello"), .time = 0 } } });
     transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "partial thought") });
     transcript.apply(.{ .notice = try protocol.Notice.initPlain(gpa, .info, "mid-thought") });
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "half reply") });

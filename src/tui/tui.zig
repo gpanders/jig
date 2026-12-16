@@ -3544,7 +3544,7 @@ pub const Tui = struct {
     fn note(self: *Tui, feed: *Feed, kind: protocol.Notice.Kind, text: []const u8) !void {
         const notice = try protocol.Notice.initPlain(self.gpa, kind, text);
         errdefer notice.content.deinit(self.gpa);
-        try feed.transcript.items.append(self.gpa, .{ .notice = notice });
+        try feed.transcript.appendItem(.{ .notice = notice });
     }
 
     /// Shows `shape` as the mouse cursor from the next frame.
@@ -11870,8 +11870,7 @@ test "the selection stays on its items when a nested call comes in before them" 
     defer harness.deinit();
     const tui = harness.tui;
     try appendTool(tui);
-    try tui.pane.feed.transcript.items.append(
-        testing.allocator,
+    try tui.pane.feed.transcript.appendItem(
         .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, "reply")) } },
     );
     var screen: Fixture = undefined;
@@ -12083,7 +12082,7 @@ test "a drag of the scrollbar's thumb scrolls the transcript and stops it follow
     for (0..30) |index| {
         const text = try testing.allocator.print("reply {d}", .{index});
         const item: transcripts.Transcript.Item = .{ .assistant = .{ .text = .fromOwnedSlice(text) } };
-        try tui.pane.feed.transcript.items.append(testing.allocator, item);
+        try tui.pane.feed.transcript.appendItem(item);
     }
     var screen: Fixture = undefined;
     try screen.init(12, 40);
@@ -12113,7 +12112,7 @@ test "clicking the scrollbar track pages up from follow and pages down back to f
     for (0..30) |index| {
         const text = try testing.allocator.print("reply {d}", .{index});
         const item: transcripts.Transcript.Item = .{ .assistant = .{ .text = .fromOwnedSlice(text) } };
-        try tui.pane.feed.transcript.items.append(testing.allocator, item);
+        try tui.pane.feed.transcript.appendItem(item);
     }
     var screen: Fixture = undefined;
     try screen.init(12, 40);
@@ -12258,8 +12257,7 @@ test "the wheel scrolls the transcript" {
     defer tui.deinit();
     // Two spaces end a line in Markdown.
     const lines = "0  \n1  \n2  \n3  \n4  \n5  \n6  \n7  \n8  \n9  \n10  \n11  \n12  \n13  \n14  \n15";
-    try tui.pane.feed.transcript.items.append(
-        testing.allocator,
+    try tui.pane.feed.transcript.appendItem(
         .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, lines)) } },
     );
     var screen: Fixture = undefined;
@@ -12294,8 +12292,7 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
     tui.pane.view.setLook(look);
     tui.screen.setLook(look);
     const lines = "0  \n1  \n2  \n3  \n4  \n5  \n6  \n7  \n8  \n9  \n10  \n11  \n12  \n13  \n14  \n15";
-    try tui.pane.feed.transcript.items.append(
-        testing.allocator,
+    try tui.pane.feed.transcript.appendItem(
         .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, lines)) } },
     );
     try tui.pane.feed.transcript.appendTool(.{
@@ -12692,8 +12689,7 @@ test "a call action key that several running calls offer opens a picker of those
 /// Shows a reply of two paragraphs and selects both.
 fn selectReply(tui: *Tui, screen: *Fixture) !void {
     const md = "First **bold** line\r\n\r\nSecond `code` line";
-    try tui.pane.feed.transcript.items.append(
-        testing.allocator,
+    try tui.pane.feed.transcript.appendItem(
         .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, md)) } },
     );
     try tui.draw(screen.win);
@@ -12767,8 +12763,7 @@ test "copy_to_prompt expands tabs in quoted text" {
     try screen.init(14, 50);
     defer screen.deinit();
     const md = "```go\n\tfmt.Println()\n```";
-    try tui.pane.feed.transcript.items.append(
-        testing.allocator,
+    try tui.pane.feed.transcript.appendItem(
         .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, md)) } },
     );
     try tui.draw(screen.win);
@@ -13138,7 +13133,7 @@ test "default transcript mode navigates, toggles, scrolls open calls, copies, an
     defer screen.deinit();
 
     // Populate a prompt, two coalesced tool calls, and a reply.
-    try tui.pane.feed.transcript.items.append(testing.allocator, .{
+    try tui.pane.feed.transcript.appendItem(.{
         .user = .{ .prompt = .{ .text = try testing.allocator.dupe(u8, "run checks"), .time = 0 } },
     });
     var big_body: std.ArrayList(u8) = .empty;
@@ -13156,7 +13151,7 @@ test "default transcript mode navigates, toggles, scrolls open calls, copies, an
         .call = .{},
         .state = .ok,
     });
-    try tui.pane.feed.transcript.items.append(testing.allocator, .{ .assistant = .{
+    try tui.pane.feed.transcript.appendItem(.{ .assistant = .{
         .text = .fromOwnedSlice(try testing.allocator.dupe(u8, "All **done**")),
     } });
 
@@ -13208,7 +13203,7 @@ test "default transcript mode navigates, toggles, scrolls open calls, copies, an
     try testing.expectEqual(@as(u32, 0), tui.pane.feed.transcript.items.items[1].tool.scroll);
 
     // Focus survives new items arriving.
-    try tui.pane.feed.transcript.items.append(testing.allocator, .{ .assistant = .{
+    try tui.pane.feed.transcript.appendItem(.{ .assistant = .{
         .text = .fromOwnedSlice(try testing.allocator.dupe(u8, "more")),
     } });
     try tui.draw(screen.win);
