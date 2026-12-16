@@ -277,6 +277,11 @@ pub const View = struct {
     unseen_below: bool = false,
     /// Bounds of the overlaid not-tailing pill from the last frame, if shown.
     pill: ?PillRect = null,
+    /// The text of a toast that shows as a pill over the transcript.
+    toast: ?[]const u8 = null,
+    /// The toast's pill from the last draw, placed in the view. The screen
+    /// draws it above overlays. Valid until the next frame resets the arena.
+    toast_pill: ?vxfw.SubSurface = null,
     /// Whether prompts, replies and calls show their time.
     timestamps: bool = false,
     /// Transcript rows drawn last frame; a page is one viewport.
@@ -738,6 +743,7 @@ pub const View = struct {
         self.follow = self.selection == null and self.focus == null and at_bottom;
         if (self.follow) self.unseen_below = false;
         self.pill = null;
+        self.toast_pill = null;
         const border: row_view.Frame = .{
             .fill = "─",
             .pad = 1,
@@ -756,6 +762,18 @@ pub const View = struct {
                 try children.append(ctx.arena, pill);
             }
         }
+        if (self.toast) |text| if (list_rows > 0) {
+            const below: u16 = if (self.pill != null) 1 else 0;
+            if (list_rows > below) {
+                self.toast_pill = try self.drawPill(ctx, .{
+                    .owner = self.toastWidget(),
+                    .total_width = size.width,
+                    .row = list_rows - 1 - below,
+                    .text = text,
+                    .style = self.theme.selected,
+                });
+            }
+        };
         if (retry_surface) |drawn| {
             try children.append(ctx.arena, .{
                 .origin = .{ .row = @intCast(retry_top), .col = 0 },
@@ -986,6 +1004,15 @@ pub const View = struct {
         return vxfw.Surface.empty(self.pillWidget());
     }
 
+    fn toastWidget(self: *View) vxfw.Widget {
+        return .{ .userdata = self, .drawFn = drawToast };
+    }
+
+    fn drawToast(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const self: *View = @ptrCast(@alignCast(ptr));
+        return vxfw.Surface.empty(self.toastWidget());
+    }
+
     fn pillEvent(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
         const self: *View = @ptrCast(@alignCast(ptr));
         if (event != .mouse) return;
@@ -1104,19 +1131,48 @@ pub const View = struct {
         total_width: u16,
         list_rows: u16,
     ) std.mem.Allocator.Error!?vxfw.SubSurface {
-        const style: vaxis.Style = if (self.unseen_below)
-            themes.merge(self.theme.selected, self.theme.match)
-        else
-            self.theme.selected;
-        const arrow: ?tui_icons.Placement = if (self.builder.icons) |cache|
+        const placed = try self.drawPill(ctx, .{
+            .owner = self.pillWidget(),
+            .total_width = total_width,
+            .row = list_rows - 1,
+            .text = if (self.unseen_below) "New output" else "Jump to bottom",
+            .icon = .{ .name = "arrow-down", .glyph = "\u{2193}" },
+            .style = if (self.unseen_below)
+                themes.merge(self.theme.selected, self.theme.match)
+            else
+                self.theme.selected,
+        }) orelse return null;
+        self.pill = .{
+            .row = @intCast(placed.origin.row),
+            .col = @intCast(placed.origin.col),
+            .width = placed.surface.size.width,
+        };
+        return placed;
+    }
+
+    const Pill = struct {
+        owner: vxfw.Widget,
+        total_width: u16,
+        row: u16,
+        text: []const u8,
+        icon: ?struct { name: []const u8, glyph: []const u8 } = null,
+        style: vaxis.Style,
+    };
+
+    /// A one-row pill centered over the transcript on `pill.row`. The label
+    /// is clipped to the transcript's width. Null when the transcript is
+    /// narrower than 4 columns.
+    fn drawPill(self: *View, ctx: vxfw.DrawContext, pill: Pill) std.mem.Allocator.Error!?vxfw.SubSurface {
+        const style = pill.style;
+        const icon: ?tui_icons.Placement = if (pill.icon) |found| if (self.builder.icons) |cache|
             try cache.resolve(
-                "arrow-down",
+                found.name,
                 tui_icons.styleForeground(style, self.builder.palette),
                 self.builder.palette,
                 ctx.cell_size,
             )
         else
-            null;
+            null else null;
         const cap_bg = tui_icons.styleBackground(style, self.builder.palette);
         const left_cap: ?tui_icons.Placement = if (self.builder.icons) |cache|
             try cache.resolveBleed("pill-left", 1, cap_bg, self.builder.palette, ctx.cell_size)
@@ -1127,20 +1183,23 @@ pub const View = struct {
         else
             null;
         const has_caps = left_cap != null and right_cap != null;
-        const label = if (arrow != null)
-            (if (has_caps)
-                (if (self.unseen_below) "    New output  " else "    Jump to bottom  ")
-            else
-                (if (self.unseen_below) "    New output " else "    Jump to bottom "))
+        const lead: []const u8 = if (icon != null)
+            "    "
+        else if (pill.icon) |found|
+            try ctx.arena.print(" {s} ", .{found.glyph})
+        else if (has_caps)
+            "  "
         else
-            (if (self.unseen_below) " \u{2193} New output " else " \u{2193} Jump to bottom ");
-        const pill_w: u16 = @intCast(ctx.stringWidth(label));
-        const text_width = total_width -| 1;
-        if (text_width < pill_w or list_rows == 0) return null;
-        var box = try vxfw.Surface.init(ctx.arena, self.pillWidget(), .{ .width = pill_w, .height = 1 });
+            " ";
+        const trail: []const u8 = if (has_caps) "  " else " ";
+        const label = try std.mem.concat(ctx.arena, u8, &.{ lead, pill.text, trail });
+        const text_width = pill.total_width -| 1;
+        const pill_w: u16 = @min(@as(u16, @intCast(ctx.stringWidth(label))), text_width);
+        if (pill_w < 4) return null;
+        var box = try vxfw.Surface.init(ctx.arena, pill.owner, .{ .width = pill_w, .height = 1 });
         @memset(box.buffer, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
         view_text.writeClipped(&box, ctx, 0, 0, pill_w, label, style);
-        if (arrow) |placed| {
+        if (icon) |placed| {
             if (1 + placed.cols <= box.buffer.len) {
                 box.buffer[1].image = .{
                     .img_id = placed.id,
@@ -1158,11 +1217,8 @@ pub const View = struct {
                 .image = .{ .img_id = right.id, .options = .{ .size = .{ .rows = 1, .cols = 1 } } },
             };
         };
-        const col = (text_width - pill_w) / 2;
-        const row = list_rows - 1;
-        self.pill = .{ .row = row, .col = col, .width = pill_w };
         return .{
-            .origin = .{ .row = @intCast(row), .col = @intCast(col) },
+            .origin = .{ .row = @intCast(pill.row), .col = @intCast((text_width - pill_w) / 2) },
             .surface = box,
             .z_index = 1,
         };
@@ -1699,6 +1755,7 @@ fn clearCommands(ctx: *vxfw.EventContext) void {
 
 const Fixture = @import("testing.zig").Fixture;
 const Screen = @import("Screen.zig");
+const Info = @import("Info.zig");
 const content = @import("../../protocol/content.zig");
 
 const fake_footer: row_view.Segment = &.{.{ .text = "fake · /tmp" }};
@@ -2948,6 +3005,46 @@ test "not-tailing pill appears when scrolled up, highlights on new output, and c
     const after_select = draw_state.view.pill orelse return error.TestUnexpectedResult;
     const after_row = try draw_state.fixture.row(after_select.row, arena);
     try testing.expect(std.mem.find(u8, after_row, "\u{2193} New output") != null);
+}
+
+test "a toast shows as a pill above the follow pill, or in its place" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 10, 36);
+    defer draw_state.deinit();
+    for (&[_][]const u8{ "one", "two", "three", "four", "five", "six" }) |msg| draw_state.assistant(msg);
+    draw_state.screen.toast = "Copied";
+
+    draw_state.view.scrollUp(3);
+    try draw_state.redraw();
+    const pill = draw_state.view.pill orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.find(u8, try draw_state.fixture.row(pill.row, arena), "Jump to bottom") != null);
+    const above = try draw_state.fixture.row(pill.row - 1, arena);
+    try testing.expect(std.mem.find(u8, above, " Copied ") != null);
+    const col: u16 = @intCast(std.mem.find(u8, above, "Copied").?);
+    try testing.expect(draw_state.fixture.style(col, pill.row - 1).reverse);
+
+    draw_state.view.toBottom();
+    try draw_state.redraw();
+    try testing.expectEqual(@as(?View.PillRect, null), draw_state.view.pill);
+    try testing.expect(std.mem.find(u8, try draw_state.fixture.row(pill.row, arena), " Copied ") != null);
+
+    var info: Info = .init(testing.allocator);
+    defer info.deinit();
+    const fields: [6]Info.Field = @splat(.{ .label = "Id:", .value = "s1" });
+    try info.show("Info", &fields, &.{});
+    draw_state.screen.info = &info;
+    try draw_state.redraw();
+    const covered = try draw_state.fixture.row(pill.row, arena);
+    try testing.expect(std.mem.find(u8, covered, " Copied ") != null);
+    info.close();
+
+    draw_state.screen.toast = null;
+    try draw_state.redraw();
+    try testing.expect(std.mem.find(u8, try draw_state.fixture.row(pill.row, arena), "Copied") == null);
 }
 
 test "not-tailing pill renders rounded vector endcaps when icons are enabled" {

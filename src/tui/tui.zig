@@ -292,6 +292,9 @@ pub const Tui = struct {
     /// The dialogs that the core and the TUI opened.
     dialogs: Dialogs,
     info: Info,
+    /// The text of the toast that shows over the focused transcript.
+    toast: ?[]const u8 = null,
+    toast_buffer: [toast_buffer_len]u8 = undefined,
     icons: ui_icons.Icons,
     /// Where the TUI sends its requests. `attach` sets it.
     core: protocol.Sink(protocol.Request, .blocking) = undefined,
@@ -745,6 +748,8 @@ pub const Tui = struct {
     };
 
     const divider_double_click_ms: i64 = 400;
+    const toast_ms: i64 = 1500;
+    const toast_buffer_len = 128;
 
     fn clearDividerState(self: *Tui) void {
         self.divider_drag = null;
@@ -1270,12 +1275,10 @@ pub const Tui = struct {
         if (self.keymap.onHintsTick(now_ms, !self.dialogs.isEmpty() or self.info.isOpen())) try self.showChrome();
     }
 
-    fn onInfoCopiedTick(self: *Tui, ctx: *vxfw.EventContext) anyerror!void {
-        const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
-        if (self.info.expireCopied(now_ms)) {
-            self.dirty = true;
-            ctx.redraw = true;
-        }
+    fn onToastTick(self: *Tui, ctx: *vxfw.EventContext) anyerror!void {
+        self.toast = null;
+        self.dirty = true;
+        ctx.redraw = true;
     }
 
     fn drawNothing(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -1451,9 +1454,6 @@ pub const Tui = struct {
                         if (mouse.type == .press and mouse.button == .left) switch (self.info.click(row, col)) {
                             .none => {},
                             .copy => |copy| {
-                                const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
-                                self.info.setCopiedUntil(now_ms + Info.copied_feedback_ms);
-                                try self.armTimer(Info.copied_feedback_ms, onInfoCopiedTick);
                                 try self.copyText(copy.value, copy.name);
                                 self.dirty = true;
                                 self.urgent_frame = true;
@@ -2841,6 +2841,7 @@ pub const Tui = struct {
             .copy_to_clipboard => |copy| {
                 defer vxfw.freeClipboardCopy(self.ctx.alloc, copy);
                 if (self.opened) try self.vx.copyToSystemClipboard(self.tty.writer(), self.gpa, copy);
+                try self.showToast("Copied to clipboard", .{});
             },
             else => {},
         };
@@ -3617,12 +3618,6 @@ pub const Tui = struct {
         const msg = try self.gpa.print(fmt, args);
         defer self.gpa.free(msg);
         try self.notify(msg);
-    }
-
-    fn notifyInfoFmt(self: *Tui, comptime fmt: []const u8, args: anytype) !void {
-        const msg = try self.gpa.print(fmt, args);
-        defer self.gpa.free(msg);
-        try self.notifyInfo(msg);
     }
 
     fn note(self: *Tui, feed: *Feed, kind: protocol.Notice.Kind, text: []const u8) !void {
@@ -6384,7 +6379,21 @@ pub const Tui = struct {
 
     fn copyText(self: *Tui, text: []const u8, name: []const u8) !void {
         if (self.opened) try self.vx.copyToSystemClipboard(self.tty.writer(), null, .{ .text = text });
-        try self.notifyInfoFmt("Copied {s}", .{name});
+        try self.showToast("Copied {s}", .{name});
+    }
+
+    /// Shows a short message as a pill over the focused transcript for
+    /// `toast_ms`. A later toast replaces it. A message longer than the
+    /// buffer does not show.
+    fn showToast(self: *Tui, comptime fmt: []const u8, args: anytype) !void {
+        var buffer: [toast_buffer_len]u8 = undefined;
+        const text = std.mem.print(&buffer, fmt, args) catch |err| switch (err) {
+            error.NoSpaceLeft => return,
+        };
+        @memcpy(self.toast_buffer[0..text.len], text);
+        self.toast = self.toast_buffer[0..text.len];
+        self.dirty = true;
+        try self.armTimer(toast_ms, onToastTick);
     }
 
     fn formatBytes(buf: *[32]u8, bytes: u64) []const u8 {
@@ -7217,6 +7226,7 @@ pub const Tui = struct {
         defer self.dialogs.open.unlockPointers();
         self.screen.dialogs = &self.dialogs;
         self.screen.info = &self.info;
+        self.screen.toast = self.toast;
         self.syncGraphicsCaps();
         var stack_buf: [2048]u8 = undefined;
         var fba: std.heap.BufferFirstAllocator = .init(&stack_buf, self.gpa);
@@ -7522,6 +7532,28 @@ test "a clipboard paste reads text before an image jig can send" {
         @as(?[]const u8, null),
         Tui.selectClipboardMime(.{ .list = "text/markdownx text/plain-foo" }, false),
     );
+}
+
+test "a copy shows a toast until its timer ends" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .cmds = .empty };
+
+    try tui.ctx.copyToClipboard("text");
+    try tui.runCommands();
+    try testing.expectEqualStrings("Copied to clipboard", tui.toast orelse return error.TestUnexpectedResult);
+    try tui.onToastTick(&ctx);
+    try testing.expectEqual(null, tui.toast);
+
+    try tui.copyText("value", "session id");
+    try testing.expectEqualStrings("Copied session id", tui.toast orelse return error.TestUnexpectedResult);
+    const long: [200]u8 = @splat('x');
+    try tui.showToast("{s}", .{&long});
+    try testing.expectEqualStrings("Copied session id", tui.toast orelse return error.TestUnexpectedResult);
+    try tui.showToast("Copied {s}", .{"ID"});
+    try testing.expectEqualStrings("Copied ID", tui.toast orelse return error.TestUnexpectedResult);
 }
 
 test "a clipboard reply pastes its text, or else its image" {
@@ -15185,10 +15217,7 @@ test "tui.session_info requests the agent's status and shows its details with co
         .type = .press,
     } }));
     try testing.expect(tui.info.isOpen());
-    const items = tui.pane.feed.transcript.items.items;
-    const notice = items[items.len - 1].notice;
-    try testing.expectEqual(protocol.Notice.Kind.info, notice.kind);
-    try testing.expectEqualStrings("Copied session ID", notice.content.plainText());
+    try testing.expectEqualStrings("Copied session ID", tui.toast orelse return error.TestUnexpectedResult);
 
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.escape } }));
     try testing.expect(!tui.info.isOpen());

@@ -18,7 +18,6 @@ const button = "Copy";
 const hint_copy = "Click Copy \u{00b7} Esc close";
 const hint_copy_icon = "Click icon to copy \u{00b7} Esc close";
 const hint_close = "Esc close";
-pub const copied_feedback_ms: i64 = 1500;
 
 gpa: Allocator,
 /// Holds the shown title, fields and tables.
@@ -32,8 +31,6 @@ bounds: ?Rect = null,
 /// The copy buttons on the screen after the last draw.
 buttons: std.ArrayList(Button) = .empty,
 hovered_field: ?u32 = null,
-copied_field: ?u32 = null,
-copied_until_ms: ?i64 = null,
 
 pub const Field = struct {
     label: []const u8,
@@ -43,7 +40,7 @@ pub const Field = struct {
 
 /// A value that a button copies.
 pub const Copy = struct {
-    /// Label shown in the copy confirmation notice, such as "session ID".
+    /// The name in the toast that a copy shows, such as "session ID".
     name: []const u8,
     value: []const u8,
 };
@@ -134,8 +131,6 @@ pub fn close(self: *Info) void {
     self.bounds = null;
     self.buttons.clearRetainingCapacity();
     self.hovered_field = null;
-    self.copied_field = null;
-    self.copied_until_ms = null;
 }
 
 pub fn isOpen(self: *const Info) bool {
@@ -162,25 +157,10 @@ pub fn setHover(self: *Info, row: u16, col: u16) struct { hovered: bool, changed
     return .{ .hovered = next != null, .changed = changed };
 }
 
-/// Sets when the copied checkmark feedback expires, in monotonic milliseconds.
-pub fn setCopiedUntil(self: *Info, until_ms: i64) void {
-    self.copied_until_ms = until_ms;
-}
-
-/// Clears copied checkmark feedback once `now_ms` reaches its deadline.
-pub fn expireCopied(self: *Info, now_ms: i64) bool {
-    const until = self.copied_until_ms orelse return false;
-    if (now_ms < until) return false;
-    self.copied_field = null;
-    self.copied_until_ms = null;
-    return true;
-}
-
 /// The result of a left click at screen cell `(row, col)`.
-pub fn click(self: *Info, row: u16, col: u16) Click {
+pub fn click(self: *const Info, row: u16, col: u16) Click {
     for (self.buttons.items) |item| {
         if (item.rect.contains(row, col)) {
-            self.copied_field = item.field;
             // lint-ignore: J011 -- buttons are only appended for fields with non-null copy
             return .{ .copy = self.fields[item.field].copy.? };
         }
@@ -306,23 +286,17 @@ fn drawCopyButton(
     field_idx: u32,
     button_width: u16,
 ) Allocator.Error!vxfw.Surface {
-    const is_copied = self.copied_field == field_idx;
     const is_hovered = self.hovered_field == field_idx;
     if (icons) |cache| {
-        const icon_name: []const u8 = if (is_copied) "check" else "copy";
-        const color = if (is_copied)
-            theme.role(.added).fg
-        else if (is_hovered)
+        const color = if (is_hovered)
             theme.strong.fg
         else
             theme.role(.accent).fg;
-        if (try cache.resolve(icon_name, color, palette, ctx.cell_size)) |placement| {
+        if (try cache.resolve("copy", color, palette, ctx.cell_size)) |placement| {
             return ui_icons.iconSurface(ctx.arena, owner, placement, .{});
         }
     }
-    const style = if (is_copied)
-        theme.role(.added)
-    else if (is_hovered)
+    const style = if (is_hovered)
         theme.strong
     else
         theme.role(.accent);
@@ -622,7 +596,7 @@ fn placedImageId(surf: vxfw.Surface) ?u32 {
     return null;
 }
 
-test "copy buttons render vector icons with hover and copied checkmark states when icons are enabled" {
+test "copy buttons render vector icons with a hover state when icons are enabled" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -660,13 +634,6 @@ test "copy buttons render vector icons with hover and copied checkmark states wh
 
     const clicked = info.click(hit.row, hit.col);
     try testing.expectEqualStrings("s1", clicked.copy.value);
-    info.setCopiedUntil(1500);
-    const copied_sub = (try info.draw(ctx, owner, &themes.default, &palette, &icons, size)).?;
-    const copied_id = placedImageId(copied_sub.surface).?;
-    try testing.expect(copied_id != idle_id and copied_id != hover_id);
-
-    try testing.expect(!info.expireCopied(1000));
-    try testing.expect(info.expireCopied(1500));
     _ = info.setHover(0, 0);
     const reverted_sub = (try info.draw(ctx, owner, &themes.default, &palette, &icons, size)).?;
     try testing.expectEqual(idle_id, placedImageId(reverted_sub.surface).?);

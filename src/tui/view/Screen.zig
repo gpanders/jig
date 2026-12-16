@@ -33,6 +33,8 @@ footer_rows: []const []const row_view.Segment = &.{},
 /// The open dialogs.
 dialogs: ?*dialog_view.Dialogs = null,
 info: ?*Info = null,
+/// The text of the toast that shows over the focused pane's transcript.
+toast: ?[]const u8 = null,
 icons: ?*ui_icons.Icons = null,
 /// True when the terminal supports Unicode image placeholders with truecolor.
 placeholders: bool = false,
@@ -215,6 +217,7 @@ pub fn render(self: *Screen, win: vaxis.Window, panes: []const Pane) !void {
         pane.view.builder.placeholders = self.placeholders;
         try pane.view.prepare(pane.transcript, pane.editor, rect.width, screen.width_method);
         pane.view.overlaid = covered;
+        pane.view.toast = if (pane.focused) self.toast else null;
         pane.view.prompt.cursor = self.look.cursor;
         if (pane.focused) focused = pane;
     }
@@ -732,6 +735,7 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
         self.dragging_tab = null;
     }
     var hints_bottom: u16 = 0;
+    var toast: ?vxfw.SubSurface = null;
     var pane_buttons: std.ArrayList(PaneButton) = .empty;
     for (self.panes, 0..) |pane, pane_index| {
         const rect = clip(pane.rect, pane_bounds);
@@ -760,6 +764,11 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
         if (pane.focused) {
             hints_bottom = rect.y +| bar_rows +| view.hints_bottom;
             now_ms = view.builder.now_ms;
+            if (view.toast_pill) |pill| toast = .{
+                .origin = .{ .row = pill.origin.row + rect.y + bar_rows, .col = pill.origin.col + rect.x },
+                .surface = pill.surface,
+                .z_index = pill.z_index,
+            };
         }
     }
     for (self.dividers) |divider| {
@@ -830,6 +839,7 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
             try set.drawModals(ctx, self.widget(), &self.theme, self.look.cursor, size),
         );
     }
+    if (toast) |placed| try children.append(ctx.arena, placed);
     self.pane_buttons = pane_buttons.items;
     surface.children = children.items;
     return surface;
