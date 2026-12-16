@@ -6,6 +6,7 @@ const std = @import("std");
 
 const protocol = @import("../protocol/protocol.zig");
 const wire = @import("../protocol/wire.zig");
+const Locked = @import("../base/Locked.zig").Locked;
 const logging = @import("../base/log.zig");
 const Hangup = @import("../core/connection.zig").Hangup;
 const Core = @import("../core/core.zig").Core;
@@ -36,26 +37,61 @@ pub const CoreEnd = struct {
     out: *Io.Writer,
     /// Gets one line of text for each problem.
     log: *Io.Writer,
-    /// The id of the `restart` or `stop` that `serve` waits for, or `none`.
-    waiting: std.atomic.Value(u64) = .init(none),
-    settled: Io.Event = .unset,
-    /// The core took a `stop`, so `serve` ends.
-    stopped: std.atomic.Value(bool) = .init(false),
     /// Guards `out`.
     writing: Io.Mutex = .init,
     /// The longest line that `serve` reads. It skips longer lines.
     max_line: usize = 64 << 20,
     /// A line that `serve` takes before it reads its input.
     unread: []const u8 = "",
-    /// The `serve` of `serveUntilHangup` returned, or the connection was
-    /// hung up. It stays set, so `serveUntilHangup` runs once.
-    ended: Io.Event = .unset,
-    hung: std.atomic.Value(bool) = .init(false),
-    serving_active: std.atomic.Value(bool) = .init(false),
-    paused: std.atomic.Value(bool) = .init(false),
-    pause_ready: Io.Event = .unset,
+    state: Locked(State) = .init(.{ .direct = .open }),
 
-    const none = std.math.maxInt(u64);
+    pub const State = union(enum) {
+        /// No `serveUntilHangup` loop supervises this end.
+        direct: RequestWait,
+        /// `serveUntilHangup` supervises this end and is not paused.
+        supervised: Supervised,
+        /// `pauseReading` requested the reader to stop before exec.
+        pausing: struct { reader_running: bool },
+        /// `serveUntilHangup` canceled the reader and is parked until `readOn` or `hangup`.
+        paused,
+        /// An accepted `stop` completed; reading ends cleanly.
+        stopped,
+        /// `hangup` ended the connection; terminal.
+        hung,
+
+        const RequestWait = union(enum) {
+            open,
+            settling: protocol.RequestId,
+        };
+
+        const Supervised = struct {
+            reader_running: bool = false,
+            wait: RequestWait = .open,
+        };
+
+        fn waitSlot(self: *State) ?*RequestWait {
+            return switch (self.*) {
+                .direct => |*w| w,
+                .supervised => |*s| &s.wait,
+                .pausing, .paused, .stopped, .hung => null,
+            };
+        }
+
+        fn isSettling(self: *const State, id: protocol.RequestId) bool {
+            return switch (self.*) {
+                .direct => |w| w == .settling and w.settling == id,
+                .supervised => |s| s.wait == .settling and s.wait.settling == id,
+                .pausing, .paused, .stopped, .hung => false,
+            };
+        }
+
+        fn clearSettling(self: *State, id: protocol.RequestId) bool {
+            const slot = self.waitSlot() orelse return false;
+            if (slot.* != .settling or slot.settling != id) return false;
+            slot.* = .open;
+            return true;
+        }
+    };
 
     /// Where the core sends its messages. A message is on its way to the client
     /// when `send` returns.
@@ -66,27 +102,50 @@ pub const CoreEnd = struct {
     fn send(ctx: *anyopaque, delivery: protocol.Delivery) bool {
         const self: *CoreEnd = @ptrCast(@alignCast(ctx));
         const message = delivery.message;
-        const outcome: ?protocol.Response.Outcome = if (message == .response and
-            self.waiting.load(.acquire) == message.response.id) message.response.outcome else null;
         const written = if (self.writing.lock(self.io)) |_| locked: {
             defer self.writing.unlock(self.io);
             break :locked write(self.out, delivery);
         } else |_| false;
-        if (outcome) |answer| switch (answer) {
-            .err => self.readOn(),
-            .result => |result| switch (result) {
-                .stop => {
-                    self.stopped.store(true, .release);
-                    self.readOn();
-                },
-                .restart => |r| if (r != .restarting) self.readOn(),
-                else => {},
-            },
-        };
-        // Without output, no answer to a restart can come.
-        if (!written) self.readOn();
+        if (!written) {
+            self.onWriteFailed();
+        } else if (message == .response) {
+            self.onResponse(message.response.id, message.response.outcome);
+        }
         if (written) message.deinit(self.gpa);
         return written;
+    }
+
+    fn onResponse(self: *CoreEnd, id: protocol.RequestId, outcome: protocol.Response.Outcome) void {
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        if (!guard.value.isSettling(id)) return;
+        switch (outcome) {
+            .err => {
+                _ = guard.value.clearSettling(id);
+                guard.broadcast(self.io);
+            },
+            .result => |result| switch (result) {
+                .stop => {
+                    guard.value.* = .stopped;
+                    guard.broadcast(self.io);
+                },
+                .restart => |r| if (r != .restarting) {
+                    _ = guard.value.clearSettling(id);
+                    guard.broadcast(self.io);
+                },
+                else => {},
+            },
+        }
+    }
+
+    fn onWriteFailed(self: *CoreEnd) void {
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        const slot = guard.value.waitSlot() orelse return;
+        if (slot.* == .settling) {
+            slot.* = .open;
+            guard.broadcast(self.io);
+        }
     }
 
     fn write(out: *Io.Writer, delivery: protocol.Delivery) bool {
@@ -98,23 +157,47 @@ pub const CoreEnd = struct {
     /// Lets `serve` read again after a `restart` that did not happen or was
     /// latched for later.
     pub fn readOn(self: *CoreEnd) void {
-        self.waiting.store(none, .release);
-        self.paused.store(false, .release);
-        self.settled.set(self.io);
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        switch (guard.value.*) {
+            .direct => |*w| if (w.* == .settling) {
+                w.* = .open;
+                guard.broadcast(self.io);
+            },
+            .supervised => |*s| if (s.wait == .settling) {
+                s.wait = .open;
+                guard.broadcast(self.io);
+            },
+            .pausing => |p| {
+                guard.value.* = .{ .supervised = .{ .reader_running = p.reader_running } };
+                guard.broadcast(self.io);
+            },
+            .paused => {
+                guard.value.* = .{ .supervised = .{} };
+                guard.broadcast(self.io);
+            },
+            .stopped, .hung => {},
+        }
     }
 
     /// Stops `serveUntilHangup` from reading input before a latched restart
     /// execs so bytes written by the re-attaching UI stay buffered for the new
     /// core. Call `readOn` if exec fails.
     pub fn pauseReading(self: *CoreEnd) void {
-        if (!self.serving_active.load(.acquire)) return;
-        if (self.waiting.load(.acquire) != none) return;
-        if (self.paused.load(.acquire)) return;
-        self.settled.reset();
-        self.pause_ready.reset();
-        self.paused.store(true, .release);
-        self.ended.set(self.io);
-        self.pause_ready.waitUncancelable(self.io);
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        switch (guard.value.*) {
+            .supervised => |s| {
+                if (s.wait == .settling) return;
+                guard.value.* = .{ .pausing = .{ .reader_running = s.reader_running } };
+                guard.broadcast(self.io);
+            },
+            .pausing => {},
+            .direct, .paused, .stopped, .hung => return,
+        }
+        while (guard.value.* == .pausing) {
+            guard.waitUncancelable(self.io);
+        }
     }
 
     /// Forwards requests from `in` to `core` until EOF, using `sink()` as the
@@ -129,7 +212,9 @@ pub const CoreEnd = struct {
         in: *Io.Reader,
         core: protocol.Sink(Request, .nonblocking),
     ) ServeError!void {
-        if (self.unread.len > 0 and try self.take(self.unread, in, core)) return;
+        const unread = self.unread;
+        self.unread = "";
+        if (unread.len > 0 and try self.take(unread, in, core)) return;
         var line: Io.Writer.Allocating = .init(self.gpa);
         defer line.deinit();
         while (true) {
@@ -148,7 +233,7 @@ pub const CoreEnd = struct {
     }
 
     /// Passes the request on the line `text` to `core`. Returns true once
-    /// the core took a `stop`.
+    /// reading must stop (for example after an accepted `stop` or pause).
     fn take(
         self: *CoreEnd,
         text: []const u8,
@@ -177,17 +262,38 @@ pub const CoreEnd = struct {
             return false;
         }
         if (settles) {
-            self.settled.reset();
-            self.waiting.store(request.id, .release);
+            const guard = self.state.lock(self.io);
+            defer guard.unlock(self.io);
+            const slot = guard.value.waitSlot() orelse {
+                request.deinit(self.gpa);
+                return true;
+            };
+            std.debug.assert(slot.* == .open);
+            slot.* = .{ .settling = request.id };
         }
         if (!core.send(request)) {
+            if (settles) {
+                const guard = self.state.lock(self.io);
+                defer guard.unlock(self.io);
+                if (guard.value.clearSettling(request.id)) guard.broadcast(self.io);
+            }
             request.deinit(self.gpa);
             self.report("the core refused the request", text);
             return error.Refused;
         }
         if (settles) {
-            try self.settled.wait(self.io);
-            return self.stopped.load(.acquire);
+            const guard = self.state.lock(self.io);
+            defer guard.unlock(self.io);
+            while (guard.value.isSettling(request.id)) {
+                guard.wait(self.io) catch |err| {
+                    if (guard.value.clearSettling(request.id)) guard.broadcast(self.io);
+                    return err;
+                };
+            }
+            return switch (guard.value.*) {
+                .stopped, .hung, .pausing, .paused => true,
+                .direct, .supervised => false,
+            };
         }
         return false;
     }
@@ -199,9 +305,10 @@ pub const CoreEnd = struct {
 
     fn hangUp(ctx: *anyopaque) void {
         const self: *CoreEnd = @ptrCast(@alignCast(ctx));
-        self.hung.store(true, .release);
-        self.ended.set(self.io);
-        self.settled.set(self.io);
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        guard.value.* = .hung;
+        guard.broadcast(self.io);
     }
 
     /// Like `serve`, but also returns once `hangup` runs, even while `in`
@@ -211,37 +318,113 @@ pub const CoreEnd = struct {
         in: *Io.Reader,
         core: protocol.Sink(Request, .nonblocking),
     ) (ServeError || error{ConcurrencyUnavailable})!void {
-        self.serving_active.store(true, .release);
-        defer {
-            self.serving_active.store(false, .release);
-            self.pause_ready.set(self.io);
+        {
+            const guard = self.state.lock(self.io);
+            defer guard.unlock(self.io);
+            switch (guard.value.*) {
+                .hung, .stopped => return,
+                .direct => |wait| guard.value.* = .{ .supervised = .{ .wait = wait } },
+                .supervised, .pausing, .paused => unreachable,
+            }
         }
+        defer {
+            const guard = self.state.lock(self.io);
+            defer guard.unlock(self.io);
+            switch (guard.value.*) {
+                .hung, .stopped => {},
+                .supervised => |s| {
+                    std.debug.assert(!s.reader_running);
+                    guard.value.* = .{ .direct = s.wait };
+                },
+                .pausing => |p| {
+                    std.debug.assert(!p.reader_running);
+                    guard.value.* = .{ .direct = .open };
+                },
+                .paused => guard.value.* = .{ .direct = .open },
+                .direct => unreachable,
+            }
+            guard.broadcast(self.io);
+        }
+
+        const WaitOutcome = enum { reader_exited, pause, hung, stopped };
+
         while (true) {
-            self.ended.reset();
-            if (self.hung.load(.acquire)) return;
-            if (self.paused.load(.acquire)) {
-                self.pause_ready.set(self.io);
-                self.settled.wait(self.io) catch return error.Canceled;
-                if (self.hung.load(.acquire)) return;
-                continue;
+            {
+                const guard = self.state.lock(self.io);
+                defer guard.unlock(self.io);
+                while (true) switch (guard.value.*) {
+                    .hung, .stopped => return,
+                    .pausing => |p| {
+                        std.debug.assert(!p.reader_running);
+                        guard.value.* = .paused;
+                        guard.broadcast(self.io);
+                    },
+                    .paused => try guard.wait(self.io),
+                    .supervised => |*s| {
+                        std.debug.assert(!s.reader_running);
+                        s.reader_running = true;
+                        break;
+                    },
+                    .direct => unreachable,
+                };
             }
-            var serving = try self.io.concurrent(serveThenEnd, .{ self, in, core });
-            const waited = self.ended.wait(self.io);
+
+            var serving = self.io.concurrent(serveThenEnd, .{ self, in, core }) catch |err| {
+                self.readerStopped();
+                return err;
+            };
+            const waited: Io.Cancelable!WaitOutcome = wait: {
+                const guard = self.state.lock(self.io);
+                defer guard.unlock(self.io);
+                while (true) switch (guard.value.*) {
+                    .supervised => |s| {
+                        if (!s.reader_running) break :wait .reader_exited;
+                        guard.wait(self.io) catch |err| break :wait err;
+                    },
+                    .pausing => break :wait .pause,
+                    .hung => break :wait .hung,
+                    .stopped => break :wait .stopped,
+                    .direct, .paused => unreachable,
+                };
+            };
             const served = serving.cancel(self.io);
-            try waited;
-            if (self.hung.load(.acquire)) return;
-            if (self.paused.load(.acquire)) {
-                self.pause_ready.set(self.io);
-                self.settled.wait(self.io) catch return error.Canceled;
-                if (self.hung.load(.acquire)) return;
-                continue;
+            const outcome = try waited;
+
+            switch (outcome) {
+                .hung, .stopped => return,
+                .pause => {
+                    const guard = self.state.lock(self.io);
+                    defer guard.unlock(self.io);
+                    switch (guard.value.*) {
+                        .hung, .stopped => return,
+                        .pausing => |p| {
+                            std.debug.assert(!p.reader_running);
+                            guard.value.* = .paused;
+                            guard.broadcast(self.io);
+                        },
+                        .supervised => |s| std.debug.assert(!s.reader_running),
+                        .paused, .direct => unreachable,
+                    }
+                },
+                .reader_exited => return served,
             }
-            return served;
         }
     }
 
+    fn readerStopped(self: *CoreEnd) void {
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        switch (guard.value.*) {
+            .supervised => |*s| s.reader_running = false,
+            .pausing => |*p| p.reader_running = false,
+            .stopped, .hung => {},
+            .direct, .paused => unreachable,
+        }
+        guard.broadcast(self.io);
+    }
+
     fn serveThenEnd(self: *CoreEnd, in: *Io.Reader, core: protocol.Sink(Request, .nonblocking)) ServeError!void {
-        defer self.ended.set(self.io);
+        defer self.readerStopped();
         return self.serve(in, core);
     }
 
@@ -1073,6 +1256,134 @@ test "a restart whose answer cannot be written ends the wait of the core's end" 
     try requests.waitForLen(1);
     const busy: protocol.Response = .{ .id = 1, .outcome = .{ .err = .{ .code = .busy } } };
     try testing.expect(!end.sink().send(.{ .message = .{ .response = busy } }));
+    try serving.await(io);
+}
+
+test "pauseReading right after a latched restart settles does not panic and pauses subsequent input" {
+    const io = testing.io;
+    var pipe: TestPipe = try .open();
+    defer pipe.read.close(io);
+    var write_open = true;
+    defer if (write_open) pipe.write.close(io);
+    var buffer: [64]u8 = undefined;
+    var in = pipe.read.readerStreaming(io, &buffer);
+    var fixture: CoreFixture = undefined;
+    fixture.init(io);
+    defer fixture.deinit();
+    var requests: Requests = .{ .io = io };
+    defer requests.deinit();
+    var serving = try io.concurrent(
+        CoreEnd.serveUntilHangup,
+        .{ &fixture.end, &in.interface, requests.nonblockingSink() },
+    );
+    defer _ = serving.cancel(io) catch {};
+
+    var expected: usize = 0;
+    for (0..32) |iter| {
+        const restart_id: protocol.RequestId = @intCast(iter * 2 + 1);
+        const next_id: protocol.RequestId = restart_id + 1;
+        var restart_buf: [64]u8 = undefined;
+        const restart_line = try std.mem.print(
+            &restart_buf,
+            "{{\"id\":{d},\"method\":\"restart\"}}\n",
+            .{restart_id},
+        );
+        try pipe.write.writeStreamingAll(io, restart_line);
+        expected += 1;
+        try requests.waitForLen(expected);
+
+        const reason = try testing.allocator.dupe(u8, "busy");
+        const latched: protocol.Response = .{
+            .id = restart_id,
+            .outcome = .{ .result = .{ .restart = .{ .pending = reason } } },
+        };
+        try testing.expect(fixture.end.sink().send(.{ .message = .{ .response = latched } }));
+        fixture.end.pauseReading();
+
+        var next_buf: [64]u8 = undefined;
+        const next_line = try std.mem.print(
+            &next_buf,
+            "{{\"id\":{d},\"method\":\"interrupt\",\"params\":\"a\"}}\n",
+            .{next_id},
+        );
+        try pipe.write.writeStreamingAll(io, next_line);
+        requests.collect();
+        try testing.expectEqual(expected, requests.events.items.len);
+
+        fixture.end.readOn();
+        expected += 1;
+        try requests.waitForLen(expected);
+        try testing.expectEqual(next_id, requests.events.items[expected - 1].id);
+    }
+
+    write_open = false;
+    pipe.write.close(io);
+    try serving.await(io);
+}
+
+test "hangup while paused unblocks serveUntilHangup" {
+    const io = testing.io;
+    var pipe: TestPipe = try .open();
+    defer pipe.read.close(io);
+    defer pipe.write.close(io);
+    var buffer: [64]u8 = undefined;
+    var in = pipe.read.readerStreaming(io, &buffer);
+    var fixture: CoreFixture = undefined;
+    fixture.init(io);
+    defer fixture.deinit();
+    var requests: Requests = .{ .io = io };
+    defer requests.deinit();
+    var serving = try io.concurrent(
+        CoreEnd.serveUntilHangup,
+        .{ &fixture.end, &in.interface, requests.nonblockingSink() },
+    );
+    defer _ = serving.cancel(io) catch {};
+
+    try pipe.write.writeStreamingAll(io, "{\"id\":1,\"method\":\"interrupt\",\"params\":\"a\"}\n");
+    try requests.waitForLen(1);
+
+    fixture.end.pauseReading();
+    const h = fixture.end.hangup();
+    h.run(h.ctx);
+    try serving.await(io);
+}
+
+test "pauseReading during a direct restart leaves the restart wait intact until readOn" {
+    const io = testing.io;
+    var pipe: TestPipe = try .open();
+    defer pipe.read.close(io);
+    var write_open = true;
+    defer if (write_open) pipe.write.close(io);
+    var buffer: [64]u8 = undefined;
+    var in = pipe.read.readerStreaming(io, &buffer);
+    var fixture: CoreFixture = undefined;
+    fixture.init(io);
+    defer fixture.deinit();
+    var requests: Requests = .{ .io = io };
+    defer requests.deinit();
+    var serving = try io.concurrent(
+        CoreEnd.serveUntilHangup,
+        .{ &fixture.end, &in.interface, requests.nonblockingSink() },
+    );
+    defer _ = serving.cancel(io) catch {};
+
+    try pipe.write.writeStreamingAll(io, "{\"id\":1,\"method\":\"restart\"}\n");
+    try requests.waitForLen(1);
+
+    fixture.end.pauseReading();
+    const restarting: protocol.Response = .{ .id = 1, .outcome = .{ .result = .{ .restart = .restarting } } };
+    try testing.expect(fixture.end.sink().send(.{ .message = .{ .response = restarting } }));
+
+    try pipe.write.writeStreamingAll(io, "{\"id\":2,\"method\":\"interrupt\",\"params\":\"a\"}\n");
+    requests.collect();
+    try testing.expectEqual(1, requests.events.items.len);
+
+    fixture.end.readOn();
+    try requests.waitForLen(2);
+    try testing.expectEqual(2, requests.events.items[1].id);
+
+    write_open = false;
+    pipe.write.close(io);
     try serving.await(io);
 }
 

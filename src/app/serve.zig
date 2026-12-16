@@ -1731,8 +1731,9 @@ test "a restart that cannot start the program lets the core's end read on" {
         .end = &end,
     };
 
+    _ = end.state.swap(testing.io, .{ .direct = .{ .settling = 1 } });
     try testing.expectEqual(error.FileNotFound, Replacer.run(&replacer, "", null, .low));
-    try testing.expect(end.settled.isSet());
+    try testing.expectEqual(remote.CoreEnd.State{ .direct = .open }, end.state.load(testing.io));
 }
 
 test "BinaryFingerprint detects unchanged, replaced, modified, and touched files" {
