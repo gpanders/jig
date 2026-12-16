@@ -11,6 +11,7 @@ const agents = @import("../prompt/agents.zig");
 const config = @import("../providers/config.zig");
 const lua = @import("lua.zig");
 const LuaActor = @import("LuaActor.zig");
+const Locked = @import("../base/Locked.zig").Locked;
 const trace = @import("../base/trace.zig");
 const mcp = @import("../tools/mcp.zig");
 const models = @import("../providers/models.zig");
@@ -145,15 +146,7 @@ pub const Host = struct {
     tool_registry: ?*const registry.Registry = null,
     /// Optional clock override in Unix milliseconds (used by tests).
     now_ms: ?*const std.atomic.Value(i64) = null,
-    /// Optional monotonic clock override in nanoseconds for timers (used by tests).
-    timer_now_ns: ?*const std.atomic.Value(i64) = null,
-    timers_lock: Io.Mutex = .init,
-    timers_idle: Io.Condition = .init,
-    timers: std.ArrayList(Timer) = .empty,
-    next_timer_id: u32 = 1,
-    running_timers: u32 = 0,
-    timers_started: bool = false,
-    timers_stopping: bool = false,
+    timers: Locked(TimerState) = .init(.{}),
     next_tool_run_id: u64 = 1,
     /// Hash of the last UI option function error, or 0 after all functions succeed.
     const Running = struct {
@@ -168,6 +161,22 @@ pub const Host = struct {
 
     const Rendering = struct {
         ctx: tools.RenderContext,
+    };
+
+    const TimerState = struct {
+        /// Optional monotonic clock override in nanoseconds for timers (used by tests).
+        now_ns: ?*const std.atomic.Value(i64) = null,
+        entries: std.ArrayList(Timer) = .empty,
+        next_id: u32 = 1,
+        running: u32 = 0,
+        phase: Phase = .pending,
+
+        const Phase = enum { pending, started, stopping };
+
+        fn now(self: *const TimerState, io: Io) Io.Timestamp {
+            if (self.now_ns) |clock| return .{ .nanoseconds = clock.load(.acquire) };
+            return Io.Timestamp.now(io, .awake);
+        }
     };
 
     const Timer = struct {
@@ -788,27 +797,25 @@ pub const Host = struct {
 
     /// Sets an optional monotonic clock override in nanoseconds (used by tests).
     pub fn setTimerClock(self: *Host, clock: ?*const std.atomic.Value(i64)) void {
-        self.timers_lock.lockUncancelable(self.io);
-        defer self.timers_lock.unlock(self.io);
-        self.timer_now_ns = clock;
+        const guard = self.timers.lock(self.io);
+        defer guard.unlock(self.io);
+        guard.value.now_ns = clock;
     }
 
     /// Enables timer dispatch once the host is wired to its core.
     pub fn startTimers(self: *Host) void {
         {
-            self.timers_lock.lockUncancelable(self.io);
-            defer self.timers_lock.unlock(self.io);
-            if (self.timers_stopping) return;
-            self.timers_started = true;
+            const guard = self.timers.lock(self.io);
+            defer guard.unlock(self.io);
+            if (guard.value.phase != .pending) return;
+            guard.value.phase = .started;
         }
         self.lua_actor.wake();
     }
 
     /// Whether no timer callback is currently running on this host.
     pub fn timersIdle(self: *Host) bool {
-        self.timers_lock.lockUncancelable(self.io);
-        defer self.timers_lock.unlock(self.io);
-        return self.running_timers == 0;
+        return self.timers.load(self.io).running == 0;
     }
 
     /// Stops all pending and in-flight timers. Returns whether all timer
@@ -818,30 +825,30 @@ pub const Host = struct {
     /// - positive duration: wait up to `timeout` for active callbacks to finish.
     pub fn stopTimers(self: *Host, timeout: ?Io.Duration) bool {
         {
-            self.timers_lock.lockUncancelable(self.io);
-            defer self.timers_lock.unlock(self.io);
-            self.timers_stopping = true;
+            const guard = self.timers.lock(self.io);
+            defer guard.unlock(self.io);
+            guard.value.phase = .stopping;
         }
         self.stopPosted(.timer);
         self.lua_actor.wake();
-        self.timers_lock.lockUncancelable(self.io);
-        defer self.timers_lock.unlock(self.io);
+        const guard = self.timers.lock(self.io);
+        defer guard.unlock(self.io);
         if (timeout) |dur| {
-            if (dur.nanoseconds == 0) return self.running_timers == 0;
+            if (dur.nanoseconds == 0) return guard.value.running == 0;
             const deadline = Io.Timeout.toDeadline(
                 .{ .duration = .{ .raw = dur, .clock = .awake } },
                 self.io,
             );
-            while (self.running_timers > 0) {
-                self.timers_idle.waitTimeout(self.io, &self.timers_lock, deadline) catch |err| switch (err) {
-                    error.Timeout => return self.running_timers == 0,
+            while (guard.value.running > 0) {
+                guard.waitTimeout(self.io, deadline) catch |err| switch (err) {
+                    error.Timeout => return guard.value.running == 0,
                     error.Canceled => continue,
                 };
             }
             return true;
         }
-        while (self.running_timers > 0) {
-            self.timers_idle.waitUncancelable(self.io, &self.timers_lock);
+        while (guard.value.running > 0) {
+            guard.waitUncancelable(self.io);
         }
         return true;
     }
@@ -851,10 +858,10 @@ pub const Host = struct {
         self.stopPosted(null);
         self.lua_actor.deinit();
         self.stage = .ending;
-        for (self.timers.items) |timer| {
+        for (self.timers.inner.entries.items) |timer| {
             if (timer.agent_id) |id| self.gpa.free(id);
         }
-        self.timers.deinit(self.gpa);
+        self.timers.inner.entries.deinit(self.gpa);
         var waits = self.waits.valueIterator();
         while (waits.next()) |wait| if (wait.reason) |reason| self.gpa.free(reason);
         self.waits.deinit(self.gpa);
@@ -2116,22 +2123,15 @@ pub const Host = struct {
         }
     };
 
-    fn timerNowLocked(self: *const Host) Io.Timestamp {
-        if (self.timer_now_ns) |clock| return .{ .nanoseconds = clock.load(.acquire) };
-        return Io.Timestamp.now(self.io, .awake);
-    }
-
     fn isTimersStopping(self: *Host) bool {
-        self.timers_lock.lockUncancelable(self.io);
-        defer self.timers_lock.unlock(self.io);
-        return self.timers_stopping;
+        return self.timers.load(self.io).phase == .stopping;
     }
 
     fn isTimerRunning(self: *Host, id: u32) bool {
-        self.timers_lock.lockUncancelable(self.io);
-        defer self.timers_lock.unlock(self.io);
-        if (self.timers_stopping) return false;
-        for (self.timers.items) |timer| {
+        const guard = self.timers.lock(self.io);
+        defer guard.unlock(self.io);
+        if (guard.value.phase == .stopping) return false;
+        for (guard.value.entries.items) |timer| {
             if (timer.id == id) return timer.state == .running;
         }
         return false;
@@ -2143,12 +2143,13 @@ pub const Host = struct {
         while (true) {
             var count: usize = 0;
             {
-                self.timers_lock.lockUncancelable(self.io);
-                defer self.timers_lock.unlock(self.io);
+                const guard = self.timers.lock(self.io);
+                defer guard.unlock(self.io);
+                const entries = &guard.value.entries;
                 var i: usize = 0;
-                while (i < self.timers.items.len and count < refs.len) {
-                    if (self.timers.items[i].state == .canceled) {
-                        const removed = self.timers.swapRemove(i);
+                while (i < entries.items.len and count < refs.len) {
+                    if (entries.items[i].state == .canceled) {
+                        const removed = entries.swapRemove(i);
                         if (removed.agent_id) |owner| self.gpa.free(owner);
                         if (removed.function != c.LUA_NOREF) {
                             refs[count] = removed.function;
@@ -2166,11 +2167,12 @@ pub const Host = struct {
 
     fn nextTimerDeadline(ctx: *anyopaque) ?Io.Timestamp {
         const self: *Host = @ptrCast(@alignCast(ctx));
-        self.timers_lock.lockUncancelable(self.io);
-        defer self.timers_lock.unlock(self.io);
-        if (!self.timers_started or self.timers_stopping) return null;
+        const guard = self.timers.lock(self.io);
+        defer guard.unlock(self.io);
+        const timers = guard.value;
+        if (timers.phase != .started) return null;
         var earliest: ?Io.Timestamp = null;
-        for (self.timers.items) |timer| {
+        for (timers.entries.items) |timer| {
             if (timer.state == .canceled) return Io.Timestamp.zero;
             if (timer.state != .armed) continue;
             if (earliest == null or timer.due.nanoseconds < earliest.?.nanoseconds) {
@@ -2178,8 +2180,8 @@ pub const Host = struct {
             }
         }
         const due = earliest orelse return null;
-        if (self.timer_now_ns != null) {
-            return if (due.nanoseconds <= self.timerNowLocked().nanoseconds) Io.Timestamp.zero else null;
+        if (timers.now_ns != null) {
+            return if (due.nanoseconds <= timers.now(self.io).nanoseconds) Io.Timestamp.zero else null;
         }
         return due;
     }
@@ -2192,16 +2194,17 @@ pub const Host = struct {
         while (true) {
             var count: usize = 0;
             {
-                self.timers_lock.lockUncancelable(self.io);
-                defer self.timers_lock.unlock(self.io);
-                if (!self.timers_started or self.timers_stopping) return;
-                const now = self.timerNowLocked();
-                for (self.timers.items) |*timer| {
+                const guard = self.timers.lock(self.io);
+                defer guard.unlock(self.io);
+                const timers = guard.value;
+                if (timers.phase != .started) return;
+                const now = timers.now(self.io);
+                for (timers.entries.items) |*timer| {
                     if (count == batch.len) break;
                     if (timer.state != .armed) continue;
                     if (timer.due.nanoseconds > now.nanoseconds) continue;
                     timer.state = .running;
-                    self.running_timers += 1;
+                    timers.running += 1;
                     batch[count] = .{ .id = timer.id, .function = timer.function, .agent_id = timer.agent_id };
                     count += 1;
                 }
@@ -2237,23 +2240,24 @@ pub const Host = struct {
     fn finishTimer(self: *Host, id: u32) void {
         var unref: i32 = c.LUA_NOREF;
         {
-            self.timers_lock.lockUncancelable(self.io);
-            defer self.timers_lock.unlock(self.io);
-            assert(self.running_timers > 0);
-            self.running_timers -= 1;
-            if (self.running_timers == 0) self.timers_idle.broadcast(self.io);
-            for (self.timers.items, 0..) |*timer, idx| {
+            const guard = self.timers.lock(self.io);
+            defer guard.unlock(self.io);
+            const timers = guard.value;
+            assert(timers.running > 0);
+            timers.running -= 1;
+            if (timers.running == 0) guard.broadcast(self.io);
+            for (timers.entries.items, 0..) |*timer, idx| {
                 if (timer.id != id) continue;
-                if (timer.state == .running and !self.timers_stopping) {
+                if (timer.state == .running and timers.phase != .stopping) {
                     if (timer.interval_ns) |interval| {
                         timer.state = .armed;
-                        timer.due = self.timerNowLocked().addDuration(.{ .nanoseconds = interval });
+                        timer.due = timers.now(self.io).addDuration(.{ .nanoseconds = interval });
                         return;
                     }
                 }
                 unref = timer.function;
                 if (timer.agent_id) |owner| self.gpa.free(owner);
-                _ = self.timers.swapRemove(idx);
+                _ = timers.entries.swapRemove(idx);
                 break;
             }
         }
@@ -4900,20 +4904,21 @@ fn createTimer(state: State, repeating: bool, owner_agent: ?[]const u8) c_int {
     } else null;
 
     const outcome: union(enum) { ok: u32, too_many, oom } = blk: {
-        host.timers_lock.lockUncancelable(host.io);
-        defer host.timers_lock.unlock(host.io);
-        if (host.timers_stopping) break :blk .{ .ok = 0 };
+        const guard = host.timers.lock(host.io);
+        defer guard.unlock(host.io);
+        const timers = guard.value;
+        if (timers.phase == .stopping) break :blk .{ .ok = 0 };
         var active_count: u32 = 0;
-        for (host.timers.items) |timer| {
+        for (timers.entries.items) |timer| {
             if (timer.state == .armed or timer.state == .running) active_count += 1;
         }
         if (active_count >= max_timers) break :blk .too_many;
-        const assigned = host.next_timer_id;
-        host.next_timer_id = if (assigned == std.math.maxInt(u32)) 1 else assigned + 1;
-        host.timers.append(host.gpa, .{
+        const assigned = timers.next_id;
+        timers.next_id = if (assigned == std.math.maxInt(u32)) 1 else assigned + 1;
+        timers.entries.append(host.gpa, .{
             .id = assigned,
             .function = ref,
-            .due = host.timerNowLocked().addDuration(.{ .nanoseconds = delay_ns }),
+            .due = timers.now(host.io).addDuration(.{ .nanoseconds = delay_ns }),
             .interval_ns = interval_ns,
             .agent_id = owned_agent,
         }) catch break :blk .oom;
@@ -4973,15 +4978,16 @@ fn timerCancel(state_or_null: ?State) callconv(.c) c_int {
 
     var unref: i32 = c.LUA_NOREF;
     {
-        host.timers_lock.lockUncancelable(host.io);
-        defer host.timers_lock.unlock(host.io);
-        for (host.timers.items, 0..) |*timer, idx| {
+        const guard = host.timers.lock(host.io);
+        defer guard.unlock(host.io);
+        const entries = &guard.value.entries;
+        for (entries.items, 0..) |*timer, idx| {
             if (timer.id != id) continue;
             switch (timer.state) {
                 .armed => {
                     unref = timer.function;
                     if (timer.agent_id) |owner| host.gpa.free(owner);
-                    _ = host.timers.swapRemove(idx);
+                    _ = entries.swapRemove(idx);
                 },
                 .running => timer.state = .canceling,
                 .canceled, .canceling => {},
