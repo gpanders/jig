@@ -940,7 +940,7 @@ const spinner_frame_svgs: [spinner_frame_count][]const u8 = blk: {
     var svgs: [spinner_frame_count][]const u8 = undefined;
     const cx: f64 = 12.0;
     const cy: f64 = 12.0;
-    const r: f64 = 8.5;
+    const r: f64 = 10.0;
     const span: f64 = std.math.tau * 2.0 / 3.0;
     for (0..spinner_frame_count) |i| {
         const start = std.math.tau * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(spinner_frame_count));
@@ -951,8 +951,8 @@ const spinner_frame_svgs: [spinner_frame_count][]const u8 = blk: {
         const ey = cy + r * @sin(end);
         svgs[i] = std.fmt.comptimePrint(
             "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" " ++
-                "stroke-width=\"2.6\" stroke-linecap=\"round\">" ++
-                "<path d=\"M{d:.3} {d:.3}A8.5 8.5 0 1 1 {d:.3} {d:.3}\"/></svg>",
+                "stroke-width=\"2.8\" stroke-linecap=\"round\">" ++
+                "<path d=\"M{d:.3} {d:.3}A10.0 10.0 0 1 1 {d:.3} {d:.3}\"/></svg>",
             .{ sx, sy, ex, ey },
         );
     }
@@ -1174,12 +1174,12 @@ const builtins = std.StaticStringMap([]const u8).initComptime(.{
     .{
         "dot-filled",
         "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
-            "<circle cx=\"6\" cy=\"12\" r=\"4.6\"/></svg>",
+            "<circle cx=\"6\" cy=\"12\" r=\"5.8\"/></svg>",
     },
     .{
         "dot-hollow",
         "<svg viewBox=\"0 0 12 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\">" ++
-            "<circle cx=\"6\" cy=\"12\" r=\"4.2\"/></svg>",
+            "<circle cx=\"6\" cy=\"12\" r=\"4.9\"/></svg>",
     },
     .{
         "chevron-right",
