@@ -12,7 +12,6 @@ const protocol = @import("../../protocol/protocol.zig");
 const Memo = @import("Memo.zig");
 const trace = @import("../../base/trace.zig");
 const view_tool = @import("tool.zig");
-const body_view = @import("body.zig");
 const view_text = @import("text.zig");
 const view_picture = @import("picture.zig");
 const gutters = @import("gutter.zig");
@@ -131,7 +130,7 @@ pub const Builder = struct {
         return if (index < self.places.len) self.places[index] else .{};
     }
 
-    fn hides(self: *const Builder, index: usize) bool {
+    pub fn hides(self: *const Builder, index: usize) bool {
         return self.placeOf(index).hidden or self.transcript.hides(&self.transcript.items.items[index]);
     }
 };
@@ -263,166 +262,6 @@ pub fn indexOf(surface: vxfw.Surface) ?usize {
     const item: *const Item = @ptrCast(@alignCast(surface.widget.userdata));
     return item.index;
 }
-
-/// An estimate of the rows of the whole transcript, for the size of the
-/// scrollbar's thumb. It changes only when the items or the width change,
-/// so the thumb keeps its size while the view scrolls.
-pub const Heights = struct {
-    gpa: std.mem.Allocator,
-    items: std.ArrayList(Estimate) = .empty,
-    /// Estimated rows before each item, and the total at the end.
-    before: std.ArrayList(u32) = .empty,
-
-    const Estimate = struct {
-        width: u16,
-        open: bool,
-        /// The most rows of an open body. 0 counts all.
-        limit: u16,
-        bytes: usize,
-        rows: u32,
-    };
-
-    pub fn init(gpa: std.mem.Allocator) Heights {
-        return .{ .gpa = gpa };
-    }
-
-    pub fn deinit(self: *Heights) void {
-        self.items.deinit(self.gpa);
-        self.before.deinit(self.gpa);
-        self.* = undefined;
-    }
-
-    /// The rows of the items at a text width of `width`, with the open body
-    /// of a call at most `rows` rows.
-    pub fn total(
-        self: *Heights,
-        transcript: *const transcripts.Transcript,
-        places: []const transcripts.Place,
-        rules: []const ?Divider,
-        width: u16,
-        rows: u16,
-    ) std.mem.Allocator.Error!u32 {
-        const items = transcript.items.items;
-        if (self.items.items.len > items.len) self.items.shrinkRetainingCapacity(items.len);
-        try self.items.ensureTotalCapacity(self.gpa, items.len);
-        self.before.clearRetainingCapacity();
-        try self.before.ensureTotalCapacity(self.gpa, items.len + 1);
-        var scratch: std.heap.ArenaAllocator = .init(self.gpa);
-        defer scratch.deinit();
-        var sum: u32 = 0;
-        var last: ?usize = null;
-        for (items, 0..) |*item, index| {
-            _ = scratch.reset(.retain_capacity);
-            const text, const open = shown(item);
-            const limit = if (item.* == .tool and !item.tool.full) rows else 0;
-            const fresh: Estimate = .{
-                .width = width,
-                .open = open,
-                .limit = limit,
-                .bytes = text.len,
-                .rows = undefined,
-            };
-            if (index == self.items.items.len) {
-                self.items.appendAssumeCapacity(fresh);
-                self.items.items[index].rows = try estimate(scratch.allocator(), item, width, limit);
-            } else {
-                const known = &self.items.items[index];
-                if (known.width != width or known.open != open or known.limit != limit or known.bytes != text.len) {
-                    known.* = fresh;
-                    known.rows = try estimate(scratch.allocator(), item, width, limit);
-                }
-            }
-            self.before.appendAssumeCapacity(sum);
-            const hidden = index < places.len and places[index].hidden;
-            if (hidden or transcript.hides(item)) continue;
-            var shown_rows = self.items.items[index].rows;
-            const above = last orelse items.len;
-            if (above == items.len or (item.* == .tool and items[above] == .tool)) {
-                shown_rows -|= 1;
-            } else if (index < rules.len and rules[index] != null) {
-                shown_rows += 2;
-            }
-            sum +|= shown_rows;
-            last = index;
-        }
-        self.before.appendAssumeCapacity(sum);
-        return sum;
-    }
-
-    /// Records that `count` items were inserted before the first item. The
-    /// next `total` estimates them.
-    pub fn insertedBefore(self: *Heights, count: usize) std.mem.Allocator.Error!void {
-        const slots = try self.items.addManyAt(self.gpa, 0, count);
-        @memset(slots, .{ .width = 0, .open = false, .limit = 0, .bytes = 0, .rows = 0 });
-    }
-
-    /// Row positions for the scroll bar, valid until the next `total`.
-    pub fn positions(self: *const Heights) vxfw.ScrollView.Heights {
-        return .{ .userdata = self, .rowsBeforeFn = rowsBefore };
-    }
-
-    fn rowsBefore(ptr: *const anyopaque, index: u32, _: u16) u32 {
-        const self: *const Heights = @ptrCast(@alignCast(ptr));
-        if (self.before.items.len == 0) return index;
-        return self.before.items[@min(index, self.before.items.len - 1)];
-    }
-
-    /// Item display text and expanded/collapsed state.
-    fn shown(item: *const transcripts.Transcript.Item) struct { []const u8, bool } {
-        return switch (item.*) {
-            .user => |*user| .{ user.prompt.text, true },
-            .assistant => |*reply| .{ reply.text.items, true },
-            .thinking => |*thinking| .{ thinking.text.items, thinking.open },
-            .notice => |*notice| .{ notice.text(), true },
-            .compaction => .{ "", true },
-            .event => |*event| .{ if (event.expanded.runs.len > 0) event.expanded.text else event.text, event.open },
-            .display => |*disp| .{ if (disp.expanded.text.len > 0) disp.expanded.text else disp.title, disp.open },
-            .tool => |tool| .{
-                if (tool.streams())
-                    tool.output.items
-                else if (tool.held == .running)
-                    ""
-                else if (tool.expanded.text.len > 0)
-                    tool.expanded.text
-                else
-                    body_view.estimateText(tool.source),
-                tool.open,
-            },
-        };
-    }
-
-    /// Estimates item height at `width` (including top separator row), capping
-    /// open tool calls at `limit` rows.
-    fn estimate(
-        scratch: std.mem.Allocator,
-        item: *const transcripts.Transcript.Item,
-        width: u16,
-        limit: u16,
-    ) std.mem.Allocator.Error!u32 {
-        const text, const open = shown(item);
-        if (!open) return 2;
-        switch (item.*) {
-            .assistant, .thinking => return 1 + try view_markdown.rowCount(scratch, text, width, .join),
-            .user => |user| if (user.pictures.len == 0 and text.len > 0) {
-                const from: u32 = if (user.prompt.from.len > 0) 2 else 0;
-                return 1 + from + try view_markdown.rowCount(scratch, text, width, .keep);
-            },
-            else => {},
-        }
-        const lines: u32 = @intCast(std.mem.count(u8, text, "\n") + 1 + text.len / @max(width, 1));
-        const rows: u32 = switch (item.*) {
-            .event => if (item.event.expanded.runs.len > 0) 3 + lines else lines,
-            .display => blk: {
-                if (!item.display.expandable()) break :blk 1;
-                const body_lines: u32 = if (item.display.expanded.text.len > 0) lines else 0;
-                break :blk 4 + body_lines + @as(u32, @intCast(item.display.pictures.len)) * 12;
-            },
-            .tool => if (limit > 0 and lines > limit) 3 + limit else 3 + lines,
-            else => lines,
-        };
-        return 1 + rows;
-    }
-};
 
 /// Whether `item` is open. Null for an item that does not open and close.
 pub fn openState(item: *const transcripts.Transcript.Item) ?bool {
@@ -650,9 +489,16 @@ const Item = struct {
     zone: local_time.Zone = local_time.local,
     timestamps: bool = false,
     decorations: bool = true,
+    /// Whether code is highlighted.
+    highlight: bool = true,
 
     /// The cells of a time at the right edge: a space and `HH:MM`.
     const stamp_width = 6;
+
+    /// The languages that highlight code, or null when highlighting is off.
+    fn languages(self: *const Item) ?*syntax.Languages {
+        return if (self.highlight) self.transcript.languages else null;
+    }
 
     fn item(self: *const Item) *const transcripts.Transcript.Item {
         return &self.transcript.items.items[self.index];
@@ -662,6 +508,7 @@ const Item = struct {
         return .{
             .userdata = @constCast(self),
             .drawFn = typeErasedDrawFn,
+            .measureFn = typeErasedMeasureFn,
             .captureHandler = typeErasedCaptureHandler,
             .eventHandler = typeErasedEventHandler,
         };
@@ -693,6 +540,14 @@ const Item = struct {
     ) std.mem.Allocator.Error!vxfw.Surface {
         const self: *const Item = @ptrCast(@alignCast(ptr));
         return self.draw(ctx);
+    }
+
+    fn typeErasedMeasureFn(
+        ptr: *anyopaque,
+        ctx: vxfw.DrawContext,
+    ) std.mem.Allocator.Error!vxfw.Size {
+        const self: *const Item = @ptrCast(@alignCast(ptr));
+        return self.measure(ctx);
     }
 
     fn headerAction(self: *const Item) ?HeaderHit.Action {
@@ -836,6 +691,29 @@ const Item = struct {
         };
     }
 
+    /// The size `drawGroup` returns.
+    fn measureGroup(
+        self: *const Item,
+        ctx: vxfw.DrawContext,
+        width: u16,
+        group: transcripts.Group,
+    ) std.mem.Allocator.Error!vxfw.Size {
+        const summary = try self.summaryWidget(ctx, group);
+        const row = try summary.measure(ctx.withConstraints(
+            .{ .width = width, .height = 0 },
+            .{ .width = width, .height = null },
+        ));
+        var below: vxfw.Size = .{};
+        if (group.open) {
+            var call = self.*;
+            call.separator = false;
+            call.place = .{ .depth = self.place.depth, .children = self.place.children };
+            below = try call.measure(ctx);
+        }
+        const top: u16 = @intFromBool(self.separator);
+        return .{ .width = @max(width, below.width), .height = top + row.height + below.height };
+    }
+
     fn visualDepth(self: *const Item) u8 {
         return switch (self.item().*) {
             .tool, .event => self.place.depth +| 1,
@@ -924,6 +802,34 @@ const Item = struct {
         } else try self.withSpinner(ctx, try self.layout(ctx, text_width, null));
         const marked = try self.withFocus(ctx.arena, surface);
         return self.withDivider(ctx, try self.withStamp(ctx.arena, marked, width, stamp));
+    }
+
+    /// The size `draw` returns.
+    pub fn measure(self: *const Item, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Size {
+        const width = ctx.max.width orelse ctx.min.width;
+        if (width == 0 or self.hidden()) return .{};
+        const stamp = self.stampTime(width);
+        const text_width = if (stamp != null) width - stamp_width else width;
+        if (self.place.group) |group| {
+            var size = try self.measureGroup(ctx, text_width, group);
+            if (size.height == 0) return size;
+            if (stamp != null) size.width = width;
+            if (self.divider != null and self.separator) size.height += 2;
+            return size;
+        }
+        var plain = self.*;
+        plain.highlight = false;
+        const content = try plain.contentWidget(ctx.arena, null) orelse return .{};
+        const inner = try content.measure(ctx.withConstraints(
+            .{ .width = text_width, .height = 0 },
+            .{ .width = text_width, .height = null },
+        ));
+        if (inner.height == 0) return .{ .width = text_width, .height = 0 };
+        const divided = self.divider != null and self.separator;
+        return .{
+            .width = if (stamp != null) width else text_width,
+            .height = inner.height + @intFromBool(self.separator) + @as(u16, if (divided) 2 else 0),
+        };
     }
 
     fn withFocus(
@@ -1131,6 +1037,18 @@ const Item = struct {
 
     /// Builds this item's widget. Returned slices point into the transcript, so
     /// draw before the transcript changes.
+    /// The widget of a markdown text that the item holds.
+    fn markdownBody(
+        self: *const Item,
+        arena: std.mem.Allocator,
+        text: []const u8,
+        scope: ?Memo.Scope,
+        base: vaxis.Style,
+    ) std.mem.Allocator.Error!vxfw.Widget {
+        const visuals: view_markdown.Visuals = .{ .icons = self.icons, .palette = self.palette };
+        return markdownWidget(arena, text, scope, self.theme, self.languages(), base, .join, self.sources, visuals);
+    }
+
     fn contentWidget(
         self: *const Item,
         arena: std.mem.Allocator,
@@ -1149,17 +1067,7 @@ const Item = struct {
                     try gutters.gutterStyled(arena, mark, body, self.icons, self.palette);
             },
             .assistant => |reply| {
-                const body = try markdownWidget(
-                    arena,
-                    reply.text.items,
-                    scope,
-                    self.theme,
-                    self.transcript.languages,
-                    .{},
-                    .join,
-                    self.sources,
-                    .{ .icons = self.icons, .palette = self.palette },
-                );
+                const body = try self.markdownBody(arena, reply.text.items, scope, .{});
                 return if (gutters.isBar(self.look.assistant.glyph) and self.look.assistant.icon == null)
                     try gutters.gutterBar(arena, self.look.assistant, body)
                 else
@@ -1167,17 +1075,7 @@ const Item = struct {
             },
             .thinking => |thinking| {
                 const body = if (thinking.open)
-                    try markdownWidget(
-                        arena,
-                        thinking.text.items,
-                        scope,
-                        self.theme,
-                        self.transcript.languages,
-                        self.theme.thinking,
-                        .join,
-                        self.sources,
-                        .{ .icons = self.icons, .palette = self.palette },
-                    )
+                    try self.markdownBody(arena, thinking.text.items, scope, self.theme.thinking)
                 else
                     try textWidget(arena, "Thinking...", self.theme.thinking, true);
                 return try gutters.gutter(arena, null, body);
@@ -1206,7 +1104,7 @@ const Item = struct {
                             arena,
                             md,
                             self.theme,
-                            self.transcript.languages,
+                            self.languages(),
                             style,
                             .keep,
                             self.sources,
@@ -1247,7 +1145,7 @@ const Item = struct {
                                 .place = place,
                                 .whole = self.whole,
                                 .children = self.place.children,
-                                .languages = self.transcript.languages,
+                                .languages = self.languages(),
                                 .sources = self.sources,
                                 .icons = self.icons,
                                 .palette = self.palette,
@@ -1280,7 +1178,7 @@ const Item = struct {
                             arena,
                             event.expanded.text,
                             self.theme,
-                            self.transcript.languages,
+                            self.languages(),
                             .{},
                             .join,
                             self.sources,
@@ -1348,7 +1246,7 @@ const Item = struct {
                             arena,
                             disp.expanded.text,
                             self.theme,
-                            self.transcript.languages,
+                            self.languages(),
                             .{},
                             .join,
                             self.sources,
@@ -1380,7 +1278,7 @@ const Item = struct {
             .image_count = user.image_count,
             .pictures = user.pictures,
             .theme = self.theme,
-            .languages = self.transcript.languages,
+            .languages = self.languages(),
             .base = self.theme.user,
             .sources = self.sources,
             .placeholders = self.placeholders,
@@ -1712,12 +1610,10 @@ test "items after the first start with a blank separator row" {
 
     var transcript: transcripts.Transcript = .init(testing.allocator);
     defer transcript.deinit();
-    try transcript.items.append(
-        testing.allocator,
+    try transcript.appendItem(
         .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, "one")) } },
     );
-    try transcript.items.append(
-        testing.allocator,
+    try transcript.appendItem(
         .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, "two")) } },
     );
 
@@ -1958,8 +1854,7 @@ test "tool calls in a row have no blank row between them" {
 
     var transcript: transcripts.Transcript = .init(testing.allocator);
     defer transcript.deinit();
-    try transcript.items.append(
-        testing.allocator,
+    try transcript.appendItem(
         .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, "one")) } },
     );
     for (0..2) |_| try transcript.appendTool(.{
@@ -1968,8 +1863,7 @@ test "tool calls in a row have no blank row between them" {
         .state = .ok,
         .call = try .init(testing.allocator, &.{.{ .text = "ls" }}),
     });
-    try transcript.items.append(
-        testing.allocator,
+    try transcript.appendItem(
         .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, "two")) } },
     );
 
@@ -2009,6 +1903,7 @@ fn heightsOf(arena: std.mem.Allocator, transcript: *transcripts.Transcript) ![]c
     const heights = try arena.alloc(u16, transcript.items.items.len);
     for (heights, 0..) |*height, index| {
         const widget = source.builder.buildFn(source.builder.userdata, index, 0).?;
+        try widget.expectMeasureMatchesDraw(context(arena, 40));
         height.* = (try widget.draw(context(arena, 40))).size.height;
     }
     return heights;
@@ -2026,7 +1921,9 @@ fn surfaceOfAt(arena: std.mem.Allocator, transcript: *transcripts.Transcript, in
         .now_ms = now_ms,
     };
     const source = builder.source();
-    return source.builder.buildFn(source.builder.userdata, index, 0).?.draw(context(arena, 40));
+    const widget = source.builder.buildFn(source.builder.userdata, index, 0).?;
+    try widget.expectMeasureMatchesDraw(context(arena, 40));
+    return widget.draw(context(arena, 40));
 }
 
 test "active and settled groups coalesce failed calls past the tail and count failed calls and jobs" {
@@ -2202,11 +2099,11 @@ const two_pm: i64 = 1_796_047_200_000;
 
 /// A reply at `two_pm` and a prompt `after` milliseconds later.
 fn pause(gpa: std.mem.Allocator, transcript: *transcripts.Transcript, after: i64) !void {
-    try transcript.items.append(gpa, .{
+    try transcript.appendItem(.{
         .assistant = .{ .text = .fromOwnedSlice(try gpa.dupe(u8, "one")), .time = two_pm },
     });
     const two: transcripts.User = .{ .prompt = .{ .text = try gpa.dupe(u8, "two"), .time = two_pm + after } };
-    try transcript.items.append(gpa, .{ .user = two });
+    try transcript.appendItem(.{ .user = two });
 }
 
 /// The surface of the item at `index` at width 20, with a rule after a pause
@@ -2281,7 +2178,7 @@ test "a prompt soon after the latest time above it has no rule" {
     const prompt = transcript.items.pop().?;
     try namedCall(testing.allocator, &transcript, "a", "read", .ok);
     transcript.items.items[1].tool.ended_ms = two_pm + 15 * std.time.ms_per_min;
-    try transcript.items.append(testing.allocator, prompt);
+    try transcript.appendItem(prompt);
     try testing.expectEqualStrings("", try ruleOf(arena, &transcript, 2, 15 * std.time.ms_per_min));
 }
 
@@ -2321,13 +2218,13 @@ test "with timestamps, the first row of a prompt, a reply, a call and a group sh
     var transcript: transcripts.Transcript = .init(testing.allocator);
     defer transcript.deinit();
     const gpa = testing.allocator;
-    try transcript.items.append(gpa, .{ .user = .{ .prompt = .{ .text = try gpa.dupe(u8, "go"), .time = two_pm } } });
-    try transcript.items.append(gpa, .{
+    try transcript.appendItem(.{ .user = .{ .prompt = .{ .text = try gpa.dupe(u8, "go"), .time = two_pm } } });
+    try transcript.appendItem(.{
         .assistant = .{ .text = .fromOwnedSlice(try gpa.dupe(u8, "ok")), .time = two_pm + std.time.ms_per_min },
     });
     try namedCall(gpa, &transcript, "a", "read", .ok);
     transcript.items.items[2].tool.started_ms = two_pm + 2 * std.time.ms_per_min;
-    try transcript.items.append(gpa, .{
+    try transcript.appendItem(.{
         .assistant = .{ .text = .fromOwnedSlice(try gpa.dupe(u8, "next")), .time = two_pm + 3 * std.time.ms_per_min },
     });
     try namedCall(gpa, &transcript, "b", "read", .ok);
@@ -2356,7 +2253,7 @@ test "the text of an item with a timestamp wraps short of the time" {
     defer transcript.deinit();
     // 26 cells fill a row of 30 after the gutter, and not a row of 24.
     const text = "aaaaaaaaaaaaa bbbbbbbbbbbb";
-    try transcript.items.append(testing.allocator, .{
+    try transcript.appendItem(.{
         .user = .{ .prompt = .{ .text = try testing.allocator.dupe(u8, text), .time = two_pm } },
     });
 
@@ -2413,67 +2310,6 @@ test "a memoized item is laid out again only when it changes" {
     try testing.expectEqual(@as(usize, 3), memo.entries.count());
     memo.sweep();
     try testing.expectEqual(@as(usize, 0), memo.entries.count());
-}
-
-test "the estimate of an open call counts at most its limit, unless it shows all its rows" {
-    var owned: transcripts.Transcript = .init(testing.allocator);
-    defer owned.deinit();
-    try owned.appendTool(.{
-        .id = try testing.allocator.dupe(u8, "call"),
-        .name = try testing.allocator.dupe(u8, "bash"),
-        .state = .ok,
-        .call = try .init(testing.allocator, &.{.{ .text = "seq 10" }}),
-        .expanded = try .init(testing.allocator, &.{.{ .text = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10" }}),
-        .open = true,
-    });
-    var heights: Heights = .init(testing.allocator);
-    defer heights.deinit();
-    // The row of the call, then its body in a box.
-    try testing.expectEqual(@as(u32, 7), try heights.total(&owned, &.{}, &.{}, 20, 4));
-    owned.items.items[0].tool.full = true;
-    try testing.expect(try heights.total(&owned, &.{}, &.{}, 20, 4) >= 11);
-}
-
-test "the estimate of a reply or a prompt counts its rows as markdown" {
-    var owned: transcripts.Transcript = .init(testing.allocator);
-    defer owned.deinit();
-    try owned.items.append(
-        testing.allocator,
-        .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, "a\nb\nc\nd\ne\nf")) } },
-    );
-    try owned.addUser(.{ .text = try testing.allocator.dupe(u8, "one\ntwo"), .images = &.{}, .time = 0 }, true);
-    try owned.items.append(testing.allocator, .{
-        .user = .{ .prompt = .{
-            .text = try testing.allocator.dupe(u8, "hello"),
-            .from = try testing.allocator.dupe(u8, "s/1"),
-            .time = 0,
-        } },
-    });
-    var heights: Heights = .init(testing.allocator);
-    defer heights.deinit();
-    try testing.expectEqual(@as(u32, 1 + 3 + 4), try heights.total(&owned, &.{}, &.{}, 20, 4));
-    const paused: Divider = .{ .time = 0, .new_day = false };
-    try testing.expectEqual(@as(u32, 1 + 3 + 4 + 2), try heights.total(&owned, &.{}, &.{ null, null, paused }, 20, 4));
-}
-
-test "heights keep the estimates of items when earlier items arrive" {
-    var owned: transcripts.Transcript = .init(testing.allocator);
-    defer owned.deinit();
-    try owned.items.append(
-        testing.allocator,
-        .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, "later")) } },
-    );
-    var heights: Heights = .init(testing.allocator);
-    defer heights.deinit();
-    _ = try heights.total(&owned, &.{}, &.{}, 20, 4);
-    heights.items.items[0].rows = 99;
-    try owned.items.insert(
-        testing.allocator,
-        0,
-        .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, "earlier")) } },
-    );
-    try heights.insertedBefore(1);
-    try testing.expectEqual(@as(u32, 1 + 99), try heights.total(&owned, &.{}, &.{}, 20, 4));
 }
 
 test "scrolling an open call lays out its row again and not its body" {
@@ -2936,13 +2772,6 @@ test "a hidden thinking block adds no rows and no separator" {
         height.* = (try widget.draw(context(arena, 10))).size.height;
     }
     try testing.expectEqualSlices(u16, &.{ 0, 1, 0, 2 }, &heights);
-
-    var estimates: Heights = .init(testing.allocator);
-    defer estimates.deinit();
-    const hidden = try estimates.total(&transcript, &.{}, &.{}, 10, 4);
-    try testing.expectEqual(@as(u32, 0 + 1 + 0 + 2), hidden);
-    transcript.cycleThinking();
-    try testing.expectEqual(hidden + 4, try estimates.total(&transcript, &.{}, &.{}, 10, 4));
 }
 
 test "a notice that only informs is dim" {

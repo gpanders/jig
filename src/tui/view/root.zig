@@ -2,6 +2,7 @@
 //! the footer. Also owns the scroll and spinner state that outlives a frame.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const vaxis = @import("vaxis");
 
 const vxfw = vaxis.vxfw;
@@ -259,7 +260,13 @@ pub const View = struct {
     /// Last seen `Icons.generation`, used to drop memoized surfaces after icon cache resets.
     icons_generation: u32 = 0,
     look: Look = .default,
-    heights: transcript_view.Heights,
+    row_cache: vxfw.ScrollView.RowCache,
+    /// Each item's layout as of the last frame, to find items whose rows may differ.
+    item_layouts: std.ArrayList(ItemLayout) = .empty,
+    /// The settings that the cached rows match.
+    rows_match: RowsMatch = .{},
+    /// The transcript generation that the cached rows match.
+    rows_generation: u64 = 0,
     /// Journal records before the first loaded one.
     earlier_records: u64 = 0,
     prompt: Prompt,
@@ -354,7 +361,25 @@ pub const View = struct {
         open_call_rows: u16 = 0,
         places: []const transcripts.Place = &.{},
         dividers: []const ?transcript_view.Divider = &.{},
-        estimated_height: u32 = 0,
+    };
+
+    /// What an item's rows depend on beyond the item itself.
+    const ItemLayout = struct {
+        depth: u8 = 0,
+        hidden: bool = false,
+        separator: bool = false,
+        divider: bool = false,
+        group_open: bool = false,
+        children: u32 = 0,
+        group_len: usize = 0,
+    };
+
+    const RowsMatch = struct {
+        transcript: ?*const transcripts.Transcript = null,
+        timestamps: bool = false,
+        whole: bool = false,
+        open_call_rows: u16 = 0,
+        divider_ms: i64 = 0,
     };
 
     /// A scroll large enough to run past the last item, so that a last item
@@ -370,7 +395,7 @@ pub const View = struct {
             .layout_arena = .init(gpa),
             .builder = .{ .transcript = undefined, .arena = gpa },
             .memo = .init(gpa),
-            .heights = .init(gpa),
+            .row_cache = .{ .gpa = gpa, .mode = .eager },
             .prompt = .{ .editor = undefined, .rows = 1 },
         };
     }
@@ -396,7 +421,9 @@ pub const View = struct {
 
     pub fn deinit(self: *View) void {
         self.memo.deinit();
-        self.heights.deinit();
+        self.checkRows();
+        self.item_layouts.deinit(self.row_cache.gpa);
+        self.row_cache.deinit();
         self.layout_arena.deinit();
         self.arena.deinit();
         self.* = undefined;
@@ -1199,13 +1226,6 @@ pub const View = struct {
                 self.look.divider_ms,
                 self.builder.zone,
             );
-            const estimated = try self.heights.total(
-                transcript,
-                places,
-                dividers,
-                text_width,
-                self.look.open_call_rows,
-            );
             cache.* = .{
                 .transcript = transcript,
                 .generation = transcript.generation,
@@ -1217,7 +1237,6 @@ pub const View = struct {
                 .open_call_rows = self.look.open_call_rows,
                 .places = places,
                 .dividers = dividers,
-                .estimated_height = estimated,
             };
         }
         self.builder.places = cache.places;
@@ -1230,13 +1249,12 @@ pub const View = struct {
         const view = &self.bars.scroll_view;
         view.item_count = count;
         view.children = self.builder.source();
-        view.heights = self.heights.positions();
-        view.pending_before = if (count == 0) 0 else blk: {
-            const rows: f64 = @floatFromInt(cache.estimated_height);
-            const records: f64 = @floatFromInt(self.earlier_records);
-            const pending = rows / @as(f64, @floatFromInt(count)) * records;
-            break :blk @intFromFloat(@min(pending, std.math.maxInt(u32) / 2));
-        };
+        view.heights = null;
+        view.row_cache = &self.row_cache;
+        self.checkRows();
+        if (!cache_hit or !std.meta.eql(self.rowsMatch(), self.rows_match)) try self.invalidateRows();
+        const pending = @as(u64, self.row_cache.averageRows()) * self.earlier_records;
+        view.pending_before = @intCast(@min(pending, std.math.maxInt(u32) / 2));
         if (self.follow) {
             view.scroll = .{ .top = count -| 1, .pending_lines = follow_rows };
         }
@@ -1311,14 +1329,75 @@ pub const View = struct {
         }
     }
 
+    /// Fails a test when a drawn item's rows differed from its cached rows,
+    /// which means a change to the item was not recorded.
+    fn checkRows(self: *const View) void {
+        if (builtin.is_test and self.row_cache.corrections != 0) {
+            @panic("an item changed rows without a recorded change");
+        }
+    }
+
+    fn rowsMatch(self: *const View) RowsMatch {
+        return .{
+            .transcript = self.builder.transcript,
+            .timestamps = self.timestamps,
+            .whole = self.builder.whole,
+            .open_call_rows = self.look.open_call_rows,
+            .divider_ms = self.look.divider_ms,
+        };
+    }
+
+    /// Clears the rows of each item that changed since the last frame, or
+    /// whose layout changed.
+    fn invalidateRows(self: *View) !void {
+        const transcript = self.builder.transcript;
+        const seen = self.rows_generation;
+        self.rows_generation = transcript.generation;
+        const count = transcript.items.items.len;
+        const generations = transcript.changed_generation.items;
+        const match = self.rowsMatch();
+        const all = !std.meta.eql(match, self.rows_match) or
+            transcript.all_changed_generation > seen or
+            generations.len != count;
+        self.rows_match = match;
+        if (all) self.row_cache.invalidateAll();
+
+        const known = self.item_layouts.items.len;
+        try self.item_layouts.resize(self.row_cache.gpa, count);
+        const dividers = self.builder.dividers;
+        var above_tool: ?bool = null;
+        for (self.item_layouts.items, transcript.items.items, 0..) |*layout, *item, index| {
+            const place = self.builder.placeOf(index);
+            const is_tool = item.* == .tool;
+            const new: ItemLayout = .{
+                .depth = place.depth,
+                .hidden = place.hidden,
+                .separator = if (above_tool) |tool| !(is_tool and tool) else false,
+                .divider = index < dividers.len and dividers[index] != null,
+                .group_open = if (place.group) |group| group.open else false,
+                .children = place.children,
+                .group_len = if (place.group) |group| group.last - index + 1 else 0,
+            };
+            if (!self.builder.hides(index)) above_tool = is_tool;
+            const changed = index >= known or !std.meta.eql(layout.*, new) or (!all and generations[index] > seen);
+            layout.* = new;
+            if (changed and !all) self.row_cache.invalidate(@intCast(index));
+        }
+    }
+
     /// Shifts transcript indices and scroll anchor when `count` earlier items are prepended.
     pub fn prepended(self: *View, count: usize) void {
         if (count == 0) return;
         self.last = null;
         self.memo.clear();
-        self.heights.insertedBefore(count) catch self.heights.items.clearRetainingCapacity();
-        if (!self.follow) {
-            self.bars.scroll_view.insertedBefore(std.math.cast(u32, count) orelse std.math.maxInt(u32));
+        const added = std.math.cast(u32, count) orelse std.math.maxInt(u32);
+        if (self.item_layouts.addManyAt(self.row_cache.gpa, 0, count)) |layouts| {
+            @memset(layouts, .{});
+        } else |_| self.item_layouts.clearRetainingCapacity();
+        if (self.follow) {
+            self.row_cache.inserted += added;
+        } else {
+            self.bars.scroll_view.insertedBefore(added);
         }
         if (self.selection) |*selection| {
             selection.anchor.item += count;
@@ -1646,13 +1725,12 @@ const Draw = struct {
     fn user(self: *Draw, text: []const u8) void {
         const copy = testing.allocator.dupe(u8, text) catch unreachable;
         const prompt: transcripts.User = .{ .prompt = .{ .text = copy, .time = 0 } };
-        self.transcript.items.append(testing.allocator, .{ .user = prompt }) catch unreachable;
+        self.transcript.appendItem(.{ .user = prompt }) catch unreachable;
     }
 
     fn assistant(self: *Draw, text: []const u8) void {
         const copy = testing.allocator.dupe(u8, text) catch unreachable;
-        self.transcript.items.append(
-            testing.allocator,
+        self.transcript.appendItem(
             .{ .assistant = .{ .text = .fromOwnedSlice(copy) } },
         ) catch unreachable;
     }
@@ -1660,8 +1738,7 @@ const Draw = struct {
     fn thinking(self: *Draw, text: []const u8) void {
         self.transcript.thinking = .expanded;
         const copy = testing.allocator.dupe(u8, text) catch unreachable;
-        self.transcript.items.append(
-            testing.allocator,
+        self.transcript.appendItem(
             .{ .thinking = .{ .text = .fromOwnedSlice(copy), .open = true } },
         ) catch unreachable;
     }
@@ -1689,7 +1766,7 @@ const Draw = struct {
 
     fn notice(self: *Draw, kind: protocol.Notice.Kind, text: []const u8) void {
         const item = protocol.Notice.initPlain(testing.allocator, kind, text) catch unreachable;
-        self.transcript.items.append(testing.allocator, .{ .notice = item }) catch unreachable;
+        self.transcript.appendItem(.{ .notice = item }) catch unreachable;
     }
 };
 
@@ -2731,6 +2808,22 @@ test "the view follows a reply taller than the viewport" {
     draw_state.assistant(tall.items);
     try draw_state.redraw();
     try testing.expectStringStartsWith(try draw_state.fixture.row(2, arena), "  end");
+}
+
+test "a reply that grows between frames has its rows measured again" {
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 8, 20);
+    defer draw_state.deinit();
+    draw_state.assistant("one");
+    draw_state.transcript.apply(.{ .text_delta = try testing.allocator.dupe(u8, "two") });
+    try draw_state.redraw();
+    const rows = draw_state.view.row_cache.rowsBefore(std.math.maxInt(u32));
+
+    draw_state.transcript.apply(.{ .text_delta = try testing.allocator.dupe(u8, "\n\nthree\n\nfour") });
+    try draw_state.redraw();
+    try draw_state.redraw();
+    try testing.expectEqual(rows + 4, draw_state.view.row_cache.rowsBefore(std.math.maxInt(u32)));
+    try testing.expectEqual(0, draw_state.view.row_cache.corrections);
 }
 
 test "a scrolled up view keeps its rows and follows again at the bottom" {

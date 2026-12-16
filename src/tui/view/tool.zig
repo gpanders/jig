@@ -864,7 +864,13 @@ const Header = struct {
     icon: ?struct { full: bool, place: ?Place } = null,
 
     fn widget(self: *const Header) vxfw.Widget {
-        return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
+        return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn, .measureFn = typeErasedMeasureFn };
+    }
+
+    /// One row as wide as the maximum width, as `draw` returns.
+    fn typeErasedMeasureFn(_: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Size {
+        const width = ctx.max.width orelse return .{};
+        return .{ .width = width, .height = 1 };
     }
 
     fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {

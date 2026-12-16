@@ -36,7 +36,17 @@ pub const Gutter = struct {
     palette: *const ui_spinner.Palette = &.{},
 
     pub fn widget(self: *const Gutter) vxfw.Widget {
-        return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
+        return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn, .measureFn = typeErasedMeasureFn };
+    }
+
+    fn typeErasedMeasureFn(ptr: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Size {
+        const self: *const Gutter = @ptrCast(@alignCast(ptr));
+        const full = ctx.max.width orelse return .{};
+        if (full <= width) return .{};
+        const padding: vxfw.Padding = .{ .child = self.child, .padding = .{ .left = width } };
+        const padded = try padding.measure(ctx);
+        if (padded.height == 0) return .{};
+        return padded;
     }
 
     fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {

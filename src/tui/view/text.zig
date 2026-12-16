@@ -269,7 +269,19 @@ pub const Prefixed = struct {
     child: vxfw.Widget,
 
     pub fn widget(self: *const Prefixed) vxfw.Widget {
-        return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
+        return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn, .measureFn = typeErasedMeasureFn };
+    }
+
+    fn typeErasedMeasureFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Size {
+        const self: *const Prefixed = @ptrCast(@alignCast(ptr));
+        const width = ctx.max.width orelse return .{};
+        const columns: u16 = @intCast(@min(ctx.stringWidth(self.prefix), width));
+        const child = try self.child.measure(ctx.withConstraints(
+            .{ .width = width - columns, .height = 0 },
+            .{ .width = width - columns, .height = ctx.max.height },
+        ));
+        if (child.height == 0) return .{};
+        return .{ .width = width, .height = child.height };
     }
 
     fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -463,7 +475,29 @@ pub const Column = struct {
     children: []const vxfw.Widget,
 
     pub fn widget(self: *const Column) vxfw.Widget {
-        return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
+        return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn, .measureFn = typeErasedMeasureFn };
+    }
+
+    fn typeErasedMeasureFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Size {
+        const self: *const Column = @ptrCast(@alignCast(ptr));
+        return self.measure(ctx);
+    }
+
+    /// The size `draw` returns.
+    pub fn measure(self: *const Column, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Size {
+        const width = ctx.max.width orelse return .{};
+        const limit = @min(ctx.max.height orelse max_rows, max_rows);
+        var height: u16 = 0;
+        for (self.children) |child| {
+            if (height >= limit) break;
+            const size = try child.measure(ctx.withConstraints(
+                .{ .width = width, .height = 0 },
+                .{ .width = width, .height = limit - height },
+            ));
+            height = @min(limit, height +| size.height);
+        }
+        if (height == 0) return .{};
+        return .{ .width = width, .height = height };
     }
 
     fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
