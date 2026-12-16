@@ -5,6 +5,7 @@ const std = @import("std");
 const owned = @import("../base/owned.zig");
 const denials = @import("denials.zig");
 const Latch = @import("../base/Latch.zig");
+const Locked = @import("../base/Locked.zig").Locked;
 const workaround = @import("../base/workaround.zig");
 const builtin = @import("builtin");
 
@@ -257,18 +258,21 @@ pub const Sandbox = struct {
 /// The tool calls whose commands run, by number. A wait that follows a
 /// call ends when the call ends, or at once when the call does not run.
 pub const Calls = struct {
-    lock: Io.Mutex = .init,
-    next: u64 = 1,
-    started: [max_running]u64 = undefined,
-    /// The limits of each started call's place, by index in `started`.
-    limits: [max_running]?*const Sandbox = undefined,
-    /// The id of the agent that made each started call, by index in `started`.
-    agents: [max_running][]const u8 = undefined,
-    count: usize = 0,
-    waiting: std.DoublyLinkedList = .{},
+    state: Locked(State) = .init(.{}),
 
     /// How many calls can run at once.
     pub const max_running = 256;
+
+    const State = struct {
+        next: u64 = 1,
+        started: [max_running]u64 = undefined,
+        /// The limits of each started call's place, by index in `started`.
+        limits: [max_running]?*const Sandbox = undefined,
+        /// The id of the agent that made each started call, by index in `started`.
+        agents: [max_running][]const u8 = undefined,
+        count: usize = 0,
+        waiting: std.DoublyLinkedList = .{},
+    };
 
     /// A check that ends with its call.
     pub const Wait = struct {
@@ -281,48 +285,52 @@ pub const Calls = struct {
     /// Starts a call of the agent `agent` under `limits` and returns its
     /// number, which is never zero. `limits` and `agent` must outlive the call.
     pub fn start(self: *Calls, io: Io, limits: ?*const Sandbox, agent: []const u8) error{TooManyCalls}!u64 {
-        self.lock.lockUncancelable(io);
-        defer self.lock.unlock(io);
-        if (self.count == max_running) return error.TooManyCalls;
-        const call = self.next;
-        self.next += 1;
-        self.started[self.count] = call;
-        self.limits[self.count] = limits;
-        self.agents[self.count] = agent;
-        self.count += 1;
+        const guard = self.state.lock(io);
+        defer guard.unlock(io);
+        const state = guard.value;
+        if (state.count == max_running) return error.TooManyCalls;
+        const call = state.next;
+        state.next += 1;
+        state.started[state.count] = call;
+        state.limits[state.count] = limits;
+        state.agents[state.count] = agent;
+        state.count += 1;
         return call;
     }
 
     /// The limits that `call` started under. Null when it does not run or
     /// started without limits.
     pub fn limitsOf(self: *Calls, io: Io, call: u64) ?*const Sandbox {
-        self.lock.lockUncancelable(io);
-        defer self.lock.unlock(io);
-        const index = std.mem.findScalar(u64, self.started[0..self.count], call) orelse return null;
-        return self.limits[index];
+        const guard = self.state.lock(io);
+        defer guard.unlock(io);
+        const state = guard.value;
+        const index = std.mem.findScalar(u64, state.started[0..state.count], call) orelse return null;
+        return state.limits[index];
     }
 
     /// The id of the agent that made `call`, in `arena`. Empty when it
     /// does not run or no agent made it.
     pub fn agentOf(self: *Calls, arena: Allocator, io: Io, call: u64) Allocator.Error![]const u8 {
-        self.lock.lockUncancelable(io);
-        defer self.lock.unlock(io);
-        const index = std.mem.findScalar(u64, self.started[0..self.count], call) orelse return "";
-        return arena.dupe(u8, self.agents[index]);
+        const guard = self.state.lock(io);
+        defer guard.unlock(io);
+        const state = guard.value;
+        const index = std.mem.findScalar(u64, state.started[0..state.count], call) orelse return "";
+        return arena.dupe(u8, state.agents[index]);
     }
 
     /// Ends `call` and the checks that wait for it.
     pub fn end(self: *Calls, io: Io, call: u64) void {
-        self.lock.lockUncancelable(io);
-        defer self.lock.unlock(io);
-        const started = std.mem.findScalar(u64, self.started[0..self.count], call);
+        const guard = self.state.lock(io);
+        defer guard.unlock(io);
+        const state = guard.value;
+        const started = std.mem.findScalar(u64, state.started[0..state.count], call);
         std.debug.assert(started != null);
         const index = started orelse return;
-        self.count -= 1;
-        self.started[index] = self.started[self.count];
-        self.limits[index] = self.limits[self.count];
-        self.agents[index] = self.agents[self.count];
-        var node = self.waiting.first;
+        state.count -= 1;
+        state.started[index] = state.started[state.count];
+        state.limits[index] = state.limits[state.count];
+        state.agents[index] = state.agents[state.count];
+        var node = state.waiting.first;
         while (node) |found| : (node = found.next) {
             const wait: *Wait = @fieldParentPtr("node", found);
             if (wait.call == call) wait.ended.set(io);
@@ -332,28 +340,29 @@ pub const Calls = struct {
     /// Sets `wait.ended` when its call ends, or now when the call does not
     /// run. `unfollow` stops it.
     pub fn follow(self: *Calls, io: Io, wait: *Wait) void {
-        self.lock.lockUncancelable(io);
-        defer self.lock.unlock(io);
-        if (std.mem.findScalar(u64, self.started[0..self.count], wait.call) == null) {
+        const guard = self.state.lock(io);
+        defer guard.unlock(io);
+        const state = guard.value;
+        if (std.mem.findScalar(u64, state.started[0..state.count], wait.call) == null) {
             return wait.ended.set(io);
         }
-        self.waiting.append(&wait.node);
+        state.waiting.append(&wait.node);
         wait.followed = true;
     }
 
     /// How many calls run.
     pub fn running(self: *Calls, io: Io) usize {
-        self.lock.lockUncancelable(io);
-        defer self.lock.unlock(io);
-        return self.count;
+        const guard = self.state.lock(io);
+        defer guard.unlock(io);
+        return guard.value.count;
     }
 
     /// Stops `wait` from following its call.
     pub fn unfollow(self: *Calls, io: Io, wait: *Wait) void {
         if (!wait.followed) return;
-        self.lock.lockUncancelable(io);
-        defer self.lock.unlock(io);
-        self.waiting.remove(&wait.node);
+        const guard = self.state.lock(io);
+        defer guard.unlock(io);
+        guard.value.waiting.remove(&wait.node);
         wait.followed = false;
     }
 };

@@ -1643,9 +1643,9 @@ test "pending token waits for resolution, fails on error, and aborts on cancel" 
         var pending: auth.Pending = .{
             .provider = "mock",
             .argv = &.{},
-            .arena = .init(testing.allocator),
+            .state = .init(.{ .arena = .init(testing.allocator) }),
         };
-        defer pending.arena.deinit();
+        defer pending.state.inner.arena.deinit();
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
         var abort: Latch = .{};
@@ -1685,9 +1685,9 @@ test "pending token waits for resolution, fails on error, and aborts on cancel" 
         var pending: auth.Pending = .{
             .provider = "mock",
             .argv = &.{},
-            .arena = .init(testing.allocator),
+            .state = .init(.{ .arena = .init(testing.allocator) }),
         };
-        defer pending.arena.deinit();
+        defer pending.state.inner.arena.deinit();
         pending.resolveNow(testing.io, .{ .problem = "its auth command failed" });
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
@@ -1719,9 +1719,9 @@ test "pending token waits for resolution, fails on error, and aborts on cancel" 
         var pending: auth.Pending = .{
             .provider = "mock",
             .argv = &.{},
-            .arena = .init(testing.allocator),
+            .state = .init(.{ .arena = .init(testing.allocator) }),
         };
-        defer pending.arena.deinit();
+        defer pending.state.inner.arena.deinit();
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
         var abort: Latch = .{};

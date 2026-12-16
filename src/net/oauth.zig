@@ -4,6 +4,7 @@
 const std = @import("std");
 const http_client = @import("http.zig");
 const owned = @import("../base/owned.zig");
+const Locked = @import("../base/Locked.zig").Locked;
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -156,17 +157,16 @@ pub const Flow = struct {
         io: Io,
         gpa: Allocator,
         expected_state: *const [43]u8,
-        lock: Io.Mutex = .init,
         ready: Io.Event = .unset,
         active: std.atomic.Value(u32) = .init(0),
-        params: ?CallbackParams = null,
+        params: Locked(?CallbackParams) = .init(null),
         arena_state: std.heap.ArenaAllocator,
 
         fn deliver(self: *CallbackSlot, params: CallbackParams) bool {
-            self.lock.lockUncancelable(self.io);
-            defer self.lock.unlock(self.io);
-            if (self.params != null) return false;
-            self.params = owned.dupe(self.arena_state.allocator(), params) catch return false;
+            const guard = self.params.lock(self.io);
+            defer guard.unlock(self.io);
+            if (guard.value.* != null) return false;
+            guard.value.* = owned.dupe(self.arena_state.allocator(), params) catch return false;
             self.ready.set(self.io);
             return true;
         }
@@ -214,7 +214,7 @@ pub const Flow = struct {
             error.Timeout => return error.Timeout,
             error.Canceled => return error.Canceled,
         };
-        const found = slot.params orelse return error.Timeout;
+        const found = slot.params.load(self.io) orelse return error.Timeout;
         return owned.dupe(arena, found);
     }
 };

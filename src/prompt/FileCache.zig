@@ -1,6 +1,7 @@
 //! In-memory file cache invalidated on inode, size, or mtime change.
 
 const std = @import("std");
+const Locked = @import("../base/Locked.zig").Locked;
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -8,9 +9,12 @@ const Io = std.Io;
 const FileCache = @This();
 
 gpa: Allocator,
-mutex: Io.Mutex = .init,
-entries: std.array_hash_map.String(Entry) = .empty,
-total_bytes: usize = 0,
+state: Locked(State) = .init(.{}),
+
+const State = struct {
+    entries: std.array_hash_map.String(Entry) = .empty,
+    total_bytes: usize = 0,
+};
 
 const entries_max = 256;
 const bytes_max = 16 * 1024 * 1024;
@@ -30,13 +34,13 @@ pub const Read = *const fn (
 ) Allocator.Error!?[]const u8;
 
 pub fn deinit(self: *FileCache) void {
-    var iterator = self.entries.iterator();
+    var iterator = self.state.inner.entries.iterator();
     while (iterator.next()) |entry| {
         self.gpa.free(entry.key_ptr.*);
         self.gpa.free(entry.value_ptr.real);
         self.gpa.free(entry.value_ptr.bytes);
     }
-    self.entries.deinit(self.gpa);
+    self.state.inner.entries.deinit(self.gpa);
     self.* = undefined;
 }
 
@@ -53,9 +57,9 @@ pub fn get(
     const stat = Io.Dir.cwd().statFile(io, path, .{}) catch return null;
     if (stat.kind != .file) return null;
     {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        if (self.entries.get(path)) |known| {
+        const guard = self.state.lock(io);
+        defer guard.unlock(io);
+        if (guard.value.entries.get(path)) |known| {
             if (known.stat.inode == stat.inode and known.stat.size == stat.size and
                 known.stat.mtime.nanoseconds == stat.mtime.nanoseconds)
             {
@@ -88,34 +92,37 @@ pub fn get(
     const owned_bytes = try self.gpa.dupe(u8, opened.bytes);
     errdefer self.gpa.free(owned_bytes);
 
-    self.mutex.lockUncancelable(io);
-    defer self.mutex.unlock(io);
-    if (self.entries.getPtr(path)) |known| {
-        self.total_bytes -= known.bytes.len;
-        self.gpa.free(known.real);
-        self.gpa.free(known.bytes);
-        known.* = .{ .stat = opened.stat, .real = owned_real, .bytes = owned_bytes };
-        self.total_bytes += owned_bytes.len;
-    } else {
-        while (self.entries.count() >= entries_max or
-            (self.entries.count() > 0 and self.total_bytes + owned_bytes.len > bytes_max))
-        {
-            const oldest_key = self.entries.keys()[0];
-            const oldest_val = self.entries.values()[0];
-            self.total_bytes -= oldest_val.bytes.len;
-            self.gpa.free(oldest_val.real);
-            self.gpa.free(oldest_val.bytes);
-            self.entries.orderedRemoveAt(0);
-            self.gpa.free(oldest_key);
+    {
+        const guard = self.state.lock(io);
+        defer guard.unlock(io);
+        const state = guard.value;
+        if (state.entries.getPtr(path)) |known| {
+            state.total_bytes -= known.bytes.len;
+            self.gpa.free(known.real);
+            self.gpa.free(known.bytes);
+            known.* = .{ .stat = opened.stat, .real = owned_real, .bytes = owned_bytes };
+            state.total_bytes += owned_bytes.len;
+        } else {
+            while (state.entries.count() >= entries_max or
+                (state.entries.count() > 0 and state.total_bytes + owned_bytes.len > bytes_max))
+            {
+                const oldest_key = state.entries.keys()[0];
+                const oldest_val = state.entries.values()[0];
+                state.total_bytes -= oldest_val.bytes.len;
+                self.gpa.free(oldest_val.real);
+                self.gpa.free(oldest_val.bytes);
+                state.entries.orderedRemoveAt(0);
+                self.gpa.free(oldest_key);
+            }
+            const owned_key = try self.gpa.dupe(u8, path);
+            errdefer self.gpa.free(owned_key);
+            try state.entries.put(self.gpa, owned_key, .{
+                .stat = opened.stat,
+                .real = owned_real,
+                .bytes = owned_bytes,
+            });
+            state.total_bytes += owned_bytes.len;
         }
-        const owned_key = try self.gpa.dupe(u8, path);
-        errdefer self.gpa.free(owned_key);
-        try self.entries.put(self.gpa, owned_key, .{
-            .stat = opened.stat,
-            .real = owned_real,
-            .bytes = owned_bytes,
-        });
-        self.total_bytes += owned_bytes.len;
     }
     return .{ .stat = opened.stat, .real = real, .bytes = opened.bytes };
 }

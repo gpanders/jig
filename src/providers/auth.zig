@@ -5,6 +5,7 @@
 const std = @import("std");
 
 const Latch = @import("../base/Latch.zig");
+const Locked = @import("../base/Locked.zig").Locked;
 const http = @import("../net/http.zig");
 const oauth = @import("../net/oauth.zig");
 const config = @import("config.zig");
@@ -153,7 +154,7 @@ pub fn load(arena: Allocator, io: Io, path: []const u8) LoadError!Store {
     };
 }
 
-var file_lock: Io.Mutex = .init;
+var file_lock: Locked(void) = .init({});
 
 fn lockFile(arena: Allocator, io: Io, path: []const u8) !Io.File {
     const dir_path = Io.Dir.path.dirname(path) orelse ".";
@@ -168,19 +169,20 @@ fn lockFile(arena: Allocator, io: Io, path: []const u8) !Io.File {
 
 /// Exclusive lock covering `path` across threads and concurrent jig processes.
 pub const FileLock = struct {
+    guard: Locked(void).Guard,
     file: Io.File,
 
     pub fn acquire(gpa: Allocator, io: Io, path: []const u8) !FileLock {
-        file_lock.lockUncancelable(io);
-        errdefer file_lock.unlock(io);
+        const guard = file_lock.lock(io);
+        errdefer guard.unlock(io);
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
-        return .{ .file = try lockFile(arena_state.allocator(), io, path) };
+        return .{ .guard = guard, .file = try lockFile(arena_state.allocator(), io, path) };
     }
 
     pub fn release(self: *FileLock, io: Io) void {
         self.file.close(io);
-        file_lock.unlock(io);
+        self.guard.unlock(io);
         self.* = undefined;
     }
 };
@@ -267,13 +269,26 @@ pub const Options = struct {
 pub const Pending = struct {
     provider: []const u8,
     argv: []const []const u8,
-    arena: std.heap.ArenaAllocator,
-    mu: Io.Mutex = .init,
     done: Latch = .{},
-    running: bool = false,
-    generation: u64 = 0,
-    result: Result = .{ .problem = "its auth command was stopped" },
-    runner: ?*Commands = null,
+    state: Locked(State),
+
+    const State = struct {
+        arena: std.heap.ArenaAllocator,
+        running: bool = false,
+        generation: u64 = 0,
+        result: Result = .{ .problem = "its auth command was stopped" },
+        runner: ?*Commands = null,
+
+        fn clone(self: *const State, gpa: Allocator) Allocator.Error!OwnedResult {
+            return .{
+                .result = switch (self.result) {
+                    .token => |tok| .{ .token = try gpa.dupe(u8, tok) },
+                    .problem => |reason| .{ .problem = try gpa.dupe(u8, reason) },
+                },
+                .generation = self.generation,
+            };
+        }
+    };
 
     pub const Result = union(enum) {
         token: []const u8,
@@ -294,19 +309,17 @@ pub const Pending = struct {
 
     /// Whether this entry is backed by a live `Commands` runner that can re-run the command.
     pub fn canRefresh(self: *Pending, io: Io) bool {
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        return self.runner != null;
+        return self.state.load(io).runner != null;
     }
 
     /// Waits until the current command run finishes and returns an owned copy of its result.
     pub fn wait(self: *Pending, gpa: Allocator, io: Io) error{ OutOfMemory, Canceled }!OwnedResult {
         while (true) {
             try self.done.event.wait(io);
-            self.mu.lockUncancelable(io);
-            defer self.mu.unlock(io);
-            if (self.running or !self.done.isSet()) continue;
-            return try self.cloneLocked(gpa);
+            const guard = self.state.lock(io);
+            defer guard.unlock(io);
+            if (guard.value.running or !self.done.isSet()) continue;
+            return try guard.value.clone(gpa);
         }
     }
 
@@ -319,10 +332,10 @@ pub const Pending = struct {
         abort: *const Latch,
     ) error{ OutOfMemory, Aborted }!OwnedResult {
         const retry_runner: ?*Commands = blk: {
-            self.mu.lockUncancelable(io);
-            defer self.mu.unlock(io);
-            if (!self.running and self.done.isSet() and self.result == .problem) {
-                break :blk self.runner;
+            const guard = self.state.lock(io);
+            defer guard.unlock(io);
+            if (!guard.value.running and self.done.isSet() and guard.value.result == .problem) {
+                break :blk guard.value.runner;
             }
             break :blk null;
         };
@@ -339,11 +352,7 @@ pub const Pending = struct {
         failed_generation: u64,
         abort: *const Latch,
     ) error{ OutOfMemory, Aborted }!OwnedResult {
-        const runner: ?*Commands = blk: {
-            self.mu.lockUncancelable(io);
-            defer self.mu.unlock(io);
-            break :blk self.runner;
-        };
+        const runner: ?*Commands = self.state.load(io).runner;
         if (runner) |r| r.trigger(self, .{ .if_generation = failed_generation });
         return self.awaitOwned(gpa, io, abort);
     }
@@ -356,12 +365,13 @@ pub const Pending = struct {
     ) error{ OutOfMemory, Aborted }!OwnedResult {
         while (true) {
             if (abort.isSet()) return error.Aborted;
-            self.mu.lockUncancelable(io);
-            if (!self.running and self.done.isSet()) {
-                defer self.mu.unlock(io);
-                return try self.cloneLocked(gpa);
+            {
+                const guard = self.state.lock(io);
+                defer guard.unlock(io);
+                if (!guard.value.running and self.done.isSet()) {
+                    return try guard.value.clone(gpa);
+                }
             }
-            self.mu.unlock(io);
 
             var woke: Io.Event = .unset;
             var on_done: Latch.Listener = .{ .event = &woke };
@@ -377,23 +387,15 @@ pub const Pending = struct {
         }
     }
 
-    fn cloneLocked(self: *const Pending, gpa: Allocator) Allocator.Error!OwnedResult {
-        return .{
-            .result = switch (self.result) {
-                .token => |tok| .{ .token = try gpa.dupe(u8, tok) },
-                .problem => |reason| .{ .problem = try gpa.dupe(u8, reason) },
-            },
-            .generation = self.generation,
-        };
-    }
-
     /// Sets the result and wakes waiters.
     pub fn resolveNow(self: *Pending, io: Io, result: Result) void {
-        self.mu.lockUncancelable(io);
-        self.result = result;
-        self.running = false;
-        self.generation += 1;
-        self.mu.unlock(io);
+        {
+            const guard = self.state.lock(io);
+            defer guard.unlock(io);
+            guard.value.result = result;
+            guard.value.running = false;
+            guard.value.generation += 1;
+        }
         self.done.set(io);
     }
 };
@@ -405,11 +407,14 @@ pub const Commands = struct {
     env: *const Environ.Map,
     timeout: Io.Duration,
     entries: []Pending,
-    mu: Io.Mutex = .init,
-    stopping: bool = false,
+    state: Locked(State) = .init(.{}),
     group: Io.Group = .init,
     stopped: Latch = .{},
-    on_failure: ?Failure = null,
+
+    const State = struct {
+        stopping: bool = false,
+        on_failure: ?Failure = null,
+    };
 
     pub const Failure = struct {
         ctx: *anyopaque,
@@ -443,7 +448,7 @@ pub const Commands = struct {
             entries[index] = .{
                 .provider = source.provider,
                 .argv = argv,
-                .arena = .init(gpa),
+                .state = .init(.{ .arena = .init(gpa) }),
             };
             index += 1;
         };
@@ -465,7 +470,7 @@ pub const Commands = struct {
     }
 
     pub fn deinit(self: *Commands) void {
-        for (self.entries) |*entry| entry.arena.deinit();
+        for (self.entries) |*entry| entry.state.inner.arena.deinit();
         self.gpa.free(self.entries);
         self.* = undefined;
     }
@@ -480,15 +485,17 @@ pub const Commands = struct {
     /// Starts running each command in the background. `on_failure` receives
     /// non-cancellation errors.
     pub fn start(self: *Commands, on_failure: ?Failure) void {
-        self.mu.lockUncancelable(self.io);
-        self.on_failure = on_failure;
-        self.stopping = false;
-        for (self.entries) |*entry| {
-            entry.mu.lockUncancelable(self.io);
-            entry.runner = self;
-            entry.mu.unlock(self.io);
+        {
+            const guard = self.state.lock(self.io);
+            defer guard.unlock(self.io);
+            guard.value.on_failure = on_failure;
+            guard.value.stopping = false;
+            for (self.entries) |*entry| {
+                const entry_guard = entry.state.lock(self.io);
+                defer entry_guard.unlock(self.io);
+                entry_guard.value.runner = self;
+            }
         }
-        self.mu.unlock(self.io);
         for (self.entries) |*entry| self.trigger(entry, .always);
     }
 
@@ -498,77 +505,85 @@ pub const Commands = struct {
     }
 
     fn trigger(self: *Commands, entry: *Pending, when: Trigger) void {
-        self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
-        if (self.stopping) return;
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        if (guard.value.stopping) return;
 
-        entry.mu.lockUncancelable(self.io);
-        const should_run = !entry.running and switch (when) {
-            .always => true,
-            .if_failed => entry.done.isSet() and entry.result == .problem,
-            .if_generation => |gen| entry.generation == gen,
+        const should_run = blk: {
+            const entry_guard = entry.state.lock(self.io);
+            defer entry_guard.unlock(self.io);
+            const ok = !entry_guard.value.running and switch (when) {
+                .always => true,
+                .if_failed => entry.done.isSet() and entry_guard.value.result == .problem,
+                .if_generation => |gen| entry_guard.value.generation == gen,
+            };
+            if (ok) {
+                entry_guard.value.running = true;
+                entry.done.clear(self.io);
+            }
+            break :blk ok;
         };
-        if (!should_run) {
-            entry.mu.unlock(self.io);
-            return;
-        }
-        entry.running = true;
-        entry.done.clear(self.io);
-        entry.mu.unlock(self.io);
+        if (!should_run) return;
 
         self.group.concurrent(self.io, runOne, .{ self, entry }) catch {
             const reason = "its auth command cannot run";
-            entry.mu.lockUncancelable(self.io);
-            entry.result = .{ .problem = reason };
-            entry.running = false;
-            entry.generation += 1;
-            entry.mu.unlock(self.io);
+            {
+                const entry_guard = entry.state.lock(self.io);
+                defer entry_guard.unlock(self.io);
+                entry_guard.value.result = .{ .problem = reason };
+                entry_guard.value.running = false;
+                entry_guard.value.generation += 1;
+            }
             entry.done.set(self.io);
-            if (self.on_failure) |f| f.report(f.ctx, entry.provider, reason);
+            if (guard.value.on_failure) |f| f.report(f.ctx, entry.provider, reason);
         };
     }
 
     /// Cancels and joins all running auth commands.
     pub fn stop(self: *Commands) void {
-        self.mu.lockUncancelable(self.io);
-        self.stopping = true;
-        self.mu.unlock(self.io);
+        {
+            const guard = self.state.lock(self.io);
+            defer guard.unlock(self.io);
+            guard.value.stopping = true;
+        }
         self.stopped.set(self.io);
         self.group.cancel(self.io);
-        self.mu.lockUncancelable(self.io);
-        self.on_failure = null;
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        guard.value.on_failure = null;
         for (self.entries) |*entry| {
-            entry.mu.lockUncancelable(self.io);
-            entry.runner = null;
-            entry.running = false;
-            entry.mu.unlock(self.io);
+            {
+                const entry_guard = entry.state.lock(self.io);
+                defer entry_guard.unlock(self.io);
+                entry_guard.value.runner = null;
+                entry_guard.value.running = false;
+            }
             entry.done.set(self.io);
         }
-        self.mu.unlock(self.io);
     }
 
     fn finish(self: *Commands, entry: *Pending, next: Pending.Result, report_reason: ?[]const u8) void {
-        entry.mu.lockUncancelable(self.io);
-        _ = entry.arena.reset(.retain_capacity);
-        const arena = entry.arena.allocator();
-        entry.result = switch (next) {
-            .token => |tok| if (arena.dupe(u8, tok)) |copy|
-                .{ .token = copy }
-            else |_|
-                .{ .problem = "out of memory" },
-            .problem => |reason| if (arena.dupe(u8, reason)) |copy|
-                .{ .problem = copy }
-            else |_|
-                .{ .problem = "out of memory" },
-        };
-        entry.running = false;
-        entry.generation += 1;
-        entry.mu.unlock(self.io);
+        {
+            const entry_guard = entry.state.lock(self.io);
+            defer entry_guard.unlock(self.io);
+            _ = entry_guard.value.arena.reset(.retain_capacity);
+            const arena = entry_guard.value.arena.allocator();
+            entry_guard.value.result = switch (next) {
+                .token => |tok| if (arena.dupe(u8, tok)) |copy|
+                    .{ .token = copy }
+                else |_|
+                    .{ .problem = "out of memory" },
+                .problem => |reason| if (arena.dupe(u8, reason)) |copy|
+                    .{ .problem = copy }
+                else |_|
+                    .{ .problem = "out of memory" },
+            };
+            entry_guard.value.running = false;
+            entry_guard.value.generation += 1;
+        }
         entry.done.set(self.io);
         if (report_reason) |reason| {
-            self.mu.lockUncancelable(self.io);
-            const failure = self.on_failure;
-            self.mu.unlock(self.io);
+            const failure = self.state.load(self.io).on_failure;
             if (failure) |f| f.report(f.ctx, entry.provider, reason);
         }
     }
@@ -587,9 +602,11 @@ pub const Commands = struct {
             &self.stopped,
         ) catch |err| switch (err) {
             error.Canceled => {
-                entry.mu.lockUncancelable(self.io);
-                entry.running = false;
-                entry.mu.unlock(self.io);
+                {
+                    const entry_guard = entry.state.lock(self.io);
+                    defer entry_guard.unlock(self.io);
+                    entry_guard.value.running = false;
+                }
                 entry.done.set(self.io);
                 return;
             },

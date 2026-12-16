@@ -2,6 +2,7 @@
 //! `<session_dir>/<session_id>/store.json`.
 
 const std = @import("std");
+const Locked = @import("../base/Locked.zig").Locked;
 const Journal = @import("Journal.zig");
 
 const Allocator = std.mem.Allocator;
@@ -21,12 +22,15 @@ pub const SetError = error{
 
 gpa: Allocator,
 io: Io,
-mutex: Io.Mutex = .init,
-entries: std.StringHashMapUnmanaged([]u8) = .empty,
-used_bytes: usize = 0,
-max_bytes: usize,
+state: Locked(State),
 session_dir: ?Io.Dir = null,
 session_id: []u8 = &.{},
+
+const State = struct {
+    entries: std.StringHashMapUnmanaged([]u8) = .empty,
+    used_bytes: usize = 0,
+    max_bytes: usize,
+};
 
 /// Initializes a store with `max_bytes` total key+value JSON capacity.
 /// When `session_dir` and `session_id` are provided, loads any existing
@@ -45,57 +49,56 @@ pub fn init(
     var self: Store = .{
         .gpa = gpa,
         .io = io,
-        .max_bytes = max_bytes,
+        .state = .init(.{ .max_bytes = max_bytes }),
         .session_dir = if (owned_id.len > 0) session_dir else null,
         .session_id = owned_id,
     };
     errdefer self.deinit();
     if (self.session_dir != null) {
-        self.loadExisting() catch |err| switch (err) {
+        self.loadExisting(&self.state.inner) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => self.clearInMemory(),
+            else => self.clearInMemory(&self.state.inner),
         };
     }
     return self;
 }
 
 pub fn deinit(self: *Store) void {
-    self.clearInMemory();
-    self.entries.deinit(self.gpa);
+    self.clearInMemory(&self.state.inner);
+    self.state.inner.entries.deinit(self.gpa);
     if (self.session_id.len > 0) self.gpa.free(self.session_id);
     self.* = undefined;
 }
 
 pub fn setMaxBytes(self: *Store, max_bytes: usize) void {
-    self.mutex.lockUncancelable(self.io);
-    defer self.mutex.unlock(self.io);
-    self.max_bytes = max_bytes;
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    guard.value.max_bytes = max_bytes;
 }
 
 pub fn usedBytes(self: *Store) usize {
-    self.mutex.lockUncancelable(self.io);
-    defer self.mutex.unlock(self.io);
-    return self.used_bytes;
+    return self.state.load(self.io).used_bytes;
 }
 
 /// Returns a copy of the stored canonical JSON for `key`, or `null` if absent.
 pub fn get(self: *Store, arena: Allocator, key: []const u8) Allocator.Error!?[]const u8 {
-    self.mutex.lockUncancelable(self.io);
-    defer self.mutex.unlock(self.io);
-    const value = self.entries.get(key) orelse return null;
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    const value = guard.value.entries.get(key) orelse return null;
     return try arena.dupe(u8, value);
 }
 
 /// Inserts or replaces `key` with canonical JSON `value_json`, enforcing `max_bytes`.
 pub fn set(self: *Store, key: []const u8, value_json: []const u8) SetError!void {
-    self.mutex.lockUncancelable(self.io);
-    defer self.mutex.unlock(self.io);
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    const state = guard.value;
 
-    const existing = self.entries.getEntry(key);
+    const existing = state.entries.getEntry(key);
     const old_cost: usize = if (existing) |entry| entry.key_ptr.*.len + entry.value_ptr.*.len else 0;
     const new_cost: usize = key.len + value_json.len;
-    const next_used = self.used_bytes - old_cost + new_cost;
-    if (next_used > self.max_bytes) return error.QuotaExceeded;
+    const next_used = state.used_bytes - old_cost + new_cost;
+    if (next_used > state.max_bytes) return error.QuotaExceeded;
 
     const dup_value = try self.gpa.dupe(u8, value_json);
     errdefer self.gpa.free(dup_value);
@@ -108,20 +111,20 @@ pub fn set(self: *Store, key: []const u8, value_json: []const u8) SetError!void 
     } else {
         const dup_key = try self.gpa.dupe(u8, key);
         errdefer self.gpa.free(dup_key);
-        try self.entries.putNoClobber(self.gpa, dup_key, dup_value);
+        try state.entries.putNoClobber(self.gpa, dup_key, dup_value);
         inserted_key = dup_key;
     }
-    const prev_used = self.used_bytes;
-    self.used_bytes = next_used;
+    const prev_used = state.used_bytes;
+    state.used_bytes = next_used;
 
-    self.persistLocked() catch {
+    self.persistLocked(state) catch {
         if (old_value) |prev| {
-            self.entries.getPtr(key).?.* = prev;
+            state.entries.getPtr(key).?.* = prev;
         } else if (inserted_key) |added| {
-            _ = self.entries.remove(added);
+            _ = state.entries.remove(added);
             self.gpa.free(added);
         }
-        self.used_bytes = prev_used;
+        state.used_bytes = prev_used;
         return error.PersistFailed;
     };
 
@@ -130,21 +133,22 @@ pub fn set(self: *Store, key: []const u8, value_json: []const u8) SetError!void 
 
 /// Removes `key`. Returns `true` if `key` existed.
 pub fn delete(self: *Store, key: []const u8) SetError!bool {
-    self.mutex.lockUncancelable(self.io);
-    defer self.mutex.unlock(self.io);
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    const state = guard.value;
 
-    const kv = self.entries.fetchRemove(key) orelse return false;
+    const kv = state.entries.fetchRemove(key) orelse return false;
     const cost = kv.key.len + kv.value.len;
-    self.used_bytes -= cost;
-    self.persistLocked() catch {
-        self.entries.putNoClobber(self.gpa, kv.key, kv.value) catch |err| switch (err) {
+    state.used_bytes -= cost;
+    self.persistLocked(state) catch {
+        state.entries.putNoClobber(self.gpa, kv.key, kv.value) catch |err| switch (err) {
             error.OutOfMemory => {
                 self.gpa.free(kv.key);
                 self.gpa.free(kv.value);
                 return error.OutOfMemory;
             },
         };
-        self.used_bytes += cost;
+        state.used_bytes += cost;
         return error.PersistFailed;
     };
     self.gpa.free(kv.key);
@@ -154,23 +158,24 @@ pub fn delete(self: *Store, key: []const u8) SetError!bool {
 
 /// Removes every key in the store.
 pub fn clear(self: *Store) SetError!void {
-    self.mutex.lockUncancelable(self.io);
-    defer self.mutex.unlock(self.io);
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    const state = guard.value;
 
-    if (self.entries.count() == 0) return;
+    if (state.entries.count() == 0) return;
     if (self.session_dir != null) {
         self.removeFileLocked() catch return error.PersistFailed;
     }
-    self.clearInMemory();
+    self.clearInMemory(state);
 }
 
 /// Returns all keys (optionally filtered by `prefix`) sorted lexicographically.
 pub fn keys(self: *Store, arena: Allocator, prefix: ?[]const u8) Allocator.Error![]const []const u8 {
-    self.mutex.lockUncancelable(self.io);
-    defer self.mutex.unlock(self.io);
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
 
     var out: std.ArrayList([]const u8) = .empty;
-    var it = self.entries.keyIterator();
+    var it = guard.value.entries.keyIterator();
     while (it.next()) |key_ptr| {
         const key = key_ptr.*;
         if (prefix) |want| {
@@ -186,21 +191,21 @@ pub fn keys(self: *Store, arena: Allocator, prefix: ?[]const u8) Allocator.Error
     return out.items;
 }
 
-fn clearInMemory(self: *Store) void {
-    var it = self.entries.iterator();
+fn clearInMemory(self: *Store, state: *State) void {
+    var it = state.entries.iterator();
     while (it.next()) |entry| {
         self.gpa.free(entry.key_ptr.*);
         self.gpa.free(entry.value_ptr.*);
     }
-    self.entries.clearRetainingCapacity();
-    self.used_bytes = 0;
+    state.entries.clearRetainingCapacity();
+    state.used_bytes = 0;
 }
 
-fn loadExisting(self: *Store) !void {
+fn loadExisting(self: *Store, state: *State) !void {
     const dir = self.session_dir orelse return;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const rel = try std.mem.print(&path_buf, "{s}/{s}", .{ self.session_id, file_name });
-    const raw = dir.readFileAlloc(self.io, rel, self.gpa, .limited(self.max_bytes *| 2 +| 64 * 1024)) catch |err| {
+    const raw = dir.readFileAlloc(self.io, rel, self.gpa, .limited(state.max_bytes *| 2 +| 64 * 1024)) catch |err| {
         if (err == error.FileNotFound) return;
         return err;
     };
@@ -221,19 +226,19 @@ fn loadExisting(self: *Store) !void {
         if (key.len == 0 or key.len > max_key_bytes) return error.InvalidStore;
         const encoded = try std.json.Stringify.valueAlloc(arena, entry.value_ptr.*, .{});
         const cost = key.len + encoded.len;
-        if (self.used_bytes + cost > self.max_bytes) continue;
+        if (state.used_bytes + cost > state.max_bytes) continue;
         const dup_key = try self.gpa.dupe(u8, key);
         errdefer self.gpa.free(dup_key);
         const dup_val = try self.gpa.dupe(u8, encoded);
         errdefer self.gpa.free(dup_val);
-        try self.entries.putNoClobber(self.gpa, dup_key, dup_val);
-        self.used_bytes += cost;
+        try state.entries.putNoClobber(self.gpa, dup_key, dup_val);
+        state.used_bytes += cost;
     }
 }
 
-fn persistLocked(self: *Store) !void {
+fn persistLocked(self: *Store, state: *const State) !void {
     const dir = self.session_dir orelse return;
-    if (self.entries.count() == 0) {
+    if (state.entries.count() == 0) {
         try self.removeFileLocked();
         return;
     }
@@ -241,8 +246,8 @@ fn persistLocked(self: *Store) !void {
 
     var key_list: std.ArrayList([]const u8) = .empty;
     defer key_list.deinit(self.gpa);
-    try key_list.ensureTotalCapacity(self.gpa, self.entries.count());
-    var it = self.entries.keyIterator();
+    try key_list.ensureTotalCapacity(self.gpa, state.entries.count());
+    var it = state.entries.keyIterator();
     while (it.next()) |key_ptr| key_list.appendAssumeCapacity(key_ptr.*);
     std.sort.heap([]const u8, key_list.items, {}, struct {
         fn lessThan(_: void, a: []const u8, b: []const u8) bool {
@@ -258,7 +263,7 @@ fn persistLocked(self: *Store) !void {
         if (idx > 0) try w.writeByte(',');
         try std.json.Stringify.encodeJsonString(key, .{}, w);
         try w.writeByte(':');
-        try w.writeAll(self.entries.get(key).?);
+        try w.writeAll(state.entries.get(key).?);
     }
     try w.writeByte('}');
 

@@ -14,6 +14,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const logging = @import("../base/log.zig");
 const tls = @import("tls.zig");
+const Locked = @import("../base/Locked.zig").Locked;
 const workaround = @import("../base/workaround.zig");
 
 comptime {
@@ -122,13 +123,25 @@ pub const Client = struct {
     /// even while the system resolver waits on a name server.
     resolve: *const Resolve = resolveHost,
 
-    trust_mutex: Io.Mutex = .init,
-    owned_trust: ?*tls.TrustStore = null,
+    owned_trust: Locked(?*tls.TrustStore) = .init(null),
+    pool: Locked(Pool) = .init(.{}),
 
-    pool_mutex: Io.Mutex = .init,
-    used_count: u32 = 0,
-    free: std.DoublyLinkedList = .{},
-    free_len: u32 = 0,
+    const Pool = struct {
+        used_count: u32 = 0,
+        free: std.DoublyLinkedList = .{},
+        free_len: u32 = 0,
+
+        fn evictExpired(self: *Pool, io: Io, max_idle_age: Io.Duration, now: Io.Timestamp) void {
+            while (self.free.first) |node| {
+                const conn: *Connection = @alignCast(@fieldParentPtr("pool_node", node));
+                if (conn.idle_since.durationTo(now).nanoseconds < max_idle_age.nanoseconds) break;
+                self.free.remove(&conn.pool_node);
+                self.free_len -= 1;
+                log.debug("pool_evict host={s} port={d} reason=expired", .{ conn.host().bytes, conn.port });
+                conn.destroy(io);
+            }
+        }
+    };
 
     pub const RequestError = Allocator.Error || Io.Cancelable || tls.Error || HostName.ConnectError ||
         Reader.Error || Writer.Error || StreamError || error{
@@ -145,12 +158,12 @@ pub const Client = struct {
     };
 
     pub fn deinit(self: *Client) void {
-        assert(self.used_count == 0);
-        while (self.free.popFirst()) |node| {
+        assert(self.pool.inner.used_count == 0);
+        while (self.pool.inner.free.popFirst()) |node| {
             const conn: *Connection = @alignCast(@fieldParentPtr("pool_node", node));
             conn.destroy(self.io);
         }
-        if (self.owned_trust) |trust| {
+        if (self.owned_trust.inner) |trust| {
             trust.deinit(self.allocator);
             self.allocator.destroy(trust);
         }
@@ -204,14 +217,14 @@ pub const Client = struct {
 
     fn ensureTrustStore(self: *Client) (Allocator.Error || Io.Cancelable || tls.Error)!*const tls.TrustStore {
         if (self.custom_trust) |trust| return trust;
-        try self.trust_mutex.lock(self.io);
-        defer self.trust_mutex.unlock(self.io);
-        if (self.owned_trust) |trust| return trust;
+        const guard = try self.owned_trust.lockCancelable(self.io);
+        defer guard.unlock(self.io);
+        if (guard.value.*) |trust| return trust;
 
         const trust = try self.allocator.create(tls.TrustStore);
         errdefer self.allocator.destroy(trust);
         try trust.initSystem(self.allocator, self.io, self.ssl_cert_file);
-        self.owned_trust = trust;
+        guard.value.* = trust;
         return trust;
     }
 
@@ -233,19 +246,22 @@ pub const Client = struct {
             .plain => try PlainConn.create(self, host_name, port, stream),
             .tls => try TlsConn.create(self, trust.?, host_name, port, stream),
         };
-        self.pool_mutex.lockUncancelable(self.io);
-        defer self.pool_mutex.unlock(self.io);
-        self.used_count += 1;
+        {
+            const guard = self.pool.lock(self.io);
+            defer guard.unlock(self.io);
+            guard.value.used_count += 1;
+        }
         return conn;
     }
 
     fn findPooled(self: *Client, host_name: HostName, port: u16, protocol: Protocol) Io.Cancelable!?*Connection {
-        try self.pool_mutex.lock(self.io);
-        defer self.pool_mutex.unlock(self.io);
+        const guard = try self.pool.lockCancelable(self.io);
+        defer guard.unlock(self.io);
+        const pool = guard.value;
 
-        self.evictExpired(Io.Clock.awake.now(self.io));
+        pool.evictExpired(self.io, self.max_idle_age, Io.Clock.awake.now(self.io));
 
-        var next = self.free.last;
+        var next = pool.free.last;
         while (next) |node| {
             next = node.prev;
             const conn: *Connection = @alignCast(@fieldParentPtr("pool_node", node));
@@ -253,8 +269,8 @@ pub const Client = struct {
             if (conn.port != port) continue;
             if (!conn.host().eql(host_name)) continue;
 
-            self.free.remove(&conn.pool_node);
-            self.free_len -= 1;
+            pool.free.remove(&conn.pool_node);
+            pool.free_len -= 1;
             const probe = probeConnection(conn);
             if (probe != .alive) {
                 log.debug("pool_evict host={s} port={d} reason={t}", .{ conn.host().bytes, conn.port, probe });
@@ -262,41 +278,30 @@ pub const Client = struct {
                 continue;
             }
             conn.reused = true;
-            self.used_count += 1;
+            pool.used_count += 1;
             return conn;
         }
         return null;
     }
 
-    /// Evicts idle connections past `max_idle_age`. Caller must hold `pool_mutex`.
-    fn evictExpired(self: *Client, now: Io.Timestamp) void {
-        while (self.free.first) |node| {
-            const conn: *Connection = @alignCast(@fieldParentPtr("pool_node", node));
-            if (conn.idle_since.durationTo(now).nanoseconds < self.max_idle_age.nanoseconds) break;
-            self.free.remove(&conn.pool_node);
-            self.free_len -= 1;
-            log.debug("pool_evict host={s} port={d} reason=expired", .{ conn.host().bytes, conn.port });
-            conn.destroy(self.io);
-        }
-    }
-
     fn releaseConnection(self: *Client, conn: *Connection) void {
-        self.pool_mutex.lockUncancelable(self.io);
-        defer self.pool_mutex.unlock(self.io);
+        const guard = self.pool.lock(self.io);
+        defer guard.unlock(self.io);
+        const pool = guard.value;
 
-        self.used_count -= 1;
+        pool.used_count -= 1;
         if (conn.closing) {
             conn.destroy(self.io);
             return;
         }
-        if (self.free_len >= max_idle_connections) {
-            const oldest: *Connection = @alignCast(@fieldParentPtr("pool_node", self.free.popFirst().?));
-            self.free_len -= 1;
+        if (pool.free_len >= max_idle_connections) {
+            const oldest: *Connection = @alignCast(@fieldParentPtr("pool_node", pool.free.popFirst().?));
+            pool.free_len -= 1;
             oldest.destroy(self.io);
         }
         conn.idle_since = Io.Clock.awake.now(self.io);
-        self.free.append(&conn.pool_node);
-        self.free_len += 1;
+        pool.free.append(&conn.pool_node);
+        pool.free_len += 1;
     }
 };
 
@@ -1196,14 +1201,14 @@ test "http.Client pools a connection only after a complete response" {
         var body: [2]u8 = undefined;
         try resp.reader(&transfer).readSliceAll(&body);
     }
-    try testing.expectEqual(@as(u32, 1), client.free_len);
+    try testing.expectEqual(@as(u32, 1), client.pool.inner.free_len);
 
     {
         var req = try client.request(.GET, uri, .{});
         defer req.deinit();
         try req.sendBodiless();
     }
-    try testing.expectEqual(@as(u32, 0), client.free_len);
+    try testing.expectEqual(@as(u32, 0), client.pool.inner.free_len);
 
     {
         var req = try client.request(.GET, uri, .{});
@@ -1211,7 +1216,7 @@ test "http.Client pools a connection only after a complete response" {
         try req.sendBodiless();
         try testing.expectError(error.HttpHeadersInvalid, req.receiveHead());
     }
-    try testing.expectEqual(@as(u32, 0), client.free_len);
+    try testing.expectEqual(@as(u32, 0), client.pool.inner.free_len);
 
     try task.await(io);
     try testing.expectEqual(@as(u32, 2), accepted);
@@ -1457,7 +1462,7 @@ test "http.Client handles HEAD, 204, unsupported encoding, and too many 1xx resp
         const resp = try req.receiveHead();
         try testing.expectEqual(Status.ok, resp.head.status);
     }
-    try testing.expectEqual(@as(u32, 1), client.free_len);
+    try testing.expectEqual(@as(u32, 1), client.pool.inner.free_len);
     {
         var req = try client.request(.GET, try Uri.parse(url), .{});
         defer req.deinit();
@@ -1465,11 +1470,11 @@ test "http.Client handles HEAD, 204, unsupported encoding, and too many 1xx resp
         const resp = try req.receiveHead();
         try testing.expectEqual(Status.no_content, resp.head.status);
     }
-    try testing.expectEqual(@as(u32, 1), client.free_len);
+    try testing.expectEqual(@as(u32, 1), client.pool.inner.free_len);
     // Close pooled connection so next request opens connection 2.
-    while (client.free.popFirst()) |node| {
+    while (client.pool.inner.free.popFirst()) |node| {
         const c_conn: *Connection = @alignCast(@fieldParentPtr("pool_node", node));
-        client.free_len -= 1;
+        client.pool.inner.free_len -= 1;
         c_conn.destroy(io);
     }
     {
@@ -1543,9 +1548,9 @@ test "http.Client reuses HTTPS keep-alive connections and rejects truncated clos
     try testing.expectEqual(@as(u32, 1), accepted);
 
     // Drop pooled TLS connection so request 3 hits connection 2.
-    while (client.free.popFirst()) |node| {
+    while (client.pool.inner.free.popFirst()) |node| {
         const c_conn: *Connection = @alignCast(@fieldParentPtr("pool_node", node));
-        client.free_len -= 1;
+        client.pool.inner.free_len -= 1;
         c_conn.destroy(io);
     }
     {
@@ -1685,7 +1690,7 @@ test "http.Client evicts server-closed idle connection before reuse" {
 
     try first_closed.wait(io);
     // Wait until the loopback FIN arrives in the client socket buffer.
-    const pooled: *Connection = @alignCast(@fieldParentPtr("pool_node", client.free.last.?));
+    const pooled: *Connection = @alignCast(@fieldParentPtr("pool_node", client.pool.inner.free.last.?));
     const deadline = Io.Clock.awake.now(io).addDuration(.fromSeconds(2));
     while (Io.Clock.awake.now(io).compare(.lt, deadline)) {
         if (probeConnection(pooled) != .alive) break;
@@ -1769,7 +1774,7 @@ fn expectTlsCloseNotifyEviction(io: Io, delayed: bool) !void {
         try testing.expectEqualStrings("one", body);
     }
 
-    const pooled: *Connection = @alignCast(@fieldParentPtr("pool_node", client.free.last.?));
+    const pooled: *Connection = @alignCast(@fieldParentPtr("pool_node", client.pool.inner.free.last.?));
     if (delayed) {
         try testing.expectEqual(ProbeResult.alive, probeConnection(pooled));
         send_close.set(io);
@@ -1886,7 +1891,7 @@ test "http.Client evicts pooled connections past max_idle_age" {
     done.set(io);
     try task.await(io);
     try testing.expectEqual(@as(u32, 2), accepted);
-    try testing.expectEqual(@as(u32, 1), client.free_len);
+    try testing.expectEqual(@as(u32, 1), client.pool.inner.free_len);
 }
 
 test "http.Client cancels promptly during stalled TLS handshake" {

@@ -6,6 +6,7 @@
 //! the last record back to the root.
 
 const std = @import("std");
+const Locked = @import("../base/Locked.zig").Locked;
 const builtin = @import("builtin");
 const deep = @import("../base/owned.zig");
 
@@ -37,7 +38,7 @@ leaf: ?u32,
 storage: Storage = .closed,
 write_active: if (write_guard_enabled) std.atomic.Value(bool) else void = if (write_guard_enabled) .init(false) else {},
 /// Guards `storage` transitions and in-memory buffer access, which `snapshot` reads from another task.
-lock: Io.Mutex = .init,
+lock: Locked(void) = .init({}),
 
 const Storage = union(enum) {
     closed,
@@ -2106,8 +2107,8 @@ pub fn createMemory(self: *Journal, gpa: Allocator, io: Io, cwd: []const u8) Err
 }
 
 pub fn clear(self: *Journal) void {
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
+    const guard = self.lock.lock(self.io);
+    defer guard.unlock(self.io);
     const mem = switch (self.storage) {
         .memory => |*m| m,
         else => return,
@@ -3069,8 +3070,8 @@ pub fn readGzipFile(gpa: Allocator, io: Io, file: Io.File) ![]u8 {
 /// can call this while the task of the journal writes; the text then
 /// ends with the last record that was written whole, or inside the next.
 pub fn snapshot(self: *Journal, gpa: Allocator) ![]u8 {
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
+    const guard = self.lock.lock(self.io);
+    defer guard.unlock(self.io);
     switch (self.storage) {
         .closed => return gpa.dupe(u8, ""),
         .memory => |*mem| return gpa.dupe(u8, mem.writer.written()),
@@ -3120,8 +3121,8 @@ pub fn snapshot(self: *Journal, gpa: Allocator) ![]u8 {
 /// The open backing file of this journal, or null for closed, in-memory, pending,
 /// or compressed journals.
 pub fn openFile(self: *Journal) ?Io.File {
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
+    const guard = self.lock.lock(self.io);
+    defer guard.unlock(self.io);
     return switch (self.storage) {
         .open => |open_file| open_file.file,
         else => null,
@@ -3250,8 +3251,8 @@ pub fn compressInPlace(self: *Journal, gpa: Allocator, dir: Io.Dir, path: []cons
     syncParents(self.io, dir, gz_path) catch {};
 
     {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        const guard = self.lock.lock(self.io);
+        defer guard.unlock(self.io);
         self.storage = .{ .compressed = .{
             .gpa = gpa,
             .dir = dir,
@@ -3302,8 +3303,8 @@ fn inflateCompressed(self: *Journal) Error!void {
     syncParents(self.io, comp.dir, comp.path) catch {};
 
     {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        const guard = self.lock.lock(self.io);
+        defer guard.unlock(self.io);
         self.storage = .{ .open = .{ .file = staged.file, .writer = undefined } };
         self.storage.open.writer = staged.file.writer(self.io, &self.buffer);
         self.storage.open.writer.pos = written;
@@ -3315,8 +3316,8 @@ fn inflateCompressed(self: *Journal) Error!void {
 }
 
 pub fn close(self: *Journal) void {
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
+    const guard = self.lock.lock(self.io);
+    defer guard.unlock(self.io);
     switch (self.storage) {
         .closed => return,
         .memory => |*mem| mem.writer.deinit(),
@@ -4004,8 +4005,8 @@ pub fn changeDir(self: *Journal, cwd: []const u8) Error!void {
     if (self.storage == .pending) {
         const pending = &self.storage.pending;
         const owned = pending.gpa.dupe(u8, cwd) catch return error.WriteFailed;
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        const guard = self.lock.lock(self.io);
+        defer guard.unlock(self.io);
         pending.gpa.free(pending.cwd);
         pending.cwd = owned;
         return;
@@ -4022,8 +4023,8 @@ pub fn setTitle(self: *Journal, text: []const u8) Error!void {
             (pending.gpa.dupe(u8, text) catch return error.WriteFailed)
         else
             null;
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        const guard = self.lock.lock(self.io);
+        defer guard.unlock(self.io);
         if (pending.title) |old| pending.gpa.free(old);
         pending.title = owned;
         return;
@@ -4034,8 +4035,8 @@ pub fn setTitle(self: *Journal, text: []const u8) Error!void {
 /// Records a persisted session variable update, or clears `name` when `value_json` is null.
 pub fn setVar(self: *Journal, name: []const u8, value_json: ?[]const u8) Error!void {
     if (self.storage == .pending) {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        const guard = self.lock.lock(self.io);
+        defer guard.unlock(self.io);
         const pending = &self.storage.pending;
         putVarEntry(pending.gpa, &pending.vars, name, value_json orelse "") catch return error.WriteFailed;
         return;
@@ -4179,8 +4180,8 @@ fn materializeWith(
         // ziglint-ignore: Z026
         target.dir.deleteFile(self.io, name) catch {};
     }
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
+    const guard = self.lock.lock(self.io);
+    defer guard.unlock(self.io);
     var pending = self.storage.pending;
     var writer = file.writer(self.io, &self.buffer);
     writer.pos = 0;
@@ -4199,8 +4200,8 @@ fn write(self: *Journal, value: anytype) Error!void {
     defer span.end();
     switch (self.storage) {
         .memory => |*mem| {
-            self.lock.lockUncancelable(self.io);
-            defer self.lock.unlock(self.io);
+            const guard = self.lock.lock(self.io);
+            defer guard.unlock(self.io);
             return writeLine(&mem.writer.writer, value);
         },
         .open => |*open_file| {
