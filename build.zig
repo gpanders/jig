@@ -274,6 +274,11 @@ pub fn build(b: *std.Build) void {
     driver_options.addOptionPathUntracked("jig_exe", jig);
     driver_options.addOptionPath("profile_script", b.path("scripts/profile.py"));
     driver_options.addOption(bool, "trace", trace);
+    const temp_dir_module = b.createModule(.{
+        .root_source_file = b.path("src/testing/TempDir.zig"),
+        .target = target,
+        .optimize = .Debug,
+    });
     const driver_module = b.createModule(.{
         .root_source_file = b.path("test/driver/main.zig"),
         .target = target,
@@ -281,6 +286,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "driver_options", .module = driver_options.createModule() },
             .{ .name = "vaxis", .module = vaxis.module("vaxis") },
+            .{ .name = "TempDir", .module = temp_dir_module },
         },
     });
     const run_driver = b.addRunArtifact(b.addExecutable(.{ .name = "driver", .root_module = driver_module }));

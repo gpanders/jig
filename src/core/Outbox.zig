@@ -445,8 +445,7 @@ fn sizeOf(value: anytype) u32 {
 }
 
 const testing = std.testing;
-const helpers = @import("../testing.zig");
-const EventLog = helpers.EventLog(Message);
+const EventLog = @import("../protocol/testing.zig").EventLog(Message);
 
 const Reports = struct {
     io: Io,

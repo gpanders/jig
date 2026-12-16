@@ -460,8 +460,9 @@ const Tail = struct {
 
 const testing = std.testing;
 const helpers = @import("../testing.zig");
+const protocol_testing = @import("../protocol/testing.zig");
 const wire = @import("../protocol/wire.zig");
-const Messages = helpers.EventLog(Message);
+const Messages = protocol_testing.EventLog(Message);
 
 /// The root agent's id, from the last attach response in `messages`.
 fn rootId(messages: *Messages) ![]const u8 {
@@ -742,7 +743,7 @@ const TestCore = struct {
         errdefer self.tmp.cleanup();
         self.environ = try self.tmp.env(self.arena());
         self.exe = try builtJig(io);
-        self.messages = .{ .io = io, .skip = helpers.isState };
+        self.messages = .{ .io = io, .skip = protocol_testing.isState };
         self.ending = .{ .io = io };
         self.child = null;
     }
@@ -908,7 +909,7 @@ test "a second client finds a core by its session and gets its transcript throug
     try tc.init(testing.io);
     defer tc.deinit();
     const arena = tc.arena();
-    var watcher: Messages = .{ .io = testing.io, .skip = helpers.isState };
+    var watcher: Messages = .{ .io = testing.io, .skip = protocol_testing.isState };
     defer watcher.deinit();
     try tc.start(&.{ "serve", "--stdio", "--no-init", "--model", "fake" });
     const core = tc.child.?.sink();
@@ -933,7 +934,7 @@ test "a core spawned with a client runs for a UI on its socket after that client
     try tc.init(testing.io);
     defer tc.deinit();
     const arena = tc.arena();
-    var watcher: Messages = .{ .io = testing.io, .skip = helpers.isState };
+    var watcher: Messages = .{ .io = testing.io, .skip = protocol_testing.isState };
     defer watcher.deinit();
     try tc.start(&.{ "serve", "--stdio", "--no-init", "--model", "fake" });
     const core = tc.child.?.sink();
@@ -973,9 +974,9 @@ test "Child.disconnect leaves a core running for another attached client" {
     const environ = try tmp.env(arena);
     const exe = try builtJig(testing.io);
     defer testing.allocator.free(exe);
-    var messages: Messages = .{ .io = testing.io, .skip = helpers.isState };
+    var messages: Messages = .{ .io = testing.io, .skip = protocol_testing.isState };
     defer messages.deinit();
-    var watcher: Messages = .{ .io = testing.io, .skip = helpers.isState };
+    var watcher: Messages = .{ .io = testing.io, .skip = protocol_testing.isState };
     defer watcher.deinit();
     var ending: Ending = .{ .io = testing.io };
     defer ending.deinit();
@@ -1034,11 +1035,11 @@ test "the built jig serve runs without a client until a stop" {
     const environ = try tmp.env(arena);
     const exe = try builtJig(testing.io);
     defer testing.allocator.free(exe);
-    var messages: Messages = .{ .io = testing.io, .skip = helpers.isState };
+    var messages: Messages = .{ .io = testing.io, .skip = protocol_testing.isState };
     defer messages.deinit();
-    var first: Messages = .{ .io = testing.io, .skip = helpers.isState };
+    var first: Messages = .{ .io = testing.io, .skip = protocol_testing.isState };
     defer first.deinit();
-    var second: Messages = .{ .io = testing.io, .skip = helpers.isState };
+    var second: Messages = .{ .io = testing.io, .skip = protocol_testing.isState };
     defer second.deinit();
     var ending: Ending = .{ .io = testing.io };
     defer ending.deinit();
@@ -1126,7 +1127,7 @@ test "the built jig ends when the client hangs up" {
     const environ = try tmp.env(arena_state.allocator());
     const exe = try builtJig(testing.io);
     defer testing.allocator.free(exe);
-    var messages: Messages = .{ .io = testing.io, .skip = helpers.isState };
+    var messages: Messages = .{ .io = testing.io, .skip = protocol_testing.isState };
     defer messages.deinit();
     var ending: Ending = .{ .io = testing.io };
     defer ending.deinit();
@@ -1170,7 +1171,7 @@ test "resuming a saved session with title and usage exits with no allocator leak
     try journal.setTitle("Resumed session title for leak test");
     journal.close();
 
-    var messages: Messages = .{ .io = testing.io, .skip = helpers.isState };
+    var messages: Messages = .{ .io = testing.io, .skip = protocol_testing.isState };
     defer messages.deinit();
     var ending: Ending = .{ .io = testing.io };
     defer ending.deinit();
@@ -1223,7 +1224,7 @@ test "serve resumes automatically when journal ends with a restart record" {
     try journal.restart(true, &.{});
     journal.close();
 
-    var messages: Messages = .{ .io = testing.io, .skip = helpers.isState };
+    var messages: Messages = .{ .io = testing.io, .skip = protocol_testing.isState };
     defer messages.deinit();
     var ending: Ending = .{ .io = testing.io };
     defer ending.deinit();
@@ -1269,7 +1270,7 @@ test "adopted core answers requests and stop reaps its PID" {
     const environ = try tmp.env(arena_state.allocator());
     const exe = try builtJig(testing.io);
     defer testing.allocator.free(exe);
-    var messages: Messages = .{ .io = testing.io, .skip = helpers.isState };
+    var messages: Messages = .{ .io = testing.io, .skip = protocol_testing.isState };
     defer messages.deinit();
     var ending: Ending = .{ .io = testing.io };
     defer ending.deinit();
@@ -1344,7 +1345,7 @@ fn checkAdopt(io: Io, dir: []const u8) !void {
     defer server.deinit(io);
     var serving = try io.concurrent(serveAttach, .{ io, &server });
     defer serving.cancel(io) catch {};
-    var messages: Messages = .{ .io = io, .skip = helpers.isState };
+    var messages: Messages = .{ .io = io, .skip = protocol_testing.isState };
     defer messages.deinit();
     var ending: Ending = .{ .io = io };
     defer ending.deinit();
@@ -1371,7 +1372,7 @@ test "a core that writes its problems to a log file reports them when it ends" {
     const exe = try builtJig(testing.io);
     defer testing.allocator.free(exe);
     const log = try Io.Dir.path.join(arena, &.{ tmp.path(), "core.log" });
-    var messages: Messages = .{ .io = testing.io, .skip = helpers.isState };
+    var messages: Messages = .{ .io = testing.io, .skip = protocol_testing.isState };
     defer messages.deinit();
     var ending: Ending = .{ .io = testing.io };
     defer ending.deinit();
@@ -1405,7 +1406,7 @@ test "built jig starts without key, reports notice and refuses prompts" {
     });
     const environ = try tmp.env(arena_state.allocator());
 
-    var messages: Messages = .{ .io = testing.io, .skip = helpers.isState };
+    var messages: Messages = .{ .io = testing.io, .skip = protocol_testing.isState };
     defer messages.deinit();
     var ending: Ending = .{ .io = testing.io };
     defer ending.deinit();
@@ -1543,7 +1544,7 @@ test "a core compresses its session file when it ends and a new core goes on wit
         &.{ exe, "serve", "--stdio", "--no-init", "--model", "fake" },
         &.{ exe, "serve", "--stdio", "--no-init", "--continue" },
     }) |argv| {
-        var messages: Messages = .{ .io = testing.io, .skip = helpers.isState };
+        var messages: Messages = .{ .io = testing.io, .skip = protocol_testing.isState };
         defer messages.deinit();
         var ending: Ending = .{ .io = testing.io };
         defer ending.deinit();
@@ -1674,7 +1675,7 @@ test "a core that restarts before the first prompt keeps the model that it start
         &.{ exe, "serve", "--stdio", "--no-init", "--model", "fake", "--thinking", "low" },
         &.{ exe, "serve", "--stdio", "--no-init", "--model", "fake", "--no-session" },
     }, 0..) |argv, case| {
-        var messages: Messages = .{ .io = testing.io, .skip = helpers.isState };
+        var messages: Messages = .{ .io = testing.io, .skip = protocol_testing.isState };
         defer messages.deinit();
         var ending: Ending = .{ .io = testing.io };
         defer ending.deinit();
@@ -1981,7 +1982,7 @@ test "built jig falls back to exec restart when binary on disk is replaced" {
     try Io.Dir.cwd().copyFile(built, dir, "program", io, .{});
     const environ = try temp.tmp.env(arena);
 
-    var messages: Messages = .{ .io = io, .skip = helpers.isState };
+    var messages: Messages = .{ .io = io, .skip = protocol_testing.isState };
     defer messages.deinit();
     var ending: Ending = .{ .io = io };
     defer ending.deinit();
@@ -2043,7 +2044,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     const sibling = try Io.Dir.path.join(arena, &.{ live, "live" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = sibling, .data = "another live core" });
 
-    var messages: Messages = .{ .io = testing.io, .skip = helpers.isState };
+    var messages: Messages = .{ .io = testing.io, .skip = protocol_testing.isState };
     defer messages.deinit();
     var ending: Ending = .{ .io = testing.io };
     defer ending.deinit();
@@ -2167,7 +2168,7 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
     , .{work}) });
     const environ = try tmp.env(arena);
 
-    var messages: Messages = .{ .io = testing.io, .skip = helpers.isState };
+    var messages: Messages = .{ .io = testing.io, .skip = protocol_testing.isState };
     defer messages.deinit();
     var ending: Ending = .{ .io = testing.io };
     defer ending.deinit();

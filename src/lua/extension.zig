@@ -7846,6 +7846,8 @@ fn varsList(state_or_null: ?State) callconv(.c) c_int {
 
 const testing = std.testing;
 const helpers = @import("../testing.zig");
+const protocol_testing = @import("../protocol/testing.zig");
+const provider_testing = @import("../providers/testing.zig");
 
 /// A host with a registry builder. Do not move it after `init`.
 pub const TestHost = struct {
@@ -15023,12 +15025,12 @@ test "Lua tool and hook participate in an agent run" {
         );
         const made = t.builder.registry();
 
-        var script: helpers.Scripted = .init(io, &.{
-            .{ .calls = &.{helpers.toolCall("call-1", "add", "{\"a\":2,\"b\":3}")}, .finish = .tool_calls },
+        var script: provider_testing.Scripted = .init(io, &.{
+            .{ .calls = &.{provider_testing.toolCall("call-1", "add", "{\"a\":2,\"b\":3}")}, .finish = .tool_calls },
             .{ .text = &.{"five"} },
         });
         defer script.deinit();
-        var log: helpers.EventLog(protocol.Message) = .{ .io = io, .skip = helpers.isState };
+        var log: protocol_testing.EventLog(protocol.Message) = .{ .io = io, .skip = protocol_testing.isState };
         defer log.deinit();
         const model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
         const core = try Core.init(testing.allocator, io, .{
@@ -15072,7 +15074,7 @@ test "Lua tool and hook participate in an agent run" {
         const second = script.requests.items[1];
         try testing.expectEqualStrings("5", second.messages[2].tool_result.text);
 
-        const Tag = helpers.EventLog(protocol.Message).Tag;
+        const Tag = protocol_testing.EventLog(protocol.Message).Tag;
         try testing.expectEqualSlices(
             Tag,
             &.{
@@ -15523,10 +15525,10 @@ test "ctx.history sees prompt in run_start, pre-compaction entries, and child ag
     const sid = "20260102T030405-0123abcd";
     try journal.create(testing.io, tmp.dir, sid, "/work");
 
-    var script: helpers.Scripted = .init(testing.io, &.{
+    var script: provider_testing.Scripted = .init(testing.io, &.{
         .{
             .calls = &.{
-                helpers.toolCall("call-sub", "agent__spawn", "{\"title\":\"help\",\"prompt\":\"sub task\"}"),
+                provider_testing.toolCall("call-sub", "agent__spawn", "{\"title\":\"help\",\"prompt\":\"sub task\"}"),
             },
             .finish = .tool_calls,
             .prompt = "first prompt",
@@ -15538,7 +15540,7 @@ test "ctx.history sees prompt in run_start, pre-compaction entries, and child ag
         .{ .text = &.{"after compact"} },
     });
     defer script.deinit();
-    var log: helpers.EventLog(protocol.Message) = .{ .io = testing.io, .skip = helpers.isState };
+    var log: protocol_testing.EventLog(protocol.Message) = .{ .io = testing.io, .skip = protocol_testing.isState };
     defer log.deinit();
     const model: models.Entry = .{
         .name = "model",
@@ -15656,12 +15658,12 @@ test "turn_start event.events appends ephemeral events to one request without en
     const sid = "20260102T030405-0123abcd";
     try journal.create(testing.io, tmp.dir, sid, "/work");
 
-    var script: helpers.Scripted = .init(testing.io, &.{
-        .{ .calls = &.{helpers.toolCall("call-1", "ping", "{}")}, .finish = .tool_calls },
+    var script: provider_testing.Scripted = .init(testing.io, &.{
+        .{ .calls = &.{provider_testing.toolCall("call-1", "ping", "{}")}, .finish = .tool_calls },
         .{ .text = &.{"done"} },
     });
     defer script.deinit();
-    var log: helpers.EventLog(protocol.Message) = .{ .io = testing.io, .skip = helpers.isState };
+    var log: protocol_testing.EventLog(protocol.Message) = .{ .io = testing.io, .skip = protocol_testing.isState };
     defer log.deinit();
     const model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
     const core = try Core.init(testing.allocator, testing.io, .{
@@ -15812,16 +15814,24 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
                 \\jig.tool { name = "step", execute = function() return "ok" end }
             );
             const made = t.builder.registry();
-            var script: helpers.Scripted = .init(io, &.{
-                .{ .thinking = &.{"hmm"}, .calls = &.{helpers.toolCall("c1", "step", "{}")}, .finish = .tool_calls },
-                .{ .calls = &.{helpers.toolCall("c2", "step", "{}")}, .finish = .tool_calls },
-                .{ .calls = &.{helpers.toolCall("c3", "step", "{}")}, .finish = .tool_calls },
-                .{ .text = &.{"halfway"}, .calls = &.{helpers.toolCall("c4", "step", "{}")}, .finish = .tool_calls },
-                .{ .calls = &.{helpers.toolCall("c5", "step", "{}")}, .finish = .tool_calls },
+            var script: provider_testing.Scripted = .init(io, &.{
+                .{
+                    .thinking = &.{"hmm"},
+                    .calls = &.{provider_testing.toolCall("c1", "step", "{}")},
+                    .finish = .tool_calls,
+                },
+                .{ .calls = &.{provider_testing.toolCall("c2", "step", "{}")}, .finish = .tool_calls },
+                .{ .calls = &.{provider_testing.toolCall("c3", "step", "{}")}, .finish = .tool_calls },
+                .{
+                    .text = &.{"halfway"},
+                    .calls = &.{provider_testing.toolCall("c4", "step", "{}")},
+                    .finish = .tool_calls,
+                },
+                .{ .calls = &.{provider_testing.toolCall("c5", "step", "{}")}, .finish = .tool_calls },
                 .{ .text = &.{"done"} },
             });
             defer script.deinit();
-            var log: helpers.EventLog(protocol.Message) = .{ .io = io, .skip = helpers.isState };
+            var log: protocol_testing.EventLog(protocol.Message) = .{ .io = io, .skip = protocol_testing.isState };
             defer log.deinit();
             const model: models.Entry = .{
                 .name = "model",
@@ -15902,14 +15912,14 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
                 \\progress.minutes = 3
             );
             const made = t.builder.registry();
-            var script: helpers.Scripted = .init(io, &.{
-                .{ .calls = &.{helpers.toolCall("t1", "wait_step", "{}")}, .finish = .tool_calls },
+            var script: provider_testing.Scripted = .init(io, &.{
+                .{ .calls = &.{provider_testing.toolCall("t1", "wait_step", "{}")}, .finish = .tool_calls },
                 .{ .text = &.{"done 1"} },
-                .{ .calls = &.{helpers.toolCall("t2", "wait_step", "{}")}, .finish = .tool_calls },
+                .{ .calls = &.{provider_testing.toolCall("t2", "wait_step", "{}")}, .finish = .tool_calls },
                 .{ .text = &.{"done 2"} },
             });
             defer script.deinit();
-            var log: helpers.EventLog(protocol.Message) = .{ .io = io, .skip = helpers.isState };
+            var log: protocol_testing.EventLog(protocol.Message) = .{ .io = io, .skip = protocol_testing.isState };
             defer log.deinit();
             const model: models.Entry = .{
                 .name = "model",
@@ -15983,17 +15993,17 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
             var kinds: tools.agent.Agents = .{ .definitions = &.{agents.default} };
             try t.builder.register(tools.agent.spawn_tool);
             const made = t.builder.registry();
-            var script: helpers.Scripted = .init(io, &.{
+            var script: provider_testing.Scripted = .init(io, &.{
                 .{
                     .calls = &.{
-                        helpers.toolCall("a1", "agent__spawn", "{\"title\":\"sub\",\"prompt\":\"sub work\"}"),
+                        provider_testing.toolCall("a1", "agent__spawn", "{\"title\":\"sub\",\"prompt\":\"sub work\"}"),
                     },
                     .finish = .tool_calls,
                     .prompt = "root prompt",
                 },
                 .{ .text = &.{"waiting"}, .prompt = "root prompt" },
                 .{
-                    .calls = &.{helpers.toolCall("s1", "step", "{}")},
+                    .calls = &.{provider_testing.toolCall("s1", "step", "{}")},
                     .finish = .tool_calls,
                     .hold = true,
                     .prompt = "sub work",
@@ -16002,7 +16012,7 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
                 .{ .text = &.{"root done"}, .prompt = "root prompt" },
             });
             defer script.deinit();
-            var log: helpers.EventLog(protocol.Message) = .{ .io = io, .skip = helpers.isState };
+            var log: protocol_testing.EventLog(protocol.Message) = .{ .io = io, .skip = protocol_testing.isState };
             defer log.deinit();
             const model: models.Entry = .{
                 .name = "model",
@@ -16099,29 +16109,33 @@ test "examples/hooks/changed-files.lua notes files that changed since the model 
         _ = try t.dir.write("b.txt", "b\n");
         _ = try t.dir.write("sub/c.txt", "c\n");
         const made = t.builder.registry();
-        var script: helpers.Scripted = .init(io, &.{
+        var script: provider_testing.Scripted = .init(io, &.{
             .{ .calls = &.{
-                helpers.toolCall("r1", "read", "{\"path\":\"sub/c.txt\"}"),
-                helpers.toolCall("r2", "read", "{\"path\":\"b.txt\"}"),
-                helpers.toolCall("r3", "read", "{\"path\":\"a.txt\"}"),
+                provider_testing.toolCall("r1", "read", "{\"path\":\"sub/c.txt\"}"),
+                provider_testing.toolCall("r2", "read", "{\"path\":\"b.txt\"}"),
+                provider_testing.toolCall("r3", "read", "{\"path\":\"a.txt\"}"),
             }, .finish = .tool_calls },
             .{ .calls = &.{
-                helpers.toolCall("c1", "change", "{\"paths\":[\"sub/c.txt\",\"a.txt\"]}"),
+                provider_testing.toolCall("c1", "change", "{\"paths\":[\"sub/c.txt\",\"a.txt\"]}"),
             }, .finish = .tool_calls },
             .{ .calls = &.{
-                helpers.toolCall("e1", "edit", "{\"path\":\"b.txt\",\"edits\":[{\"old\":\"b\",\"new\":\"bigger b\"}]}"),
-                helpers.toolCall("w1", "write", "{\"path\":\"d.txt\",\"content\":\"d\\n\"}"),
+                provider_testing.toolCall(
+                    "e1",
+                    "edit",
+                    "{\"path\":\"b.txt\",\"edits\":[{\"old\":\"b\",\"new\":\"bigger b\"}]}",
+                ),
+                provider_testing.toolCall("w1", "write", "{\"path\":\"d.txt\",\"content\":\"d\\n\"}"),
             }, .finish = .tool_calls },
             .{ .calls = &.{
-                helpers.toolCall("c2", "change", "{\"paths\":[\"a.txt\"]}"),
+                provider_testing.toolCall("c2", "change", "{\"paths\":[\"a.txt\"]}"),
             }, .finish = .tool_calls },
             .{ .calls = &.{
-                helpers.toolCall("c3", "change", "{\"paths\":[\"d.txt\"],\"remove\":true}"),
+                provider_testing.toolCall("c3", "change", "{\"paths\":[\"d.txt\"],\"remove\":true}"),
             }, .finish = .tool_calls },
             .{ .text = &.{"done"} },
         });
         defer script.deinit();
-        var log: helpers.EventLog(protocol.Message) = .{ .io = io, .skip = helpers.isState };
+        var log: protocol_testing.EventLog(protocol.Message) = .{ .io = io, .skip = protocol_testing.isState };
         defer log.deinit();
         const model: models.Entry = .{
             .name = "model",
@@ -16187,7 +16201,7 @@ test "examples/hooks/auto-title.lua titles on first prompt, trims output, respec
             fn run(
                 fn_io: Io,
                 initial_title: []const u8,
-                steps: []const helpers.Scripted.Step,
+                steps: []const provider_testing.Scripted.Step,
                 prompts: []const []const u8,
                 expected_title: []const u8,
                 expected_requests: usize,
@@ -16201,9 +16215,12 @@ test "examples/hooks/auto-title.lua titles on first prompt, trims output, respec
                     \\auto.max_length = 24
                 );
                 const made = t.builder.registry();
-                var script: helpers.Scripted = .init(fn_io, steps);
+                var script: provider_testing.Scripted = .init(fn_io, steps);
                 defer script.deinit();
-                var log: helpers.EventLog(protocol.Message) = .{ .io = fn_io, .skip = helpers.isState };
+                var log: protocol_testing.EventLog(protocol.Message) = .{
+                    .io = fn_io,
+                    .skip = protocol_testing.isState,
+                };
                 defer log.deinit();
                 const model: models.Entry = .{
                     .name = "model",
@@ -16394,11 +16411,11 @@ test "turn_end and run_end hooks run Lua loops and jig.exec after an interrupt" 
     );
     const made = t.builder.registry();
 
-    var script: helpers.Scripted = .init(testing.io, &.{
+    var script: provider_testing.Scripted = .init(testing.io, &.{
         .{ .text = &.{"working"}, .wait_for_abort = true },
     });
     defer script.deinit();
-    var log: helpers.EventLog(protocol.Message) = .{ .io = testing.io, .skip = helpers.isState };
+    var log: protocol_testing.EventLog(protocol.Message) = .{ .io = testing.io, .skip = protocol_testing.isState };
     defer log.deinit();
     const model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
     const sid = "20260102T030405-deadbeef";
@@ -17066,12 +17083,12 @@ test "ctx.compact compacts an idle tree with instructions and returns false whil
         );
         const made = t.builder.registry();
 
-        var script: helpers.Scripted = .init(io, &.{
+        var script: provider_testing.Scripted = .init(io, &.{
             .{ .text = &.{"first reply"}, .usage = .{ .input = 80, .output = 20 } },
             .{ .text = &.{"summary keeping widget names"}, .usage = .{ .input = 40, .output = 10 } },
         });
         defer script.deinit();
-        var log: helpers.EventLog(protocol.Message) = .{ .io = io, .skip = helpers.isState };
+        var log: protocol_testing.EventLog(protocol.Message) = .{ .io = io, .skip = protocol_testing.isState };
         defer log.deinit();
         const model: models.Entry = .{
             .name = "model",
@@ -17154,13 +17171,13 @@ test "examples/hooks/idle-compact.lua compacts each agent after idle delay, canc
             );
             const made = t.builder.registry();
 
-            var script: helpers.Scripted = .init(io, &.{
+            var script: provider_testing.Scripted = .init(io, &.{
                 .{ .text = &.{"first reply"}, .usage = .{ .input = 500, .output = 100 } },
                 .{ .text = &.{"second reply"}, .usage = .{ .input = 550, .output = 100 } },
                 .{ .text = &.{"compacted summary"}, .usage = .{ .input = 100, .output = 20 } },
             });
             defer script.deinit();
-            var log: helpers.EventLog(protocol.Message) = .{ .io = io, .skip = helpers.isState };
+            var log: protocol_testing.EventLog(protocol.Message) = .{ .io = io, .skip = protocol_testing.isState };
             defer log.deinit();
             const model: models.Entry = .{
                 .name = "model",
@@ -17644,7 +17661,7 @@ test "Lua tool composing ctx.spawn and ctx.wait matches agent__spawn" {
                     }
                 }.call;
 
-                const steps: []const helpers.Scripted.Step = switch (mode) {
+                const steps: []const provider_testing.Scripted.Step = switch (mode) {
                     .compose_spawn => &.{
                         .{ .calls = &.{tc("c1", "compose_spawn", "{}")}, .finish = .tool_calls, .prompt = "go" },
                         .{ .text = &.{"child answer"}, .prompt = "do it" },
@@ -17663,9 +17680,12 @@ test "Lua tool composing ctx.spawn and ctx.wait matches agent__spawn" {
                     },
                 };
 
-                var script: helpers.Scripted = .init(fn_io, steps);
+                var script: provider_testing.Scripted = .init(fn_io, steps);
                 defer script.deinit();
-                var log: helpers.EventLog(protocol.Message) = .{ .io = fn_io, .skip = helpers.isActionState };
+                var log: protocol_testing.EventLog(protocol.Message) = .{
+                    .io = fn_io,
+                    .skip = protocol_testing.isActionState,
+                };
                 defer log.deinit();
                 const model: models.Entry = .{
                     .name = "model",
@@ -17845,7 +17865,7 @@ test "Lua ctx permissions table, self-wait refusal, a hook's message, action sto
             }
         }.call;
 
-        var script: helpers.Scripted = .init(io, &.{
+        var script: provider_testing.Scripted = .init(io, &.{
             .{ .text = &.{"c1 ready"}, .prompt = "init-1" },
             .{ .text = &.{"c2 ready"}, .prompt = "init-2" },
             .{ .text = &.{"g3 ready"}, .prompt = "init-3" },
@@ -17861,7 +17881,7 @@ test "Lua ctx permissions table, self-wait refusal, a hook's message, action sto
         });
         defer script.deinit();
 
-        var log: helpers.EventLog(protocol.Message) = .{ .io = io, .skip = helpers.isActionState };
+        var log: protocol_testing.EventLog(protocol.Message) = .{ .io = io, .skip = protocol_testing.isActionState };
         defer log.deinit();
         const model: models.Entry = .{
             .name = "model",

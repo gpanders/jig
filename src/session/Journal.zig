@@ -4291,6 +4291,10 @@ fn plainParts(comptime text: []const u8) [1]content.Part {
 const helpers = @import("../testing.zig");
 const session_dirs = @import("dirs.zig");
 
+fn toolCall(id: []const u8, name: []const u8, args_json: []const u8) provider.ToolCall {
+    return .{ .id = id, .name = name, .args_json = args_json };
+}
+
 const test_id = "20260102T030405-0123abcd";
 
 fn expectHistory(expected: []const Message, actual: []const Message) !void {
@@ -4304,7 +4308,7 @@ fn readSession(gpa: Allocator, io: Io, dir: Io.Dir) ![]u8 {
 test "a session that was written loads with the same history, selection and totals" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const call = helpers.toolCall("call-1", "read", "{\"path\":\"a\"}");
+    const call = toolCall("call-1", "read", "{\"path\":\"a\"}");
 
     var journal: Journal = undefined;
     try journal.create(testing.io, tmp.dir, test_id, "/work");
@@ -4673,9 +4677,9 @@ test "dangling tool calls get synthetic error results persisted on reopen" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const calls = [_]provider.ToolCall{
-        helpers.toolCall("call-1", "read", "{}"),
-        helpers.toolCall("call-2", "bash", "{}"),
-        helpers.toolCall("call-3", "bash", "{}"),
+        toolCall("call-1", "read", "{}"),
+        toolCall("call-2", "bash", "{}"),
+        toolCall("call-3", "bash", "{}"),
     };
     const expected = [_]Message{
         .{ .user = .{ .text = "go" } },
@@ -5687,9 +5691,9 @@ test "journal snapshot captures written records including UI display metadata" {
     _ = try journal.assistant("fake", .{
         .text = "",
         .tool_calls = &.{
-            helpers.toolCall("call-1", "read", "{}"),
-            helpers.toolCall("call-2", "read", "{}"),
-            helpers.toolCall("call-3", "read", "{}"),
+            toolCall("call-1", "read", "{}"),
+            toolCall("call-2", "read", "{}"),
+            toolCall("call-3", "read", "{}"),
         },
     }, &.{
         .{ .view = .{
@@ -5761,7 +5765,7 @@ test "nested_call records round-trip and do not affect model history or result o
     _ = try journal.assistant("fake/m", .{
         .text = "",
         .thinking = "",
-        .tool_calls = &.{helpers.toolCall("call-cm", "lua", "{\"script\":\"return 1\"}")},
+        .tool_calls = &.{toolCall("call-cm", "lua", "{\"script\":\"return 1\"}")},
     }, &.{
         .{ .view = .{ .summary = .{ .text = "return 1" } } },
     }, 2);

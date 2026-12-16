@@ -607,11 +607,13 @@ fn nextLine(
 
 const testing = std.testing;
 const helpers = @import("../testing.zig");
+const protocol_testing = @import("../protocol/testing.zig");
+const provider_testing = @import("../providers/testing.zig");
 const models = @import("../providers/models.zig");
 const Connection = @import("../core/connection.zig").Connection;
 
-const Requests = helpers.EventLog(Request);
-const Messages = helpers.EventLog(Message);
+const Requests = protocol_testing.EventLog(Request);
+const Messages = protocol_testing.EventLog(Message);
 
 /// A core end that writes to memory.
 const CoreFixture = struct {
@@ -976,7 +978,7 @@ pub const TestPipe = struct {
 /// pipes. Do not move after `init`.
 pub const TestLink = struct {
     io: Io,
-    script: helpers.Scripted,
+    script: provider_testing.Scripted,
     core: *Core,
     link: ?*Connection = null,
     to_core: TestPipe,
@@ -995,7 +997,7 @@ pub const TestLink = struct {
 
     const test_model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
 
-    pub fn init(self: *TestLink, io: Io, steps: []const helpers.Scripted.Step) !void {
+    pub fn init(self: *TestLink, io: Io, steps: []const provider_testing.Scripted.Step) !void {
         self.io = io;
         self.script = .init(io, steps);
         self.core = try Core.init(testing.allocator, io, .{
@@ -1464,7 +1466,7 @@ test "a TUI behind pipes shows the prompt and the reply of the core" {
         var ended = false;
         while (!ended) {
             const event = try tui.loop.nextEvent();
-            if (event == .core) if (helpers.runStateOf(event.core.message)) |now| switch (now.state) {
+            if (event == .core) if (protocol_testing.runStateOf(event.core.message)) |now| switch (now.state) {
                 .running => running = true,
                 .idle => ended = running,
             };

@@ -4869,9 +4869,11 @@ const Doorbell = struct {
 
 const testing = std.testing;
 const helpers = @import("../testing.zig");
-const Scripted = helpers.Scripted;
-const EventLog = helpers.EventLog(protocol.Message);
-const toolCall = helpers.toolCall;
+const protocol_testing = @import("../protocol/testing.zig");
+const provider_testing = @import("../providers/testing.zig");
+const Scripted = provider_testing.Scripted;
+const EventLog = protocol_testing.EventLog(protocol.Message);
+const toolCall = provider_testing.toolCall;
 
 const test_model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
 
@@ -4914,7 +4916,7 @@ test "published values reach the UI as they change and in the attach snapshot" {
         try harness.log.waitFor(.vars, 2);
         try testing.expectEqualStrings("{\"count\":1}", lastVars(&harness.log));
 
-        var next: EventLog = .{ .io = io, .skip = helpers.isActionState };
+        var next: EventLog = .{ .io = io, .skip = protocol_testing.isActionState };
         defer next.deinit();
         const response = try harness.reattach(&next, "");
         const vars_text = response.result.attach.snapshot.session.vars.text;
@@ -5109,7 +5111,7 @@ test "an agent counts the calls of its current or last run" {
             .{ .text = &.{"done"} },
         });
         defer harness.deinit();
-        harness.log.skip = helpers.isActionState;
+        harness.log.skip = protocol_testing.isActionState;
 
         try harness.run("a");
         try testing.expectEqual(2, lastCalls(&harness.log, harness.core.id));
@@ -5142,7 +5144,7 @@ test "a UI receives a run's activity, and a UI that subscribes later receives it
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
         const options = testOptions(&.{});
-        var next: EventLog = .{ .io = io, .skip = helpers.isActionState };
+        var next: EventLog = .{ .io = io, .skip = protocol_testing.isActionState };
         defer next.deinit();
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{.{ .text = &.{"partial"}, .wait_for_abort = true }}, options);
@@ -5174,7 +5176,7 @@ test "a UI that attaches later gets the selection and the usage of the session" 
         var options = testOptions(&.{});
         options.models = &choices;
         options.level = .high;
-        var next: EventLog = .{ .io = io, .skip = helpers.isActionState };
+        var next: EventLog = .{ .io = io, .skip = protocol_testing.isActionState };
         defer next.deinit();
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{.{ .text = &.{"hi"}, .usage = .{ .input = 7, .output = 2 } }}, options);
@@ -5270,7 +5272,7 @@ const Harness = struct {
         base: Core.Options,
     ) !void {
         self.io = io;
-        self.log = .{ .io = io, .skip = helpers.isState };
+        self.log = .{ .io = io, .skip = protocol_testing.isState };
         errdefer self.log.deinit();
         self.script = .init(io, steps);
         errdefer self.script.deinit();
@@ -5655,7 +5657,7 @@ fn withoutRunState(arena: std.mem.Allocator, tags: []const Tag) ![]const Tag {
 fn countRunning(log: *const EventLog) usize {
     var total: usize = 0;
     for (log.events.items) |event| {
-        const now = helpers.runStateOf(event) orelse continue;
+        const now = protocol_testing.runStateOf(event) orelse continue;
         total += @intFromBool(now.state == .running);
     }
     return total;
@@ -5683,7 +5685,7 @@ test "a submitted prompt queues, starts, and streams text while active" {
         var harness: Harness = undefined;
         try harness.init(io, &.{.{ .text = &.{ "po", "ng" } }});
         defer harness.deinit();
-        harness.log.skip = helpers.isActionState;
+        harness.log.skip = protocol_testing.isActionState;
 
         const before = std.Io.Clock.real.now(io).toMilliseconds();
         try harness.run("ping");
@@ -5832,7 +5834,7 @@ test "attach answers with the model and the working directory" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var log: EventLog = .{ .io = io, .skip = helpers.isState };
+        var log: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer log.deinit();
         var script: Scripted = .init(io, &.{});
         defer script.deinit();
@@ -5861,7 +5863,7 @@ test "an attach with another protocol version is answered incompatible and does 
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var log: EventLog = .{ .io = io, .skip = helpers.isState };
+        var log: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer log.deinit();
         var script: Scripted = .init(io, &.{});
         defer script.deinit();
@@ -6020,7 +6022,7 @@ test "attach applies ui_attach hooks and warns on unknown options" {
         const registry = builder.registry();
         var options = testOptions(&.{});
         options.registry = &registry;
-        var next: EventLog = .{ .io = io, .skip = helpers.isState };
+        var next: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer next.deinit();
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{}, options);
@@ -6074,7 +6076,7 @@ test "core stays responsive during ui_attach hooks and delivers queued events af
         const registry = builder.registry();
         var options = testOptions(&.{});
         options.registry = &registry;
-        var next: EventLog = .{ .io = io, .skip = helpers.isState };
+        var next: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer next.deinit();
         var other: EventLog = .{ .io = io };
         defer other.deinit();
@@ -6122,9 +6124,9 @@ test "detaching during attach fails attach, answers pending requests, allows nex
         var options = testOptions(&.{});
         options.registry = &registry;
         options.problems = &.{.{ .source = .config, .text = "started" }};
-        var gone: EventLog = .{ .io = io, .skip = helpers.isState };
+        var gone: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer gone.deinit();
-        var next: EventLog = .{ .io = io, .skip = helpers.isState };
+        var next: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer next.deinit();
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{}, options);
@@ -6233,7 +6235,7 @@ test "a UI that stops reading does not slow a run, and gets the reply in fewer d
         const registry = builder.registry();
         var options = testOptions(&.{});
         options.registry = &registry;
-        var shut: EventLog = .{ .io = io, .skip = helpers.isState };
+        var shut: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer shut.deinit();
         var valve: Valve = .{ .io = io, .log = &shut };
         var harness: Harness = undefined;
@@ -6439,7 +6441,7 @@ test "a UI that sends requests and never reads is hung up, and another UI can at
         const io = try sim.io(0);
         var options = testOptions(&.{});
         options.outbox_bytes = 64;
-        var shut: EventLog = .{ .io = io, .skip = helpers.isState };
+        var shut: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer shut.deinit();
         var valve: Valve = .{ .io = io, .log = &shut };
         var hung: Hangup = .{ .io = io };
@@ -6487,7 +6489,7 @@ test "a UI that subscribes to a long transcript and never reads is hung up" {
         options.journal = journal;
         options.outbox_bytes = 64;
         const long: [20_000]u8 = @splat('a');
-        var shut: EventLog = .{ .io = io, .skip = helpers.isState };
+        var shut: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer shut.deinit();
         var valve: Valve = .{ .io = io, .log = &shut };
         var hung: Hangup = .{ .io = io };
@@ -6512,7 +6514,7 @@ test "a UI that subscribes to a long transcript and never reads is hung up" {
 }
 
 fn isLayout(message: protocol.Message) bool {
-    return helpers.isState(message);
+    return protocol_testing.isState(message);
 }
 
 test "a UI whose ui_attach hooks run gets the notices of meanwhile when it subscribes" {
@@ -6528,7 +6530,7 @@ test "a UI whose ui_attach hooks run gets the notices of meanwhile when it subsc
         const registry = builder.registry();
         var options = testOptions(&.{});
         options.registry = &registry;
-        var next: EventLog = .{ .io = io, .skip = helpers.isState };
+        var next: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer next.deinit();
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{}, options);
@@ -6620,7 +6622,7 @@ test "agent resumes earlier history and usage on next request" {
         options.used = earlier;
         options.last_request = .{ .model = "fake/model", .usage = .{ .input = 60, .output = 5 } };
         options.session_id = session_id;
-        var replayed: EventLog = .{ .io = io, .skip = helpers.isState };
+        var replayed: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer replayed.deinit();
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{.{ .text = &.{"second"}, .usage = .{ .input = 7 } }}, options);
@@ -6672,7 +6674,7 @@ test "each client that subscribes gets the current problems" {
 
         for (0..2) |count| {
             const round: protocol.RequestId = @intCast(count);
-            var log: EventLog = .{ .io = io, .skip = helpers.isState };
+            var log: EventLog = .{ .io = io, .skip = protocol_testing.isState };
             defer log.deinit();
             const link = try core.connect(log.deliveries(), null);
             defer link.close();
@@ -6710,7 +6712,7 @@ test "only the first client that subscribes gets the startup events" {
 
         for (0..2) |count| {
             const round: protocol.RequestId = @intCast(count);
-            var log: EventLog = .{ .io = io, .skip = helpers.isState };
+            var log: EventLog = .{ .io = io, .skip = protocol_testing.isState };
             defer log.deinit();
             const link = try core.connect(log.deliveries(), null);
             defer link.close();
@@ -6730,7 +6732,7 @@ test "the attach response carries the id of the session" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var log: EventLog = .{ .io = io, .skip = helpers.isState };
+        var log: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer log.deinit();
         var script: Scripted = .init(io, &.{});
         defer script.deinit();
@@ -6798,7 +6800,7 @@ test "an attach that asks for a replay gets the conversation of the session agai
         var options = testOptions(&.{});
         options.journal = journal;
         options.registry = &registry;
-        var second: EventLog = .{ .io = io, .skip = helpers.isState };
+        var second: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer second.deinit();
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
@@ -6877,7 +6879,7 @@ test "lua tool nested calls emit parent tool_call events, replay from journal, a
         options.registry = &dir.registry;
         options.cwd = dir.root;
 
-        var second: EventLog = .{ .io = io, .skip = helpers.isState };
+        var second: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer second.deinit();
 
         var harness: Harness = undefined;
@@ -7150,7 +7152,7 @@ test "a UI gets the transcript of an agent only while it subscribes, after a rep
         try journal.createMemory(testing.allocator, io, "/work");
         var options = testOptions(&.{});
         options.journal = journal;
-        var second: EventLog = .{ .io = io, .skip = helpers.isState };
+        var second: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer second.deinit();
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{ .{ .text = &.{"one"} }, .{ .text = &.{"two"} } }, options);
@@ -7187,7 +7189,7 @@ test "each subscriber gets the transcript, also one that is not attached" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var watcher: EventLog = .{ .io = io, .skip = helpers.isState };
+        var watcher: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer watcher.deinit();
         var harness: Harness = undefined;
         try harness.init(io, &.{.{ .text = &.{"hello"} }});
@@ -7209,7 +7211,7 @@ test "a new subscriber gets the dialogs that are open" {
         const io = try sim.io(0);
         var received: DialogReplies = .{ .io = io };
         defer received.deinit();
-        var watcher: EventLog = .{ .io = io, .skip = helpers.isState };
+        var watcher: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer watcher.deinit();
         var harness: Harness = undefined;
         try harness.init(io, &.{});
@@ -8198,7 +8200,7 @@ test "a session without a file replays its conversation" {
         try journal.createMemory(testing.allocator, io, "/work");
         var options = testOptions(&.{});
         options.journal = journal;
-        var second: EventLog = .{ .io = io, .skip = helpers.isState };
+        var second: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer second.deinit();
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{.{ .text = &.{"done"} }}, options);
@@ -8232,7 +8234,7 @@ test "an attach during a streaming reply replays the reply so far" {
         try journal.create(io, tmp.dir, session_id, "/work");
         var options = testOptions(&.{});
         options.journal = journal;
-        var second: EventLog = .{ .io = io, .skip = helpers.isState };
+        var second: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer second.deinit();
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
@@ -8310,7 +8312,7 @@ test "an attach during a call gets the call, its start and its output so far, th
         var options = testOptions(&.{});
         options.journal = journal;
         options.registry = &registry;
-        var second: EventLog = .{ .io = io, .skip = helpers.isState };
+        var second: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer second.deinit();
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
@@ -8372,7 +8374,7 @@ test "a replay leaves out the running calls of child agents" {
         var options = testOptions(&.{});
         options.journal = journal;
         options.registry = &registry;
-        var second: EventLog = .{ .io = io, .skip = helpers.isState };
+        var second: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer second.deinit();
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
@@ -8424,7 +8426,7 @@ test "an attach after a failed stream does not replay partial deltas" {
         try journal.create(io, tmp.dir, session_id, "/work");
         var options = testOptions(&.{});
         options.journal = journal;
-        var second: EventLog = .{ .io = io, .skip = helpers.isState };
+        var second: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer second.deinit();
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
@@ -8471,7 +8473,7 @@ test "an attach while a wake event waits in held replays the event" {
         var options = testOptions(&.{});
         options.journal = journal;
         options.registry = &registry;
-        var second: EventLog = .{ .io = io, .skip = helpers.isState };
+        var second: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer second.deinit();
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
@@ -8534,7 +8536,7 @@ test "an attach after a steered prompt started replays the prompt once" {
         var options = testOptions(&.{});
         options.journal = journal;
         options.registry = &registry;
-        var second: EventLog = .{ .io = io, .skip = helpers.isActionState };
+        var second: EventLog = .{ .io = io, .skip = protocol_testing.isActionState };
         defer second.deinit();
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
@@ -8585,7 +8587,7 @@ test "a call that the session file holds without how it was shown replays with i
 
         var options = testOptions(&.{});
         options.journal = journal;
-        var second: EventLog = .{ .io = io, .skip = helpers.isState };
+        var second: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer second.deinit();
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{}, options);
@@ -8623,7 +8625,7 @@ test "a replay gives each prompt, reply and result the time in its record" {
 
         var options = testOptions(&.{});
         options.journal = journal;
-        var second: EventLog = .{ .io = io, .skip = helpers.isState };
+        var second: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer second.deinit();
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{}, options);
@@ -8718,7 +8720,7 @@ test "hidden tool calls reach model and session but not UI live or on replay" {
         var options = testOptions(&.{});
         options.journal = journal;
         options.registry = &registry;
-        var second: EventLog = .{ .io = io, .skip = helpers.isState };
+        var second: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer second.deinit();
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
@@ -9254,7 +9256,7 @@ test "latched restart waits for all attached UIs to receive restarting before ex
         var restart: FailingRestart = .{ .io = io };
         var options = testOptions(&.{});
         options.restart = restart.hook();
-        var second_log: EventLog = .{ .io = io, .skip = helpers.isState };
+        var second_log: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer second_log.deinit();
         var valve: Valve = .{ .io = io, .log = &second_log };
         var harness: Harness = undefined;
@@ -10926,7 +10928,7 @@ test "prompts submitted while a restart waits on a background job stay queued an
             .{ .text = &.{"found"}, .hold = true, .prompt = "look" },
         }, options);
         defer harness.deinit();
-        harness.log.skip = helpers.isActionState;
+        harness.log.skip = protocol_testing.isActionState;
 
         try harness.run("go");
         const prompts_before = harness.log.count(.prompt_started);
@@ -10986,7 +10988,7 @@ test "cancelling a pending restart clears status, runs queued prompts, and does 
             .{ .text = &.{"done"} },
         }, options);
         defer harness.deinit();
-        harness.log.skip = helpers.isActionState;
+        harness.log.skip = protocol_testing.isActionState;
 
         try harness.run("go");
         const prompts_before = harness.log.count(.prompt_started);
@@ -11195,7 +11197,7 @@ test "a wake while the answer to a restart is on its way waits for the restart" 
         var restart: FailingRestart = .{ .io = io };
         var options = testOptions(&.{});
         options.restart = restart.hook();
-        var shut: EventLog = .{ .io = io, .skip = helpers.isState };
+        var shut: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer shut.deinit();
         var valve: Valve = .{ .io = io, .log = &shut };
         var harness: Harness = undefined;
@@ -11240,7 +11242,7 @@ test "a restart whose answer the UI refused is cancelled when the UI's connectio
         var restart: FailingRestart = .{ .io = io };
         var options = testOptions(&.{});
         options.restart = restart.hook();
-        var log: EventLog = .{ .io = io, .skip = helpers.isState };
+        var log: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer log.deinit();
         var refuser: Refuser = .{ .log = &log };
         var harness: Harness = undefined;
@@ -11267,9 +11269,9 @@ test "restart, stop, and attach are busy while a restart waits for its UI" {
         var restart: FailingRestart = .{ .io = io };
         var options = testOptions(&.{});
         options.restart = restart.hook();
-        var held: EventLog = .{ .io = io, .skip = helpers.isState };
+        var held: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer held.deinit();
-        var late: EventLog = .{ .io = io, .skip = helpers.isState };
+        var late: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer late.deinit();
         var valve: Valve = .{ .io = io, .log = &held };
         var harness: Harness = undefined;
@@ -11301,7 +11303,7 @@ test "a client that is not attached may restart the core" {
         var restart: FailingRestart = .{ .io = io };
         var options = testOptions(&.{});
         options.restart = restart.hook();
-        var other: EventLog = .{ .io = io, .skip = helpers.isState };
+        var other: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer other.deinit();
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{}, options);
@@ -11324,7 +11326,7 @@ test "unattached restart waits for the requester's outbox before restarting" {
         var restart: FailingRestart = .{ .io = io };
         var options = testOptions(&.{});
         options.restart = restart.hook();
-        var held: EventLog = .{ .io = io, .skip = helpers.isState };
+        var held: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer held.deinit();
         var valve: Valve = .{ .io = io, .log = &held };
         var harness: Harness = undefined;
@@ -11406,7 +11408,7 @@ test "a core that ends alone runs while a second client is connected and ends wh
         const io = try sim.io(0);
         var options = testOptions(&.{});
         options.ends_alone = true;
-        var second: EventLog = .{ .io = io, .skip = helpers.isState };
+        var second: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer second.deinit();
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{}, options);
@@ -11444,7 +11446,7 @@ test "a client that is not attached may stop the core" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var watcher: EventLog = .{ .io = io, .skip = helpers.isState };
+        var watcher: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer watcher.deinit();
         var harness: Harness = undefined;
         try harness.init(io, &.{});
@@ -11496,7 +11498,7 @@ test "a second UI attaches while the first stays attached, and both get the sess
         const io = try sim.io(0);
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
-        var second: EventLog = .{ .io = io, .skip = helpers.isState };
+        var second: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer second.deinit();
         var harness: Harness = undefined;
         try harness.init(io, &.{.{ .text = &.{"pong"} }});
@@ -11525,7 +11527,7 @@ test "detach is the last message on a sink while the run continues for the next 
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var next: EventLog = .{ .io = io, .skip = helpers.isState };
+        var next: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer next.deinit();
         var harness: Harness = undefined;
         try harness.init(io, &.{.{ .text = &.{"pong"}, .hold = true }});
@@ -11563,7 +11565,7 @@ test "a request from a client that is not attached is answered on its own sink" 
         var harness: Harness = undefined;
         try harness.init(io, &.{});
         defer harness.deinit();
-        var other: EventLog = .{ .io = io, .skip = helpers.isState };
+        var other: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer other.deinit();
 
         try harness.sendFrom(other.deliveries(), try harness.interruptRoot());
@@ -11583,7 +11585,7 @@ test "a client that is not attached cannot act on the state of a UI" {
         var harness: Harness = undefined;
         try harness.init(io, &.{});
         defer harness.deinit();
-        var other: EventLog = .{ .io = io, .skip = helpers.isState };
+        var other: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer other.deinit();
 
         const methods = [_]Request.Method{
@@ -11608,7 +11610,7 @@ test "a detach from a client that is not attached is answered and leaves the att
         var harness: Harness = undefined;
         try harness.init(io, &.{.{ .text = &.{"pong"} }});
         defer harness.deinit();
-        var other: EventLog = .{ .io = io, .skip = helpers.isState };
+        var other: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer other.deinit();
 
         try harness.sendFrom(other.deliveries(), .detach);
@@ -13149,7 +13151,7 @@ test "a cd runs the change_directory hooks with the old and new directory and th
         }, options);
         defer harness.deinit();
 
-        harness.log.skip = helpers.isActionState;
+        harness.log.skip = protocol_testing.isActionState;
         try harness.runAndWake("go");
         try testing.expectEqual(.ok, try harness.roundTrip(try changeDir("s", work)));
         try moves.wait(3);
@@ -14082,7 +14084,7 @@ test "a dialog stays open while no UI is attached and opens again in the next UI
         var harness: Harness = undefined;
         try harness.init(io, &.{});
         defer harness.deinit();
-        harness.log.skip = helpers.isActionState;
+        harness.log.skip = protocol_testing.isActionState;
 
         const open = try harness.core.openDialog(picked_dialog, received.handler());
         try harness.log.waitFor(.dialog_opened, 1);
@@ -15239,7 +15241,7 @@ fn promptQuiescentChild(io: std.Io, unload: Core.Unload) !PromptedChild {
         .{ .text = &.{"second"}, .prompt = "p" },
     }, options);
     defer harness.deinit();
-    harness.log.skip = helpers.isActionState;
+    harness.log.skip = protocol_testing.isActionState;
 
     try harness.submit("go");
     try harness.log.waitForRunEnds(1);
@@ -15339,7 +15341,7 @@ test "a prompt to a quiescent grandchild while its parent finishes runs the gran
             parent_finish.set(io);
             harness.deinit();
         }
-        harness.log.skip = helpers.isActionState;
+        harness.log.skip = protocol_testing.isActionState;
 
         try harness.submit("go");
         try harness.script.waitForCount(5);
@@ -15368,9 +15370,9 @@ test "a core notice goes to every subscriber, attached or not, and to no UI with
         var harness: Harness = undefined;
         try harness.init(io, &.{});
         defer harness.deinit();
-        var watcher: EventLog = .{ .io = io, .skip = helpers.isState };
+        var watcher: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer watcher.deinit();
-        var idle: EventLog = .{ .io = io, .skip = helpers.isState };
+        var idle: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer idle.deinit();
         try harness.subscribeFrom(watcher.deliveries());
         try watcher.waitFor(.replay_ended, 1);
@@ -15515,7 +15517,7 @@ test "an agent's notice reaches each connection subscribed to that agent once" {
         options.registry = &registry;
         var sub: EventLog = .{ .io = io };
         defer sub.deinit();
-        var root_only: EventLog = .{ .io = io, .skip = helpers.isState };
+        var root_only: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer root_only.deinit();
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
@@ -15634,7 +15636,7 @@ test "a UI that is not subscribed to a child agent gets its run state" {
             .{ .text = &.{"done"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        harness.log.skip = helpers.isActionState;
+        harness.log.skip = protocol_testing.isActionState;
 
         try harness.run("go");
         const started = for (harness.log.events.items) |event| switch (event) {
@@ -16181,7 +16183,7 @@ test "a lua script with background = false runs agent__spawn and agent__message 
         }, options);
         defer harness.deinit();
 
-        harness.log.skip = helpers.isActionState;
+        harness.log.skip = protocol_testing.isActionState;
         try harness.submit("go");
         try harness.script.waitForCount(4);
         try harness.waitIdle(harness.core.id);
@@ -17816,7 +17818,7 @@ test "agent__interrupt ends a child agent's run and returns its queued prompts" 
             .{ .text = &.{"noted"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
-        harness.log.skip = helpers.isActionState;
+        harness.log.skip = protocol_testing.isActionState;
 
         try harness.submit("go");
         try harness.script.waitForStep(2);
@@ -17887,7 +17889,7 @@ fn stopRequest(io: std.Io, unload: Core.Unload) !void {
         .{ .text = &.{"working"}, .wait_for_abort = true, .prompt = "first" },
     }, options);
     defer harness.deinit();
-    harness.log.skip = helpers.isActionState;
+    harness.log.skip = protocol_testing.isActionState;
 
     try harness.submit("go");
     try harness.script.waitForStep(3);
@@ -17992,9 +17994,9 @@ test "stop action returns queued prompt text only to the sending UI" {
             .{ .text = &.{"working"}, .wait_for_abort = true, .prompt = "first" },
         });
         defer harness.deinit();
-        harness.log.skip = helpers.isActionState;
+        harness.log.skip = protocol_testing.isActionState;
 
-        var other_log: EventLog = .{ .io = io, .skip = helpers.isActionState };
+        var other_log: EventLog = .{ .io = io, .skip = protocol_testing.isActionState };
         defer other_log.deinit();
         const other = try harness.core.connect(other_log.deliveries(), null);
         defer other.close();
@@ -18079,7 +18081,7 @@ fn grandchildMessage(io: std.Io, unload: Core.Unload) !void {
     }, options);
     defer harness.deinit();
     defer gate.set(io);
-    harness.log.skip = helpers.isActionState;
+    harness.log.skip = protocol_testing.isActionState;
 
     try testing.expectEqual(
         @as(u32, 1),
@@ -18171,7 +18173,7 @@ fn stopReach(io: std.Io, unload: Core.Unload, first: enum { stop, interrupt }) !
     }, options);
     defer harness.deinit();
     defer gate.set(io);
-    harness.log.skip = helpers.isActionState;
+    harness.log.skip = protocol_testing.isActionState;
 
     const s0 = UnloadDir.sid;
     const s1 = UnloadDir.sid ++ "/1";
@@ -18242,7 +18244,7 @@ fn interruptReturns(io: std.Io, unload: Core.Unload) !void {
         .{ .text = &.{"noted"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
-    harness.log.skip = helpers.isActionState;
+    harness.log.skip = protocol_testing.isActionState;
 
     try harness.submit("go");
     try harness.script.waitForStep(2);
@@ -18312,7 +18314,7 @@ test "a prompt queued on a child agent at run end keeps its owner job active unt
         }, options);
         defer harness.deinit();
         defer child_hold.set(io);
-        harness.log.skip = helpers.isActionState;
+        harness.log.skip = protocol_testing.isActionState;
 
         try harness.submit("go");
         try harness.script.waitForStep(2);
@@ -18368,7 +18370,7 @@ test "interrupting a running agent leaves its running bash job alive" {
         .{ .text = &.{"still running"}, .wait_for_abort = true, .prompt = "go" },
     }, options);
     defer harness.deinit();
-    harness.log.skip = helpers.isActionState;
+    harness.log.skip = protocol_testing.isActionState;
 
     try harness.submit("go");
     try harness.script.waitForStep(1);
@@ -18419,7 +18421,7 @@ test "readHistory and setTitle work on an unloaded quiescent child agent" {
         }, options);
         defer harness.deinit();
         defer gate.set(io);
-        harness.log.skip = helpers.isActionState;
+        harness.log.skip = protocol_testing.isActionState;
 
         const child_id = UnloadDir.sid ++ "/1";
         try harness.submit("go");
@@ -18473,7 +18475,7 @@ test "stopping a quiescent child preserves its finished wait outcome and a secon
             .{ .text = &.{"recovered"}, .prompt = "first" },
         }, options);
         defer harness.deinit();
-        harness.log.skip = helpers.isActionState;
+        harness.log.skip = protocol_testing.isActionState;
 
         try harness.runAndWake("go");
         try harness.script.waitForCount(4);
@@ -19058,7 +19060,7 @@ test "the root and a child agent are idle while their jobs run and quiescent aft
         .{ .text = &.{"0 done"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
-    harness.log.skip = helpers.isActionState;
+    harness.log.skip = protocol_testing.isActionState;
 
     try harness.submit("go");
     try harness.log.waitForState("s/1", .idle);
@@ -19091,7 +19093,7 @@ test "a prompt queued when a run ends starts the next run without an idle state 
             .{ .text = &.{"two"} },
         });
         defer harness.deinit();
-        harness.log.skip = helpers.isActionState;
+        harness.log.skip = protocol_testing.isActionState;
 
         try harness.submit("first");
         try harness.script.waitForCount(1);
@@ -19105,8 +19107,8 @@ test "a prompt queued when a run ends starts the next run without an idle state 
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const states = try harness.log.states(arena_state.allocator(), "s");
-        const running = std.mem.findScalar(helpers.State, states, .running).?;
-        const idle_idx = std.mem.findScalarPos(helpers.State, states, running, .idle).?;
+        const running = std.mem.findScalar(protocol_testing.State, states, .running).?;
+        const idle_idx = std.mem.findScalarPos(protocol_testing.State, states, running, .idle).?;
         try testing.expectEqual(states.len - 1, idle_idx);
     }
 }
@@ -19141,7 +19143,7 @@ test "an interrupt of an agent without a run is a no-op and leaves its jobs runn
         .{ .text = &.{"done"} },
     }, options);
     defer harness.deinit();
-    harness.log.skip = helpers.isActionState;
+    harness.log.skip = protocol_testing.isActionState;
 
     try harness.submit("go");
     try harness.script.waitForCount(2);
@@ -19152,7 +19154,7 @@ test "an interrupt of an agent without a run is a no-op and leaves its jobs runn
         try harness.roundTrip(.{ .interrupt = try testing.allocator.dupe(u8, "s") }),
     );
     try testing.expectEqual(1, jobs.runningFor("s"));
-    try testing.expectEqual(helpers.State.idle, harness.log.lastState("s"));
+    try testing.expectEqual(protocol_testing.State.idle, harness.log.lastState("s"));
 
     const gate = try dir.tmp.dir.openFile(io, "gate", .{ .mode = .write_only });
     try gate.writeStreamingAll(io, "\n");
@@ -19204,7 +19206,7 @@ test "job_stop from any client stops a running job and validates job ids" {
         Answered.unknown_job,
         try harness.roundTrip(.{ .job_stop = try testing.allocator.dupe(u8, "s/99") }),
     );
-    var other: EventLog = .{ .io = io, .skip = helpers.isState };
+    var other: EventLog = .{ .io = io, .skip = protocol_testing.isState };
     defer other.deinit();
     try harness.sendFrom(other.deliveries(), .{ .job_stop = try testing.allocator.dupe(u8, "s/1") });
     try other.waitFor(.response, 1);
@@ -19660,7 +19662,7 @@ test "an interrupt ends the run of any agent and leaves the agents below it runn
                 .{ .text = &.{"deep"}, .prompt = "dig" },
             }, options);
             defer harness.deinit();
-            harness.log.skip = helpers.isActionState;
+            harness.log.skip = protocol_testing.isActionState;
             const id = target orelse harness.core.root.agentId();
 
             try harness.submit("go");
@@ -20007,7 +20009,7 @@ test "agent_update updates an agent's title for every UI, updates status, persis
             options.journal = journal;
             try harness.initOptions(io, &.{}, options);
             defer harness.deinit();
-            harness.log.skip = helpers.isActionState;
+            harness.log.skip = protocol_testing.isActionState;
 
             try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version } });
             try second.waitFor(.response, 1);
@@ -20318,7 +20320,7 @@ test "allocation failure during a run leaks nothing" {
         while (true) : (fail_index += 1) {
             var failing: OneFailure = .{ .fail_index = fail_index };
             const gpa = failing.allocator();
-            var log: EventLog = .{ .io = io, .skip = helpers.isState };
+            var log: EventLog = .{ .io = io, .skip = protocol_testing.isState };
             defer log.deinit();
             var script: Scripted = .init(io, &.{
                 .{ .text = &.{ "a", "b" }, .calls = &.{toolCall("call-1", "nope", "{}")}, .finish = .tool_calls },
@@ -21200,7 +21202,7 @@ test "subscribing after a detached interrupt delivers the notice once and return
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var second: EventLog = .{ .io = io, .skip = helpers.isState };
+        var second: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer second.deinit();
         var harness: Harness = undefined;
         try harness.init(io, &.{.{ .text = &.{"par"}, .wait_for_abort = true }});
@@ -21387,7 +21389,7 @@ test "notices that come while no client subscribes reach the next client that su
         var options = testOptions(&.{});
         options.models = &waiting;
         options.model = 1;
-        var next: EventLog = .{ .io = io, .skip = helpers.isState };
+        var next: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer next.deinit();
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{}, options);
@@ -21441,9 +21443,9 @@ test "attach reports model catalog and reasoning level, and selection validates 
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var log: EventLog = .{ .io = io, .skip = helpers.isState };
+        var log: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer log.deinit();
-        var second: EventLog = .{ .io = io, .skip = helpers.isState };
+        var second: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer second.deinit();
         var harness: Harness = undefined;
         try harness.initModels(io, &.{}, &choices, .medium);
@@ -22515,7 +22517,7 @@ test "tool activity text reaches current and attaching UIs without persisting ac
         const registry = builder.registry();
         var options = testOptions(&.{});
         options.registry = &registry;
-        var next: EventLog = .{ .io = io, .skip = helpers.isActionState };
+        var next: EventLog = .{ .io = io, .skip = protocol_testing.isActionState };
         defer next.deinit();
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
@@ -22586,7 +22588,7 @@ test "a UI that attaches during a run gets the activity, and a repeated activity
         const registry = builder.registry();
         var options = testOptions(&.{});
         options.registry = &registry;
-        var next: EventLog = .{ .io = io, .skip = helpers.isActionState };
+        var next: EventLog = .{ .io = io, .skip = protocol_testing.isActionState };
         defer next.deinit();
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
@@ -24140,11 +24142,11 @@ test "attach accept lists filter tool bodies per connection on live messages and
         defer core.deinit();
         try core.start();
 
-        var log_a: EventLog = .{ .io = io, .skip = helpers.isState };
+        var log_a: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer log_a.deinit();
-        var log_b: EventLog = .{ .io = io, .skip = helpers.isState };
+        var log_b: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer log_b.deinit();
-        var log_c: EventLog = .{ .io = io, .skip = helpers.isState };
+        var log_c: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer log_c.deinit();
 
         const link_a = try core.connect(log_a.deliveries(), null);
@@ -24248,7 +24250,7 @@ test "attach accept lists filter tool bodies per connection on live messages and
             try testing.expect(png.body[0].bundle.plain() != null);
         }
 
-        var replay_a: EventLog = .{ .io = io, .skip = helpers.isState };
+        var replay_a: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer replay_a.deinit();
         const link_ra = try core.connect(replay_a.deliveries(), null);
         defer link_ra.close();
@@ -24277,7 +24279,7 @@ test "attach accept lists filter tool bodies per connection on live messages and
         );
         try testing.expect(checkEvents(replay_a.events.items, "c-png").?.body[0].bundle.get("image/png") != null);
 
-        var replay_c: EventLog = .{ .io = io, .skip = helpers.isState };
+        var replay_c: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer replay_c.deinit();
         const link_rc = try core.connect(replay_c.deliveries(), null);
         defer link_rc.close();
@@ -24324,7 +24326,7 @@ test "replay paginates with before and limit and sets prepend and cursor" {
         try harness.run("u2");
         try harness.run("u3");
 
-        var viewer: EventLog = .{ .io = io, .skip = helpers.isState };
+        var viewer: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer viewer.deinit();
         try harness.sendFrom(viewer.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try harness.sendFrom(viewer.deliveries(), .{ .subscribe = .{
@@ -24436,7 +24438,7 @@ test "display tool saves artifacts, runs converters, negotiates per UI, and repl
         defer harness.deinit();
         const core = harness.core;
 
-        var web_log: EventLog = .{ .io = io, .skip = helpers.isState };
+        var web_log: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer web_log.deinit();
         const web_link = try core.connect(web_log.deliveries(), null);
         defer web_link.close();
@@ -24451,7 +24453,7 @@ test "display tool saves artifacts, runs converters, negotiates per UI, and repl
             .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
         }));
 
-        var tui_log: EventLog = .{ .io = io, .skip = helpers.isState };
+        var tui_log: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer tui_log.deinit();
         const tui_link = try core.connect(tui_log.deliveries(), null);
         defer tui_link.close();
@@ -24494,7 +24496,7 @@ test "display tool saves artifacts, runs converters, negotiates per UI, and repl
         _ = try tmp.dir.statFile(io, try std.mem.print(&art_buf, "{s}/artifacts/a1.html", .{core.id}), .{});
         _ = try tmp.dir.statFile(io, try std.mem.print(&art_buf, "{s}/artifacts/a1.png", .{core.id}), .{});
 
-        var replay_tui: EventLog = .{ .io = io, .skip = helpers.isState };
+        var replay_tui: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer replay_tui.deinit();
         const rlink = try core.connect(replay_tui.deliveries(), null);
         defer rlink.close();
@@ -24590,7 +24592,7 @@ test "prompt and tool_result images externalize to artifacts and hydrate on repl
     _ = try tmp.dir.statFile(io, try std.mem.print(&art_buf, "{s}/artifacts/a1.png", .{core.id}), .{});
     _ = try tmp.dir.statFile(io, try std.mem.print(&art_buf, "{s}/artifacts/a2.png", .{core.id}), .{});
 
-    var rlog: EventLog = .{ .io = io, .skip = helpers.isState };
+    var rlog: EventLog = .{ .io = io, .skip = protocol_testing.isState };
     defer rlog.deinit();
     const rlink = try core.connect(rlog.deliveries(), null);
     defer rlink.close();
@@ -24671,7 +24673,7 @@ test "display with surface broadcasts surface_updated, snapshots on attach, and 
         }, options);
         defer harness.deinit();
 
-        var ui_log: EventLog = .{ .io = io, .skip = helpers.isState };
+        var ui_log: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer ui_log.deinit();
         const ui_link = try harness.core.connect(ui_log.deliveries(), null);
         defer ui_link.close();
@@ -24713,7 +24715,7 @@ test "display with surface broadcasts surface_updated, snapshots on attach, and 
         }
         try testing.expectEqual(@as(usize, 2), updates);
 
-        var next: EventLog = .{ .io = io, .skip = helpers.isState };
+        var next: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer next.deinit();
         const next_link = try harness.core.connect(next.deliveries(), null);
         defer next_link.close();
@@ -24751,7 +24753,7 @@ test "display with surface broadcasts surface_updated, snapshots on attach, and 
     try harness2.initOptions(io, &.{}, options2);
     defer harness2.deinit();
 
-    var restored: EventLog = .{ .io = io, .skip = helpers.isState };
+    var restored: EventLog = .{ .io = io, .skip = protocol_testing.isState };
     defer restored.deinit();
     const rlink = try harness2.core.connect(restored.deliveries(), null);
     defer rlink.close();
@@ -24867,7 +24869,7 @@ test "jig.ui.surfaces.set with data and actions persists, negotiates json, and e
         }, options);
         defer harness.deinit();
 
-        var web_log: EventLog = .{ .io = io, .skip = helpers.isState };
+        var web_log: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer web_log.deinit();
         const web_link = try harness.core.connect(web_log.deliveries(), null);
         defer web_link.close();
@@ -24880,7 +24882,7 @@ test "jig.ui.surfaces.set with data and actions persists, negotiates json, and e
         }));
         try web_log.waitFor(.response, 1);
 
-        var plain_log: EventLog = .{ .io = io, .skip = helpers.isState };
+        var plain_log: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer plain_log.deinit();
         const plain_link = try harness.core.connect(plain_log.deliveries(), null);
         defer plain_link.close();
@@ -24966,7 +24968,7 @@ test "jig.ui.surfaces.set with data and actions persists, negotiates json, and e
     try harness2.initOptions(io, &.{}, options2);
     defer harness2.deinit();
 
-    var restored: EventLog = .{ .io = io, .skip = helpers.isState };
+    var restored: EventLog = .{ .io = io, .skip = protocol_testing.isState };
     defer restored.deinit();
     const rlink = try harness2.core.connect(restored.deliveries(), null);
     defer rlink.close();
@@ -25013,7 +25015,7 @@ test "non-persisted surfaces skip disk, persisted surfaces reuse body artifacts,
         try harness.initOptions(io, &.{}, options);
         defer harness.deinit();
 
-        var ui_log: EventLog = .{ .io = io, .skip = helpers.isState };
+        var ui_log: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer ui_log.deinit();
         const link = try harness.core.connect(ui_log.deliveries(), null);
         defer link.close();
@@ -25068,7 +25070,7 @@ test "non-persisted surfaces skip disk, persisted surfaces reuse body artifacts,
         try testing.expectEqual(@as(usize, 1), html_files);
         try testing.expectEqual(@as(usize, 2), json_files);
 
-        var late_log: EventLog = .{ .io = io, .skip = helpers.isState };
+        var late_log: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer late_log.deinit();
         const late = try harness.core.connect(late_log.deliveries(), null);
         defer late.close();
@@ -25209,7 +25211,7 @@ test "concurrent jig.parallel display calls record cleanly without races" {
             defer harness.deinit();
             const core = harness.core;
 
-            var viewer: EventLog = .{ .io = io, .skip = helpers.isState };
+            var viewer: EventLog = .{ .io = io, .skip = protocol_testing.isState };
             defer viewer.deinit();
             const link = try core.connect(viewer.deliveries(), null);
             defer link.close();
@@ -25298,7 +25300,7 @@ test "background lua script can call jig.tools.display for inline and surface up
             defer harness.deinit();
             const core = harness.core;
 
-            var viewer: EventLog = .{ .io = io, .skip = helpers.isState };
+            var viewer: EventLog = .{ .io = io, .skip = protocol_testing.isState };
             defer viewer.deinit();
             const link = try core.connect(viewer.deliveries(), null);
             defer link.close();
@@ -25585,7 +25587,7 @@ test "lua tool jig.ui.surfaces and jig.ui.dialog work end-to-end" {
     defer harness.deinit();
     const core = harness.core;
 
-    var ui_log: EventLog = .{ .io = io, .skip = helpers.isState };
+    var ui_log: EventLog = .{ .io = io, .skip = protocol_testing.isState };
     defer ui_log.deinit();
     const link = try core.connect(ui_log.deliveries(), null);
     defer link.close();
@@ -25669,7 +25671,7 @@ test "concurrent jig.ui.surfaces and background dialog wait drain safely across 
     const retained = try core.runtime(core.id).?.retain(arena);
     defer retained.release();
 
-    var ui_log: EventLog = .{ .io = io, .skip = helpers.isState };
+    var ui_log: EventLog = .{ .io = io, .skip = protocol_testing.isState };
     defer ui_log.deinit();
     const link = try core.connect(ui_log.deliveries(), null);
     try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{ .version = protocol.version } } }));
@@ -26939,7 +26941,7 @@ test "cancelling a pending restart resumes a paused run and runs waking events" 
             .{ .text = &.{"done"} },
         }, options);
         defer harness.deinit();
-        harness.log.skip = helpers.isActionState;
+        harness.log.skip = protocol_testing.isActionState;
 
         try harness.submit("go");
         try harness.script.waitForCount(3);
@@ -27023,7 +27025,7 @@ test "idle cache warming pings at interval until break-even or max_idle_s withou
         options.models = &warm_model;
         options.model = 0;
         options.cache_warm = .{ .enabled = true, .max_idle_s = 600, .min_tokens = 4096 };
-        const steps = [_]helpers.Scripted.Step{
+        const steps = [_]provider_testing.Scripted.Step{
             .{ .text = &.{"hello"}, .usage = .{ .input = 10, .output = 5, .cache_write = 50_000 } },
             .{ .text = &.{"."}, .usage = .{ .input = 1, .output = 1, .cache_read = 50_000 } },
             .{ .text = &.{"."}, .usage = .{ .input = 1, .output = 1, .cache_read = 50_000 } },
@@ -27097,7 +27099,7 @@ test "idle cache warming stops on cache miss and cancels immediately on new prom
         options.models = &warm_model;
         options.model = 0;
         options.cache_warm = .{ .enabled = true, .max_idle_s = 1800, .min_tokens = 4096 };
-        const steps = [_]helpers.Scripted.Step{
+        const steps = [_]provider_testing.Scripted.Step{
             .{ .text = &.{"first"}, .usage = .{ .input = 50_000, .output = 10 } },
             .{ .text = &.{"."}, .usage = .{ .input = 50_000, .output = 1, .cache_read = 0 } },
             .{ .text = &.{"second"}, .usage = .{ .input = 50_000, .output = 10 } },
@@ -27258,7 +27260,7 @@ test "agent_update applies model, level, and title together and rejects invalid 
         var harness: Harness = undefined;
         try harness.initModels(io, &.{}, &choices, .low);
         defer harness.deinit();
-        harness.log.skip = helpers.isActionState;
+        harness.log.skip = protocol_testing.isActionState;
 
         try testing.expectEqual(.invalid, try harness.roundTrip(.{ .agent_update = .{
             .agent = try testing.allocator.dupe(u8, harness.core.id),
@@ -27305,7 +27307,7 @@ test "surface_remove request removes surfaces, broadcasts removal, persists, and
             options.journal = journal;
             try harness.initOptions(io, &.{}, options);
             defer harness.deinit();
-            harness.log.skip = helpers.isActionState;
+            harness.log.skip = protocol_testing.isActionState;
 
             try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version } });
             try second.waitFor(.response, 1);
@@ -27356,7 +27358,7 @@ fn waitForFile(io: std.Io, dir: std.Io.Dir, path: []const u8) !void {
     return error.TestUnexpectedResult;
 }
 
-fn waitForStep(io: std.Io, script: *helpers.Scripted, step: usize) !helpers.Scripted.Request {
+fn waitForStep(io: std.Io, script: *provider_testing.Scripted, step: usize) !provider_testing.Scripted.Request {
     for (0..200) |_| {
         if (script.answered(step)) |req| return req;
         try std.Io.sleep(io, .fromMilliseconds(50), .awake);
@@ -27551,7 +27553,7 @@ test "idle compression pauses while root cache warming is active and arms once w
         options.idle_compress_s = 300;
         options.cache_warm = .{ .enabled = true, .max_idle_s = 600, .min_tokens = 4096 };
 
-        const steps = [_]helpers.Scripted.Step{
+        const steps = [_]provider_testing.Scripted.Step{
             .{ .text = &.{"hello"}, .usage = .{ .input = 10, .output = 5, .cache_write = 50_000 } },
             .{ .text = &.{"."}, .usage = .{ .input = 1, .output = 1, .cache_read = 50_000 } },
             .{ .text = &.{"."}, .usage = .{ .input = 1, .output = 1, .cache_read = 50_000 } },

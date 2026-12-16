@@ -554,19 +554,20 @@ fn fatal(comptime format: []const u8, args: anytype) noreturn {
 }
 
 const testing = std.testing;
+const TempDir = @import("TempDir");
 
 test "a core is not ready while its socket refuses connections" {
     const io = testing.io;
-    var tmp = testing.tmpDir(.{});
+    var tmp = try TempDir.init(io);
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "tmp/jig/session");
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const path = try paths.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path, "tmp", "jig", "session", "sock" });
+    const dir = tmp.path();
+    const path = try paths.join(arena, &.{ dir, "tmp", "jig", "session", "sock" });
     var server = try (try Io.net.UnixAddress.init(path)).listen(io, .{});
     server.deinit(io);
-    const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
     try testing.expectError(error.Timeout, waitReady(arena, io, dir, .fromMilliseconds(100)));
 }
 
@@ -576,10 +577,9 @@ test "a driven core answers requests, runs a prompt, shows its transcript and st
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
-    var name: [8]u8 = undefined;
-    io.random(&name);
-    const dir = try arena.print("/tmp/driver-{x}", .{name});
-    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var tmp = try TempDir.init(io);
+    defer tmp.cleanup();
+    const dir = tmp.path();
 
     try start(arena, io, dir, driver_options.jig_exe);
     var stopped = false;

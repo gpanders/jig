@@ -755,6 +755,8 @@ test {
     _ = @import("providers/fake.zig");
     _ = @import("testing.zig");
     _ = @import("testing/Sim.zig");
+    _ = @import("testing/TempDir.zig");
+    _ = @import("base/tripwire.zig");
     _ = @import("tools/tools.zig");
     _ = @import("tui/icons.zig");
     _ = @import("tui/svg.zig");

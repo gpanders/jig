@@ -5,6 +5,8 @@ const Core = @import("../core/core.zig").Core;
 const Place = @import("../core/Place.zig");
 const Connection = @import("../core/connection.zig").Connection;
 const helpers = @import("../testing.zig");
+const protocol_testing = @import("../protocol/testing.zig");
+const provider_testing = @import("../providers/testing.zig");
 const auth = @import("../providers/auth.zig");
 const compaction = @import("../core/compaction.zig");
 const config = @import("../providers/config.zig");
@@ -2013,7 +2015,7 @@ test "fetched catalog updates running agent and caches copy for next start" {
     try catalogs.addPending(arena, &loaded, "mock/m1");
     try testing.expect(loaded.models[0].pending);
 
-    var script: helpers.Scripted = .init(testing.io, &.{});
+    var script: provider_testing.Scripted = .init(testing.io, &.{});
     defer script.deinit();
     const core = try Core.init(testing.allocator, testing.io, .{
         .environ = .empty,
@@ -2053,8 +2055,8 @@ const CatalogTest = struct {
     notices: std.ArrayList(protocol.Notice) = .empty,
     catalogs: Catalogs,
     loaded: config.Config,
-    script: helpers.Scripted,
-    log: helpers.EventLog(protocol.Message),
+    script: provider_testing.Scripted,
+    log: protocol_testing.EventLog(protocol.Message),
     core: *Core,
     link: *Connection = undefined,
 
@@ -2093,7 +2095,7 @@ const CatalogTest = struct {
         const name = if (copy == null) "mock/late" else "mock/s1";
         try self.catalogs.addPending(arena, &self.loaded, name);
         self.script = .init(self.io, &.{});
-        self.log = .{ .io = self.io, .skip = helpers.isState };
+        self.log = .{ .io = self.io, .skip = protocol_testing.isState };
         self.core = try Core.init(testing.allocator, self.io, .{
             .environ = .empty,
             .providers = &.{.{ .name = "mock", .provider = self.script.asProvider() }},
@@ -2252,7 +2254,7 @@ test "catalog refresh waits for async auth command and clears pending wait on au
         defer commands.deinit();
         catalogs.auth_commands = &commands;
 
-        var script: helpers.Scripted = .init(testing.io, &.{});
+        var script: provider_testing.Scripted = .init(testing.io, &.{});
         defer script.deinit();
         const core = try Core.init(testing.allocator, testing.io, .{
             .environ = .empty,
@@ -2264,7 +2266,7 @@ test "catalog refresh waits for async auth command and clears pending wait on au
             .cwd = "/work",
         });
         defer core.deinit();
-        var log: helpers.EventLog(protocol.Message) = .{ .io = testing.io, .skip = helpers.isState };
+        var log: protocol_testing.EventLog(protocol.Message) = .{ .io = testing.io, .skip = protocol_testing.isState };
         defer log.deinit();
         try core.start();
         defer core.stop();
@@ -2336,7 +2338,7 @@ test "catalog refresh waits for async auth command and clears pending wait on au
         defer commands.deinit();
         catalogs.auth_commands = &commands;
 
-        var script: helpers.Scripted = .init(testing.io, &.{});
+        var script: provider_testing.Scripted = .init(testing.io, &.{});
         defer script.deinit();
         const core = try Core.init(testing.allocator, testing.io, .{
             .environ = .empty,
@@ -2348,7 +2350,7 @@ test "catalog refresh waits for async auth command and clears pending wait on au
             .cwd = "/work",
         });
         defer core.deinit();
-        var log: helpers.EventLog(protocol.Message) = .{ .io = testing.io, .skip = helpers.isState };
+        var log: protocol_testing.EventLog(protocol.Message) = .{ .io = testing.io, .skip = protocol_testing.isState };
         defer log.deinit();
         try core.start();
         defer core.stop();
@@ -2438,8 +2440,8 @@ const GlobalTest = struct {
     notices: std.ArrayList(protocol.Notice) = .empty,
     catalogs: Catalogs,
     loaded: config.Config,
-    script: helpers.Scripted,
-    log: helpers.EventLog(protocol.Message),
+    script: provider_testing.Scripted,
+    log: protocol_testing.EventLog(protocol.Message),
     core: *Core,
     link: *Connection,
 
@@ -2488,7 +2490,7 @@ const GlobalTest = struct {
         self.catalogs.loaded = &self.loaded;
         try self.catalogs.addPending(arena, &self.loaded, "mock/m1");
         self.script = .init(io, &.{});
-        self.log = .{ .io = io, .skip = helpers.isState };
+        self.log = .{ .io = io, .skip = protocol_testing.isState };
         self.core = try Core.init(testing.allocator, io, .{
             .environ = .empty,
             .providers = &.{.{ .name = "mock", .provider = self.script.asProvider() }},
@@ -2611,7 +2613,7 @@ test "a global catalog refreshes static-only providers and reports hasWork" {
     try testing.expectEqual(0, catalogs.states.len);
     try testing.expect(catalogs.hasWork());
 
-    var script: helpers.Scripted = .init(testing.io, &.{});
+    var script: provider_testing.Scripted = .init(testing.io, &.{});
     defer script.deinit();
     const core = try Core.init(testing.allocator, testing.io, .{
         .environ = .empty,
@@ -2625,7 +2627,7 @@ test "a global catalog refreshes static-only providers and reports hasWork" {
     defer core.deinit();
     try core.start();
     defer core.stop();
-    var log: helpers.EventLog(protocol.Message) = .{ .io = testing.io, .skip = helpers.isState };
+    var log: protocol_testing.EventLog(protocol.Message) = .{ .io = testing.io, .skip = protocol_testing.isState };
     defer log.deinit();
     const link = try core.connect(log.deliveries(), null);
     defer link.close();
@@ -2684,7 +2686,7 @@ test "a corrupt global cache drops its etag and a failing custom parse emits a n
     var loaded = try config.build(arena, .{ .providers = catalogs.merged }, &env);
     catalogs.loaded = &loaded;
 
-    var script: helpers.Scripted = .init(testing.io, &.{});
+    var script: provider_testing.Scripted = .init(testing.io, &.{});
     defer script.deinit();
     const core = try Core.init(testing.allocator, testing.io, .{
         .environ = .empty,
@@ -2698,7 +2700,7 @@ test "a corrupt global cache drops its etag and a failing custom parse emits a n
     defer core.deinit();
     try core.start();
     defer core.stop();
-    var log: helpers.EventLog(protocol.Message) = .{ .io = testing.io, .skip = helpers.isState };
+    var log: protocol_testing.EventLog(protocol.Message) = .{ .io = testing.io, .skip = protocol_testing.isState };
     defer log.deinit();
     const link = try core.connect(log.deliveries(), null);
     defer link.close();
@@ -2756,7 +2758,7 @@ test "no global catalog is fetched without a usable provider" {
     var loaded = try config.build(arena, .{ .providers = catalogs.merged, .credentials = credentials }, &env);
     try testing.expectEqual(0, loaded.providers.len);
     catalogs.loaded = &loaded;
-    var script: helpers.Scripted = .init(testing.io, &.{});
+    var script: provider_testing.Scripted = .init(testing.io, &.{});
     defer script.deinit();
     const core = try Core.init(testing.allocator, testing.io, .{
         .environ = .empty,
@@ -2894,7 +2896,7 @@ fn shownRows(arena: std.mem.Allocator, io: std.Io, core: *Core, prompt: ?[]const
             if (prompt == null) {
                 ended = event == .core and event.core.message == .replay_ended;
             } else if (event == .core) {
-                if (helpers.runStateOf(event.core.message)) |now| switch (now.state) {
+                if (protocol_testing.runStateOf(event.core.message)) |now| switch (now.state) {
                     .running => running = true,
                     .idle => ended = running,
                 };
