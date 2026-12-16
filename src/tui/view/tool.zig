@@ -18,6 +18,8 @@ const transcripts = @import("../transcript.zig");
 const Look = @import("../options.zig").Look;
 const Memo = @import("Memo.zig");
 const selections = @import("selection.zig");
+const source_map = @import("../text/source.zig");
+const clipboard = @import("../clipboard.zig");
 const syntax = @import("../text/syntax.zig");
 const view_markdown = @import("markdown.zig");
 const view_picture = @import("picture.zig");
@@ -387,12 +389,34 @@ const OpenCall = struct {
     }
 };
 
-/// The icon on the row of an open call that shows all of its body, or the
-/// limit again.
-const Toggle = struct {
+/// A one-cell button in a call's header row: the height toggle or the copy
+/// icon.
+const HeaderButton = struct {
     place: Place,
+    action: Action,
 
-    fn widget(self: *const Toggle) vxfw.Widget {
+    const Action = enum { toggle_full, copy };
+
+    fn at(
+        arena: std.mem.Allocator,
+        place: Place,
+        action: Action,
+        col: usize,
+    ) std.mem.Allocator.Error!vxfw.SubSurface {
+        const button = try arena.create(HeaderButton);
+        button.* = .{ .place = place, .action = action };
+        return .{
+            .origin = .{ .row = 0, .col = @intCast(col) },
+            .surface = .{
+                .size = .{ .width = 1, .height = 1 },
+                .widget = button.widget(),
+                .buffer = &.{},
+                .children = &.{},
+            },
+        };
+    }
+
+    fn widget(self: *const HeaderButton) vxfw.Widget {
         return .{
             .userdata = @constCast(self),
             .drawFn = typeErasedDrawFn,
@@ -401,21 +425,40 @@ const Toggle = struct {
     }
 
     fn typeErasedDrawFn(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-        const self: *const Toggle = @ptrCast(@alignCast(ptr));
+        const self: *const HeaderButton = @ptrCast(@alignCast(ptr));
         return vxfw.Surface.empty(self.widget());
     }
 
     fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
-        const self: *const Toggle = @ptrCast(@alignCast(ptr));
+        const self: *const HeaderButton = @ptrCast(@alignCast(ptr));
         const mouse = switch (event) {
             .mouse => |mouse| mouse,
             else => return,
         };
         if (mouse.button != .left or mouse.type != .release) return;
-        if (!self.place.transcript.toggleFull(self.place.index)) return;
+        switch (self.action) {
+            .toggle_full => if (!self.place.transcript.toggleFull(self.place.index)) return,
+            .copy => {
+                const items = self.place.transcript.items.items;
+                if (self.place.index >= items.len or items[self.place.index] != .tool) return;
+                try copyOutput(ctx, items[self.place.index].tool);
+            },
+        }
         ctx.consumeAndRedraw();
     }
 };
+
+/// Copies the call's shown output. Markdown output also copies as HTML.
+fn copyOutput(ctx: *vxfw.EventContext, tool: *const transcripts.ToolResult) !void {
+    const output = std.mem.trimEnd(u8, tool.shownOutput(), "\n");
+    if (output.len == 0) return;
+    var arena_state = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer arena_state.deinit();
+    const whole = [_]source_map.Span{.{ .start = 0, .end = @intCast(output.len) }};
+    const markdown = tool.markdown and !tool.streams();
+    const copied: selections.Copied = .{ .text = output, .markdown = if (markdown) &whole else &.{} };
+    try ctx.copyItems(try clipboard.items(arena_state.allocator(), copied));
+}
 
 const ActionKind = enum { stop, background, other };
 
@@ -560,12 +603,7 @@ const Region = struct {
             try self.layoutPart(ctx, inner, .call, call_part, .{ tool.call_expanded.text, tool.call.text, "" })
         else
             vxfw.Surface.empty(plain);
-        const result_text = if (tool.streams())
-            tool.output.items
-        else if (tool.held == .running)
-            ""
-        else
-            tool.expanded.text;
+        const result_text = tool.shownOutput();
         const result = try self.layoutPart(ctx, inner, .result, body_part, .{ "", "", result_text });
         const above = call.size.height;
         const height: u32 = @as(u32, above) + result.size.height;
@@ -1109,6 +1147,24 @@ const Header = struct {
             .style = if (found.full) theme.role(.accent) else theme.decoration,
         } else .{ .text = "" };
         used += ctx.stringWidth(icon.text);
+        const copy_place: ?Place = if (tool.open and tool.shownOutput().len > 0) self.place else null;
+        const copy_icon: ?tui_icons.Placement = if (copy_place == null)
+            null
+        else if (self.icons) |cache|
+            try cache.resolveCols(
+                "copy",
+                1,
+                tui_icons.styleForeground(theme.decoration, self.palette),
+                self.palette,
+                ctx.cell_size,
+            )
+        else
+            null;
+        const copy: vaxis.Segment = if (copy_place == null)
+            .{ .text = "" }
+        else
+            .{ .text = if (copy_icon != null) "  " else " \u{29c9}", .style = theme.decoration };
+        used += ctx.stringWidth(copy.text);
 
         const room = @as(usize, width) -| used -| if (summary_width > 0) summary_width + 2 else 0;
 
@@ -1154,6 +1210,8 @@ const Header = struct {
         try segments.append(arena, expander);
         try segments.append(arena, icon);
         const icon_col = chevron_col + ctx.stringWidth(expander.text) + ctx.stringWidth(icon.text);
+        try segments.append(arena, copy);
+        const copy_col = icon_col + ctx.stringWidth(copy.text);
 
         const rich = try arena.create(vxfw.RichText);
         rich.* = .{ .text = segments.items, .softwrap = false, .width_basis = .parent };
@@ -1176,6 +1234,14 @@ const Header = struct {
                 };
             }
         }
+        if (copy_icon) |placed| {
+            if (copy_col > 0 and copy_col - 1 < row.buffer.len) {
+                row.buffer[copy_col - 1].image = .{
+                    .img_id = placed.id,
+                    .options = .{ .size = .{ .rows = placed.rows, .cols = placed.cols } },
+                };
+            }
+        }
         if (drew_summary) {
             for (action_hits.items) |hit| {
                 if (hit.key_spans.len > 0) {
@@ -1183,25 +1249,21 @@ const Header = struct {
                 }
             }
         }
-        const toggle_place = if (self.icon) |found| found.place else null;
-        const has_toggle = toggle_place != null and icon_col > 0 and icon_col <= width;
+        const toggle_place: ?Place = if (self.icon) |found|
+            (if (icon_col > 0 and icon_col <= width) found.place else null)
+        else
+            null;
+        const copy_button: ?Place = if (copy_col > 0 and copy_col <= width) copy_place else null;
         const has_actions = drew_summary and self.place != null and action_hits.items.len > 0;
-        if (!has_toggle and !has_actions) return row;
+        if (toggle_place == null and copy_button == null and !has_actions) return row;
 
         var children: std.ArrayList(vxfw.SubSurface) = .empty;
         try children.append(arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = row });
-        if (has_toggle) {
-            const toggle = try arena.create(Toggle);
-            toggle.* = .{ .place = toggle_place.? };
-            try children.append(arena, .{
-                .origin = .{ .row = 0, .col = @intCast(icon_col - 1) },
-                .surface = .{
-                    .size = .{ .width = 1, .height = 1 },
-                    .widget = toggle.widget(),
-                    .buffer = &.{},
-                    .children = &.{},
-                },
-            });
+        if (toggle_place) |place| {
+            try children.append(arena, try HeaderButton.at(arena, place, .toggle_full, icon_col - 1));
+        }
+        if (copy_button) |place| {
+            try children.append(arena, try HeaderButton.at(arena, place, .copy, copy_col - 1));
         }
         if (has_actions) {
             const place = self.place.?;
@@ -1545,6 +1607,88 @@ test "a running call renders stop and background icons and records action clicks
         try testing.expect(base_buf[stop_col].image != null);
         try testing.expect(base_buf[bg_col].image != null);
     }
+}
+
+test "an open call with output has a copy button that copies its output" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var transcript: transcripts.Transcript = .init(testing.allocator);
+    defer transcript.deinit();
+    transcript.apply(.{ .tool_call = .{
+        .id = try testing.allocator.dupe(u8, "c1"),
+        .name = try testing.allocator.dupe(u8, "bash"),
+        .summary = try .init(testing.allocator, &.{.{ .text = "seq 5" }}),
+    } });
+    const tool = transcript.items.items[0].tool;
+    tool.state = .ok;
+    tool.expanded = try .init(testing.allocator, &.{.{ .text = "1\n2\n3\n4\n5\n" }});
+    const place: Place = .{ .transcript = &transcript, .index = 0 };
+    const bounds: vxfw.DrawContext = context(arena).withConstraints(
+        .{ .width = 40, .height = 1 },
+        .{ .width = 40, .height = null },
+    );
+
+    const closed = try (try widget(arena, tool, &themes.default, 0, .{ .place = place })).draw(bounds);
+    try testing.expectEqual(null, glyphCol(closed, "\u{29c9}"));
+
+    tool.open = true;
+    const output = tool.expanded;
+    tool.expanded = try .init(testing.allocator, &.{});
+    const empty = try (try widget(arena, tool, &themes.default, 0, .{ .place = place })).draw(bounds);
+    try testing.expectEqual(null, glyphCol(empty, "\u{29c9}"));
+
+    tool.expanded.deinit(testing.allocator);
+    tool.expanded = output;
+    const open = try (try widget(arena, tool, &themes.default, 0, .{ .place = place })).draw(bounds);
+    try testing.expectEqual(null, glyphCol(open, "\u{2195}"));
+    var ev_ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = arena, .cmds = .empty };
+    try releaseAt(arena, &ev_ctx, open, glyphCol(open, "\u{29c9}") orelse return error.TestUnexpectedResult);
+    const plain = ev_ctx.cmds.items[0].copy_to_clipboard.mime.items;
+    try testing.expectEqual(1, plain.len);
+    try testing.expectEqualStrings("text/plain", plain[0].mime);
+    try testing.expectEqualStrings("1\n2\n3\n4\n5", plain[0].data);
+
+    const short = try (try widget(arena, tool, &themes.default, 0, .{ .place = place, .rows = 2 })).draw(bounds);
+    const toggle_col = glyphCol(short, "\u{2195}") orelse return error.TestUnexpectedResult;
+    const copy_col = glyphCol(short, "\u{29c9}") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(toggle_col + 2, copy_col);
+    try releaseAt(arena, &ev_ctx, short, toggle_col);
+    try testing.expect(tool.full);
+    try testing.expectEqual(1, ev_ctx.cmds.items.len);
+
+    tool.markdown = true;
+    try releaseAt(arena, &ev_ctx, short, copy_col);
+    const rich = ev_ctx.cmds.items[1].copy_to_clipboard.mime.items;
+    try testing.expectEqualStrings("text/html", rich[0].mime);
+    try testing.expectEqualStrings("text/markdown", rich[1].mime);
+}
+
+/// The column of `glyph` in the first row of `surface`.
+fn glyphCol(surface: vxfw.Surface, glyph: []const u8) ?u16 {
+    var col: u16 = 0;
+    while (col < surface.size.width) : (col += 1) {
+        const cell = cellAt(surface, col, 0) orelse continue;
+        if (std.mem.eql(u8, cell.char.grapheme, glyph)) return col;
+    }
+    return null;
+}
+
+/// Sends a left button release to the innermost widget under `col` in the
+/// first row of `surface`.
+fn releaseAt(arena: std.mem.Allocator, ctx: *vxfw.EventContext, surface: vxfw.Surface, col: u16) !void {
+    var hits: std.ArrayList(vxfw.HitResult) = .empty;
+    try surface.hitTest(arena, &hits, .{ .row = 0, .col = col });
+    const hit = hits.last() orelse return error.TestUnexpectedResult;
+    try hit.widget.handleEvent(ctx, .{ .mouse = .{
+        .col = @intCast(col),
+        .row = 0,
+        .button = .left,
+        .type = .release,
+        .mods = .{},
+    } });
 }
 
 test "a call too long for its row ends in an ellipsis and keeps the summary" {

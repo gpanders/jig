@@ -155,6 +155,14 @@ pub const ToolResult = struct {
     pub fn streams(self: *const ToolResult) bool {
         return (self.showsRunning() or self.job_running) and self.output.items.len > 0;
     }
+
+    /// An open call's output: the streamed output while it streams, nothing
+    /// while it shows as running, and its result otherwise.
+    pub fn shownOutput(self: *const ToolResult) []const u8 {
+        if (self.streams()) return self.output.items;
+        if (self.held == .running) return "";
+        return self.expanded.text;
+    }
 };
 
 /// How thinking blocks show: not at all, as one label each, or in full.

@@ -73,7 +73,7 @@
         .{ .path = "tui/view/root.zig", .unwraps = 1 },
         .{ .path = "tui/view/row.zig", .unwraps = 1 },
         .{ .path = "tui/view/selection.zig", .unwraps = 6 },
-        .{ .path = "tui/view/tool.zig", .unwraps = 2 },
+        .{ .path = "tui/view/tool.zig", .unwraps = 1 },
         .{ .path = "tui/view/transcript.zig", .unwraps = 4 },
         .{ .path = "wasm/outbox.zig", .unwraps = 3 },
         .{ .path = "web/Cores.zig", .unwraps = 3 },

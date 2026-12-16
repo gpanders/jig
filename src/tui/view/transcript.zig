@@ -233,12 +233,7 @@ fn keyOf(
             key.texts = .{
                 tool.call.text,
                 if (tool.showsRunning()) "" else tool.summary.text,
-                if (tool.streams())
-                    tool.output.items
-                else if (tool.held == .running)
-                    ""
-                else
-                    tool.expanded.text,
+                tool.shownOutput(),
             };
             key.revision = tool.revision;
             key.open = tool.open;
