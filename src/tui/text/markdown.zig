@@ -123,6 +123,7 @@ const Parsed = struct {
 };
 
 fn indentHasTab(text: []const u8) bool {
+    if (std.mem.findScalar(u8, text, '\t') == null) return false;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
         const lead = std.mem.findNone(u8, line, " \t") orelse line.len;
