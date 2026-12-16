@@ -107,6 +107,7 @@ pub const Host = struct {
     io: Io,
     vm: *lua.Vm,
     builder: ?*registry.Registry.Builder,
+    pending_tools: std.ArrayList(PendingTool) = .empty,
     /// Arena backing registered tools, hooks and callbacks for the host lifetime.
     kept: std.heap.ArenaAllocator,
     parse_refs: std.ArrayList(c_int) = .empty,
@@ -749,7 +750,7 @@ pub const Host = struct {
     pub fn finishInit(self: *Host, arena: Allocator, defaults: Settings) Allocator.Error!Settings {
         const builder = self.builder orelse unreachable;
         const registered_tools = builder.registry();
-        self.freezeRegistration();
+        try self.freezeRegistration();
         var settings = try self.readSettings(arena, defaults);
         if (settings.mcp.len == 0) return settings;
 
@@ -776,8 +777,13 @@ pub const Host = struct {
     }
 
     /// Ends Lua tool and hook registration. Call before the core uses the registry.
-    pub fn freezeRegistration(self: *Host) void {
+    pub fn freezeRegistration(self: *Host) Allocator.Error!void {
+        const builder = self.builder orelse return;
         self.builder = null;
+        var namespaces: NamespaceConfig = .{ .host = self, .registered = builder.registry() };
+        try self.runSetUp(NamespaceConfig, NamespaceConfig.apply, &namespaces);
+        self.pending_tools.clearAndFree(self.gpa);
+        try namespaces.outcome;
     }
 
     /// Sets an optional monotonic clock override in nanoseconds (used by tests).
@@ -854,6 +860,7 @@ pub const Host = struct {
         self.waits.deinit(self.gpa);
         for (self.custom_actions.items) |entry| entry.deinit(self.gpa);
         self.custom_actions.deinit(self.gpa);
+        self.pending_tools.deinit(self.gpa);
         self.parse_refs.deinit(self.gpa);
         self.vm.destroy();
         self.vars.deinit();
@@ -875,7 +882,8 @@ pub const Host = struct {
         c.lua_createtable(state, 0, functions.len + 1);
         registerFunctions(state, self, functions);
         c.lua_createtable(state, 0, 1);
-        registerFunctions(state, self, .{.{ "namespace", toolNamespace }});
+        c.lua_createtable(state, 0, 0);
+        c.lua_setfield(state, -2, "namespaces");
         c.lua_createtable(state, 0, 1);
         registerFunctions(state, self, .{.{ "__call", tool }});
         _ = c.lua_setmetatable(state, -2);
@@ -2640,11 +2648,99 @@ const LuaTool = struct {
 };
 
 const Namespace = struct {
-    name: []const u8,
-    description: ?[]const u8,
-    visibility: ?[]const u8,
-    collapse: bool,
-    icon: ?[]const u8,
+    description: ?[]const u8 = null,
+    visibility: ?tools.Visibility = null,
+    collapse: bool = false,
+    icon: ?[]const u8 = null,
+};
+
+const PendingTool = struct {
+    registered: *tools.Tool,
+    base: ?*const tools.Tool,
+    inherit_name: bool,
+    explicit_icon: bool,
+    explicit_visibility: bool,
+
+    fn apply(self: PendingTool, ns: Namespace) void {
+        const member = self.registered;
+        if (self.base) |base| {
+            if (!self.explicit_icon) member.icon = base.icon;
+            if (!self.explicit_visibility) member.visibility = base.visibility;
+            if (self.inherit_name) {
+                member.namespace_description = base.namespace_description;
+                member.collapse = base.collapse;
+                return;
+            }
+        }
+        member.namespace_description = ns.description;
+        member.collapse = ns.collapse;
+        if (!self.explicit_icon) member.icon = ns.icon orelse member.icon;
+        if (!self.explicit_visibility) member.visibility = ns.visibility orelse member.visibility;
+    }
+};
+
+const NamespaceConfig = struct {
+    host: *Host,
+    registered: registry.Registry,
+    settings: std.StringHashMapUnmanaged(Namespace) = .empty,
+    outcome: Allocator.Error!void = {},
+
+    const who = "jig.tool.namespaces";
+
+    fn apply(vm: *lua.Vm, self: *NamespaceConfig) void {
+        vm.protect(NamespaceConfig, read, self) catch {
+            self.outcome = self.host.note(.err, "{s}", .{vm.takeMessage()});
+        };
+        for (self.host.pending_tools.items) |pending| {
+            const name = pending.registered.name;
+            const ns = if (std.mem.find(u8, name, "__")) |sep| self.settings.get(name[0..sep]) else null;
+            pending.apply(ns orelse .{});
+        }
+    }
+
+    fn read(vm: *lua.Vm, self: *NamespaceConfig) void {
+        const state = vm.state;
+        _ = c.lua_getglobal(state, "jig");
+        _ = c.lua_getfield(state, -1, "tool");
+        if (c.lua_getfield(state, -1, "namespaces") != c.LUA_TTABLE)
+            lua.raise(state, who ++ " must be a table", .{});
+        const index = c.lua_gettop(state);
+        c.lua_pushnil(state);
+        while (c.lua_next(state, index) != 0) : (c.lua_settop(state, -2)) {
+            c.lua_pushcclosure(state, readEntry, 0);
+            c.lua_pushlightuserdata(state, self);
+            c.lua_pushvalue(state, index + 1);
+            c.lua_pushvalue(state, index + 2);
+            vm.call(3, 0) catch {
+                const key = index + 1;
+                const name = if (c.lua_type(state, key) == c.LUA_TSTRING) lua.string(state, key) orelse "" else "";
+                self.host.note(.err, "Invalid namespace '{s}': {s}", .{ name, vm.takeMessage() }) catch |err| {
+                    self.outcome = err;
+                    return;
+                };
+            };
+        }
+    }
+
+    fn readEntry(raw: ?State) callconv(.c) c_int {
+        const state = raw orelse unreachable;
+        const self: *NamespaceConfig = @ptrCast(@alignCast(c.lua_touserdata(state, 1)));
+        const arena = self.host.kept.allocator();
+        const scratch = self.host.jobArena();
+        const name = Host.keyAt(state, scratch, 2, who);
+        checkNamespace(state, name);
+        if (self.registered.find(name) != null)
+            lua.raise(state, who ++ ": '{s}' is a standalone tool", .{name});
+        checkFields(state, 3, Namespace, who);
+        const icon = stringField(state, arena, 3, who, "icon", false) orelse "";
+        self.settings.put(scratch, name, .{
+            .description = stringField(state, arena, 3, who, "description", false),
+            .visibility = toolVisibility(who, state, arena, 3),
+            .collapse = boolField(state, 3, who, "collapse") orelse false,
+            .icon = if (icon.len > 0) icon else null,
+        }) catch outOfMemory(state);
+        return 0;
+    }
 };
 
 fn hasNamespace(host: *const Host, name: []const u8) bool {
@@ -2658,55 +2754,22 @@ fn checkToolName(state: State, name: []const u8) void {
         lua.raise(state, "jig.tool: invalid name '{s}'", .{name});
 }
 
-fn toolNamespace(raw: ?State) callconv(.c) c_int {
-    const state = raw orelse unreachable;
-    const host = Host.of(state);
-    const arena = host.kept.allocator();
-    const who = "jig.tool.namespace";
-    const builder = host.builder orelse lua.raise(state, who ++ ": only available during init", .{});
-    c.luaL_checktype(state, 1, c.LUA_TTABLE);
-    const raw_icon = stringField(state, arena, 1, who, "icon", false);
-    const ns: Namespace = .{
-        .name = stringField(state, arena, 1, who, "name", true) orelse unreachable,
-        .description = stringField(state, arena, 1, who, "description", false),
-        .visibility = stringField(state, arena, 1, who, "visibility", false),
-        .collapse = boolField(state, 1, who, "collapse") orelse false,
-        .icon = if (raw_icon) |text| (if (text.len > 0) text else null) else null,
-    };
-    checkToolName(state, ns.name);
-    if (ns.name[ns.name.len - 1] == '_') lua.raise(state, who ++ ": name cannot end in underscore", .{});
-    if (host.registered(ns.name) != null or hasNamespace(host, ns.name))
-        lua.raise(state, who ++ ": '{s}' is already registered", .{ns.name});
-    if (c.lua_getfield(state, 1, "tools") != c.LUA_TTABLE or c.lua_rawlen(state, -1) == 0)
-        lua.raise(state, who ++ ": tools must be a nonempty list", .{});
-    const at = c.lua_gettop(state);
-    const scratch = host.jobArena();
-    const members = scratch.alloc(tools.Tool, c.lua_rawlen(state, at)) catch outOfMemory(state);
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    for (members, 0..) |*member, i| {
-        if (c.lua_rawgeti(state, at, @intCast(i + 1)) != c.LUA_TTABLE)
-            lua.raise(state, who ++ ": expected a tool definition", .{});
-        c.lua_insert(state, 1);
-        member.* = readTool(state, &ns);
-        const entry = seen.getOrPut(scratch, member.name) catch outOfMemory(state);
-        if (entry.found_existing) lua.raise(state, who ++ ": duplicate tool name", .{});
-        c.lua_remove(state, 1);
-        c.lua_settop(state, at);
-    }
-    for (members) |member| builder.register(member) catch outOfMemory(state);
-    return 0;
+fn checkNamespace(state: State, name: []const u8) void {
+    checkToolName(state, name);
+    if (name[name.len - 1] == '_') lua.raise(state, "jig.tool: namespace cannot end in underscore", .{});
+}
+
+fn toolVisibility(comptime who: []const u8, state: State, arena: Allocator, index: c_int) ?tools.Visibility {
+    const raw = stringField(state, arena, index, who, "visibility", false) orelse return null;
+    return std.meta.stringToEnum(tools.Visibility, raw) orelse
+        lua.raise(state, who ++ ": visibility must be one of both, direct, lua, deferred", .{});
 }
 
 fn tool(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null orelse unreachable;
     c.lua_remove(state, 1);
-    const builder = Host.of(state).builder orelse lua.raise(state, "jig.tool: only available during init", .{});
-    builder.register(readTool(state, null)) catch outOfMemory(state);
-    return 0;
-}
-
-fn readTool(state: State, ns: ?*const Namespace) tools.Tool {
     const host = Host.of(state);
+    const builder = host.builder orelse lua.raise(state, "jig.tool: only available during init", .{});
     const who = "jig.tool";
     const arena = host.kept.allocator();
     c.luaL_checktype(state, 1, c.LUA_TTABLE);
@@ -2716,10 +2779,17 @@ fn readTool(state: State, ns: ?*const Namespace) tools.Tool {
             lua.raise(state, who ++ ": unknown tool '{s}'", .{extends_name})
     else
         null;
-    const local = stringField(state, arena, 1, who, "name", ns != null or base == null);
+    const local = stringField(state, arena, 1, who, "name", base == null);
     const name = if (local) |member| blk: {
+        if (std.mem.findScalar(u8, member, '.')) |dot| {
+            const prefix = member[0..dot];
+            checkNamespace(state, prefix);
+            checkToolName(state, member[dot + 1 ..]);
+            if (host.registered(prefix) != null)
+                lua.raise(state, who ++ ": '{s}' is a standalone tool", .{prefix});
+            break :blk protocol.internalToolName(arena, member) catch outOfMemory(state);
+        }
         checkToolName(state, member);
-        if (ns) |group| break :blk arena.print("{s}__{s}", .{ group.name, member }) catch outOfMemory(state);
         if (hasNamespace(host, member)) lua.raise(state, who ++ ": '{s}' is a namespace", .{member});
         break :blk member;
     } else (base orelse unreachable).name;
@@ -2768,11 +2838,12 @@ fn readTool(state: State, ns: ?*const Namespace) tools.Tool {
         const raw = encode(state, arena, -1, who);
         break :result_schema tools.schema.orderProperties(arena, raw) catch outOfMemory(state);
     };
+    const icon_kind = c.lua_getfield(state, 1, "icon");
     const icon: ?[]const u8 = icon: {
-        const kind = c.lua_getfield(state, 1, "icon");
+        const kind = icon_kind;
         defer c.lua_settop(state, -2);
         if (kind == c.LUA_TNIL) {
-            break :icon (if (ns) |group| group.icon else null) orelse if (base) |b| b.icon else null;
+            break :icon if (base) |b| b.icon else null;
         }
         if (kind == c.LUA_TBOOLEAN and c.lua_toboolean(state, -1) == 0) break :icon null;
         if (kind != c.LUA_TSTRING) lua.raise(state, who ++ ": icon must be a string or false", .{});
@@ -2787,16 +2858,7 @@ fn readTool(state: State, ns: ?*const Namespace) tools.Tool {
         if (kind != c.LUA_TNIL) out.read_only = boolField(state, 1, who, "read_only");
         break :annotations out;
     };
-    const visibility: tools.Visibility = blk: {
-        const raw = stringField(state, arena, 1, who, "visibility", false) orelse
-            (if (ns) |group| group.visibility else null) orelse
-            break :blk if (base) |b| b.visibility else .both;
-        break :blk std.meta.stringToEnum(tools.Visibility, raw) orelse lua.raise(
-            state,
-            "{s}: visibility must be one of both, direct, lua, deferred",
-            .{who},
-        );
-    };
+    const visibility = toolVisibility(who, state, arena, 1);
     const background_field = boolField(state, 1, who, "background");
     const background = background_field orelse if (base) |b| b.background else true;
     if (base == null or parameters_given or background != base.?.background) {
@@ -2816,7 +2878,9 @@ fn readTool(state: State, ns: ?*const Namespace) tools.Tool {
         .render_result = functionField(state, 1, who, "renderresult", false),
         .render_progress = render_progress,
     };
-    return .{
+    const pending = base != null or std.mem.find(u8, name, "__") != null;
+    if (pending) host.pending_tools.ensureUnusedCapacity(host.gpa, 1) catch outOfMemory(state);
+    const registered = builder.registerMutable(.{
         .name = name,
         .description = description,
         .parameters_json = parameters,
@@ -2828,12 +2892,10 @@ fn readTool(state: State, ns: ?*const Namespace) tools.Tool {
             null,
         .annotations = annotations,
         .concurrent = if (base) |b| b.concurrent else false,
-        .visibility = visibility,
+        .visibility = visibility orelse if (base) |b| b.visibility else .both,
         .background = background,
-        .namespace_description = if (ns) |group|
-            group.description
-        else if (inherited) |b| b.namespace_description else null,
-        .collapse = if (ns) |group| group.collapse else if (inherited) |b| b.collapse else false,
+        .namespace_description = if (inherited) |b| b.namespace_description else null,
+        .collapse = if (inherited) |b| b.collapse else false,
         .icon = icon,
         .ctx = kept,
         .execute = runTool,
@@ -2844,7 +2906,17 @@ fn readTool(state: State, ns: ?*const Namespace) tools.Tool {
             showProgress
         else
             null,
-    };
+    }) catch outOfMemory(state);
+    if (pending) {
+        host.pending_tools.appendAssumeCapacity(.{
+            .registered = registered,
+            .base = base,
+            .inherit_name = local == null,
+            .explicit_icon = icon_kind != c.LUA_TNIL,
+            .explicit_visibility = visibility != null,
+        });
+    }
+    return 0;
 }
 
 const ToolRun = struct {
@@ -11439,54 +11511,32 @@ test "tool namespace registers members and delegates through ctx.tools" {
     try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
-        \\jig.tool.namespace {
-        \\  name = "documents", description = "Project files", visibility = "lua", icon = "book",
-        \\  tools = {
-        \\    { name = "search", execute = function() return "found" end },
-        \\    { name = "list", visibility = "both", icon = "search", execute = function(ctx)
-        \\        local _, err, text = ctx.tools.documents.search.execute({})
-        \\        assert(not err, err)
-        \\        return text
-        \\    end },
-        \\    { name = "plain", icon = false, execute = function() return "" end },
-        \\  },
-        \\}
-        \\jig.tool.namespace {
-        \\  name = "work", collapse = true, icon = "folder",
-        \\  tools = { { name = "find-all", extends = "documents.search" } },
-        \\}
-        \\jig.tool.namespace {
-        \\  name = "empty_icon", icon = "",
-        \\  tools = {
-        \\    { name = "inherited", extends = "documents.search" },
-        \\    { name = "bare", execute = function() return "" end },
-        \\  },
-        \\}
+        \\jig.tool { name = "documents.search", execute = function() return "found" end }
+        \\jig.tool { name = "documents.list", visibility = "both", icon = "search", execute = function(ctx)
+        \\  local _, err, text = ctx.tools.documents.search.execute({})
+        \\  assert(not err, err)
+        \\  return text
+        \\end }
+        \\jig.tool { name = "documents.plain", icon = false, execute = function() return "" end }
+        \\jig.tool.namespaces.work = { collapse = true, icon = "folder" }
+        \\jig.tool { name = "work.find-all", extends = "documents.search" }
+        \\jig.tool.namespaces.empty_icon = { icon = "" }
+        \\jig.tool { name = "empty_icon.inherited", extends = "documents.search" }
+        \\jig.tool { name = "empty_icon.bare", execute = function() return "" end }
+        \\jig.tool.namespaces.documents = { description = "Project files", visibility = "lua", icon = "book" }
         \\assert(jig.tools.work["find-all"].name == "work.find-all")
-        \\assert(jig.tools.work["find-all"].icon == "folder")
         \\assert(jig.tools.documents.search.name == "documents.search")
-        \\assert(jig.tools.documents.search.icon == "book")
-        \\assert(jig.tools.documents.list.icon == "search")
-        \\assert(jig.tools.documents.plain.icon == nil)
-        \\assert(jig.tools.empty_icon.inherited.icon == "book")
-        \\assert(jig.tools.empty_icon.bare.icon == nil)
         \\assert(jig.tools.documents__search == nil)
-        \\assert(not pcall(jig.tool, { name = "a.b", execute = function() end }))
-        \\assert(not pcall(jig.tool, { name = "a__b", execute = function() end }))
-        \\assert(not pcall(jig.tool, { name = "documents", execute = function() end }))
-        \\assert(not pcall(jig.tool.namespace, { name = "read", tools = { { name = "a", extends = "read" } } }))
-        \\assert(not pcall(jig.tool.namespace, { name = "bad_icon", icon = 42, tools = {
-        \\  { name = "one", extends = "read" },
-        \\} }))
-        \\assert(not pcall(jig.tool.namespace, { name = "bad", tools = {
-        \\  { name = "one", extends = "read" }, { name = "one", extends = "read" },
-        \\} }))
-        \\assert(jig.tools.bad == nil)
+        \\for _, name in ipairs { "a.b.c", "a__b", "a.", ".b", "a_.b", "read.member", "documents" } do
+        \\  assert(not pcall(jig.tool, { name = name, execute = function() end }), name)
+        \\end
         \\jig.on("tool_call", function(_, call)
         \\  if call.name ~= "documents.search" and call.name ~= "documents.list" then return "wrong name" end
         \\end)
         \\jig.tool { extends = "documents.search", description = "Search" }
     );
+    _ = try t.host.finishInit(t.dir.arena(), .{});
+    try testing.expectEqual(0, t.host.notices.items.len);
     const made = t.builder.registry();
     const search = made.find("documents__search").?;
     try testing.expect(!search.collapse);
@@ -11505,18 +11555,28 @@ test "tool namespace registers members and delegates through ctx.tools" {
     try testing.expectEqualStrings("found", result.text);
 }
 
+test "namespace settings are validated at the end of init" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+    try t.loadClean(
+        \\jig.tool.namespaces.valid = { visibility = "lua" }
+        \\jig.tool { name = "valid.search", extends = "read" }
+        \\jig.tool.namespaces.bad = { icon = 42 }
+        \\jig.tool { name = "bad.search", extends = "read" }
+    );
+    _ = try t.host.finishInit(t.dir.arena(), .{});
+    try testing.expect(std.mem.find(u8, t.lastNotice(), "icon") != null);
+    try testing.expectEqual(tools.Visibility.lua, t.builder.registry().find("valid__search").?.visibility);
+}
+
 test "ctx.tools hides namespaces without usable tools while keeping extends and replacement access" {
     var t: TestHost = undefined;
     try t.init(testing.io, .{});
     defer t.deinit();
     try t.loadClean(
-        \\jig.tool.namespace {
-        \\  name = "documents",
-        \\  tools = {
-        \\    { name = "search", execute = function() return "base" end },
-        \\    { name = "list", execute = function() return "listed" end },
-        \\  },
-        \\}
+        \\jig.tool { name = "documents.search", execute = function() return "base" end }
+        \\jig.tool { name = "documents.list", execute = function() return "listed" end }
         \\jig.tool {
         \\  name = "probe",
         \\  execute = function(ctx)
@@ -12018,8 +12078,7 @@ test "custom events run namespaced handlers in order, isolate errors, yield, and
         \\}
     );
 
-    // Registration freezes for custom events too.
-    t.host.freezeRegistration();
+    try t.host.freezeRegistration();
     try t.host.vm.run(
         \\assert(not pcall(jig.on, "demo.late", function() end))
     , "=test");
@@ -14187,7 +14246,7 @@ test "the type definitions have an entry for every function of jig" {
         try testing.expect(std.mem.find(u8, types, "\njig.paths = ") != null);
         try testing.expect(std.mem.find(u8, types, "\njig.platform = ") != null);
         try testing.expect(std.mem.find(u8, types, "\n---@field actions? ") != null);
-        try testing.expect(std.mem.find(u8, types, "\nfunction jig.tool.namespace(") != null);
+        try testing.expect(std.mem.find(u8, types, "\njig.tool.namespaces = ") != null);
         try testing.expect(std.mem.find(u8, types, "\njig.tools = ") != null);
         inline for (comptime @typeInfo(Host.Settings).@"struct".field_names) |name| {
             try testing.expect(std.mem.find(u8, types, "\njig." ++ name ++ " = ") != null);

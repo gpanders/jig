@@ -35,35 +35,37 @@ jig.tool {
 
 ## Register a tool namespace
 
-Use `jig.tool.namespace` to register related tools together. Use a local name for each tool.
+Use `namespace.name` to register a tool in a namespace. Set shared defaults in `jig.tool.namespaces` only if you need them.
 
 ```lua
-jig.tool.namespace {
-  name = "documents",
+jig.tool {
+  name = "documents.guide",
+  execute = function(ctx)
+    return ctx.tools.read.execute { path = "README.md" }
+  end,
+}
+
+jig.tool.namespaces.documents = {
   description = "Read the project's guide and change log.",
   visibility = "lua",
-  tools = {
-    {
-      name = "guide",
-      execute = function(ctx)
-        return ctx.tools.read.execute { path = "README.md" }
-      end,
-    },
-    {
-      name = "changes",
-      execute = function(ctx)
-        return ctx.tools.read.execute { path = "CHANGELOG.md" }
-      end,
-    },
-  },
+  icon = "book",
+}
+
+jig.tool {
+  name = "documents.changes",
+  execute = function(ctx)
+    return ctx.tools.read.execute { path = "CHANGELOG.md" }
+  end,
 }
 ```
+
+Jig validates and applies namespace settings at the end of initialization. You can set them before or after registering the tools. If you use `extends`, register the base tool first.
 
 A model script calls `jig.tools.documents.guide {}`. An extension calls `ctx.tools.documents.guide.execute {}` or reads the definition from `jig.tools.documents.guide`. Use brackets for names such as `jig.tools.documents["release-notes"]`.
 
 Use the dotted string `"documents.guide"` in `extends`, agent tool lists, catalog queries and hooks. For example, set `event.tools["documents.guide"] = nil` in a `turn_start` hook to remove the tool for one turn.
 
-Register each namespace once. Its name cannot match a standalone tool. Member names must be unique within the group. Reserve dots and double underscores for Jig. A namespace name cannot end in an underscore. A member can override the namespace's `visibility` and `icon` (or pass `icon = false` to clear it). Jig includes up to 4 KiB of the shared `description` once in the system prompt.
+A namespace cannot share a name with a standalone tool or end in an underscore. Use one dot between the namespace and the local name. Neither part can contain `__`. A member can override the namespace's `visibility` and `icon` (or pass `icon = false` to clear it). Jig includes up to 4 KiB of the shared `description` once in the system prompt.
 
 By default, the `lua` tool lists signatures for all tools callable from scripts. Set `collapse = true` on a namespace to list only its name and tool count. Scripts can still inspect each signature with `jig.catalog.describe("documents.guide")`.
 

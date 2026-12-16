@@ -37,7 +37,7 @@ Steps make background work survive a restart (section 7). A job in the middle of
 
 A tool can be available to the model directly, through Lua, or both. An extension can also hide a tool until discovery. The `lua` tool lists the signatures available to scripts, including tools with Lua-only visibility.
 
-Group related tools with `jig.tool.namespace`. A script calls `jig.tools.documents.search(args)`. An extension calls `ctx.tools.documents.search.execute(args)`.
+Register related tools with dotted names such as `documents.search`. Set optional shared defaults in `jig.tool.namespaces.documents`. A script calls `jig.tools.documents.search(args)`. An extension calls `ctx.tools.documents.search.execute(args)`.
 
 For a large namespace, set `collapse = true` to show only its name and tool count. Scripts can look up individual signatures with `jig.catalog.describe("documents.search")`. MCP servers use this compact form by default.
 

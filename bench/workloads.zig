@@ -438,7 +438,7 @@ fn turnStartBench(h: *Harness, count: usize, script: []const u8) !Result {
     defer host.destroy();
 
     if (script.len > 0) try host.loadSource(script, "bench.lua");
-    host.freezeRegistration();
+    try host.freezeRegistration();
 
     var big_schema: std.ArrayList(u8) = .empty;
     try big_schema.appendSlice(arena, "{\"type\":\"object\",\"properties\":{");

@@ -163,7 +163,7 @@ jig = {}
 
 ---@class jig.Tool
 ---@field extends? string Existing registered tool to extend. Omitted fields inherit from that tool (including `name`, `description`, `icon`, `prompt`, `parameters`, `result`, `read_only`, `visibility`, `background`, `execute`, `rendercall`, `renderresult`, and `renderprogress`). `continue` is inherited only when `execute` is.
----@field name? string Tool name. Required unless `extends` is set (defaults to the extended tool's name). Reusing an existing name replaces that tool.
+---@field name? string Standalone name or `namespace.name`. Required unless `extends` is set (defaults to the extended tool's name). Reusing an existing name replaces that tool.
 ---@field description? string Tool description sent to the model.
 ---@field icon? string|false Opaque UI icon name for calls of this tool. Pass `false` to clear an inherited icon.
 ---@field prompt? string[]|fun(ctx: jig.PromptContext): string[]? Markdown guideline lines added as bullets to the system prompt while registered, or a function that builds them from the tools offered on each turn.
@@ -179,20 +179,18 @@ jig = {}
 ---@field renderprogress? fun(ctx: jig.RenderContext, info: { summary: string, progress: string }): jig.Segment? Formats live progress for a running call. Receives `{ summary, progress }` and returns a one-line segment or `nil` for default UI rendering. Inherited when `extends` is set and `renderprogress` is omitted.
 
 ---@class jig.ToolNamespace
----@field name string Namespace name.
 ---@field description? string Shared instructions for the model.
 ---@field visibility? jig.ToolVisibility Default visibility for members.
 ---@field collapse? boolean Summarize this namespace in the Lua tool description. Defaults to false.
 ---@field icon? string Default opaque UI icon name for members.
----@field tools jig.Tool[] Each member requires a local name.
 
 ---@class jig.ToolRegistration
 ---@overload fun(tool: jig.Tool)
 jig.tool = {}
 
----Register a group of tools during init.
----@param namespace jig.ToolNamespace
-function jig.tool.namespace(namespace) end
+---Optional defaults by namespace. Jig applies them at the end of initialization.
+---@type table<string, jig.ToolNamespace>
+jig.tool.namespaces = {}
 
 ---System prompt section: a string, or a table with array lines and named
 ---subsections. Top-level sections render as `<section>` tags and nested

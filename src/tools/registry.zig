@@ -876,11 +876,17 @@ pub const Registry = struct {
         /// Registers a tool. Replacing an existing name chains the prior tool
         /// via `previous`.
         pub fn register(self: *Builder, tool: Tool) Allocator.Error!void {
+            _ = try self.registerMutable(tool);
+        }
+
+        /// Returns the registered tool for configuration before the registry is used.
+        pub fn registerMutable(self: *Builder, tool: Tool) Allocator.Error!*Tool {
             const kept = try self.arena.create(Tool);
             kept.* = tool;
             const slot = try self.tools.getOrPut(self.arena, kept.name);
             kept.previous = if (slot.found_existing) slot.value_ptr.* else null;
             slot.value_ptr.* = kept;
+            return kept;
         }
 
         pub fn hook(self: *Builder, added: Hook) Allocator.Error!void {
