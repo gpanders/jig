@@ -13,6 +13,7 @@ const Theme = @import("theme.zig").Theme;
 const themes = @import("theme.zig");
 const tui_icons = @import("../icons.zig");
 const ui_spinner = @import("../spinner.zig");
+const CopyButton = @import("CopyButton.zig");
 const keycaps = @import("keycaps.zig");
 const transcripts = @import("../transcript.zig");
 const Look = @import("../options.zig").Look;
@@ -402,13 +403,14 @@ const HeaderButton = struct {
         place: Place,
         action: Action,
         col: usize,
+        button_width: u16,
     ) std.mem.Allocator.Error!vxfw.SubSurface {
         const button = try arena.create(HeaderButton);
         button.* = .{ .place = place, .action = action };
         return .{
             .origin = .{ .row = 0, .col = @intCast(col) },
             .surface = .{
-                .size = .{ .width = 1, .height = 1 },
+                .size = .{ .width = button_width, .height = 1 },
                 .widget = button.widget(),
                 .buffer = &.{},
                 .children = &.{},
@@ -442,6 +444,7 @@ const HeaderButton = struct {
                 const items = self.place.transcript.items.items;
                 if (self.place.index >= items.len or items[self.place.index] != .tool) return;
                 try copyOutput(ctx, items[self.place.index].tool);
+                self.place.transcript.markToolCopied(self.place.index);
             },
         }
         ctx.consumeAndRedraw();
@@ -1150,20 +1153,16 @@ const Header = struct {
         const copy_place: ?Place = if (tool.open and tool.shownOutput().len > 0) self.place else null;
         const copy_icon: ?tui_icons.Placement = if (copy_place == null)
             null
-        else if (self.icons) |cache|
-            try cache.resolveCols(
-                "copy",
-                1,
-                tui_icons.styleForeground(theme.decoration, self.palette),
-                self.palette,
-                ctx.cell_size,
-            )
         else
-            null;
+            try CopyButton.resolve(self.icons, theme, self.palette, ctx.cell_size, .{
+                .idle_color = tui_icons.styleForeground(theme.decoration, self.palette),
+                .feedback = tool.copied,
+            });
+        const copy_cols: u16 = if (copy_icon) |placed| placed.cols else 1;
         const copy: vaxis.Segment = if (copy_place == null)
             .{ .text = "" }
         else
-            .{ .text = if (copy_icon != null) "  " else " \u{29c9}", .style = theme.decoration };
+            .{ .text = if (copy_icon != null) "   " else " \u{29c9}", .style = theme.decoration };
         used += ctx.stringWidth(copy.text);
 
         const room = @as(usize, width) -| used -| if (summary_width > 0) summary_width + 2 else 0;
@@ -1235,8 +1234,8 @@ const Header = struct {
             }
         }
         if (copy_icon) |placed| {
-            if (copy_col > 0 and copy_col - 1 < row.buffer.len) {
-                row.buffer[copy_col - 1].image = .{
+            if (copy_col >= placed.cols and copy_col - placed.cols < row.buffer.len) {
+                row.buffer[copy_col - placed.cols].image = .{
                     .img_id = placed.id,
                     .options = .{ .size = .{ .rows = placed.rows, .cols = placed.cols } },
                 };
@@ -1253,17 +1252,17 @@ const Header = struct {
             (if (icon_col > 0 and icon_col <= width) found.place else null)
         else
             null;
-        const copy_button: ?Place = if (copy_col > 0 and copy_col <= width) copy_place else null;
+        const copy_button: ?Place = if (copy_col >= copy_cols and copy_col <= width) copy_place else null;
         const has_actions = drew_summary and self.place != null and action_hits.items.len > 0;
         if (toggle_place == null and copy_button == null and !has_actions) return row;
 
         var children: std.ArrayList(vxfw.SubSurface) = .empty;
         try children.append(arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = row });
         if (toggle_place) |place| {
-            try children.append(arena, try HeaderButton.at(arena, place, .toggle_full, icon_col - 1));
+            try children.append(arena, try HeaderButton.at(arena, place, .toggle_full, icon_col - 1, 1));
         }
         if (copy_button) |place| {
-            try children.append(arena, try HeaderButton.at(arena, place, .copy, copy_col - 1));
+            try children.append(arena, try HeaderButton.at(arena, place, .copy, copy_col - copy_cols, copy_cols));
         }
         if (has_actions) {
             const place = self.place.?;
@@ -1664,6 +1663,71 @@ test "an open call with output has a copy button that copies its output" {
     const rich = ev_ctx.cmds.items[1].copy_to_clipboard.mime.items;
     try testing.expectEqualStrings("text/html", rich[0].mime);
     try testing.expectEqualStrings("text/markdown", rich[1].mime);
+}
+
+test "tool header copy button renders at 2-column icon width and animates when supported" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var transcript: transcripts.Transcript = .init(testing.allocator);
+    defer transcript.deinit();
+    transcript.apply(.{ .tool_call = .{
+        .id = try testing.allocator.dupe(u8, "c1"),
+        .name = try testing.allocator.dupe(u8, "bash"),
+        .summary = try .init(testing.allocator, &.{.{ .text = "echo hi" }}),
+    } });
+    const tool = transcript.items.items[0].tool;
+    tool.state = .ok;
+    tool.open = true;
+    tool.expanded = try .init(testing.allocator, &.{.{ .text = "hi\n" }});
+
+    var icons: tui_icons.Icons = .init(testing.allocator);
+    defer icons.deinit();
+    icons.native_animation = true;
+    const palette: ui_spinner.Palette = .{};
+    const place: Place = .{ .transcript = &transcript, .index = 0 };
+    const bounds: vxfw.DrawContext = .{
+        .arena = arena,
+        .min = .{ .width = 40, .height = 1 },
+        .max = .{ .width = 40, .height = null },
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+
+    const before = try (try widget(arena, tool, &themes.default, 0, .{
+        .place = place,
+        .icons = &icons,
+        .palette = &palette,
+    })).draw(bounds);
+    var copy_col: ?u16 = null;
+    var idle_id: ?u32 = null;
+    for (0..40) |col| {
+        const cell = cellAt(before, @intCast(col), 0) orelse continue;
+        if (cell.image) |img| {
+            copy_col = @intCast(col);
+            idle_id = img.img_id;
+        }
+    }
+    const start_col = copy_col orelse return error.TestUnexpectedResult;
+    const idle_placement = cellAt(before, start_col, 0).?.image.?;
+    try testing.expectEqual(@as(?u16, CopyButton.icon_cols), idle_placement.options.size.?.cols);
+    try testing.expect(!icons.isAnimatedImage(idle_id.?));
+
+    var ev_ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = arena, .cmds = .empty };
+    try releaseAt(arena, &ev_ctx, before, start_col + 1);
+    try testing.expectEqual(@as(usize, 1), ev_ctx.cmds.items.len);
+    try testing.expect(tool.copied.active);
+
+    const after = try (try widget(arena, tool, &themes.default, 0, .{
+        .place = place,
+        .icons = &icons,
+        .palette = &palette,
+    })).draw(bounds);
+    const anim_placement = cellAt(after, start_col, 0).?.image.?;
+    try testing.expectEqual(@as(?u16, CopyButton.icon_cols), anim_placement.options.size.?.cols);
+    try testing.expect(anim_placement.img_id != idle_id.?);
+    try testing.expect(icons.isAnimatedImage(anim_placement.img_id));
 }
 
 /// The column of `glyph` in the first row of `surface`.

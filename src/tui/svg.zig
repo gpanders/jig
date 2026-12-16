@@ -215,6 +215,143 @@ pub fn rasterizeAlphaSeriesBase64(
     return .{ .first = first, .extras = extras };
 }
 
+/// Rasterizes `from_source` (tinted `from_rgb`) and `to_source` (tinted `to_rgb`)
+/// once each and returns straight-alpha RGBA base64 frames blended according to
+/// each `{ from_alpha, to_alpha }` entry in `weights`. Returns null when either
+/// source cannot be parsed.
+pub fn rasterizeTransitionBase64(
+    gpa: Allocator,
+    from_source: []const u8,
+    from_rgb: [3]u8,
+    to_source: []const u8,
+    to_rgb: [3]u8,
+    px_w: u16,
+    px_h: u16,
+    weights: []const [2]f64,
+) Allocator.Error!?AlphaSeries {
+    std.debug.assert(weights.len >= 2);
+    const from_trimmed = std.mem.trim(u8, from_source, " \t\r\n");
+    const to_trimmed = std.mem.trim(u8, to_source, " \t\r\n");
+    if (from_trimmed.len == 0 or from_trimmed.len > max_source_bytes or
+        to_trimmed.len == 0 or to_trimmed.len > max_source_bytes or
+        px_w == 0 or px_h == 0)
+    {
+        return null;
+    }
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const from_alpha = z2d.surface.ImageSurface(z2d.pixel.Alpha8).init(
+        arena,
+        px_w,
+        px_h,
+        null,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    var from_surface: z2d.Surface = .{ .image_surface_alpha8 = from_alpha };
+    if (!try renderToSurface(arena, &from_surface, from_trimmed, px_w, px_h, false)) return null;
+
+    const to_alpha = z2d.surface.ImageSurface(z2d.pixel.Alpha8).init(
+        arena,
+        px_w,
+        px_h,
+        null,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    var to_surface: z2d.Surface = .{ .image_surface_alpha8 = to_alpha };
+    if (!try renderToSurface(arena, &to_surface, to_trimmed, px_w, px_h, false)) return null;
+
+    const rgba_len = @as(usize, px_w) * px_h * 4;
+    const rgba = try arena.alloc(u8, rgba_len);
+    const b64_len = base64.Encoder.calcSize(rgba_len);
+
+    const first = try gpa.alloc(u8, b64_len);
+    errdefer gpa.free(first);
+    blendRgbaInto(
+        rgba,
+        &from_surface.image_surface_alpha8,
+        from_rgb,
+        weights[0][0],
+        &to_surface.image_surface_alpha8,
+        to_rgb,
+        weights[0][1],
+    );
+    _ = base64.Encoder.encode(first, rgba);
+
+    const extras = try gpa.alloc([]u8, weights.len - 1);
+    var built: usize = 0;
+    errdefer {
+        for (extras[0..built]) |frame| gpa.free(frame);
+        gpa.free(extras);
+    }
+    for (weights[1..], 0..) |weight, i| {
+        const encoded = try gpa.alloc(u8, b64_len);
+        blendRgbaInto(
+            rgba,
+            &from_surface.image_surface_alpha8,
+            from_rgb,
+            weight[0],
+            &to_surface.image_surface_alpha8,
+            to_rgb,
+            weight[1],
+        );
+        _ = base64.Encoder.encode(encoded, rgba);
+        extras[i] = encoded;
+        built += 1;
+    }
+    return .{ .first = first, .extras = extras };
+}
+
+fn blendRgbaInto(
+    rgba: []u8,
+    from_surface: *const z2d.surface.ImageSurface(z2d.pixel.Alpha8),
+    from_rgb: [3]u8,
+    from_weight: f64,
+    to_surface: *const z2d.surface.ImageSurface(z2d.pixel.Alpha8),
+    to_rgb: [3]u8,
+    to_weight: f64,
+) void {
+    std.debug.assert(from_surface.width == to_surface.width);
+    std.debug.assert(from_surface.height == to_surface.height);
+    const width: usize = @intCast(from_surface.width);
+    const height: usize = @intCast(from_surface.height);
+    const from_pitch: usize = @intCast(from_surface.pitch);
+    const to_pitch: usize = @intCast(to_surface.pitch);
+    std.debug.assert(rgba.len == width * height * 4);
+
+    var dst: usize = 0;
+    for (0..height) |row| {
+        const from_row = from_surface.buf[row * from_pitch ..][0..width];
+        const to_row = to_surface.buf[row * to_pitch ..][0..width];
+        for (from_row, to_row) |fa_byte, ta_byte| {
+            const a1 = (@as(f64, @floatFromInt(fa_byte)) / 255.0) * from_weight;
+            const a2 = (@as(f64, @floatFromInt(ta_byte)) / 255.0) * to_weight;
+            const sum = a1 + a2;
+            if (sum <= 0.0) {
+                rgba[dst + 0] = 0;
+                rgba[dst + 1] = 0;
+                rgba[dst + 2] = 0;
+                rgba[dst + 3] = 0;
+            } else {
+                const out_a = std.math.clamp(a1 + a2 - a1 * a2, 0.0, 1.0);
+                inline for (0..3) |ch| {
+                    const c = (@as(f64, @floatFromInt(from_rgb[ch])) * a1 +
+                        @as(f64, @floatFromInt(to_rgb[ch])) * a2) / sum;
+                    rgba[dst + ch] = @intFromFloat(@round(std.math.clamp(c, 0.0, 255.0)));
+                }
+                rgba[dst + 3] = @intFromFloat(@round(out_a * 255.0));
+            }
+            dst += 4;
+        }
+    }
+}
+
 fn tintRgbaInto(
     rgba: []u8,
     alpha_surface: *const z2d.surface.ImageSurface(z2d.pixel.Alpha8),
@@ -1169,4 +1306,32 @@ test "rasterizeBase64 scales alpha with opacity, fill-opacity, and stroke-opacit
     const solid_peak = try maxAlpha(testing.allocator, solid_b64);
     try testing.expect(solid_peak >= 240);
     try testing.expect(dim_peak >= 40 and dim_peak <= 90);
+}
+
+test "rasterizeTransitionBase64 blends two icons across transition weights" {
+    const weights = [_][2]f64{
+        .{ 1.0, 0.0 },
+        .{ 0.5, 0.5 },
+        .{ 0.0, 1.0 },
+    };
+    const series = (try rasterizeTransitionBase64(
+        testing.allocator,
+        "M4 4H20V20H4Z",
+        .{ 0x40, 0x80, 0xc0 },
+        "M4 12L10 18L20 6",
+        .{ 0x20, 0xe0, 0x40 },
+        20,
+        20,
+        &weights,
+    )).?;
+    defer {
+        testing.allocator.free(series.first);
+        for (series.extras) |frame| testing.allocator.free(frame);
+        testing.allocator.free(series.extras);
+    }
+    try testing.expectEqual(@as(usize, 2), series.extras.len);
+    try testing.expect(!std.mem.eql(u8, series.first, series.extras[0]));
+    try testing.expect(!std.mem.eql(u8, series.extras[0], series.extras[1]));
+    try testing.expect(try decodeAndCountCoverage(testing.allocator, series.first) > 20);
+    try testing.expect(try decodeAndCountCoverage(testing.allocator, series.extras[1]) > 10);
 }

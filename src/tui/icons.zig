@@ -37,16 +37,38 @@ pub const Placement = struct {
 const Key = struct {
     name: []u8,
     rgb: [3]u8,
+    to_name: []u8 = &.{},
+    to_rgb: [3]u8 = .{ 0, 0, 0 },
     width: u16,
     height: u16,
     bleed: bool = false,
 
     fn matches(self: Key, name: []const u8, rgb: [3]u8, width: u16, height: u16, bleed: bool) bool {
-        return self.width == width and
+        return self.to_name.len == 0 and
+            self.width == width and
             self.height == height and
             self.bleed == bleed and
             std.mem.eql(u8, &self.rgb, &rgb) and
             std.mem.eql(u8, self.name, name);
+    }
+
+    fn matchesTransition(
+        self: Key,
+        from_name: []const u8,
+        from_rgb: [3]u8,
+        to_name: []const u8,
+        to_rgb: [3]u8,
+        width: u16,
+        height: u16,
+    ) bool {
+        return self.to_name.len > 0 and
+            self.width == width and
+            self.height == height and
+            !self.bleed and
+            std.mem.eql(u8, &self.rgb, &from_rgb) and
+            std.mem.eql(u8, &self.to_rgb, &to_rgb) and
+            std.mem.eql(u8, self.name, from_name) and
+            std.mem.eql(u8, self.to_name, to_name);
     }
 };
 
@@ -55,7 +77,11 @@ const Entry = struct {
     key: Key,
     rgba_b64: []u8,
     extra_frames: [][]u8 = &.{},
+    extra_gaps: []u16 = &.{},
     gap_ms: u16 = 0,
+    loops: u32 = 1,
+    replay_seq: u32 = 0,
+    replay_pending: bool = false,
     uploaded: bool = false,
 };
 
@@ -77,6 +103,7 @@ pub const Icons = struct {
     cell_size: vxfw.Size = .{},
     generation: u32 = 0,
     pending_uploads: usize = 0,
+    pending_replays: usize = 0,
 
     pub fn init(gpa: Allocator) Icons {
         return .{ .gpa = gpa };
@@ -92,18 +119,25 @@ pub const Icons = struct {
         self.* = undefined;
     }
 
+    fn freeEntry(self: *Icons, entry: Entry) void {
+        self.gpa.free(entry.key.name);
+        if (entry.key.to_name.len > 0) self.gpa.free(entry.key.to_name);
+        self.gpa.free(entry.rgba_b64);
+        for (entry.extra_frames) |frame| self.gpa.free(frame);
+        if (entry.extra_frames.len > 0) self.gpa.free(entry.extra_frames);
+        if (entry.extra_gaps.len > 0) self.gpa.free(entry.extra_gaps);
+    }
+
     fn clearEntries(self: *Icons) void {
         const dropped = self.entries.items.len;
         for (self.entries.items) |entry| {
             if (entry.uploaded) self.retired_ids.appendAssumeCapacity(entry.id);
-            self.gpa.free(entry.key.name);
-            self.gpa.free(entry.rgba_b64);
-            for (entry.extra_frames) |frame| self.gpa.free(frame);
-            if (entry.extra_frames.len > 0) self.gpa.free(entry.extra_frames);
+            self.freeEntry(entry);
         }
         self.entries.clearRetainingCapacity();
         self.by_id.clearRetainingCapacity();
         self.pending_uploads = 0;
+        self.pending_replays = 0;
         if (dropped > 0) self.generation +%= 1;
     }
 
@@ -125,10 +159,10 @@ pub const Icons = struct {
                 } else if (self.pending_uploads > 0) {
                     self.pending_uploads -= 1;
                 }
-                self.gpa.free(entry.key.name);
-                self.gpa.free(entry.rgba_b64);
-                for (entry.extra_frames) |frame| self.gpa.free(frame);
-                self.gpa.free(entry.extra_frames);
+                if (entry.replay_pending and self.pending_replays > 0) {
+                    self.pending_replays -= 1;
+                }
+                self.freeEntry(entry);
                 dropped += 1;
             } else {
                 self.entries.items[keep] = entry;
@@ -216,8 +250,12 @@ pub const Icons = struct {
     /// Marks every cached icon as absent from the terminal so the next frame
     /// re-transmits visible icons.
     pub fn markMissing(self: *Icons) void {
-        for (self.entries.items) |*entry| entry.uploaded = false;
+        for (self.entries.items) |*entry| {
+            entry.uploaded = false;
+            entry.replay_pending = false;
+        }
         self.pending_uploads = self.entries.items.len;
+        self.pending_replays = 0;
     }
 
     /// Returns a cached or freshly rasterized icon placement sized to
@@ -485,6 +523,105 @@ pub const Icons = struct {
         return .{ .id = id, .cols = 1, .rows = rows };
     }
 
+    const transition_weights = [_][2]f64{
+        .{ 1.0, 0.0 },
+        .{ 0.6, 0.4 },
+        .{ 0.2, 0.8 },
+        .{ 0.0, 1.0 },
+        .{ 0.3, 0.7 },
+        .{ 0.7, 0.3 },
+        .{ 1.0, 0.0 },
+    };
+
+    const transition_gaps = [_]u16{ 1, 40, 40, 1200, 50, 50, 40 };
+
+    /// Resolves a 2-column native Kitty one-shot transition that crossfades from
+    /// `from_name` (`from_color`) to `to_name` (`to_color`), holds, and fades
+    /// back to `from_name`. Passing a new `trigger_seq` replays the cached
+    /// animation from frame 1 without re-uploading frames. Returns null when
+    /// icons or native animations are disabled, or when either source is missing.
+    pub fn resolveTransition(
+        self: *Icons,
+        from_name: []const u8,
+        to_name: []const u8,
+        from_color: vaxis.Color,
+        to_color: vaxis.Color,
+        palette: *const ui_spinner.Palette,
+        cell_size: vxfw.Size,
+        trigger_seq: u32,
+    ) Allocator.Error!?Placement {
+        if (!self.enabled or !self.native_animation) return null;
+        const from_src = self.sourceFor(from_name) orelse return null;
+        const to_src = self.sourceFor(to_name) orelse return null;
+        const cell = effectiveCell(cell_size);
+        if (self.entries.items.len > 0 and
+            (self.cell_size.width != cell.width or self.cell_size.height != cell.height))
+        {
+            self.clearEntries();
+        }
+        self.cell_size = cell;
+        const px_w = @min(cell.width *| icon_cols, max_canvas_px);
+        const px_h = @min(cell.height, max_canvas_px);
+        const from_rgb = colorToRgb(from_color, palette);
+        const to_rgb = colorToRgb(to_color, palette);
+        for (self.entries.items) |*entry| {
+            if (entry.key.matchesTransition(from_name, from_rgb, to_name, to_rgb, px_w, px_h)) {
+                if (trigger_seq != 0 and entry.replay_seq != trigger_seq) {
+                    entry.replay_seq = trigger_seq;
+                    if (entry.uploaded and !entry.replay_pending) {
+                        entry.replay_pending = true;
+                        self.pending_replays += 1;
+                    }
+                }
+                return .{ .id = entry.id, .cols = icon_cols, .rows = 1 };
+            }
+        }
+        if (self.entries.items.len >= max_entries) {
+            self.clearEntries();
+        }
+        const series = (try svg.rasterizeTransitionBase64(
+            self.gpa,
+            from_src,
+            from_rgb,
+            to_src,
+            to_rgb,
+            px_w,
+            px_h,
+            &transition_weights,
+        )) orelse return null;
+        errdefer {
+            self.gpa.free(series.first);
+            for (series.extras) |frame| self.gpa.free(frame);
+            self.gpa.free(series.extras);
+        }
+        const from_copy = try self.gpa.dupe(u8, from_name);
+        errdefer self.gpa.free(from_copy);
+        const to_copy = try self.gpa.dupe(u8, to_name);
+        errdefer self.gpa.free(to_copy);
+        const gaps_copy = try self.gpa.dupe(u16, transition_gaps[1..]);
+        errdefer self.gpa.free(gaps_copy);
+        const id = self.ids.next();
+        try self.appendEntry(.{
+            .id = id,
+            .key = .{
+                .name = from_copy,
+                .rgb = from_rgb,
+                .to_name = to_copy,
+                .to_rgb = to_rgb,
+                .width = px_w,
+                .height = px_h,
+                .bleed = false,
+            },
+            .rgba_b64 = series.first,
+            .extra_frames = series.extras,
+            .extra_gaps = gaps_copy,
+            .gap_ms = transition_gaps[0],
+            .loops = 2,
+            .replay_seq = trigger_seq,
+        });
+        return .{ .id = id, .cols = icon_cols, .rows = 1 };
+    }
+
     /// Transmits any cached icons placed in `cells` that the terminal lacks,
     /// and deletes previously uploaded icons evicted since the last frame.
     pub fn send(
@@ -493,46 +630,58 @@ pub const Icons = struct {
         writer: *std.Io.Writer,
         cells: []const vaxis.Cell,
     ) (Allocator.Error || std.Io.Writer.Error)!void {
-        if (self.retired_ids.items.len == 0 and self.pending_uploads == 0) return;
+        if (self.retired_ids.items.len == 0 and self.pending_uploads == 0 and self.pending_replays == 0) return;
         if (self.retired_ids.items.len > 0) {
             for (self.retired_ids.items) |id| {
                 try images.freeImage(vx, writer, id);
             }
             self.retired_ids.clearRetainingCapacity();
         }
-        if (self.pending_uploads == 0) return;
+        if (self.pending_uploads == 0 and self.pending_replays == 0) return;
         for (cells) |cell| {
             const placement = cell.image orelse continue;
             const index = self.by_id.get(placement.img_id) orelse continue;
             const entry = &self.entries.items[index];
-            if (entry.uploaded) continue;
-            try images.transmitRgba(
-                vx,
-                self.gpa,
-                writer,
-                entry.id,
-                entry.key.width,
-                entry.key.height,
-                entry.rgba_b64,
-            );
-            if (entry.extra_frames.len > 0) {
-                for (entry.extra_frames) |frame_b64| {
-                    try images.transmitFrame(
-                        vx,
-                        self.gpa,
-                        writer,
-                        entry.id,
-                        entry.key.width,
-                        entry.key.height,
-                        frame_b64,
-                        entry.gap_ms,
-                    );
+            if (!entry.uploaded) {
+                try images.transmitRgba(
+                    vx,
+                    self.gpa,
+                    writer,
+                    entry.id,
+                    entry.key.width,
+                    entry.key.height,
+                    entry.rgba_b64,
+                );
+                if (entry.extra_frames.len > 0) {
+                    for (entry.extra_frames, 0..) |frame_b64, i| {
+                        const frame_gap = if (i < entry.extra_gaps.len) entry.extra_gaps[i] else entry.gap_ms;
+                        try images.transmitFrame(
+                            vx,
+                            self.gpa,
+                            writer,
+                            entry.id,
+                            entry.key.width,
+                            entry.key.height,
+                            frame_b64,
+                            frame_gap,
+                        );
+                    }
+                    try images.animate(vx, writer, entry.id, entry.gap_ms, entry.loops, false);
                 }
-                try images.animateLoop(vx, writer, entry.id, entry.gap_ms);
+                entry.uploaded = true;
+                self.pending_uploads -= 1;
+                if (entry.replay_pending) {
+                    entry.replay_pending = false;
+                    self.pending_replays -= 1;
+                }
+            } else if (entry.replay_pending) {
+                if (entry.extra_frames.len > 0) {
+                    try images.animate(vx, writer, entry.id, entry.gap_ms, entry.loops, true);
+                }
+                entry.replay_pending = false;
+                self.pending_replays -= 1;
             }
-            entry.uploaded = true;
-            self.pending_uploads -= 1;
-            if (self.pending_uploads == 0) break;
+            if (self.pending_uploads == 0 and self.pending_replays == 0) break;
         }
     }
 };
@@ -1473,4 +1622,47 @@ test "retireAnimated removes only native animated entries and schedules their de
     const want_free = try testing.allocator.print("\x1b_Ga=d,d=I,i={d},q=2\x1b\\", .{pulse_icon.id});
     defer testing.allocator.free(want_free);
     try testing.expectEqualStrings(want_free, out.written());
+}
+
+test "resolveTransition uploads a one-shot variable-gap animation and replays on new trigger" {
+    var cache: Icons = .init(testing.allocator);
+    defer cache.deinit();
+    const palette: ui_spinner.Palette = .{};
+    const cell: vxfw.Size = .{ .width = 10, .height = 20 };
+    const idle_color: vaxis.Color = .{ .rgb = .{ 0x80, 0x90, 0xa0 } };
+    const check_color: vaxis.Color = .{ .rgb = .{ 0x40, 0xd0, 0x70 } };
+
+    try testing.expectEqual(
+        @as(?Placement, null),
+        try cache.resolveTransition("copy", "check", idle_color, check_color, &palette, cell, 1),
+    );
+
+    cache.native_animation = true;
+    const first = (try cache.resolveTransition("copy", "check", idle_color, check_color, &palette, cell, 1)).?;
+    try testing.expectEqual(icon_cols, first.cols);
+    try testing.expectEqual(@as(u16, 1), first.rows);
+    try testing.expect(cache.isAnimatedImage(first.id));
+
+    const cells = [_]vaxis.Cell{.{
+        .image = .{ .img_id = first.id, .options = .{ .size = .{ .rows = 1, .cols = icon_cols } } },
+    }};
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try cache.send(null, &out.writer, &cells);
+    try testing.expect(std.mem.find(u8, out.written(), "a=f,") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "z=1200") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "s=3,v=2") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "c=1") == null);
+
+    out.clearRetainingCapacity();
+    const same = (try cache.resolveTransition("copy", "check", idle_color, check_color, &palette, cell, 1)).?;
+    try testing.expectEqual(first.id, same.id);
+    try cache.send(null, &out.writer, &cells);
+    try testing.expectEqualStrings("", out.written());
+
+    const replay = (try cache.resolveTransition("copy", "check", idle_color, check_color, &palette, cell, 2)).?;
+    try testing.expectEqual(first.id, replay.id);
+    try cache.send(null, &out.writer, &cells);
+    try testing.expect(std.mem.find(u8, out.written(), "a=f,") == null);
+    try testing.expect(std.mem.find(u8, out.written(), "s=3,v=2,c=1") != null);
 }

@@ -248,12 +248,21 @@ pub fn transmitFrame(
     try cmd.writeChunked(writer, rgba_b64);
 }
 
-/// Starts infinite animation playback on image `id` and sets frame 1's gap to
-/// `gap_ms` (`a=a,s=3,v=1`).
-pub fn animateLoop(vx: ?*vaxis.Vaxis, writer: *std.Io.Writer, id: u32, gap_ms: u16) std.Io.Writer.Error!void {
+/// Starts animation playback on image `id`, setting frame 1's gap to `gap_ms`.
+/// `loops` follows Kitty's `v` key (1 loops forever; 2 plays once). When
+/// `restart` is true, resets the active frame to frame 1 (`c=1`).
+pub fn animate(
+    vx: ?*vaxis.Vaxis,
+    writer: *std.Io.Writer,
+    id: u32,
+    gap_ms: u16,
+    loops: u32,
+    restart: bool,
+) std.Io.Writer.Error!void {
     const anim: kitty.Animation = .{
         .state = .loop,
-        .loops = 1,
+        .loops = loops,
+        .current_frame = if (restart) 1 else null,
         .frame = 1,
         .gap = @intCast(@max(gap_ms, 1)),
     };
@@ -270,6 +279,12 @@ pub fn animateLoop(vx: ?*vaxis.Vaxis, writer: *std.Io.Writer, id: u32, gap_ms: u
         .quiet = .all,
     };
     try cmd.write(writer, null);
+}
+
+/// Starts infinite animation playback on image `id` and sets frame 1's gap to
+/// `gap_ms` (`a=a,s=3,v=1`).
+pub fn animateLoop(vx: ?*vaxis.Vaxis, writer: *std.Io.Writer, id: u32, gap_ms: u16) std.Io.Writer.Error!void {
+    return animate(vx, writer, id, gap_ms, 1, false);
 }
 
 /// Which images of one store the terminal holds, bounded by an uncompressed
@@ -563,6 +578,12 @@ test "transmitFrame and animateLoop emit kitty animation commands" {
     try testing.expect(std.mem.find(u8, out.written(), "z=83") != null);
     try testing.expect(std.mem.find(u8, out.written(), "a=a,") != null);
     try testing.expect(std.mem.find(u8, out.written(), "s=3,v=1") != null);
+
+    out.clearRetainingCapacity();
+    try animate(null, &out.writer, 0x0100_0101, 40, 2, true);
+    try testing.expect(std.mem.find(u8, out.written(), "s=3,v=2") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "c=1") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "z=40") != null);
 }
 
 test "uploads evicts oldest off-screen images before transmitting new ones within its byte budget" {

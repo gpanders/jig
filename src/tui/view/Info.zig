@@ -10,6 +10,7 @@ const Allocator = std.mem.Allocator;
 const themes = @import("theme.zig");
 const Theme = themes.Theme;
 const view_text = @import("text.zig");
+const CopyButton = @import("CopyButton.zig");
 const ui_icons = @import("../icons.zig");
 const ui_spinner = @import("../spinner.zig");
 
@@ -31,6 +32,8 @@ bounds: ?Rect = null,
 /// The copy buttons on the screen after the last draw.
 buttons: std.ArrayList(Button) = .empty,
 hovered_field: ?u32 = null,
+copied_field: ?u32 = null,
+copied: CopyButton.Feedback = .{},
 
 pub const Field = struct {
     label: []const u8,
@@ -131,6 +134,8 @@ pub fn close(self: *Info) void {
     self.bounds = null;
     self.buttons.clearRetainingCapacity();
     self.hovered_field = null;
+    self.copied_field = null;
+    _ = self.copied.clear();
 }
 
 pub fn isOpen(self: *const Info) bool {
@@ -158,9 +163,11 @@ pub fn setHover(self: *Info, row: u16, col: u16) struct { hovered: bool, changed
 }
 
 /// The result of a left click at screen cell `(row, col)`.
-pub fn click(self: *const Info, row: u16, col: u16) Click {
+pub fn click(self: *Info, row: u16, col: u16) Click {
     for (self.buttons.items) |item| {
         if (item.rect.contains(row, col)) {
+            self.copied_field = item.field;
+            self.copied.trigger();
             // lint-ignore: J011 -- buttons are only appended for fields with non-null copy
             return .{ .copy = self.fields[item.field].copy.? };
         }
@@ -287,20 +294,16 @@ fn drawCopyButton(
     button_width: u16,
 ) Allocator.Error!vxfw.Surface {
     const is_hovered = self.hovered_field == field_idx;
-    if (icons) |cache| {
-        const color = if (is_hovered)
-            theme.strong.fg
-        else
-            theme.role(.accent).fg;
-        if (try cache.resolve("copy", color, palette, ctx.cell_size)) |placement| {
-            return ui_icons.iconSurface(ctx.arena, owner, placement, .{});
-        }
-    }
-    const style = if (is_hovered)
-        theme.strong
-    else
-        theme.role(.accent);
-    return line(ctx, &.{.{ .text = button, .style = style }}, button_width);
+    const feedback: CopyButton.Feedback = if (self.copied_field == field_idx) self.copied else .{};
+    return CopyButton.draw(ctx, owner, theme, palette, icons, .{
+        .idle_color = theme.role(.accent).fg,
+        .hover_color = theme.strong.fg,
+        .hovered = is_hovered,
+        .feedback = feedback,
+        .fallback_text = button,
+        .fallback_style = if (is_hovered) theme.strong else theme.role(.accent),
+        .fallback_width = button_width,
+    });
 }
 
 fn drawTables(
@@ -635,6 +638,12 @@ test "copy buttons render vector icons with a hover state when icons are enabled
     const clicked = info.click(hit.row, hit.col);
     try testing.expectEqualStrings("s1", clicked.copy.value);
     _ = info.setHover(0, 0);
-    const reverted_sub = (try info.draw(ctx, owner, &themes.default, &palette, &icons, size)).?;
-    try testing.expectEqual(idle_id, placedImageId(reverted_sub.surface).?);
+    const static_after = (try info.draw(ctx, owner, &themes.default, &palette, &icons, size)).?;
+    try testing.expectEqual(idle_id, placedImageId(static_after.surface).?);
+
+    icons.native_animation = true;
+    const anim_sub = (try info.draw(ctx, owner, &themes.default, &palette, &icons, size)).?;
+    const anim_id = placedImageId(anim_sub.surface).?;
+    try testing.expect(anim_id != idle_id and anim_id != hover_id);
+    try testing.expect(icons.isAnimatedImage(anim_id));
 }

@@ -7,6 +7,7 @@ const protocol = @import("../protocol/protocol.zig");
 const ui_content = @import("../protocol/content.zig");
 const syntax = @import("text/syntax.zig");
 const body_view = @import("view/body.zig");
+const CopyButton = @import("view/CopyButton.zig");
 const images = @import("images.zig");
 
 pub const State = enum { running, ok, failed };
@@ -69,6 +70,8 @@ pub const ToolResult = struct {
     markdown: bool = false,
     /// Counts the changes of `output` and of the highlighting.
     revision: u32 = 0,
+    /// Active copy button confirmation animation state.
+    copied: CopyButton.Feedback = .{},
     /// Bodies of the call and its result waiting to be rendered (and highlighted)
     /// when the call first shows open.
     call_source: ui_content.Body = &.{},
@@ -1230,6 +1233,23 @@ pub const Transcript = struct {
             },
             else => return false,
         }
+    }
+
+    /// Marks the tool call at `index` as the most recently copied call, clearing
+    /// any previously copied call so only the newly clicked button animates.
+    pub fn markToolCopied(self: *Transcript, index: usize) void {
+        if (index >= self.items.items.len or self.items.items[index] != .tool) return;
+        const target = self.items.items[index].tool;
+        for (self.items.items, 0..) |item, i| {
+            if (item != .tool or item.tool == target) continue;
+            if (item.tool.copied.clear()) {
+                item.tool.revision +%= 1;
+                self.markChanged(i);
+            }
+        }
+        target.copied.trigger();
+        target.revision +%= 1;
+        self.markChanged(index);
     }
 
     fn appendToolOutput(self: *Transcript, tool: *ToolResult, text: []const u8) void {
