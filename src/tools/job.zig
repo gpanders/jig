@@ -8,6 +8,7 @@ const content = @import("../protocol/content.zig");
 const protocol = @import("../protocol/protocol.zig");
 const sandbox = @import("../sandbox/sandbox.zig");
 const Latch = @import("../base/Latch.zig");
+const Locked = @import("../base/Locked.zig").Locked;
 const owned = @import("../base/owned.zig");
 const schema = @import("schema.zig");
 const tools = @import("tools.zig");
@@ -327,7 +328,7 @@ pub const Jobs = struct {
     gpa: Allocator,
     io: Io,
     /// Held briefly by job tasks and by callers that read or manage them.
-    mutex: Io.Mutex = .init,
+    mutex: Locked(void) = .init({}),
     /// Insertion-ordered map from job id to job, so the oldest ended entry for
     /// an agent is its first ended match.
     entries: std.array_hash_map.Auto(u32, *Job) = .empty,
@@ -343,7 +344,6 @@ pub const Jobs = struct {
     restart_yield: Latch = .{},
     /// Set while a non-forced restart waits for jobs to reach safe wait points.
     watch_safe_wait: std.atomic.Value(bool) = .init(false),
-    sending_done: Io.Condition = .init,
 
     /// Callbacks invoked on job lifecycle events. Callbacks must copy any
     /// retained data and never block on `Jobs`.
@@ -473,8 +473,8 @@ pub const Jobs = struct {
         /// restart still resumes it from the state of its last step.
         pub fn endSteps(self: Handle) void {
             const jobs = self.job.jobs;
-            jobs.mutex.lockUncancelable(jobs.io);
-            defer jobs.mutex.unlock(jobs.io);
+            const guard = jobs.mutex.lock(jobs.io);
+            defer guard.unlock(jobs.io);
             self.job.steps_ended = true;
         }
 
@@ -486,10 +486,13 @@ pub const Jobs = struct {
             if (state.len > tools.max_continue_state_bytes) return error.StateTooLarge;
             const jobs = self.job.jobs;
             const copy = try jobs.gpa.dupe(u8, state);
-            jobs.mutex.lockUncancelable(jobs.io);
-            const old = self.job.next_state;
-            self.job.next_state = copy;
-            jobs.mutex.unlock(jobs.io);
+            const old = blk: {
+                const guard = jobs.mutex.lock(jobs.io);
+                defer guard.unlock(jobs.io);
+                const prev = self.job.next_state;
+                self.job.next_state = copy;
+                break :blk prev;
+            };
             if (old.len > 0) jobs.gpa.free(old);
         }
 
@@ -518,8 +521,8 @@ pub const Jobs = struct {
             const owned_label = if (next.label) |label| try jobs.gpa.dupe(u8, label) else null;
             errdefer if (owned_label) |label| jobs.gpa.free(label);
 
-            jobs.mutex.lockUncancelable(jobs.io);
-            defer jobs.mutex.unlock(jobs.io);
+            const guard = jobs.mutex.lock(jobs.io);
+            defer guard.unlock(jobs.io);
             std.debug.assert(job.handoff == null);
             job.handoff = next;
             job.handoff_label = owned_label;
@@ -626,15 +629,15 @@ pub const Jobs = struct {
 
     /// Sets the maximum number of concurrently running jobs (null for unlimited).
     pub fn setMaxRunning(self: *Jobs, limit: ?u32) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        const guard = self.mutex.lock(self.io);
+        defer guard.unlock(self.io);
         self.max_running = limit;
     }
 
     /// Returns whether another running job fits under `max_running`.
     pub fn hasCapacity(self: *Jobs) bool {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        const guard = self.mutex.lock(self.io);
+        defer guard.unlock(self.io);
         const limit = self.max_running orelse return true;
         return self.runningCountLocked() < limit;
     }
@@ -652,8 +655,8 @@ pub const Jobs = struct {
     pub fn shutdown(self: *Jobs) void {
         while (true) {
             const job = next: {
-                self.mutex.lockUncancelable(self.io);
-                defer self.mutex.unlock(self.io);
+                const guard = self.mutex.lock(self.io);
+                defer guard.unlock(self.io);
                 if (self.entries.count() == 0) break :next null;
                 const entry = self.entries.pop().?;
                 stopLocked(self.io, entry.value);
@@ -712,8 +715,8 @@ pub const Jobs = struct {
     /// step, or whose last continue step returned before their end reached
     /// the agent.
     pub fn continuing(self: *Jobs, arena: Allocator, agent_id: []const u8) Allocator.Error![]const Continuing {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        const guard = self.mutex.lock(self.io);
+        defer guard.unlock(self.io);
         var out: std.ArrayList(Continuing) = .empty;
         for (self.entries.values()) |job| {
             if (job.status != null and !job.notifying) continue;
@@ -735,8 +738,8 @@ pub const Jobs = struct {
     /// `resumeCall` keeps it.
     pub fn reserveId(self: *Jobs, id: u32) void {
         if (id == 0 or id == std.math.maxInt(u32)) return;
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        const guard = self.mutex.lock(self.io);
+        defer guard.unlock(self.io);
         self.next_id = @max(self.next_id, id +| 1);
     }
 
@@ -902,10 +905,11 @@ pub const Jobs = struct {
         if (!self.hasCapacity()) return error.TooManyJobs;
         state.pauseForeground();
         errdefer state.resumeForeground();
-        state.mutex.lockUncancelable(self.io);
-        const seen_copy = try self.gpa.dupe(u8, state.seen.items);
-        const total = state.total;
-        state.mutex.unlock(self.io);
+        const seen_copy, const total = blk: {
+            const guard = state.state.lock(self.io);
+            defer guard.unlock(self.io);
+            break :blk .{ try self.gpa.dupe(u8, guard.value.seen.items), guard.value.total };
+        };
         defer self.gpa.free(seen_copy);
 
         const id = try self.startTask(ctx.env.metadata.agent_id orelse "", .{
@@ -1006,8 +1010,8 @@ pub const Jobs = struct {
     /// notify of the start. Leaves `job.ready` unset so `startTask` notifies
     /// observers before the worker task can emit output or finish.
     fn reserveSlot(self: *Jobs, job: *Job) Error!?Ended {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        const guard = self.mutex.lock(self.io);
+        defer guard.unlock(self.io);
         if (self.max_running) |limit| {
             if (self.runningCountLocked() >= limit) return error.TooManyJobs;
         }
@@ -1051,8 +1055,8 @@ pub const Jobs = struct {
         while (true) {
             var listener: ?Ended = null;
             const victim = removed: {
-                self.mutex.lockUncancelable(self.io);
-                defer self.mutex.unlock(self.io);
+                const guard = self.mutex.lock(self.io);
+                defer guard.unlock(self.io);
                 const evicted = self.evictLocked(agent_id) orelse {
                     if (settle) |job| job.settled = true;
                     return;
@@ -1074,10 +1078,10 @@ pub const Jobs = struct {
     }
 
     fn finishSending(self: *Jobs) void {
-        self.mutex.lockUncancelable(self.io);
+        const guard = self.mutex.lock(self.io);
+        defer guard.unlock(self.io);
         self.sending -= 1;
-        if (self.sending == 0) self.sending_done.broadcast(self.io);
-        self.mutex.unlock(self.io);
+        if (self.sending == 0) guard.broadcast(self.io);
     }
 
     fn findFor(self: *Jobs, agent_id: []const u8, id: u32) ?*Job {
@@ -1089,16 +1093,16 @@ pub const Jobs = struct {
     /// Sets the receiver for each job that ends, or none. Returns once no
     /// report is on its way to the one before.
     pub fn listen(self: *Jobs, ended: ?Ended) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        const guard = self.mutex.lock(self.io);
+        defer guard.unlock(self.io);
         self.ended = ended;
-        while (self.sending > 0) self.sending_done.waitUncancelable(self.io, &self.mutex);
+        while (self.sending > 0) guard.waitUncancelable(self.io);
     }
 
     /// Lists all jobs started by `agent_id`, in creation order.
     pub fn list(self: *Jobs, arena: Allocator, agent_id: []const u8) Allocator.Error![]Summary {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        const guard = self.mutex.lock(self.io);
+        defer guard.unlock(self.io);
         var items: std.ArrayList(Summary) = .empty;
         for (self.entries.values()) |job| {
             if (!std.mem.eql(u8, job.agent_id, agent_id)) continue;
@@ -1109,8 +1113,8 @@ pub const Jobs = struct {
 
     /// Status summary for job `id` if it belongs to `agent_id`.
     pub fn statusOf(self: *Jobs, arena: Allocator, agent_id: []const u8, id: u32) Allocator.Error!?Summary {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        const guard = self.mutex.lock(self.io);
+        defer guard.unlock(self.io);
         const job = self.findFor(agent_id, id) orelse return null;
         return try job.summary(arena, self.io);
     }
@@ -1119,8 +1123,8 @@ pub const Jobs = struct {
     /// output or result text without advancing the incremental read cursor), or
     /// null if no such job belongs to `agent_id`.
     pub fn inspect(self: *Jobs, arena: Allocator, agent_id: []const u8, id: u32) Allocator.Error!?Inspect {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        const guard = self.mutex.lock(self.io);
+        defer guard.unlock(self.io);
         const job = self.findFor(agent_id, id) orelse return null;
         const output = try job.snapshotOutput(arena);
         return .{
@@ -1132,8 +1136,8 @@ pub const Jobs = struct {
     /// Returns incremental output and status for job `id` since the last read,
     /// or null if no such job belongs to `agent_id`.
     pub fn read(self: *Jobs, arena: Allocator, agent_id: []const u8, id: u32) Allocator.Error!?Report {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        const guard = self.mutex.lock(self.io);
+        defer guard.unlock(self.io);
         const job = self.findFor(agent_id, id) orelse return null;
         return try job.readLocked(arena, self.io);
     }
@@ -1150,21 +1154,20 @@ pub const Jobs = struct {
         abort: *Latch,
         restart: ?*tools.Context.RestartPoint,
     ) Allocator.Error!?WaitOutcome {
-        self.mutex.lockUncancelable(self.io);
-        const job = self.findFor(agent_id, id) orelse {
-            self.mutex.unlock(self.io);
-            return null;
+        const job = blk: {
+            const guard = self.mutex.lock(self.io);
+            defer guard.unlock(self.io);
+            const found = self.findFor(agent_id, id) orelse return null;
+            if (found.status != null) {
+                return .{
+                    .report = try found.readLocked(arena, self.io),
+                    .timed_out = false,
+                    .aborted = false,
+                };
+            }
+            found.waiters += 1;
+            break :blk found;
         };
-        if (job.status != null) {
-            defer self.mutex.unlock(self.io);
-            return .{
-                .report = try job.readLocked(arena, self.io),
-                .timed_out = false,
-                .aborted = false,
-            };
-        }
-        job.waiters += 1;
-        self.mutex.unlock(self.io);
 
         var wake: Io.Event = .unset;
         var on_done: Latch.Listener = .{ .event = &wake };
@@ -1188,8 +1191,8 @@ pub const Jobs = struct {
         };
 
         const result: WaitOutcome = blk: {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
+            const guard = self.mutex.lock(self.io);
+            defer guard.unlock(self.io);
             job.waiters -= 1;
             const report = try job.readLocked(arena, self.io);
             const restarted = report.status == null and !abort.isSet() and
@@ -1213,8 +1216,8 @@ pub const Jobs = struct {
         var victims: [16]*Job = undefined;
         var count: usize = 0;
         {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
+            const guard = self.mutex.lock(self.io);
+            defer guard.unlock(self.io);
             const job = self.entries.get(id) orelse return removed[0..0];
             job.notifying = false;
             const limit = @min(victims.len, removed.len);
@@ -1251,8 +1254,8 @@ pub const Jobs = struct {
     /// Callers on the event-loop thread use this to avoid posting back to their own queue.
     pub fn updateProgress(self: *Jobs, gpa: Allocator, id: u32, raw: []const u8) ?UpdatedProgress {
         const clean = std.mem.trim(u8, std.mem.sliceTo(raw, '\n'), " \t\r");
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        const guard = self.mutex.lock(self.io);
+        defer guard.unlock(self.io);
         const job = self.entries.get(id) orelse return null;
         const seq = job.applyProgressLocked(clean) orelse return null;
         const agent = gpa.dupe(u8, job.agent_id) catch return null;
@@ -1286,8 +1289,8 @@ pub const Jobs = struct {
         var label_copy: []const u8 = "";
         var progress_copy: []const u8 = "";
         {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
+            const guard = self.mutex.lock(self.io);
+            defer guard.unlock(self.io);
             const job = self.entries.get(id) orelse return;
             seq = job.applyProgressLocked(clean) orelse return;
             if (self.ended) |ended| {
@@ -1326,8 +1329,8 @@ pub const Jobs = struct {
 
     /// Stores a rendered display block for running job `id` when `seq` still matches.
     pub fn setDisplay(self: *Jobs, id: u32, seq: u64, display: tools.content.Block) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        const guard = self.mutex.lock(self.io);
+        defer guard.unlock(self.io);
         const job = self.entries.get(id) orelse return;
         if (job.status != null or job.progress_seq != seq) return;
         const owned_block = if (display.text.len > 0) display.dupe(self.gpa) catch return else tools.content.Block{};
@@ -1337,8 +1340,8 @@ pub const Jobs = struct {
 
     /// Snapshots every job currently in the table (running and ended), oldest first.
     pub fn snapshot(self: *Jobs, arena: Allocator) Allocator.Error![]Snapshot {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        const guard = self.mutex.lock(self.io);
+        defer guard.unlock(self.io);
         const items = try arena.alloc(Snapshot, self.entries.count());
         for (self.entries.values(), items) |job, *slot| {
             slot.* = .{
@@ -1366,8 +1369,8 @@ pub const Jobs = struct {
         agent_id: []const u8,
         max_bytes: usize,
     ) Allocator.Error![]OutputTail {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        const guard = self.mutex.lock(self.io);
+        defer guard.unlock(self.io);
         var items: std.ArrayList(OutputTail) = .empty;
         for (self.entries.values()) |job| {
             if (job.status != null or !std.mem.eql(u8, job.agent_id, agent_id)) continue;
@@ -1393,8 +1396,8 @@ pub const Jobs = struct {
     }
 
     fn stopMatch(self: *Jobs, agent_id: ?[]const u8, id: u32) StopResult {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        const guard = self.mutex.lock(self.io);
+        defer guard.unlock(self.io);
         const job = if (agent_id) |owner| self.findFor(owner, id) else self.entries.get(id);
         const found = job orelse return .not_found;
         if (found.status != null) return .not_running;
@@ -1421,17 +1424,19 @@ pub const Jobs = struct {
     fn notifySafeWait(raw: *anyopaque) void {
         const self: *Jobs = @ptrCast(@alignCast(raw));
         if (!self.watch_safe_wait.load(.acquire) or self.restart_yield.isSet()) return;
-        self.mutex.lockUncancelable(self.io);
-        const listener = self.ended;
-        self.mutex.unlock(self.io);
+        const listener = blk: {
+            const guard = self.mutex.lock(self.io);
+            defer guard.unlock(self.io);
+            break :blk self.ended;
+        };
         if (listener) |l| if (l.on_safe_wait) |cb| cb(l.ctx);
     }
 
     /// Running jobs that are neither in a continue step nor parked in a
     /// restart-safe wait primitive.
     pub fn runningNonYieldable(self: *Jobs) usize {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        const guard = self.mutex.lock(self.io);
+        defer guard.unlock(self.io);
         var count: usize = 0;
         for (self.entries.values()) |job| {
             if (job.status != null and !job.notifying) continue;
@@ -1461,8 +1466,8 @@ pub const Jobs = struct {
     }
 
     fn runningCount(self: *Jobs, agent_id: ?[]const u8, exclude_continuing: bool) usize {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        const guard = self.mutex.lock(self.io);
+        defer guard.unlock(self.io);
         var count: usize = 0;
         for (self.entries.values()) |job| {
             if (job.status != null and !job.notifying) continue;
@@ -1476,8 +1481,8 @@ pub const Jobs = struct {
     /// Stops every running job started by `agent_id`. Their ends reach
     /// `on_end` but not `send`, so they wake no agent.
     pub fn stopFor(self: *Jobs, agent_id: []const u8) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        const guard = self.mutex.lock(self.io);
+        defer guard.unlock(self.io);
         for (self.entries.values()) |job| {
             if (job.status != null or !std.mem.eql(u8, job.agent_id, agent_id)) continue;
             job.quiet = true;
@@ -1487,8 +1492,8 @@ pub const Jobs = struct {
 
     /// Stops every running background job.
     pub fn stopAll(self: *Jobs) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        const guard = self.mutex.lock(self.io);
+        defer guard.unlock(self.io);
         for (self.entries.values()) |job| {
             if (job.status != null) continue;
             stopLocked(self.io, job);
@@ -1587,19 +1592,21 @@ const DetachState = struct {
     worker: Io.Future(void) = undefined,
     has_worker: bool = false,
     result: ?tools.Result = null,
-    mutex: Io.Mutex = .init,
-    fg_alive: bool = true,
-    fg_active: u32 = 0,
-    fg_idle: Io.Event = .is_set,
-    fg_output: ?tools.Output = null,
-    fg_progress: ?tools.Progress = null,
-    fg_nested: ?tools.Nested = null,
-    fg_turn: ?tools.Turn = null,
-    job: ?*Job = null,
-    seen: std.ArrayList(u8) = .empty,
-    pending_after_snapshot: std.ArrayList(u8) = .empty,
-    total: u64 = 0,
-    snapshotted: bool = false,
+    state: Locked(State) = .init(.{}),
+
+    const State = struct {
+        fg_alive: bool = true,
+        fg_active: u32 = 0,
+        fg_output: ?tools.Output = null,
+        fg_progress: ?tools.Progress = null,
+        fg_nested: ?tools.Nested = null,
+        fg_turn: ?tools.Turn = null,
+        job: ?*Job = null,
+        seen: std.ArrayList(u8) = .empty,
+        pending_after_snapshot: std.ArrayList(u8) = .empty,
+        total: u64 = 0,
+        snapshotted: bool = false,
+    };
 
     fn init(
         self: *DetachState,
@@ -1626,10 +1633,12 @@ const DetachState = struct {
                     .on_safe_wait = on_safe_wait,
                 },
             },
-            .fg_output = ctx.call.output,
-            .fg_progress = ctx.call.progress,
-            .fg_nested = ctx.call.nested,
-            .fg_turn = ctx.turn,
+            .state = .init(.{
+                .fg_output = ctx.call.output,
+                .fg_progress = ctx.call.progress,
+                .fg_nested = ctx.call.nested,
+                .fg_turn = ctx.turn,
+            }),
         };
         errdefer self.call.arena.deinit();
         try snapshotCall(&self.call, ctx, args_json);
@@ -1663,8 +1672,8 @@ const DetachState = struct {
             self.has_worker = false;
         }
         self.call.ctx.release();
-        self.seen.deinit(self.gpa);
-        self.pending_after_snapshot.deinit(self.gpa);
+        self.state.inner.seen.deinit(self.gpa);
+        self.state.inner.pending_after_snapshot.deinit(self.gpa);
         self.call.arena.deinit();
         self.gpa.destroy(self);
     }
@@ -1684,56 +1693,59 @@ const DetachState = struct {
     }
 
     fn pauseForeground(self: *DetachState) void {
-        self.mutex.lockUncancelable(self.io);
-        self.fg_alive = false;
-        self.snapshotted = true;
-        while (self.fg_active > 0) {
-            self.mutex.unlock(self.io);
-            self.fg_idle.waitUncancelable(self.io);
-            self.mutex.lockUncancelable(self.io);
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        guard.value.fg_alive = false;
+        guard.value.snapshotted = true;
+        while (guard.value.fg_active > 0) {
+            guard.waitUncancelable(self.io);
         }
-        self.mutex.unlock(self.io);
     }
 
     fn resumeForeground(self: *DetachState) void {
-        self.mutex.lockUncancelable(self.io);
-        const buffered = self.pending_after_snapshot.toOwnedSlice(self.gpa) catch &.{};
-        const out = self.fg_output;
-        self.snapshotted = false;
-        self.fg_alive = true;
-        self.mutex.unlock(self.io);
+        const buffered, const out = blk: {
+            const guard = self.state.lock(self.io);
+            defer guard.unlock(self.io);
+            const pending = guard.value.pending_after_snapshot.toOwnedSlice(self.gpa) catch &.{};
+            const output = guard.value.fg_output;
+            guard.value.snapshotted = false;
+            guard.value.fg_alive = true;
+            break :blk .{ pending, output };
+        };
         defer if (buffered.len > 0) self.gpa.free(buffered);
         if (buffered.len > 0) {
             if (out) |sink| sink.send(sink.ctx, self.call.ctx.call.call_id, buffered);
         }
     }
 
-    fn enterForeground(self: *DetachState) bool {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        if (!self.fg_alive) return false;
-        self.fg_active += 1;
-        self.fg_idle.reset();
-        return true;
+    fn enterForegroundTurn(self: *DetachState) ?tools.Turn {
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        if (!guard.value.fg_alive) return null;
+        const turn = guard.value.fg_turn orelse return null;
+        guard.value.fg_active += 1;
+        return turn;
     }
 
     fn leaveForeground(self: *DetachState) void {
-        self.mutex.lockUncancelable(self.io);
-        self.fg_active -= 1;
-        if (self.fg_active == 0) self.fg_idle.set(self.io);
-        self.mutex.unlock(self.io);
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        guard.value.fg_active -= 1;
+        if (guard.value.fg_active == 0) guard.broadcast(self.io);
     }
 
     fn finishInJob(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
         const self: *DetachState = @ptrCast(@alignCast(raw));
-        self.mutex.lockUncancelable(self.io);
-        self.fg_output = null;
-        self.fg_progress = null;
-        self.fg_nested = null;
-        self.fg_turn = null;
-        self.job = handle.job;
-        const buffered = self.pending_after_snapshot.toOwnedSlice(self.gpa) catch &.{};
-        self.mutex.unlock(self.io);
+        const buffered = blk: {
+            const guard = self.state.lock(self.io);
+            defer guard.unlock(self.io);
+            guard.value.fg_output = null;
+            guard.value.fg_progress = null;
+            guard.value.fg_nested = null;
+            guard.value.fg_turn = null;
+            guard.value.job = handle.job;
+            break :blk guard.value.pending_after_snapshot.toOwnedSlice(self.gpa) catch &.{};
+        };
         defer if (buffered.len > 0) self.gpa.free(buffered);
         if (buffered.len > 0) Job.sendOutput(handle.job, self.call.ctx.call.call_id, buffered);
 
@@ -1763,33 +1775,31 @@ const DetachState = struct {
 
     fn sendOutput(raw: *anyopaque, call_id: []const u8, text: []const u8) void {
         const self: *DetachState = @ptrCast(@alignCast(raw));
-        self.mutex.lockUncancelable(self.io);
-        if (self.job) |job| {
-            self.mutex.unlock(self.io);
-            Job.sendOutput(job, call_id, text);
-            return;
-        }
-        if (self.snapshotted) {
-            // ziglint-ignore: Z026
-            self.pending_after_snapshot.appendSlice(self.gpa, text) catch {};
-            self.mutex.unlock(self.io);
-            return;
-        }
-        self.total += text.len;
-        appendKept(&self.seen, self.gpa, text);
-        if (!self.fg_alive) {
-            self.mutex.unlock(self.io);
-            return;
-        }
-        const fg = self.fg_output;
-        if (fg != null) {
-            self.fg_active += 1;
-            self.fg_idle.reset();
-        }
-        self.mutex.unlock(self.io);
-        if (fg) |output| {
-            defer self.leaveForeground();
-            output.send(output.ctx, call_id, text);
+        const Target = union(enum) { none, job: *Job, fg: tools.Output };
+        const target: Target = blk: {
+            const guard = self.state.lock(self.io);
+            defer guard.unlock(self.io);
+            const state = guard.value;
+            if (state.job) |job| break :blk .{ .job = job };
+            if (state.snapshotted) {
+                // ziglint-ignore: Z026
+                state.pending_after_snapshot.appendSlice(self.gpa, text) catch {};
+                break :blk .none;
+            }
+            state.total += text.len;
+            appendKept(&state.seen, self.gpa, text);
+            if (!state.fg_alive) break :blk .none;
+            const fg = state.fg_output orelse break :blk .none;
+            state.fg_active += 1;
+            break :blk .{ .fg = fg };
+        };
+        switch (target) {
+            .none => {},
+            .job => |job| Job.sendOutput(job, call_id, text),
+            .fg => |output| {
+                defer self.leaveForeground();
+                output.send(output.ctx, call_id, text);
+            },
         }
     }
 
@@ -1801,26 +1811,38 @@ const DetachState = struct {
         text: []const u8,
     ) void {
         const self: *DetachState = @ptrCast(@alignCast(raw));
-        self.mutex.lockUncancelable(self.io);
-        if (self.job) |job| {
-            self.mutex.unlock(self.io);
-            Job.sendProgress(job, call_id, tool_name, summary, text);
-            return;
+        const Target = union(enum) { none, job: *Job, fg: tools.Progress };
+        const target: Target = blk: {
+            const guard = self.state.lock(self.io);
+            defer guard.unlock(self.io);
+            const state = guard.value;
+            if (state.job) |job| break :blk .{ .job = job };
+            if (!state.fg_alive) break :blk .none;
+            const fg = state.fg_progress orelse break :blk .none;
+            state.fg_active += 1;
+            break :blk .{ .fg = fg };
+        };
+        switch (target) {
+            .none => {},
+            .job => |job| Job.sendProgress(job, call_id, tool_name, summary, text),
+            .fg => |progress| {
+                defer self.leaveForeground();
+                progress.set(progress.ctx, call_id, tool_name, summary, text);
+            },
         }
-        if (!self.fg_alive) {
-            self.mutex.unlock(self.io);
-            return;
-        }
-        const fg = self.fg_progress;
-        if (fg != null) {
-            self.fg_active += 1;
-            self.fg_idle.reset();
-        }
-        self.mutex.unlock(self.io);
-        if (fg) |progress| {
-            defer self.leaveForeground();
-            progress.set(progress.ctx, call_id, tool_name, summary, text);
-        }
+    }
+
+    const NestedTarget = union(enum) { none, job: *Job, fg: tools.Nested };
+
+    fn enterNested(self: *DetachState) NestedTarget {
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        const state = guard.value;
+        if (state.job) |job| return .{ .job = job };
+        if (!state.fg_alive) return .none;
+        const fg = state.fg_nested orelse return .none;
+        state.fg_active += 1;
+        return .{ .fg = fg };
     }
 
     fn sendNestedCall(
@@ -1831,49 +1853,27 @@ const DetachState = struct {
         rendered: tools.RenderedCall,
     ) void {
         const self: *DetachState = @ptrCast(@alignCast(raw));
-        self.mutex.lockUncancelable(self.io);
-        if (self.job) |job| {
-            self.mutex.unlock(self.io);
-            if (!self.call.ctx.call.hidden) Job.sendNestedCall(job, call_id, parent_call_id, name, rendered);
-            return;
-        }
-        if (!self.fg_alive) {
-            self.mutex.unlock(self.io);
-            return;
-        }
-        const fg = self.fg_nested;
-        if (fg != null) {
-            self.fg_active += 1;
-            self.fg_idle.reset();
-        }
-        self.mutex.unlock(self.io);
-        if (fg) |nested| {
-            defer self.leaveForeground();
-            nested.on_call(nested.ctx, call_id, parent_call_id, name, rendered);
+        switch (self.enterNested()) {
+            .none => {},
+            .job => |job| if (!self.call.ctx.call.hidden) {
+                Job.sendNestedCall(job, call_id, parent_call_id, name, rendered);
+            },
+            .fg => |nested| {
+                defer self.leaveForeground();
+                nested.on_call(nested.ctx, call_id, parent_call_id, name, rendered);
+            },
         }
     }
 
     fn sendNestedStart(raw: *anyopaque, call_id: []const u8, started_ms: i64, actions: []const tools.Action) void {
         const self: *DetachState = @ptrCast(@alignCast(raw));
-        self.mutex.lockUncancelable(self.io);
-        if (self.job) |job| {
-            self.mutex.unlock(self.io);
-            if (!self.call.ctx.call.hidden) Job.sendNestedStart(job, call_id, started_ms, actions);
-            return;
-        }
-        if (!self.fg_alive) {
-            self.mutex.unlock(self.io);
-            return;
-        }
-        const fg = self.fg_nested;
-        if (fg != null) {
-            self.fg_active += 1;
-            self.fg_idle.reset();
-        }
-        self.mutex.unlock(self.io);
-        if (fg) |nested| {
-            defer self.leaveForeground();
-            nested.on_start(nested.ctx, call_id, started_ms, actions);
+        switch (self.enterNested()) {
+            .none => {},
+            .job => |job| if (!self.call.ctx.call.hidden) Job.sendNestedStart(job, call_id, started_ms, actions),
+            .fg => |nested| {
+                defer self.leaveForeground();
+                nested.on_start(nested.ctx, call_id, started_ms, actions);
+            },
         }
     }
 
@@ -1885,42 +1885,29 @@ const DetachState = struct {
         elapsed_ms: ?u64,
     ) void {
         const self: *DetachState = @ptrCast(@alignCast(raw));
-        self.mutex.lockUncancelable(self.io);
-        if (self.job) |job| {
-            self.mutex.unlock(self.io);
-            if (!self.call.ctx.call.hidden) Job.sendNestedResult(job, call_id, result, time, elapsed_ms);
-            return;
-        }
-        if (!self.fg_alive) {
-            self.mutex.unlock(self.io);
-            return;
-        }
-        const fg = self.fg_nested;
-        if (fg != null) {
-            self.fg_active += 1;
-            self.fg_idle.reset();
-        }
-        self.mutex.unlock(self.io);
-        if (fg) |nested| {
-            defer self.leaveForeground();
-            nested.on_result(nested.ctx, call_id, result, time, elapsed_ms);
+        switch (self.enterNested()) {
+            .none => {},
+            .job => |job| if (!self.call.ctx.call.hidden) {
+                Job.sendNestedResult(job, call_id, result, time, elapsed_ms);
+            },
+            .fg => |nested| {
+                defer self.leaveForeground();
+                nested.on_result(nested.ctx, call_id, result, time, elapsed_ms);
+            },
         }
     }
 
     fn setActivity(raw: *anyopaque, text: []const u8) void {
         const self: *DetachState = @ptrCast(@alignCast(raw));
-        if (!self.enterForeground()) return;
+        const turn = self.enterForegroundTurn() orelse return;
         defer self.leaveForeground();
-        if (self.fg_turn) |turn| {
-            if (turn.activity) |activity| activity.set(activity.ctx, text);
-        }
+        if (turn.activity) |activity| activity.set(activity.ctx, text);
     }
 
     fn changeCd(raw: *anyopaque, cwd: []const u8) anyerror!void {
         const self: *DetachState = @ptrCast(@alignCast(raw));
-        if (!self.enterForeground()) return error.Unavailable;
+        const turn = self.enterForegroundTurn() orelse return error.Unavailable;
         defer self.leaveForeground();
-        const turn = self.fg_turn orelse return error.Unavailable;
         const cd = turn.cd orelse return error.Unavailable;
         return cd.change(cd.ctx, cwd);
     }
@@ -2144,8 +2131,8 @@ const Job = struct {
         const jobs = self.jobs;
         var listener: ?Jobs.Ended = null;
         {
-            jobs.mutex.lockUncancelable(jobs.io);
-            defer jobs.mutex.unlock(jobs.io);
+            const guard = jobs.mutex.lock(jobs.io);
+            defer guard.unlock(jobs.io);
             self.kept.appendSlice(jobs.gpa, bytes) catch return;
             self.total += bytes.len;
             if (self.kept.items.len > max_kept) {
@@ -2204,8 +2191,8 @@ const Job = struct {
         var label_copy: []const u8 = "";
         var progress_copy: []const u8 = "";
         {
-            jobs.mutex.lockUncancelable(jobs.io);
-            defer jobs.mutex.unlock(jobs.io);
+            const guard = jobs.mutex.lock(jobs.io);
+            defer guard.unlock(jobs.io);
             seq = self.applyProgressLocked(clean) orelse return;
             if (jobs.ended) |ended| {
                 if (ended.on_progress != null) {
@@ -2239,8 +2226,8 @@ const Job = struct {
 
     fn acquireNested(self: *Job) ?ActiveNested {
         const jobs = self.jobs;
-        jobs.mutex.lockUncancelable(jobs.io);
-        defer jobs.mutex.unlock(jobs.io);
+        const guard = jobs.mutex.lock(jobs.io);
+        defer guard.unlock(jobs.io);
         const ended = jobs.ended orelse return null;
         const cb = ended.nested orelse return null;
         jobs.sending += 1;
@@ -2295,8 +2282,8 @@ const Job = struct {
             const outcome = run_fn(.{ .job = self }, state);
 
             const prev_deinit, const prev_state = swap: {
-                self.jobs.mutex.lockUncancelable(io);
-                defer self.jobs.mutex.unlock(io);
+                const guard = self.jobs.mutex.lock(io);
+                defer guard.unlock(io);
                 const next = self.handoff orelse break :swap .{ null, undefined };
                 self.handoff = null;
                 const old_deinit = self.deinit_fn;
@@ -2338,8 +2325,8 @@ const Job = struct {
         var short_preview: []const u8 = "";
         var quiet = false;
         {
-            jobs.mutex.lockUncancelable(io);
-            defer jobs.mutex.unlock(io);
+            const guard = jobs.mutex.lock(io);
+            defer guard.unlock(io);
             if (owned_text.len == 0 and self.kept.items.len > 0) {
                 const tail = tailPreview(self.kept.items, self.total);
                 preview = .{
@@ -2398,11 +2385,13 @@ const Job = struct {
             outcome.event_header,
         );
         if (!quiet) ended.send(ended.ctx, self.agent_id, self.tool, self.id, text, self.end_body);
-        jobs.mutex.lockUncancelable(io);
-        if (!ended.ack_on_deliver) self.notifying = false;
-        jobs.sending -= 1;
-        if (jobs.sending == 0) jobs.sending_done.broadcast(io);
-        jobs.mutex.unlock(io);
+        {
+            const guard = jobs.mutex.lock(io);
+            defer guard.unlock(io);
+            if (!ended.ack_on_deliver) self.notifying = false;
+            jobs.sending -= 1;
+            if (jobs.sending == 0) guard.broadcast(io);
+        }
         self.evict();
     }
 

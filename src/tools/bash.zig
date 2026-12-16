@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const tools = @import("tools.zig");
 const Latch = @import("../base/Latch.zig");
+const Locked = @import("../base/Locked.zig").Locked;
 const Signals = @import("../base/Signals.zig");
 const workaround = @import("../base/workaround.zig");
 const schema = @import("schema.zig");
@@ -596,12 +597,15 @@ const DetachedProcess = struct {
     call: sandbox.Call,
     signals: Signals,
     drained: std.Io.Event = .unset,
-    file_lock: std.Io.Mutex = .init,
-    file: ?OutputFile = null,
-    /// Keeps a copy of buffered output bytes until the spill file opens (for threshold spilling).
-    prefix: std.ArrayList(u8) = .empty,
-    lines: u64 = 0,
-    total: u64 = 0,
+    spill: Locked(SpillState) = .init(.{}),
+
+    const SpillState = struct {
+        file: ?OutputFile = null,
+        /// Keeps a copy of buffered output bytes until the spill file opens (for threshold spilling).
+        prefix: std.ArrayList(u8) = .empty,
+        lines: u64 = 0,
+        total: u64 = 0,
+    };
 
     fn create(
         gpa: std.mem.Allocator,
@@ -617,18 +621,21 @@ const DetachedProcess = struct {
             .output = spawned.output,
             .call = spawned.call,
             .signals = spawned.signals,
-            .lines = std.mem.countScalar(u8, seen, '\n'),
-            .total = @max(total, seen.len),
+            .spill = .init(.{
+                .lines = std.mem.countScalar(u8, seen, '\n'),
+                .total = @max(total, seen.len),
+            }),
         };
-        if (file) |given| state.file = try given.dupe(gpa);
-        errdefer if (state.file) |owned| {
+        const spill = &state.spill.inner;
+        if (file) |given| spill.file = try given.dupe(gpa);
+        errdefer if (spill.file) |owned| {
             owned.spill.deinit(gpa);
             gpa.free(owned.name);
         };
-        if (state.file != null and state.file.?.file == null) {
-            try state.prefix.appendSlice(gpa, seen);
-        }
-        errdefer state.prefix.deinit(gpa);
+        if (spill.file) |f| if (f.file == null) {
+            try spill.prefix.appendSlice(gpa, seen);
+        };
+        errdefer spill.prefix.deinit(gpa);
         return state;
     }
 
@@ -668,10 +675,10 @@ const DetachedProcess = struct {
         total: u64,
     ) std.mem.Allocator.Error!?Spilled {
         const self: *DetachedProcess = @ptrCast(@alignCast(raw));
-        self.file_lock.lockUncancelable(io);
-        defer self.file_lock.unlock(io);
-        if (self.file) |*file| {
-            return try file.spilled(arena, @max(total, self.total));
+        const guard = self.spill.lock(io);
+        defer guard.unlock(io);
+        if (guard.value.file) |*file| {
+            return try file.spilled(arena, @max(total, guard.value.total));
         }
         return null;
     }
@@ -689,21 +696,22 @@ const DetachedProcess = struct {
     }
 
     fn recordSpill(self: *DetachedProcess, gpa: std.mem.Allocator, io: std.Io, chunk: []const u8) void {
-        self.file_lock.lockUncancelable(io);
-        defer self.file_lock.unlock(io);
-        self.lines += std.mem.countScalar(u8, chunk, '\n');
-        self.total += chunk.len;
-        const file = if (self.file) |*f| f else return;
-        const many_lines = self.lines > tools.max_output_lines;
+        const guard = self.spill.lock(io);
+        defer guard.unlock(io);
+        const spill = guard.value;
+        spill.lines += std.mem.countScalar(u8, chunk, '\n');
+        spill.total += chunk.len;
+        const file = if (spill.file) |*f| f else return;
+        const many_lines = spill.lines > tools.max_output_lines;
         if (file.file == null) {
             // ziglint-ignore: Z026
-            self.prefix.appendSlice(gpa, chunk) catch {};
-            if (many_lines or self.total > tools.max_output_bytes) {
-                file.save(io, self.prefix.items, "", self.total, many_lines);
-                self.prefix.clearAndFree(gpa);
+            spill.prefix.appendSlice(gpa, chunk) catch {};
+            if (many_lines or spill.total > tools.max_output_bytes) {
+                file.save(io, spill.prefix.items, "", spill.total, many_lines);
+                spill.prefix.clearAndFree(gpa);
             }
         } else {
-            file.save(io, "", chunk, self.total, many_lines);
+            file.save(io, "", chunk, spill.total, many_lines);
         }
     }
 
@@ -751,10 +759,10 @@ const DetachedProcess = struct {
         self.drained.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } }) catch {};
         const incomplete = !reader.cancel(io);
         self.output.close(io);
-        if (self.file) |*file| {
-            self.file_lock.lockUncancelable(io);
-            defer self.file_lock.unlock(io);
-            file.close(io);
+        {
+            const guard = self.spill.lock(io);
+            defer guard.unlock(io);
+            if (guard.value.file) |*file| file.close(io);
         }
         self.call.end(io);
         const status: Jobs.Status = if (handle.abort().isSet())
@@ -769,8 +777,8 @@ const DetachedProcess = struct {
 
     fn deinit(gpa: std.mem.Allocator, io: std.Io, raw: *anyopaque) void {
         const self: *DetachedProcess = @ptrCast(@alignCast(raw));
-        if (self.file) |*file| file.deinit(gpa, io);
-        self.prefix.deinit(gpa);
+        if (self.spill.inner.file) |*file| file.deinit(gpa, io);
+        self.spill.inner.prefix.deinit(gpa);
         gpa.destroy(self);
     }
 };

@@ -3,6 +3,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const Latch = @import("../base/Latch.zig");
+const Locked = @import("../base/Locked.zig").Locked;
 const Signals = @import("../base/Signals.zig");
 const owned = @import("../base/owned.zig");
 
@@ -227,11 +228,14 @@ pub const Call = struct {
     pub const RestartPoint = struct {
         pending: *const Latch,
         on_safe_wait: ?WaitHook = null,
-        lock: std.Io.Mutex = .init,
         safe_waits: std.atomic.Value(u32) = .init(0),
         yielded: std.atomic.Value(bool) = .init(false),
-        where_buf: [64]u8 = undefined,
-        where_len: usize = 0,
+        location: Locked(Location) = .init(.{}),
+
+        const Location = struct {
+            buf: [64]u8 = undefined,
+            len: usize = 0,
+        };
 
         pub const WaitHook = struct {
             ctx: *anyopaque,
@@ -261,21 +265,21 @@ pub const Call = struct {
         }
 
         pub fn markYielded(self: *RestartPoint, io: std.Io, label: []const u8) void {
-            self.lock.lockUncancelable(io);
-            defer self.lock.unlock(io);
-            if (self.where_len == 0 and label.len > 0) {
-                const len = @min(label.len, self.where_buf.len);
-                @memcpy(self.where_buf[0..len], label[0..len]);
-                self.where_len = len;
+            const guard = self.location.lock(io);
+            defer guard.unlock(io);
+            if (guard.value.len == 0 and label.len > 0) {
+                const len = @min(label.len, guard.value.buf.len);
+                @memcpy(guard.value.buf[0..len], label[0..len]);
+                guard.value.len = len;
             }
             self.yielded.store(true, .release);
         }
 
         pub fn where(self: *RestartPoint, io: std.Io, buf: *[64]u8) []const u8 {
-            self.lock.lockUncancelable(io);
-            defer self.lock.unlock(io);
-            @memcpy(buf[0..self.where_len], self.where_buf[0..self.where_len]);
-            return buf[0..self.where_len];
+            const guard = self.location.lock(io);
+            defer guard.unlock(io);
+            @memcpy(buf[0..guard.value.len], guard.value.buf[0..guard.value.len]);
+            return buf[0..guard.value.len];
         }
     };
 
