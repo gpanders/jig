@@ -107,6 +107,43 @@ pub const Icons = struct {
         if (dropped > 0) self.generation +%= 1;
     }
 
+    /// Reports whether `id` belongs to a cached native animated icon.
+    pub fn isAnimatedImage(self: *const Icons, id: u32) bool {
+        const index = self.by_id.get(id) orelse return false;
+        return self.entries.items[index].extra_frames.len > 0;
+    }
+
+    /// Removes cached native animated icons and schedules uploaded ones for
+    /// terminal deletion on the next `send`.
+    pub fn retireAnimated(self: *Icons) void {
+        var keep: usize = 0;
+        var dropped: usize = 0;
+        for (self.entries.items) |entry| {
+            if (entry.extra_frames.len > 0) {
+                if (entry.uploaded) {
+                    self.retired_ids.appendAssumeCapacity(entry.id);
+                } else if (self.pending_uploads > 0) {
+                    self.pending_uploads -= 1;
+                }
+                self.gpa.free(entry.key.name);
+                self.gpa.free(entry.rgba_b64);
+                for (entry.extra_frames) |frame| self.gpa.free(frame);
+                self.gpa.free(entry.extra_frames);
+                dropped += 1;
+            } else {
+                self.entries.items[keep] = entry;
+                keep += 1;
+            }
+        }
+        if (dropped == 0) return;
+        self.entries.shrinkRetainingCapacity(keep);
+        self.by_id.clearRetainingCapacity();
+        for (self.entries.items, 0..) |entry, idx| {
+            self.by_id.putAssumeCapacityNoClobber(entry.id, idx);
+        }
+        self.generation +%= 1;
+    }
+
     fn appendEntry(self: *Icons, entry: Entry) Allocator.Error!void {
         const index = self.entries.items.len;
         try self.entries.ensureUnusedCapacity(self.gpa, 1);
@@ -1403,4 +1440,37 @@ test "resolvePulse caches one native animated dot distinct from static dots" {
 
     try testing.expect(try cache.configure(false, &.{}));
     try testing.expectEqual(@as(?Placement, null), try cache.resolvePulse("dot-filled", 1400, color, &palette, cell));
+}
+
+test "retireAnimated removes only native animated entries and schedules their deletion" {
+    var cache: Icons = .init(testing.allocator);
+    defer cache.deinit();
+    cache.native_animation = true;
+    const palette: ui_spinner.Palette = .{};
+    const cell: vxfw.Size = .{ .width = 10, .height = 20 };
+
+    const color: vaxis.Color = .{ .rgb = .{ 0x80, 0xc0, 0xff } };
+    const static_icon = (try cache.resolveCols("dot-filled", 1, color, &palette, cell)).?;
+    const pulse_icon = (try cache.resolvePulse("dot-filled", 1400, color, &palette, cell)).?;
+    try testing.expect(!cache.isAnimatedImage(static_icon.id));
+    try testing.expect(cache.isAnimatedImage(pulse_icon.id));
+
+    const cells = [_]vaxis.Cell{
+        .{ .image = .{ .img_id = static_icon.id, .options = .{ .size = .{ .rows = 1, .cols = 1 } } } },
+        .{ .image = .{ .img_id = pulse_icon.id, .options = .{ .size = .{ .rows = 1, .cols = 1 } } } },
+    };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try cache.send(null, &out.writer, &cells);
+
+    cache.retireAnimated();
+    try testing.expect(!cache.isAnimatedImage(pulse_icon.id));
+    try testing.expect(cache.by_id.get(static_icon.id) != null);
+    try testing.expectEqual(@as(?usize, null), cache.by_id.get(pulse_icon.id));
+
+    out.clearRetainingCapacity();
+    try cache.send(null, &out.writer, &.{});
+    const want_free = try testing.allocator.print("\x1b_Ga=d,d=I,i={d},q=2\x1b\\", .{pulse_icon.id});
+    defer testing.allocator.free(want_free);
+    try testing.expectEqualStrings(want_free, out.written());
 }
