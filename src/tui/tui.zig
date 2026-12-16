@@ -6686,14 +6686,31 @@ pub const Tui = struct {
         try self.pane.editor.insertImage(image.media_type, image.data);
     }
 
+    const paste_text_mimes = [_][]const u8{ "text/markdown", "text/plain" };
+
+    /// Lower ranks are preferred: Markdown before plain text, and a bare type
+    /// before the same type with parameters.
+    fn pasteTextRank(mime: []const u8) ?usize {
+        for (paste_text_mimes, 0..) |text_mime, rank| {
+            if (!std.mem.startsWith(u8, mime, text_mime)) continue;
+            const rest = mime[text_mime.len..];
+            if (rest.len == 0) return rank * 2;
+            if (rest[0] == ';') return rank * 2 + 1;
+        }
+        return null;
+    }
+
     fn selectClipboardMime(types: vaxis.clipboard.Types, allow_image: bool) ?[]const u8 {
-        var text_param: ?[]const u8 = null;
+        var text_mime: ?[]const u8 = null;
+        var text_rank: usize = std.math.maxInt(usize);
         var image_mime: ?[]const u8 = null;
         var iter = types.iterator();
         while (iter.next()) |mime| {
-            if (std.mem.eql(u8, mime, "text/plain")) return mime;
-            if (text_param == null and std.mem.startsWith(u8, mime, "text/plain;")) {
-                text_param = mime;
+            if (pasteTextRank(mime)) |rank| {
+                if (rank < text_rank) {
+                    text_mime = mime;
+                    text_rank = rank;
+                }
                 continue;
             }
             if (!allow_image) continue;
@@ -6703,7 +6720,7 @@ pub const Tui = struct {
                 image_mime = mime;
             }
         }
-        return text_param orelse image_mime;
+        return text_mime orelse image_mime;
     }
 
     fn writeClipboardRequest(
@@ -6725,11 +6742,7 @@ pub const Tui = struct {
 
     fn applyClipboard(self: *Tui, contents: vaxis.clipboard.Contents) !void {
         for (contents.items) |item| {
-            if (std.mem.eql(u8, item.mime, "text/plain") or
-                std.mem.startsWith(u8, item.mime, "text/plain;"))
-            {
-                return self.applyPaste(item.data);
-            }
+            if (pasteTextRank(item.mime) != null) return self.applyPaste(item.data);
         }
         if ((!self.dialogs.hasModal() and self.info.isOpen()) or
             !self.dialogs.isEmpty() or
@@ -7069,6 +7082,16 @@ test "a clipboard paste reads text before an image jig can send" {
 
     out.clearRetainingCapacity();
     try tui.writeClipboardRequest(&out.writer, .{
+        .password = "secret",
+        .list = "text/plain text/html text/markdown",
+    });
+    try testing.expectEqualStrings(
+        "\x1b]5522;type=read:pw=c2VjcmV0:name=UGFzdGUgZXZlbnQ=;dGV4dC9tYXJrZG93bg==\x1b\\",
+        out.written(),
+    );
+
+    out.clearRetainingCapacity();
+    try tui.writeClipboardRequest(&out.writer, .{
         .location = .primary,
         .list = "text/html image/webp",
     });
@@ -7087,9 +7110,17 @@ test "a clipboard paste reads text before an image jig can send" {
         "text/plain;charset=utf-8",
         Tui.selectClipboardMime(.{ .list = "image/png text/plain;charset=utf-8" }, true).?,
     );
+    try testing.expectEqualStrings(
+        "text/markdown;charset=utf-8",
+        Tui.selectClipboardMime(.{ .list = "text/plain text/markdown;charset=utf-8" }, true).?,
+    );
     try testing.expectEqual(
         @as(?[]const u8, null),
         Tui.selectClipboardMime(.{ .list = "image/png" }, false),
+    );
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        Tui.selectClipboardMime(.{ .list = "text/markdownx text/plain-foo" }, false),
     );
 }
 
@@ -7105,6 +7136,13 @@ test "a clipboard reply pastes its text, or else its image" {
             "\x1b]5522;type=read:status=DONE\x1b\\",
     });
     try testing.expectEqualStrings("hello world", tui.pane.editor.slice());
+
+    try readTerminal(tui, &.{
+        "\x1b]5522;type=read:status=OK\x1b\\" ++
+            "\x1b]5522;type=read:status=DATA:mime=dGV4dC9tYXJrZG93bg==;KipoaSoq\x1b\\" ++
+            "\x1b]5522;type=read:status=DONE\x1b\\",
+    });
+    try testing.expectEqualStrings("hello world**hi**", tui.pane.editor.slice());
 
     try readTerminal(tui, &.{
         "\x1b]5522;type=read:status=OK\x1b\\" ++
