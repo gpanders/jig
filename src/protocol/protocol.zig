@@ -191,6 +191,7 @@ pub const Level = enum { off, low, medium, high, max };
 
 pub const default_level: Level = .medium;
 pub const Action = Available;
+pub const ActionOptions = actions.OptionsResult;
 pub const Dialog = dialogs.Dialog;
 pub const Available = actions.Available;
 
@@ -492,6 +493,8 @@ pub const Response = struct {
         /// Return value of an extension action encoded as JSON, or null for
         /// core actions and actions that return nothing.
         action_run: Json,
+        /// Dynamic parameter choices and defaults for an action parameter.
+        action_options: ActionOptions,
         /// The core accepted the stop request. Track completion with `job_ended`.
         job_stop,
         /// The surface is absent.
@@ -533,7 +536,7 @@ pub const Response = struct {
             incompatible,
             /// To `attach`: the client detached before the attach was done.
             detached,
-            /// To `action_run`, `dialog_reply` and `action_reply`: the
+            /// To `action_run`, `action_options`, `dialog_reply` and `action_reply`: the
             /// sender is not attached.
             not_attached,
             /// To `prompt_send`: the core had no room for the prompt.
@@ -550,17 +553,17 @@ pub const Response = struct {
             busy,
             /// To `restart`: this core cannot restart.
             restart_failed,
-            /// To `action_run`: no action has this name, or it cannot run
-            /// now. To `dialog_reply`: the dialog is not open. To
-            /// `action_reply`: no action with this id waits for this
-            /// connection.
+            /// To `action_run` and `action_options`: no action or dynamic
+            /// parameter has this name, or it cannot run now. To `dialog_reply`:
+            /// the dialog is not open. To `action_reply`: no action with this
+            /// id waits for this connection.
             unknown_action,
-            /// To `action_run`: the extension action raised an error or was
-            /// interrupted.
+            /// To `action_run` and `action_options`: the extension function
+            /// raised an error or was interrupted.
             action_failed,
             /// To `subscribe`, `unsubscribe`, `replay`, `prompt_send`,
-            /// `event_send`, `interrupt`, `action_run`, `agent_update` and
-            /// `status`: no agent of the session has this id.
+            /// `event_send`, `interrupt`, `action_run`, `action_options`,
+            /// `agent_update` and `status`: no agent of the session has this id.
             unknown_agent,
             /// To `job_stop`: no job of this session has this id.
             unknown_job,
@@ -1242,6 +1245,18 @@ pub const Request = struct {
             /// Surface id for a surface action.
             surface: []const u8 = "",
             /// JSON arguments.
+            args: Json = .{},
+        },
+        /// Resolves dynamic choices and defaults for one parameter of an
+        /// extension action, given arguments collected so far.
+        action_options: struct {
+            /// Target agent id.
+            agent: []const u8,
+            /// Action name.
+            name: []const u8,
+            /// Parameter name.
+            param: []const u8,
+            /// JSON arguments collected for earlier parameters.
             args: Json = .{},
         },
         /// Stops the running background job with this `<session>/<n>` id.

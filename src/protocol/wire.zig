@@ -308,6 +308,7 @@ fn testMethodOf(_: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(Request.Me
         12, 13 => .sandbox_run,
         17 => .status,
         20, 21 => .action_run,
+        22 => .action_options,
         std.math.maxInt(protocol.RequestId) => .interrupt,
         else => null,
     };
@@ -397,6 +398,15 @@ test "every message is one line and reads back as the same message" {
         } } } } },
         .{ .response = .{ .id = 20, .outcome = .{ .result = .{ .action_run = .{} } } } },
         .{ .response = .{ .id = 21, .outcome = .{ .result = .{ .action_run = .{ .text = "{\"count\":42}" } } } } },
+        .{ .response = .{ .id = 22, .outcome = .{ .result = .{ .action_options = .{
+            .options = &.{
+                .{ .label = "Alpha" },
+                .{ .label = "Beta", .detail = "Second", .value = .{ .text = "{\"id\":2}" } },
+            },
+            .selected = &.{1},
+            .value = "init",
+            .placeholder = "Pick one",
+        } } } } },
         .{ .response = .{ .id = 3, .outcome = .{ .err = .{ .code = .already_attached } } } },
         .{ .response = .{ .id = 1, .outcome = .{ .err = .{ .code = .busy, .message = tricky } } } },
         .{ .replay_started = .{} },
@@ -719,6 +729,15 @@ test "every request is one line and reads back as the same request" {
                 .agent = "20260102T030405-0123abcd/0",
                 .name = "compact",
                 .args = .{ .text = "{\"instructions\":\"short\"}" },
+            } },
+        },
+        .{
+            .id = 26,
+            .method = .{ .action_options = .{
+                .agent = "20260102T030405-0123abcd/0",
+                .name = "deploy",
+                .param = "env",
+                .args = .{ .text = "{\"region\":\"us\"}" },
             } },
         },
         .{ .id = 8, .method = .{ .dialog_reply = .{ .id = 4, .answer = .{ .chosen = &.{&.{.{ .index = 0 }}} } } } },

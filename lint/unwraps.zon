@@ -17,7 +17,7 @@
         .{ .path = "core/Vars.zig", .unwraps = 4 },
         .{ .path = "core/core.zig", .unwraps = 64 },
         .{ .path = "lua/LuaActor.zig", .unwraps = 6 },
-        .{ .path = "lua/extension.zig", .unwraps = 209 },
+        .{ .path = "lua/extension.zig", .unwraps = 206 },
         .{ .path = "lua/library.zig", .unwraps = 57 },
         .{ .path = "lua/lua.zig", .unwraps = 22 },
         .{ .path = "lua/store.zig", .unwraps = 15 },

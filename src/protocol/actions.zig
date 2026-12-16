@@ -8,10 +8,88 @@
 
 const std = @import("std");
 const owned = @import("../base/owned.zig");
+const protocol = @import("protocol.zig");
 
 pub const Ended = @import("Ended.zig");
 
 const Allocator = std.mem.Allocator;
+const Json = protocol.Json;
+
+/// Where an extension action is exposed.
+pub const Visibility = enum {
+    both,
+    user,
+    lua,
+
+    pub fn allowsUser(self: Visibility) bool {
+        return self == .both or self == .user;
+    }
+
+    pub fn allowsLua(self: Visibility) bool {
+        return self == .both or self == .lua;
+    }
+};
+
+/// One selectable choice for an action parameter.
+pub const ParamOption = struct {
+    /// Human-readable choice label.
+    label: []const u8,
+    /// Optional secondary detail shown muted beside the label.
+    detail: []const u8 = "",
+    /// JSON value submitted in `args[param.name]`. Empty defaults to `label`.
+    value: Json = .{},
+};
+
+/// Declarative parameter specification for an action.
+pub const Param = struct {
+    /// Whether the parameter collects free text or chooses from options.
+    pub const Kind = enum { text, choice };
+
+    /// Key in the action's `args` object.
+    name: []const u8,
+    /// Prompt heading shown to the user. Empty defaults to `name`.
+    label: []const u8 = "",
+    /// Optional description shown in the prompt.
+    description: []const u8 = "",
+    /// Whether the prompt collects free text or selects from options.
+    kind: Kind = .text,
+    /// Whether callers must supply a value.
+    required: bool = true,
+    /// Whether interactive callers prompt for this parameter when absent.
+    prompt: bool = true,
+    /// Placeholder text for text or custom input.
+    placeholder: []const u8 = "",
+    /// Initial text value.
+    value: []const u8 = "",
+    /// Static choices for `kind == .choice`.
+    options: []const ParamOption = &.{},
+    /// Zero-based initial selection indices for static choices.
+    selected: []const u32 = &.{},
+    /// Whether multiple choices can be selected.
+    multiple: bool = false,
+    /// Whether the user may also enter a custom text value alongside choices.
+    custom: bool = false,
+    /// Whether a single non-custom choice is selected automatically without prompting.
+    skip_single: bool = false,
+    /// Whether choices or defaults are resolved dynamically via `action_options`.
+    dynamic: bool = false,
+};
+
+/// Dynamic choices and defaults returned by `action_options`.
+pub const OptionsResult = struct {
+    /// Available choices for a choice parameter.
+    options: []const ParamOption = &.{},
+    /// Zero-based initial selection indices for `options`.
+    selected: []const u32 = &.{},
+    /// Initial text value.
+    value: []const u8 = "",
+    /// Placeholder text.
+    placeholder: []const u8 = "",
+
+    pub fn deinit(self: OptionsResult, gpa: Allocator) void {
+        owned.deinit(gpa, self);
+    }
+};
 
 /// An action of the core that can run now.
 pub const Available = struct {
@@ -23,6 +101,8 @@ pub const Available = struct {
     description: []const u8 = "",
     /// Where the action was registered.
     source: Source = .core,
+    /// Parameters collected interactively or validated on invocation.
+    params: []const Param = &.{},
 
     /// Where an action comes from.
     pub const Source = enum {
@@ -33,10 +113,11 @@ pub const Available = struct {
     };
 };
 
-/// One extension action with its optional UI name scope (empty means every UI).
+/// One extension action with its visibility and optional UI name scope (empty means every UI).
 pub const Scoped = struct {
     available: Available,
     ui: []const []const u8 = &.{},
+    visibility: Visibility = .both,
 
     pub fn allows(self: Scoped, ui_name: ?[]const u8) bool {
         if (self.ui.len == 0) return true;
@@ -46,13 +127,48 @@ pub const Scoped = struct {
         }
         return false;
     }
+
+    pub fn allowsUi(self: Scoped, ui_name: ?[]const u8) bool {
+        return self.visibility.allowsUser() and self.allows(ui_name);
+    }
 };
 
+pub fn sameParamOption(x: ParamOption, y: ParamOption) bool {
+    return std.mem.eql(u8, x.label, y.label) and
+        std.mem.eql(u8, x.detail, y.detail) and
+        std.mem.eql(u8, x.value.text, y.value.text);
+}
+
+pub fn sameParam(x: Param, y: Param) bool {
+    if (!std.mem.eql(u8, x.name, y.name) or
+        !std.mem.eql(u8, x.label, y.label) or
+        !std.mem.eql(u8, x.description, y.description) or
+        x.kind != y.kind or
+        x.required != y.required or
+        x.prompt != y.prompt or
+        !std.mem.eql(u8, x.placeholder, y.placeholder) or
+        !std.mem.eql(u8, x.value, y.value) or
+        x.multiple != y.multiple or
+        x.custom != y.custom or
+        x.skip_single != y.skip_single or
+        x.dynamic != y.dynamic) return false;
+    if (x.options.len != y.options.len) return false;
+    for (x.options, y.options) |ox, oy| {
+        if (!sameParamOption(ox, oy)) return false;
+    }
+    return std.mem.eql(u32, x.selected, y.selected);
+}
+
 pub fn sameAvailable(x: Available, y: Available) bool {
-    return std.mem.eql(u8, x.name, y.name) and
-        std.mem.eql(u8, x.label, y.label) and
-        std.mem.eql(u8, x.description, y.description) and
-        x.source == y.source;
+    if (!std.mem.eql(u8, x.name, y.name) or
+        !std.mem.eql(u8, x.label, y.label) or
+        !std.mem.eql(u8, x.description, y.description) or
+        x.source != y.source or
+        x.params.len != y.params.len) return false;
+    for (x.params, y.params) |px, py| {
+        if (!sameParam(px, py)) return false;
+    }
+    return true;
 }
 
 pub fn sameList(a: []const Available, b: []const Available) bool {
@@ -66,6 +182,7 @@ pub fn sameList(a: []const Available, b: []const Available) bool {
 pub fn sameScopedList(a: []const Scoped, b: []const Scoped) bool {
     if (a.len != b.len) return false;
     for (a, b) |x, y| {
+        if (x.visibility != y.visibility) return false;
         if (!sameAvailable(x.available, y.available)) return false;
         if (x.ui.len != y.ui.len) return false;
         for (x.ui, y.ui) |ux, uy| {
@@ -86,7 +203,7 @@ pub fn freeScopedList(gpa: Allocator, list: []const Scoped) void {
 pub fn allows(action: Available, ui_name: ?[]const u8, scoped: []const Scoped) bool {
     if (action.source != .extension) return true;
     for (scoped) |entry| {
-        if (std.mem.eql(u8, entry.available.name, action.name)) return entry.allows(ui_name);
+        if (std.mem.eql(u8, entry.available.name, action.name)) return entry.allowsUi(ui_name);
     }
     return true;
 }
@@ -155,11 +272,21 @@ pub const send_now: Available = .{
     .label = "Send now",
     .description = "Interrupt and send queued prompts",
 };
+/// Parameters for the built-in `compact` action.
+pub const compact_params = [_]Param{.{
+    .name = "instructions",
+    .label = "Compact instructions (optional)",
+    .kind = .text,
+    .required = false,
+    .prompt = true,
+    .placeholder = "Enter for default compaction",
+}};
 /// Accepts `{ instructions = "..." }` as JSON arguments.
 pub const compact: Available = .{
     .name = "compact",
     .label = "Compact",
     .description = "Summarize earlier conversation",
+    .params = &compact_params,
 };
 /// Stops a running foreground tool call without aborting the turn.
 pub const tool_stop: Available = .{
@@ -214,12 +341,50 @@ pub const Caller = struct {
         agent: []const u8,
         done: Done,
     ) error{OutOfMemory}!void,
+    /// Starts a dynamic parameter options function and delivers a serialized
+    /// `OptionsResult` JSON payload via `done`.
+    call_options: ?*const fn (
+        ctx: *anyopaque,
+        function: i32,
+        args_json: []const u8,
+        peer: ?u32,
+        agent: []const u8,
+        done: Done,
+    ) error{OutOfMemory}!void = null,
     /// Stops all running action functions.
     stop: *const fn (ctx: *anyopaque) void,
     /// Returns registered extension actions allocated in `arena`.
     list: ?*const fn (ctx: *anyopaque, arena: Allocator) Allocator.Error![]const Scoped = null,
     /// Looks up a registered extension action's function ref by `name`.
     lookup: ?*const fn (ctx: *anyopaque, name: []const u8) ?i32 = null,
+    /// Looks up a dynamic parameter's options function ref by action and param name.
+    lookup_param: ?*const fn (ctx: *anyopaque, name: []const u8, param: []const u8) ?i32 = null,
     /// Registers or clears the callback invoked when extension actions change.
     set_changed: ?*const fn (ctx: *anyopaque, changed: ?Changed) void = null,
 };
+
+/// Validates that `args_json` supplies every required parameter in `params`.
+pub fn hasRequiredArgs(gpa: Allocator, params: []const Param, args_json: []const u8) bool {
+    var has_required = false;
+    for (params) |param| {
+        if (param.required) {
+            has_required = true;
+            break;
+        }
+    }
+    if (!has_required) return true;
+    if (args_json.len == 0) return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, gpa, args_json, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const obj = parsed.value.object;
+    for (params) |param| {
+        if (!param.required) continue;
+        const val = obj.get(param.name) orelse return false;
+        if (val == .null) return false;
+        if (param.kind == .text) {
+            if (val != .string or val.string.len == 0) return false;
+        }
+    }
+    return true;
+}

@@ -448,8 +448,11 @@ pub const Core = struct {
         }
     };
 
+    pub const ActionReplyKind = enum { run, options };
+
     pub const ActionEnded = struct {
         reply: ?Loop.Reply = null,
+        kind: ActionReplyKind = .run,
         outcome: ActionOutcome = .{ .ok = "" },
     };
 
@@ -3057,11 +3060,13 @@ pub const Core = struct {
     const PendingActionReply = struct {
         core: *Core,
         reply: Loop.Reply,
+        kind: ActionReplyKind = .run,
 
         fn finish(ctx: *anyopaque, outcome: actions.Caller.Outcome) void {
             const self: *PendingActionReply = @ptrCast(@alignCast(ctx));
             const core = self.core;
             const reply = self.reply;
+            const kind = self.kind;
             core.gpa.destroy(self);
             const owned_outcome: ActionOutcome = switch (outcome) {
                 .ok => |json| if (json.len > 0)
@@ -3072,15 +3077,28 @@ pub const Core = struct {
             };
             core.events.putUncancelable(core.io, .{ .action_ended = .{
                 .reply = reply,
+                .kind = kind,
                 .outcome = owned_outcome,
             } }) catch unreachable;
         }
     };
 
     pub fn actionDone(self: *Core, reply: ?Loop.Reply) std.mem.Allocator.Error!actions.Caller.Done {
+        return self.actionDoneKind(reply, .run);
+    }
+
+    pub fn actionOptionsDone(self: *Core, reply: Loop.Reply) std.mem.Allocator.Error!actions.Caller.Done {
+        return self.actionDoneKind(reply, .options);
+    }
+
+    fn actionDoneKind(
+        self: *Core,
+        reply: ?Loop.Reply,
+        kind: ActionReplyKind,
+    ) std.mem.Allocator.Error!actions.Caller.Done {
         const target = reply orelse return .{ .ctx = self, .run = postActionEnded };
         const pending = try self.gpa.create(PendingActionReply);
-        pending.* = .{ .core = self, .reply = target };
+        pending.* = .{ .core = self, .reply = target, .kind = kind };
         return .{ .ctx = pending, .run = PendingActionReply.finish };
     }
 
@@ -13439,6 +13457,208 @@ test "action_run invokes core and custom extension actions by name" {
         const status_hints = try harness.core.statusActions(arena_state.allocator(), "");
         try testing.expect(hasAction(all_hints, "custom.greet"));
         try testing.expect(!hasAction(status_hints, "custom.greet"));
+    }
+}
+
+test "action visibility, required param validation, and action_options RPC" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        const ParamCaller = struct {
+            const Self = @This();
+            const param_list = [_]actions.Param{
+                .{
+                    .name = "target",
+                    .label = "Target",
+                    .kind = .choice,
+                    .required = true,
+                    .prompt = true,
+                    .dynamic = true,
+                },
+                .{
+                    .name = "note",
+                    .label = "Note",
+                    .kind = .text,
+                    .required = false,
+                    .prompt = true,
+                },
+            };
+
+            fn caller(self: *Self) actions.Caller {
+                return .{
+                    .ctx = self,
+                    .call = call,
+                    .call_options = callOptions,
+                    .stop = stop,
+                    .list = list,
+                    .lookup = lookup,
+                    .lookup_param = lookupParam,
+                };
+            }
+
+            fn call(
+                _: *anyopaque,
+                _: i32,
+                args_json: []const u8,
+                _: ?u32,
+                _: []const u8,
+                done: actions.Caller.Done,
+            ) error{OutOfMemory}!void {
+                done.call(.{ .ok = args_json });
+            }
+
+            fn callOptions(
+                _: *anyopaque,
+                function: i32,
+                args_json: []const u8,
+                _: ?u32,
+                _: []const u8,
+                done: actions.Caller.Done,
+            ) error{OutOfMemory}!void {
+                if (function == 100) {
+                    const text = if (std.mem.find(u8, args_json, "prev") != null)
+                        "{\"options\":[{\"label\":\"From prev\",\"value\":\"p1\"}]," ++
+                            "\"selected\":[0],\"placeholder\":\"Pick\"}"
+                    else
+                        "{\"options\":[{\"label\":\"Default\",\"value\":\"d1\"}]}";
+                    done.call(.{ .ok = text });
+                } else {
+                    done.call(.{ .err = "bad options fn" });
+                }
+            }
+
+            fn stop(_: *anyopaque) void {}
+
+            fn list(_: *anyopaque, arena: std.mem.Allocator) std.mem.Allocator.Error![]const actions.Scoped {
+                return arena.dupe(actions.Scoped, &.{
+                    .{
+                        .available = .{ .name = "lua.only", .label = "", .source = .extension },
+                        .visibility = .lua,
+                    },
+                    .{
+                        .available = .{ .name = "user.only", .label = "User only", .source = .extension },
+                        .visibility = .user,
+                    },
+                    .{
+                        .available = .{
+                            .name = "param.act",
+                            .label = "Param action",
+                            .source = .extension,
+                            .params = &param_list,
+                        },
+                        .visibility = .both,
+                    },
+                });
+            }
+
+            fn lookup(_: *anyopaque, name: []const u8) ?i32 {
+                if (std.mem.eql(u8, name, "lua.only")) return 1;
+                if (std.mem.eql(u8, name, "user.only")) return 2;
+                if (std.mem.eql(u8, name, "param.act")) return 3;
+                return null;
+            }
+
+            fn lookupParam(_: *anyopaque, name: []const u8, param: []const u8) ?i32 {
+                if (std.mem.eql(u8, name, "param.act") and std.mem.eql(u8, param, "target")) return 100;
+                return null;
+            }
+        };
+
+        var param_caller: ParamCaller = .{};
+        var options = testOptions(&.{});
+        options.caller = param_caller.caller();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, options);
+        defer harness.deinit();
+
+        var ui_log: EventLog = .{ .io = io };
+        defer ui_log.deinit();
+        try harness.sendFrom(ui_log.deliveries(), .{ .attach = .{
+            .version = protocol.version,
+            .name = try testing.allocator.dupe(u8, "tui"),
+        } });
+        try ui_log.waitFor(.response, 1);
+        try harness.subscribeFrom(ui_log.deliveries());
+        try ui_log.waitFor(.replay_ended, 1);
+
+        var latest: []const actions.Available = &.{};
+        for (ui_log.events.items) |ev| {
+            if (ev == .actions) latest = ev.actions;
+        }
+        var saw_lua = false;
+        var saw_user = false;
+        var saw_param = false;
+        for (latest) |a| {
+            if (std.mem.eql(u8, a.name, "lua.only")) saw_lua = true;
+            if (std.mem.eql(u8, a.name, "user.only")) saw_user = true;
+            if (std.mem.eql(u8, a.name, "param.act")) {
+                saw_param = true;
+                try testing.expectEqual(@as(usize, 2), a.params.len);
+            }
+        }
+        try testing.expect(!saw_lua);
+        try testing.expect(saw_user);
+        try testing.expect(saw_param);
+
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const hints = try harness.core.actionList(arena_state.allocator(), harness.core.id);
+        try testing.expect(hasAction(hints, "lua.only"));
+        try testing.expect(!hasAction(hints, "user.only"));
+        try testing.expect(hasAction(hints, "param.act"));
+
+        try harness.core.setSurface(.{
+            .id = "s1",
+            .title = "S",
+            .parts = &.{.{ .bundle = .{ .entries = &.{.{ .mime = "text/plain", .value = .{ .text = "ok" } }} } }},
+            .actions = &.{ "lua.only", "user.only" },
+        });
+
+        const lua_surface = try harness.call(.{ .action_run = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .name = try testing.allocator.dupe(u8, "lua.only"),
+            .surface = try testing.allocator.dupe(u8, "s1"),
+        } });
+        try testing.expect(lua_surface.outcome == .result);
+
+        try testing.expectEqual(.unknown_action, try harness.roundTrip(.{ .action_run = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .name = try testing.allocator.dupe(u8, "user.only"),
+            .surface = try testing.allocator.dupe(u8, "s1"),
+        } }));
+
+        try testing.expectEqual(.invalid, try harness.roundTrip(.{ .action_run = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .name = try testing.allocator.dupe(u8, "param.act"),
+            .args = .{ .text = try testing.allocator.dupe(u8, "{}") },
+        } }));
+
+        const ok_param = try harness.call(.{ .action_run = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .name = try testing.allocator.dupe(u8, "param.act"),
+            .args = .{ .text = try testing.allocator.dupe(u8, "{\"target\":\"d1\"}") },
+        } });
+        try testing.expect(ok_param.outcome == .result);
+
+        const opt_resp = try harness.call(.{ .action_options = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .name = try testing.allocator.dupe(u8, "param.act"),
+            .param = try testing.allocator.dupe(u8, "target"),
+            .args = .{ .text = try testing.allocator.dupe(u8, "{\"prev\":1}") },
+        } });
+        try testing.expect(opt_resp.outcome == .result);
+        const res = opt_resp.outcome.result.action_options;
+        try testing.expectEqual(@as(usize, 1), res.options.len);
+        try testing.expectEqualStrings("From prev", res.options[0].label);
+        try testing.expectEqualStrings("\"p1\"", res.options[0].value.text);
+        try testing.expectEqualSlices(u32, &.{0}, res.selected);
+
+        try testing.expectEqual(.unknown_action, try harness.roundTrip(.{ .action_options = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .name = try testing.allocator.dupe(u8, "param.act"),
+            .param = try testing.allocator.dupe(u8, "note"),
+        } }));
     }
 }
 

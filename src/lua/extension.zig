@@ -13,6 +13,7 @@ const lua = @import("lua.zig");
 const LuaActor = @import("LuaActor.zig");
 const Locked = @import("../base/Locked.zig").Locked;
 const trace = @import("../base/trace.zig");
+const owned = @import("../base/owned.zig");
 const mcp = @import("../tools/mcp.zig");
 const models = @import("../providers/models.zig");
 const meter = @import("../protocol/meter.zig");
@@ -199,11 +200,18 @@ pub const Host = struct {
         };
     };
 
+    const CustomActionParam = struct {
+        param: actions.Param,
+        options_ref: ?i32 = null,
+    };
+
     const CustomAction = struct {
         name: []const u8,
         label: []const u8,
         description: []const u8,
         ui: []const []const u8 = &.{},
+        visibility: actions.Visibility = .both,
+        params: []const CustomActionParam = &.{},
         function: i32,
 
         fn deinit(self: CustomAction, gpa: Allocator) void {
@@ -212,6 +220,8 @@ pub const Host = struct {
             gpa.free(self.description);
             for (self.ui) |name| gpa.free(name);
             gpa.free(self.ui);
+            for (self.params) |entry| owned.deinit(gpa, entry.param);
+            gpa.free(self.params);
         }
     };
 
@@ -1961,9 +1971,11 @@ pub const Host = struct {
         return .{
             .ctx = self,
             .call = callBound,
+            .call_options = callBoundOptions,
             .stop = stopKeys,
             .list = listCustomActions,
             .lookup = lookupCustomAction,
+            .lookup_param = lookupCustomActionParam,
             .set_changed = setActionsChanged,
         };
     }
@@ -1983,14 +1995,18 @@ pub const Host = struct {
         for (self.custom_actions.items, out) |entry, *dst| {
             const ui = try arena.alloc([]const u8, entry.ui.len);
             for (entry.ui, ui) |name, *ui_dst| ui_dst.* = try arena.dupe(u8, name);
+            const params = try arena.alloc(actions.Param, entry.params.len);
+            for (entry.params, params) |p, *p_dst| p_dst.* = try owned.dupe(arena, p.param);
             dst.* = .{
                 .available = .{
                     .name = try arena.dupe(u8, entry.name),
                     .label = try arena.dupe(u8, entry.label),
                     .description = try arena.dupe(u8, entry.description),
                     .source = .extension,
+                    .params = params,
                 },
                 .ui = ui,
+                .visibility = entry.visibility,
             };
         }
         return out;
@@ -2006,6 +2022,20 @@ pub const Host = struct {
         return null;
     }
 
+    fn lookupCustomActionParam(ctx: *anyopaque, name: []const u8, param: []const u8) ?i32 {
+        const self: *Host = @ptrCast(@alignCast(ctx));
+        self.custom_actions_lock.lockUncancelable(self.io);
+        defer self.custom_actions_lock.unlock(self.io);
+        for (self.custom_actions.items) |entry| {
+            if (!std.mem.eql(u8, entry.name, name)) continue;
+            for (entry.params) |p| {
+                if (std.mem.eql(u8, p.param.name, param)) return p.options_ref;
+            }
+            return null;
+        }
+        return null;
+    }
+
     fn callBound(
         ctx: *anyopaque,
         function: i32,
@@ -2013,6 +2043,29 @@ pub const Host = struct {
         peer: ?u32,
         agent: []const u8,
         done: actions.Caller.Done,
+    ) error{OutOfMemory}!void {
+        return callBoundMode(ctx, function, args_json, peer, agent, done, .execute);
+    }
+
+    fn callBoundOptions(
+        ctx: *anyopaque,
+        function: i32,
+        args_json: []const u8,
+        peer: ?u32,
+        agent: []const u8,
+        done: actions.Caller.Done,
+    ) error{OutOfMemory}!void {
+        return callBoundMode(ctx, function, args_json, peer, agent, done, .options);
+    }
+
+    fn callBoundMode(
+        ctx: *anyopaque,
+        function: i32,
+        args_json: []const u8,
+        peer: ?u32,
+        agent: []const u8,
+        done: actions.Caller.Done,
+        mode: BoundRun.Mode,
     ) error{OutOfMemory}!void {
         const self: *Host = @ptrCast(@alignCast(ctx));
         const posted = try Posted.create(self, .task, null, null);
@@ -2026,6 +2079,7 @@ pub const Host = struct {
             .agent_id = try arena.dupe(u8, agent),
             .arena = arena,
             .done = done,
+            .mode = mode,
         } };
         self.post(posted, BoundRun, &posted.run.key);
     }
@@ -5000,6 +5054,8 @@ fn timerCancel(state_or_null: ?State) callconv(.c) c_int {
 }
 
 const BoundRun = struct {
+    const Mode = enum { execute, options };
+
     host: *const Host,
     function: i32,
     args_json: []const u8,
@@ -5007,6 +5063,7 @@ const BoundRun = struct {
     agent_id: []const u8,
     arena: Allocator,
     done: actions.Caller.Done,
+    mode: Mode = .execute,
     result_json: []const u8 = "",
     encode_error: ?[]const u8 = null,
 
@@ -5031,29 +5088,346 @@ const BoundRun = struct {
     fn finish(ctx: *anyopaque, state: State, results: c_int) void {
         const self: *BoundRun = @ptrCast(@alignCast(ctx));
         if (results < 1 or c.lua_isnoneornil(state, -results)) return;
-        var problem: []const u8 = "";
-        self.result_json = lua.toJson(self.arena, state, -results, &problem) catch |err| switch (err) {
-            error.OutOfMemory => {
-                self.encode_error = "out of memory";
-                return;
+        switch (self.mode) {
+            .execute => {
+                var problem: []const u8 = "";
+                self.result_json = lua.toJson(self.arena, state, -results, &problem) catch |err| switch (err) {
+                    error.OutOfMemory => {
+                        self.encode_error = "out of memory";
+                        return;
+                    },
+                    error.Unsupported => {
+                        self.encode_error = self.arena.print(
+                            "action return value cannot be encoded as JSON: {s}",
+                            .{problem},
+                        ) catch "unsupported return value";
+                        return;
+                    },
+                };
             },
-            error.Unsupported => {
-                self.encode_error = self.arena.print(
-                    "action return value cannot be encoded as JSON: {s}",
-                    .{problem},
-                ) catch "unsupported return value";
-                return;
+            .options => {
+                var problem: []const u8 = "";
+                const parsed = parseDynamicOptionsResult(self.arena, state, -results, &problem) catch |err| {
+                    self.encode_error = if (problem.len > 0) problem else @errorName(err);
+                    return;
+                };
+                self.result_json = std.json.Stringify.valueAlloc(self.arena, parsed, .{}) catch {
+                    self.encode_error = "out of memory";
+                    return;
+                };
             },
-        };
+        }
     }
 };
 
+fn parseParamOptionsList(
+    arena: Allocator,
+    state: State,
+    table_index: c_int,
+    problem: *[]const u8,
+) error{ OutOfMemory, Invalid }![]const actions.ParamOption {
+    const abs = c.lua_absindex(state, table_index);
+    const len = c.lua_rawlen(state, abs);
+    const opts = try arena.alloc(actions.ParamOption, len);
+    for (opts, 1..) |*dst, pos| {
+        const kind = c.lua_rawgeti(state, abs, @intCast(pos));
+        defer c.lua_settop(state, -2);
+        switch (kind) {
+            c.LUA_TSTRING => {
+                const label = lua.string(state, -1) orelse {
+                    problem.* = "option must be a string or table";
+                    return error.Invalid;
+                };
+                if (label.len == 0) {
+                    problem.* = "option label must not be empty";
+                    return error.Invalid;
+                }
+                dst.* = .{ .label = try arena.dupe(u8, label) };
+            },
+            c.LUA_TTABLE => {
+                const lbl_kind = c.lua_getfield(state, -1, "label");
+                if (lbl_kind != c.LUA_TSTRING) {
+                    c.lua_settop(state, -2);
+                    problem.* = "option label must be a non-empty string";
+                    return error.Invalid;
+                }
+                const label = lua.string(state, -1) orelse "";
+                c.lua_settop(state, -2);
+                if (label.len == 0) {
+                    problem.* = "option label must be a non-empty string";
+                    return error.Invalid;
+                }
+                var detail: []const u8 = "";
+                const det_kind = c.lua_getfield(state, -1, "detail");
+                if (det_kind == c.LUA_TSTRING) {
+                    if (lua.string(state, -1)) |s| detail = try arena.dupe(u8, s);
+                } else if (det_kind != c.LUA_TNIL) {
+                    c.lua_settop(state, -2);
+                    problem.* = "option detail must be a string";
+                    return error.Invalid;
+                }
+                c.lua_settop(state, -2);
+
+                var value_text: []const u8 = "";
+                const val_kind = c.lua_getfield(state, -1, "value");
+                if (val_kind != c.LUA_TNIL) {
+                    var enc_err: []const u8 = "";
+                    value_text = lua.toJson(arena, state, -1, &enc_err) catch |err| switch (err) {
+                        error.OutOfMemory => {
+                            c.lua_settop(state, -2);
+                            return error.OutOfMemory;
+                        },
+                        error.Unsupported => {
+                            c.lua_settop(state, -2);
+                            problem.* = if (enc_err.len > 0) enc_err else "option value cannot be encoded as JSON";
+                            return error.Invalid;
+                        },
+                    };
+                }
+                c.lua_settop(state, -2);
+                dst.* = .{
+                    .label = try arena.dupe(u8, label),
+                    .detail = detail,
+                    .value = .{ .text = value_text },
+                };
+            },
+            else => {
+                problem.* = "option must be a string or table";
+                return error.Invalid;
+            },
+        }
+    }
+    return opts;
+}
+
+fn parseSelectedIndices(
+    arena: Allocator,
+    state: State,
+    table_index: c_int,
+    option_count: usize,
+    problem: *[]const u8,
+) error{ OutOfMemory, Invalid }![]const u32 {
+    const abs = c.lua_absindex(state, table_index);
+    const kind = c.lua_getfield(state, abs, "selected");
+    defer c.lua_settop(state, -2);
+    switch (kind) {
+        c.LUA_TNIL => return &.{},
+        c.LUA_TNUMBER => {
+            var is_int: c_int = 0;
+            const raw = c.lua_tointegerx(state, -1, &is_int);
+            if (is_int == 0 or raw < 1 or @as(u64, @intCast(raw)) > option_count) {
+                problem.* = "selected index out of range";
+                return error.Invalid;
+            }
+            const out = try arena.alloc(u32, 1);
+            out[0] = @intCast(raw - 1);
+            return out;
+        },
+        c.LUA_TTABLE => {
+            const len = c.lua_rawlen(state, -1);
+            const out = try arena.alloc(u32, len);
+            for (out, 1..) |*dst, pos| {
+                const ek = c.lua_rawgeti(state, -1, @intCast(pos));
+                defer c.lua_settop(state, -2);
+                if (ek != c.LUA_TNUMBER) {
+                    problem.* = "selected entries must be integers";
+                    return error.Invalid;
+                }
+                var is_int: c_int = 0;
+                const raw = c.lua_tointegerx(state, -1, &is_int);
+                if (is_int == 0 or raw < 1 or @as(u64, @intCast(raw)) > option_count) {
+                    problem.* = "selected index out of range";
+                    return error.Invalid;
+                }
+                dst.* = @intCast(raw - 1);
+            }
+            return out;
+        },
+        else => {
+            problem.* = "selected must be an integer or list of integers";
+            return error.Invalid;
+        },
+    }
+}
+
+fn parseDynamicOptionsResult(
+    arena: Allocator,
+    state: State,
+    idx: c_int,
+    problem: *[]const u8,
+) error{ OutOfMemory, Invalid }!actions.OptionsResult {
+    const abs = c.lua_absindex(state, idx);
+    if (c.lua_type(state, abs) != c.LUA_TTABLE) {
+        problem.* = "options callback must return a table";
+        return error.Invalid;
+    }
+    const opts_kind = c.lua_getfield(state, abs, "options");
+    if (opts_kind == c.LUA_TNIL) {
+        c.lua_settop(state, -2);
+        const has_meta = blk: {
+            for ([_][*:0]const u8{ "selected", "value", "placeholder" }) |field| {
+                const fk = c.lua_getfield(state, abs, field);
+                c.lua_settop(state, -2);
+                if (fk != c.LUA_TNIL) break :blk true;
+            }
+            break :blk false;
+        };
+        if (!has_meta) {
+            const opts = try parseParamOptionsList(arena, state, abs, problem);
+            return .{ .options = opts };
+        }
+    } else if (opts_kind != c.LUA_TTABLE) {
+        c.lua_settop(state, -2);
+        problem.* = "options field must be a list";
+        return error.Invalid;
+    } else {
+        const opts = try parseParamOptionsList(arena, state, -1, problem);
+        c.lua_settop(state, -2);
+        const selected = try parseSelectedIndices(arena, state, abs, opts.len, problem);
+        const value = try readOptionalString(arena, state, abs, "value", problem);
+        const placeholder = try readOptionalString(arena, state, abs, "placeholder", problem);
+        return .{ .options = opts, .selected = selected, .value = value, .placeholder = placeholder };
+    }
+    const value = try readOptionalString(arena, state, abs, "value", problem);
+    const placeholder = try readOptionalString(arena, state, abs, "placeholder", problem);
+    return .{ .value = value, .placeholder = placeholder };
+}
+
+fn readOptionalString(
+    arena: Allocator,
+    state: State,
+    table_index: c_int,
+    field: [*:0]const u8,
+    problem: *[]const u8,
+) error{ OutOfMemory, Invalid }![]const u8 {
+    const kind = c.lua_getfield(state, table_index, field);
+    defer c.lua_settop(state, -2);
+    if (kind == c.LUA_TNIL) return "";
+    if (kind != c.LUA_TSTRING) {
+        problem.* = "field must be a string";
+        return error.Invalid;
+    }
+    const s = lua.string(state, -1) orelse "";
+    return arena.dupe(u8, s);
+}
+
+fn readActionVisibility(state: State, index: c_int) actions.Visibility {
+    const kind = c.lua_getfield(state, index, "visibility");
+    defer c.lua_settop(state, -2);
+    if (kind == c.LUA_TNIL) return .both;
+    if (kind != c.LUA_TSTRING) {
+        lua.raise(state, "jig.action: visibility must be 'both', 'user', or 'lua'", .{});
+    }
+    const raw = lua.string(state, -1) orelse "";
+    if (std.mem.eql(u8, raw, "both")) return .both;
+    if (std.mem.eql(u8, raw, "user")) return .user;
+    if (std.mem.eql(u8, raw, "lua")) return .lua;
+    lua.raise(state, "jig.action: visibility must be 'both', 'user', or 'lua'", .{});
+}
+
+fn readOptionalBool(state: State, index: c_int, field: [*:0]const u8, default_val: bool) bool {
+    const kind = c.lua_getfield(state, index, field);
+    defer c.lua_settop(state, -2);
+    if (kind == c.LUA_TNIL) return default_val;
+    if (kind != c.LUA_TBOOLEAN) {
+        lua.raise(state, "jig.action: {s} must be a boolean", .{std.mem.span(field)});
+    }
+    return c.lua_toboolean(state, -1) != 0;
+}
+
+fn readActionParams(state: State, arena: Allocator, index: c_int) []const Host.CustomActionParam {
+    const kind = c.lua_getfield(state, index, "params");
+    defer c.lua_settop(state, -2);
+    if (kind == c.LUA_TNIL) return &.{};
+    if (kind != c.LUA_TTABLE) lua.raise(state, "jig.action: params must be a list", .{});
+    const len = c.lua_rawlen(state, -1);
+    if (len == 0) return &.{};
+    const out = arena.alloc(Host.CustomActionParam, len) catch outOfMemory(state);
+    for (out, 1..) |*dst, pos| {
+        const elem = c.lua_rawgeti(state, -1, @intCast(pos));
+        defer c.lua_settop(state, -2);
+        if (elem != c.LUA_TTABLE) lua.raise(state, "jig.action: each param must be a table", .{});
+        const p_idx = c.lua_gettop(state);
+        const pname = textField(state, arena, p_idx, "jig.action", "name", true) orelse "";
+        if (pname.len == 0) lua.raise(state, "jig.action: param name must not be empty", .{});
+        for (out[0 .. pos - 1]) |prev| {
+            if (std.mem.eql(u8, prev.param.name, pname)) {
+                lua.raise(state, "jig.action: duplicate param {s}", .{pname});
+            }
+        }
+        const plabel = textField(state, arena, p_idx, "jig.action", "label", false) orelse "";
+        const pdesc = textField(state, arena, p_idx, "jig.action", "description", false) orelse "";
+        const required = readOptionalBool(state, p_idx, "required", true);
+        const prompt = readOptionalBool(state, p_idx, "prompt", required);
+        const placeholder = textField(state, arena, p_idx, "jig.action", "placeholder", false) orelse "";
+        const value = textField(state, arena, p_idx, "jig.action", "value", false) orelse "";
+        const multiple = readOptionalBool(state, p_idx, "multiple", false);
+        const custom = readOptionalBool(state, p_idx, "custom", false);
+        const skip_single = readOptionalBool(state, p_idx, "skipsingle", false);
+
+        var param_kind: actions.Param.Kind = .text;
+        var dynamic = false;
+        var static_opts: []const actions.ParamOption = &.{};
+        var selected: []const u32 = &.{};
+        var options_ref: ?i32 = null;
+
+        const opts_kind = c.lua_getfield(state, p_idx, "options");
+        switch (opts_kind) {
+            c.LUA_TNIL => c.lua_settop(state, -2),
+            c.LUA_TFUNCTION => {
+                param_kind = .choice;
+                dynamic = true;
+                options_ref = c.luaL_ref(state, c.LUA_REGISTRYINDEX);
+            },
+            c.LUA_TTABLE => {
+                param_kind = .choice;
+                var problem: []const u8 = "";
+                static_opts = parseParamOptionsList(arena, state, -1, &problem) catch |err| {
+                    c.lua_settop(state, -2);
+                    if (err == error.OutOfMemory) outOfMemory(state);
+                    lua.raise(state, "jig.action: {s}", .{problem});
+                };
+                c.lua_settop(state, -2);
+                selected = parseSelectedIndices(arena, state, p_idx, static_opts.len, &problem) catch |err| {
+                    if (err == error.OutOfMemory) outOfMemory(state);
+                    lua.raise(state, "jig.action: {s}", .{problem});
+                };
+            },
+            else => {
+                c.lua_settop(state, -2);
+                lua.raise(state, "jig.action: param options must be a list or function", .{});
+            },
+        }
+
+        dst.* = .{
+            .param = .{
+                .name = pname,
+                .label = plabel,
+                .description = pdesc,
+                .kind = param_kind,
+                .required = required,
+                .prompt = prompt,
+                .placeholder = placeholder,
+                .value = value,
+                .options = static_opts,
+                .selected = selected,
+                .multiple = multiple,
+                .custom = custom,
+                .skip_single = skip_single,
+                .dynamic = dynamic,
+            },
+            .options_ref = options_ref,
+        };
+    }
+    return out;
+}
+
 fn registerAction(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
+    const state = state_or_null orelse return 0;
     const host = Host.of(state);
     const arena = host.jobArena();
     c.luaL_checktype(state, 1, c.LUA_TTABLE);
-    const name = textField(state, arena, 1, "jig.action", "name", true).?;
+    const name = textField(state, arena, 1, "jig.action", "name", true) orelse "";
     if (name.len == 0) lua.raise(state, "jig.action: name must not be empty", .{});
     var parts = std.mem.splitScalar(u8, name, '.');
     while (parts.next()) |part| {
@@ -5070,15 +5444,19 @@ fn registerAction(state_or_null: ?State) callconv(.c) c_int {
             lua.raise(state, "jig.action: {s} is reserved", .{name});
         }
     }
-    const label = textField(state, arena, 1, "jig.action", "label", true).?;
-    if (label.len == 0) lua.raise(state, "jig.action: label must not be empty", .{});
+    const visibility = readActionVisibility(state, 1);
+    const label = textField(state, arena, 1, "jig.action", "label", visibility.allowsUser()) orelse "";
+    if (visibility.allowsUser() and label.len == 0) {
+        lua.raise(state, "jig.action: label must not be empty", .{});
+    }
     const description = textField(state, arena, 1, "jig.action", "description", false) orelse "";
     const ui = readActionUi(state, arena, 1);
+    const params = readActionParams(state, arena, 1);
     if (c.lua_getfield(state, 1, "execute") != c.LUA_TFUNCTION) {
         lua.raise(state, "jig.action: execute must be a function", .{});
     }
     const ref = c.luaL_ref(state, c.LUA_REGISTRYINDEX);
-    storeCustomAction(host, name, label, description, ui, ref) catch {
+    storeCustomAction(host, name, label, description, ui, visibility, params, ref) catch {
         c.luaL_unref(state, c.LUA_REGISTRYINDEX, ref);
         outOfMemory(state);
     };
@@ -5130,6 +5508,8 @@ fn storeCustomAction(
     label: []const u8,
     description: []const u8,
     ui: []const []const u8,
+    visibility: actions.Visibility,
+    params: []const Host.CustomActionParam,
     ref: i32,
 ) Allocator.Error!void {
     const owned_name = try host.gpa.dupe(u8, name);
@@ -5148,18 +5528,32 @@ fn storeCustomAction(
         dst.* = try host.gpa.dupe(u8, entry);
         ui_done += 1;
     }
+    const owned_params = try host.gpa.alloc(Host.CustomActionParam, params.len);
+    var params_done: usize = 0;
+    errdefer {
+        for (owned_params[0..params_done]) |entry| owned.deinit(host.gpa, entry.param);
+        host.gpa.free(owned_params);
+    }
+    for (params, owned_params) |entry, *dst| {
+        dst.* = .{
+            .param = try owned.dupe(host.gpa, entry.param),
+            .options_ref = entry.options_ref,
+        };
+        params_done += 1;
+    }
 
     host.custom_actions_lock.lockUncancelable(host.io);
     defer host.custom_actions_lock.unlock(host.io);
     for (host.custom_actions.items) |*existing| {
         if (!std.mem.eql(u8, existing.name, owned_name)) continue;
-        // Keep the old Lua registry ref alive in case a queued run still holds it.
         existing.deinit(host.gpa);
         existing.* = .{
             .name = owned_name,
             .label = owned_label,
             .description = owned_desc,
             .ui = owned_ui,
+            .visibility = visibility,
+            .params = owned_params,
             .function = ref,
         };
         return;
@@ -5169,6 +5563,8 @@ fn storeCustomAction(
         .label = owned_label,
         .description = owned_desc,
         .ui = owned_ui,
+        .visibility = visibility,
+        .params = owned_params,
         .function = ref,
     });
 }
@@ -12941,6 +13337,173 @@ test "jig.action registers, replaces, validates and exposes custom actions" {
             "jig.action { name = 'ok', label = 'Ok', ui = { '' }, execute = function() end }",
             "jig.action { name = 'ok', label = 'Ok', ui = { 1 }, execute = function() end }",
             "jig.action { name = 'ok', label = 'Ok', ui = 42, execute = function() end }",
+        };
+        for (invalid) |code| {
+            const before = t.host.notices.items.len;
+            try t.load(code);
+            try testing.expect(t.host.notices.items.len > before);
+        }
+    }
+}
+
+test "jig.action supports visibility and declarative params with static and dynamic options" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+
+        try t.loadClean(
+            \\jig.action {
+            \\  name = "internal.cb",
+            \\  visibility = "lua",
+            \\  execute = function(_, args) return args end,
+            \\}
+            \\jig.action {
+            \\  name = "user.only",
+            \\  label = "User only",
+            \\  visibility = "user",
+            \\  execute = function() end,
+            \\}
+            \\jig.action {
+            \\  name = "thread.open",
+            \\  label = "Open thread",
+            \\  params = {
+            \\    {
+            \\      name = "space",
+            \\      label = "Space",
+            \\      options = {
+            \\        "alpha",
+            \\        { label = "Beta", detail = "Second space", value = { id = 2 } },
+            \\      },
+            \\      selected = 2,
+            \\      skipsingle = true,
+            \\    },
+            \\    {
+            \\      name = "thread",
+            \\      label = "Thread",
+            \\      custom = true,
+            \\      placeholder = "Pick or paste ID",
+            \\      options = function(_, args)
+            \\        local sp = args and args.space or "none"
+            \\        return {
+            \\          options = {
+            \\            { label = "Latest in " .. tostring(sp), value = "t-1" },
+            \\          },
+            \\          selected = 1,
+            \\          placeholder = "Thread for " .. tostring(sp),
+            \\        }
+            \\      end,
+            \\    },
+            \\    {
+            \\      name = "note",
+            \\      required = false,
+            \\      prompt = true,
+            \\      value = "hi",
+            \\      placeholder = "Optional note",
+            \\    },
+            \\  },
+            \\  execute = function(_, args) return args end,
+            \\}
+        );
+
+        const caller = t.host.caller();
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const list = try caller.list.?(caller.ctx, arena_state.allocator());
+        try testing.expectEqual(@as(usize, 3), list.len);
+
+        try testing.expectEqual(actions.Visibility.lua, list[0].visibility);
+        try testing.expectEqualStrings("", list[0].available.label);
+
+        try testing.expectEqual(actions.Visibility.user, list[1].visibility);
+        try testing.expectEqualStrings("User only", list[1].available.label);
+
+        try testing.expectEqual(actions.Visibility.both, list[2].visibility);
+        const params = list[2].available.params;
+        try testing.expectEqual(@as(usize, 3), params.len);
+
+        try testing.expectEqualStrings("space", params[0].name);
+        try testing.expectEqual(actions.Param.Kind.choice, params[0].kind);
+        try testing.expect(params[0].required);
+        try testing.expect(params[0].prompt);
+        try testing.expect(params[0].skip_single);
+        try testing.expect(!params[0].dynamic);
+        try testing.expectEqual(@as(usize, 2), params[0].options.len);
+        try testing.expectEqualStrings("alpha", params[0].options[0].label);
+        try testing.expectEqualStrings("", params[0].options[0].value.text);
+        try testing.expectEqualStrings("Beta", params[0].options[1].label);
+        try testing.expectEqualStrings("Second space", params[0].options[1].detail);
+        try testing.expectEqualStrings("{\"id\":2}", params[0].options[1].value.text);
+        try testing.expectEqualSlices(u32, &.{1}, params[0].selected);
+
+        try testing.expectEqualStrings("thread", params[1].name);
+        try testing.expectEqual(actions.Param.Kind.choice, params[1].kind);
+        try testing.expect(params[1].dynamic);
+        try testing.expect(params[1].custom);
+        try testing.expectEqual(@as(usize, 0), params[1].options.len);
+
+        try testing.expectEqualStrings("note", params[2].name);
+        try testing.expectEqual(actions.Param.Kind.text, params[2].kind);
+        try testing.expect(!params[2].required);
+        try testing.expect(params[2].prompt);
+        try testing.expectEqualStrings("hi", params[2].value);
+        try testing.expectEqualStrings("Optional note", params[2].placeholder);
+
+        const opt_ref = caller.lookup_param.?(caller.ctx, "thread.open", "thread").?;
+        const Wait = struct {
+            const Self = @This();
+            io: Io,
+            event: Io.Event = .unset,
+            outcome: ?actions.Caller.Outcome = null,
+            fn run(ctx: *anyopaque, outcome: actions.Caller.Outcome) void {
+                const self: *Self = @ptrCast(@alignCast(ctx));
+                self.outcome = switch (outcome) {
+                    .ok => |text| .{ .ok = testing.allocator.dupe(u8, text) catch unreachable },
+                    .err => |text| .{ .err = testing.allocator.dupe(u8, text) catch unreachable },
+                };
+                self.event.set(self.io);
+            }
+        };
+        var wait: Wait = .{ .io = io };
+        try caller.call_options.?(
+            caller.ctx,
+            opt_ref,
+            "{\"space\":\"alpha\"}",
+            null,
+            "",
+            .{ .ctx = &wait, .run = Wait.run },
+        );
+        try wait.event.wait(io);
+        defer switch (wait.outcome.?) {
+            .ok => |s| testing.allocator.free(s),
+            .err => |s| testing.allocator.free(s),
+        };
+        const parsed = try std.json.parseFromSlice(
+            actions.OptionsResult,
+            testing.allocator,
+            wait.outcome.?.ok,
+            .{},
+        );
+        defer parsed.deinit();
+        try testing.expectEqual(@as(usize, 1), parsed.value.options.len);
+        try testing.expectEqualStrings("Latest in alpha", parsed.value.options[0].label);
+        try testing.expectEqualStrings("\"t-1\"", parsed.value.options[0].value.text);
+        try testing.expectEqualSlices(u32, &.{0}, parsed.value.selected);
+        try testing.expectEqualStrings("Thread for alpha", parsed.value.placeholder);
+
+        const invalid = [_][]const u8{
+            "jig.action { name = 'b1', label = 'x', visibility = 'bogus', execute = function() end }",
+            "jig.action { name = 'b2', visibility = 'user', execute = function() end }",
+            "jig.action { name = 'b3', execute = function() end }",
+            "jig.action { name = 'b4', label = 'x', params = 'no', execute = function() end }",
+            "jig.action { name = 'b5', label = 'x', params = { { name = '' } }, execute = function() end }",
+            "jig.action { name = 'b6', label = 'x', params = {{name='a'},{name='a'}}, execute = function() end }",
+            "jig.action { name = 'b7', label = 'x', params = {{name='a', options=123}}, execute = function() end }",
+            "jig.action{name='b8',label='x',params={{name='a',options={'x'},selected=0}},execute=function() end}",
+            "jig.action{name='b9',label='x',params={{name='a',options={'x'},selected=2}},execute=function() end}",
         };
         for (invalid) |code| {
             const before = t.host.notices.items.len;

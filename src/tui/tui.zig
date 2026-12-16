@@ -1896,6 +1896,7 @@ pub const Tui = struct {
                     }
                 },
                 .action_run => |json| if (json.text.len > 0) self.gpa.free(json.text),
+                .action_options => |opts| opts.deinit(self.gpa),
                 .detach,
                 .subscribe,
                 .event_send,

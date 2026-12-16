@@ -1761,7 +1761,18 @@ pub fn main(core: *Core, root: *Session) void {
                 self.functions -= 1;
                 if (ended.reply) |reply| {
                     switch (ended.outcome) {
-                        .ok => |json| self.answer(reply, .{ .action_run = .{ .text = json } }),
+                        .ok => |json| switch (ended.kind) {
+                            .run => self.answer(reply, .{ .action_run = .{ .text = json } }),
+                            .options => {
+                                defer if (json.len > 0) core.gpa.free(json);
+                                const parsed = parseActionOptions(core.gpa, json) catch |err| {
+                                    self.failMessage(reply, .action_failed, @errorName(err));
+                                    self.publish();
+                                    return;
+                                };
+                                self.answer(reply, .{ .action_options = parsed });
+                            },
+                        },
                         .err => |msg| {
                             defer if (msg.len > 0) core.gpa.free(msg);
                             self.failMessage(reply, .action_failed, msg);
@@ -2871,7 +2882,15 @@ fn publishFor(self: *Loop, agent: *Node, force: bool) void {
 
     const copy = actions.copyConcat(core.gpa, builtin, custom_avail) catch return self.lose(agent, .actions);
     {
-        const shared = actions.copyList(core.gpa, copy) catch {
+        var lua_custom: std.ArrayList(actions.Available) = .empty;
+        for (custom) |entry| {
+            if (!entry.visibility.allowsLua()) continue;
+            lua_custom.append(arena_state.allocator(), entry.available) catch {
+                actions.freeList(core.gpa, copy);
+                return self.lose(agent, .actions);
+            };
+        }
+        const shared = actions.copyConcat(core.gpa, builtin, lua_custom.items) catch {
             actions.freeList(core.gpa, copy);
             return self.lose(agent, .actions);
         };
@@ -3083,15 +3102,23 @@ fn steer(self: *Loop, agent: *Node) bool {
     return true;
 }
 
-const ActionRun = enum { ran, pending, unknown, busy };
+const ActionRun = enum { ran, pending, unknown, invalid, busy };
 
 const ActionCaller = union(enum) {
     core,
     client: struct {
         serial: u32,
         ui_name: ?[]const u8,
+        surface: []const u8 = "",
     },
 };
+
+fn parseActionOptions(gpa: std.mem.Allocator, json: []const u8) !actions.OptionsResult {
+    if (json.len == 0) return .{};
+    var parsed = try std.json.parseFromSlice(actions.OptionsResult, gpa, json, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    return deep.dupe(gpa, parsed.value);
+}
 
 fn runNamedAction(
     self: *Loop,
@@ -3103,11 +3130,17 @@ fn runNamedAction(
     reply: ?Reply,
 ) ActionRun {
     if (self.runAction(agent, from, name, call_id, args_json)) return .ran;
-    switch (from) {
-        .core => {},
-        .client => |client| for (self.custom_actions) |entry| {
-            if (std.mem.eql(u8, entry.available.name, name) and !entry.allows(client.ui_name)) return .unknown;
-        },
+    for (self.custom_actions) |entry| {
+        if (!std.mem.eql(u8, entry.available.name, name)) continue;
+        switch (from) {
+            .core => if (!entry.visibility.allowsLua()) return .unknown,
+            .client => |client| {
+                if (!entry.allows(client.ui_name)) return .unknown;
+                if (client.surface.len > 0 and !entry.visibility.allowsLua()) return .unknown;
+            },
+        }
+        if (!actions.hasRequiredArgs(self.core.gpa, entry.available.params, args_json)) return .invalid;
+        break;
     }
     const core = self.core;
     const caller = core.caller orelse return .unknown;
@@ -3119,6 +3152,36 @@ fn runNamedAction(
     };
     const done = core.actionDone(reply) catch return .busy;
     caller.call(caller.ctx, function, args_json, peer, agent.id, done) catch {
+        core.cancelActionDone(done);
+        return .busy;
+    };
+    self.functions += 1;
+    self.publish();
+    return .pending;
+}
+
+fn runActionOptions(
+    self: *Loop,
+    agent: *Node,
+    serial: u32,
+    ui_name: ?[]const u8,
+    name: []const u8,
+    param: []const u8,
+    args_json: []const u8,
+    reply: Reply,
+) ActionRun {
+    for (self.custom_actions) |entry| {
+        if (!std.mem.eql(u8, entry.available.name, name)) continue;
+        if (!entry.allows(ui_name)) return .unknown;
+        break;
+    }
+    const core = self.core;
+    const caller = core.caller orelse return .unknown;
+    const lookup_param = caller.lookup_param orelse return .unknown;
+    const call_options = caller.call_options orelse return .unknown;
+    const function = lookup_param(caller.ctx, name, param) orelse return .unknown;
+    const done = core.actionOptionsDone(reply) catch return .busy;
+    call_options(caller.ctx, function, args_json, serial, agent.id, done) catch {
         core.cancelActionDone(done);
         return .busy;
     };
@@ -3272,7 +3335,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
     };
 
     switch (request.method) {
-        .action_run, .dialog_reply, .action_reply => if (!self.clients.isAttached(incoming.from)) {
+        .action_run, .action_options, .dialog_reply, .action_reply => if (!self.clients.isAttached(incoming.from)) {
             request.deinit(self.core.gpa);
             return self.fail(reply, .not_attached);
         },
@@ -3328,7 +3391,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             const ui_name = self.clients.uiName(reply.to.serial);
             switch (self.runNamedAction(
                 agent,
-                .{ .client = .{ .serial = reply.to.serial, .ui_name = ui_name } },
+                .{ .client = .{ .serial = reply.to.serial, .ui_name = ui_name, .surface = action.surface } },
                 action.name,
                 action.call_id,
                 action.args.text,
@@ -3337,7 +3400,30 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
                 .ran => self.answer(reply, .{ .action_run = .{} }),
                 .pending => {},
                 .busy => self.fail(reply, .busy),
+                .invalid => self.fail(reply, .invalid),
                 .unknown => self.fail(reply, .unknown_action),
+            }
+        },
+        .action_options => |req| {
+            defer self.core.gpa.free(req.agent);
+            defer self.core.gpa.free(req.name);
+            defer self.core.gpa.free(req.param);
+            defer self.core.gpa.free(req.args.text);
+            const agent = self.agentWith(req.agent) orelse return self.fail(reply, .unknown_agent);
+            const ui_name = self.clients.uiName(reply.to.serial);
+            switch (self.runActionOptions(
+                agent,
+                reply.to.serial,
+                ui_name,
+                req.name,
+                req.param,
+                req.args.text,
+                reply,
+            )) {
+                .pending => {},
+                .busy => self.fail(reply, .busy),
+                .invalid => self.fail(reply, .invalid),
+                .ran, .unknown => self.fail(reply, .unknown_action),
             }
         },
         .action_reply => |action_reply| {
