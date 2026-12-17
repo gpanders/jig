@@ -30,7 +30,7 @@
         .{ .path = "providers/auth.zig", .lines = 8 },
         .{ .path = "providers/catalog.zig", .lines = 1 },
         .{ .path = "providers/chat_completions.zig", .lines = 3 },
-        .{ .path = "providers/config.zig", .lines = 10 },
+        .{ .path = "providers/config.zig", .lines = 9 },
         .{ .path = "providers/fake.zig", .lines = 2 },
         .{ .path = "providers/gemini.zig", .lines = 5 },
         .{ .path = "providers/http.zig", .lines = 6 },

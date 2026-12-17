@@ -14,7 +14,7 @@
             },
             .{
                 .name = "deepseek-v4.1-flash",
-                .id = "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
+                .id = "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
                 .levels = .{ .off = "none", .low = "low", .high = "high", .max = "max" },
                 .context_window = 1_048_576,
                 .cost = .{ .input = 0.3, .output = 1.2, .cache_read = 0.006 },
@@ -120,45 +120,6 @@
             .{ .name = "cf-aig-gateway-id", .value = "${CLOUDFLARE_GATEWAY_ID:-default}" },
         },
         .chat_completions = .{ .include_usage = true },
-        // Every model of workers-ai too.
-        .models = .{
-            .{
-                .name = "claude-opus-5.5",
-                .id = "anthropic/claude-opus-5.5",
-                // Room for adaptive thinking at high effort.
-                .max_output = 64_000,
-                .shape = .anthropic_messages,
-                .url = "../messages",
-                .levels = .{ .low = "low", .medium = "medium", .high = "high", .max = "max" },
-                .context_window = 1_000_000,
-                .cost = .{ .input = 4, .output = 20, .cache_read = 0.20, .cache_write = 5 },
-                .images = true,
-            },
-            .{
-                .name = "claude-sonnet-5.5",
-                .id = "anthropic/claude-sonnet-5.5",
-                .max_output = 64_000,
-                .shape = .anthropic_messages,
-                .url = "../messages",
-                .levels = .{ .off = "between_tools", .low = "low", .medium = "medium", .high = "high", .max = "max" },
-                .context_window = 1_000_000,
-                .cost = .{ .input = 2, .output = 10, .cache_read = 0.10, .cache_write = 2.5 },
-                .images = true,
-            },
-            .{
-                .name = "gpt-6.1-sol",
-                .id = "openai/gpt-6.1-sol",
-                // Reasoning counts against the limit.
-                .max_output = 64_000,
-                .shape = .openai_responses,
-                .url = "../responses",
-                .levels = .{ .low = "low", .medium = "medium", .high = "high" },
-                .context_window = 1_050_000,
-                // The price up to 272k prompt tokens.
-                .cost = .{ .input = 2, .output = 10, .cache_read = 0.10, .cache_write = 2.5 },
-                .images = true,
-            },
-        },
     },
     .{
         .name = "anthropic",

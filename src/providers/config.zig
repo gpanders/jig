@@ -766,7 +766,7 @@ test "built-in config provides Workers AI models" {
     try testing.expectEqual(0, built.notices.len);
 
     const deepseek = built.models[models.indexOf(built.models, "workers-ai/deepseek-v4.1-flash").?];
-    try testing.expectEqualStrings("@cf/deepseek-ai/deepseek-v4.1-flash-1017", deepseek.id);
+    try testing.expectEqualStrings("@cf/deepseek-ai/deepseek-v4.1-flash-1214", deepseek.id);
     try testing.expectEqual(1_048_576, deepseek.context_window);
     try testing.expectEqual(16 * 1024, deepseek.max_output);
     try testing.expectEqual(
@@ -834,26 +834,6 @@ test "built-in AI Gateway provider expands id and routes Anthropic and OpenAI mo
     for ([_][]const u8{ "deepseek-v4.1-flash", "gpt-oss-120b" }) |name| {
         try testing.expectEqual(2, models.count(built.models, name));
     }
-
-    const opus = built.models[models.indexOf(built.models, "claude-opus-5.5").?];
-    try testing.expectEqualStrings("anthropic/claude-opus-5.5", opus.id);
-    try testing.expectEqual(1_000_000, opus.context_window);
-    try testing.expectEqual(meter.Cost{ .input = 4, .output = 20, .cache_read = 0.2, .cache_write = 5 }, opus.cost.?);
-    try testing.expectEqual(models.Shape.anthropic_messages, opus.shape);
-    try testing.expectEqualStrings("https://api.cloudflare.com/client/v4/accounts/acct/ai/v1/messages", opus.url);
-    try testing.expectEqual(@as(?[]const u8, null), opus.levels.get(.off));
-    try testing.expectEqualStrings("high", opus.levels.get(.high).?);
-    try testing.expectEqualStrings("max", opus.levels.get(.max).?);
-    // Adaptive thinking at high effort needs room.
-    try testing.expectEqual(64_000, opus.max_output);
-    const sonnet = built.models[models.indexOf(built.models, "claude-sonnet-5.5").?];
-    try testing.expectEqualStrings("between_tools", sonnet.levels.get(.off).?);
-    try testing.expectEqual(models.Shape.chat_completions, qwen.shape);
-    const sol = built.models[models.indexOf(built.models, "gpt-6.1-sol").?];
-    try testing.expectEqualStrings("openai/gpt-6.1-sol", sol.id);
-    try testing.expectEqualStrings("high", sol.levels.get(.high).?);
-    try testing.expectEqual(models.Shape.openai_responses, sol.shape);
-    try testing.expectEqualStrings("https://api.cloudflare.com/client/v4/accounts/acct/ai/v1/responses", sol.url);
 
     try fixture.env.put("CLOUDFLARE_GATEWAY_ID", "mine");
     const named = try fixture.build(.{ .credentials = &builtin_credentials });
