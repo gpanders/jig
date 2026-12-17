@@ -2254,7 +2254,7 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
         .tool_result => |result| if (result.body.len > 0 and std.mem.endsWith(
             u8,
             result.body[0].bundle.plain() orelse "",
-            "fake.txt: the sandbox does not allow a write here",
+            ": the sandbox does not allow a write here",
         )) {
             try testing.expect(result.is_error);
             refused += 1;
@@ -2265,7 +2265,7 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
         },
         else => {},
     };
-    // The write and the edit of the script.
+    // The two writes of the script.
     try testing.expectEqual(2, refused);
     try testing.expect(told);
     try testing.expect(problem);

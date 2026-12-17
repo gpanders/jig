@@ -32,6 +32,6 @@ An MCP server provides tools over HTTP or standard input and output. jig connect
 
 A server that needs a login does not block prompts. jig shows a notice with the login link and continues. Calls to that server fail until the login is complete.
 
-MCP tools are visible only through the `lua` tool by default (section 8). A model can use a large server without its schemas in every request. Calls that the server marks as read-only can run at the same time.
+MCP tools are visible only through the `lua` tool by default (section 8). A model can use a large server without its schemas in every request.
 
 The provider interface is in [provider.zig](providers/provider.zig). The HTTP client is in [http.zig](net/http.zig). MCP is in [mcp.zig](tools/mcp.zig). Compaction is in [compaction.zig](core/compaction.zig).

@@ -1436,30 +1436,8 @@ fn trimJobSummary(raw: []const u8) []const u8 {
     return text;
 }
 
-/// Upper bound on concurrent tool calls executed in one batch.
-pub const max_concurrent_calls: u32 = 16;
-
-/// How many calls at the start of `calls` run at the same time: consecutive
-/// read-only calls, or consecutive calls of a same-tool concurrent tool (such
-/// as `agent`), up to `max_concurrent_calls`; otherwise one call.
-pub fn together(self: *const Session, calls: []const ToolCall) usize {
-    if (calls.len == 0) return 0;
-    const registry = self.core.currentRegistry();
-    const first = registry.find(calls[0].name) orelse return 1;
-    const mode = first.concurrency();
-    if (mode == .serial) return 1;
-    const limit = @min(calls.len, max_concurrent_calls);
-    var count: usize = 1;
-    while (count < limit) : (count += 1) {
-        const next = registry.find(calls[count].name) orelse break;
-        switch (mode) {
-            .serial => unreachable,
-            .read_only => if (next.concurrency() != .read_only) break,
-            .same_tool => if (!std.mem.eql(u8, next.name, first.name)) break,
-        }
-    }
-    return count;
-}
+/// Upper bound on tool calls executed at the same time in one batch.
+pub const max_concurrent_calls: usize = 16;
 
 fn callContext(
     self: *Session,
@@ -2033,13 +2011,14 @@ pub const Batch = struct {
         out_of_memory,
     };
 
-    /// The calls from `index` on in the current reply that run together.
+    /// The next calls from `index` on in the current reply that run together,
+    /// up to `max_concurrent_calls`.
     pub fn init(session: *Session, index: u32) !Batch {
         const gpa = session.core.gpa;
         const ctx = &session.run_context.?;
         const stream = &ctx.stream.?;
         const rest = stream.kept_calls[index..];
-        const calls = rest[0..session.together(rest)];
+        const calls = rest[0..@min(rest.len, max_concurrent_calls)];
         const results = try gpa.alloc(Outcome, calls.len);
         for (results) |*outcome| outcome.* = .{ .arena = .init(gpa) };
         return .{

@@ -79,10 +79,12 @@ pub const Fake = struct {
         return .stop;
     }
 
-    /// Writes, reads, edits and prints `fake.txt` in `cwd`.
+    /// Writes two files and prints two lines in `cwd`.
     fn toolTour(self: *Fake, out: provider.StreamSink) provider.StreamError!provider.Finish {
         var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
         const path = std.mem.print(&path_buffer, "{s}/fake.txt", .{self.cwd}) catch return error.Provider;
+        var other_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const other = std.mem.print(&other_buffer, "{s}/other.txt", .{self.cwd}) catch return error.Provider;
         // The sink copies each call, so the arguments can live on the stack.
         var buffers: [4][std.fs.max_path_bytes + 256]u8 = undefined;
         const calls = [_]struct { []const u8, []const u8, []const u8 }{
@@ -92,30 +94,34 @@ pub const Fake = struct {
                 std.mem.print(
                     &buffers[0],
                     "{f}",
-                    .{std.json.fmt(.{ .path = path, .content = "hi" }, .{})},
+                    .{std.json.fmt(.{ .path = path, .content = "ho" }, .{})},
                 ) catch return error.Provider,
             },
             .{
-                "call-read",
-                "read",
-                std.mem.print(&buffers[1], "{f}", .{std.json.fmt(.{ .path = path }, .{})}) catch return error.Provider,
+                "call-write-other",
+                "write",
+                std.mem.print(
+                    &buffers[1],
+                    "{f}",
+                    .{std.json.fmt(.{ .path = other, .content = "hi" }, .{})},
+                ) catch return error.Provider,
             },
             .{
-                "call-edit",
-                "edit",
+                "call-bash-one",
+                "bash",
                 std.mem.print(
                     &buffers[2],
                     "{f}",
-                    .{std.json.fmt(.{ .path = path, .edits = &.{.{ .old = "hi", .new = "ho" }} }, .{})},
+                    .{std.json.fmt(.{ .command = "echo hi", .timeout = 10, .cwd = self.cwd }, .{})},
                 ) catch return error.Provider,
             },
             .{
-                "call-bash",
+                "call-bash-two",
                 "bash",
                 std.mem.print(
                     &buffers[3],
                     "{f}",
-                    .{std.json.fmt(.{ .command = "cat fake.txt", .timeout = 10, .cwd = self.cwd }, .{})},
+                    .{std.json.fmt(.{ .command = "echo ho", .timeout = 10, .cwd = self.cwd }, .{})},
                 ) catch return error.Provider,
             },
         };

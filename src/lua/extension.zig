@@ -2950,7 +2950,6 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         else
             null,
         .annotations = annotations,
-        .concurrent = if (base) |b| b.concurrent else false,
         .visibility = visibility orelse if (base) |b| b.visibility else .both,
         .background = background,
         .namespace_description = if (inherited) |b| b.namespace_description else null,
@@ -12126,7 +12125,7 @@ test "jig.tool extends inherits all omitted fields, supports derived names, and 
             \\  extends = "read",
             \\  renderresult = function(_, res) return "tagged", res.text end,
             \\}
-            \\-- Extend built-in agent in place without touching prompt: inherits prompt_for, concurrent, background.
+            \\-- Extend built-in agent in place without touching prompt: inherits prompt_for and background.
             \\jig.tool {
             \\  extends = "agent.spawn",
             \\  description = "Custom agent.",
@@ -12188,7 +12187,6 @@ test "jig.tool extends inherits all omitted fields, supports derived names, and 
 
         const ext_agent = made.find("agent__spawn").?;
         try testing.expectEqualStrings("Custom agent.", ext_agent.description);
-        try testing.expect(ext_agent.concurrent);
         try testing.expect(ext_agent.background);
         try testing.expect(try tools.schema.backgroundDefault(arena, ext_agent.parameters_json));
         const ext_agent_model = try ext_agent.definition(arena);

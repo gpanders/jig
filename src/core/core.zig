@@ -7988,7 +7988,6 @@ test "background lua job wakes idle agent with jig.send, or records a quiet even
             .name = "wait_gate",
             .description = "wait",
             .parameters_json = "{}",
-            .concurrent = true,
             .ctx = &gate,
             .execute = WatcherGate.exec,
         });
@@ -11643,7 +11642,9 @@ test "the first request holds the system prompt, the prompt and every tool" {
         const request = harness.request(0);
         try testing.expectStringStartsWith(
             request.system,
-            "<section name=\"jig\">\nsystem\n\n# tools\n\nTools with a `background` argument",
+            "<section name=\"jig\">\nsystem\n\n# tools\n\n" ++
+                "All tool calls in one reply run at the same time. Put only independent calls in one reply.\n\n" ++
+                "Tools with a `background` argument",
         );
         try testing.expect(std.mem.find(u8, request.system, "\n## bash\n\n- Use bash") != null);
         try expectMessages(&.{.{ .user = .{ .text = "ping" } }}, request.messages);
@@ -14763,7 +14764,7 @@ test "compaction does not run turn_start or turn_end hooks" {
     }
 }
 
-test "calls in one reply run in order and each gets its own result" {
+test "each call in one reply gets its own result" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -14773,9 +14774,10 @@ test "calls in one reply run in order and each gets its own result" {
         const arena = arena_state.allocator();
         var dir = try tools.TestDir.init(io);
         defer dir.deinit();
-        const path = try dir.path("out.txt");
-        const first = try std.json.Stringify.valueAlloc(arena, .{ .path = path, .content = "first" }, .{});
-        const second = try std.json.Stringify.valueAlloc(arena, .{ .path = path, .content = "second!" }, .{});
+        const first_path = try dir.path("first.txt");
+        const second_path = try dir.path("second.txt");
+        const first = try std.json.Stringify.valueAlloc(arena, .{ .path = first_path, .content = "first" }, .{});
+        const second = try std.json.Stringify.valueAlloc(arena, .{ .path = second_path, .content = "second!" }, .{});
 
         var harness: Harness = undefined;
         var options = testOptions(&.{});
@@ -14792,7 +14794,8 @@ test "calls in one reply run in order and each gets its own result" {
 
         try harness.run("go");
 
-        try testing.expectEqualStrings("second!", try dir.read("out.txt"));
+        try testing.expectEqualStrings("first", try dir.read("first.txt"));
+        try testing.expectEqualStrings("second!", try dir.read("second.txt"));
         try expectMessages(&.{
             .{ .user = .{ .text = "go" } },
             .{
@@ -14801,8 +14804,14 @@ test "calls in one reply run in order and each gets its own result" {
                     .tool_calls = &.{ toolCall("call-a", "write", first), toolCall("call-b", "write", second) },
                 },
             },
-            .{ .tool_result = .{ .call_id = "call-a", .text = try arena.print("wrote 5 bytes to {s}", .{path}) } },
-            .{ .tool_result = .{ .call_id = "call-b", .text = try arena.print("wrote 7 bytes to {s}", .{path}) } },
+            .{ .tool_result = .{
+                .call_id = "call-a",
+                .text = try arena.print("wrote 5 bytes to {s}", .{first_path}),
+            } },
+            .{ .tool_result = .{
+                .call_id = "call-b",
+                .text = try arena.print("wrote 7 bytes to {s}", .{second_path}),
+            } },
         }, harness.request(1).messages);
     }
 }
@@ -19470,59 +19479,28 @@ test "a nested child agent's reply goes to the agent that started it, whatever i
     }
 }
 
-test "consecutive read-only tool calls run concurrently while mutating calls run serially" {
+test "all tool calls in one reply run concurrently" {
     const State = struct {
         const Self = @This();
         active: std.atomic.Value(u32) = .init(0),
-        overlap_during_mutate: std.atomic.Value(bool) = .init(false),
-        batch1_ready: std.Io.Event = .unset,
-        batch1_arrived: std.atomic.Value(u32) = .init(0),
-        batch2_ready: std.Io.Event = .unset,
-        batch2_arrived: std.atomic.Value(u32) = .init(0),
-        lock: std.Io.Mutex = .init,
-        events: [10]u8 = undefined,
-        event_count: usize = 0,
+        peak: std.atomic.Value(u32) = .init(0),
+        arrived: std.atomic.Value(u32) = .init(0),
+        ready: std.Io.Event = .unset,
 
-        fn record(self: *Self, io: std.Io, tag: u8) void {
-            self.lock.lockUncancelable(io);
-            defer self.lock.unlock(io);
-            self.events[self.event_count] = tag;
-            self.event_count += 1;
-        }
-
-        fn lookup(
+        fn exec(
             tool: *const tools.Tool,
             ctx: tools.Context,
             arena: std.mem.Allocator,
             args_json: []const u8,
         ) tools.Result {
             const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
-            _ = self.active.fetchAdd(1, .acq_rel);
+            const active = self.active.fetchAdd(1, .acq_rel) + 1;
+            _ = self.peak.fetchMax(active, .acq_rel);
             defer _ = self.active.fetchSub(1, .acq_rel);
-            const first_batch = std.mem.find(u8, args_json, "1") != null;
-            const arrived = if (first_batch) &self.batch1_arrived else &self.batch2_arrived;
-            const ready = if (first_batch) &self.batch1_ready else &self.batch2_ready;
-            self.record(ctx.env.io, if (first_batch) '1' else '2');
-            if (arrived.fetchAdd(1, .acq_rel) + 1 == 2) {
-                ready.set(ctx.env.io);
-            } else {
-                const wait_limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } };
-                ready.waitTimeout(ctx.env.io, wait_limit) catch
-                    return tools.plainResult(arena, "timed out waiting for peer", true);
-            }
-            return tools.plainResult(arena, arena.dupe(u8, args_json) catch "", false);
-        }
-
-        fn mutate(
-            tool: *const tools.Tool,
-            ctx: tools.Context,
-            arena: std.mem.Allocator,
-            args_json: []const u8,
-        ) tools.Result {
-            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
-            if (self.active.fetchAdd(1, .acq_rel) != 0) self.overlap_during_mutate.store(true, .release);
-            defer _ = self.active.fetchSub(1, .acq_rel);
-            self.record(ctx.env.io, 'm');
+            if (self.arrived.fetchAdd(1, .acq_rel) + 1 == 5) self.ready.set(ctx.env.io);
+            const wait_limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } };
+            self.ready.waitTimeout(ctx.env.io, wait_limit) catch
+                return tools.plainResult(arena, "timed out waiting for peers", true);
             return tools.plainResult(arena, arena.dupe(u8, args_json) catch "", false);
         }
     };
@@ -19543,14 +19521,14 @@ test "consecutive read-only tool calls run concurrently while mutating calls run
             .parameters_json = "{}",
             .annotations = .{ .read_only = true },
             .ctx = &state,
-            .execute = State.lookup,
+            .execute = State.exec,
         });
         try builder.register(.{
             .name = "mutate",
             .description = "Writes.",
             .parameters_json = "{}",
             .ctx = &state,
-            .execute = State.mutate,
+            .execute = State.exec,
         });
         const registry = builder.registry();
         var options = testOptions(&.{});
@@ -19561,7 +19539,7 @@ test "consecutive read-only tool calls run concurrently while mutating calls run
             toolCall("c2", "lookup", "{\"b\":\"1b\"}"),
             toolCall("c3", "mutate", "{\"m\":1}"),
             toolCall("c4", "lookup", "{\"b\":\"2a\"}"),
-            toolCall("c5", "lookup", "{\"b\":\"2b\"}"),
+            toolCall("c5", "mutate", "{\"m\":2}"),
         };
         var harness: Harness = undefined;
         try harness.initOptions(io, &.{
@@ -19572,8 +19550,7 @@ test "consecutive read-only tool calls run concurrently while mutating calls run
 
         try harness.run("go");
 
-        try testing.expect(!state.overlap_during_mutate.load(.acquire));
-        try testing.expectEqualStrings("11m22", state.events[0..state.event_count]);
+        try testing.expectEqual(@as(u32, 5), state.peak.load(.acquire));
         try expectMessages(&.{
             .{ .user = .{ .text = "go" } },
             .{ .assistant = .{ .text = "", .tool_calls = &calls } },
@@ -19581,7 +19558,7 @@ test "consecutive read-only tool calls run concurrently while mutating calls run
             .{ .tool_result = .{ .call_id = "c2", .text = "{\"b\":\"1b\"}" } },
             .{ .tool_result = .{ .call_id = "c3", .text = "{\"m\":1}" } },
             .{ .tool_result = .{ .call_id = "c4", .text = "{\"b\":\"2a\"}" } },
-            .{ .tool_result = .{ .call_id = "c5", .text = "{\"b\":\"2b\"}" } },
+            .{ .tool_result = .{ .call_id = "c5", .text = "{\"m\":2}" } },
         }, harness.request(1).messages);
     }
 }
@@ -20605,7 +20582,7 @@ test "an interrupt that the provider does not report keeps the text and drops th
     }
 }
 
-test "an interrupt during a tool call keeps its own result and skips the calls after it" {
+test "an interrupt during a tool call keeps its own result" {
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -20618,12 +20595,7 @@ test "an interrupt during a tool call keeps its own result and skips the calls a
         .{ .command = "echo partial; echo > started; sleep 30", .timeout = 60, .cwd = dir.root },
         .{},
     );
-    const fast = try std.json.Stringify.valueAlloc(
-        arena,
-        .{ .command = "echo two", .timeout = 10, .cwd = dir.root },
-        .{},
-    );
-    const calls = [_]ToolCall{ toolCall("call-1", "bash", slow), toolCall("call-2", "bash", fast) };
+    const calls = [_]ToolCall{toolCall("call-1", "bash", slow)};
 
     var harness: Harness = undefined;
     var options = testOptions(&.{});
@@ -20642,7 +20614,6 @@ test "an interrupt during a tool call keeps its own result and skips the calls a
     try harness.log.waitForRunEnds(1);
     try testing.expect(started.untilNow(io, .awake).nanoseconds < 10 * std.time.ns_per_s);
 
-    // Only the first call starts; the second is answered without running.
     try testing.expectEqualSlices(
         Tag,
         &.{
@@ -20651,34 +20622,27 @@ test "an interrupt during a tool call keeps its own result and skips the calls a
             .prompt_started,
             .reply_started,
             .tool_call,
-            .tool_call,
             .tool_started,
             .tool_output,
             .response,
-            .tool_result,
             .tool_result,
             .notice,
             .agent_updated,
         },
         try harness.log.tags(arena),
     );
-    try testing.expectEqual(Notice.Kind.warning, harness.log.events.items[11].notice.kind);
-    const first = harness.log.events.items[9].tool_result;
+    try testing.expectEqual(Notice.Kind.warning, harness.log.events.items[9].notice.kind);
+    const first = harness.log.events.items[8].tool_result;
     try testing.expect(first.is_error);
     try testing.expectStringStartsWith(first.body[0].bundle.plain().?, "partial\n");
     try testing.expectEqualStrings("aborted", first.summary.text);
     try testing.expect(first.elapsed_ms != null);
-    const second = harness.log.events.items[10].tool_result;
-    try testing.expect(second.is_error);
-    try testing.expectEqual(null, second.elapsed_ms);
-    try testing.expectEqualStrings("not run: aborted by user", second.body[0].bundle.plain().?);
 
     try harness.run("next");
     const messages = harness.request(1).messages;
-    try testing.expectEqual(6, messages.len);
+    try testing.expectEqual(5, messages.len);
     try testing.expectStringStartsWith(messages[2].tool_result.text, "partial\n[aborted by user, elapsed ");
     try expectMessages(&.{
-        .{ .tool_result = .{ .call_id = "call-2", .text = "not run: aborted by user" } },
         .{ .event = .{ .source = "user", .text = "interrupted" } },
         .{ .user = .{ .text = "next" } },
     }, messages[3..]);
@@ -22877,7 +22841,7 @@ test "send_now interrupts a running tool call and sends queued prompts in the sa
         try testing.expectEqual(2, harness.script.requests.items.len);
         const msgs = harness.request(1).messages;
         try testing.expectEqualStrings("aborted by user", msgs[2].tool_result.text);
-        try testing.expectEqualStrings("not run: aborted by user", msgs[3].tool_result.text);
+        try testing.expectEqualStrings("aborted by user", msgs[3].tool_result.text);
         try testing.expectEqualStrings("switch course", msgs[4].user.text);
         try testing.expect(!harness.core.trigger("", "send_now"));
     }

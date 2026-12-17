@@ -19,7 +19,7 @@ A tool cannot reach the core except through `Runtime`. When the core stops, ever
 
 ## Calls in a batch
 
-A reply can contain several tool calls. jig runs consecutive read-only calls at the same time, and also consecutive calls to the same tool when it allows concurrency. Other calls run one at a time, in order.
+A reply can contain several tool calls. jig runs up to 16 calls at the same time and records their results in the order of the calls. The system prompt asks the model to put only independent calls in one reply.
 
 ## Background calls
 

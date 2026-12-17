@@ -702,8 +702,6 @@ pub const Tool = struct {
     ) Allocator.Error!?content.Content = null,
     /// Semantic hints about the tool's effects.
     annotations: Annotations = .{},
-    /// Whether consecutive calls may run concurrently even when not read-only.
-    concurrent: bool = false,
     /// Whether calls of this tool may run as background jobs. A call runs as
     /// a job when its `background` argument, or that property's `default` in
     /// `parameters_json`, is true.
@@ -731,23 +729,8 @@ pub const Tool = struct {
         state_json: []const u8,
     ) Result = null,
 
-    pub const Concurrency = enum {
-        /// Runs alone in call order.
-        serial,
-        /// Safe to run concurrently with other read-only tools.
-        read_only,
-        /// Safe to run concurrently with other calls of the same tool (such as `agent`).
-        same_tool,
-    };
-
     pub fn isReadOnly(self: *const Tool) bool {
         return self.annotations.read_only == true;
-    }
-
-    pub fn concurrency(self: *const Tool) Concurrency {
-        if (self.isReadOnly()) return .read_only;
-        if (self.concurrent) return .same_tool;
-        return .serial;
     }
 
     /// Runs a call of the tool: `execute`, then each continue step until a

@@ -54,7 +54,7 @@ The fake model answers the last paragraph of the last user message:
 | --- | --- |
 | `ping` | `pong` |
 | `$ COMMAND` | runs COMMAND with the bash tool |
-| `tools` | calls write, read, edit and bash on `fake.txt` |
+| `tools` | calls write twice and bash twice in `cwd` |
 | `agent` | starts a child agent that runs `slow` |
 | `slow` | prints a dot each second for 60 seconds, unless it is interrupted |
 | `sleep` | runs `sleep 60` with the bash tool |

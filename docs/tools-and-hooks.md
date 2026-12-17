@@ -25,7 +25,7 @@ jig.tool {
 | `prompt` | No | List of Markdown lines added as bullets to the system prompt whenever the request offers the tool, or `function(ctx)` returning that list (or `nil`). `ctx.tools` maps each offered tool name on that turn to `{ description, visibility, background }`. |
 | `parameters` | No | JSON Schema object for tool arguments. Default: empty object schema. A property can set `visibility`. See [Background calls](#background-calls). |
 | `result` | No | JSON Schema for `execute`'s result, emitted in the tool's Lua stubs. |
-| `read_only` | No | Whether the tool does not modify state. Consecutive read-only calls in one reply run concurrently. Default: `false`. |
+| `read_only` | No | Whether the tool does not modify state. Default: `false`. |
 | `visibility` | No | Where the tool is offered: `"both"` (default), `"direct"` (model only, unavailable in `lua`), `"lua"` (`lua` only), or `"deferred"` (hidden until discovered). |
 | `background` | No | Whether calls can run as background jobs. `true` (default) adds a `background` boolean parameter. `false` runs every call in the foreground and adds no parameter. See [Background calls](#background-calls). |
 | `execute` | Yes (unless `extends` is set) | Function `execute(ctx, args)` that runs the tool. |

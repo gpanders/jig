@@ -85,6 +85,8 @@ pub const Source = struct {
 /// Maximum bytes included in the system prompt for one tool namespace's instructions.
 pub const max_namespace_bytes: usize = 4096;
 
+const tools_intro = "All tool calls in one reply run at the same time. Put only independent calls in one reply.";
+
 const background_intro_base: []const []const u8 = &.{
     "Tools with a `background` argument accept `background=true` to run as a background job and return a job number " ++
         "at once.",
@@ -146,7 +148,13 @@ pub fn withTools(
         background_intro_with_job
     else
         background_intro_without_job;
-    const section: Section = .{ .name = "tools", .lines = intro, .sections = guides.items };
+    var lines: std.ArrayList([]const u8) = .empty;
+    if (offered.count() > 0) try lines.append(arena, tools_intro);
+    if (intro.len > 0) {
+        if (lines.items.len > 0) try lines.append(arena, "");
+        try lines.appendSlice(arena, intro);
+    }
+    const section: Section = .{ .name = "tools", .lines = lines.items, .sections = guides.items };
     var out: std.ArrayList(Section) = try .initCapacity(arena, sections.len + 1);
     var found = false;
     for (sections) |top| {
@@ -449,6 +457,8 @@ test "tools section renders bulleted tool guidelines replacing any previous tool
         \\
         \\# tools
         \\
+        \\All tool calls in one reply run at the same time. Put only independent calls in one reply.
+        \\
         \\## first
         \\
         \\- Use it first.
@@ -465,6 +475,8 @@ test "tools section renders bulleted tool guidelines replacing any previous tool
     try testing.expectEqualStrings(
         \\<section name="jig">
         \\# tools
+        \\
+        \\All tool calls in one reply run at the same time. Put only independent calls in one reply.
         \\
         \\## first
         \\
@@ -584,6 +596,7 @@ test "the built-in tools have their guidelines and namespace descriptions" {
 
     const offered = try tools.definitionsOf(arena, &tools.builtin);
     try testing.expectEqualStrings("<section name=\"jig\">\n# tools\n\n" ++
+        "All tool calls in one reply run at the same time. Put only independent calls in one reply.\n\n" ++
         "Tools with a `background` argument accept `background=true` to run as a background job and return a " ++
         "job number at once.\n\n" ++
         "- Use `background=true` for slow calls (builds, test suites, servers, large queries) when you have " ++

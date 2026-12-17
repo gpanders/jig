@@ -174,8 +174,8 @@ pub const Command = union(enum) {
     /// thinking and calls.
     keep_text,
     answer_calls: Unrun,
-    /// Runs the `tool_call` hooks of the call at this index. Consecutive
-    /// concurrency-safe calls run together. Answers with `checked`.
+    /// Runs the `tool_call` hooks of the calls from this index, up to the
+    /// batch limit. Answers with `checked`.
     check: u32,
     /// Runs the checked calls that the hooks allow. Answers with `ran`.
     call,
@@ -533,7 +533,7 @@ test "a turn waits for a pending model and ends when the model is unavailable" {
     });
 }
 
-test "a reply's calls run in order, then the turn asks again" {
+test "a reply's calls run in batches, then the turn asks again" {
     var run: Run = .{};
     try expectSteps(&run, &to_stream ++ [_]Step{
         .{ finished(.tool_calls, 3), &.{ .record_usage, .keep_reply, .{ .check = 0 } } },
