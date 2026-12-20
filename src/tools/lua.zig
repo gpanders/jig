@@ -2473,6 +2473,7 @@ fn executeNestedCall(
     }
 
     var child_ctx = ctx;
+    child_ctx.call.script = true;
     child_ctx.call.call_id = if (emitted) child_id else ctx.call.call_id;
     child_ctx.call.call_summary = "";
     child_ctx.call.hidden = hidden;

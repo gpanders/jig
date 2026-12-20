@@ -76,6 +76,7 @@ pub const Env = struct {
     };
 
     pub const Metadata = struct {
+        request_usage: ?provider.Usage = null,
         /// The id of the session. Null when the session is not recorded.
         session: ?[]const u8 = null,
         /// The model of the call, as `provider/name`.
@@ -104,6 +105,7 @@ pub const Env = struct {
                         try arena.dupe(u8, s)
                     else
                         null,
+                    .request_usage => self.request_usage,
                     .agent => if (self.agent) |def| blk: {
                         const cloned = try arena.create(agents.Definition);
                         cloned.* = try def.dupe(arena);
@@ -195,6 +197,7 @@ pub const Env = struct {
 /// Per-invocation execution channel: identity, cancellation, streaming, and
 /// nested-call tracking.
 pub const Call = struct {
+    script: bool = false,
     /// The id of the call. Empty when the caller is not a model.
     call_id: []const u8 = "",
     /// Rendered one-line summary of the call, for background job labels. Empty when none.
@@ -303,7 +306,7 @@ pub const Call = struct {
         inline for (comptime std.meta.tags(std.meta.FieldEnum(Call))) |tag| {
             const name = @tagName(tag);
             @field(out, name) = switch (tag) {
-                .abort, .hidden => @field(self, name),
+                .abort, .hidden, .script => @field(self, name),
                 .background => true,
                 .call_id => try arena.dupe(u8, self.call_id),
                 .call_summary => try arena.dupe(u8, self.call_summary),

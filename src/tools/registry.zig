@@ -23,6 +23,8 @@ pub const Dynamic = struct {
 };
 
 pub const Call = struct {
+    id: []const u8 = "",
+    origin: enum { model, script, extension } = .extension,
     name: []const u8,
     args_json: []const u8,
     run: tools.Context.Metadata = .{},
@@ -301,7 +303,14 @@ pub const Registry = struct {
         found: ?*const Tool,
         args_json: []const u8,
     ) tools.Result {
-        const made: Call = .{ .name = name, .args_json = args_json, .run = ctx.env.metadata, .abort = ctx.call.abort };
+        const made: Call = .{
+            .name = name,
+            .id = ctx.call.call_id,
+            .origin = if (ctx.call.script) .script else .extension,
+            .args_json = args_json,
+            .run = ctx.env.metadata,
+            .abort = ctx.call.abort,
+        };
         const notify: ?tools.Notify = if (ctx.runtime) |*rt| rt.asNotify() else null;
         if (self.checkCall(notify, arena, made)) |blocked| return blocked;
         if (ctx.call.abort.isSet()) return tools.plainResult(arena, "not run: aborted by user", true);
