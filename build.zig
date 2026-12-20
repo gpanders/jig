@@ -138,11 +138,13 @@ pub fn build(b: *std.Build) void {
     } else {
         test_options.addOption([]const u8, "grammars_dir", "");
     }
-    test_module.addImport("test_options", test_options.createModule());
-    test_module.addImport("marionette", b.dependency("marionette", .{
+    const test_options_mod = test_options.createModule();
+    test_module.addImport("test_options", test_options_mod);
+    const marionette = b.dependency("marionette", .{
         .target = target,
         .optimize = optimize,
-    }).module("marionette"));
+    }).module("marionette");
+    test_module.addImport("marionette", marionette);
     comptime workaround.recheckAfter("0.17.1", "the x86-64 backend emits no coverage tables for the fuzzer");
     comptime workaround.recheckAfter(
         "0.17.1",
@@ -175,14 +177,12 @@ pub fn build(b: *std.Build) void {
         }
     }
 
-    // A benchmark build is a release build unless the caller chose an
-    // optimization mode: a debug build measures the wrong thing.
     const chose_mode = b.user_input_options.get("optimize") != null or b.graph.release_mode != .off;
-    const bench_optimize: std.builtin.Optimize = if (chose_mode) optimize else .fast;
+    const release_optimize: std.builtin.Optimize = if (chose_mode) optimize else .fast;
     const bench_module = b.createModule(.{
         .root_source_file = b.path("bench.zig"),
         .target = target,
-        .optimize = bench_optimize,
+        .optimize = release_optimize,
         .valgrind = target.result.os.tag == .linux,
         .imports = &.{
             .{ .name = "vaxis", .module = vaxis.module("vaxis") },
@@ -196,10 +196,13 @@ pub fn build(b: *std.Build) void {
         bench_options.addOption([]const u8, "grammars_dir", "");
     }
     bench_module.addImport("bench_options", bench_options.createModule());
-    const bench_lua = if (bench_optimize == optimize) lua_library else addLua(b, lua, target, bench_optimize);
-    const bench_mbedtls = if (bench_optimize == optimize) mbedtls_build else addMbedtls(b, target, bench_optimize);
-    const bench_ts = if (bench_optimize == optimize) ts_build else addTreeSitter(b, target, bench_optimize);
-    wireModule(bench_module, build_options_mod, lua_c_mod, bench_lua, bench_mbedtls, bench_ts);
+    const release_lua = if (release_optimize == optimize) lua_library else addLua(b, lua, target, release_optimize);
+    const release_mbedtls = if (release_optimize == optimize)
+        mbedtls_build
+    else
+        addMbedtls(b, target, release_optimize);
+    const release_ts = if (release_optimize == optimize) ts_build else addTreeSitter(b, target, release_optimize);
+    wireModule(bench_module, build_options_mod, lua_c_mod, release_lua, release_mbedtls, release_ts);
     addWebUiImports(bench_module, web_ui);
     const bench_exe = b.addExecutable(.{ .name = "bench", .root_module = bench_module });
     const run_bench = b.addRunArtifact(bench_exe);
@@ -226,6 +229,36 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(bench_tests).step);
     test_step.dependOn(&b.addExecutable(.{ .name = "bench", .root_module = bench_test_module }).step);
 
+    const eval_module = b.createModule(.{
+        .root_source_file = b.path("eval.zig"),
+        .target = target,
+        .optimize = release_optimize,
+    });
+    wireModule(eval_module, build_options_mod, lua_c_mod, release_lua, release_mbedtls, release_ts);
+    const eval_exe = b.addExecutable(.{ .name = "eval", .root_module = eval_module });
+    const run_eval = b.addRunArtifact(eval_exe);
+    run_eval.setCwd(b.path("."));
+    run_eval.addPassthruArgs();
+    b.step("eval", "Run an evaluation suite").dependOn(&run_eval.step);
+    b.step("install-eval", "Install the evaluation executable").dependOn(&b.addInstallArtifact(eval_exe, .{}).step);
+    const eval_test_module = b.createModule(.{
+        .root_source_file = b.path("eval.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    wireModule(eval_test_module, build_options_mod, lua_c_mod, lua_library, mbedtls_build, ts_build);
+    eval_test_module.addImport("test_options", test_options_mod);
+    eval_test_module.addImport("marionette", marionette);
+    const eval_tests = b.addTest(.{
+        .name = "eval-test",
+        .root_module = eval_test_module,
+        .filters = test_filters,
+    });
+    const run_eval_tests = b.addRunArtifact(eval_tests);
+    b.step("test-eval", "Run evaluation tests").dependOn(&run_eval_tests.step);
+    test_step.dependOn(&run_eval_tests.step);
+    test_step.dependOn(&b.addExecutable(.{ .name = "eval", .root_module = eval_test_module }).step);
+
     const lint_module = b.createModule(.{
         .root_source_file = b.path("lint/main.zig"),
         .target = b.graph.host,
@@ -245,8 +278,10 @@ pub fn build(b: *std.Build) void {
     const run_ziglint = ziglint.addLint(b, ziglint_dep, &.{
         b.path("build.zig"),
         b.path("bench.zig"),
+        b.path("eval.zig"),
         b.path("src"),
         b.path("bench"),
+        b.path("eval"),
         b.path("lint"),
         b.path("test"),
     });

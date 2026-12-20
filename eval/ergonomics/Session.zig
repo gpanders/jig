@@ -1,0 +1,347 @@
+const std = @import("std");
+const Journal = @import("../../src/session/Journal.zig");
+const testing = std.testing;
+const Session = @This();
+
+test "normalize distinguishes missing usage, zero tokens and background launches" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var journal: Journal = undefined;
+    try journal.createMemory(arena, testing.io, "/tmp");
+    defer journal.close();
+    _ = try journal.assistant("a", .{ .text = "hi", .tool_calls = &.{} }, &.{}, 1);
+    try journal.writeUsage("p/a", .{}, true, 0);
+    _ = try journal.assistant("a", .{ .text = "", .tool_calls = &.{
+        .{ .id = "c", .name = "bash", .args_json = "{}" },
+    } }, &.{null}, 2);
+    try journal.usage("aux", .{ .input = 42 });
+    try journal.nestedCall(&.{
+        .call_id = "n",
+        .parent_call_id = "c",
+        .name = "api__get",
+        .shown = .nothing,
+        .is_error = true,
+        .summary = .{},
+        .body = &.{},
+        .time = 2,
+    });
+    _ = try journal.toolResult("c", false, .{}, &.{}, 3);
+    _ = try journal.appendPost(.{
+        .id = 0,
+        .parent = null,
+        .time = 4,
+        .name = "eval.result",
+        .data = "{\"id\":\"c\",\"job\":7}",
+    }, 4);
+    const session = try normalize(arena, try Journal.read(arena, try journal.snapshot(arena)));
+    try testing.expect(session.turns[0].tokens == null);
+    try testing.expectEqual(0, session.turns[1].tokens.?);
+    try testing.expectEqualStrings("c", session.calls[1].parent.?);
+    try testing.expectEqual(7, session.calls[0].facts.job.?);
+    try testing.expectEqual(false, session.calls[0].failed.?);
+}
+
+const Allocator = std.mem.Allocator;
+pub const Str = []const u8;
+const eql = std.mem.eql;
+
+id: Str = "",
+project: Str = "",
+meta: Journal.AgentMeta = .{},
+revision: Str = "",
+config: Str = "",
+turns: []const Turn = &.{},
+calls: []const Call = &.{},
+partial: bool = false,
+usage: []const Journal.Usage = &.{},
+
+pub const Turn = struct {
+    id: u32,
+    model: Str,
+    time: i64,
+    tokens: ?u64 = null,
+    cost_usd: ?f64 = null,
+    count: u32 = 0,
+};
+
+pub const Facts = struct {
+    id: Str = "",
+    job: ?u64 = null,
+    code: ?i32 = null,
+    last: ?u64 = null,
+    truncated: ?bool = null,
+};
+
+pub const Call = struct {
+    id: Str,
+    name: Str,
+    turn: u32,
+    parent: ?Str = null,
+    result: ?u32 = null,
+    args: Str = "",
+    input: Args = .{},
+    parsed: bool = false,
+    text: Str = "",
+    failed: ?bool = null,
+    elapsed_ms: ?u64 = null,
+    facts: Facts = .{},
+    completion: ?u32 = null,
+
+    pub fn is(self: Call, name: Str) bool {
+        return eql(u8, self.name, name);
+    }
+};
+
+pub fn isJournal(path: Str) bool {
+    return std.mem.endsWith(u8, path, ".jsonl") or std.mem.endsWith(u8, path, ".jsonl.gz");
+}
+
+pub fn load(arena: Allocator, io: std.Io, path: Str) !Session {
+    if (!isJournal(path)) return error.NotJournal;
+    const gz = std.mem.endsWith(u8, path, ".jsonl.gz");
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{ .lock = .shared, .lock_nonblocking = true });
+    defer file.close(io);
+    var buf: [8192]u8 = undefined;
+    var reader = file.reader(io, &buf);
+    const raw = if (gz)
+        try Journal.readGzipFile(arena, io, file)
+    else
+        try reader.interface.allocRemaining(arena, .limited(1 << 30));
+    const journal = try Journal.read(arena, raw);
+    var session = try normalize(arena, journal);
+    session.partial = journal.valid_len != raw.len;
+    return session;
+}
+
+pub fn normalize(arena: Allocator, file: Journal.File) !Session {
+    var out: Session = .{ .id = file.id, .project = file.header_cwd, .meta = file.meta };
+    var turns: std.ArrayList(Turn) = .empty;
+    var calls: std.ArrayList(Call) = .empty;
+    var ids: std.StringHashMapUnmanaged(u32) = .empty;
+    var usages: std.ArrayList(Journal.Usage) = .empty;
+    var request: ?Journal.Usage = null;
+    for (file.path) |entry| switch (entry) {
+        .usage => |usage| {
+            try usages.append(arena, usage);
+            if (usage.source == .turn) {
+                if (request) |*pending| addUsage(pending, usage) else request = usage;
+            }
+        },
+        .user, .compaction, .restart => request = null,
+        .assistant => |reply| {
+            const index: u32 = @intCast(turns.items.len);
+            try turns.append(arena, .{
+                .id = reply.id,
+                .time = reply.time,
+                .model = if (request) |u| u.model else reply.model,
+                .cost_usd = if (request) |u| u.cost_usd else null,
+                .tokens = if (request) |u| Journal.tokens(u).total() else null,
+                .count = @intCast(reply.calls.len),
+            });
+            request = null;
+            for (reply.calls) |call| {
+                try ids.put(arena, call.id, @intCast(calls.items.len));
+                try calls.append(arena, .{ .turn = index, .id = call.id, .name = call.name, .args = call.args });
+            }
+        },
+        .tool_result => |r| {
+            const call = &calls.items[ids.get(r.call_id) orelse continue];
+            call.failed = r.is_error;
+            call.result = r.id;
+            call.elapsed_ms = r.elapsed_ms;
+            call.text = try bodyText(arena, r.parts);
+        },
+        .nested_call => |n| {
+            const turn = calls.items[ids.get(n.parent_call_id) orelse continue].turn;
+            try ids.put(arena, n.call_id, @intCast(calls.items.len));
+            try calls.append(arena, .{
+                .turn = turn,
+                .id = n.call_id,
+                .name = n.name,
+                .parent = n.parent_call_id,
+                .result = n.id,
+                .failed = n.is_error,
+                .elapsed_ms = n.elapsed_ms,
+                .text = try bodyText(arena, n.body),
+            });
+        },
+        else => {},
+    };
+    for (calls.items) |*call| {
+        if (call.args.len == 0) continue;
+        call.input = std.json.parseFromSliceLeaky(Args, arena, call.args, .{
+            .ignore_unknown_fields = true,
+        }) catch continue;
+        call.parsed = true;
+    }
+    out.turns = turns.items;
+    out.calls = calls.items;
+    out.usage = usages.items;
+    try supplement(arena, &out, file.path, calls.items, ids);
+    return out;
+}
+
+fn addUsage(total: *Journal.Usage, usage: Journal.Usage) void {
+    total.input +|= usage.input;
+    total.output +|= usage.output;
+    total.cache_read +|= usage.cache_read;
+    total.cache_write +|= usage.cache_write;
+    total.model = usage.model;
+    if (usage.cost_usd) |cost| {
+        total.cost_usd = (total.cost_usd orelse 0) + cost;
+    }
+}
+
+fn stripPrefix(raw: Str, prefix: Str) ?Str {
+    if (prefix.len == 0 or raw.len <= prefix.len) return null;
+    if (!std.mem.startsWith(u8, raw, prefix) or raw[prefix.len] != '/') return null;
+    return raw[prefix.len + 1 ..];
+}
+
+fn bodyText(arena: Allocator, parts: anytype) !Str {
+    var text: std.ArrayList(u8) = .empty;
+    for (parts) |part| {
+        try text.appendSlice(arena, part.bundle.plainText());
+    }
+    return text.items;
+}
+
+fn supplement(
+    arena: Allocator,
+    out: *Session,
+    path: []const Journal.Record,
+    calls: []Call,
+    ids: std.StringHashMapUnmanaged(u32),
+) !void {
+    var jobs: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+    for (path) |entry| {
+        const name: Str, const data: Str = switch (entry) {
+            .post => |post| .{ post.name, post.data orelse continue },
+            .observation => |item| .{ item.name, item.value.text },
+            else => continue,
+        };
+        const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+        if (eql(u8, name, "eval.context")) {
+            const Context = struct { revision: Str = "", config: Str = "" };
+            const ctx = std.json.parseFromSliceLeaky(Context, arena, data, opts) catch continue;
+            out.revision = ctx.revision;
+            out.config = ctx.config;
+        }
+        if (!eql(u8, name, "eval.result")) continue;
+        const facts = std.json.parseFromSliceLeaky(Facts, arena, data, opts) catch continue;
+        const index = ids.get(facts.id) orelse blk: {
+            if (out.meta.parent) |parent| {
+                const agent_id = try arena.print("{s}/{s}", .{ parent, out.id });
+                if (stripPrefix(facts.id, agent_id)) |rest| {
+                    if (ids.get(rest)) |found| break :blk found;
+                }
+                if (stripPrefix(facts.id, parent)) |rest| {
+                    if (ids.get(rest)) |found| break :blk found;
+                }
+            }
+            if (stripPrefix(facts.id, out.id)) |rest| {
+                if (ids.get(rest)) |found| break :blk found;
+            }
+            continue;
+        };
+        calls[index].facts = facts;
+        if (facts.job) |job| {
+            if (!std.mem.startsWith(u8, calls[index].name, "job__")) try jobs.put(arena, job, index);
+        }
+    }
+    for (path) |entry| {
+        if (entry != .event or !std.mem.startsWith(u8, entry.event.text, "job ")) continue;
+        var words = std.mem.tokenizeScalar(u8, entry.event.text[4..], ' ');
+        const job = std.fmt.parseInt(u64, words.next() orelse continue, 10) catch continue;
+        if (jobs.get(job)) |index| {
+            const call = &calls[index];
+            if (call.is(entry.event.source) and entry.event.id > (call.result orelse continue)) {
+                call.completion = entry.event.id;
+            }
+        }
+    }
+}
+
+test "normalize retains legacy counts without attributing a request" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const text =
+        \\{"type":"session","version":1,"id":"x","cwd":"x","time":0}
+        \\{"type":"usage","id":0,"parent":null,"time":2,"model":"m","input":1,"output":2,"cache_read":0,"cache_write":0}
+        \\{"type":"assistant","id":1,"parent":0,"time":1,"model":"m","text":"hi"}
+        \\
+    ;
+    const file = try Journal.read(arena, text);
+    try testing.expectEqual(1, file.last_request.?.input);
+    const session = try normalize(arena, file);
+    try testing.expect(session.turns[0].tokens == null);
+}
+
+pub const Args = struct {
+    background: bool = false,
+    path: Str = "",
+    command: Str = "",
+    cwd: ?Str = null,
+    offset: u64 = 1,
+    limit: ?u64 = null,
+    script: Str = "",
+    edits: []const std.json.Value = &.{},
+    job: ?u64 = null,
+};
+
+test "normalize matches child script projections with scoped IDs" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    var calls = [_]Call{.{ .name = "read", .id = "c/1", .parent = "c", .turn = 0 }};
+    var ids: std.StringHashMapUnmanaged(u32) = .empty;
+    try ids.put(a, "c/1", 0);
+    var session: Session = .{ .id = "s/1", .meta = .{ .parent = "s" } };
+    try supplement(a, &session, &.{.{ .observation = .{
+        .type = "observation",
+        .id = 4,
+        .parent = 3,
+        .time = 10,
+        .name = "eval.result",
+        .value = .{ .text = "{\"id\":\"s/1/c/1\",\"last\":5}" },
+    } }}, &calls, ids);
+    try testing.expectEqual(5, calls[0].facts.last);
+}
+
+test "normalize matches scoped projections in a child journal with a numeric header id" {
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    var calls = [_]Call{.{ .name = "read", .id = "c/1", .parent = "c", .turn = 0 }};
+    var ids: std.StringHashMapUnmanaged(u32) = .empty;
+    try ids.put(a, "c/1", 0);
+    var session: Session = .{ .id = "1", .meta = .{ .parent = "s" } };
+    try supplement(a, &session, &.{.{ .post = .{
+        .type = "post",
+        .id = 4,
+        .parent = 3,
+        .time = 10,
+        .name = "eval.result",
+        .data = "{\"id\":\"s/1/c/1\",\"last\":6}",
+    } }}, &calls, ids);
+    try testing.expectEqual(6, calls[0].facts.last);
+}
+
+test "normalize sums turn usage across retries and keeps auxiliary usage out of turns" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var journal: Journal = undefined;
+    try journal.createMemory(arena, testing.io, "/tmp");
+    defer journal.close();
+    try journal.writeUsage("p/m", .{ .input = 10, .output = 2 }, true, 0.25);
+    try journal.writeUsage("p/m", .{ .input = 20, .output = 3 }, true, 0.5);
+    try journal.usage("aux", .{ .input = 7 });
+    _ = try journal.assistant("a", .{ .text = "hi", .tool_calls = &.{} }, &.{}, 1);
+    const session = try normalize(arena, try Journal.read(arena, try journal.snapshot(arena)));
+    try testing.expectEqual(3, session.usage.len);
+    try testing.expectEqual(@as(?u64, 35), session.turns[0].tokens);
+    try testing.expectEqual(@as(?f64, 0.75), session.turns[0].cost_usd);
+}

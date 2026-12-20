@@ -1,0 +1,104 @@
+# Agent ergonomics
+
+Measure tool use and recovery in local Jig journals. Run from the repository root.
+
+`mise run eval` lists the evaluation suites. `mise run eval ergonomics`
+lists the commands of this suite. The evaluation executable is a release
+build unless you pass `-Doptimize` or `--release`. `zig build install-eval`
+installs it as `zig-out/bin/eval`.
+
+```sh
+mise exec -- zig build test-eval
+mise run eval ergonomics analyze --group=model SESSION_DIR
+mise run eval ergonomics analyze --role=root --episodes SESSION.jsonl.gz
+mise run eval ergonomics analyze --split=1796083200000 --json SESSION_DIR
+```
+
+Pass files or directories. Directory searches include child sessions. Use disjoint
+inputs to avoid double counting. The reader takes a nonblocking shared lock.
+It skips locked and unreadable files. It also skips unsupported formats.
+A truncated final line counts as partial. Check the skipped and partial counts.
+
+## Collection
+
+The analyzer reads native journal records. To capture structured results,
+load [collector.lua](collector.lua) from your init.lua. For example, copy it
+to the config directory as `ergonomics.lua` and use `require("ergonomics")`.
+It records the call ID and numeric or boolean fields for jobs, exit status
+and read ranges. It ignores extension calls. It sends no requests.
+
+To label a local experiment, register a hook with fixed revision and
+configuration identifiers. Use a fresh session for each configuration.
+
+```lua
+jig.on("run_start", function(ctx)
+  pcall(ctx.post, { name = "eval.context", data = { revision = "A", config = "small" }, wake = false })
+end)
+```
+
+The last label applies to the file. Missing labels have no inferred value.
+Request totals count each usage record, legacy records included, by its
+own time and model. Tool, namespace, and origin filters omit request
+totals. Only attributed turn requests contribute to turn tokens and prices. Cache warming and
+compaction do not count as turn requests. Check coverage before comparing.
+
+## Reading the report
+
+Each assistant record counts as one turn. A batch contains multiple model
+calls in one turn. Work excludes turns spent entirely on catalog discovery
+or status and output polling. The affected count includes each matching turn
+once. Episodes can overlap. A nonzero shell exit, an abort or an unclassified
+error alone does not mark a turn as affected.
+
+Use `--group=day` for UTC days since 1970-01-01. Other group keys are
+`model`, `provider`, `role`, `tool`, `namespace`, `origin`, `project`,
+`config` and `revision`. Use these keys as exact filters, for example
+`--origin=script`, `--tool=job__output` or `--role=child`. Tool filters
+restrict turn counts to turns with matching calls. Use Unix milliseconds
+for `--from` (inclusive), `--until` (exclusive) and `--split` (first turn
+time in the second group). A split and a grouping are mutually exclusive.
+
+`--episodes` prints local references. Inspect the referenced journal records
+locally. Script and result text matches are heuristics. A literal describe
+call in the parent script does not prove execution order. Recovery estimates
+use single-call turns on the same path. An unrelated call or missing result
+can make the outcome unknown. A background launch alone does not prove
+completion. Compare similar cohorts. Historical differences do not establish
+causation.
+
+`--json` emits schema 1 aggregates. It excludes group labels, paths, IDs,
+commands, model and tool names, raw results, and messages. It retains detector
+versions, counts, sums, token and time distributions, prices when available,
+edit batch counts, and recovery outcomes. Bucket zero counts zero. Bucket
+`k > 0` covers integers from `2^(k-1)` through `2^k - 1`. Edit arrays start
+at one edit and end at seven or more. Compare only compatible versions,
+filters and coverage. Review aggregates before sharing, especially for
+small cohorts. No data is uploaded.
+
+## Controlled trials
+
+Build Jig with the fake provider for an offline smoke test.
+
+```sh
+mise run build
+mise run eval ergonomics trial --case=smoke --model=fake --trials=1 --budget=0 zig-out/bin/jig
+```
+
+`--case` selects the case and `--model` the model ID. `--trials` sets the
+trials per executable. `--budget` is the dollar budget. The only accepted
+budget is zero. Pass one or two trusted Jig executable paths.
+The smoke case uses the scripted provider. Other cases require macOS and
+a free local chat completions server at `127.0.0.1:8080/v1/chat/completions`.
+Do not point it at a paid proxy. No provider credentials are inherited.
+The runner creates a temporary home, configuration, workspace, and state
+directory per trial. It removes them after analysis.
+
+Cases cover `mcp`, `fanout`, `edit`, `read`, `job`, `cwd` and `prompt`.
+The MCP fixture uses a hyphenated namespace and a nullable nested field.
+For comparisons, keep the model, server settings and fixture fixed. Change
+only the factor under test. The runner alternates executable order each
+round. Use 10 to 20 trials per condition for exploration. Repeat if needed.
+Read success counts and Wilson 95% intervals first. Each trial includes
+wall time, turns, detected affected turns, and available token counts.
+Per-success totals include failed trials. Missing token coverage yields
+null. Compare the trial rows for distributions. Model runs are manual.

@@ -8,6 +8,7 @@ pnpm = "12"
 [tasks]
 # bs builds a debug-mode binary, which measures the wrong thing.
 bench = "zig build bench"
+eval = "zig build eval --"
 fuzz = "zig build test --fuzz -Dfuzz"
 lint-approve = "bs build lint-approve"
 protocol = "zig build protocol"
@@ -46,7 +47,7 @@ dir = "src/web"
 run = "pnpm run dev"
 
 [tasks.fmt-check]
-run = "zig fmt --check build.zig bench.zig src bench lint test"
+run = "zig fmt --check build.zig bench.zig eval.zig src bench eval lint test"
 
 [tasks.check]
 depends = ["test", "test-site", "lint", "fmt-check"]
