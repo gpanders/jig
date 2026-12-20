@@ -310,6 +310,21 @@ fn emitRecord(
                 .body = event.body,
             },
         ) }),
+        .post => |*post| {
+            if (post.visibility == .agent or post.text.len == 0) return;
+            if (post.name.len > 0) {
+                sink.send(.{ .event = try wire.own(@FieldType(protocol.Message, "event"), gpa, .{
+                    .source = post.name,
+                    .text = post.text,
+                }) });
+            } else {
+                sink.send(.{ .user_message = try wire.own(@FieldType(protocol.Message, "user_message"), gpa, .{
+                    .text = post.text,
+                    .from = post.from,
+                    .time = post.time,
+                }) });
+            }
+        },
         .display => |*disp| {
             const hydrated = try Journal.hydrateDisplayParts(gpa, io, options.dir, options.session_id, disp.parts);
             if (hydrated.len == 0) {
@@ -323,7 +338,7 @@ fn emitRecord(
             .tokens_after = done.tokens_after,
             .elapsed_ms = done.elapsed_ms,
         } }),
-        .surface, .surface_remove, .selection, .usage, .cwd, .title, .@"var", .restart => {},
+        .surface, .surface_remove, .selection, .usage, .cwd, .title, .@"var", .observation, .restart => {},
     }
 }
 
@@ -334,14 +349,14 @@ fn scopedId(arena: Allocator, prefix: []const u8, id: []const u8) Allocator.Erro
 
 fn isDisplayRecord(tag: RecordTag) bool {
     return switch (tag) {
-        .user, .assistant, .tool_result, .nested_call, .event, .display, .compaction => true,
-        .surface, .surface_remove, .selection, .usage, .cwd, .title, .@"var", .restart => false,
+        .user, .assistant, .tool_result, .nested_call, .event, .display, .compaction, .post => true,
+        .surface, .surface_remove, .selection, .usage, .cwd, .title, .@"var", .observation, .restart => false,
     };
 }
 
 fn isTurnBoundary(tag: RecordTag) bool {
     return switch (tag) {
-        .user, .assistant, .event, .compaction => true,
+        .user, .assistant, .event, .compaction, .post => true,
         .tool_result,
         .nested_call,
         .display,
@@ -352,6 +367,7 @@ fn isTurnBoundary(tag: RecordTag) bool {
         .cwd,
         .title,
         .@"var",
+        .observation,
         .restart,
         => false,
     };

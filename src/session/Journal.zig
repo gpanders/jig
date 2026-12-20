@@ -369,6 +369,8 @@ pub const Restart = struct {
 
 pub const Usage = struct {
     type: []const u8 = "usage",
+    source: enum { unknown, turn, auxiliary } = .unknown,
+    cost_usd: ?f64 = null,
     id: u32,
     parent: ?u32,
     time: i64,
@@ -416,6 +418,14 @@ pub const Snapshot = struct {
         bytes: usize,
     };
 
+    pub const Posted = struct {
+        name: []const u8 = "",
+        text: []const u8 = "",
+        data: ?[]const u8 = null,
+        from: []const u8 = "",
+        visibility: Post.Visibility = .both,
+    };
+
     pub const Body = union(enum) {
         user: provider.Prompt,
         assistant: struct {
@@ -430,47 +440,93 @@ pub const Snapshot = struct {
         },
         event: provider.Event,
         summary: []const u8,
+        post: Posted,
     };
 
     pub fn fromEntry(arena: Allocator, entry: Entry) Allocator.Error!Snapshot {
-        return .{
-            .id = entry.id,
-            .body = switch (entry.message) {
-                .user => |prompt| .{ .user = try prompt.dupe(arena) },
-                .assistant => |reply| blk: {
-                    const calls = try arena.alloc(provider.ToolCall, reply.tool_calls.len);
-                    for (calls, reply.tool_calls) |*dst, src| dst.* = .{
-                        .id = try arena.dupe(u8, src.id),
-                        .name = try arena.dupe(u8, src.name),
-                        .args_json = try arena.dupe(u8, src.args_json),
-                    };
-                    break :blk .{ .assistant = .{
-                        .text = try arena.dupe(u8, reply.text),
-                        .thinking = try arena.dupe(u8, reply.thinking),
-                        .calls = calls,
-                    } };
-                },
-                .tool_result => |result| blk: {
-                    const images = try arena.alloc(Image, result.images.len);
-                    for (images, result.images) |*dst, src| dst.* = .{
-                        .media_type = try arena.dupe(u8, src.media_type),
-                        .bytes = std.base64.standard.Decoder.calcSizeForSlice(src.data) catch src.data.len,
-                    };
-                    break :blk .{ .tool_result = .{
-                        .call_id = try arena.dupe(u8, result.call_id),
-                        .text = try arena.dupe(u8, result.text),
-                        .images = images,
-                    } };
-                },
-                .event => |ev| .{ .event = .{
-                    .source = try arena.dupe(u8, ev.source),
-                    .text = try arena.dupe(u8, ev.text),
-                } },
-                .summary => |text| .{ .summary = try arena.dupe(u8, text) },
+        return .{ .id = entry.id, .body = try fromMessage(arena, entry.message) };
+    }
+
+    pub fn fromMessage(arena: Allocator, message: Message) Allocator.Error!Body {
+        return switch (message) {
+            .user => |prompt| .{ .user = try prompt.dupe(arena) },
+            .assistant => |reply| blk: {
+                const calls = try arena.alloc(provider.ToolCall, reply.tool_calls.len);
+                for (calls, reply.tool_calls) |*dst, src| dst.* = .{
+                    .id = try arena.dupe(u8, src.id),
+                    .name = try arena.dupe(u8, src.name),
+                    .args_json = try arena.dupe(u8, src.args_json),
+                };
+                break :blk .{ .assistant = .{
+                    .text = try arena.dupe(u8, reply.text),
+                    .thinking = try arena.dupe(u8, reply.thinking),
+                    .calls = calls,
+                } };
             },
+            .tool_result => |result| blk: {
+                const images = try arena.alloc(Image, result.images.len);
+                for (images, result.images) |*dst, src| dst.* = .{
+                    .media_type = try arena.dupe(u8, src.media_type),
+                    .bytes = std.base64.standard.Decoder.calcSizeForSlice(src.data) catch src.data.len,
+                };
+                break :blk .{ .tool_result = .{
+                    .call_id = try arena.dupe(u8, result.call_id),
+                    .text = try arena.dupe(u8, result.text),
+                    .images = images,
+                } };
+            },
+            .event => |ev| .{ .event = .{
+                .source = try arena.dupe(u8, ev.source),
+                .text = try arena.dupe(u8, ev.text),
+            } },
+            .summary => |text| .{ .summary = try arena.dupe(u8, text) },
         };
     }
 };
+
+/// A copy of `snap` whose strings `arena` owns.
+pub fn dupeSnapshot(arena: Allocator, snap: Snapshot) Allocator.Error!Snapshot {
+    return .{ .id = snap.id, .body = switch (snap.body) {
+        .user => |prompt| .{ .user = try prompt.dupe(arena) },
+        .assistant => |reply| blk: {
+            const calls = try arena.alloc(provider.ToolCall, reply.calls.len);
+            for (calls, reply.calls) |*dst, src| dst.* = .{
+                .id = try arena.dupe(u8, src.id),
+                .name = try arena.dupe(u8, src.name),
+                .args_json = try arena.dupe(u8, src.args_json),
+            };
+            break :blk .{ .assistant = .{
+                .text = try arena.dupe(u8, reply.text),
+                .thinking = try arena.dupe(u8, reply.thinking),
+                .calls = calls,
+            } };
+        },
+        .tool_result => |result| blk: {
+            const images = try arena.alloc(Snapshot.Image, result.images.len);
+            for (images, result.images) |*dst, src| dst.* = .{
+                .media_type = try arena.dupe(u8, src.media_type),
+                .bytes = src.bytes,
+            };
+            break :blk .{ .tool_result = .{
+                .call_id = try arena.dupe(u8, result.call_id),
+                .text = try arena.dupe(u8, result.text),
+                .images = images,
+            } };
+        },
+        .event => |ev| .{ .event = .{
+            .source = try arena.dupe(u8, ev.source),
+            .text = try arena.dupe(u8, ev.text),
+        } },
+        .summary => |text| .{ .summary = try arena.dupe(u8, text) },
+        .post => |post| .{ .post = .{
+            .name = if (post.name.len > 0) try arena.dupe(u8, post.name) else "",
+            .text = if (post.text.len > 0) try arena.dupe(u8, post.text) else "",
+            .data = if (post.data) |data| try arena.dupe(u8, data) else null,
+            .from = if (post.from.len > 0) try arena.dupe(u8, post.from) else "",
+            .visibility = post.visibility,
+        } },
+    } };
+}
 
 /// Conversation entries stored as parallel `id` and `message` arrays so
 /// `items(.message)` passes directly to providers without copying.
@@ -511,6 +567,48 @@ pub fn compactHistory(
     messages[0] = summary.message;
     ids[0] = summary.id;
     history.len = 1 + kept;
+}
+
+pub fn freePost(gpa: Allocator, post: Post) void {
+    if (post.name.len > 0) gpa.free(post.name);
+    if (post.text.len > 0) gpa.free(post.text);
+    if (post.data) |data| gpa.free(data);
+    if (post.from.len > 0) gpa.free(post.from);
+}
+
+pub fn freePostItems(gpa: Allocator, posts: []const Post) void {
+    for (posts) |post| freePost(gpa, post);
+}
+
+pub fn freePosts(gpa: Allocator, posts: []const Post) void {
+    freePostItems(gpa, posts);
+    if (posts.len > 0) gpa.free(posts);
+}
+
+/// A copy of `post` whose strings `gpa` owns.
+pub fn dupePost(gpa: Allocator, post: Post) Allocator.Error!Post {
+    var out = post;
+    out.name = if (post.name.len > 0) try gpa.dupe(u8, post.name) else "";
+    errdefer if (out.name.len > 0) gpa.free(out.name);
+    out.text = if (post.text.len > 0) try gpa.dupe(u8, post.text) else "";
+    errdefer if (out.text.len > 0) gpa.free(out.text);
+    out.data = if (post.data) |data| try gpa.dupe(u8, data) else null;
+    errdefer if (out.data) |data| gpa.free(data);
+    out.from = if (post.from.len > 0) try gpa.dupe(u8, post.from) else "";
+    return out;
+}
+
+/// A posted entry for a legacy `observation` record.
+fn observationPost(record: Var) Post {
+    return .{
+        .type = "post",
+        .id = record.id,
+        .parent = record.parent,
+        .time = record.time,
+        .name = record.name,
+        .data = record.value.text,
+        .visibility = .both,
+    };
 }
 
 /// Parsed contents of a session file.
@@ -558,6 +656,8 @@ pub const Loaded = struct {
     vars: []const u8 = "",
     /// Active persistent surfaces folded in creation order.
     surfaces: []const LoadedSurface = &.{},
+    /// Posted entries in branch order.
+    posts: []const Post = &.{},
     /// The initial working directory recorded in the journal header.
     header_cwd: []const u8 = "",
     /// Child agent metadata from the header, if this is a child agent journal.
@@ -585,6 +685,7 @@ pub const Loaded = struct {
         if (self.title) |t| gpa.free(t);
         if (self.vars.len > 0) gpa.free(self.vars);
         freeLoadedSurfaces(gpa, self.surfaces);
+        freePosts(gpa, self.posts);
         if (self.header_cwd.len > 0) gpa.free(self.header_cwd);
         if (self.meta.parent) |p| gpa.free(p);
         if (self.meta.agent) |a| gpa.free(a);
@@ -608,6 +709,22 @@ pub const Event = struct {
     body: content.Body = &.{},
     /// Whether UIs show this event in the transcript.
     visible: bool = false,
+};
+
+/// A posted session entry: presentation text, structured data, or both.
+/// `from` is the agent that posted it, or empty for the user.
+pub const Post = struct {
+    type: []const u8 = "post",
+    id: u32,
+    parent: ?u32,
+    time: i64,
+    name: []const u8 = "",
+    text: []const u8 = "",
+    data: ?[]const u8 = null,
+    visibility: Visibility = .both,
+    from: []const u8 = "",
+
+    pub const Visibility = enum { both, user, agent };
 };
 
 /// A summary took the place of the conversation before the last `kept`
@@ -712,6 +829,8 @@ pub const Record = union(enum) {
     cwd: Cwd,
     title: Title,
     @"var": Var,
+    observation: Var,
+    post: Post,
     restart: Restart,
 };
 
@@ -890,7 +1009,7 @@ pub fn trim(
     defer line_scratch.deinit();
     var buffer: [65536]u8 = undefined;
 
-    const TrimNode = struct { tag: std.meta.Tag(Record), parent: ?u32, kept: u32 = 0 };
+    const TrimNode = struct { tag: std.meta.Tag(Record), parent: ?u32, kept: u32 = 0, read: bool = false };
     var nodes: std.ArrayList(TrimNode) = .empty;
     var header: ?Header = null;
     var sealed: Sealed = .{};
@@ -932,6 +1051,11 @@ pub fn trim(
                 try putVarEntry(arena, &var_map, record.name, record.value.text);
             },
             .compaction => node.kept = (try parseLine(struct { kept: u32 }, scratch, line)).kept,
+            .post => {
+                const Shown = struct { text: []const u8 = "", visibility: Post.Visibility = .both };
+                const post = try parseLine(Shown, scratch, line);
+                node.read = post.visibility != .user and post.text.len > 0;
+            },
             else => {},
         }
         try nodes.append(arena, node);
@@ -952,6 +1076,7 @@ pub fn trim(
         const node = nodes.items[id];
         switch (node.tag) {
             .user, .assistant, .tool_result, .event => try live.append(arena, id),
+            .post => if (node.read) try live.append(arena, id),
             .compaction => {
                 const kept: usize = @min(node.kept, live.items.len);
                 const dropped = live.items.len - kept;
@@ -1082,11 +1207,19 @@ fn recordToMessage(
             } } };
         },
         .event => |r| .{ .id = r.id, .message = .{ .event = .{ .source = r.source, .text = r.text } } },
+        .post => |r| if (r.visibility != .user and r.text.len > 0) .{
+            .id = r.id,
+            .message = if (r.name.len > 0)
+                .{ .event = .{ .source = r.name, .text = r.text } }
+            else
+                .{ .user = .{ .text = r.text, .from = r.from } },
+        } else null,
         .compaction,
         .selection,
         .cwd,
         .title,
         .@"var",
+        .observation,
         .usage,
         .nested_call,
         .display,
@@ -1099,6 +1232,64 @@ fn recordToMessage(
 
 pub fn branchEntries(arena: Allocator, text: []const u8, at: ?u32, context: bool) ParseError![]const Entry {
     return branchEntriesWithArtifacts(arena, text, at, context, null);
+}
+
+/// Copies the conversation entries and posted entries on the branch ending at
+/// `at` (or the leaf) into `arena`. With `context`, keeps only entries that
+/// enter the model context and applies compaction.
+pub fn branchSnapshots(
+    arena: Allocator,
+    text: []const u8,
+    at: ?u32,
+    context: bool,
+    source: ?ArtifactSource,
+) ParseError![]const Snapshot {
+    const file = try readLines(false, arena, text, null, at);
+    var entries: std.ArrayList(Snapshot) = .empty;
+    for (file.path) |record| {
+        switch (record) {
+            .post => |post| {
+                const model = post.visibility != .user and post.text.len > 0;
+                if (context and !model) continue;
+                try entries.append(arena, .{ .id = post.id, .body = .{ .post = .{
+                    .name = post.name,
+                    .text = post.text,
+                    .data = post.data,
+                    .from = post.from,
+                    .visibility = post.visibility,
+                } } });
+                continue;
+            },
+            .observation => |obs| {
+                if (context) continue;
+                const post = observationPost(obs);
+                try entries.append(arena, .{ .id = post.id, .body = .{ .post = .{
+                    .name = post.name,
+                    .data = post.data,
+                    .visibility = post.visibility,
+                } } });
+                continue;
+            },
+            else => {},
+        }
+        if (try recordToMessage(arena, record, source)) |item| {
+            try entries.append(arena, .{
+                .id = item.id,
+                .body = try Snapshot.fromMessage(arena, item.message),
+            });
+        } else if (record == .compaction) {
+            const r = record.compaction;
+            const summary: Snapshot = .{ .id = r.id, .body = .{ .summary = r.summary } };
+            if (!context) {
+                try entries.append(arena, summary);
+                continue;
+            }
+            if (r.kept > entries.items.len) return error.Invalid;
+            const dropped = entries.items.len - r.kept;
+            try entries.replaceRange(arena, 0, dropped, &.{summary});
+        }
+    }
+    return entries.items;
 }
 
 pub fn branchEntriesWithArtifacts(
@@ -1357,6 +1548,8 @@ fn checkLastResults(path: []const Record, damage: ?*Damage) ParseError!void {
         .cwd,
         .title,
         .@"var",
+        .observation,
+        .post,
         .restart,
         => {},
         .assistant => |record| {
@@ -1518,6 +1711,11 @@ fn parseLinearReader(
     errdefer deep.deinit(gpa, restart_jobs);
     var loaded_surfaces: std.ArrayList(LoadedSurface) = .empty;
     errdefer deinitLoadedSurfaces(gpa, &loaded_surfaces);
+    var posts: std.ArrayList(Post) = .empty;
+    errdefer {
+        for (posts.items) |post| freePost(gpa, post);
+        posts.deinit(gpa);
+    }
 
     var trailing_assistant: ?usize = null;
     var trailing_answered: usize = 0;
@@ -1804,7 +2002,7 @@ fn parseLinearReader(
                 };
                 try replaceOwned(gpa, &renamed_title, record.title);
             },
-            .@"var" => {
+            .observation, .@"var" => {
                 const record = parseLine(Var, arena, line) catch |err| {
                     if (damage) |found| found.line = line_number;
                     return err;
@@ -1815,7 +2013,38 @@ fn parseLinearReader(
                     };
                     return err;
                 };
-                try putVarEntry(gpa, &var_map, record.name, record.value.text);
+                if (std.mem.eql(u8, record.type, "var")) {
+                    try putVarEntry(gpa, &var_map, record.name, record.value.text);
+                } else {
+                    try posts.append(gpa, try dupePost(gpa, observationPost(record)));
+                }
+            },
+            .post => {
+                const record = parseLine(Post, arena, line) catch |err| {
+                    if (damage) |found| found.line = line_number;
+                    return err;
+                };
+                checkLinearOrder(node_count, record.id, record.parent) catch |err| {
+                    if (err != error.Branched) if (damage) |found| {
+                        found.line = line_number;
+                    };
+                    return err;
+                };
+                try posts.append(gpa, try dupePost(gpa, record));
+                last_time_ms = @max(last_time_ms, record.time);
+                if (record.visibility != .user and record.text.len > 0) {
+                    const message: Message = if (record.name.len > 0)
+                        .{ .event = .{ .source = record.name, .text = record.text } }
+                    else
+                        .{ .user = .{ .text = record.text, .from = record.from } };
+                    try appendOwned(gpa, &history, record.id, message);
+                    resume_run = false;
+                    deep.deinit(gpa, restart_jobs);
+                    restart_jobs = &.{};
+                    trailing_assistant = null;
+                    trailing_answered = 0;
+                    trailing_bad_line = null;
+                }
             },
             .restart => {
                 const record = parseLine(Restart, arena, line) catch |err| {
@@ -1868,6 +2097,7 @@ fn parseLinearReader(
             .title = renamed_title,
             .vars = vars_json,
             .surfaces = try loaded_surfaces.toOwnedSlice(gpa),
+            .posts = try posts.toOwnedSlice(gpa),
             .used = used,
             .leaf = leaf,
             .last_time_ms = last_time_ms,
@@ -1901,6 +2131,11 @@ fn parseBranched(
     defer deinitVarMap(arena, &var_map);
     var loaded_surfaces: std.ArrayList(LoadedSurface) = .empty;
     errdefer deinitLoadedSurfaces(gpa, &loaded_surfaces);
+    var posts: std.ArrayList(Post) = .empty;
+    errdefer {
+        for (posts.items) |post| freePost(gpa, post);
+        posts.deinit(gpa);
+    }
     var resume_run = false;
     var jobs_view: []const Restart.Job = &.{};
     var last_time_ms: i64 = 0;
@@ -1915,6 +2150,8 @@ fn parseBranched(
             .cwd => |r| r.time,
             .title => |r| r.time,
             .@"var" => |r| r.time,
+            .observation => |r| r.time,
+            .post => |r| r.time,
             .restart => |r| r.time,
             .usage => |r| r.time,
             .surface => |r| r.time,
@@ -1922,6 +2159,11 @@ fn parseBranched(
             .nested_call, .display => 0,
         };
         last_time_ms = @max(last_time_ms, entry_time);
+        switch (entry) {
+            .post => |record| try posts.append(gpa, try dupePost(gpa, record)),
+            .observation => |record| try posts.append(gpa, try dupePost(gpa, observationPost(record))),
+            else => {},
+        }
         if (try recordToMessage(arena, entry, source)) |item| {
             try appendOwned(gpa, &history, item.id, item.message);
             resume_run = false;
@@ -1978,6 +2220,7 @@ fn parseBranched(
     const restart_jobs = try deep.dupe(gpa, jobs_view);
     errdefer deep.deinit(gpa, restart_jobs);
     const surfaces_slice = try loaded_surfaces.toOwnedSlice(gpa);
+    const posts_slice = try posts.toOwnedSlice(gpa);
     return .{
         .last_request = last_request,
         .id = id,
@@ -1990,6 +2233,7 @@ fn parseBranched(
         .title = title,
         .vars = vars_json,
         .surfaces = surfaces_slice,
+        .posts = posts_slice,
         .used = used,
         .leaf = file.leaf,
         .last_time_ms = last_time_ms,
@@ -4072,8 +4316,44 @@ pub fn compaction(
     });
 }
 
+pub fn observe(self: *Journal, name: []const u8, json: []const u8) Error!void {
+    _ = try self.appendRecord(Var{
+        .type = "observation",
+        .id = self.next_id,
+        .parent = self.leaf,
+        .time = self.now(),
+        .name = name,
+        .value = .{ .text = json },
+    });
+}
+
+pub fn appendPost(self: *Journal, entry: Post, time: i64) Error!u32 {
+    return self.appendRecord(Post{
+        .id = self.next_id,
+        .parent = self.leaf,
+        .time = time,
+        .name = entry.name,
+        .text = entry.text,
+        .data = entry.data,
+        .visibility = entry.visibility,
+        .from = entry.from,
+    });
+}
+
 pub fn usage(self: *Journal, model: []const u8, used: provider.Usage) Error!void {
+    return self.writeUsage(model, used, false, null);
+}
+
+pub fn writeUsage(
+    self: *Journal,
+    model: []const u8,
+    used: provider.Usage,
+    turn: bool,
+    usd: ?f64,
+) Error!void {
     _ = try self.appendRecord(Usage{
+        .source = if (turn) .turn else .auxiliary,
+        .cost_usd = usd,
         .id = self.next_id,
         .parent = self.leaf,
         .time = self.now(),
@@ -4917,7 +5197,8 @@ test "trim clears the provider state of replies that the model no longer reads" 
         "{\"type\":\"assistant\",\"id\":2,\"parent\":0,\"time\":3,\"model\":\"m\",\"text\":\"off\"" ++ state ++ "}",
         "{\"type\":\"user\",\"id\":3,\"parent\":1,\"time\":4,\"text\":\"two\"}",
         "{\"type\":\"assistant\",\"id\":4,\"parent\":3,\"time\":5,\"model\":\"m\",\"text\":\"b\"" ++ state ++ "}",
-        "{\"type\":\"user\",\"id\":5,\"parent\":4,\"time\":6,\"text\":\"three\"}",
+        "{\"type\":\"post\",\"id\":5,\"parent\":4,\"time\":6,\"name\":\"job_end\",\"text\":\"three\"," ++
+            "\"visibility\":\"agent\",\"origin\":\"jig\"}",
         "{\"type\":\"assistant\",\"id\":6,\"parent\":5,\"time\":7,\"model\":\"m\",\"text\":\"c\"" ++ state ++ "}",
         "{\"type\":\"compaction\",\"id\":7,\"parent\":6,\"time\":8,\"summary\":\"s\",\"kept\":2," ++
             "\"tokens_before\":9,\"tokens_after\":1,\"model\":\"p/m\"}",
@@ -4982,6 +5263,7 @@ test "a compressed session opens with its history, child agents and outputs" {
     var agent: Journal = undefined;
     try agent.createAgent(io, tmp.dir, test_id, 1, "/work", .{ .parent = test_id });
     _ = try agent.user(.{ .text = "task" }, 3);
+    try agent.observe("test.future", "42");
     agent.close();
     try tmp.dir.createDirPath(io, test_id ++ "/output");
     try tmp.dir.writeFile(io, .{ .sub_path = test_id ++ "/output/c1.txt", .data = "long output\n" });
@@ -5009,6 +5291,7 @@ test "a compressed session opens with its history, child agents and outputs" {
     const agent_after = try tmp.dir.readFileAlloc(io, test_id ++ "/agents/1.jsonl", testing.allocator, .unlimited);
     defer testing.allocator.free(agent_after);
     const records_before = agent_text[std.mem.findScalar(u8, agent_text, '\n').?..];
+    try testing.expect(std.mem.find(u8, agent_after, "test.future") != null);
     try testing.expectEqualStrings(records_before, agent_after[std.mem.findScalar(u8, agent_after, '\n').?..]);
     const compressed = [_][]const u8{
         test_id ++ ".jsonl.gz",
@@ -6043,6 +6326,8 @@ test "Journal persists vars lazily while pending, restores on open, and seals in
     try journal.setVar("ticket", "\"CC-1\"");
     try journal.setVar("project", "\"/repo2\"");
     try journal.setVar("ticket", null);
+    try journal.observe("test.sample", "42");
+    try journal.observe("test.sample", "null");
     journal.close();
 
     var reopened: Journal = undefined;
@@ -6050,6 +6335,7 @@ test "Journal persists vars lazily while pending, restores on open, and seals in
     defer loaded.deinit(testing.allocator);
     defer reopened.close();
     try testing.expectEqualStrings("{\"project\":\"/repo2\"}", loaded.vars);
+    try testing.expectEqual(1, loaded.history.len);
 
     var trimmed: Io.Writer.Allocating = .init(testing.allocator);
     defer trimmed.deinit();
@@ -6062,4 +6348,134 @@ test "Journal persists vars lazily while pending, restores on open, and seals in
     const first_nl = std.mem.findScalar(u8, trimmed.written(), '\n').?;
     const head = try parseLine(Header, header_arena.allocator(), trimmed.written()[0..first_nl]);
     try testing.expectEqualStrings("{\"project\":\"/repo2\"}", head.sealed.?.vars.?.text);
+}
+
+test "posts project to model messages and branch snapshots keep every entry" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var journal: Journal = undefined;
+    try journal.createMemory(arena, testing.io, "/work");
+    defer journal.close();
+    _ = try journal.user(.{ .text = "start" }, 1);
+    _ = try journal.appendPost(.{
+        .id = 0,
+        .parent = null,
+        .time = 2,
+        .name = "test.sample",
+        .data = "{\"n\":1}",
+    }, 2);
+    _ = try journal.appendPost(.{
+        .id = 0,
+        .parent = null,
+        .time = 3,
+        .name = "watch.changed",
+        .text = "changed",
+        .from = "s/1",
+    }, 3);
+    _ = try journal.appendPost(.{
+        .id = 0,
+        .parent = null,
+        .time = 4,
+        .text = "private note",
+        .visibility = .agent,
+    }, 4);
+    _ = try journal.appendPost(.{
+        .id = 0,
+        .parent = null,
+        .time = 5,
+        .text = "for user",
+        .visibility = .user,
+    }, 5);
+    _ = try journal.assistant("m", .{ .text = "reply", .tool_calls = &.{} }, &.{}, 6);
+    try journal.observe("legacy.note", "7");
+    const text = try journal.snapshot(arena);
+
+    const messages = try branchEntries(arena, text, null, false);
+    try testing.expectEqual(@as(usize, 4), messages.len);
+    try testing.expectEqualStrings("start", messages[0].message.user.text);
+    try testing.expectEqualStrings("watch.changed", messages[1].message.event.source);
+    try testing.expectEqualStrings("changed", messages[1].message.event.text);
+    try testing.expectEqualStrings("private note", messages[2].message.user.text);
+    try testing.expectEqualStrings("reply", messages[3].message.assistant.text);
+
+    const snaps = try branchSnapshots(arena, text, null, false, null);
+    try testing.expectEqual(@as(usize, 7), snaps.len);
+    try testing.expectEqualStrings("test.sample", snaps[1].body.post.name);
+    try testing.expectEqualStrings("{\"n\":1}", snaps[1].body.post.data.?);
+    try testing.expectEqualStrings("watch.changed", snaps[2].body.post.name);
+    try testing.expectEqualStrings("s/1", snaps[2].body.post.from);
+    try testing.expectEqualStrings("private note", snaps[3].body.post.text);
+    try testing.expectEqual(Post.Visibility.agent, snaps[3].body.post.visibility);
+    try testing.expectEqualStrings("for user", snaps[4].body.post.text);
+    try testing.expectEqualStrings("legacy.note", snaps[6].body.post.name);
+    try testing.expectEqualStrings("7", snaps[6].body.post.data.?);
+
+    const earlier = try branchSnapshots(arena, text, 3, false, null);
+    try testing.expectEqual(@as(usize, 4), earlier.len);
+    try testing.expectEqualStrings("private note", earlier[3].body.post.text);
+
+    const view = try branchSnapshots(arena, text, null, true, null);
+    try testing.expectEqual(@as(usize, 4), view.len);
+    try testing.expectEqualStrings("start", view[0].body.user.text);
+    try testing.expectEqualStrings("watch.changed", view[1].body.post.name);
+    try testing.expectEqualStrings("private note", view[2].body.post.text);
+    try testing.expectEqualStrings("reply", view[3].body.assistant.text);
+
+    var loaded = try parse(testing.allocator, text);
+    defer loaded.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 5), loaded.posts.len);
+    try testing.expectEqualStrings("test.sample", loaded.posts[0].name);
+    try testing.expectEqualStrings("for user", loaded.posts[3].text);
+    try testing.expectEqualStrings("legacy.note", loaded.posts[4].name);
+    try testing.expectEqual(@as(usize, 4), loaded.history.len);
+    const loaded_messages = loaded.history.items(.message);
+    try testing.expectEqualStrings("start", loaded_messages[0].user.text);
+    try testing.expectEqualStrings("watch.changed", loaded_messages[1].event.source);
+    try testing.expectEqualStrings("private note", loaded_messages[2].user.text);
+    try testing.expectEqualStrings("reply", loaded_messages[3].assistant.text);
+}
+
+test "compaction counts posted entries in the model context" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var journal: Journal = undefined;
+    try journal.createMemory(arena, testing.io, "/work");
+    defer journal.close();
+    _ = try journal.user(.{ .text = "start" }, 1);
+    _ = try journal.appendPost(.{
+        .id = 0,
+        .parent = null,
+        .time = 2,
+        .name = "watch.changed",
+        .text = "changed",
+    }, 2);
+    _ = try journal.appendPost(.{
+        .id = 0,
+        .parent = null,
+        .time = 3,
+        .name = "test.sample",
+        .data = "1",
+    }, 3);
+    _ = try journal.assistant("m", .{ .text = "reply", .tool_calls = &.{} }, &.{}, 4);
+    _ = try journal.compaction("sum", 1, 10, 4, "m", null);
+    const text = try journal.snapshot(arena);
+
+    const view = try branchSnapshots(arena, text, null, true, null);
+    try testing.expectEqual(@as(usize, 2), view.len);
+    try testing.expectEqualStrings("sum", view[0].body.summary);
+    try testing.expectEqualStrings("reply", view[1].body.assistant.text);
+
+    const full = try branchSnapshots(arena, text, null, false, null);
+    try testing.expectEqual(@as(usize, 5), full.len);
+    try testing.expectEqualStrings("changed", full[1].body.post.text);
+    try testing.expectEqualStrings("1", full[2].body.post.data.?);
+    try testing.expectEqualStrings("sum", full[4].body.summary);
+
+    var loaded = try parse(testing.allocator, text);
+    defer loaded.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), loaded.history.len);
+    try testing.expectEqualStrings("sum", loaded.history.items(.message)[0].summary);
+    try testing.expectEqual(@as(usize, 2), loaded.posts.len);
 }

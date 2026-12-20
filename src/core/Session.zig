@@ -92,6 +92,7 @@ next_id: u32 = 0,
 /// The file that records the session, which the session owns. It is
 /// allocated with the core's `gpa`. Null when the session is not recorded.
 journal: ?*Journal = null,
+posts: std.ArrayList(Journal.Post) = .empty,
 /// A write to `journal` failed, so the session writes no more to it.
 unrecorded: std.atomic.Value(bool) = .init(false),
 journaled: ?struct { model: []const u8, wanted: protocol.Level } = null,
@@ -106,6 +107,7 @@ last_prefix_tokens: u64 = 0,
 /// System prompt and direct tools sent on the root session's last real request.
 last_prompt: LastPrompt = .{},
 used: meter.Used = .{},
+agent_used: meter.Used = .{},
 /// The agent's last request that reported usage. Null until one did.
 /// Guarded by the core's `usage_lock`.
 last: ?Core.Last = null,
@@ -262,6 +264,8 @@ pub fn restore(core: *Core, options: RestoreOptions) error{OutOfMemory}!*Session
     self.loaded = false;
     self.last_active_ms = options.loaded.last_time_ms;
     self.used = try meter.cloneUsed(gpa, options.loaded.used);
+    self.agent_used = try meter.cloneUsed(gpa, options.loaded.used);
+    try self.clonePosts(gpa, options.loaded.posts);
     if (options.loaded.last_request) |last| {
         const window = window: {
             const status_guard = core.status_lock.lock(core.io);
@@ -316,6 +320,8 @@ pub fn unload(self: *Session) void {
     defer history_guard.unlock(io);
     Journal.deinitHistory(self.core.gpa, &self.history);
     self.history = .empty;
+    Journal.freePostItems(self.core.gpa, self.posts.items);
+    self.posts.clearRetainingCapacity();
     self.journal.?.close();
     self.loaded = false;
 }
@@ -334,6 +340,7 @@ pub fn load(self: *Session) !void {
         defer history_guard.unlock(core.io);
         self.history = loaded.history.toMultiArrayList();
         loaded.history = .empty;
+        try self.clonePosts(core.gpa, loaded.posts);
         self.next_id = nextId(self.history.slice(), journal);
         self.loaded = true;
     }
@@ -362,9 +369,12 @@ pub fn deinit(self: *Session) void {
     deep.deinit(gpa, self.running_calls);
     self.problem.deinit(gpa);
     meter.freeUsed(gpa, &self.used);
+    meter.freeUsed(gpa, &self.agent_used);
     if (self.last) |last| gpa.free(last.model);
     if (self.journaled_cwd) |cwd| gpa.free(cwd);
     gpa.free(self.title);
+    Journal.freePostItems(gpa, self.posts.items);
+    self.posts.deinit(gpa);
     self.useFile(null);
     self.last_prompt.deinit();
     self.memory.deinit();
@@ -372,6 +382,20 @@ pub fn deinit(self: *Session) void {
     for (self.left.items) |place| self.core.leave(place);
     self.left.deinit(self.core.gpa);
     self.* = undefined;
+}
+
+fn clonePosts(self: *Session, gpa: std.mem.Allocator, posts: []const Journal.Post) !void {
+    Journal.freePostItems(gpa, self.posts.items);
+    self.posts.clearRetainingCapacity();
+    errdefer {
+        Journal.freePostItems(gpa, self.posts.items);
+        self.posts.clearRetainingCapacity();
+    }
+    for (posts) |post| {
+        const copy = try Journal.dupePost(gpa, post);
+        errdefer Journal.freePost(gpa, copy);
+        try self.posts.append(gpa, copy);
+    }
 }
 
 /// Writes any pending title change to `journal`. Called only by the task that
@@ -606,6 +630,51 @@ fn recordEntry(self: *Session, written: ?Journal.Error!u32) u32 {
     return id;
 }
 
+/// Adds a posted entry to the conversation. The entry is kept in `posts` and,
+/// when visible to the model, projected into the model history.
+pub fn addPost(self: *Session, post: Core.Post, time: i64) !void {
+    const gpa = self.core.gpa;
+    const model_visible = post.visibility != .user and post.text.len > 0;
+    var message: ?provider.Message = null;
+    errdefer if (message) |made| made.deinit(gpa);
+    if (model_visible) {
+        if (post.name.len > 0) {
+            const source = try gpa.dupe(u8, post.name);
+            errdefer gpa.free(source);
+            message = .{ .event = .{ .source = source, .text = try gpa.dupe(u8, post.text) } };
+        } else {
+            const text = try gpa.dupe(u8, post.text);
+            errdefer gpa.free(text);
+            const from = if (post.from.len > 0) try gpa.dupe(u8, post.from) else "";
+            message = .{ .user = .{ .text = text, .from = from } };
+        }
+    }
+    const entry: Journal.Post = .{
+        .id = 0,
+        .parent = null,
+        .time = time,
+        .name = post.name,
+        .text = post.text,
+        .data = post.data,
+        .visibility = post.visibility,
+        .from = post.from,
+    };
+    var stored = try Journal.dupePost(gpa, entry);
+    errdefer Journal.freePost(gpa, stored);
+    {
+        const history_guard = self.history_lock.lock(self.core.io);
+        defer history_guard.unlock(self.core.io);
+        if (message != null) try self.history.ensureUnusedCapacity(gpa, 1);
+        try self.posts.ensureUnusedCapacity(gpa, 1);
+    }
+    const id = self.recordEntry(if (self.recorder()) |journal| journal.appendPost(entry, time) else null);
+    stored.id = id;
+    const history_guard = self.history_lock.lock(self.core.io);
+    defer history_guard.unlock(self.core.io);
+    self.posts.appendAssumeCapacity(stored);
+    if (message) |made| self.history.appendAssumeCapacity(.{ .id = id, .message = made });
+}
+
 /// Records a display entry on the single-writer session owner.
 pub fn recordDisplay(self: *Session, parts: []const Journal.Display.Part, time: i64) void {
     _ = self.recordEntry(if (self.recorder()) |journal| journal.display(parts, time) else null);
@@ -646,29 +715,139 @@ fn artifactSource(self: *const Session) ?Journal.ArtifactSource {
     return .{ .io = self.core.io, .dir = dir, .session_id = self.core.id };
 }
 
-/// Conversation entries on the branch ending at `at` (or the current position
-fn readUnrecorded(
+fn postBody(arena: std.mem.Allocator, post: Journal.Post) !Journal.Snapshot.Body {
+    return .{ .post = .{
+        .name = if (post.name.len > 0) try arena.dupe(u8, post.name) else "",
+        .text = if (post.text.len > 0) try arena.dupe(u8, post.text) else "",
+        .data = if (post.data) |data| try arena.dupe(u8, data) else null,
+        .from = if (post.from.len > 0) try arena.dupe(u8, post.from) else "",
+        .visibility = post.visibility,
+    } };
+}
+
+fn snapshotFromMemory(
     self: *const Session,
     arena: std.mem.Allocator,
+    at: ?u32,
+    context: bool,
+) ![]const Journal.Snapshot {
+    const ids = self.history.items(.id);
+    const messages = self.history.items(.message);
+    const posts = self.posts.items;
+    var by_id: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+    try by_id.ensureTotalCapacity(arena, @intCast(posts.len));
+    for (posts, 0..) |post, index| by_id.putAssumeCapacity(post.id, index);
+    if (context) {
+        const count = if (at) |target| found: {
+            const index = std.mem.findScalar(u32, ids, target) orelse return &.{};
+            break :found index + 1;
+        } else self.history.len;
+        const out = try arena.alloc(Journal.Snapshot, count);
+        for (out, ids[0..count], messages[0..count]) |*dst, id, message| {
+            if (by_id.get(id)) |index| {
+                dst.* = .{ .id = id, .body = try postBody(arena, posts[index]) };
+            } else {
+                dst.* = try Journal.Snapshot.fromEntry(arena, .{ .id = id, .message = message });
+            }
+        }
+        return out;
+    }
+    if (self.hasCompacted()) {
+        const Ref = struct {
+            id: u32,
+            source: union(enum) { post: usize, history: usize },
+        };
+        var refs: std.ArrayList(Ref) = .empty;
+        try refs.ensureTotalCapacity(arena, ids.len + posts.len);
+        for (ids, 0..) |id, index| {
+            if (by_id.contains(id)) continue;
+            refs.appendAssumeCapacity(.{ .id = id, .source = .{ .history = index } });
+        }
+        for (posts, 0..) |post, index| refs.appendAssumeCapacity(.{ .id = post.id, .source = .{ .post = index } });
+        std.mem.sort(Ref, refs.items, {}, struct {
+            fn less(_: void, a: Ref, b: Ref) bool {
+                return a.id < b.id;
+            }
+        }.less);
+        var out: std.ArrayList(Journal.Snapshot) = .empty;
+        for (refs.items) |ref| {
+            switch (ref.source) {
+                .post => |index| try out.append(arena, .{
+                    .id = ref.id,
+                    .body = try postBody(arena, posts[index]),
+                }),
+                .history => |index| try out.append(arena, try Journal.Snapshot.fromEntry(arena, .{
+                    .id = ref.id,
+                    .message = messages[index],
+                })),
+            }
+            if (at) |target| if (ref.id == target) return out.items;
+        }
+        return if (at != null) &.{} else out.items;
+    }
+    var out: std.ArrayList(Journal.Snapshot) = .empty;
+    var hi: usize = 0;
+    var pi: usize = 0;
+    while (hi < ids.len or pi < posts.len) {
+        const next_history: u32 = if (hi < ids.len) ids[hi] else std.math.maxInt(u32);
+        const next_post: u32 = if (pi < posts.len) posts[pi].id else std.math.maxInt(u32);
+        const id = @min(next_history, next_post);
+        if (next_post == id) {
+            try out.append(arena, .{ .id = id, .body = try postBody(arena, posts[pi]) });
+            pi += 1;
+            if (next_history == id) hi += 1;
+        } else {
+            try out.append(arena, try Journal.Snapshot.fromEntry(arena, .{ .id = id, .message = messages[hi] }));
+            hi += 1;
+        }
+        if (at) |target| if (id == target) return out.items;
+    }
+    if (at != null) return &.{};
+    return out.items;
+}
+
+/// Conversation entries on the branch ending at `at` (or the current position)
+fn readUnrecorded(
+    self: *const Session,
+    scratch: std.mem.Allocator,
     journal: *Journal,
     at: ?u32,
     context: bool,
-) ![]const Journal.Entry {
-    const text = try journal.snapshot(arena);
-    const file = try Journal.read(arena, text);
+) ![]const Journal.Snapshot {
+    const text = try journal.snapshot(scratch);
+    const file = try Journal.read(scratch, text);
     const src = self.artifactSource();
     if (at) |target| if (file.leaf) |leaf| if (target <= leaf) {
-        return Journal.branchEntriesWithArtifacts(arena, text, target, context, src);
+        return Journal.branchSnapshots(scratch, text, target, context, src);
     };
-    const base = try Journal.branchEntriesWithArtifacts(arena, text, null, context, src);
+    const base = try Journal.branchSnapshots(scratch, text, null, context, src);
     const cutoff: i64 = if (file.leaf) |leaf| leaf else -1;
-    var out: std.ArrayList(Journal.Entry) = .empty;
-    try out.appendSlice(arena, base);
+    var out: std.ArrayList(Journal.Snapshot) = .empty;
+    try out.appendSlice(scratch, base);
     const ids = self.history.items(.id);
     const messages = self.history.items(.message);
-    for (ids, messages) |id, message| {
-        if (@as(i64, id) <= cutoff) continue;
-        try out.append(arena, .{ .id = id, .message = message });
+    const posts = self.posts.items;
+    var hi: usize = 0;
+    while (hi < ids.len and @as(i64, ids[hi]) <= cutoff) hi += 1;
+    var pi: usize = 0;
+    while (pi < posts.len and @as(i64, posts[pi].id) <= cutoff) pi += 1;
+    while (hi < ids.len or pi < posts.len) {
+        const next_history: u32 = if (hi < ids.len) ids[hi] else std.math.maxInt(u32);
+        const next_post: u32 = if (pi < posts.len) posts[pi].id else std.math.maxInt(u32);
+        const id = @min(next_history, next_post);
+        if (next_post == id) {
+            if (context and (posts[pi].visibility == .user or posts[pi].text.len == 0)) {
+                pi += 1;
+                if (next_history == id) hi += 1;
+                continue;
+            }
+            try out.append(scratch, .{ .id = id, .body = try postBody(scratch, posts[pi]) });
+            pi += 1;
+            if (next_history == id) hi += 1;
+        } else {
+            try out.append(scratch, try Journal.Snapshot.fromEntry(scratch, .{ .id = id, .message = messages[hi] }));
+            hi += 1;
+        }
         if (at) |target| if (id == target) return out.items;
     }
     return if (at != null) &.{} else out.items;
@@ -689,17 +868,7 @@ pub fn snapshotHistory(
         defer history_guard.unlock(self.core.io);
         loaded = self.loaded;
         if (loaded and ((context and at == null) or !self.hasCompacted() or self.journal == null)) {
-            const ids = self.history.items(.id);
-            const messages = self.history.items(.message);
-            const count = if (at) |target| found: {
-                const index = std.mem.findScalar(u32, ids, target) orelse return &.{};
-                break :found index + 1;
-            } else self.history.len;
-            const out = try arena.alloc(Journal.Snapshot, count);
-            for (out, ids[0..count], messages[0..count]) |*dst, id, message| {
-                dst.* = try Journal.Snapshot.fromEntry(arena, .{ .id = id, .message = message });
-            }
-            return out;
+            return self.snapshotFromMemory(arena, at, context);
         }
     }
     // Use a scratch arena for raw journal bytes so image base64 is freed before returning.
@@ -710,7 +879,7 @@ pub fn snapshotHistory(
     else
         try self.snapshotUnloadedEntries(scratch.allocator(), at, context);
     const out = try arena.alloc(Journal.Snapshot, raw.len);
-    for (out, raw) |*dst, entry| dst.* = try Journal.Snapshot.fromEntry(arena, entry);
+    for (out, raw) |*dst, snap| dst.* = try Journal.dupeSnapshot(arena, snap);
     return out;
 }
 
@@ -719,7 +888,7 @@ fn snapshotUnloadedEntries(
     scratch: std.mem.Allocator,
     at: ?u32,
     context: bool,
-) ![]const Journal.Entry {
+) ![]const Journal.Snapshot {
     const dir = self.core.session_dir orelse return &.{};
     var path_buf: [Journal.id_len + 36]u8 = undefined;
     const path = std.mem.print(&path_buf, "{s}/agents/{d}.jsonl", .{ self.core.id, self.number }) catch return &.{};
@@ -741,7 +910,7 @@ fn snapshotUnloadedEntries(
         },
         else => return &.{},
     };
-    return Journal.branchEntriesWithArtifacts(scratch, text, at, context, self.artifactSource());
+    return Journal.branchSnapshots(scratch, text, at, context, self.artifactSource());
 }
 
 fn snapshotJournalEntries(
@@ -749,11 +918,11 @@ fn snapshotJournalEntries(
     scratch: std.mem.Allocator,
     at: ?u32,
     context: bool,
-) ![]const Journal.Entry {
+) ![]const Journal.Snapshot {
     const journal = self.journal.?;
     if (!self.unrecorded.load(.acquire)) {
         const text = try journal.snapshot(scratch);
-        return Journal.branchEntriesWithArtifacts(scratch, text, at, context, self.artifactSource());
+        return Journal.branchSnapshots(scratch, text, at, context, self.artifactSource());
     }
     const history_guard = self.history_lock.lock(self.core.io);
     defer history_guard.unlock(self.core.io);
@@ -913,6 +1082,7 @@ pub const RunContext = struct {
     prompt: Prompt = .{},
     /// The current request's reply. Null before the first request.
     stream: ?Stream = null,
+    request_usage: ?provider.Usage = null,
     /// The user's instructions for a summary. Owned.
     instructions: []const u8 = "",
     /// From `compact` until `record_summary`.
@@ -1091,6 +1261,7 @@ fn recordCwd(self: *Session) void {
 
 fn prepare(self: *Session, ctx: *RunContext) !void {
     const now = ctx.now;
+    ctx.request_usage = null;
     ctx.prompt = .{};
     _ = ctx.prompt_arena.reset(.retain_capacity);
     const hooks = trace.begin("agent.turn_start");
@@ -1105,7 +1276,9 @@ fn endTurn(self: *Session, ctx: *RunContext) void {
     defer hooks.end();
     const now = ctx.now;
     const run = self.metadataWith(.{ .entry = now.entry, .name = now.name, .level = now.selection.level });
-    core.currentRegistry().turnEnd(run, self.notifier());
+    var about = run;
+    about.request_usage = ctx.request_usage;
+    core.currentRegistry().turnEnd(about, self.notifier());
 }
 
 fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
@@ -1119,6 +1292,7 @@ fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
         .clear_retry = ctx.retrying,
     };
     const stream = &ctx.stream.?;
+    defer ctx.request_usage = stream.usage;
     const history_messages = self.history.items(.message);
     const messages = if (ctx.prompt.events.len == 0)
         history_messages
@@ -2124,6 +2298,8 @@ fn checkCall(self: *Session, batch: *const Batch, arena: std.mem.Allocator, call
     }
     const ctx = try self.callContext(batch, arena, call);
     const made: HookCall = .{
+        .id = call.id,
+        .origin = .model,
         .name = call.name,
         .args_json = call.args_json,
         .run = ctx.env.metadata,
@@ -2270,6 +2446,8 @@ fn changeResult(
 ) !Batch.State {
     const ctx = try self.callContext(batch, arena, call);
     const made: HookCall = .{
+        .id = call.id,
+        .origin = .model,
         .name = call.name,
         .args_json = call.args_json,
         .run = ctx.env.metadata,
@@ -2324,7 +2502,7 @@ pub fn sendStart(self: *Session, stream: *const Stream, call: ToolCall) !void {
 fn recordUsage(self: *Session, model: *const models.Entry, name: []const u8, usage: provider.Usage) void {
     self.last_prefix_tokens = usage.input + usage.cache_read + usage.cache_write;
     self.context_tokens = usage.total();
-    self.reportUsage(model, name, usage, self.context_tokens);
+    self.reportUsage(model, name, usage, self.context_tokens, true);
 }
 
 /// Records usage from an idle cache-warming ping without changing `context_tokens`.
@@ -2358,8 +2536,12 @@ fn reportUsage(
     name: []const u8,
     usage: provider.Usage,
     context_tokens: u64,
+    turn: bool,
 ) void {
-    if (self.recorder()) |journal| self.keep(journal.usage(name, usage));
+    if (self.recorder()) |journal| {
+        const usd = if (model.cost) |prices| meter.cost(prices, usage) else null;
+        self.keep(journal.writeUsage(name, usage, turn, usd));
+    }
     const context: Core.ContextSize = .{ .tokens = context_tokens, .window = model.context_window };
     if (self.core.addUsage(self.id, name, usage, context)) |found| self.send(.{ .usage = found });
 }
@@ -2492,7 +2674,7 @@ fn keepSummary(self: *Session, ctx: *RunContext) void {
         before;
     if (summarized.usage) |usage| {
         if (summarized.text != null) self.context_tokens = after;
-        self.reportUsage(summarized.writer.entry, summarized.writer.name, usage, self.context_tokens);
+        self.reportUsage(summarized.writer.entry, summarized.writer.name, usage, self.context_tokens, false);
     }
     const text = summarized.text orelse return;
     assert(summarized.at >= 1);
@@ -2506,6 +2688,18 @@ fn keepSummary(self: *Session, ctx: *RunContext) void {
         defer history_guard.unlock(self.core.io);
         Journal.compactHistory(gpa, &self.history, summarized.at, .{ .id = id, .message = .{ .summary = text } }) catch
             unreachable;
+        const kept_ids = self.history.items(.id);
+        var write: usize = 0;
+        for (self.posts.items) |post| {
+            const model = post.visibility != .user and post.text.len > 0;
+            if (model and std.mem.findScalar(u32, kept_ids, post.id) == null) {
+                Journal.freePost(gpa, post);
+                continue;
+            }
+            self.posts.items[write] = post;
+            write += 1;
+        }
+        self.posts.shrinkRetainingCapacity(write);
     }
     self.clearLastPrompt();
     self.context_tokens = after;

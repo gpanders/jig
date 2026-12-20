@@ -1535,6 +1535,7 @@ pub const HistoryBound = union(enum) {
 pub const HistoryOptions = struct {
     kinds: HistoryKinds = .full,
     tool: ?[]const u8 = null,
+    name: ?[]const u8 = null,
     from: ?HistoryBound = null,
     to: ?HistoryBound = null,
     at: ?[]const u8 = null,
@@ -1562,6 +1563,13 @@ pub fn parseHistoryOptions(state: State, fn_name: []const u8) HistoryOptions {
         c.LUA_TNIL => {},
         c.LUA_TSTRING => opts.tool = lua.string(state, -1).?,
         else => lua.raise(state, "{s}: tool must be a string", .{fn_name}),
+    }
+    c.lua_pop(state, 1);
+
+    switch (c.lua_getfield(state, 1, "name")) {
+        c.LUA_TNIL => {},
+        c.LUA_TSTRING => opts.name = lua.string(state, -1),
+        else => lua.raise(state, "{s}: name must be a string", .{fn_name}),
     }
     c.lua_pop(state, 1);
 
@@ -1607,7 +1615,7 @@ fn parseHistoryKinds(state: State, index: c_int, fn_name: []const u8) HistoryKin
 
 fn parseHistoryKind(state: State, name: []const u8, fn_name: []const u8) HistoryKind {
     return std.meta.stringToEnum(HistoryKind, name) orelse
-        lua.raise(state, "{s}: kind must be one of user, assistant, tool_result, event, summary", .{fn_name});
+        lua.raise(state, "{s}: kind must be one of user, assistant, tool_result, event, summary, post", .{fn_name});
 }
 
 fn parseHistoryBound(state: State, table: c_int, field: [*:0]const u8, fn_name: []const u8) ?HistoryBound {
@@ -1643,6 +1651,13 @@ pub fn filterHistory(
         }
         const tag = std.meta.activeTag(entry.body);
         if (!opts.kinds.contains(tag)) continue;
+        if (opts.name) |wanted| {
+            const matched = switch (entry.body) {
+                .post => |post| std.mem.eql(u8, post.name, wanted),
+                else => false,
+            };
+            if (!matched) continue;
+        }
         if (filter) |wanted| {
             const matched = switch (entry.body) {
                 .assistant => |reply| blk: {
@@ -1653,7 +1668,7 @@ pub fn filterHistory(
                     const name = call_names.get(result.call_id) orelse break :blk false;
                     break :blk std.mem.eql(u8, name, wanted);
                 },
-                .user, .event, .summary => false,
+                .user, .event, .summary, .post => false,
             };
             if (!matched) continue;
         }
@@ -1788,6 +1803,33 @@ pub fn pushHistoryEntry(state: State, arena: std.mem.Allocator, entry: Journal.S
             if (result.images.len > 0) {
                 lua.push(state, result.images);
                 c.lua_setfield(state, -2, "images");
+            }
+        },
+        .post => |post| {
+            if (post.name.len > 0) {
+                lua.pushString(state, post.name);
+                c.lua_setfield(state, -2, "name");
+            }
+            if (post.text.len > 0) {
+                lua.pushString(state, post.text);
+                c.lua_setfield(state, -2, "text");
+            }
+            if (post.data) |data| {
+                if (std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{})) |value| {
+                    lua.pushJson(state, value);
+                    c.lua_setfield(state, -2, "data");
+                } else |err| switch (err) {
+                    error.OutOfMemory => outOfMemory(state),
+                    else => {},
+                }
+            }
+            if (post.from.len > 0) {
+                lua.pushString(state, post.from);
+                c.lua_setfield(state, -2, "from");
+            }
+            if (post.visibility != .both) {
+                lua.pushString(state, @tagName(post.visibility));
+                c.lua_setfield(state, -2, "visibility");
             }
         },
     }

@@ -481,6 +481,7 @@ pub const Host = struct {
             arena: Allocator,
             agent: []const u8,
             status: *ui_status.Status,
+            agent_only: bool,
         ) Allocator.Error!bool = null,
         agent_metadata: ?*const fn (
             ctx: *anyopaque,
@@ -704,8 +705,9 @@ pub const Host = struct {
             arena: Allocator,
             agent: []const u8,
             status: *ui_status.Status,
+            agent_only: bool,
         ) Allocator.Error!bool {
-            return coreOf(ctx).fillAgentUsage(arena, agent, status);
+            return coreOf(ctx).fillScopedUsage(arena, agent, status, agent_only);
         }
 
         fn getAgentMetadata(
@@ -3488,10 +3490,10 @@ fn bindContextMethods(state: State, host: *const Host, run: tools.Context.Metada
     const agent_id = run.agent_id;
     setAgentClosure(state, host, agent_id, ctxSet, "set");
     setAgentClosure(state, host, agent_id, ctxHistory, "history");
+    setAgentClosure(state, host, agent_id, ctxPost, "post");
     setAgentClosure(state, host, agent_id, ctxUsage, "usage");
     setAgentClosure(state, host, agent_id, ctxCompact, "compact");
     setAgentClosure(state, host, agent_id, ctxSpawn, "spawn");
-    setAgentClosure(state, host, agent_id, ctxSend, "send");
     setAgentClosure(state, host, agent_id, ctxWait, "wait");
     setAgentClosure(state, host, agent_id, ctxInterrupt, "interrupt");
     setAgentClosure(state, host, agent_id, ctxStop, "stop");
@@ -3753,51 +3755,85 @@ fn resolveTargetAgent(state: State, opt_idx: ?c_int, caller: ?[]const u8, fn_nam
     return std.fmt.parseInt(u32, protocol.agentNumber(id), 10) catch null;
 }
 
-/// `ctx.send{ to?, text? | event?, interrupt?, run_if_idle? }`: delivers a prompt or
-/// event from this context's agent (or the user when `ctx` has no agent). Omitting
-/// `to` delivers to this context's agent. Returns `result, nil, text` on success
-/// or `nil, err, text` on failure.
-fn ctxSend(state_or_null: ?State) callconv(.c) c_int {
+/// `ctx.post{ name?, text?, data?, to?, visibility?, delivery?, wake? }`:
+/// posts a session entry to one or more agents. Raises on invalid options or
+/// when the entry cannot be delivered.
+fn ctxPost(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
-    if (c.lua_type(state, 1) != c.LUA_TTABLE) lua.raise(state, "ctx.send: options must be a table", .{});
+    if (c.lua_type(state, 1) != c.LUA_TTABLE) lua.raise(state, "ctx.post: options must be a table", .{});
     const arena = host.jobArena();
     const caller = lua.string(state, c.lua_upvalueindex(2));
 
-    var payload = parseSendPayload(state, arena);
+    const name = stringField(state, arena, 1, "ctx.post", "name", false);
+    if (name) |given| {
+        if (given.len == 0) lua.raise(state, "ctx.post: name must not be empty", .{});
+        const dot = std.mem.findScalar(u8, given, '.') orelse
+            lua.raise(state, "ctx.post: name must be namespace.name", .{});
+        validateNamespace(state, given[0..dot], "ctx.post");
+        validateEventName(state, given[dot + 1 ..], "ctx.post");
+    }
 
-    const interrupt = switch (c.lua_getfield(state, 1, "interrupt")) {
-        c.LUA_TNIL => false,
-        c.LUA_TBOOLEAN => c.lua_toboolean(state, -1) != 0,
-        else => lua.raise(state, "ctx.send: interrupt must be a boolean", .{}),
+    const text = textField(state, arena, 1, "ctx.post", "text", false);
+    if (text) |given| if (given.len == 0) lua.raise(state, "ctx.post: text must not be empty", .{});
+
+    var data: ?[]const u8 = null;
+    switch (c.lua_getfield(state, 1, "data")) {
+        c.LUA_TNIL, c.LUA_TNONE => {},
+        else => data = encode(state, arena, -1, "ctx.post"),
+    }
+    c.lua_pop(state, 1);
+
+    if (name == null and text == null and data == null) {
+        lua.raise(state, "ctx.post: name, text, or data is required", .{});
+    }
+
+    const visibility: Journal.Post.Visibility = switch (c.lua_getfield(state, 1, "visibility")) {
+        c.LUA_TNIL => .both,
+        c.LUA_TSTRING => blk: {
+            const raw = lua.string(state, -1).?;
+            break :blk std.meta.stringToEnum(Journal.Post.Visibility, raw) orelse
+                lua.raise(state, "ctx.post: visibility must be both, user, or agent", .{});
+        },
+        else => lua.raise(state, "ctx.post: visibility must be a string", .{}),
     };
     c.lua_pop(state, 1);
 
-    switch (c.lua_getfield(state, 1, "run_if_idle")) {
-        c.LUA_TNIL => {},
-        c.LUA_TBOOLEAN => switch (payload) {
-            .event => |*event| event.run_if_idle = c.lua_toboolean(state, -1) != 0,
-            .text => lua.raise(state, "ctx.send: run_if_idle applies only to event", .{}),
+    const interrupt = switch (c.lua_getfield(state, 1, "delivery")) {
+        c.LUA_TNIL => false,
+        c.LUA_TSTRING => blk: {
+            const raw = lua.string(state, -1).?;
+            if (std.mem.eql(u8, raw, "queue")) break :blk false;
+            if (std.mem.eql(u8, raw, "interrupt")) break :blk true;
+            lua.raise(state, "ctx.post: delivery must be queue or interrupt", .{});
         },
-        else => lua.raise(state, "ctx.send: run_if_idle must be a boolean", .{}),
-    }
+        else => lua.raise(state, "ctx.post: delivery must be a string", .{}),
+    };
     c.lua_pop(state, 1);
 
-    switch (c.lua_getfield(state, 1, "visible")) {
-        c.LUA_TNIL => {},
-        c.LUA_TBOOLEAN => switch (payload) {
-            .event => |*event| event.visible = c.lua_toboolean(state, -1) != 0,
-            .text => lua.raise(state, "ctx.send: visible applies only to event", .{}),
-        },
-        else => lua.raise(state, "ctx.send: visible must be a boolean", .{}),
-    }
-    c.lua_pop(state, 1);
+    const wake = boolField(state, 1, "ctx.post", "wake") orelse true;
 
-    const to = sendRecipients(state, arena, caller) orelse
-        return pushResult(state, arena, tools.plainResult(arena, "not sent: no agent", true));
-    const send = host.core.send orelse
-        return pushResult(state, arena, tools.plainResult(arena, "not sent: no agent runs", true));
-    return pushResult(state, arena, send(host.core.ctx, arena, caller, to, &payload, interrupt));
+    const to = postRecipients(state, arena, caller);
+    const payload: Core.Sending.Payload = .{ .post = .{
+        .name = name orelse "",
+        .text = text orelse "",
+        .data = data,
+        .visibility = visibility,
+        .wake = wake,
+    } };
+    const send = host.core.send orelse lua.raise(state, "ctx.post: no agent runs", .{});
+    const result = send(host.core.ctx, arena, caller, to, &payload, interrupt);
+    if (result.is_error) lua.raise(state, "ctx.post: {s}", .{result.text});
+    if (result.details_json.len > 0) {
+        if (std.json.parseFromSliceLeaky(tools.agent.MessageResult, arena, result.details_json, .{
+            .ignore_unknown_fields = true,
+        })) |sent| {
+            for (sent.recipients) |recipient| {
+                if (!recipient.sent) lua.raise(state, "ctx.post: {s}", .{result.text});
+            }
+        } else |_| {}
+    }
+    return 0;
 }
 
 /// Pushes `result, err, text` for a tool call or a message. `result` is the
@@ -3813,14 +3849,17 @@ fn pushFailure(state: State, text: []const u8) c_int {
     return 2;
 }
 
-fn sendRecipients(state: State, arena: Allocator, caller: ?[]const u8) ?[]const u32 {
-    const invalid = "ctx.send: to must be an agent number or a list of them";
+fn postRecipients(state: State, arena: Allocator, caller: ?[]const u8) []const u32 {
+    const invalid = "ctx.post: to must be an agent number or a list of them";
     defer c.lua_pop(state, 1);
     switch (c.lua_getfield(state, 1, "to")) {
         c.LUA_TNIL => {
-            const id = caller orelse return null;
-            const self_num = std.fmt.parseInt(u32, protocol.agentNumber(id), 10) catch return null;
-            return arena.dupe(u32, &.{self_num}) catch outOfMemory(state);
+            const number: u32 = if (caller) |id|
+                std.fmt.parseInt(u32, protocol.agentNumber(id), 10) catch
+                    lua.raise(state, "ctx.post: cannot resolve this context's agent; set to", .{})
+            else
+                0;
+            return arena.dupe(u32, &.{number}) catch outOfMemory(state);
         },
         c.LUA_TNUMBER => return arena.dupe(u32, &.{agentNumberAt(state, -1, invalid)}) catch outOfMemory(state),
         c.LUA_TTABLE => {
@@ -3843,49 +3882,6 @@ fn agentNumberAt(state: State, index: c_int, invalid: []const u8) u32 {
     const value = c.lua_tointegerx(state, index, &is_integer);
     if (is_integer == 0 or value < 0 or value > std.math.maxInt(u32)) lua.raise(state, "{s}", .{invalid});
     return @intCast(value);
-}
-
-fn parseSendPayload(state: State, arena: Allocator) Core.Sending.Payload {
-    var text: ?[]const u8 = null;
-    var event_source: ?[]const u8 = null;
-    var event_text: ?[]const u8 = null;
-
-    const text_type = c.lua_getfield(state, 1, "text");
-    if (text_type != c.LUA_TNIL) {
-        if (text_type != c.LUA_TSTRING) lua.raise(state, "ctx.send: text must be a string", .{});
-        const raw = lua.string(state, -1).?;
-        if (raw.len == 0) lua.raise(state, "ctx.send: text must not be empty", .{});
-        text = arena.dupe(u8, raw) catch outOfMemory(state);
-    }
-    c.lua_pop(state, 1);
-
-    const event_type = c.lua_getfield(state, 1, "event");
-    if (event_type != c.LUA_TNIL) {
-        if (event_type != c.LUA_TTABLE) lua.raise(state, "ctx.send: event must be a table", .{});
-        if (c.lua_getfield(state, -1, "source") != c.LUA_TSTRING) {
-            lua.raise(state, "ctx.send: event.source must be a string", .{});
-        }
-        const raw_source = lua.string(state, -1).?;
-        if (raw_source.len == 0) lua.raise(state, "ctx.send: event.source must not be empty", .{});
-        event_source = arena.dupe(u8, raw_source) catch outOfMemory(state);
-        c.lua_pop(state, 1);
-
-        if (c.lua_getfield(state, -1, "text") != c.LUA_TSTRING) {
-            lua.raise(state, "ctx.send: event.text must be a string", .{});
-        }
-        const raw_text = lua.string(state, -1).?;
-        if (raw_text.len == 0) lua.raise(state, "ctx.send: event.text must not be empty", .{});
-        event_text = arena.dupe(u8, raw_text) catch outOfMemory(state);
-        c.lua_pop(state, 1);
-    }
-    c.lua_pop(state, 1);
-
-    if (text != null and event_source != null) {
-        lua.raise(state, "ctx.send: set either text or event, not both", .{});
-    }
-    if (text) |t| return .{ .text = t };
-    if (event_source) |source| return .{ .event = .{ .source = source, .text = event_text.? } };
-    lua.raise(state, "ctx.send: text or event is required", .{});
 }
 
 fn parseInterruptReason(state: State, arena: Allocator) ?[]const u8 {
@@ -4861,7 +4857,10 @@ fn ctxUsage(state_or_null: ?State) callconv(.c) c_int {
         return 1;
     };
     var status: ui_status.Status = .{ .model = "", .cwd = "" };
-    const found = fill(host.core.ctx, host.jobArena(), agent, &status) catch outOfMemory(state);
+    const scope = if (c.lua_isnoneornil(state, 1)) "tree" else lua.string(state, 1) orelse "";
+    const only = std.mem.eql(u8, scope, "agent");
+    if (!only and !std.mem.eql(u8, scope, "tree")) lua.raise(state, "expected agent or tree", .{});
+    const found = fill(host.core.ctx, host.jobArena(), agent, &status, only) catch outOfMemory(state);
     if (!found) {
         c.lua_pushnil(state);
         return 1;
@@ -6240,18 +6239,18 @@ fn isValidEventSegment(text: []const u8) bool {
     return true;
 }
 
-fn validateNamespace(state: State, namespace: []const u8) void {
+fn validateNamespace(state: State, namespace: []const u8, who: []const u8) void {
     if (!isValidEventSegment(namespace)) {
-        lua.raise(state, "invalid event namespace '{s}'", .{namespace});
+        lua.raise(state, "{s}: invalid namespace '{s}'", .{ who, namespace });
     }
     if (std.mem.eql(u8, namespace, "jig")) {
-        lua.raise(state, "event namespace 'jig' is reserved", .{});
+        lua.raise(state, "{s}: namespace 'jig' is reserved", .{who});
     }
 }
 
-fn validateEventName(state: State, name: []const u8) void {
+fn validateEventName(state: State, name: []const u8, who: []const u8) void {
     if (!isValidEventSegment(name)) {
-        lua.raise(state, "invalid event name '{s}'", .{name});
+        lua.raise(state, "{s}: invalid name '{s}'", .{ who, name });
     }
 }
 
@@ -6276,8 +6275,8 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
     if (std.mem.findScalar(u8, event_name, '.')) |dot| {
         const namespace = event_name[0..dot];
         const rest = event_name[dot + 1 ..];
-        validateNamespace(state, namespace);
-        validateEventName(state, rest);
+        validateNamespace(state, namespace, "event");
+        validateEventName(state, rest, "event");
 
         const place = hookLocation(state, arena);
         _ = c.lua_rawgetp(state, c.LUA_REGISTRYINDEX, &custom_events_key); // slot 3: map
@@ -6402,8 +6401,8 @@ fn emitStart(state: State, from_ctx: bool) c_int {
     const ns = c.luaL_checklstring(state, 1, &ns_len)[0..ns_len];
     var name_len: usize = 0;
     const name = c.luaL_checklstring(state, 2, &name_len)[0..name_len];
-    validateNamespace(state, ns);
-    validateEventName(state, name);
+    validateNamespace(state, ns, "event");
+    validateEventName(state, name, "event");
 
     if (c.lua_isnoneornil(state, 3)) {
         c.lua_settop(state, 2);
@@ -6520,7 +6519,8 @@ fn setString(state: State, comptime key: [:0]const u8, text: []const u8) void {
 fn pushCall(state: State, arena: Allocator, call: registry.Call) void {
     c.lua_createtable(state, 0, 2);
     setString(state, "name", protocol.dottedToolName(arena, call.name) catch outOfMemory(state));
-    // Arguments that are not JSON stay away, and the hook gets a call without them.
+    if (call.id.len > 0) setString(state, "id", call.id);
+    setString(state, "origin", @tagName(call.origin));
     if (std.json.parseFromSliceLeaky(std.json.Value, arena, call.args_json, .{})) |args| {
         lua.pushJson(state, args);
         c.lua_setfield(state, -2, "args");
@@ -7151,6 +7151,12 @@ const HookRun = struct {
         c.lua_createtable(state, 0, 3);
         pushCall(state, self.arena, self.call.?);
         c.lua_setfield(state, -2, "call");
+        if (result.details_json.len != 0) {
+            if (std.json.parseFromSliceLeaky(std.json.Value, self.arena, result.details_json, .{})) |details| {
+                lua.pushJson(state, details);
+                c.lua_setfield(state, -2, "details");
+            } else |_| {}
+        }
         setString(state, "text", result.text);
         c.lua_pushboolean(state, @intFromBool(result.is_error));
         c.lua_setfield(state, -2, "is_error");
@@ -7180,6 +7186,15 @@ const HookRun = struct {
         self.function(state);
         c.lua_createtable(state, 0, 0);
         return 2;
+    }
+
+    fn turnEndStart(self: *HookRun, state: State) u16 {
+        const count = self.emptyStart(state);
+        if (self.about.request_usage) |used| {
+            lua.push(state, used);
+            c.lua_setfield(state, -2, "usage");
+        }
+        return count;
     }
 
     fn emptyFinish(_: *HookRun, _: State, _: c_int) void {}
@@ -7485,7 +7500,7 @@ fn turnEnd(
         .about = about,
         .interruptible = false,
     };
-    try run.run(HookRun.emptyStart, HookRun.emptyFinish);
+    try run.run(HookRun.turnEndStart, HookRun.emptyFinish);
 }
 
 fn checkCall(
@@ -9262,12 +9277,16 @@ test "Lua hooks handle turn_start, turn_end, tool_call, tool_result, run_start, 
             \\  table.insert(event.prompt.jig, "Be kind.")
             \\end)
             \\jig.on("turn_start", function(_, event) table.insert(event.prompt.jig, "Twice.") end)
-            \\jig.on("turn_end", function(_, event) assert(next(event) == nil) turns_ended = turns_ended + 1 end)
+            \\jig.on("turn_end", function(_, event)
+            \\  if turns_ended == 0 then assert(event.usage.output == 0) else assert(event.usage == nil) end
+            \\  turns_ended = turns_ended + 1 end)
             \\jig.on("tool_call", function(_, event)
             \\  if event.name == "bash" and event.args.command:find("rm ") then return "no rm here" end
             \\end)
             \\jig.on("tool_result", function(_, event)
-            \\  if event.call.name == "shout" then event.text = event.text:upper() end
+            \\  if event.call.name == "shout" then
+            \\    assert(event.call.origin == "extension")
+            \\    event.text = event.text:upper() end
             \\  if event.call.name == "nope" then event.text, event.is_error = "handled", false end
             \\  return "a return value changes nothing"
             \\end)
@@ -9301,7 +9320,7 @@ test "Lua hooks handle turn_start, turn_end, tool_call, tool_result, run_start, 
 
         var prompts: std.ArrayList([]const u8) = .empty;
         made.runStart(.{}, null, null);
-        made.turnEnd(.{}, null);
+        made.turnEnd(.{ .request_usage = .{} }, null);
         try made.beforeRunEnd(arena, .{}, null, null, &prompts);
         made.runEnd(.{}, null);
         made.turnEnd(.{}, null);
@@ -15484,6 +15503,71 @@ test "ctx.history filters by kind and tool, slices by position or id, omits imag
     }
 }
 
+test "ctx.history exposes posted entries with name, text and decoded data" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+
+        const Source = struct {
+            entries: []const Journal.Snapshot,
+
+            const Self = @This();
+
+            fn read(
+                ctx: *anyopaque,
+                arena: Allocator,
+                agent: []const u8,
+                _: ?u32,
+                _: bool,
+            ) Host.CoreHooks.HistoryError!?[]const Journal.Snapshot {
+                const self: *const Self = @ptrCast(@alignCast(ctx));
+                if (!std.mem.eql(u8, agent, "s1")) return null;
+                return try arena.dupe(Journal.Snapshot, self.entries);
+            }
+        };
+        const entries = [_]Journal.Snapshot{
+            .{ .id = 1, .body = .{ .post = .{ .name = "test.sample", .data = "{\"n\":1}", .from = "s1/1" } } },
+            .{ .id = 2, .body = .{ .post = .{
+                .name = "watch.changed",
+                .text = "changed",
+                .visibility = .agent,
+            } } },
+            .{ .id = 3, .body = .{ .post = .{ .text = "note", .visibility = .user } } },
+        };
+        var source: Source = .{ .entries = &entries };
+        t.host.core = .{ .ctx = &source, .read_history = Source.read };
+
+        try t.loadClean(
+            \\jig.tool { name = "check", execute = function(ctx)
+            \\  local all, n = ctx.history()
+            \\  assert(n == 3 and #all == 3)
+            \\  assert(all[1].kind == "post" and all[1].name == "test.sample")
+            \\  assert(all[1].data.n == 1 and all[1].from == "s1/1" and all[1].text == nil)
+            \\  assert(all[1].visibility == nil)
+            \\  assert(all[2].kind == "post" and all[2].name == "watch.changed" and all[2].text == "changed")
+            \\  assert(all[2].visibility == "agent")
+            \\  assert(all[3].kind == "post" and all[3].text == "note" and all[3].name == nil and all[3].data == nil)
+            \\  assert(all[3].visibility == "user")
+            \\  local named, nn = ctx.history({ name = "test.sample" })
+            \\  assert(nn == 1 and #named == 1 and named[1].id == "1")
+            \\  local posts, pn = ctx.history({ kind = "post", from = 2 })
+            \\  assert(pn == 3 and #posts == 2 and posts[1].id == "2" and posts[2].id == "3")
+            \\  return "ok"
+            \\end }
+        );
+
+        t.made = t.builder.registry();
+        t.dir.metadata = .{ .session = "s1", .agent = &agents.default, .agent_id = "s1", .cwd = "/work" };
+        const result = t.call("check", "{}");
+        try testing.expect(!result.is_error);
+        try testing.expectEqualStrings("ok", result.text);
+    }
+}
+
 test "ctx.history sees prompt in run_start, pre-compaction entries, and child agent's own history" {
     var t: TestHost = undefined;
     try t.init(testing.io, .{});
@@ -16815,13 +16899,35 @@ test "ctx.usage returns usage for the agent's tree and nil outside an agent" {
 
         const TwoTrees = struct {
             def: agents.Definition = .{ .name = "default", .description = "root" },
+            count: u32 = 0,
+
+            fn send(
+                ptr: *anyopaque,
+                arena: Allocator,
+                _: ?[]const u8,
+                _: []const u32,
+                payload: *const Core.Sending.Payload,
+                _: bool,
+            ) tools.Result {
+                const Self = @This();
+                const self: *Self = @ptrCast(@alignCast(ptr));
+                if (payload.* == .post) {
+                    const post = payload.post;
+                    if (std.mem.eql(u8, post.name, "test.sample") and post.data != null and post.text.len == 0) {
+                        self.count += 1;
+                    }
+                }
+                return tools.plainResult(arena, "sent", false);
+            }
 
             fn fill(
                 _: *anyopaque,
                 arena: Allocator,
                 agent: []const u8,
                 status: *ui_status.Status,
+                agent_only: bool,
             ) Allocator.Error!bool {
+                _ = agent_only;
                 if (std.mem.eql(u8, agent, "tree-a")) {
                     status.usage = .{ .input = 100, .output = 25, .cache_read = 50, .cache_write = 10 };
                     status.cost = .{ .usd = 0.25, .unpriced = 0 };
@@ -16844,7 +16950,7 @@ test "ctx.usage returns usage for the agent's tree and nil outside an agent" {
             }
         };
         var trees: TwoTrees = .{};
-        t.host.core = .{ .ctx = &trees, .fill_agent_usage = TwoTrees.fill };
+        t.host.core = .{ .ctx = &trees, .send = TwoTrees.send, .fill_agent_usage = TwoTrees.fill };
 
         try t.loadClean(
             \\ui_usage = "unset"
@@ -16853,6 +16959,11 @@ test "ctx.usage returns usage for the agent's tree and nil outside an agent" {
             \\  ui_usage = ctx.usage()
             \\end)
             \\jig.on("run_end", function(ctx)
+            \\  assert(ctx.records == nil and ctx.send == nil)
+            \\  assert(not pcall(ctx.post, { name = "x", data = {} }))
+            \\  assert(not pcall(ctx.post, { name = "jig.x", data = {} }))
+            \\  assert(not pcall(ctx.usage, "invalid"))
+            \\  ctx.post({ name = "test.sample", data = ctx.agent.id, wake = false })
             \\  got[ctx.agent.id] = ctx.usage()
             \\end)
         );
@@ -16862,6 +16973,7 @@ test "ctx.usage returns usage for the agent's tree and nil outside an agent" {
         made.runEnd(.{ .session = "tree-b", .cwd = "/b", .agent = &trees.def, .agent_id = "tree-b" }, t.host.sink);
         made.runEnd(.{ .session = "gone", .cwd = "/c", .agent = &trees.def, .agent_id = "gone" }, t.host.sink);
 
+        try testing.expectEqual(3, trees.count);
         try t.loadClean(
             \\assert(ui_usage == nil)
             \\assert(got["tree-a"].input == 100 and got["tree-a"].output == 25)
@@ -16873,7 +16985,7 @@ test "ctx.usage returns usage for the agent's tree and nil outside an agent" {
     }
 }
 
-test "ctx.send sends to a number or a list and returns the result or nil and the error" {
+test "ctx.post validates options and forwards recipients and payload" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -16886,8 +16998,14 @@ test "ctx.send sends to a number or a list and returns the result or nil and the
             calls: usize = 0,
             agent: []const u8 = "",
             to: []const u32 = &.{},
+            name: []const u8 = "",
             text: []const u8 = "",
+            data: []const u8 = "",
+            visibility: Journal.Post.Visibility = .both,
+            wake: bool = true,
             interrupt: bool = false,
+            fail: bool = false,
+            fail_number: u32 = 99,
             def: agents.Definition = .{ .name = "default", .description = "root" },
 
             const Self = @This();
@@ -16904,25 +17022,31 @@ test "ctx.send sends to a number or a list and returns the result or nil and the
                 self.calls += 1;
                 self.agent = if (agent) |id| testing.allocator.dupe(u8, id) catch unreachable else "";
                 self.to = testing.allocator.dupe(u32, to) catch unreachable;
-                self.text = switch (payload.*) {
-                    .text => |txt| testing.allocator.dupe(u8, txt) catch unreachable,
-                    .event => |ev| std.mem.print(
-                        testing.allocator.alloc(u8, ev.source.len + 1 + ev.text.len) catch unreachable,
-                        "{s}:{s}",
-                        .{ ev.source, ev.text },
-                    ) catch unreachable,
-                };
+                const post = payload.post;
+                self.name = testing.allocator.dupe(u8, post.name) catch unreachable;
+                self.text = testing.allocator.dupe(u8, post.text) catch unreachable;
+                self.data = if (post.data) |d| testing.allocator.dupe(u8, d) catch unreachable else "";
+                self.visibility = post.visibility;
+                self.wake = post.wake;
                 self.interrupt = interrupt;
-                if (to[0] == 9) return tools.plainResult(arena, "not sent to agent 9: there is no agent 9", true);
-                var result = tools.plainResult(arena, "sent", false);
-                result.details_json = "{\"recipients\":[{\"number\":2,\"sent\":true}]}";
-                return result;
+                if (self.fail) return tools.plainResult(arena, "not sent: no agent 9", true);
+                if (std.mem.findScalar(u32, to, self.fail_number) != null) {
+                    const text = "sent to agent 1\nnot sent to agent 9: there is no agent 9";
+                    var partial = tools.plainResult(arena, text, false);
+                    partial.details_json = "{\"recipients\":[{\"number\":1,\"sent\":true}," ++
+                        "{\"number\":9,\"sent\":false," ++
+                        "\"error\":\"there is no agent 9\"}]}";
+                    return partial;
+                }
+                return tools.plainResult(arena, "sent", false);
             }
 
             fn reset(self: *Self) void {
                 testing.allocator.free(self.agent);
                 testing.allocator.free(self.to);
+                testing.allocator.free(self.name);
                 testing.allocator.free(self.text);
+                testing.allocator.free(self.data);
                 self.* = .{};
             }
         };
@@ -16935,20 +17059,29 @@ test "ctx.send sends to a number or a list and returns the result or nil and the
             \\jig.on("run_end", function(ctx)
             \\  step = step + 1
             \\  if step == 1 then
-            \\    local res, err, text = ctx.send({ to = 2, text = "one" })
-            \\    assert(err == nil and res.recipients[1].number == 2 and res.recipients[1].sent and text == "sent")
+            \\    assert(ctx.post({ to = 2, text = "one" }) == nil)
             \\  elseif step == 2 then
-            \\    assert(select(3, ctx.send({ to = { 1, 3 }, text = "two", interrupt = true })) == "sent")
+            \\    ctx.post({ to = { 1, 3 }, name = "watch.changed", text = "two", delivery = "interrupt" })
             \\  elseif step == 3 then
-            \\    local sent, err, text = ctx.send({ to = 9, text = "three" })
-            \\    assert(sent == nil and err == "not sent to agent 9: there is no agent 9" and text == err)
-            \\  else
-            \\    assert(not pcall(ctx.send, { to = "parent", text = "x" }))
-            \\    assert(not pcall(ctx.send, { to = 1 }))
-            \\    assert(not pcall(ctx.send, { to = 1, text = "" }))
-            \\    assert(not pcall(ctx.send, { to = { "a" }, text = "x" }))
-            \\    assert(not pcall(ctx.send, { to = 1, text = "x", interrupt = "yes" }))
-            \\    assert(not pcall(ctx.send, "x"))
+            \\    ctx.post({ to = 9, name = "test.sample", data = { a = 1 }, visibility = "agent", wake = false })
+            \\  elseif step == 4 then
+            \\    assert(not pcall(ctx.post, { to = "parent", text = "x" }))
+            \\    assert(not pcall(ctx.post, { to = 1 }))
+            \\    assert(not pcall(ctx.post, { to = 1, text = "" }))
+            \\    assert(not pcall(ctx.post, { to = { "a" }, text = "x" }))
+            \\    assert(not pcall(ctx.post, { to = 1, text = "x", delivery = "yes" }))
+            \\    assert(not pcall(ctx.post, { to = 1, text = "x", visibility = "none" }))
+            \\    assert(not pcall(ctx.post, { to = 1, text = "x", wake = 1 }))
+            \\    assert(not pcall(ctx.post, { name = "bare", data = 1 }))
+            \\    assert(not pcall(ctx.post, { name = "jig.x", data = 1 }))
+            \\    assert(not pcall(ctx.post, "x"))
+            \\    assert(not pcall(ctx.post, {}))
+            \\  elseif step == 5 then
+            \\    local ok, err = pcall(ctx.post, { to = 1, text = "x" })
+            \\    assert(not ok and tostring(err):find("not sent: no agent 9", 1, true), tostring(err))
+            \\  elseif step == 6 then
+            \\    local ok, err = pcall(ctx.post, { to = { 1, 9 }, text = "x" })
+            \\    assert(not ok and tostring(err):find("not sent to agent 9", 1, true), tostring(err))
             \\  end
             \\end)
         );
@@ -16958,25 +17091,50 @@ test "ctx.send sends to a number or a list and returns the result or nil and the
         made.runEnd(meta, t.host.sink);
         try testing.expectEqualStrings("s1/4", cap.agent);
         try testing.expectEqualSlices(u32, &.{2}, cap.to);
+        try testing.expectEqualStrings("", cap.name);
         try testing.expectEqualStrings("one", cap.text);
+        try testing.expectEqualStrings("", cap.data);
+        try testing.expectEqual(Journal.Post.Visibility.both, cap.visibility);
+        try testing.expect(cap.wake);
         try testing.expect(!cap.interrupt);
         cap.reset();
 
         made.runEnd(meta, t.host.sink);
         try testing.expectEqualSlices(u32, &.{ 1, 3 }, cap.to);
+        try testing.expectEqualStrings("watch.changed", cap.name);
+        try testing.expectEqualStrings("two", cap.text);
+        try testing.expectEqualStrings("", cap.data);
         try testing.expect(cap.interrupt);
+        try testing.expect(cap.wake);
         cap.reset();
 
         made.runEnd(meta, t.host.sink);
         try testing.expectEqualSlices(u32, &.{9}, cap.to);
+        try testing.expectEqualStrings("test.sample", cap.name);
+        try testing.expectEqualStrings("", cap.text);
+        try testing.expectEqualStrings("{\"a\":1}", cap.data);
+        try testing.expectEqual(Journal.Post.Visibility.agent, cap.visibility);
+        try testing.expect(!cap.wake);
         cap.reset();
 
         made.runEnd(meta, t.host.sink);
         try testing.expectEqual(@as(usize, 0), cap.calls);
-        try t.loadClean("assert(step == 4)");
+        try testing.expectEqualStrings("", cap.agent);
+        try testing.expectEqualSlices(u32, &.{}, cap.to);
+        try testing.expectEqualStrings("", cap.name);
+        try testing.expectEqualStrings("", cap.text);
+        try testing.expectEqualStrings("", cap.data);
+
+        cap.fail = true;
+        made.runEnd(meta, t.host.sink);
+        try testing.expectEqual(@as(usize, 1), cap.calls);
+        cap.reset();
+        cap.fail_number = 9;
+        made.runEnd(meta, t.host.sink);
+        try testing.expectEqual(@as(usize, 1), cap.calls);
+        try t.loadClean("assert(step == 6)");
     }
 }
-
 test "ctx.compact validates options, returns false without an agent, and forwards instructions" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
@@ -17275,8 +17433,10 @@ test "examples/hooks/idle-compact.lua compacts each agent after idle delay, canc
                     _: Allocator,
                     _: []const u8,
                     status: *ui_status.Status,
+                    agent_only: bool,
                 ) Allocator.Error!bool {
                     const self: *Self = @ptrCast(@alignCast(ctx));
+                    _ = agent_only;
                     status.context = .{ .tokens = self.tokens, .window = 1000 };
                     return true;
                 }
@@ -17444,7 +17604,7 @@ test "tool ctx.progress reports live progress, rejects calls after return, and r
     }
 }
 
-test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.send work and validate options" {
+test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and validate options" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -17461,7 +17621,8 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.send work and 
             stop_calls: usize = 0,
             last_stop_target: u32 = 99,
             last_send_agentless: bool = false,
-            last_run_if_idle: ?bool = null,
+            last_wake: ?bool = null,
+            last_to: u32 = 99,
             def: agents.Definition = .{ .name = "default", .description = "root" },
 
             const Self = @This();
@@ -17491,13 +17652,14 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.send work and 
                 raw: *anyopaque,
                 arena: Allocator,
                 from: ?[]const u8,
-                _: []const u32,
+                to: []const u32,
                 payload: *const Core.Sending.Payload,
                 _: bool,
             ) tools.Result {
                 const self: *Self = @ptrCast(@alignCast(raw));
                 self.last_send_agentless = (from == null);
-                if (payload.* == .event) self.last_run_if_idle = payload.event.run_if_idle;
+                self.last_to = to[0];
+                if (payload.* == .post) self.last_wake = payload.post.wake;
                 return tools.plainResult(arena, "sent as user", false);
             }
 
@@ -17535,12 +17697,11 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.send work and 
 
         try t.loadClean(
             \\jig.on("ui_attach", function(ctx)
-            \\  assert(ctx.send({ to = 0, text = "hi", interrupt = true }) == "sent as user")
-            \\  local ev = { source = "watch", text = "changed" }
-            \\  assert(ctx.send({ to = 0, event = ev, interrupt = true }) == "sent as user")
-            \\  assert(ctx.send({ to = 0, event = ev, run_if_idle = false }) == "sent as user")
-            \\  assert(not pcall(ctx.send, { to = 0, text = "hi", run_if_idle = false }))
-            \\  assert(not pcall(ctx.send, { to = 0, event = ev, run_if_idle = 1 }))
+            \\  assert(ctx.post({ text = "hi", delivery = "interrupt" }) == nil)
+            \\  ctx.post({ name = "watch.changed", text = "changed", delivery = "interrupt" })
+            \\  ctx.post({ name = "watch.changed", text = "changed", wake = false })
+            \\  assert(not pcall(ctx.post, { text = "hi", wake = 1 }))
+            \\  assert(not pcall(ctx.post, { text = "hi", delivery = "bogus" }))
             \\  assert(ctx.stop({ agent = 2 }) == "stopped")
             \\  local n, err = ctx.spawn({ title = "task", prompt = "go" })
             \\  assert(n == nil and err == "not spawned: no agent")
@@ -17559,7 +17720,7 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.send work and 
             \\    assert(s1.number == 1 and s1.agent == "s/1" and s1.job == nil)
             \\    local s2 = assert(ctx.spawn({ title = "task", agent = "scout", prompt = "go", cwd = "../other" }))
             \\    assert(s2.number == 2 and s2.agent == "s/2" and s2.job == nil)
-            \\    assert(ctx.send({ text = "self prompt", interrupt = true }) == "sent as user")
+            \\    ctx.post({ text = "self prompt", delivery = "interrupt" })
             \\    assert(not pcall(ctx.spawn, "bad"))
             \\    assert(not pcall(ctx.spawn, { title = "", prompt = "go" }))
             \\    assert(not pcall(ctx.spawn, { title = "task" }))
@@ -17567,7 +17728,7 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.send work and 
             \\    assert(not pcall(ctx.spawn, { title = "task", prompt = "go", agent = "" }))
             \\    assert(not pcall(ctx.spawn, { title = "task", prompt = "go", cwd = "" }))
             \\    assert(not pcall(ctx.spawn, { title = "task", prompt = "go", cwd = 42 }))
-            \\    assert(not pcall(ctx.send, { text = "a", event = { source = "s", text = "b" } }))
+            \\    assert(not pcall(ctx.post, { name = "bad", text = "x" }))
             \\    assert(not pcall(ctx.wait, "1"))
             \\    assert(not pcall(ctx.wait, -1))
             \\    assert(not pcall(ctx.stop, 42))
@@ -17583,7 +17744,8 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.send work and 
 
         _ = try t.uiOptions();
         try testing.expect(box.last_send_agentless);
-        try testing.expectEqual(false, box.last_run_if_idle.?);
+        try testing.expectEqual(@as(u32, 0), box.last_to);
+        try testing.expectEqual(false, box.last_wake.?);
         try testing.expectEqual(@as(u32, 2), box.last_stop_target);
 
         const made = t.builder.registry();
@@ -17777,7 +17939,8 @@ test "Lua ctx permissions table, self-wait refusal, a hook's message, action sto
             \\user_perms_ok = false
             \\jig.on("run_end", function(ctx)
             \\  if _G.fire_hook and ctx.agent and ctx.agent.id == "s" and hook_send_result == nil then
-            \\    hook_send_result = select(3, ctx.send({ to = 1, text = "from hook" }))
+            \\    assert(pcall(ctx.post, { to = 1, text = "from hook" }))
+            \\    hook_send_result = "sent to agent 1"
             \\  end
             \\end)
             \\jig.on("ui_attach", function(ctx)
@@ -17828,8 +17991,8 @@ test "Lua ctx permissions table, self-wait refusal, a hook's message, action sto
             \\        assert(b == nil and be == want, tostring(be))
             \\        local c, ce = ctx.stop({ agent = bad })
             \\        assert(c == nil and ce == want, tostring(ce))
-            \\        local d, de = ctx.send({ to = bad, text = "hi", interrupt = true })
-            \\        assert(d == nil and de:find(want, 1, true), tostring(de))
+            \\        local ok, de = pcall(ctx.post, { to = bad, text = "hi", delivery = "interrupt" })
+            \\        assert(not ok and tostring(de):find(want, 1, true), tostring(de))
             \\      end
             \\      -- Grandchild 3 is below 1: wait/interrupt/stop allowed.
             \\      assert(ctx.wait(3) == "agent 3 finished\n\ng3 ready")

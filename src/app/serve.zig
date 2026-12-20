@@ -1589,6 +1589,7 @@ pub fn runCore(init: std.process.Init, options: CoreSetup) !void {
         .session_dir = options.session_dir,
         .spill = options.spill,
         .history = if (options.earlier.*) |loaded_session| loaded_session.history else .empty,
+        .posts = if (options.earlier.*) |loaded_session| loaded_session.posts else &.{},
         .used = if (options.earlier.*) |loaded_session| loaded_session.used else .{},
         .last_request = if (options.earlier.*) |loaded_session| loaded_session.last_request else null,
         .restart = options.replacer.hook(),
@@ -2951,6 +2952,7 @@ test "a TUI that attaches to a core with an earlier session shows the same rows 
     testing.allocator.free(loaded.id);
     testing.allocator.free(loaded.selection.?.model);
     options.history = loaded.history;
+    options.posts = loaded.posts;
     const core = try Core.init(testing.allocator, testing.io, options);
     defer core.deinit();
     try core.start();

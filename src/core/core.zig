@@ -681,6 +681,8 @@ pub const Core = struct {
         /// An earlier conversation to go on with. `init` takes ownership of
         /// the slice and its messages; the core's allocator must own them.
         history: Journal.History.Slice = .empty,
+        /// Posted entries of the earlier conversation. The core keeps copies.
+        posts: []const Journal.Post = &.{},
         /// The root's jobs to resume from the earlier core's restart record.
         /// The core keeps a copy.
         restart_jobs: []const Journal.Restart.Job = &.{},
@@ -990,7 +992,13 @@ pub const Core = struct {
                 .wanted = options.level,
             } else .{ .model = null, .level = options.level, .wanted = options.level },
         };
+        self.root.agent_used = try meter.cloneUsed(gpa, options.used);
         self.root.used = used;
+        errdefer {
+            for (self.root.posts.items) |item| Journal.freePost(gpa, item);
+            self.root.posts.deinit(gpa);
+        }
+        for (options.posts) |entry| try self.root.posts.append(gpa, try Journal.dupePost(gpa, entry));
         self.sessions.appendAssumeCapacity(&self.root);
         self.jobs.setMaxRunning(self.limits.jobs);
         if (self.caller) |caller| if (caller.set_changed) |set| {
@@ -1080,16 +1088,27 @@ pub const Core = struct {
         agent: []const u8,
         status: *ui_status.Status,
     ) std.mem.Allocator.Error!bool {
+        return self.fillScopedUsage(arena, agent, status, false);
+    }
+
+    pub fn fillScopedUsage(
+        self: *Core,
+        arena: std.mem.Allocator,
+        agent: []const u8,
+        status: *ui_status.Status,
+        agent_only: bool,
+    ) std.mem.Allocator.Error!bool {
         const status_guard = self.status_lock.lock(self.io);
         defer status_guard.unlock(self.io);
         const session = self.sessionWith(agent) orelse return false;
         const entries = self.models;
         const usage_guard = self.usage_lock.lock(self.io);
         defer usage_guard.unlock(self.io);
-        status.usage = meter.totalOf(session.used);
-        status.cost = models.spent(entries, session.used);
-        const list = try arena.alloc(ui_status.ModelUse, session.used.map.count());
-        for (list, session.used.map.keys(), session.used.map.values()) |*item, name, usage| {
+        const used = if (agent_only) session.agent_used else session.used;
+        status.usage = meter.totalOf(used);
+        status.cost = models.spent(entries, used);
+        const list = try arena.alloc(ui_status.ModelUse, used.map.count());
+        for (list, used.map.keys(), used.map.values()) |*item, name, usage| {
             const prices = if (models.indexOf(entries, name)) |index| entries[index].cost else null;
             item.* = .{
                 .name = try arena.dupe(u8, name),
@@ -1165,6 +1184,7 @@ pub const Core = struct {
         const entries = self.models;
         const usage_guard = self.usage_lock.lock(self.io);
         defer usage_guard.unlock(self.io);
+        meter.addUsed(self.gpa, &session.agent_used, name, usage) catch return null;
         var each: ?*Session = session;
         while (each) |above| : (each = if (above.caller) |caller| self.sessionWith(caller) else null) {
             // ziglint-ignore: Z026
@@ -4443,6 +4463,34 @@ pub const Core = struct {
         pub const Kind = enum { wait, interrupt, stop };
     };
 
+    /// A posted session entry before the core assigns its id and time.
+    pub const Post = struct {
+        name: []const u8 = "",
+        text: []const u8 = "",
+        data: ?[]const u8 = null,
+        visibility: Journal.Post.Visibility = .both,
+        from: []const u8 = "",
+
+        pub fn dupe(self: Post, gpa: std.mem.Allocator) std.mem.Allocator.Error!Post {
+            var out = self;
+            out.name = if (self.name.len > 0) try gpa.dupe(u8, self.name) else "";
+            errdefer if (out.name.len > 0) gpa.free(out.name);
+            out.text = if (self.text.len > 0) try gpa.dupe(u8, self.text) else "";
+            errdefer if (out.text.len > 0) gpa.free(out.text);
+            out.data = if (self.data) |data| try gpa.dupe(u8, data) else null;
+            errdefer if (out.data) |data| gpa.free(data);
+            out.from = if (self.from.len > 0) try gpa.dupe(u8, self.from) else "";
+            return out;
+        }
+
+        pub fn deinit(self: Post, gpa: std.mem.Allocator) void {
+            if (self.name.len > 0) gpa.free(self.name);
+            if (self.text.len > 0) gpa.free(self.text);
+            if (self.data) |data| gpa.free(data);
+            if (self.from.len > 0) gpa.free(self.from);
+        }
+    };
+
     /// An agent's message for the loop to deliver. `sender` is null for the
     /// user. The loop fills the results from `arena` and sets `answered`.
     pub const Sending = struct {
@@ -4460,6 +4508,16 @@ pub const Core = struct {
         pub const Payload = union(enum) {
             text: []const u8,
             event: EventPayload,
+            post: PostPayload,
+        };
+
+        pub const PostPayload = struct {
+            name: []const u8 = "",
+            text: []const u8 = "",
+            data: ?[]const u8 = null,
+            visibility: Journal.Post.Visibility = .both,
+            /// Whether an idle recipient starts a run.
+            wake: bool = true,
         };
 
         pub const EventPayload = struct {
@@ -5900,6 +5958,125 @@ fn loadSession(io: std.Io, dir: std.Io.Dir) !Journal.Loaded {
     const text = try dir.readFileAlloc(io, session_id ++ ".jsonl", testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(text);
     return Journal.parse(testing.allocator, text);
+}
+
+test "posted entries without a journal stay in memory and ordered in history" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io, &.{.{ .text = &.{"ok"} }});
+    defer harness.deinit();
+    const core = harness.core;
+    try testing.expect(core.root.journal == null);
+    try harness.run("start");
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const data: Core.Sending.Payload = .{ .post = .{
+        .name = "test.sample",
+        .data = "{\"n\":1}",
+        .wake = false,
+    } };
+    const sent_data = core.sendPayloadFrom(arena, core.id, &.{0}, data, false, true);
+    try testing.expect(!sent_data.is_error);
+    const note: Core.Sending.Payload = .{ .post = .{
+        .text = "note",
+        .visibility = .agent,
+        .wake = false,
+    } };
+    const sent_note = core.sendPayloadFrom(arena, core.id, &.{0}, note, false, true);
+    try testing.expect(!sent_note.is_error);
+
+    try testing.expectEqual(@as(usize, 2), core.root.posts.items.len);
+    try testing.expectEqualStrings("test.sample", core.root.posts.items[0].name);
+    try testing.expectEqualStrings("{\"n\":1}", core.root.posts.items[0].data.?);
+    try testing.expectEqualStrings("", core.root.posts.items[1].name);
+    try testing.expectEqualStrings("note", core.root.posts.items[1].text);
+    try testing.expectEqual(@as(usize, 3), core.root.history.len);
+
+    const full = (try core.readHistory(arena, core.id, null, false)).?;
+    try testing.expectEqual(@as(usize, 4), full.len);
+    try testing.expectEqualStrings("start", full[0].body.user.text);
+    try testing.expectEqualStrings("ok", full[1].body.assistant.text);
+    try testing.expectEqualStrings("test.sample", full[2].body.post.name);
+    try testing.expectEqualStrings("{\"n\":1}", full[2].body.post.data.?);
+    try testing.expectEqualStrings("note", full[3].body.post.text);
+    try testing.expectEqual(Journal.Post.Visibility.agent, full[3].body.post.visibility);
+
+    const view = (try core.readHistory(arena, core.id, null, true)).?;
+    try testing.expectEqual(@as(usize, 3), view.len);
+    try testing.expectEqualStrings("start", view[0].body.user.text);
+    try testing.expectEqualStrings("ok", view[1].body.assistant.text);
+    try testing.expectEqualStrings("note", view[2].body.post.text);
+}
+
+test "journal-less compaction keeps data-only posts and hides them from model context" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        const options = compactingOptions();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .text = &.{"answer"} },
+            .{ .text = &.{"short"} },
+            .{ .text = &.{"done"} },
+        }, options);
+        defer harness.deinit();
+        try harness.run("first");
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const data: Core.Sending.Payload = .{ .post = .{
+            .name = "test.sample",
+            .data = "1",
+            .wake = false,
+        } };
+        try testing.expect(!harness.core.sendPayloadFrom(arena, harness.core.id, &.{0}, data, false, true).is_error);
+        const user_only: Core.Sending.Payload = .{ .post = .{
+            .text = "for user",
+            .visibility = .user,
+            .wake = false,
+        } };
+        try testing.expect(!harness.core.sendPayloadFrom(
+            arena,
+            harness.core.id,
+            &.{0},
+            user_only,
+            false,
+            true,
+        ).is_error);
+
+        const ends = harness.log.runEnds();
+        try testing.expectEqual(.ok, try harness.roundTrip(try runAction("compact", "{}")));
+        try harness.log.waitForRunEnds(ends + 1);
+        try harness.run("next");
+
+        const root = &harness.core.root;
+        try testing.expectEqual(@as(usize, 2), root.posts.items.len);
+        const full = try root.snapshotHistory(arena, null, false);
+        var saw_data = false;
+        var saw_user = false;
+        var saw_summary = false;
+        for (full) |item| switch (item.body) {
+            .post => |post| {
+                if (std.mem.eql(u8, post.name, "test.sample")) saw_data = true;
+                if (std.mem.eql(u8, post.text, "for user")) saw_user = true;
+            },
+            .summary => saw_summary = true,
+            else => {},
+        };
+        try testing.expect(saw_data and saw_user and saw_summary);
+
+        const view = try root.snapshotHistory(arena, null, true);
+        for (view) |item| switch (item.body) {
+            .post => |post| try testing.expect(post.text.len > 0 and post.visibility != .user),
+            else => {},
+        };
+
+        const at_data = try root.snapshotHistory(arena, root.posts.items[0].id, true);
+        try testing.expectEqual(@as(usize, 0), at_data.len);
+    }
 }
 
 test "the agent records the conversation, the usage and the selection in its journal" {
@@ -9473,6 +9650,7 @@ test "restart pauses a multi-turn child agent at turn boundary and resumes it wi
         options2.session_dir = tmp.dir;
         options2.journal = resumed_journal;
         options2.history = opened.history;
+        options2.posts = opened.posts;
         opened.history = .empty;
         options2.restart_jobs = opened.restart_jobs;
         options2.registry = &registry2;
@@ -9614,6 +9792,7 @@ test "a restart resumes a job in a continue step with its id and delivers its re
         options2.session_dir = tmp.dir;
         options2.journal = resumed_journal;
         options2.history = opened.history;
+        options2.posts = opened.posts;
         opened.history = .empty;
         options2.restart_jobs = opened.restart_jobs;
         options2.registry = &registry2;
@@ -9893,6 +10072,7 @@ test "restart preserves idle child's resuming continuing job before parent agent
         options2.session_dir = tmp.dir;
         options2.journal = resumed_journal;
         options2.history = opened.history;
+        options2.posts = opened.posts;
         opened.history = .empty;
         options2.restart_jobs = &extra_jobs;
         options2.registry = &registry2;
@@ -12229,6 +12409,7 @@ test "history entries keep journal record ids across compaction and resume" {
         var resumed_options = compactingOptions();
         resumed_options.journal = reopened;
         resumed_options.history = loaded.history;
+        resumed_options.posts = loaded.posts;
         var resumed: Harness = undefined;
         try resumed.initOptions(io, &.{.{ .text = &.{"after"} }}, resumed_options);
         defer resumed.deinit();
@@ -21689,6 +21870,8 @@ test "an agent's usage counts its child agents' and keeps its own context size" 
         try testing.expectEqual(7, status.usage.input);
         try testing.expect(try harness.core.fillAgentUsage(arena, root, &status));
         try testing.expectEqual(627, status.usage.input);
+        try testing.expect(try harness.core.fillScopedUsage(arena, root, &status, true));
+        try testing.expectEqual(620, status.usage.input);
     }
 }
 
@@ -27552,5 +27735,255 @@ test "idle compression pauses while root cache warming is active and arms once w
         try std.Io.sleep(io, .fromSeconds(30), .awake);
         try waitForFile(io, sessions_dir, sid ++ ".jsonl.gz");
         try testing.expectError(error.FileNotFound, sessions_dir.statFile(io, sid ++ ".jsonl", .{}));
+    }
+}
+
+test "posts respect visibility and wake on an idle agent, and replay shows only user-visible text" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var tmp = try helpers.TempDir.init(io);
+        defer tmp.cleanup();
+        const journal = try testing.allocator.create(Journal);
+        try journal.create(io, tmp.dir, session_id, "/work");
+        var options = testOptions(&.{});
+        options.journal = journal;
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .text = &.{"ok"} },
+            .{ .text = &.{"woken"} },
+        }, options);
+        defer harness.deinit();
+
+        try harness.run("start");
+        const requests_before = harness.script.count();
+        const history_before = harness.core.root.history.len;
+        const events_before = harness.log.count(.event);
+        const prompts_before = harness.log.count(.user_message);
+
+        const user_only: Core.Sending.Payload = .{ .post = .{
+            .text = "for user",
+            .visibility = .user,
+            .wake = false,
+        } };
+        try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, user_only, false, true).is_error);
+        try harness.log.waitFor(.user_message, prompts_before + 1);
+        try testing.expectEqual(requests_before, harness.script.count());
+        try testing.expectEqual(history_before, harness.core.root.history.len);
+
+        const data_only: Core.Sending.Payload = .{ .post = .{
+            .name = "test.sample",
+            .data = "{\"n\":1}",
+            .wake = false,
+        } };
+        try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, data_only, false, true).is_error);
+        try testing.expectEqual(requests_before, harness.script.count());
+        try testing.expectEqual(history_before, harness.core.root.history.len);
+
+        const model_only: Core.Sending.Payload = .{ .post = .{
+            .text = "for model",
+            .visibility = .agent,
+            .wake = false,
+        } };
+        try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, model_only, false, true).is_error);
+        try testing.expectEqual(requests_before, harness.script.count());
+        try testing.expectEqual(history_before + 1, harness.core.root.history.len);
+
+        const named_both: Core.Sending.Payload = .{ .post = .{
+            .name = "watch.changed",
+            .text = "shown",
+            .wake = false,
+        } };
+        try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, named_both, false, true).is_error);
+        try harness.log.waitFor(.event, events_before + 1);
+        try testing.expectEqual(requests_before, harness.script.count());
+        try testing.expectEqual(history_before + 2, harness.core.root.history.len);
+        harness.log.collect();
+        try testing.expectEqual(prompts_before + 1, harness.log.count(.user_message));
+
+        const prompt_both: Core.Sending.Payload = .{ .post = .{
+            .text = "prompt",
+            .wake = false,
+        } };
+        try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, prompt_both, false, true).is_error);
+        try harness.log.waitFor(.user_message, prompts_before + 2);
+        try testing.expectEqual(requests_before, harness.script.count());
+        try testing.expectEqual(history_before + 3, harness.core.root.history.len);
+
+        const wake_up: Core.Sending.Payload = .{ .post = .{ .text = "wake up" } };
+        try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, wake_up, false, true).is_error);
+        try harness.log.waitForRunEnds(2);
+        try testing.expectEqual(requests_before + 1, harness.script.count());
+        try expectMessages(&.{
+            .{ .user = .{ .text = "start" } },
+            .{ .assistant = .{ .text = "ok", .tool_calls = &.{} } },
+            .{ .user = .{ .text = "for model" } },
+            .{ .event = .{ .source = "watch.changed", .text = "shown" } },
+            .{ .user = .{ .text = "prompt" } },
+            .{ .user = .{ .text = "wake up" } },
+        }, harness.request(1).messages);
+
+        var replay_log: EventLog = .{ .io = io };
+        defer replay_log.deinit();
+        const second = try harness.core.connect(replay_log.deliveries(), null);
+        defer second.close();
+        try testing.expect(second.requests().send(.{
+            .id = 1,
+            .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, harness.core.id) } },
+        }));
+        try replay_log.waitFor(.response, 1);
+        try testing.expect(second.requests().send(.{
+            .id = 2,
+            .method = .{ .replay = .{ .agent = try testing.allocator.dupe(u8, harness.core.id) } },
+        }));
+        try replay_log.waitFor(.replay_ended, 1);
+        var saw_user_only = false;
+        var saw_model_only = false;
+        var saw_named = false;
+        var saw_prompt = false;
+        for (replay_log.events.items) |ev| switch (ev) {
+            .user_message => |prompt| {
+                if (std.mem.eql(u8, prompt.text, "for user")) saw_user_only = true;
+                if (std.mem.eql(u8, prompt.text, "for model")) saw_model_only = true;
+                if (std.mem.eql(u8, prompt.text, "prompt")) saw_prompt = true;
+            },
+            .event => |shown| {
+                if (std.mem.eql(u8, shown.source, "watch.changed") and std.mem.eql(u8, shown.text, "shown")) {
+                    saw_named = true;
+                }
+            },
+            else => {},
+        };
+        try testing.expect(saw_user_only);
+        try testing.expect(!saw_model_only);
+        try testing.expect(saw_named);
+        try testing.expect(saw_prompt);
+    }
+}
+
+test "queue and interrupt delivery act on a running agent independently of wake" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        {
+            var harness: Harness = undefined;
+            try harness.init(io, &.{
+                .{ .text = &.{"first"}, .hold = true },
+                .{ .text = &.{"second"} },
+            });
+            defer harness.deinit();
+            try harness.submit("go");
+            try harness.log.waitFor(.text_delta, 1);
+            const queued_quiet: Core.Sending.Payload = .{ .post = .{
+                .text = "queued quiet",
+                .wake = false,
+            } };
+            const queued_wake: Core.Sending.Payload = .{ .post = .{
+                .text = "queued wake",
+            } };
+            try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, queued_quiet, false, true).is_error);
+            try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, queued_wake, false, true).is_error);
+            try testing.expectEqual(@as(usize, 1), harness.script.count());
+            harness.script.release();
+            try harness.script.waitForCount(2);
+            try testing.expectEqual(@as(usize, 2), harness.script.count());
+            try expectMessages(&.{
+                .{ .user = .{ .text = "go" } },
+                .{ .assistant = .{ .text = "first", .tool_calls = &.{} } },
+                .{ .user = .{ .text = "queued quiet" } },
+                .{ .user = .{ .text = "queued wake" } },
+            }, harness.request(1).messages);
+            try harness.log.waitForRunEnds(1);
+        }
+        {
+            var harness: Harness = undefined;
+            try harness.init(io, &.{
+                .{ .text = &.{"partial"}, .wait_for_abort = true },
+                .{ .text = &.{"redirected"} },
+            });
+            defer harness.deinit();
+            try harness.submit("go");
+            try harness.log.waitFor(.text_delta, 1);
+            const steer: Core.Sending.Payload = .{ .post = .{
+                .text = "now",
+                .wake = false,
+            } };
+            try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, steer, true, true).is_error);
+            try harness.script.waitForCount(2);
+            try expectMessages(&.{
+                .{ .user = .{ .text = "go" } },
+                .{ .assistant = .{ .text = "partial", .tool_calls = &.{} } },
+                .{ .user = .{ .text = "now" } },
+            }, harness.request(1).messages);
+            try harness.log.waitForRunEnds(1);
+        }
+    }
+}
+
+test "a resumed session keeps posted entries in history" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var tmp = try helpers.TempDir.init(io);
+        defer tmp.cleanup();
+        {
+            const journal = try testing.allocator.create(Journal);
+            try journal.create(io, tmp.dir, session_id, "/work");
+            var options = testOptions(&.{});
+            options.journal = journal;
+            var harness: Harness = undefined;
+            try harness.initOptions(io, &.{.{ .text = &.{"ok"} }}, options);
+            defer harness.deinit();
+            try harness.run("start");
+            var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena_state.deinit();
+            const data: Core.Sending.Payload = .{ .post = .{
+                .name = "test.sample",
+                .data = "{\"n\":1}",
+                .wake = false,
+            } };
+            try testing.expect(!harness.core.sendPayloadFrom(
+                arena_state.allocator(),
+                harness.core.id,
+                &.{0},
+                data,
+                false,
+                true,
+            ).is_error);
+        }
+
+        var loaded = try loadSession(io, tmp.dir);
+        defer loaded.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 1), loaded.posts.len);
+        try testing.expectEqualStrings("test.sample", loaded.posts[0].name);
+
+        const reopened = try testing.allocator.create(Journal);
+        var opened = try reopened.open(testing.allocator, io, tmp.dir, session_id, null);
+        defer opened.deinit(testing.allocator);
+        var resumed_options = testOptions(&.{});
+        resumed_options.journal = reopened;
+        resumed_options.history = opened.history;
+        resumed_options.posts = opened.posts;
+        opened.history = .empty;
+        var resumed: Harness = undefined;
+        try resumed.initOptions(io, &.{}, resumed_options);
+        defer resumed.deinit();
+        try testing.expectEqual(@as(usize, 1), resumed.core.root.posts.items.len);
+        try testing.expectEqualStrings("test.sample", resumed.core.root.posts.items[0].name);
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const full = (try resumed.core.readHistory(arena_state.allocator(), resumed.core.id, null, false)).?;
+        try testing.expectEqual(@as(usize, 3), full.len);
+        try testing.expectEqualStrings("test.sample", full[2].body.post.name);
+        try testing.expectEqualStrings("{\"n\":1}", full[2].body.post.data.?);
     }
 }

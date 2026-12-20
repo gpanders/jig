@@ -1215,17 +1215,27 @@ const Reported = struct {
 };
 
 const PendingEvent = struct {
-    event: provider.Event,
+    input: Input,
     body: tools.content.Body = &.{},
     /// Whether a job's completion raised it.
     job: bool = false,
-    /// Whether this event may start a run on an idle agent.
+    /// Whether this input may start a run on an idle agent.
     run_if_idle: bool = true,
-    /// Whether UIs show this event in the transcript.
+    /// Whether UIs show this input in the transcript.
     visible: bool = false,
+    /// When a posted entry arrived, in Unix milliseconds.
+    time: i64 = 0,
+
+    const Input = union(enum) {
+        event: provider.Event,
+        post: Core.Post,
+    };
 
     fn deinit(self: PendingEvent, gpa: Allocator) void {
-        self.event.deinit(gpa);
+        switch (self.input) {
+            .event => |event| event.deinit(gpa),
+            .post => |post| post.deinit(gpa),
+        }
         tools.content.deinitBody(gpa, self.body);
     }
 };
@@ -4212,15 +4222,20 @@ fn replayLiveState(self: *Loop, agent: *Node, stream: bool) void {
         defer agent.events.unlockPointers();
         for (agent.events.items) |pending| {
             if (!pending.visible) continue;
-            const copy = wire.own(
-                @FieldType(protocol.Message, "event"),
-                gpa,
-                .{ .source = pending.event.source, .text = pending.event.text, .body = pending.body },
-            ) catch {
-                self.lose(self.rootAgent(), .event);
-                continue;
-            };
-            self.send(.{ .event = copy });
+            switch (pending.input) {
+                .event => |event| {
+                    const copy = wire.own(
+                        @FieldType(protocol.Message, "event"),
+                        gpa,
+                        .{ .source = event.source, .text = event.text, .body = pending.body },
+                    ) catch {
+                        self.lose(self.rootAgent(), .event);
+                        continue;
+                    };
+                    self.send(.{ .event = copy });
+                },
+                .post => |post| self.sendPendingPost(post, pending.time),
+            }
         }
     }
     const streaming = &agent.streaming;
@@ -4698,7 +4713,7 @@ fn deliverWake(self: *Loop, given: Core.Wake) void {
             } else |_| self.lose(self.rootAgent(), .job_removed);
         }
     }
-    const pending: PendingEvent = .{ .event = given.event, .body = given.body, .job = given.job_id != 0 };
+    const pending: PendingEvent = .{ .input = .{ .event = given.event }, .body = given.body, .job = given.job_id != 0 };
     const target = if (given.agent) |id| target: {
         defer gpa.free(id);
         break :target self.agentWith(id) orelse return pending.deinit(gpa);
@@ -4739,7 +4754,7 @@ fn sendEvent(self: *Loop, reply: Reply, sent: @FieldType(Request.Method, "event_
     }
     for (targets, copies) |target, event| {
         self.deliverEvent(target, .{
-            .event = event,
+            .input = .{ .event = event },
             .run_if_idle = sent.run_if_idle,
             .visible = sent.visible,
         });
@@ -4797,10 +4812,13 @@ fn flushQuietEvents(self: *Loop, agent: *Node) void {
 fn showEvent(self: *Loop, agent: *Node, pending: PendingEvent) void {
     if (!pending.visible) return;
     const gpa = self.core.gpa;
-    if (pending.event.dupe(gpa)) |shown| {
-        const body = tools.content.dupeBody(gpa, pending.body) catch &.{};
-        self.sendTo(agent, .{ .event = .{ .source = shown.source, .text = shown.text, .body = body } });
-    } else |_| self.lose(agent, .event);
+    switch (pending.input) {
+        .post => {},
+        .event => |event| if (event.dupe(gpa)) |shown| {
+            const body = tools.content.dupeBody(gpa, pending.body) catch &.{};
+            self.sendTo(agent, .{ .event = .{ .source = shown.source, .text = shown.text, .body = body } });
+        } else |_| self.lose(agent, .event),
+    }
 }
 
 /// The number of `agent` in its tree. The root is 0.
@@ -4863,6 +4881,7 @@ fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sendin
     const wakes_target = switch (sending.payload) {
         .text => true,
         .event => |raw| raw.run_if_idle,
+        .post => |raw| raw.wake,
     };
     const sender_number: ?u32 = if (sender) |by| by.number else null;
     const how: agent_tree.Send = .{
@@ -4877,7 +4896,12 @@ fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sendin
         .agent_limit => .{ .failed = "maximum active agents reached" },
     };
     const was_quiescent = target.machine().quiescent();
-    if (sending.payload == .text and self.selectionOf(target).isNone()) {
+    const needs_model = switch (sending.payload) {
+        .text => true,
+        .event => false,
+        .post => |raw| raw.wake,
+    };
+    if (needs_model and self.selectionOf(target).isNone()) {
         return failed("no model is selected", arena, .{});
     }
     if (!target.machine().busy() and !self.load(target)) {
@@ -4894,6 +4918,7 @@ fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sendin
     const result = switch (sending.payload) {
         .text => |raw_text| self.deliverText(sender, target, number, raw_text, sending, outcome),
         .event => |raw_event| self.deliverSentEvent(target, raw_event, sending.interrupt, arena, outcome),
+        .post => |raw_post| self.deliverPost(sender, target, raw_post, sending.interrupt, arena, outcome),
     };
     if (target.machine().quiescent()) self.finishWork(target);
     return result;
@@ -4948,12 +4973,95 @@ fn deliverSentEvent(
         return .{ .failed = "out of memory" };
     };
     self.deliverEvent(target, .{
-        .event = copy,
+        .input = .{ .event = copy },
         .run_if_idle = raw_event.run_if_idle,
         .visible = raw_event.visible,
     });
     if (interrupt_now and target.events.items.len > 0) _ = self.steer(target);
     return outcome;
+}
+
+fn deliverPost(
+    self: *Loop,
+    sender: ?*Node,
+    target: *Node,
+    raw_post: Core.Sending.PostPayload,
+    interrupt_now: bool,
+    arena: Allocator,
+    outcome: Core.Sending.Outcome,
+) Core.Sending.Outcome {
+    if (sentEvents(target) >= Core.max_events) {
+        return failed("the event list is full", arena, .{});
+    }
+    const gpa = self.core.gpa;
+    var post: Core.Post = .{
+        .name = raw_post.name,
+        .text = raw_post.text,
+        .data = raw_post.data,
+        .visibility = raw_post.visibility,
+        .from = "",
+    };
+    post = post.dupe(gpa) catch return .{ .failed = "out of memory" };
+    if (sender) |by| {
+        post.from = gpa.dupe(u8, by.id) catch {
+            post.deinit(gpa);
+            return .{ .failed = "out of memory" };
+        };
+    }
+    const time = self.clock();
+    self.showPost(target, post, time);
+    if (self.tree.stopping) {
+        post.deinit(gpa);
+        return .{ .failed = "jig is stopping" };
+    }
+    target.events.append(gpa, .{
+        .input = .{ .post = post },
+        .run_if_idle = raw_post.wake,
+        .visible = post.visibility != .agent and post.text.len > 0,
+        .time = time,
+    }) catch {
+        post.deinit(gpa);
+        return .{ .failed = "out of memory" };
+    };
+    if (raw_post.wake) {
+        self.advanceAgent(target, .event_added);
+    } else {
+        self.flushQuietEvents(target);
+        self.showState(target);
+    }
+    if (interrupt_now) _ = self.steer(target);
+    return outcome;
+}
+
+fn postShown(gpa: Allocator, post: Core.Post, time: i64) ?protocol.Message {
+    if (post.visibility == .agent or post.text.len == 0) return null;
+    const text = gpa.dupe(u8, post.text) catch return null;
+    if (post.name.len > 0) {
+        const source = gpa.dupe(u8, post.name) catch {
+            gpa.free(text);
+            return null;
+        };
+        return .{ .event = .{ .source = source, .text = text } };
+    }
+    const from = if (post.from.len > 0) gpa.dupe(u8, post.from) catch {
+        gpa.free(text);
+        return null;
+    } else "";
+    return .{ .user_message = .{ .text = text, .from = from, .time = time } };
+}
+
+fn showPost(self: *Loop, agent: *Node, post: Core.Post, time: i64) void {
+    if (post.visibility == .agent or post.text.len == 0) return;
+    const tag: std.meta.Tag(protocol.Message) = if (post.name.len > 0) .event else .user_message;
+    const message = postShown(self.core.gpa, post, time) orelse return self.lose(agent, tag);
+    self.sendTo(agent, message);
+}
+
+fn sendPendingPost(self: *Loop, post: Core.Post, time: i64) void {
+    if (post.visibility == .agent or post.text.len == 0) return;
+    const tag: std.meta.Tag(protocol.Message) = if (post.name.len > 0) .event else .user_message;
+    const message = postShown(self.core.gpa, post, time) orelse return self.lose(self.rootAgent(), tag);
+    self.send(message);
 }
 
 /// Why `caller` may not run `kind` on `target`, or null when it may. A null
@@ -5150,10 +5258,20 @@ fn addEvents(self: *Loop, agent: *Node) !void {
     defer waiting.unlockPointers();
     for (waiting.items, 0..) |pending, index| {
         defer tools.content.deinitBody(gpa, pending.body);
-        agent.session.require().addEvent(pending.event, pending.body, pending.visible) catch |err| {
-            for (waiting.items[index + 1 ..]) |rest| rest.deinit(gpa);
-            return err;
-        };
+        const session = agent.session.require();
+        switch (pending.input) {
+            .event => |event| session.addEvent(event, pending.body, pending.visible) catch |err| {
+                for (waiting.items[index + 1 ..]) |rest| rest.deinit(gpa);
+                return err;
+            },
+            .post => |post| {
+                defer post.deinit(gpa);
+                session.addPost(post, pending.time) catch |err| {
+                    for (waiting.items[index + 1 ..]) |rest| rest.deinit(gpa);
+                    return err;
+                };
+            },
+        }
     }
 }
 
