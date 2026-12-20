@@ -26,13 +26,14 @@ jig = {}
 ---@class jig.StopOptions Options passed to `ctx.stop`.
 ---@field agent? integer Target agent number (defaults to this context's agent).
 
----@class jig.SendOptions Options passed to `ctx.send`. Set either `text` or `event`.
----@field to? integer|integer[] Recipients: agent numbers. The root is 0. Defaults to this context's agent.
----@field text? string Non-empty message text.
----@field event? { source: string, text: string } Non-empty `source` and `text` delivered as `<event source="...">`. Fails when 64 events already wait for a recipient.
----@field run_if_idle? boolean With `event` only. When false, an idle recipient does not start a run. The event waits for its next run. Defaults to true.
----@field visible? boolean With `event` only. When true, UIs also show the event in the transcript. Defaults to false (the event still enters model history and the session journal).
----@field interrupt? boolean When true, ends the current turn of each running recipient, so that it reads the message at once. An agent may interrupt only itself or agents below it.
+---@class jig.PostOptions Options passed to `ctx.post`.
+---@field name? string Namespaced entry name (`namespace.name`) using the custom event naming rules. A named entry with text enters the model context as an event.
+---@field text? string Non-empty presentation text. An entry without text is invisible to the model and the user.
+---@field data? any Structured JSON data kept in the entry. It is never serialized into model context or shown to the user.
+---@field to? integer|integer[] Recipients: agent numbers. The root is 0. Defaults to this context's agent, or the root agent when the context has no agent.
+---@field visibility? "both"|"user"|"agent" Who sees `text`. Defaults to `"both"`. Data is always retained in history.
+---@field delivery? "queue"|"interrupt" For a running recipient, queue for its next turn or end the current turn and redirect. Defaults to `"queue"`. An agent may interrupt only itself or agents below it.
+---@field wake? boolean Whether an idle recipient starts a run. Defaults to true.
 
 ---@class jig.Context First argument to callbacks invoked by Jig (except `catalog.parse`).
 ---@field now number Unix time in seconds (with fraction).
@@ -46,10 +47,10 @@ jig = {}
 ---@field agent? jig.AgentView The callback's agent, or nil in callbacks without an agent. Changes to the table have no effect.
 ---@field set (fun(key: "title", value: string?)) | (fun(key: "activity", value: string?)) | (fun(key: "model", value: string)) | (fun(key: "thinking", value: "off"|"low"|"medium"|"high"|"max")) Updates `"title"`, `"activity"`, `"model"`, or `"thinking"` for this context's agent. Raises an error when the context has no agent. Does not change fields already read from `ctx`.
 ---@field history fun(options?: jig.HistoryOptions): jig.HistoryEntry[]?, integer? Reads one branch of the agent's conversation history as plain tables and returns `(entries, count)`, or nil outside an agent.
----@field usage fun(): jig.Usage? Returns token, cost, and context usage for this agent's tree, or nil outside an agent.
+---@field post fun(options: jig.PostOptions) Posts a session entry to one or more agents. Raises on invalid options or when the entry cannot be delivered.
+---@field usage fun(scope?: "agent"|"tree"): jig.Usage? Returns token, cost, and context usage for this agent's tree, or nil outside an agent.
 ---@field compact fun(options?: jig.CompactOptions): boolean Queues a compaction of this agent's tree. Returns false if compaction cannot run (busy, no usable model, or outside an agent).
 ---@field spawn fun(options: jig.SpawnOptions): jig.Spawned?, string? Spawns a child agent under this context's agent with its initial prompt and returns `{ number, agent }`, or nil and an error string. It opens no job. Use `ctx.wait` to wait for the agent.
----@field send fun(options: jig.SendOptions): any, string?, string? Delivers a prompt or event from this context's agent (or as the user when the context has no agent). Returns `(result, nil, text)` or `(nil, err, text)`, in the same order as a tool call.
 ---@field wait fun(agent: integer): string?, string? Waits until `agent` becomes quiescent and returns its result text, or nil and an error string. Raises an error outside a yieldable callback.
 ---@field interrupt fun(options?: jig.InterruptOptions): string?, string? Ends the current run of `options.agent` (defaulting to this context's agent) and returns the result text (including any returned queued prompts), or nil and an error string.
 ---@field stop fun(options?: jig.StopOptions): string?, string? Stops `options.agent` (defaulting to this context's agent), every busy agent below it, and their jobs, returning the result text (including any returned queued prompts), or nil and an error string.
@@ -77,11 +78,12 @@ jig = {}
 ---@field list fun(): jig.JobInfo[] Returns all background jobs belonging to the calling agent.
 ---@field get fun(id: integer): jig.JobInfo? Returns one background job belonging to the calling agent, including its buffered `output`, or nil if unknown.
 
----@alias jig.HistoryKind "user"|"assistant"|"tool_result"|"event"|"summary"
+---@alias jig.HistoryKind "user"|"assistant"|"tool_result"|"event"|"summary"|"post"
 
 ---@class jig.HistoryOptions
 ---@field kind? jig.HistoryKind|jig.HistoryKind[] Keep only entries with this kind or one of these kinds.
 ---@field tool? string Keep only assistant entries that call this tool and its tool results.
+---@field name? string Keep only posted entries with this name.
 ---@field from? integer|string Start position (1-based, negative from the end, counted over kept entries) or entry id.
 ---@field to? integer|string End position (1-based, negative from the end, counted over kept entries) or entry id.
 ---@field at? string Entry id that ends the branch. Defaults to the agent's current position.
@@ -99,13 +101,16 @@ jig = {}
 ---@class jig.HistoryEntry
 ---@field id string Stable entry id from the session journal.
 ---@field kind jig.HistoryKind
----@field text string
+---@field text? string Presentation text, when the entry has one.
 ---@field thinking? string Present on `assistant` entries when non-empty.
 ---@field calls? jig.HistoryCall[] Present on `assistant` entries.
----@field from? string Present on `user` entries that another agent sent: the sender's agent id.
+---@field from? string Present on `user` entries that another agent sent and on posted entries from an agent: the sender's agent id.
 ---@field call_id? string Present on `tool_result` entries.
 ---@field images? jig.HistoryImage[] Present on `tool_result` entries that carry images.
 ---@field source? string Present on `event` entries.
+---@field name? string Present on posted entries with a name.
+---@field data? any Present on posted entries with data.
+---@field visibility? "user"|"agent" Present on posted entries whose text is not visible to both audiences.
 
 ---@class jig.AgentView
 ---@field id string The agent's id: the session's id for the root, `<session id>/<number>` for a child agent.
@@ -212,14 +217,18 @@ jig.tool.namespaces = {}
 ---@field events (string|jig.event.TurnEvent)[] Ephemeral events appended at the tail of this turn only. Never stored in history or shown in UIs. Strings use source `"hook"`.
 
 ---@class jig.event.TurnEnd
+---@field usage? jig.ModelUsage Tokens from the final model request in this turn.
 
 ---@class jig.Call
+---@field id? string
+---@field origin "model"|"script"|"extension"
 ---@field name string
 ---@field args? table
 
 ---@class jig.event.ToolCall: jig.Call
 
 ---@class jig.event.ToolResult
+---@field details? table Structured tool output when available.
 ---@field call jig.Call
 ---@field text string Replacing `text` resets the summary, the result and the images.
 ---@field is_error boolean

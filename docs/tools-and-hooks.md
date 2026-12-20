@@ -197,11 +197,11 @@ Most callbacks belong to an agent: agent lifecycle and tool hooks, tool calls, a
 | `ctx.model` | Callbacks with an agent | The agent's model as `provider/name`, or `nil` when no model is usable. |
 | `ctx.thinking` | Callbacks with an agent | The agent's thinking level for `ctx.model`, or `nil` if the model does not support thinking. |
 | `ctx.set(key, value)` | All callbacks | Updates `"title"`, `"activity"`, `"model"`, or `"thinking"` for `ctx`'s agent. Raises an error when `ctx` has no agent. `"title"` accepts a string or `nil` (empty or `nil` clears it). `"activity"` displays `value` in place of `"Working"` until the run ends (empty or `nil` clears it; no-op outside a run). `"model"` selects the model (`provider/name` or unique model name) for the next requests. `"thinking"` selects the thinking level, clamped to the nearest level supported by the model. Does not change fields already read from `ctx`. |
-| `ctx.history(options?)` | All callbacks | Reads one branch of the agent's conversation history as plain tables and returns `entries, count`, or `nil` when `ctx` has no agent. Optional fields in `options`: `kind` (`"user"`, `"assistant"`, `"tool_result"`, `"event"`, `"summary"`, or a list), `tool` (keeps assistant messages calling that tool and its tool results), `from` and `to` (1-based or negative position over kept entries, or an entry `id` string), `at` (entry `id` ending the branch, defaulting to the current position), and `context` (`true` for the compacted model context, or `false` by default to include entries before compaction). Each entry has a stable `id` string and `kind`. `assistant` entries include `text`, optional `thinking`, and `calls` (`{ id, name, args }`). `tool_result` entries include `call_id`, `text`, and optional `images` (`{ media_type, bytes }`, without raw image data). `event` entries include `source` and `text`. `user` and `summary` entries include `text`. A `user` entry that another agent sent also includes `from`, the sender's agent id. |
-| `ctx.usage()` | All callbacks | Returns token, cost, and context usage for this agent's tree in the same shape as `jig.usage()`, or `nil` when `ctx` has no agent. |
+| `ctx.history(options?)` | All callbacks | Reads one branch of the agent's conversation history as plain tables and returns `entries, count`, or `nil` when `ctx` has no agent. Optional fields in `options`: `kind` (`"user"`, `"assistant"`, `"tool_result"`, `"event"`, `"summary"`, `"post"`, or a list), `tool` (keeps assistant messages calling that tool and its tool results), `name` (keeps posted entries with that name), `from` and `to` (1-based or negative position over kept entries, or an entry `id` string), `at` (entry `id` ending the branch, defaulting to the current position), and `context` (`true` for the compacted model context, or `false` by default to include entries before compaction). Each entry has a stable `id` string and `kind`. `assistant` entries include `text`, optional `thinking`, and `calls` (`{ id, name, args }`). `tool_result` entries include `call_id`, `text`, and optional `images` (`{ media_type, bytes }`, without raw image data). `event` entries include `source` and `text`. `user` and `summary` entries include `text`. A `user` entry that another agent sent also includes `from`, the sender's agent id. `post` entries include optional `name`, `text`, and decoded `data`, `from` when an agent posted them, and `visibility` when the text is not visible to both audiences. Posted entries appear in the stored branch even when their text is invisible to the model or the user. |
+| `ctx.post(options)` | All callbacks | Posts a session entry to one or more agents. `name` is a namespaced entry name (`namespace.name`, lowercase letters, digits, and underscores; `jig` is reserved). `text` is non-empty presentation text. `data` is any JSON value. An entry needs at least one of `name`, `text`, or `data`. `options.to` is an agent number, a list of numbers, or omitted to target `ctx`'s own agent (the root agent when `ctx` has no agent). Optional `visibility` is `"both"` (default), `"user"`, or `"agent"` and controls whether the user and the model receive `text`. Data is never serialized into model context or shown to the user. Optional `delivery` is `"queue"` (default, next turn of a running recipient) or `"interrupt"` (ends the current turn and redirects; an agent may interrupt only itself or agents below it). Optional `wake` (default true) starts an idle recipient. A post with text and no `name` enters the model context as a prompt from the poster; a named post enters it as an event. Jig records the entry in the session journal or keeps it in memory when persistence is disabled. Returns nothing. Raises on invalid options or when the entry cannot be delivered. |
+| `ctx.usage(scope?)` | All callbacks | Use `"agent"` to exclude descendants. The default `"tree"` returns token, cost and context usage for this agent’s tree in the same shape as `jig.usage()`, or `nil` when `ctx` has no agent. |
 | `ctx.compact(options?)` | All callbacks | Queues a compaction of this agent's tree. Optional `options` table accepts `{ instructions = "..." }` appended to the compaction prompt, and raises on invalid options. Returns `true` if compaction was scheduled, or `false` when the tree is busy, no usable model is selected, or `ctx` has no agent. |
 | `ctx.spawn(options)` | All callbacks | Starts a child agent under `ctx`'s agent with an initial prompt and returns `{ number, agent }`, or `nil` and an error string. It opens no job. Use `ctx.wait` to wait for the agent. `options` has `title` (non-empty), `prompt` (non-empty), optional `agent` (definition name, defaulting to `"default"`), and optional `cwd` (existing directory, absolute or relative to the caller's working directory). Refuses when `depth` or `agents` in `jig.limits` would be exceeded or when `ctx` has no agent. |
-| `ctx.send(options)` | All callbacks | Delivers a prompt (`text`, non-empty) or event (`event = { source, text }`) from `ctx`'s agent (or as the user when `ctx` has no agent). `options.to` is an agent number, a list of numbers, or omitted to target `ctx`'s own agent. Optional `interrupt = true` steers running recipients without a notice (an agent may interrupt only itself or agents below it). For events, optional `run_if_idle = false` delivers the event to an idle recipient without starting a run, and optional `visible = true` shows the event in UI transcripts (events default to `visible = false`, entering model history and the journal without appearing in the transcript). Returns `result, nil, text` on success, or `nil, err, text` when no recipient got the input, in the same order as a tool call. |
 | `ctx.wait(number)` | Yieldable callbacks | Waits until agent `number` becomes quiescent and returns its result text, or `nil` and an error string. Yields only the calling callback without blocking the core loop; raises an error if called outside a yieldable callback. The target must be below `ctx`'s agent (a `ctx` with no agent acts as the user and may wait on any agent). |
 | `ctx.interrupt(options?)` | All callbacks | Ends the current run of `options.agent` (defaulting to `ctx`'s agent), leaving jobs running, and returns the result text (including any prompts taken out of its queue), or `nil` and an error string. Optional `options.reason` sets a custom warning notice and history marker instead of `"interrupted"`. `ctx` may act on itself and its descendants (or any agent when `ctx` has no agent). |
 | `ctx.stop(options?)` | All callbacks | Stops `options.agent` (defaulting to `ctx`'s agent), every busy agent below it, and their jobs, returning the result text (including any returned queued prompts), or `nil` and an error string. `ctx` may act on itself and its descendants (or any agent when `ctx` has no agent). |
@@ -340,14 +340,16 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 | Event | `event` | To change the outcome |
 | --- | --- | --- |
 | `turn_start` | `prompt`, `tools`, `events` | Change `prompt`, `tools`, or `events`. |
-| `turn_end` | Empty | None. |
-| `tool_call` | `name`, `args` | Return a reason or a dialog. |
-| `tool_result` | `call`, `text`, `is_error` | Change `text` or `is_error`. |
+| `turn_end` | `usage` when available | None. |
+| `tool_call` | `id`, `origin`, `name`, `args` | Return a reason or a dialog. |
+| `tool_result` | `call`, `details`, `text`, `is_error` | Change `text` or `is_error`. |
 | `run_start` | Empty | None. |
 | `before_run_end` | Empty | Return a prompt to continue the run. |
 | `run_end` | Empty | None. |
 | `ui_attach` | `name`, `options` | Change `options`. |
 | `change_directory` | `old`, `new` | None. |
+
+Tool hooks expose `id` when available and `origin` (model, script or extension) on the call. The result hook also receives `event.details` for structured output. A background launch reports the job ID. It does not confirm completion.
 
 ### `turn_start` and `turn_end`
 
@@ -396,7 +398,7 @@ jig.on("turn_start", function(_, event)
 end)
 ```
 
-`turn_end` runs when a turn ends, after the model's reply and its tool calls finish, or when the turn fails or is interrupted. `event` is empty. Every `turn_start` pairs with a `turn_end` unless the process runs out of memory.
+`turn_end` runs when a turn ends, after the model's reply and its tool calls finish, or when the turn fails or is interrupted. `event.usage` contains the final request’s `input`, `output`, `cache_read` and `cache_write` counts if reported. Every `turn_start` pairs with a `turn_end` unless the process runs out of memory.
 
 ```lua
 jig.on("turn_end", function(ctx)
@@ -407,7 +409,7 @@ end)
 
 ### `tool_call`
 
-Runs before a tool executes. `event` contains `name` and `args` (check `type(event.args) == "table"` before indexing).
+Runs before a tool executes. `event` contains `origin`, optional `id`, `name` and `args` (check `type(event.args) == "table"` before indexing).
 
 - Return a string to block the call and send that string to the model as a failed result.
 - Return a dialog handle (from `jig.ui.dialog`) to pause the call until the user responds. The return value of the dialog's `execute` function becomes the hook's result. Without `execute`, any answer lets the call run. Cancelling the dialog blocks the call.
@@ -437,7 +439,7 @@ end)
 
 ### `tool_result`
 
-Runs after a tool finishes. `event` contains `call` (with `name` and `args`), `text`, and `is_error`. A new `text` resets the tool's summary, result, and images. A change of `is_error` alone keeps them.
+Runs after a tool finishes. `event` contains `call` (as in `tool_call`), optional `details`, `text` and `is_error`. A new `text` resets the tool's summary, result, and images. A change of `is_error` alone keeps them.
 
 ```lua
 jig.on("tool_result", function(_, event)
