@@ -60,20 +60,16 @@
       <Body parts={bodyParts} interactive heading={title} />
     </div>
   </details>
-{:else if item.kind === "event"}
+{:else if item.kind === "post"}
   {@const newline = item.text.indexOf("\n")}
   {@const rest = newline >= 0 ? item.text.slice(newline + 1).replace(/^[\r\n]+/, "") : ""}
-  {#if item.body.length > 0 || rest}
-    <details class="event">
-      <summary>{item.source}: {(newline >= 0 ? item.text.slice(0, newline) : item.text).replace(/\r$/, "")}</summary>
-      {#if item.body.length > 0}
-        <pre class="rich"><Body parts={item.body} /></pre>
-      {:else}
-        <div class="rest">{rest}</div>
-      {/if}
+  {#if rest}
+    <details class="post">
+      <summary>{item.label}: {item.text.slice(0, newline).replace(/\r$/, "")}</summary>
+      <div class="rest">{rest}</div>
     </details>
   {:else}
-    <div class="event">{item.source}: {item.text}</div>
+    <div class="post">{item.label}: {item.text}</div>
   {/if}
 {/if}
 
@@ -94,8 +90,8 @@
   }
   .notice.err { color: var(--error); }
   .notice.warning { color: var(--warning); }
-  .event { color: var(--hint); font-size: var(--small); overflow-wrap: anywhere; }
-  .event > summary { cursor: pointer; }
+  .post { color: var(--hint); font-size: var(--small); overflow-wrap: anywhere; }
+  .post > summary { cursor: pointer; }
   .display {
     border: 1px solid var(--line);
     border-radius: 10px;
@@ -124,7 +120,6 @@
     font: var(--code-size)/1.5 var(--mono);
   }
   .rest { margin-top: 4px; color: var(--muted); white-space: pre-wrap; }
-  .rich { margin-top: 4px; color: var(--fg); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; }
   .divider { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: var(--smaller); }
   .divider::before, .divider::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
 </style>

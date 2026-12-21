@@ -188,7 +188,7 @@ fn keyOf(
     switch (item.*) {
         .user => |user| {
             key.texts[0] = user.prompt.text;
-            key.texts[1] = user.prompt.from;
+            key.texts[1] = user.from;
         },
         .assistant => |reply| key.texts[0] = reply.text.items,
         .thinking => |thinking| {
@@ -213,7 +213,7 @@ fn keyOf(
             key.revision = @truncate(hasher.final());
         },
         .event => |event| {
-            key.texts = .{ event.source, event.text, event.expanded.text };
+            key.texts = .{ event.source, event.text, "" };
             key.open = event.open;
         },
         .display => |disp| {
@@ -547,7 +547,7 @@ const Item = struct {
 
     fn headerAction(self: *const Item) ?HeaderHit.Action {
         const item_now = self.item();
-        if (item_now.* == .user and item_now.user.prompt.from.len > 0) return .open_sender;
+        if (item_now.* == .user and item_now.user.from.len > 0) return .open_sender;
         if (self.opens()) return .toggle_item;
         return null;
     }
@@ -1053,7 +1053,7 @@ const Item = struct {
         switch (self.transcript.items.items[self.index]) {
             .user => |user| {
                 const text = try self.userContentWidget(arena, user);
-                const from = user.prompt.from;
+                const from = user.from;
                 const mark = self.senderMark(from);
                 const body = if (from.len == 0) text else try self.sentBy(arena, from, mark.style, text);
                 return if (gutters.isBar(mark.glyph) and mark.icon == null)
@@ -1154,8 +1154,7 @@ const Item = struct {
             },
             .event => |event| {
                 const parts = event.parts();
-                const has_rich = event.expanded.runs.len > 0;
-                const expandable = has_rich or parts.body.len > 0;
+                const expandable = parts.body.len > 0;
                 var segments: std.ArrayList(vaxis.Segment) = .empty;
                 try segments.append(arena, .{ .text = event.source, .style = self.theme.event });
                 try segments.append(arena, .{ .text = "  " });
@@ -1166,31 +1165,7 @@ const Item = struct {
                         .style = self.theme.decoration,
                     });
                 }
-                if (event.open and has_rich) {
-                    const header = try view_text.text(arena, segments.items, .{}, true);
-                    const body_widget: ?vxfw.Widget = if (event.markdown)
-                        try view_markdown.widget(
-                            arena,
-                            event.expanded.text,
-                            self.theme,
-                            self.languages(),
-                            .{},
-                            .join,
-                            self.sources,
-                        )
-                    else
-                        try view_text.layoutStyled(arena, event.expanded, event.tokens, self.theme);
-                    const content_widget = if (body_widget) |body|
-                        try view_tool.framed(arena, self.theme, header, body)
-                    else
-                        header;
-                    return try nest(
-                        arena,
-                        try gutters.gutter(arena, self.look.event, content_widget),
-                        self.visualDepth(),
-                    );
-                }
-                if (event.open and parts.body.len > 0) {
+                if (event.open and expandable) {
                     try segments.append(arena, .{ .text = "\n\n" });
                     try segments.append(arena, .{ .text = parts.body, .style = self.theme.role(.muted) });
                 }
@@ -1806,11 +1781,10 @@ test "agent_marks styles agent-sent gutter and sender header by sender number" {
     const senders = [_][]const u8{ "", "s", "s/1", "s/2", "s/3" };
     for (senders) |from| {
         try owned.items.append(testing.allocator, .{
-            .user = .{ .prompt = .{
-                .text = try testing.allocator.dupe(u8, "hello"),
+            .user = .{
+                .prompt = .{ .text = try testing.allocator.dupe(u8, "hello"), .time = 0 },
                 .from = try testing.allocator.dupe(u8, from),
-                .time = 0,
-            } },
+            },
         });
     }
 
@@ -2681,9 +2655,11 @@ test "a multi-line event starts collapsed with a muted triangle and opens to sho
 
     var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
-    owned.apply(.{ .event = .{
-        .source = try testing.allocator.dupe(u8, "read"),
+    owned.apply(.{ .post = .{
+        .name = try testing.allocator.dupe(u8, "read"),
         .text = try testing.allocator.dupe(u8, "job 2 (read) completed after 0.0s\n\nfirst line\nsecond line"),
+        .origin = .jig,
+        .time = 0,
     } });
     var memo: Memo = .init(testing.allocator);
     defer memo.deinit();
@@ -3149,43 +3125,6 @@ test "an item taller than the row limit is cut at the limit" {
     prompt.* = .{ .transcript = &owned, .index = 1, .separator = true };
     const surface = try prompt.widget().draw(context(arena, 4));
     try testing.expectEqual(@as(u16, std.math.maxInt(u16) - 2), surface.size.height);
-}
-
-test "open event with a markdown body renders formatted inside a rounded box" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    vxfw.DrawContext.init(.wcwidth);
-
-    var owned: transcripts.Transcript = .init(testing.allocator);
-    defer owned.deinit();
-    const parts = try ui_content.markdownBody(arena, "**bold** answer");
-    owned.apply(.{ .event = .{
-        .source = try testing.allocator.dupe(u8, "agent"),
-        .text = try testing.allocator.dupe(u8, "agent 6 finished\n\n**bold** answer"),
-        .body = try ui_content.dupeBody(testing.allocator, parts),
-    } });
-    try testing.expect(owned.items.items[0].event.expandable());
-    owned.toggleItem(0);
-
-    const item_widget = try arena.create(Item);
-    item_widget.* = .{ .transcript = &owned, .index = 0, .separator = false };
-    const surface = try item_widget.widget().draw(context(arena, 50));
-
-    var saw_top_border = false;
-    var saw_bold_b = false;
-    var saw_asterisk = false;
-    for (0..surface.size.height) |row| {
-        for (0..surface.size.width) |col| {
-            const cell = cellAt(surface, @intCast(col), @intCast(row)) orelse continue;
-            if (std.mem.eql(u8, cell.char.grapheme, "\u{256d}")) saw_top_border = true;
-            if (std.mem.eql(u8, cell.char.grapheme, "b") and cell.style.bold) saw_bold_b = true;
-            if (std.mem.eql(u8, cell.char.grapheme, "*")) saw_asterisk = true;
-        }
-    }
-    try testing.expect(saw_top_border);
-    try testing.expect(saw_bold_b);
-    try testing.expect(!saw_asterisk);
 }
 
 test "a call highlights its body the first time it shows open" {

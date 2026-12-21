@@ -10,7 +10,7 @@
 
 {#if feed.queued.length > 0}
   {#each feed.queued as prompt (prompt.id)}
-    <UserPrompt text={prompt.text} images={prompt.images ?? []} from={prompt.from} queued />
+    <UserPrompt text={prompt.text} images={prompt.images ?? []} queued />
   {/each}
   {#if recall || sendNow}
     <div class="actions">

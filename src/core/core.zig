@@ -7923,7 +7923,8 @@ test "clients that subscribe to different agents each get their own transcript" 
         });
         try sub.waitFor(.replay_ended, 1);
         try testing.expect(countRunning(&sub) > 0);
-        try testing.expectEqual(1, sub.count(.user_message));
+        try testing.expectEqual(1, sub.count(.post));
+        try testing.expectEqual(0, sub.count(.user_message));
 
         harness.script.release();
         try harness.log.waitForRunEnds(2);
@@ -7942,7 +7943,7 @@ test "clients that subscribe to different agents each get their own transcript" 
             .replay = .{ .agent = try testing.allocator.dupe(u8, session_id ++ "/1") },
         });
         try late.waitFor(.replay_ended, 1);
-        try testing.expectEqual(1, late.count(.user_message));
+        try testing.expectEqual(1, late.count(.post));
         try testing.expectEqual(1, late.count(.text_delta));
 
         try harness.sendFrom(late.deliveries(), .{
@@ -8024,11 +8025,12 @@ test "a child agent's messages sent on the loop task reach its subscriber" {
         harness.script.release();
         try harness.log.waitForRunEnds(2);
         try sub.waitFor(.tool_result, 1);
-        try sub.waitFor(.user_message, 2);
+        try sub.waitFor(.user_message, 1);
 
         try testing.expectEqual(1, sub.count(.tool_started));
         try testing.expectEqual(1, sub.count(.tool_result));
-        try testing.expectEqual(2, sub.count(.user_message));
+        try testing.expectEqual(1, sub.count(.post));
+        try testing.expectEqual(1, sub.count(.user_message));
         try testing.expectEqual(0, harness.log.count(.user_message));
     }
 }
@@ -8308,9 +8310,9 @@ test "a background lua job posts to its own agent, which runs on a queued post a
         try testing.expectEqualStrings("watcher.alert", last2.post.name);
         try testing.expectEqualStrings("alert two", last2.post.text);
 
-        const shown = harness.log.count(.user_message);
+        const shown = harness.log.count(.post);
         gate.third.set(io);
-        try harness.log.waitFor(.user_message, shown + 1);
+        try harness.log.waitFor(.post, shown + 1);
         var probe: EventLog = .{ .io = io };
         defer probe.deinit();
         try harness.sendFrom(probe.deliveries(), .{ .status = .{} });
@@ -8758,7 +8760,7 @@ test "an attach while a waking post waits in held replays the post" {
             true,
         );
         try testing.expect(!sent.is_error);
-        try harness.log.waitFor(.event, 1);
+        try harness.log.waitFor(.post, 1);
         try harness.send(.detach);
         try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version } });
         try harness.subscribeFrom(second.deliveries());
@@ -8769,7 +8771,7 @@ test "an attach while a waking post waits in held replays the post" {
         var replayed_events: usize = 0;
         for (second.events.items) |event| {
             if (event == .replay_ended) break;
-            if (event == .event and std.mem.eql(u8, event.event.text, "job 1 ended")) replayed_events += 1;
+            if (event == .post and std.mem.eql(u8, event.post.text, "job 1 ended")) replayed_events += 1;
         }
         try testing.expectEqual(@as(usize, 1), replayed_events);
     }
@@ -12100,9 +12102,8 @@ test "a namespaced tool reaches UIs with a dot and the model with its own name" 
 
         var shown_calls: usize = 0;
         var shown_jobs: usize = 0;
-        var shown_events: usize = 0;
         for (harness.log.events.items) |message| {
-            if (message != .tool_result and message != .event) {
+            if (message != .tool_result) {
                 var out: std.Io.Writer.Allocating = .init(arena);
                 try wire.writeMessage(&out.writer, message);
                 try testing.expect(std.mem.find(u8, out.written(), "ns__") == null);
@@ -12121,16 +12122,11 @@ test "a namespaced tool reaches UIs with a dot and the model with its own name" 
                     try testing.expectEqualStrings("ns.echo", job.tool);
                     shown_jobs += 1;
                 },
-                .event => |event| {
-                    try testing.expectEqualStrings("ns.echo", event.source);
-                    shown_events += 1;
-                },
                 else => {},
             }
         }
         try testing.expectEqual(2, shown_calls);
         try testing.expectEqual(1, shown_jobs);
-        try testing.expectEqual(0, shown_events);
 
         try testing.expectEqualStrings("ns__echo", harness.request(0).tools[tools.builtin.len]);
         try expectMessages(&.{
@@ -19663,7 +19659,7 @@ test "background jobs use the tool call summary for generic tools and bash, and 
         }
     }
     try testing.expect(saw_build_diff and saw_agent_md);
-    try testing.expectEqual(@as(usize, 0), second.count(.event));
+    try testing.expectEqual(@as(usize, 0), second.count(.post));
 }
 
 test "waitAgent returns a markdown body even when the agent is already quiescent" {
@@ -20142,16 +20138,18 @@ fn messageFromSender(io: std.Io, unload: Core.Unload) !void {
     try expectPrompts(&restored, sid);
 }
 
-/// Expects the user messages that replayed into `log` to be a prompt from
-/// the user, then "again" from the session's root agent.
+/// Expects the posts that replayed into `log` to be the task, then "again",
+/// both from the session's root agent.
 fn expectPrompts(log: *const EventLog, root_id: []const u8) !void {
-    var found: std.ArrayList(protocol.Prompt) = .empty;
+    var found: std.ArrayList(@FieldType(protocol.Message, "post")) = .empty;
     defer found.deinit(testing.allocator);
-    for (log.events.items) |event| if (event == .user_message) try found.append(testing.allocator, event.user_message);
+    for (log.events.items) |event| if (event == .post) try found.append(testing.allocator, event.post);
     try testing.expectEqual(2, found.items.len);
-    try testing.expectEqualStrings(root_id, found.items[0].from);
+    for (found.items) |post| {
+        try testing.expectEqual(protocol.PostOrigin.agent, post.origin);
+        try testing.expectEqualStrings(root_id, post.from_agent);
+    }
     try testing.expectEqualStrings("again", found.items[1].text);
-    try testing.expectEqualStrings(root_id, found.items[1].from);
 }
 
 test "UIs learn when an agent joins the tree, and it stays after its work ends" {
@@ -21635,7 +21633,7 @@ test "stop cancels open dialogs and waits for the functions of actions" {
         stopping.await(io);
         stopped = true;
 
-        try testing.expectEqual(0, harness.log.count(.event));
+        try testing.expectEqual(0, harness.log.count(.post));
         try testing.expectEqual(1, received.replies.items.len);
         try testing.expectEqual(open, received.replies.items[0].id);
         try testing.expectEqual(dialogs.Answer.cancel, received.replies.items[0].answer);
@@ -23210,7 +23208,7 @@ test "post_send shows a post in live UI and replay unless only the agent receive
         try testing.expectEqual(.ok, try harness.roundTrip(hidden_req));
         try harness.log.waitForRunEnds(1);
 
-        try testing.expectEqual(0, harness.log.count(.event));
+        try testing.expectEqual(0, harness.log.count(.post));
         try expectMessages(
             &.{.{ .post = .{ .name = "watcher.silent", .text = "silent signal" } }},
             harness.request(0).messages,
@@ -23224,7 +23222,7 @@ test "post_send shows a post in live UI and replay unless only the agent receive
         try testing.expectEqual(.ok, try harness.roundTrip(shown_req));
         try harness.log.waitForRunEnds(2);
 
-        try testing.expectEqual(1, harness.log.count(.event));
+        try testing.expectEqual(1, harness.log.count(.post));
 
         var replay_log: EventLog = .{ .io = io };
         defer replay_log.deinit();
@@ -23240,7 +23238,7 @@ test "post_send shows a post in live UI and replay unless only the agent receive
             .method = .{ .replay = .{ .agent = try testing.allocator.dupe(u8, harness.core.id) } },
         }));
         try replay_log.waitFor(.replay_ended, 1);
-        try testing.expectEqual(1, replay_log.count(.event));
+        try testing.expectEqual(1, replay_log.count(.post));
     }
 }
 
@@ -23271,7 +23269,7 @@ test "post_send with defer delivery waits for the next run" {
         defer harness.deinit();
 
         try testing.expectEqual(.ok, try harness.roundTrip(try sendPost(&.{harness.core.id}, .@"defer")));
-        try testing.expectEqual(1, harness.log.count(.event));
+        try testing.expectEqual(1, harness.log.count(.post));
         try testing.expectEqual(0, harness.script.requests.items.len);
         try harness.run("go");
         try expectMessages(&.{
@@ -23305,7 +23303,7 @@ test "post_send with an unknown agent or invalid options delivers to no agent" {
         }) |method| {
             try testing.expectEqual(.invalid, try harness.roundTrip(try owned_mem.dupe(testing.allocator, method)));
         }
-        try testing.expectEqual(0, harness.log.count(.event));
+        try testing.expectEqual(0, harness.log.count(.post));
         try testing.expectEqual(0, harness.script.requests.items.len);
     }
 }
@@ -23355,7 +23353,7 @@ test "a post that runs out of memory for one recipient reaches no agent" {
             try harness.roundTrip(try sendPost(&.{ harness.core.id, child }, .@"defer")),
         );
         try Loop.deliver_tw.end(.reset);
-        try testing.expectEqual(0, harness.log.count(.event));
+        try testing.expectEqual(0, harness.log.count(.post));
     }
 }
 
@@ -23383,7 +23381,7 @@ test "post_send to an agent whose event list is full is refused with busy" {
         try testing.expectEqual(.busy, try harness.roundTrip(try sendPost(&.{harness.core.id}, null)));
         harness.script.release();
         try harness.log.waitForRunEnds(1);
-        try testing.expectEqual(Core.max_events, harness.log.count(.event));
+        try testing.expectEqual(Core.max_events, harness.log.count(.post));
     }
 }
 
@@ -23623,7 +23621,7 @@ test "a post to an agent whose event list is full is refused" {
 
         harness.script.release();
         try harness.log.waitForRunEnds(1);
-        try testing.expectEqual(Core.max_events, harness.log.count(.event));
+        try testing.expectEqual(Core.max_events, harness.log.count(.post));
     }
 }
 
@@ -23829,7 +23827,7 @@ test "an event with bytes that are not UTF-8 reaches the user, the provider and 
         try harness.log.waitForRunEnds(1);
         harness.core.stop();
 
-        try testing.expectEqual(0, harness.log.count(.event));
+        try testing.expectEqual(0, harness.log.count(.post));
         const body = try http.bodyOf(chat_completions, arena, .{
             .system = "system",
             .messages = harness.request(0).messages,
@@ -24327,7 +24325,7 @@ test "after an interrupt, an event waits for the next prompt and comes before it
         // ziglint-ignore: Z026
         _ = try harness.roundTrip(.{ .status = .{} });
         harness.log.collect();
-        try testing.expectEqual(0, harness.log.count(.event));
+        try testing.expectEqual(0, harness.log.count(.post));
         try testing.expectEqual(1, countRunning(&harness.log));
 
         try harness.run("next");
@@ -27804,11 +27802,11 @@ fn testIdleCompressRootAndChild(io: std.Io, unload: Core.Unload) !void {
         .replay = .{ .agent = try testing.allocator.dupe(u8, child_id) },
     });
     try child_replay.waitFor(.replay_ended, 1);
-    var child_users: usize = 0;
-    for (child_replay.events.items) |ev| if (ev == .user_message) {
-        child_users += 1;
+    var child_posts: usize = 0;
+    for (child_replay.events.items) |ev| if (ev == .post) {
+        child_posts += 1;
     };
-    try testing.expectEqual(@as(usize, 1), child_users);
+    try testing.expectEqual(@as(usize, 1), child_posts);
 
     try testing.expectError(error.FileNotFound, sessions_dir.statFile(io, sid ++ ".jsonl", .{}));
     try testing.expectError(error.FileNotFound, sessions_dir.statFile(io, sid ++ "/agents/1.jsonl", .{}));
@@ -27939,8 +27937,7 @@ test "posts respect visibility and wake on an idle agent, and replay shows only 
         try harness.run("start");
         const requests_before = harness.script.count();
         const history_before = harness.core.root.history.len;
-        const events_before = harness.log.count(.event);
-        const prompts_before = harness.log.count(.user_message);
+        const posts_before = harness.log.count(.post);
 
         const user_only: Core.Sending.Payload = .{
             .text = "for user",
@@ -27949,7 +27946,7 @@ test "posts respect visibility and wake on an idle agent, and replay shows only 
             .origin = .extension,
         };
         try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, user_only, false, true).is_error);
-        try harness.log.waitFor(.user_message, prompts_before + 1);
+        try harness.log.waitFor(.post, posts_before + 1);
         try testing.expectEqual(requests_before, harness.script.count());
         try testing.expectEqual(history_before, harness.core.root.history.len);
 
@@ -27980,11 +27977,9 @@ test "posts respect visibility and wake on an idle agent, and replay shows only 
             .origin = .extension,
         };
         try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, named_both, false, true).is_error);
-        try harness.log.waitFor(.event, events_before + 1);
+        try harness.log.waitFor(.post, posts_before + 2);
         try testing.expectEqual(requests_before, harness.script.count());
         try testing.expectEqual(history_before + 2, harness.core.root.history.len);
-        harness.log.collect();
-        try testing.expectEqual(prompts_before + 1, harness.log.count(.user_message));
 
         const prompt_both: Core.Sending.Payload = .{
             .text = "prompt",
@@ -27992,7 +27987,7 @@ test "posts respect visibility and wake on an idle agent, and replay shows only 
             .origin = .extension,
         };
         try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, prompt_both, false, true).is_error);
-        try harness.log.waitFor(.user_message, prompts_before + 2);
+        try harness.log.waitFor(.post, posts_before + 3);
         try testing.expectEqual(requests_before, harness.script.count());
         try testing.expectEqual(history_before + 3, harness.core.root.history.len);
 
@@ -28027,18 +28022,13 @@ test "posts respect visibility and wake on an idle agent, and replay shows only 
         var saw_model_only = false;
         var saw_named = false;
         var saw_prompt = false;
-        for (replay_log.events.items) |ev| switch (ev) {
-            .user_message => |prompt| {
-                if (std.mem.eql(u8, prompt.text, "for user")) saw_user_only = true;
-                if (std.mem.eql(u8, prompt.text, "for model")) saw_model_only = true;
-                if (std.mem.eql(u8, prompt.text, "prompt")) saw_prompt = true;
-            },
-            .event => |shown| {
-                if (std.mem.eql(u8, shown.source, "watch.changed") and std.mem.eql(u8, shown.text, "shown")) {
-                    saw_named = true;
-                }
-            },
-            else => {},
+        for (replay_log.events.items) |ev| if (ev == .post) {
+            const shown = ev.post;
+            try testing.expectEqual(protocol.PostOrigin.extension, shown.origin);
+            if (std.mem.eql(u8, shown.text, "for user")) saw_user_only = true;
+            if (std.mem.eql(u8, shown.text, "for model")) saw_model_only = true;
+            if (std.mem.eql(u8, shown.text, "prompt")) saw_prompt = true;
+            if (std.mem.eql(u8, shown.name, "watch.changed") and std.mem.eql(u8, shown.text, "shown")) saw_named = true;
         };
         try testing.expect(saw_user_only);
         try testing.expect(!saw_model_only);

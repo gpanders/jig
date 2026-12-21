@@ -193,6 +193,18 @@ pub const Level = enum { off, low, medium, high, max };
 /// only the model.
 pub const PostVisibility = enum { both, user, agent };
 
+/// The kind of sender that posted an entry.
+pub const PostOrigin = enum {
+    /// An agent, directly or through a script that it runs.
+    agent,
+    /// A Lua extension.
+    extension,
+    /// A program connected over the protocol.
+    client,
+    /// Jig itself.
+    jig,
+};
+
 /// How a post reaches its agent.
 pub const PostDelivery = enum {
     /// Ends the agent's current turn so that it reads the post at once.
@@ -824,8 +836,6 @@ pub const AgentDetails = struct {
 pub const Prompt = struct {
     /// Prompt text.
     text: []const u8,
-    /// The id of the agent that sent the prompt, or empty for the user.
-    from: []const u8 = "",
     /// Attached images.
     images: []const ui_content.Image = &.{},
     /// Unix milliseconds.
@@ -846,8 +856,6 @@ pub const QueuedPrompt = struct {
     id: u32,
     /// Prompt text.
     text: []const u8,
-    /// The id of the agent that sent the prompt, or empty for the user.
-    from: []const u8 = "",
     /// Attached images.
     images: []const ui_content.Image = &.{},
 };
@@ -1000,15 +1008,21 @@ pub const Message = union(enum) {
     notice: Notice,
     /// Conversation history was compacted.
     compaction: Compaction,
-    /// Something happened outside the conversation. The model gets it as an event, not as a prompt.
-    /// `body` holds optional MIME-bundled parts for rich rendering in UIs.
-    event: struct {
-        /// Event source label.
-        source: []const u8,
-        /// Event text.
+    /// A post that UIs display reached the subscribed agent, live or in a
+    /// replay.
+    post: struct {
+        /// `namespace.name` from an extension or client, a name without a
+        /// namespace from jig, or empty.
+        name: []const u8 = "",
+        /// Post text.
         text: []const u8,
-        /// Additional display parts.
-        body: Body = &.{},
+        /// The kind of sender.
+        origin: PostOrigin,
+        /// The id of the agent that posted it when `origin` is `agent`, or
+        /// empty.
+        from_agent: []const u8 = "",
+        /// When the session recorded the post, in Unix milliseconds.
+        time: i64,
     },
     /// User-facing visual or rich content displayed inline in the transcript.
     /// Never enters model history.
@@ -1352,7 +1366,6 @@ pub fn showToolNames(gpa: std.mem.Allocator, message: *Message) void {
     switch (message.*) {
         .tool_call => |*call| showToolName(gpa, &call.name),
         .job_started => |*job| showToolName(gpa, &job.tool),
-        .event => |*event| showToolName(gpa, &event.source),
         .response => |*response| switch (response.outcome) {
             .result => |*result| switch (result.*) {
                 .attach => |attached| for (attached.snapshot.jobs) |*job| showToolName(gpa, @constCast(&job.tool)),

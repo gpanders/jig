@@ -174,13 +174,13 @@ test("Transcript handles live and replayed display items and breaks coalesced to
   transcript.dispose();
 });
 
-test("Transcript shows a whole reply's thinking and text, and an event after it at once", () => {
+test("Transcript shows a whole reply's thinking and text, and a post after it at once", () => {
   const transcript = new Transcript({ running: () => true, fetch: () => {} });
   transcript.handle({ method: "reply", params: { time: 20, thinking: "hm", text: "ok" } });
-  transcript.handle({ method: "event", params: { source: "bash", text: "job 1 ended", body: [] } });
+  transcript.handle({ method: "post", params: { name: "job_end", text: "job 1 ended", origin: "jig", from_agent: "", time: 21 } });
   assert.deepEqual(
     transcript.items.map((item) => item.kind),
-    ["thinking", "assistant", "event"],
+    ["thinking", "assistant", "post"],
   );
   transcript.dispose();
 });

@@ -1107,22 +1107,12 @@ pub const View = struct {
             .icons = self.builder.icons,
             .palette = self.builder.palette,
         });
-        const body = if (prompt.from.len == 0) md else blk: {
-            const label = try arena.print("From agent {s}", .{protocol.agentNumber(prompt.from)});
-            const header_style = themes.merge(self.theme.link, self.theme.queued);
-            const segs = try arena.dupe(vaxis.Segment, &.{.{ .text = label, .style = header_style }});
-            const header = try arena.create(vxfw.RichText);
-            header.* = .{ .text = segs, .softwrap = false, .overflow = .clip, .width_basis = .parent };
-            const col = try arena.create(view_text.Column);
-            col.* = .{ .children = try arena.dupe(vxfw.Widget, &.{ header.widget(), md }) };
-            break :blk col.widget();
-        };
         var mark = self.builder.look.user;
         mark.style = self.theme.queued;
         return if (gutters.isBar(mark.glyph) and mark.icon == null)
-            try gutters.gutterBar(arena, mark, body)
+            try gutters.gutterBar(arena, mark, md)
         else
-            try gutters.gutterStyled(arena, mark, body, self.builder.icons, self.builder.palette);
+            try gutters.gutterStyled(arena, mark, md, self.builder.icons, self.builder.palette);
     }
 
     fn drawFollowPill(
@@ -2198,7 +2188,7 @@ test "queued prompts render in full with queued gutter bars, dim italic text, an
     draw_state.view.queued = &.{
         .{ .prompt = .{ .id = 1, .text = "first\nmore" } },
         .{
-            .prompt = .{ .id = 2, .text = "[image #1 png 1 KB]\nsecond", .from = "s/2" },
+            .prompt = .{ .id = 2, .text = "[image #1 png 1 KB]\nsecond" },
             .pictures = &.{.{ .id = 7, .width = 10, .height = 20 }},
         },
     };
@@ -2210,13 +2200,12 @@ test "queued prompts render in full with queued gutter bars, dim italic text, an
     while (line < 16 and !std.mem.startsWith(u8, try draw_state.fixture.row(line, arena), "\u{2503} first ")) {
         line += 1;
     }
-    try testing.expect(line + 7 < 16);
+    try testing.expect(line + 6 < 16);
     try testing.expectStringStartsWith(try draw_state.fixture.row(line + 1, arena), "\u{2503} more ");
-    try testing.expectStringStartsWith(try draw_state.fixture.row(line + 3, arena), "\u{2503} From agent 2 ");
-    try testing.expect(draw_state.fixture.win.readCell(2, line + 4).?.image != null);
-    try testing.expectStringStartsWith(try draw_state.fixture.row(line + 5, arena), "\u{2503} second ");
-    try testing.expectEqualStrings("", std.mem.trim(u8, try draw_state.fixture.row(line + 6, arena), " "));
-    try testing.expect(std.mem.find(u8, try draw_state.fixture.row(line + 7, arena), "alt+up edit") != null);
+    try testing.expect(draw_state.fixture.win.readCell(2, line + 3).?.image != null);
+    try testing.expectStringStartsWith(try draw_state.fixture.row(line + 4, arena), "\u{2503} second ");
+    try testing.expectEqualStrings("", std.mem.trim(u8, try draw_state.fixture.row(line + 5, arena), " "));
+    try testing.expect(std.mem.find(u8, try draw_state.fixture.row(line + 6, arena), "alt+up edit") != null);
 
     try testing.expectEqual(themes.default.queued.fg, draw_state.fixture.style(0, line).fg);
     try testing.expectEqual(themes.default.queued.fg, draw_state.fixture.style(0, line + 1).fg);
@@ -2225,9 +2214,9 @@ test "queued prompts render in full with queued gutter bars, dim italic text, an
     try testing.expect(draw_state.fixture.style(2, line + 1).dim);
     try testing.expect(draw_state.fixture.style(2, line + 1).italic);
     try testing.expectEqual(themes.default.queued.fg, draw_state.fixture.style(0, line + 3).fg);
-    try testing.expectEqual(themes.default.queued.fg, draw_state.fixture.style(0, line + 5).fg);
-    try testing.expect(draw_state.fixture.style(2, line + 5).dim);
-    try testing.expect(draw_state.fixture.style(2, line + 5).italic);
+    try testing.expectEqual(themes.default.queued.fg, draw_state.fixture.style(0, line + 4).fg);
+    try testing.expect(draw_state.fixture.style(2, line + 4).dim);
+    try testing.expect(draw_state.fixture.style(2, line + 4).italic);
 }
 
 test "the status rows show borders, the spinner and the footer" {
@@ -3371,13 +3360,17 @@ test "toggleFocused toggles a multi-line event and ignores a single-line event" 
     try draw_state.init(testing.io, 10, 40);
     defer draw_state.deinit();
 
-    draw_state.transcript.apply(.{ .event = .{
-        .source = try testing.allocator.dupe(u8, "bash"),
+    draw_state.transcript.apply(.{ .post = .{
+        .name = try testing.allocator.dupe(u8, "bash"),
         .text = try testing.allocator.dupe(u8, "job 1 ended"),
+        .origin = .jig,
+        .time = 0,
     } });
-    draw_state.transcript.apply(.{ .event = .{
-        .source = try testing.allocator.dupe(u8, "read"),
+    draw_state.transcript.apply(.{ .post = .{
+        .name = try testing.allocator.dupe(u8, "read"),
         .text = try testing.allocator.dupe(u8, "job 2 completed\n\nbody line"),
+        .origin = .jig,
+        .time = 0,
     } });
     try draw_state.redraw();
 

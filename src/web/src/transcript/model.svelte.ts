@@ -8,7 +8,7 @@ type Call = Notifications["tool_call"];
 
 export class User {
   readonly kind = "user";
-  /** `from` is the id of the agent that sent the prompt, or empty for the user. */
+  /** `from` is the id of the agent that sent the text, or empty for the user. */
   constructor(readonly text: string, readonly time: number, readonly from = "", readonly images: Image[] = []) {}
 }
 
@@ -37,9 +37,9 @@ export class Notice {
   }
 }
 
-export class Event {
-  readonly kind = "event";
-  constructor(readonly source: string, readonly text: string, readonly body: Part[]) {}
+export class Post {
+  readonly kind = "post";
+  constructor(readonly label: string, readonly text: string) {}
 }
 
 export class Display {
@@ -145,19 +145,19 @@ export class Group {
   current = $state(true);
 }
 
-export type Item = User | Divider | Notice | Event | Display | Text | Tool | Group;
+export type Item = User | Divider | Notice | Post | Display | Text | Tool | Group;
 
 // The messages that build the transcript. A replay keeps them and builds the
 // newest first, so a long session shows without building all of it.
 const METHODS = new Set<string>([
   "user_message", "reply_started", "reply", "thinking_delta", "text_delta", "stream_discarded",
-  "tool_call", "tool_started", "tool_output", "tool_progress", "tool_result", "notice", "event", "display", "compaction",
+  "tool_call", "tool_started", "tool_output", "tool_progress", "tool_result", "notice", "post", "display", "compaction",
 ]);
 
 type Built = Extract<Notification, {
   method:
     | "user_message" | "reply_started" | "reply" | "thinking_delta" | "text_delta" | "stream_discarded"
-    | "tool_call" | "tool_started" | "tool_output" | "tool_progress" | "tool_result" | "notice" | "event" | "display" | "compaction";
+    | "tool_call" | "tool_started" | "tool_output" | "tool_progress" | "tool_result" | "notice" | "post" | "display" | "compaction";
 }>;
 
 export type TranscriptMessage = Built | Extract<Notification, { method: "replay_started" | "replay_ended" }>;
@@ -223,8 +223,8 @@ class Builder {
         this.open = null;
         break;
       case "user_message": {
-        const { text, time, from, images } = message.params;
-        this.user(text, time, from, images);
+        const { text, time, images } = message.params;
+        this.user(text, time, "", images);
         break;
       }
       case "text_delta": this.delta("assistant", message.params); break;
@@ -246,7 +246,7 @@ class Builder {
           this.aside(new Notice(message.params.kind, message.params.content));
         }
         break;
-      case "event": this.aside(new Event(message.params.source, message.params.text, message.params.body)); break;
+      case "post": this.post(message.params); break;
       case "display":
         this.seen(message.params.time);
         this.aside(new Display(message.params.parts, message.params.time));
@@ -281,6 +281,13 @@ class Builder {
     }
     this.open = null;
     this.items.push(item);
+  }
+
+  post(post: Notifications["post"]) {
+    const { name, text, origin, from_agent: from, time } = post;
+    if (origin === "agent" && !name && from) return this.user(text, time, from);
+    this.seen(time);
+    this.aside(new Post(name || origin, text));
   }
 
   user(text: string, time: number, from = "", images: Image[] = []) {
@@ -574,8 +581,8 @@ export class Transcript {
     this.#main.release();
   }
 
-  prompt(text: string, time: number, from = "", images: Image[] = []) {
-    this.#main.user(text, time, from, images);
+  prompt(text: string, time: number, images: Image[] = []) {
+    this.#main.user(text, time, "", images);
   }
 
   /** Opens the call `id` and scrolls it into view within `root`. */

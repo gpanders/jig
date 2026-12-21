@@ -1587,7 +1587,6 @@ pub const Tui = struct {
                         feed.transcript.release();
                         try feed.transcript.addUserPictures(.{
                             .text = entry.prompt.text,
-                            .from = entry.prompt.from,
                             .images = entry.prompt.images,
                             .time = started.time,
                         }, entry.pictures);
@@ -1791,7 +1790,7 @@ pub const Tui = struct {
                     .tool_started,
                     .tool_output,
                     .tool_result,
-                    .event,
+                    .post,
                     .display,
                     .compaction,
                     => {
@@ -2279,7 +2278,6 @@ pub const Tui = struct {
         if (feed) |shown| {
             for (shown.queued.items) |entry| {
                 const prompt = entry.prompt;
-                if (prompt.from.len > 0) continue;
                 if (std.mem.trim(u8, prompt.text, &std.ascii.whitespace).len > 0) {
                     try waiting.print(self.gpa, "{s}{s}", .{ if (waiting.items.len == 0) "" else "\n\n", prompt.text });
                 }
@@ -2380,7 +2378,7 @@ pub const Tui = struct {
         const index = transcript.opened orelse return;
         transcript.opened = null;
         if (index >= transcript.items.items.len or transcript.items.items[index] != .user) return;
-        const from = try self.gpa.dupe(u8, transcript.items.items[index].user.prompt.from);
+        const from = try self.gpa.dupe(u8, transcript.items.items[index].user.from);
         defer self.gpa.free(from);
         try self.showAgent(self.pane, from);
     }
@@ -5603,7 +5601,7 @@ pub const Tui = struct {
         const parent = self.agentOf(self.pane.feed);
         if (focused.group) return self.groupAgentId(transcript, focused.index, parent);
         return switch (items[focused.index]) {
-            .user => |user| if (user.prompt.from.len > 0) user.prompt.from else null,
+            .user => |user| if (user.from.len > 0) user.from else null,
             .tool => |tool| self.callAgentId(tool, parent),
             else => null,
         };
@@ -8115,7 +8113,12 @@ test "a prompt from another agent names its sender, and a click on the name show
     const tui = harness.tui;
     try harness.setSession("s", "/tmp");
     try tui.showAgent(tui.pane, "s/1");
-    try harness.applyFor("s/1", .{ .user_message = .{ .text = try dupe("again"), .from = try dupe("s"), .time = 0 } });
+    try harness.applyFor("s/1", .{ .post = .{
+        .text = try dupe("again"),
+        .origin = .agent,
+        .from_agent = try dupe("s"),
+        .time = 0,
+    } });
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -12645,9 +12648,11 @@ test "clickable transcript items only show pointer and toggle over text or expan
     {
         const tui = try Tui.init(gpa, testing.io);
         defer tui.deinit();
-        tui.pane.feed.transcript.apply(.{ .event = .{
-            .source = try gpa.dupe(u8, "read"),
+        tui.pane.feed.transcript.apply(.{ .post = .{
+            .name = try gpa.dupe(u8, "read"),
             .text = try gpa.dupe(u8, "done\n\ndetails"),
+            .origin = .jig,
+            .time = 0,
         } });
         var screen: Fixture = undefined;
         try screen.init(12, 40);
@@ -15090,9 +15095,10 @@ test "transcript mode o opens an agent pane and exits transcript mode across age
         .summary = try .init(gpa, &.{}),
         .time = 3,
     } });
-    try harness.apply(.{ .user_message = .{
+    try harness.apply(.{ .post = .{
         .text = try dupe("reply"),
-        .from = try dupe("s/2"),
+        .origin = .agent,
+        .from_agent = try dupe("s/2"),
         .time = 4,
     } });
 

@@ -1003,15 +1003,17 @@ fn cmdTail(ctx: *Context, args: []const []const u8) !u8 {
     for (shown, 0..) |turn, i| {
         if (i > 0) try ctx.stdout.writeByte('\n');
         switch (turn.role) {
-            .user => {
-                if (turn.from.len > 0) {
-                    try ctx.stdout.print("[from {s}]\n", .{turn.from});
-                } else {
-                    try ctx.stdout.writeAll("[user]\n");
-                }
-            },
+            .user => try ctx.stdout.writeAll("[user]\n"),
             .assistant => try ctx.stdout.writeAll("[assistant]\n"),
-            .event => try ctx.stdout.print("[event:{s}]\n", .{turn.source}),
+            .post => if (turn.from.len > 0) {
+                try ctx.stdout.print("[from {s}]\n", .{turn.from});
+            } else if (turn.name.len > 0) {
+                try ctx.stdout.print("[post:{s}]\n", .{turn.name});
+            } else if (turn.origin) |origin| {
+                try ctx.stdout.print("[post:{t}]\n", .{origin});
+            } else {
+                try ctx.stdout.writeAll("[post]\n");
+            },
         }
         if (turn.text.len > 0) {
             try ctx.stdout.writeAll(turn.text);

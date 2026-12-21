@@ -72,26 +72,33 @@ test("two panes on two agents get their own transcripts", () => {
   const main = open("s");
   const child = open("s/1");
   attach();
-  connection.handle({ method: "user_message", params: { text: "to main", from: "", time: 1 }, agent: "s" });
-  connection.handle({ method: "user_message", params: { text: "to child", from: "", time: 2 }, agent: "s/1" });
-  connection.handle({ method: "queued_prompt", params: { id: 1, text: "queued", from: "" }, agent: "s/1" });
+  connection.handle({ method: "user_message", params: { text: "to main", time: 1 }, agent: "s" });
+  connection.handle({ method: "user_message", params: { text: "to child", time: 2 }, agent: "s/1" });
+  connection.handle({ method: "queued_prompt", params: { id: 1, text: "queued" }, agent: "s/1" });
   assert.deepEqual(texts(main), ["to main"]);
   assert.deepEqual(texts(child), ["to child"]);
   assert.deepEqual(main.feed.queued, []);
-  assert.deepEqual(child.feed.queued, [{ id: 1, text: "queued", from: "" }]);
+  assert.deepEqual(child.feed.queued, [{ id: 1, text: "queued" }]);
 });
 
-test("a prompt from another agent keeps its sender in the queue and the transcript", () => {
+test("a post from another agent shows as a prompt from that agent, and a named post as an aside", () => {
   const { connection, open, attach } = setup();
   const child = open("s/1");
   attach();
-  connection.handle({ method: "user_message", params: { text: "earlier", from: "s", time: 1 }, agent: "s/1" });
-  connection.handle({ method: "queued_prompt", params: { id: 1, text: "again", from: "s" }, agent: "s/1" });
-  assert.deepEqual(child.feed.queued, [{ id: 1, text: "again", from: "s" }]);
-  connection.handle({ method: "prompt_started", params: { id: 1, time: 2 }, agent: "s/1" });
-  const senders = child.feed.transcript.items.map((item) => (item.kind === "user" ? item.from : item.kind));
-  assert.deepEqual(senders, ["s", "s"]);
-  assert.deepEqual(child.feed.queued, []);
+  connection.handle({
+    method: "post",
+    params: { name: "", text: "again", origin: "agent", from_agent: "s", time: 1 },
+    agent: "s/1",
+  });
+  connection.handle({
+    method: "post",
+    params: { name: "watch.changed", text: "file changed", origin: "extension", from_agent: "", time: 2 },
+    agent: "s/1",
+  });
+  const shown = child.feed.transcript.items.map((item) =>
+    item.kind === "user" ? `user ${item.from} ${item.text}` : item.kind === "post" ? `post ${item.label}` : item.kind
+  );
+  assert.deepEqual(shown, ["user s again", "post watch.changed"]);
 });
 
 test("a notice shows in the panes of the agents it lists, or in every pane", () => {
@@ -161,7 +168,7 @@ test("the root's messages reach a pane on it under either of its ids", () => {
   const { connection, open, attach } = setup();
   const main = open("s");
   attach();
-  connection.handle({ method: "user_message", params: { text: "hi", from: "", time: 1 }, agent: "s/0" });
+  connection.handle({ method: "user_message", params: { text: "hi", time: 1 }, agent: "s/0" });
   assert.deepEqual(texts(main), ["hi"]);
 });
 
@@ -187,7 +194,7 @@ test("a prompt sends its images and shows them in the transcript", async () => {
   assert.deepEqual(sent.at(-1), { method: "prompt_send", params: { agent: "s", text: "see", images: [image] } });
   assert.deepEqual(pane.attachments, []);
 
-  connection.handle({ method: "queued_prompt", params: { id: 4, text: "see", from: "", images: [image] }, agent: "s" });
+  connection.handle({ method: "queued_prompt", params: { id: 4, text: "see", images: [image] }, agent: "s" });
   connection.handle({ method: "prompt_started", params: { id: 4, time: 1 }, agent: "s" });
   const shown = pane.feed.transcript.items.at(-1);
   assert.equal(shown?.kind, "user");

@@ -687,11 +687,6 @@ const Clients = struct {
                 tools.content.deinitBody(gpa, ended.result);
                 ended.result = filtered;
             },
-            .event => |*event| {
-                const filtered = tools.content.negotiateBody(gpa, event.body, accept) catch return out;
-                tools.content.deinitBody(gpa, event.body);
-                event.body = filtered;
-            },
             .display => |*disp| {
                 const filtered = tools.content.negotiateBody(gpa, disp.parts, accept) catch return out;
                 tools.content.deinitBody(gpa, disp.parts);
@@ -749,7 +744,6 @@ const Clients = struct {
         const body_ptr: *tools.content.Body = switch (copy) {
             .tool_call => |*v| &v.body,
             .tool_result => |*v| &v.body,
-            .event => |*v| &v.body,
             .display => |*v| &v.parts,
             .surface_updated => |*v| &v.parts,
             .job_started => |*v| &v.result,
@@ -829,7 +823,7 @@ const Clients = struct {
             .tool_output,
             .tool_progress,
             .tool_result,
-            .event,
+            .post,
             .display,
             .compaction,
             .queued_prompt,
@@ -4993,32 +4987,25 @@ fn deliverPost(self: *Loop, target: *Node, post: Core.Post, wake: bool, interrup
 
 fn postShown(gpa: Allocator, post: Core.Post, time: i64) ?protocol.Message {
     if (post.visibility == .agent or post.text.len == 0) return null;
-    const text = gpa.dupe(u8, post.text) catch return null;
-    if (post.name.len > 0) {
-        const source = gpa.dupe(u8, post.name) catch {
-            gpa.free(text);
-            return null;
-        };
-        return .{ .event = .{ .source = source, .text = text } };
-    }
-    const from = if (post.from.len > 0) gpa.dupe(u8, post.from) catch {
-        gpa.free(text);
-        return null;
-    } else "";
-    return .{ .user_message = .{ .text = text, .from = from, .time = time } };
+    const shown = wire.own(@FieldType(protocol.Message, "post"), gpa, .{
+        .name = post.name,
+        .text = post.text,
+        .origin = post.origin,
+        .from_agent = post.from,
+        .time = time,
+    }) catch return null;
+    return .{ .post = shown };
 }
 
 fn showPost(self: *Loop, agent: *Node, post: Core.Post, time: i64) void {
     if (post.visibility == .agent or post.text.len == 0) return;
-    const tag: std.meta.Tag(protocol.Message) = if (post.name.len > 0) .event else .user_message;
-    const message = postShown(self.core.gpa, post, time) orelse return self.lose(agent, tag);
+    const message = postShown(self.core.gpa, post, time) orelse return self.lose(agent, .post);
     self.sendTo(agent, message);
 }
 
 fn sendPendingPost(self: *Loop, post: Core.Post, time: i64) void {
     if (post.visibility == .agent or post.text.len == 0) return;
-    const tag: std.meta.Tag(protocol.Message) = if (post.name.len > 0) .event else .user_message;
-    const message = postShown(self.core.gpa, post, time) orelse return self.lose(self.rootAgent(), tag);
+    const message = postShown(self.core.gpa, post, time) orelse return self.lose(self.rootAgent(), .post);
     self.send(message);
 }
 

@@ -232,7 +232,7 @@ test("active groups survive model waits and settle on visible prose or idle", ()
 test("paged replay groups calls as a single replay does", () => {
   app.options.tools = "coalesced";
   const messages: TranscriptMessage[] = [
-    { method: "user_message", params: { text: "go", time: 1, from: "", images: [] } },
+    { method: "user_message", params: { text: "go", time: 1, images: [] } },
   ];
   const starts = [1];
   for (let index = 1; index <= 13; index += 1) {

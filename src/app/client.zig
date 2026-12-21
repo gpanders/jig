@@ -491,12 +491,16 @@ pub const ToolEntry = struct {
 pub const Turn = struct {
     role: Role,
     text: []const u8,
+    /// The post's name, when `role` is `post`.
+    name: []const u8 = "",
+    /// The post's sender kind, when `role` is `post`.
+    origin: ?protocol.PostOrigin = null,
+    /// The id of the agent that sent the post, or empty.
     from: []const u8 = "",
-    source: []const u8 = "",
     time: i64 = 0,
     tools: []const ToolEntry = &.{},
 
-    pub const Role = enum { user, assistant, event };
+    pub const Role = enum { user, assistant, post };
 };
 
 /// Reconstructs conversation turns from a stream of replay messages.
@@ -516,16 +520,18 @@ pub const ReplayCollector = struct {
                 try self.turns.append(self.arena, .{
                     .role = .user,
                     .text = try self.arena.dupe(u8, prompt.text),
-                    .from = try self.arena.dupe(u8, prompt.from),
                     .time = prompt.time,
                 });
             },
-            .event => |ev| {
+            .post => |post| {
                 try self.flushReply();
                 try self.turns.append(self.arena, .{
-                    .role = .event,
-                    .text = try self.arena.dupe(u8, ev.text),
-                    .source = try self.arena.dupe(u8, ev.source),
+                    .role = .post,
+                    .text = try self.arena.dupe(u8, post.text),
+                    .name = try self.arena.dupe(u8, post.name),
+                    .origin = post.origin,
+                    .from = try self.arena.dupe(u8, post.from_agent),
+                    .time = post.time,
                 });
             },
             .reply => |reply| {
@@ -1105,7 +1111,7 @@ test "ReplayCollector reconstructs turns from replies and optionally collects to
         .summary = .{ .text = "ok" },
         .time = 25,
     } });
-    try col.apply(.{ .event = .{ .source = "watcher", .text = "done" } });
+    try col.apply(.{ .post = .{ .name = "watcher.done", .text = "done", .origin = .client, .time = 26 } });
 
     const turns = try col.finish();
     try testing.expectEqual(@as(usize, 3), turns.len);
@@ -1116,8 +1122,9 @@ test "ReplayCollector reconstructs turns from replies and optionally collects to
     try testing.expectEqual(@as(usize, 1), turns[1].tools.len);
     try testing.expectEqualStrings("bash", turns[1].tools[0].name);
     try testing.expectEqualStrings("ok", turns[1].tools[0].result_summary);
-    try testing.expectEqual(Turn.Role.event, turns[2].role);
-    try testing.expectEqualStrings("watcher", turns[2].source);
+    try testing.expectEqual(Turn.Role.post, turns[2].role);
+    try testing.expectEqualStrings("watcher.done", turns[2].name);
+    try testing.expectEqual(protocol.PostOrigin.client, turns[2].origin.?);
 
     var no_tools: ReplayCollector = .{ .arena = arena, .include_tools = false };
     try no_tools.apply(.{ .user_message = .{ .text = "run it", .time = 1 } });

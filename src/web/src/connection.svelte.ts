@@ -377,7 +377,7 @@ export class Connection {
         const index = feed.queued.findIndex((prompt) => prompt.id === message.params.id);
         if (index < 0) break;
         const [prompt] = feed.queued.splice(index, 1);
-        feed.transcript.prompt(prompt.text, message.params.time, prompt.from, prompt.images);
+        feed.transcript.prompt(prompt.text, message.params.time, prompt.images);
         break;
       }
       case "prompts_returned":

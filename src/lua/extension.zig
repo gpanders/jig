@@ -15706,7 +15706,7 @@ test "turn_start event.messages appends messages to one request without entering
     try testing.expectEqual(3, second.len);
     try testing.expectEqualStrings("pong", second[2].tool_result.text);
 
-    for (log.events.items) |msg| try testing.expect(msg != .event and msg != .user_message or
+    for (log.events.items) |msg| try testing.expect(msg != .post and msg != .user_message or
         std.mem.eql(u8, msg.user_message.text, "go"));
     const snap = try journal.snapshot(t.dir.arena());
     try testing.expect(std.mem.find(u8, snap, "note") == null);
@@ -15873,7 +15873,7 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
             try testing.expect(hasProgress(script.requests.items[5].messages));
             const req3 = script.requests.items[2].messages;
             try testing.expectEqualStrings("ok", req3[req3.len - 2].tool_result.text);
-            for (log.events.items) |msg| try testing.expect(msg != .event);
+            for (log.events.items) |msg| try testing.expect(msg != .post);
         }
 
         {

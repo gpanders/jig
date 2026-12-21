@@ -15,6 +15,8 @@ pub const State = enum { running, ok, failed };
 /// A prompt in the transcript.
 pub const User = struct {
     prompt: protocol.Prompt,
+    /// The id of the agent that sent the text, or empty for the user.
+    from: []const u8 = "",
     pictures: []const ?images.Picture = &.{},
     /// Number of images attached to the prompt (preserved after freeing raw image data).
     image_count: usize = 0,
@@ -601,18 +603,7 @@ pub const Transcript = struct {
                 tool.tokens = &.{};
                 tool.markdown = false;
             },
-            .event => |happened| {
-                const rendered = body_view.render(self.gpa, self.languages, happened.body) catch body_view.Rendered{};
-                self.drainSyntaxNotice();
-                ui_content.deinitBody(self.gpa, happened.body);
-                self.addAside(.{ .event = .{
-                    .source = happened.source,
-                    .text = happened.text,
-                    .expanded = rendered.block,
-                    .tokens = rendered.tokens,
-                    .markdown = rendered.markdown,
-                } });
-            },
+            .post => |post| self.addPost(post),
             .notice => |notice| self.addAside(.{ .notice = notice }),
             .display => |disp| {
                 const pics = self.pictures(disp.parts) catch &.{};
@@ -732,6 +723,33 @@ pub const Transcript = struct {
             .image_count = image_count,
         } });
         self.markChangedFrom(self.items.items.len - 1);
+    }
+
+    /// Shows `post`, taking ownership of it. A post from an agent without a
+    /// name shows as a prompt from that agent. Any other post shows as an
+    /// aside labelled with its name, its sender, or its origin.
+    fn addPost(self: *Transcript, post: @FieldType(protocol.Message, "post")) void {
+        if (post.origin == .agent and post.name.len == 0 and post.from_agent.len > 0) {
+            self.gpa.free(post.name);
+            self.release();
+            self.items.append(self.gpa, .{ .user = .{
+                .prompt = .{ .text = post.text, .time = post.time },
+                .from = post.from_agent,
+            } }) catch {
+                self.gpa.free(post.text);
+                self.gpa.free(post.from_agent);
+                return;
+            };
+            self.markChangedFrom(self.items.items.len - 1);
+            return;
+        }
+        const label = if (post.name.len > 0)
+            post.name
+        else
+            self.gpa.dupe(u8, @tagName(post.origin)) catch "";
+        if (post.name.len == 0) self.gpa.free(post.name);
+        self.gpa.free(post.from_agent);
+        self.addAside(.{ .event = .{ .source = label, .text = post.text } });
     }
 
     /// Stores the PNG images in `body`.
@@ -1602,12 +1620,6 @@ pub const Transcript = struct {
     pub const Event = struct {
         source: []const u8,
         text: []const u8,
-        /// Rendered MIME body when present; empty for plain text events.
-        expanded: ui_content.Block = .{},
-        /// Highlight token per byte of `expanded.text`, or empty.
-        tokens: []const ?syntax.Kind = &.{},
-        /// True when `expanded.text` should be rendered as Markdown.
-        markdown: bool = false,
         open: bool = false,
 
         pub const Parts = struct {
@@ -1625,7 +1637,7 @@ pub const Transcript = struct {
         }
 
         pub fn expandable(self: Event) bool {
-            return self.expanded.runs.len > 0 or self.parts().body.len > 0;
+            return self.parts().body.len > 0;
         }
     };
 
@@ -1659,6 +1671,7 @@ pub const Transcript = struct {
             switch (self) {
                 .user => |user| {
                     owned.deinit(gpa, user.prompt);
+                    gpa.free(user.from);
                     gpa.free(user.pictures);
                 },
                 .assistant => |reply| gpa.free(reply.text.allocatedSlice()),
@@ -1689,8 +1702,6 @@ pub const Transcript = struct {
                 .event => |event| {
                     gpa.free(event.source);
                     gpa.free(event.text);
-                    event.expanded.deinit(gpa);
-                    if (event.tokens.len > 0) gpa.free(event.tokens);
                 },
                 .display => |disp| {
                     if (disp.title.len > 0) gpa.free(disp.title);
@@ -1816,10 +1827,11 @@ test "consecutive replies separated only by reply_started stay distinct and flus
 
     transcript.apply(.{ .reply_started = .{ .time = 10 } });
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "first reply.") });
-    transcript.apply(.{ .event = .{
-        .source = try gpa.dupe(u8, "agent.spawn"),
+    transcript.apply(.{ .post = .{
+        .name = try gpa.dupe(u8, "agent.spawn"),
         .text = try gpa.dupe(u8, "agent 4 finished"),
-        .body = &.{},
+        .origin = .jig,
+        .time = 0,
     } });
     transcript.apply(.{ .reply_started = .{ .time = 20 } });
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "second reply.") });
@@ -2047,7 +2059,12 @@ test "events and visible replies split tool groups" {
         transcript.apply(try makeCall(gpa, id));
         transcript.apply(try makeResult(gpa, id, "ok", "ok", false));
     }
-    transcript.apply(.{ .event = .{ .source = try gpa.dupe(u8, "bash"), .text = try gpa.dupe(u8, "job 1 ended") } });
+    transcript.apply(.{ .post = .{
+        .name = try gpa.dupe(u8, "bash"),
+        .text = try gpa.dupe(u8, "job 1 ended"),
+        .origin = .jig,
+        .time = 0,
+    } });
     transcript.apply(try makeCall(gpa, "c"));
     transcript.apply(try makeResult(gpa, "c", "ok", "ok", false));
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "two") });
@@ -2249,7 +2266,12 @@ test "an event is a separate item, with its source" {
     defer transcript.deinit();
 
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "working") });
-    transcript.apply(.{ .event = .{ .source = try gpa.dupe(u8, "bash"), .text = try gpa.dupe(u8, "job 1 ended") } });
+    transcript.apply(.{ .post = .{
+        .name = try gpa.dupe(u8, "bash"),
+        .text = try gpa.dupe(u8, "job 1 ended"),
+        .origin = .jig,
+        .time = 0,
+    } });
     try testing.expectEqual(2, transcript.items.items.len);
     try testing.expectEqualStrings("bash", transcript.items.items[1].event.source);
     try testing.expectEqualStrings("job 1 ended", transcript.items.items[1].event.text);
@@ -2262,7 +2284,12 @@ test "an event or a notice during a reply shows after it, so the reply stays who
 
     transcript.setRunning(true);
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "- one\n") });
-    transcript.apply(.{ .event = .{ .source = try gpa.dupe(u8, "bash"), .text = try gpa.dupe(u8, "job 1 ended") } });
+    transcript.apply(.{ .post = .{
+        .name = try gpa.dupe(u8, "bash"),
+        .text = try gpa.dupe(u8, "job 1 ended"),
+        .origin = .jig,
+        .time = 0,
+    } });
     transcript.apply(.{ .notice = try protocol.Notice.initPlain(gpa, .info, "retrying") });
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "- two") });
     try testing.expectEqual(1, transcript.items.items.len);
@@ -2281,7 +2308,12 @@ test "a whole reply shows its thinking and text followed immediately by an event
 
     transcript.setRunning(true);
     transcript.apply(.{ .reply = .{ .time = 20, .thinking = try gpa.dupe(u8, "hm"), .text = try gpa.dupe(u8, "ok") } });
-    transcript.apply(.{ .event = .{ .source = try gpa.dupe(u8, "bash"), .text = try gpa.dupe(u8, "job 1 ended") } });
+    transcript.apply(.{ .post = .{
+        .name = try gpa.dupe(u8, "bash"),
+        .text = try gpa.dupe(u8, "job 1 ended"),
+        .origin = .jig,
+        .time = 0,
+    } });
     try testing.expectEqual(3, transcript.items.items.len);
     transcript.apply(.{ .reply = .{ .time = 30, .thinking = "", .text = try gpa.dupe(u8, "next") } });
 
@@ -2429,13 +2461,17 @@ test "multi-line events toggle manually, single-line events do not, and setTools
     var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
 
-    transcript.apply(.{ .event = .{
-        .source = try gpa.dupe(u8, "bash"),
+    transcript.apply(.{ .post = .{
+        .name = try gpa.dupe(u8, "bash"),
         .text = try gpa.dupe(u8, "job 1 ended"),
+        .origin = .jig,
+        .time = 0,
     } });
-    transcript.apply(.{ .event = .{
-        .source = try gpa.dupe(u8, "read"),
+    transcript.apply(.{ .post = .{
+        .name = try gpa.dupe(u8, "read"),
         .text = try gpa.dupe(u8, "job 2 (read) completed after 0.0s\n\nline 1\nline 2"),
+        .origin = .jig,
+        .time = 0,
     } });
 
     try testing.expect(!transcript.items.items[0].event.open);

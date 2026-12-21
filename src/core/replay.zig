@@ -187,12 +187,18 @@ fn emitRecord(
 ) !void {
     switch (record.*) {
         .user => |*user| {
+            if (user.from) |from| return sendPost(gpa, sink, .{
+                .id = user.id,
+                .parent = user.parent,
+                .time = user.time,
+                .text = user.text,
+                .origin = .agent,
+                .from = from,
+            });
             const text = try gpa.dupe(u8, user.text);
             errdefer gpa.free(text);
-            const from = try gpa.dupe(u8, user.from orelse "");
-            errdefer gpa.free(from);
             const images = try Journal.hydrateUserImages(gpa, io, options.dir, options.session_id, user);
-            sink.send(.{ .user_message = .{ .text = text, .from = from, .images = images, .time = user.time } });
+            sink.send(.{ .user_message = .{ .text = text, .images = images, .time = user.time } });
         },
         .assistant => |*assistant| {
             if (options.stream) {
@@ -301,30 +307,8 @@ fn emitRecord(
                 }) });
             },
         },
-        .event => |*event| if (event.visible) sink.send(.{ .event = try wire.own(
-            @FieldType(protocol.Message, "event"),
-            gpa,
-            .{
-                .source = event.source,
-                .text = event.text,
-                .body = event.body,
-            },
-        ) }),
-        .post => |*post| {
-            if (!post.isShown()) return;
-            if (post.name.len > 0) {
-                sink.send(.{ .event = try wire.own(@FieldType(protocol.Message, "event"), gpa, .{
-                    .source = post.name,
-                    .text = post.text,
-                }) });
-            } else {
-                sink.send(.{ .user_message = try wire.own(@FieldType(protocol.Message, "user_message"), gpa, .{
-                    .text = post.text,
-                    .from = post.from,
-                    .time = post.time,
-                }) });
-            }
-        },
+        .event => |*event| try sendPost(gpa, sink, Journal.eventPost(event.*)),
+        .post => |*post| try sendPost(gpa, sink, post.*),
         .display => |*disp| {
             const hydrated = try Journal.hydrateDisplayParts(gpa, io, options.dir, options.session_id, disp.parts);
             if (hydrated.len == 0) {
@@ -340,6 +324,17 @@ fn emitRecord(
         } }),
         .surface, .surface_remove, .selection, .usage, .cwd, .title, .@"var", .observation, .restart => {},
     }
+}
+
+fn sendPost(gpa: Allocator, sink: anytype, post: Journal.Post) !void {
+    if (!post.isShown()) return;
+    sink.send(.{ .post = try wire.own(@FieldType(protocol.Message, "post"), gpa, .{
+        .name = post.name,
+        .text = post.text,
+        .origin = post.origin,
+        .from_agent = post.from,
+        .time = post.time,
+    }) });
 }
 
 fn scopedId(arena: Allocator, prefix: []const u8, id: []const u8) Allocator.Error![]const u8 {

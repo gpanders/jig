@@ -599,7 +599,8 @@ pub fn dupePost(gpa: Allocator, post: Post) Allocator.Error!Post {
 }
 
 /// A posted entry for a legacy `observation` record.
-fn eventPost(record: Event) Post {
+/// The post that an event record from an older journal loads as.
+pub fn eventPost(record: Event) Post {
     return .{
         .id = record.id,
         .parent = record.parent,
@@ -739,17 +740,7 @@ pub const Post = struct {
 
     pub const Visibility = protocol.PostVisibility;
 
-    /// The kind of sender that posted an entry.
-    pub const Origin = enum {
-        /// An agent, directly or through a script that it runs.
-        agent,
-        /// A Lua extension.
-        extension,
-        /// A program connected over the protocol.
-        client,
-        /// Jig itself.
-        jig,
-    };
+    pub const Origin = protocol.PostOrigin;
 
     /// Returns whether UIs display the post.
     pub fn isShown(self: Post) bool {
