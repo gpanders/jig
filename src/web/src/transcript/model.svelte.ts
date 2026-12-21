@@ -285,7 +285,14 @@ class Builder {
 
   post(post: Notifications["post"]) {
     const { name, text, origin, from_agent: from, time } = post;
-    if (origin === "agent" && !name && from) return this.user(text, time, from);
+    if (origin === "agent" && !name && from) {
+      if (this.streaming && this.owner.host.running() && this.open) {
+        this.seen(time);
+        this.aside(new User(text, time, from));
+        return;
+      }
+      return this.user(text, time, from);
+    }
     this.seen(time);
     this.aside(new Post(name || origin, text));
   }

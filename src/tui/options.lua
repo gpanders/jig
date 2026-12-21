@@ -27,7 +27,7 @@
 ---@class jig.ui.TuiMarks Gutter marks, each one cell wide. Each mark uses its kind's default color unless `role` is set. `running`, `job`, and `background` animate when `spinner` or `pulse` is set.
 ---@field user jig.ui.TuiMark User prompt.
 ---@field assistant jig.ui.TuiMark Assistant reply.
----@field event jig.ui.TuiMark Session event.
+---@field aside jig.ui.TuiMark Posted aside outside the user/assistant conversation.
 ---@field running jig.ui.TuiSpan Running tool call.
 ---@field job jig.ui.TuiSpan Running background job in the jobs strip.
 ---@field background jig.ui.TuiSpan Tool call whose background job still runs.
@@ -105,7 +105,7 @@
 ---@field tool_group jig.ui.TuiStyle?
 ---@field tool_group_running jig.ui.TuiStyle?
 ---@field tool_group_failed jig.ui.TuiStyle?
----@field event jig.ui.TuiStyle?
+---@field aside jig.ui.TuiStyle?
 ---@field notice_error jig.ui.TuiStyle?
 ---@field notice_warning jig.ui.TuiStyle?
 ---@field notice_info jig.ui.TuiStyle?

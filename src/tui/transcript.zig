@@ -727,20 +727,14 @@ pub const Transcript = struct {
 
     /// Shows `post`, taking ownership of it. A post from an agent without a
     /// name shows as a prompt from that agent. Any other post shows as an
-    /// aside labelled with its name, its sender, or its origin.
+    /// aside labelled with its name or its origin.
     fn addPost(self: *Transcript, post: @FieldType(protocol.Message, "post")) void {
         if (post.origin == .agent and post.name.len == 0 and post.from_agent.len > 0) {
             self.gpa.free(post.name);
-            self.release();
-            self.items.append(self.gpa, .{ .user = .{
+            self.addAside(.{ .user = .{
                 .prompt = .{ .text = post.text, .time = post.time },
                 .from = post.from_agent,
-            } }) catch {
-                self.gpa.free(post.text);
-                self.gpa.free(post.from_agent);
-                return;
-            };
-            self.markChangedFrom(self.items.items.len - 1);
+            } });
             return;
         }
         const label = if (post.name.len > 0)
@@ -749,7 +743,7 @@ pub const Transcript = struct {
             self.gpa.dupe(u8, @tagName(post.origin)) catch "";
         if (post.name.len == 0) self.gpa.free(post.name);
         self.gpa.free(post.from_agent);
-        self.addAside(.{ .event = .{ .source = label, .text = post.text } });
+        self.addAside(.{ .aside = .{ .label = label, .text = post.text, .time = post.time } });
     }
 
     /// Stores the PNG images in `body`.
@@ -968,7 +962,7 @@ pub const Transcript = struct {
                     }
                     self.markChangedFrom(i);
                 },
-                .notice, .compaction, .event, .display => continue,
+                .notice, .compaction, .aside, .display => continue,
                 else => break,
             }
         }
@@ -1230,8 +1224,8 @@ pub const Transcript = struct {
                 tool.open = !tool.open;
             },
             .thinking => |*thinking| thinking.open = !thinking.open,
-            .event => |*event| if (event.expandable()) {
-                event.open = !event.open;
+            .aside => |*aside| if (aside.expandable()) {
+                aside.open = !aside.open;
             },
             .display => |*disp| if (disp.expandable()) {
                 disp.open = !disp.open;
@@ -1617,9 +1611,10 @@ pub const Transcript = struct {
         time: i64 = 0,
     };
 
-    pub const Event = struct {
-        source: []const u8,
+    pub const Aside = struct {
+        label: []const u8,
         text: []const u8,
+        time: i64 = 0,
         open: bool = false,
 
         pub const Parts = struct {
@@ -1628,7 +1623,7 @@ pub const Transcript = struct {
         };
 
         /// Splits `text` into its first line and trimmed body after it.
-        pub fn parts(self: Event) Parts {
+        pub fn parts(self: Aside) Parts {
             const nl = std.mem.findScalar(u8, self.text, '\n') orelse
                 return .{ .header = self.text, .body = "" };
             const header = std.mem.trimEnd(u8, self.text[0..nl], "\r");
@@ -1636,7 +1631,7 @@ pub const Transcript = struct {
             return .{ .header = header, .body = body };
         }
 
-        pub fn expandable(self: Event) bool {
+        pub fn expandable(self: Aside) bool {
             return self.parts().body.len > 0;
         }
     };
@@ -1662,8 +1657,8 @@ pub const Transcript = struct {
         tool: *ToolResult,
         notice: protocol.Notice,
         compaction: protocol.Compaction,
-        /// Something that happened outside the conversation. The model gets it as an event.
-        event: Event,
+        /// A posted aside outside the user/assistant conversation.
+        aside: Aside,
         /// User-facing visual or rich content displayed inline in the transcript.
         display: Display,
 
@@ -1699,9 +1694,9 @@ pub const Transcript = struct {
                 },
                 .notice => |notice| notice.content.deinit(gpa),
                 .compaction => {},
-                .event => |event| {
-                    gpa.free(event.source);
-                    gpa.free(event.text);
+                .aside => |aside| {
+                    gpa.free(aside.label);
+                    gpa.free(aside.text);
                 },
                 .display => |disp| {
                     if (disp.title.len > 0) gpa.free(disp.title);
@@ -1843,7 +1838,7 @@ test "consecutive replies separated only by reply_started stay distinct and flus
     try testing.expectEqual(@as(usize, 4), items.len);
     try testing.expectEqualStrings("first reply.", items[0].assistant.text.items);
     try testing.expectEqual(10, items[0].assistant.time);
-    try testing.expectEqualStrings("agent 4 finished", items[1].event.text);
+    try testing.expectEqualStrings("agent 4 finished", items[1].aside.text);
     try testing.expectEqualStrings("second reply.", items[2].assistant.text.items);
     try testing.expectEqual(20, items[2].assistant.time);
     try testing.expectEqualStrings("third reply.", items[3].assistant.text.items);
@@ -2273,11 +2268,11 @@ test "an event is a separate item, with its source" {
         .time = 0,
     } });
     try testing.expectEqual(2, transcript.items.items.len);
-    try testing.expectEqualStrings("bash", transcript.items.items[1].event.source);
-    try testing.expectEqualStrings("job 1 ended", transcript.items.items[1].event.text);
+    try testing.expectEqualStrings("bash", transcript.items.items[1].aside.label);
+    try testing.expectEqualStrings("job 1 ended", transcript.items.items[1].aside.text);
 }
 
-test "an event or a notice during a reply shows after it, so the reply stays whole" {
+test "an aside, agent post, or notice during a reply shows after it, so the reply stays whole" {
     const gpa = testing.allocator;
     var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
@@ -2288,7 +2283,27 @@ test "an event or a notice during a reply shows after it, so the reply stays who
         .name = try gpa.dupe(u8, "bash"),
         .text = try gpa.dupe(u8, "job 1 ended"),
         .origin = .jig,
-        .time = 0,
+        .time = 100,
+    } });
+    transcript.apply(.{ .post = .{
+        .name = "",
+        .text = try gpa.dupe(u8, "from root"),
+        .origin = .agent,
+        .from_agent = try gpa.dupe(u8, "s"),
+        .time = 101,
+    } });
+    transcript.apply(.{ .post = .{
+        .name = try gpa.dupe(u8, "ci.done"),
+        .text = try gpa.dupe(u8, "green"),
+        .origin = .agent,
+        .from_agent = try gpa.dupe(u8, "s/1"),
+        .time = 102,
+    } });
+    transcript.apply(.{ .post = .{
+        .name = "",
+        .text = try gpa.dupe(u8, "external note"),
+        .origin = .client,
+        .time = 103,
     } });
     transcript.apply(.{ .notice = try protocol.Notice.initPlain(gpa, .info, "retrying") });
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "- two") });
@@ -2296,9 +2311,14 @@ test "an event or a notice during a reply shows after it, so the reply stays who
     try testing.expectEqualStrings("- one\n- two", transcript.items.items[0].assistant.text.items);
 
     transcript.setRunning(false);
-    try testing.expectEqual(3, transcript.items.items.len);
-    try testing.expectEqualStrings("job 1 ended", transcript.items.items[1].event.text);
-    try testing.expectEqualStrings("retrying", transcript.items.items[2].notice.text());
+    try testing.expectEqual(6, transcript.items.items.len);
+    try testing.expectEqualStrings("job 1 ended", transcript.items.items[1].aside.text);
+    try testing.expectEqual(@as(i64, 100), transcript.items.items[1].aside.time);
+    try testing.expectEqualStrings("from root", transcript.items.items[2].user.prompt.text);
+    try testing.expectEqualStrings("s", transcript.items.items[2].user.from);
+    try testing.expectEqualStrings("ci.done", transcript.items.items[3].aside.label);
+    try testing.expectEqualStrings("client", transcript.items.items[4].aside.label);
+    try testing.expectEqualStrings("retrying", transcript.items.items[5].notice.text());
 }
 
 test "a whole reply shows its thinking and text followed immediately by an event" {
@@ -2322,7 +2342,7 @@ test "a whole reply shows its thinking and text followed immediately by an event
     try testing.expectEqualStrings("hm", items[0].thinking.text.items);
     try testing.expectEqualStrings("ok", items[1].assistant.text.items);
     try testing.expectEqual(20, items[1].assistant.time);
-    try testing.expectEqualStrings("job 1 ended", items[2].event.text);
+    try testing.expectEqualStrings("job 1 ended", items[2].aside.text);
     try testing.expectEqualStrings("next", items[3].assistant.text.items);
 }
 
@@ -2474,21 +2494,21 @@ test "multi-line events toggle manually, single-line events do not, and setTools
         .time = 0,
     } });
 
-    try testing.expect(!transcript.items.items[0].event.open);
-    try testing.expect(!transcript.items.items[1].event.open);
+    try testing.expect(!transcript.items.items[0].aside.open);
+    try testing.expect(!transcript.items.items[1].aside.open);
 
     transcript.toggleItem(0);
-    try testing.expect(!transcript.items.items[0].event.open);
+    try testing.expect(!transcript.items.items[0].aside.open);
 
     transcript.toggleItem(1);
-    try testing.expect(transcript.items.items[1].event.open);
+    try testing.expect(transcript.items.items[1].aside.open);
 
     transcript.setTools(.collapsed);
-    try testing.expect(transcript.items.items[1].event.open);
+    try testing.expect(transcript.items.items[1].aside.open);
     transcript.toggleItem(1);
-    try testing.expect(!transcript.items.items[1].event.open);
+    try testing.expect(!transcript.items.items[1].aside.open);
     transcript.setTools(.expanded);
-    try testing.expect(!transcript.items.items[1].event.open);
+    try testing.expect(!transcript.items.items[1].aside.open);
 }
 
 test "a result with no call and a repeated result free their strings" {

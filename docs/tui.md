@@ -106,7 +106,7 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 | --- | --- | --- |
 | `marks.user` | `┃` | Gutter mark for user prompts. Vertical bar glyphs span every row of the prompt. |
 | `marks.assistant` | `" "` | Gutter mark for assistant replies. |
-| `marks.event` | `◆` | Gutter mark for session events. |
+| `marks.aside` | `◆` | Gutter mark for posted asides. |
 | `marks.running` | Pulsing `●` | Gutter mark for running tool calls. |
 | `marks.job` | Pulsing `●` | Mark for running background jobs in the jobs strip. |
 | `marks.background` | `◌` | Gutter mark for tool calls whose background job still runs. |
@@ -249,7 +249,7 @@ A theme table has four optional groups:
 - `roles`: `normal`, `muted`, `accent`, `added`, `removed`, `warning`, `error`, `hint`. Setting `fg` or `bg` on `normal` paints the TUI canvas foreground and background; leaving them unset uses the terminal default.
 - `syntax`: `keyword`, `string`, `comment`, `number`, `type`, `function`, `operator`, `punctuation`.
 - `markdown`: `heading`, `code`, `code_block`, `link`, `emphasis`, `strong`, `strike`.
-- `ui`: `user`, `user_mark`, `agent_marks`, `assistant_mark`, `thinking`, `caption`, `queued`, `decoration`, `running`, `done`, `failed`, `tool_running`, `tool_running_name`, `tool_running_icon`, `tool_done`, `tool_done_name`, `tool_done_icon`, `tool_failed`, `tool_failed_name`, `tool_failed_icon`, `tool_group`, `tool_group_running`, `tool_group_failed`, `event`, `notice_error`, `notice_warning`, `notice_info`, `border`, `editor_border`, `editor_border_unfocused`, `spinner`, `footer`, `tab_bar`, `tab_active`, `tab_inactive`, `tab_accent`, `scrollbar`, `scrollbar_drag`, `focus`, `selection`, `selected`, `match`.
+- `ui`: `user`, `user_mark`, `agent_marks`, `assistant_mark`, `thinking`, `caption`, `queued`, `decoration`, `running`, `done`, `failed`, `tool_running`, `tool_running_name`, `tool_running_icon`, `tool_done`, `tool_done_name`, `tool_done_icon`, `tool_failed`, `tool_failed_name`, `tool_failed_icon`, `tool_group`, `tool_group_running`, `tool_group_failed`, `aside`, `notice_error`, `notice_warning`, `notice_info`, `border`, `editor_border`, `editor_border_unfocused`, `spinner`, `footer`, `tab_bar`, `tab_active`, `tab_inactive`, `tab_accent`, `scrollbar`, `scrollbar_drag`, `focus`, `selection`, `selected`, `match`.
 
 Each slot accepts either a color shorthand (setting `fg`) or a style table `{ fg?, bg?, bold?, italic?, dim?, underline?, strikethrough?, reverse? }`. Colors accept a `0` to `255` palette index, a `#rrggbb` hex string, or `"default"`. `ui.agent_marks` accepts a list of up to 16 styles rotated by sender agent number for agent-sent message gutters and sender headers, and defaults to 9 distinct colors (or distinct colors derived from custom `roles` and `syntax` slots). Set `ui.agent_marks = {}` to use `user_mark` for all senders.
 

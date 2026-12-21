@@ -12663,13 +12663,13 @@ test "clickable transcript items only show pointer and toggle over text or expan
             _ = try tui.handle(.{ .mouse = .{ .row = 0, .col = col, .button = .none, .mods = .{}, .type = .motion } });
             try testing.expect(tui.mouse_shape != .pointer);
             try click(tui, 0, col);
-            try testing.expect(!tui.pane.feed.transcript.items.items[0].event.open);
+            try testing.expect(!tui.pane.feed.transcript.items.items[0].aside.open);
         }
 
         _ = try tui.handle(.{ .mouse = .{ .row = 0, .col = 4, .button = .none, .mods = .{}, .type = .motion } });
         try testing.expectEqual(vaxis.Mouse.Shape.pointer, tui.mouse_shape);
         try click(tui, 0, 4);
-        try testing.expect(tui.pane.feed.transcript.items.items[0].event.open);
+        try testing.expect(tui.pane.feed.transcript.items.items[0].aside.open);
     }
 }
 

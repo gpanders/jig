@@ -95,10 +95,57 @@ test("a post from another agent shows as a prompt from that agent, and a named p
     params: { name: "watch.changed", text: "file changed", origin: "extension", from_agent: "", time: 2 },
     agent: "s/1",
   });
+  connection.handle({
+    method: "post",
+    params: { name: "ci.done", text: "green", origin: "agent", from_agent: "s", time: 3 },
+    agent: "s/1",
+  });
+  connection.handle({
+    method: "post",
+    params: { name: "", text: "external", origin: "client", from_agent: "", time: 4 },
+    agent: "s/1",
+  });
   const shown = child.feed.transcript.items.map((item) =>
     item.kind === "user" ? `user ${item.from} ${item.text}` : item.kind === "post" ? `post ${item.label}` : item.kind
   );
-  assert.deepEqual(shown, ["user s again", "post watch.changed"]);
+  assert.deepEqual(shown, ["user s again", "post watch.changed", "post ci.done", "post client"]);
+});
+
+test("an unnamed agent post during a streaming reply waits below the reply", () => {
+  const { connection, open, attach } = setup();
+  const child = open("s/1");
+  attach();
+  connection.handle({
+    method: "agent_updated",
+    params: {
+      agent: { id: "s/1", parent: "s", title: "child", cwd: "/w", selection: { model: "fake/m", level: "medium" } },
+      state: { started_ms: 10, queued: 0 },
+    },
+  });
+  connection.handle({ method: "reply_started", params: { time: 10 }, agent: "s/1" });
+  connection.handle({ method: "text_delta", params: "first ", agent: "s/1" });
+  connection.handle({
+    method: "post",
+    params: { name: "", text: "mid-stream", origin: "agent", from_agent: "s", time: 11 },
+    agent: "s/1",
+  });
+  connection.handle({ method: "text_delta", params: "second", agent: "s/1" });
+  assert.equal(child.feed.transcript.items.length, 1);
+  assert.equal(child.feed.transcript.items[0].kind, "assistant");
+  assert.equal(child.feed.transcript.items[0].raw, "first second");
+  connection.handle({
+    method: "agent_updated",
+    params: {
+      agent: { id: "s/1", parent: "s", title: "child", cwd: "/w", selection: { model: "fake/m", level: "medium" } },
+      state: { started_ms: null, queued: 0, ended: { reason: "completed" } },
+    },
+  });
+  assert.deepEqual(
+    child.feed.transcript.items.map((item) =>
+      item.kind === "assistant" ? `assistant ${item.raw}` : item.kind === "user" ? `user ${item.from} ${item.text}` : item.kind
+    ),
+    ["assistant first second", "user s mid-stream"]
+  );
 });
 
 test("a notice shows in the panes of the agents it lists, or in every pane", () => {

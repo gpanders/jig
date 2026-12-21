@@ -87,8 +87,8 @@ pub const Theme = struct {
     tool_group: vaxis.Style,
     tool_group_running: vaxis.Style,
     tool_group_failed: vaxis.Style,
-    /// The mark of an event from outside the conversation.
-    event: vaxis.Style,
+    /// The mark and label of an aside outside the user/assistant conversation.
+    aside: vaxis.Style,
     notice_error: vaxis.Style,
     notice_warning: vaxis.Style,
     notice_info: vaxis.Style,
@@ -224,7 +224,7 @@ pub const default: Theme = .{
     .tool_group = .{ .dim = true },
     .tool_group_running = .{ .fg = color(4) },
     .tool_group_failed = .{ .fg = color(1) },
-    .event = .{ .fg = color(5) },
+    .aside = .{ .fg = color(5) },
     .notice_error = .{ .fg = color(1) },
     .notice_warning = .{ .fg = color(3) },
     .notice_info = .{ .dim = true },

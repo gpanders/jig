@@ -1601,8 +1601,8 @@ pub const View = struct {
                 transcript.toggleItem(focused.index);
                 return true;
             },
-            .event => |event| {
-                if (!event.expandable()) return false;
+            .aside => |aside| {
+                if (!aside.expandable()) return false;
                 transcript.toggleItem(focused.index);
                 return true;
             },
@@ -3376,13 +3376,13 @@ test "toggleFocused toggles a multi-line event and ignores a single-line event" 
 
     draw_state.view.focus = .{ .index = 0 };
     try testing.expect(!draw_state.view.toggleFocused(&draw_state.transcript));
-    try testing.expect(!draw_state.transcript.items.items[0].event.open);
+    try testing.expect(!draw_state.transcript.items.items[0].aside.open);
 
     draw_state.view.focus = .{ .index = 1 };
     try testing.expect(draw_state.view.toggleFocused(&draw_state.transcript));
-    try testing.expect(draw_state.transcript.items.items[1].event.open);
+    try testing.expect(draw_state.transcript.items.items[1].aside.open);
     try testing.expect(draw_state.view.toggleFocused(&draw_state.transcript));
-    try testing.expect(!draw_state.transcript.items.items[1].event.open);
+    try testing.expect(!draw_state.transcript.items.items[1].aside.open);
 }
 
 test "job rows sit above the editor with one empty row of padding and queued prompts have one row above" {

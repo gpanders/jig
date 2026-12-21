@@ -377,7 +377,7 @@ pub const ThemeUi = struct {
     tool_group: ?Style = null,
     tool_group_running: ?Style = null,
     tool_group_failed: ?Style = null,
-    event: ?Style = null,
+    aside: ?Style = null,
     notice_error: ?Style = null,
     notice_warning: ?Style = null,
     notice_info: ?Style = null,
@@ -481,7 +481,7 @@ pub const Theme = struct {
             .tool_group = optStyle(ui.tool_group, tool_done),
             .tool_group_running = optStyle(ui.tool_group_running, running),
             .tool_group_failed = optStyle(ui.tool_group_failed, failed),
-            .event = optStyle(ui.event, if (custom_accent) accent else base.event),
+            .aside = optStyle(ui.aside, if (custom_accent) accent else base.aside),
             .notice_error = optStyle(ui.notice_error, roles.get(.err)),
             .notice_warning = optStyle(ui.notice_warning, roles.get(.warning)),
             .notice_info = optStyle(ui.notice_info, muted),
@@ -602,8 +602,8 @@ pub const Editor = struct {
 pub const Marks = struct {
     user: Mark = .{ .span = .{ .text = "\u{2503}" } },
     assistant: Mark = .{ .span = .{ .text = " " } },
-    /// Something that happened outside the conversation. The model gets it as an event.
-    event: Mark = .{ .span = .{ .text = "\u{25c6}" } },
+    /// A posted aside outside the user/assistant conversation.
+    aside: Mark = .{ .span = .{ .text = "\u{25c6}" } },
     /// A tool call that runs. Defaults to a pulsing dot.
     running: Mark = .{ .span = .{ .text = "\u{25cf}" }, .animation = .{ .pulse = 1400 } },
     /// A running background job in the jobs strip. Defaults to a pulsing dot.
@@ -1196,7 +1196,7 @@ pub const AnimMark = struct {
 pub const Look = struct {
     user: gutters.Mark,
     assistant: gutters.Mark,
-    event: gutters.Mark,
+    aside: gutters.Mark,
     done: gutters.Mark,
     failed: gutters.Mark,
     focus: gutters.Mark,
@@ -1232,7 +1232,7 @@ pub const Look = struct {
         return .{
             .user = mark(marks.user, resolved.user_mark, &resolved),
             .assistant = mark(marks.assistant, resolved.assistant_mark, &resolved),
-            .event = mark(marks.event, resolved.event, &resolved),
+            .aside = mark(marks.aside, resolved.aside, &resolved),
             .done = mark(marks.done, resolved.done, &resolved),
             .failed = mark(marks.failed, resolved.failed, &resolved),
             .focus = mark(marks.focus, resolved.focus, &resolved),
@@ -1250,7 +1250,7 @@ pub const Look = struct {
     pub fn eql(a: Look, b: Look) bool {
         return markEql(a.user, b.user) and
             markEql(a.assistant, b.assistant) and
-            markEql(a.event, b.event) and
+            markEql(a.aside, b.aside) and
             markEql(a.done, b.done) and
             markEql(a.failed, b.failed) and
             markEql(a.focus, b.focus) and
@@ -1268,7 +1268,7 @@ pub const Look = struct {
         return .{
             .user = try cloneMark(arena, self.user),
             .assistant = try cloneMark(arena, self.assistant),
-            .event = try cloneMark(arena, self.event),
+            .aside = try cloneMark(arena, self.aside),
             .done = try cloneMark(arena, self.done),
             .failed = try cloneMark(arena, self.failed),
             .focus = try cloneMark(arena, self.focus),
@@ -1386,7 +1386,7 @@ test "mark parses string or span while omitted options keep defaults" {
     try testing.expectEqual(content.Role.added, options.marks.done.span.style.role);
     try testing.expect(options.marks.done.span.style.bold);
     try testing.expectEqual(content.Role.err, options.marks.failed.span.style.role);
-    try testing.expectEqualStrings("\u{25c6}", options.marks.event.span.text);
+    try testing.expectEqualStrings("\u{25c6}", options.marks.aside.span.text);
     try testing.expectEqual(ui_spinner.Animation{ .frames = 200 }, options.marks.running.animation);
     try testing.expectEqual(ui_spinner.Animation{ .frames = 250 }, options.marks.background.animation);
     const written = try std.json.Stringify.valueAlloc(arena, options, .{});
@@ -1561,7 +1561,7 @@ test "theme option parses grouped roles, syntax, markdown, and ui with shorthand
     try testing.expectEqual(vaxis.Style.Underline.single, derived.link.ul_style);
     try testing.expectEqual(nord8, derived.code.fg);
     try testing.expectEqual(nord8, derived.editor_border.fg);
-    try testing.expectEqual(nord8, derived.event.fg);
+    try testing.expectEqual(nord8, derived.aside.fg);
     try testing.expectEqual(nord8, derived.footer.fg);
     try testing.expectEqual(nord8, derived.focus.fg);
     try testing.expect(derived.focus.bold);

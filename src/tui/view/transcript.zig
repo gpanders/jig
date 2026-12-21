@@ -172,7 +172,8 @@ fn timeOf(item: *const transcripts.Transcript.Item) ?i64 {
         .thinking => |thinking| thinking.time,
         .tool => |tool| tool.ended_ms orelse tool.started_ms orelse 0,
         .display => |disp| disp.time,
-        .notice, .compaction, .event => 0,
+        .aside => |aside| aside.time,
+        .notice, .compaction => 0,
     };
     return if (time > 0) time else null;
 }
@@ -212,9 +213,9 @@ fn keyOf(
             std.hash.autoHash(&hasher, done.elapsed_ms orelse 0);
             key.revision = @truncate(hasher.final());
         },
-        .event => |event| {
-            key.texts = .{ event.source, event.text, "" };
-            key.open = event.open;
+        .aside => |aside| {
+            key.texts = .{ aside.label, aside.text, "" };
+            key.open = aside.open;
         },
         .display => |disp| {
             key.texts = .{ disp.title, disp.expanded.text, "" };
@@ -263,7 +264,7 @@ pub fn openState(item: *const transcripts.Transcript.Item) ?bool {
     return switch (item.*) {
         .tool => |tool| if (view_tool.expandable(tool)) tool.open else null,
         .thinking => |*thinking| thinking.open,
-        .event => |*event| if (event.expandable()) event.open else null,
+        .aside => |*aside| if (aside.expandable()) aside.open else null,
         .display => |*disp| if (disp.expandable()) disp.open else null,
         else => null,
     };
@@ -711,7 +712,7 @@ const Item = struct {
 
     fn visualDepth(self: *const Item) u8 {
         return switch (self.item().*) {
-            .tool, .event => self.place.depth +| 1,
+            .tool, .aside => self.place.depth +| 1,
             else => self.place.depth,
         };
     }
@@ -869,7 +870,7 @@ const Item = struct {
             .assistant => |reply| reply.time,
             .tool => |tool| tool.started_ms orelse tool.ended_ms orelse 0,
             .display => |disp| disp.time,
-            .thinking, .notice, .compaction, .event => 0,
+            .thinking, .notice, .compaction, .aside => 0,
         };
         return if (time > 0) time else null;
     }
@@ -1152,26 +1153,26 @@ const Item = struct {
                     self.visualDepth(),
                 );
             },
-            .event => |event| {
-                const parts = event.parts();
+            .aside => |aside| {
+                const parts = aside.parts();
                 const expandable = parts.body.len > 0;
                 var segments: std.ArrayList(vaxis.Segment) = .empty;
-                try segments.append(arena, .{ .text = event.source, .style = self.theme.event });
+                try segments.append(arena, .{ .text = aside.label, .style = self.theme.aside });
                 try segments.append(arena, .{ .text = "  " });
                 try segments.append(arena, .{ .text = parts.header, .style = self.theme.role(.muted) });
                 if (expandable) {
                     try segments.append(arena, .{
-                        .text = if (event.open) " \u{25be}" else " \u{25b8}",
+                        .text = if (aside.open) " \u{25be}" else " \u{25b8}",
                         .style = self.theme.decoration,
                     });
                 }
-                if (event.open and expandable) {
+                if (aside.open and expandable) {
                     try segments.append(arena, .{ .text = "\n\n" });
                     try segments.append(arena, .{ .text = parts.body, .style = self.theme.role(.muted) });
                 }
                 return try nest(
                     arena,
-                    try gutters.gutter(arena, self.look.event, try view_text.text(arena, segments.items, .{}, true)),
+                    try gutters.gutter(arena, self.look.aside, try view_text.text(arena, segments.items, .{}, true)),
                     self.visualDepth(),
                 );
             },
@@ -2625,8 +2626,8 @@ test "an event is a row with its mark, its source and its text" {
     try owned.items.append(
         testing.allocator,
         .{
-            .event = .{
-                .source = try testing.allocator.dupe(u8, "bash"),
+            .aside = .{
+                .label = try testing.allocator.dupe(u8, "bash"),
                 .text = try testing.allocator.dupe(u8, "job 1 ended"),
             },
         },
@@ -2640,8 +2641,8 @@ test "an event is a row with its mark, its source and its text" {
         if (cellAt(surface, col, 0)) |cell| cell.char.grapheme else " ",
     );
     try testing.expectEqualStrings("  \u{25c6} bash  job 1 ended", std.mem.trimEnd(u8, row.items, " "));
-    try testing.expectEqual(default_theme.event.fg, cellAt(surface, 2, 0).?.style.fg);
-    try testing.expectEqual(default_theme.event.fg, cellAt(surface, 4, 0).?.style.fg);
+    try testing.expectEqual(default_theme.aside.fg, cellAt(surface, 2, 0).?.style.fg);
+    try testing.expectEqual(default_theme.aside.fg, cellAt(surface, 4, 0).?.style.fg);
     try testing.expect(!cellAt(surface, 4, 0).?.style.bold);
     try testing.expect(!cellAt(surface, 4, 0).?.style.dim);
     try testing.expectEqual(@as(?bool, null), openState(&owned.items.items[0]));
