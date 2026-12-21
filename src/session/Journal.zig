@@ -422,6 +422,7 @@ pub const Snapshot = struct {
         name: []const u8 = "",
         text: []const u8 = "",
         data: ?[]const u8 = null,
+        origin: Post.Origin = .extension,
         from: []const u8 = "",
         visibility: Post.Visibility = .both,
     };
@@ -522,6 +523,7 @@ pub fn dupeSnapshot(arena: Allocator, snap: Snapshot) Allocator.Error!Snapshot {
             .name = if (post.name.len > 0) try arena.dupe(u8, post.name) else "",
             .text = if (post.text.len > 0) try arena.dupe(u8, post.text) else "",
             .data = if (post.data) |data| try arena.dupe(u8, data) else null,
+            .origin = post.origin,
             .from = if (post.from.len > 0) try arena.dupe(u8, post.from) else "",
             .visibility = post.visibility,
         } },
@@ -712,7 +714,6 @@ pub const Event = struct {
 };
 
 /// A posted session entry: presentation text, structured data, or both.
-/// `from` is the agent that posted it, or empty for the user.
 pub const Post = struct {
     type: []const u8 = "post",
     id: u32,
@@ -722,9 +723,23 @@ pub const Post = struct {
     text: []const u8 = "",
     data: ?[]const u8 = null,
     visibility: Visibility = .both,
+    origin: Origin = .extension,
+    /// The id of the agent that posted the entry when `origin` is `agent`.
     from: []const u8 = "",
 
     pub const Visibility = enum { both, user, agent };
+
+    /// The kind of sender that posted an entry.
+    pub const Origin = enum {
+        /// An agent, directly or through a script that it runs.
+        agent,
+        /// A Lua extension.
+        extension,
+        /// A program connected over the protocol.
+        client,
+        /// Jig itself.
+        jig,
+    };
 
     /// Returns whether UIs display the post.
     pub fn isShown(self: Post) bool {
@@ -1282,6 +1297,7 @@ pub fn branchSnapshots(
                     .name = post.name,
                     .text = post.text,
                     .data = post.data,
+                    .origin = post.origin,
                     .from = post.from,
                     .visibility = post.visibility,
                 } } });
@@ -4363,6 +4379,7 @@ pub fn appendPost(self: *Journal, entry: Post, time: i64) Error!u32 {
         .text = entry.text,
         .data = entry.data,
         .visibility = entry.visibility,
+        .origin = entry.origin,
         .from = entry.from,
     });
 }
@@ -6414,6 +6431,7 @@ test "posts project to model messages and branch snapshots keep every entry" {
         .time = 3,
         .name = "watch.changed",
         .text = "changed",
+        .origin = .agent,
         .from = "s/1",
     }, 3);
     _ = try journal.appendPost(.{
@@ -6429,6 +6447,7 @@ test "posts project to model messages and branch snapshots keep every entry" {
         .time = 5,
         .text = "for user",
         .visibility = .user,
+        .origin = .client,
     }, 5);
     _ = try journal.assistant("m", .{ .text = "reply", .tool_calls = &.{} }, &.{}, 6);
     try journal.observe("legacy.note", "7");
@@ -6448,6 +6467,10 @@ test "posts project to model messages and branch snapshots keep every entry" {
     try testing.expectEqualStrings("{\"n\":1}", snaps[1].body.post.data.?);
     try testing.expectEqualStrings("watch.changed", snaps[2].body.post.name);
     try testing.expectEqualStrings("s/1", snaps[2].body.post.from);
+    try testing.expectEqual(Post.Origin.extension, snaps[1].body.post.origin);
+    try testing.expectEqual(Post.Origin.agent, snaps[2].body.post.origin);
+    try testing.expectEqual(Post.Origin.client, snaps[4].body.post.origin);
+    try testing.expectEqual(Post.Origin.extension, snaps[6].body.post.origin);
     try testing.expectEqualStrings("private note", snaps[3].body.post.text);
     try testing.expectEqual(Post.Visibility.agent, snaps[3].body.post.visibility);
     try testing.expectEqualStrings("for user", snaps[4].body.post.text);
@@ -6470,6 +6493,7 @@ test "posts project to model messages and branch snapshots keep every entry" {
     try testing.expectEqual(@as(usize, 5), loaded.posts.len);
     try testing.expectEqualStrings("test.sample", loaded.posts[0].name);
     try testing.expectEqualStrings("for user", loaded.posts[3].text);
+    try testing.expectEqual(Post.Origin.client, loaded.posts[3].origin);
     try testing.expectEqualStrings("legacy.note", loaded.posts[4].name);
     try testing.expectEqual(@as(usize, 4), loaded.history.len);
     const loaded_messages = loaded.history.items(.message);

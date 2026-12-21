@@ -4513,6 +4513,8 @@ pub const Core = struct {
         text: []const u8 = "",
         data: ?[]const u8 = null,
         visibility: Journal.Post.Visibility = .both,
+        origin: Journal.Post.Origin,
+        /// The id of the sending agent when `origin` is `agent`.
         from: []const u8 = "",
 
         pub fn dupe(self: Post, gpa: std.mem.Allocator) std.mem.Allocator.Error!Post {
@@ -4563,6 +4565,8 @@ pub const Core = struct {
             /// Whether an idle recipient starts a run. Only a post with text
             /// that the model receives may wake its recipient.
             wake: bool = true,
+            /// An agent post records its sender as `from`.
+            origin: Journal.Post.Origin,
         };
 
         pub const EventPayload = struct {
@@ -6021,6 +6025,7 @@ test "posted entries without a journal stay in memory and ordered in history" {
         .name = "test.sample",
         .data = "{\"n\":1}",
         .wake = false,
+        .origin = .extension,
     } };
     const sent_data = core.sendPayloadFrom(arena, core.id, &.{0}, data, false, true);
     try testing.expect(!sent_data.is_error);
@@ -6028,6 +6033,7 @@ test "posted entries without a journal stay in memory and ordered in history" {
         .text = "note",
         .visibility = .agent,
         .wake = false,
+        .origin = .agent,
     } };
     const sent_note = core.sendPayloadFrom(arena, core.id, &.{0}, note, false, true);
     try testing.expect(!sent_note.is_error);
@@ -6035,8 +6041,12 @@ test "posted entries without a journal stay in memory and ordered in history" {
     try testing.expectEqual(@as(usize, 2), core.root.posts.items.len);
     try testing.expectEqualStrings("test.sample", core.root.posts.items[0].name);
     try testing.expectEqualStrings("{\"n\":1}", core.root.posts.items[0].data.?);
+    try testing.expectEqual(Journal.Post.Origin.extension, core.root.posts.items[0].origin);
+    try testing.expectEqualStrings("", core.root.posts.items[0].from);
     try testing.expectEqualStrings("", core.root.posts.items[1].name);
     try testing.expectEqualStrings("note", core.root.posts.items[1].text);
+    try testing.expectEqual(Journal.Post.Origin.agent, core.root.posts.items[1].origin);
+    try testing.expectEqualStrings(core.id, core.root.posts.items[1].from);
     try testing.expectEqual(@as(usize, 3), core.root.history.len);
 
     const full = (try core.readHistory(arena, core.id, null, false)).?;
@@ -6076,12 +6086,14 @@ test "journal-less compaction keeps data-only posts and hides them from model co
             .name = "test.sample",
             .data = "1",
             .wake = false,
+            .origin = .extension,
         } };
         try testing.expect(!harness.core.sendPayloadFrom(arena, harness.core.id, &.{0}, data, false, true).is_error);
         const user_only: Core.Sending.Payload = .{ .post = .{
             .text = "for user",
             .visibility = .user,
             .wake = false,
+            .origin = .extension,
         } };
         try testing.expect(!harness.core.sendPayloadFrom(
             arena,
@@ -27864,6 +27876,7 @@ test "posts respect visibility and wake on an idle agent, and replay shows only 
             .text = "for user",
             .visibility = .user,
             .wake = false,
+            .origin = .extension,
         } };
         try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, user_only, false, true).is_error);
         try harness.log.waitFor(.user_message, prompts_before + 1);
@@ -27874,6 +27887,7 @@ test "posts respect visibility and wake on an idle agent, and replay shows only 
             .name = "test.sample",
             .data = "{\"n\":1}",
             .wake = false,
+            .origin = .extension,
         } };
         try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, data_only, false, true).is_error);
         try testing.expectEqual(requests_before, harness.script.count());
@@ -27883,6 +27897,7 @@ test "posts respect visibility and wake on an idle agent, and replay shows only 
             .text = "for model",
             .visibility = .agent,
             .wake = false,
+            .origin = .extension,
         } };
         try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, model_only, false, true).is_error);
         try testing.expectEqual(requests_before, harness.script.count());
@@ -27892,6 +27907,7 @@ test "posts respect visibility and wake on an idle agent, and replay shows only 
             .name = "watch.changed",
             .text = "shown",
             .wake = false,
+            .origin = .extension,
         } };
         try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, named_both, false, true).is_error);
         try harness.log.waitFor(.event, events_before + 1);
@@ -27903,13 +27919,14 @@ test "posts respect visibility and wake on an idle agent, and replay shows only 
         const prompt_both: Core.Sending.Payload = .{ .post = .{
             .text = "prompt",
             .wake = false,
+            .origin = .extension,
         } };
         try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, prompt_both, false, true).is_error);
         try harness.log.waitFor(.user_message, prompts_before + 2);
         try testing.expectEqual(requests_before, harness.script.count());
         try testing.expectEqual(history_before + 3, harness.core.root.history.len);
 
-        const wake_up: Core.Sending.Payload = .{ .post = .{ .text = "wake up" } };
+        const wake_up: Core.Sending.Payload = .{ .post = .{ .text = "wake up", .origin = .extension } };
         try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, wake_up, false, true).is_error);
         try harness.log.waitForRunEnds(2);
         try testing.expectEqual(requests_before + 1, harness.script.count());
@@ -27980,9 +27997,11 @@ test "queue and interrupt delivery act on a running agent independently of wake"
             const queued_quiet: Core.Sending.Payload = .{ .post = .{
                 .text = "queued quiet",
                 .wake = false,
+                .origin = .extension,
             } };
             const queued_wake: Core.Sending.Payload = .{ .post = .{
                 .text = "queued wake",
+                .origin = .extension,
             } };
             try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, queued_quiet, false, true).is_error);
             try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, queued_wake, false, true).is_error);
@@ -28010,6 +28029,7 @@ test "queue and interrupt delivery act on a running agent independently of wake"
             const steer: Core.Sending.Payload = .{ .post = .{
                 .text = "now",
                 .wake = false,
+                .origin = .extension,
             } };
             try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, steer, true, true).is_error);
             try harness.script.waitForCount(2);
@@ -28045,6 +28065,7 @@ test "a resumed session keeps posted entries in history" {
                 .name = "test.sample",
                 .data = "{\"n\":1}",
                 .wake = false,
+                .origin = .extension,
             } };
             try testing.expect(!harness.core.sendPayloadFrom(
                 arena_state.allocator(),

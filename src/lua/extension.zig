@@ -3822,6 +3822,7 @@ fn ctxPost(state_or_null: ?State) callconv(.c) c_int {
         .data = data,
         .visibility = visibility,
         .wake = wake,
+        .origin = .extension,
     } };
     const send = host.core.send orelse lua.raise(state, "ctx.post: no agent runs", .{});
     const result = send(host.core.ctx, arena, caller, to, &payload, interrupt);
@@ -15532,13 +15533,18 @@ test "ctx.history exposes posted entries with name, text and decoded data" {
             }
         };
         const entries = [_]Journal.Snapshot{
-            .{ .id = 1, .body = .{ .post = .{ .name = "test.sample", .data = "{\"n\":1}", .from = "s1/1" } } },
+            .{ .id = 1, .body = .{ .post = .{
+                .name = "test.sample",
+                .data = "{\"n\":1}",
+                .origin = .agent,
+                .from = "s1/1",
+            } } },
             .{ .id = 2, .body = .{ .post = .{
                 .name = "watch.changed",
                 .text = "changed",
                 .visibility = .agent,
             } } },
-            .{ .id = 3, .body = .{ .post = .{ .text = "note", .visibility = .user } } },
+            .{ .id = 3, .body = .{ .post = .{ .text = "note", .visibility = .user, .origin = .client } } },
         };
         var source: Source = .{ .entries = &entries };
         t.host.core = .{ .ctx = &source, .read_history = Source.read };
@@ -15548,12 +15554,14 @@ test "ctx.history exposes posted entries with name, text and decoded data" {
             \\  local all, n = ctx.history()
             \\  assert(n == 3 and #all == 3)
             \\  assert(all[1].kind == "post" and all[1].name == "test.sample")
-            \\  assert(all[1].data.n == 1 and all[1].from == "s1/1" and all[1].text == nil)
+            \\  assert(all[1].data.n == 1 and all[1].text == nil and all[1].from == nil)
+            \\  assert(all[1].origin == "agent" and all[1].from_agent == 1)
             \\  assert(all[1].visibility == nil)
             \\  assert(all[2].kind == "post" and all[2].name == "watch.changed" and all[2].text == "changed")
             \\  assert(all[2].visibility == "agent")
+            \\  assert(all[2].origin == "extension" and all[2].from_agent == nil)
             \\  assert(all[3].kind == "post" and all[3].text == "note" and all[3].name == nil and all[3].data == nil)
-            \\  assert(all[3].visibility == "user")
+            \\  assert(all[3].visibility == "user" and all[3].origin == "client")
             \\  local named, nn = ctx.history({ name = "test.sample" })
             \\  assert(nn == 1 and #named == 1 and named[1].id == "1")
             \\  local posts, pn = ctx.history({ kind = "post", from = 2 })

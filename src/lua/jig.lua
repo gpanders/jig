@@ -103,7 +103,9 @@ jig = {}
 ---@field text? string Presentation text, when the entry has one.
 ---@field thinking? string Present on `assistant` entries when non-empty.
 ---@field calls? jig.HistoryCall[] Present on `assistant` entries.
----@field from? string Present on `user` entries that another agent sent and on posted entries from an agent: the sender's agent id.
+---@field from? string Present on `user` entries that another agent sent: the sender's agent id.
+---@field origin? "agent"|"extension"|"client"|"jig" Present on posted entries: the kind of sender.
+---@field from_agent? integer Present on posted entries from an agent: the sender's agent number.
 ---@field call_id? string Present on `tool_result` entries.
 ---@field images? jig.HistoryImage[] Present on `tool_result` entries that carry images.
 ---@field source? string Present on `event` entries.

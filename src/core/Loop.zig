@@ -5061,20 +5061,21 @@ fn deliverPost(
 ) Core.Sending.Outcome {
     std.debug.assert(!(raw_post.wake or interrupt_now) or (raw_post.visibility != .user and raw_post.text.len > 0));
     const gpa = self.core.gpa;
+    std.debug.assert(raw_post.origin != .agent or sender != null);
     var post: Core.Post = .{
         .name = raw_post.name,
         .text = raw_post.text,
         .data = raw_post.data,
         .visibility = raw_post.visibility,
-        .from = "",
+        .origin = raw_post.origin,
     };
     post = post.dupe(gpa) catch return .{ .failed = "out of memory" };
-    if (sender) |by| {
+    if (raw_post.origin == .agent) if (sender) |by| {
         post.from = gpa.dupe(u8, by.id) catch {
             post.deinit(gpa);
             return .{ .failed = "out of memory" };
         };
-    }
+    };
     const time = self.clock();
     target.events.append(gpa, .{
         .input = .{ .post = post },

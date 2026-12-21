@@ -1823,9 +1823,13 @@ pub fn pushHistoryEntry(state: State, arena: std.mem.Allocator, entry: Journal.S
                     else => {},
                 }
             }
-            if (post.from.len > 0) {
-                lua.pushString(state, post.from);
-                c.lua_setfield(state, -2, "from");
+            lua.pushString(state, @tagName(post.origin));
+            c.lua_setfield(state, -2, "origin");
+            if (post.origin == .agent and post.from.len > 0) {
+                if (std.fmt.parseInt(u32, protocol.agentNumber(post.from), 10)) |number| {
+                    c.lua_pushinteger(state, number);
+                    c.lua_setfield(state, -2, "from_agent");
+                } else |_| {}
             }
             if (post.visibility != .both) {
                 lua.pushString(state, @tagName(post.visibility));

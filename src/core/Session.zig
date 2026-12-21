@@ -657,6 +657,7 @@ pub fn addPost(self: *Session, post: Core.Post, time: i64) !void {
         .text = post.text,
         .data = post.data,
         .visibility = post.visibility,
+        .origin = post.origin,
         .from = post.from,
     };
     var stored = try Journal.dupePost(gpa, entry);
@@ -720,6 +721,7 @@ fn postBody(arena: std.mem.Allocator, post: Journal.Post) !Journal.Snapshot.Body
         .name = if (post.name.len > 0) try arena.dupe(u8, post.name) else "",
         .text = if (post.text.len > 0) try arena.dupe(u8, post.text) else "",
         .data = if (post.data) |data| try arena.dupe(u8, data) else null,
+        .origin = post.origin,
         .from = if (post.from.len > 0) try arena.dupe(u8, post.from) else "",
         .visibility = post.visibility,
     } };
