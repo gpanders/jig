@@ -265,7 +265,7 @@ fn sendFn(
     defer self.leave();
     const caller: ?[]const u8 = if (agent_id.len > 0) agent_id else core.id;
     const mapped: Core.Sending.Payload = switch (payload) {
-        .text => |t| .{ .text = t },
+        .text => |t| .{ .post = .{ .text = t, .origin = .agent } },
         .event => |ev| .{ .event = .{
             .source = ev.source,
             .text = ev.text,

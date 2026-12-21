@@ -539,8 +539,8 @@ test "the body holds the model, the system prompt, each message and the tools" {
         .{ .tool_result = .{ .call_id = "call-1", .text = "a.txt" } },
         .{ .assistant = .{ .text = "one file", .tool_calls = &.{} } },
         .{ .event = .{ .source = "bash", .text = "job 1 \"x\" ended" } },
-        .{ .user = .{ .text = "check it", .from = "s" } },
-        .{ .user = .{ .text = "checked", .from = "s/2" } },
+        .{ .post = .{ .text = "check it", .from = "s" } },
+        .{ .post = .{ .text = "checked", .from = "s/2" } },
         .{ .post = .{ .name = "watch.changed", .text = "changed" } },
     };
     var body: std.Io.Writer.Allocating = .init(arena);

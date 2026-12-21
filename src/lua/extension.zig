@@ -15578,7 +15578,7 @@ test "ctx.history exposes posted entries with name, text and decoded data" {
     }
 }
 
-test "ctx.history sees prompt in run_start, pre-compaction entries, and child agent's own history" {
+test "ctx.history sees the prompt or task in run_start, pre-compaction entries, and child agent's own history" {
     var t: TestHost = undefined;
     try t.init(testing.io, .{});
     defer t.deinit();
@@ -15586,7 +15586,7 @@ test "ctx.history sees prompt in run_start, pre-compaction entries, and child ag
     try t.loadClean(
         \\seen = { starts = {}, sub = {} }
         \\jig.on("run_start", function(ctx)
-        \\  local last, n = ctx.history({ kind = "user", from = -1 })
+        \\  local last, n = ctx.history({ kind = ctx.agent.parent and "post" or "user", from = -1 })
         \\  if ctx.agent.parent then
         \\    table.insert(seen.sub, { count = n, text = last[1] and last[1].text, id = last[1] and last[1].id })
         \\  else
@@ -16151,8 +16151,8 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
 
             var sub_second: ?[]const provider.Message = null;
             for (script.requests.items) |req| {
-                if (req.messages.len >= 3 and req.messages[0] == .user and
-                    std.mem.find(u8, req.messages[0].user.text, "sub work") != null)
+                if (req.messages.len >= 3 and req.messages[0] == .post and
+                    std.mem.find(u8, req.messages[0].post.text, "sub work") != null)
                 {
                     sub_second = req.messages;
                 }

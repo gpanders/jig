@@ -4227,7 +4227,8 @@ pub const Core = struct {
     ) tools.Result {
         const sender = if (agent_id.len > 0) agent_id else (env.metadata.agent_id orelse self.id);
         const open = self.jobs.continuing(arena, sender) catch return tools.plainResult(arena, "out of memory", true);
-        return self.sendInternal(arena, sender, to, .{ .text = text }, interrupt, false, open);
+        const payload: Sending.Payload = .{ .post = .{ .text = text, .origin = .agent } };
+        return self.sendInternal(arena, sender, to, payload, interrupt, false, open);
     }
 
     /// Sends `payload`. With `open`, the sender's jobs in a continue step, the
@@ -4300,6 +4301,11 @@ pub const Core = struct {
                     try writer.print("sent to agent {d}", .{line.number});
                     detail.* = .{ .number = line.number, .agent = agent_id, .sent = true };
                 },
+                .held => {
+                    try writer.print("sent to agent {d}; it is held after an interrupt" ++
+                        " and reads the message when the user prompts it", .{line.number});
+                    detail.* = .{ .number = line.number, .agent = agent_id, .sent = true };
+                },
                 .below => |busy| {
                     const joins = if (busy) open else null;
                     const waiting = if (joins) |jobs| jobWaitingFor(arena, jobs, line.number) else null;
@@ -4328,17 +4334,18 @@ pub const Core = struct {
         return tools.agent.waitFor(arena, result, waits.items);
     }
 
-    /// Sends `text` from `caller` (an agent id, or null for the user) to `to`,
-    /// from any task but the loop's.
+    /// Posts `text` from the agent `caller` to `to`, from any task but the
+    /// loop's.
     pub fn sendFrom(
         self: *Core,
         arena: std.mem.Allocator,
-        caller: ?[]const u8,
+        caller: []const u8,
         to: []const u32,
         text: []const u8,
         interrupt: bool,
     ) tools.Result {
-        return self.sendInternal(arena, caller, to, .{ .text = text }, interrupt, false, null);
+        const payload: Sending.Payload = .{ .post = .{ .text = text, .origin = .agent } };
+        return self.sendInternal(arena, caller, to, payload, interrupt, false, null);
     }
 
     /// Sends a prompt or event payload from `caller` (an agent id, or null for
@@ -4553,7 +4560,6 @@ pub const Core = struct {
         answered: std.Io.Event = .unset,
 
         pub const Payload = union(enum) {
-            text: []const u8,
             event: EventPayload,
             post: PostPayload,
         };
@@ -4587,6 +4593,7 @@ pub const Core = struct {
             /// Sent to an agent below the sender that is busy (true) or
             /// that the message wakes (false). The sender may wait for it.
             below: bool,
+            held,
             failed: []const u8,
         };
     };
@@ -4607,7 +4614,7 @@ pub const Core = struct {
         };
         if (self.registerChild(arena, &spawned)) |err| return .{ .err = err };
         return switch (spawned.send_outcome) {
-            .sent, .below => .{ .ok = .{ .agent = agent_id, .number = number } },
+            .sent, .below, .held => .{ .ok = .{ .agent = agent_id, .number = number } },
             .failed => |reason| .{ .err = reason },
         };
     }
@@ -15236,12 +15243,12 @@ test "a child agent at the depth limit runs in a fresh context without agent__sp
         const task = tools.agent.preamble ++ "\n\nfind x";
         const sub = harness.script.answered(2).?;
         try testing.expectStringStartsWith(sub.system, "<section name=\"jig\">\nsub system\n");
-        try expectMessages(&.{.{ .user = .{ .text = task, .from = "s" } }}, sub.messages);
+        try expectMessages(&.{.{ .post = .{ .text = task, .from = "s" } }}, sub.messages);
         try testing.expect(!hasTool(sub.tools, "agent__spawn"));
         try testing.expect(hasTool(sub.tools, "agent__message"));
         try testing.expect(hasTool(sub.tools, "agent__interrupt"));
         try expectMessages(&.{
-            .{ .user = .{ .text = task, .from = "s" } },
+            .{ .post = .{ .text = task, .from = "s" } },
             .{
                 .assistant = .{
                     .text = "let me see",
@@ -16108,7 +16115,7 @@ test "a child agent with agent__spawn starts a child agent above the depth limit
         try testing.expect(std.mem.find(u8, outer.system, "# agents") != null);
         const inner = harness.script.answered(4).?;
         try expectMessages(
-            &.{.{ .user = .{ .text = tools.agent.preamble ++ "\n\ninner", .from = "s/1" } }},
+            &.{.{ .post = .{ .text = tools.agent.preamble ++ "\n\ninner", .from = "s/1" } }},
             inner.messages,
         );
         try testing.expect(!hasTool(inner.tools, "agent__spawn"));
@@ -16240,7 +16247,7 @@ test "jig.limits.agents caps active child agents, and a child agent started outs
 
             var many: [tools.agent.max_recipients + 1]u32 = undefined;
             @memset(&many, 1);
-            const sent = harness.core.sendFrom(arena, null, &many, "ping", false);
+            const sent = harness.core.sendFrom(arena, harness.core.id, &many, "ping", false);
             try testing.expect(sent.is_error);
             try testing.expectEqualStrings("not sent: at most 64 recipients per message", sent.text);
         }
@@ -16367,7 +16374,7 @@ test "parallel disallowed tool calls do not run in a child agent" {
         try harness.runAndWake("go");
 
         try expectMessages(&.{
-            .{ .user = .{ .text = tools.agent.preamble ++ "\n\nfind x", .from = "s" } },
+            .{ .post = .{ .text = tools.agent.preamble ++ "\n\nfind x", .from = "s" } },
             .{ .assistant = .{ .text = "", .tool_calls = &calls } },
             .{ .tool_result = .{ .call_id = "sub-1", .text = "not run: this agent cannot use the tool" } },
             .{ .tool_result = .{ .call_id = "sub-2", .text = "not run: this agent cannot use the tool" } },
@@ -16433,8 +16440,8 @@ test "an agent call sends the task as a message from the caller, and the child a
 
         const task = harness.script.answered(2).?.messages;
         try testing.expectEqual(1, task.len);
-        try testing.expectEqualStrings(harness.core.id, task[0].user.from);
-        try testing.expectStringEndsWith(task[0].user.text, "look");
+        try testing.expectEqualStrings(harness.core.id, task[0].post.from);
+        try testing.expectStringEndsWith(task[0].post.text, "look");
     }
 }
 
@@ -16492,8 +16499,8 @@ test "a lua script with background = false runs agent__spawn and agent__message 
         try harness.waitIdle(harness.core.id);
 
         const again = harness.script.answered(2).?.messages;
-        const sent: provider.Prompt = .{ .text = "second", .from = harness.core.id };
-        try testing.expectEqualDeep(sent, again[again.len - 1].user);
+        const sent: provider.Posted = .{ .text = "second", .from = harness.core.id };
+        try testing.expectEqualDeep(sent, again[again.len - 1].post);
         const after_lua = harness.script.answered(3).?.messages;
         try testing.expectEqualStrings(
             "agent 1 finished\n\none|agent 1 finished\n\ntwo",
@@ -17674,11 +17681,11 @@ fn messageLines(io: std.Io, unload: Core.Unload) !void {
     try testing.expect(!try failedCall(&harness.log, "m2"));
     const again = harness.script.answered(5).?.messages;
     try testing.expectEqualDeep(
-        Message{ .user = .{ .text = "again", .from = harness.core.id } },
+        Message{ .post = .{ .text = "again", .from = harness.core.id } },
         again[again.len - 1],
     );
-    for (again) |message| if (message == .user) {
-        try testing.expect(!std.mem.eql(u8, message.user.text, "nobody"));
+    for (again) |message| if (message == .post) {
+        try testing.expect(!std.mem.eql(u8, message.post.text, "nobody"));
     };
     const ended = harness.script.answered(6).?.messages;
     try testing.expect(jobEventEndsWith(ended[ended.len - 1], "agent 1 finished\n\nlooked again"));
@@ -17761,10 +17768,10 @@ fn messagesJoin(io: std.Io, unload: Core.Unload) !void {
     try testing.expectEqualStrings("sent to agent 1; job 1 waits for it", results[results.len - 1].tool_result.text);
     const second = harness.script.answered(4).?.messages;
     const taken = second[second.len - 2 ..];
-    for (taken) |msg| try testing.expectEqualStrings(harness.core.id, msg.user.from);
-    const first_at: usize = if (std.mem.eql(u8, taken[0].user.text, "first")) 0 else 1;
-    try testing.expectEqualStrings("first", taken[first_at].user.text);
-    try testing.expectEqualStrings("second", taken[1 - first_at].user.text);
+    for (taken) |msg| try testing.expectEqualStrings(harness.core.id, msg.post.from);
+    const first_at: usize = if (std.mem.eql(u8, taken[0].post.text, "first")) 0 else 1;
+    try testing.expectEqualStrings("first", taken[first_at].post.text);
+    try testing.expectEqualStrings("second", taken[1 - first_at].post.text);
     const ended = harness.script.answered(5).?.messages;
     try testing.expect(jobEventEndsWith(ended[ended.len - 1], "agent 1 finished\n\ndone"));
     try testing.expectEqual(6, harness.script.count());
@@ -17859,7 +17866,7 @@ fn messageOwnership(io: std.Io, unload: Core.Unload) !void {
     const from = try std.mem.concat(arena, u8, &.{ harness.core.id, "/1" });
     for ([_]usize{ 9, 10 }) |step| {
         const messages = harness.script.answered(step).?.messages;
-        try testing.expectEqualDeep(Message{ .user = .{ .text = "more", .from = from } }, messages[messages.len - 1]);
+        try testing.expectEqualDeep(Message{ .post = .{ .text = "more", .from = from } }, messages[messages.len - 1]);
     }
     const woken = harness.script.answered(11).?.messages;
     try testing.expect(jobEventEndsWith(woken[woken.len - 1], "agent 3 finished\n\nthree again"));
@@ -18021,7 +18028,10 @@ fn operationPermissions(io: std.Io, unload: Core.Unload) !void {
             .wait => harness.core.waitFrom(arena, row.caller, row.target, &abort),
             .interrupt => harness.core.interruptFrom(arena, row.caller, row.target, null),
             .stop => harness.core.stopFrom(arena, row.caller, row.target),
-            .send => harness.core.sendFrom(arena, row.caller, &.{row.target}, "hi", true),
+            .send => send: {
+                const caller = row.caller orelse return error.TestUnexpectedResult;
+                break :send harness.core.sendFrom(arena, caller, &.{row.target}, "hi", true);
+            },
         };
         testing.expectEqualStrings(row.text, result.text) catch |err| {
             std.debug.print("{t} from {?s} on agent {d}\n", .{ row.op, row.caller, row.target });
@@ -18082,8 +18092,8 @@ test "agent__message with interrupt steers a running child agent" {
 
         try testing.expect(!try failedCall(&harness.log, "m"));
         const steered = harness.script.answered(3).?.messages;
-        const sent: provider.Prompt = .{ .text = "turn", .from = harness.core.id };
-        try testing.expectEqualDeep(sent, steered[steered.len - 1].user);
+        const sent: provider.Posted = .{ .text = "turn", .from = harness.core.id };
+        try testing.expectEqualDeep(sent, steered[steered.len - 1].post);
         const woken = harness.script.answered(5).?.messages;
         try testing.expect(jobEventEndsWith(woken[woken.len - 1], "agent 1 finished\n\nsteered"));
         try testing.expectEqual(1, harness.log.count(.agent_started));
@@ -18507,7 +18517,7 @@ fn stopReach(io: std.Io, unload: Core.Unload, first: enum { stop, interrupt }) !
     try testing.expectEqual(9, harness.script.count());
 }
 
-test "interrupt returns a typed prompt and an agent message in queue order, the message in its frame" {
+test "interrupt returns typed prompts, and the agent reads agent messages after the user prompts it" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -18545,6 +18555,7 @@ fn interruptReturns(io: std.Io, unload: Core.Unload) !void {
         .{ .text = &.{"working"}, .wait_for_abort = true, .prompt = "first" },
         // 3: the root, woken by job 1
         .{ .text = &.{"noted"}, .prompt = "go" },
+        .{ .text = &.{"read"}, .prompt = "first" },
     }, options);
     defer harness.deinit();
     harness.log.skip = protocol_testing.isActionState;
@@ -18572,16 +18583,39 @@ fn interruptReturns(io: std.Io, unload: Core.Unload) !void {
     var never: Latch = .{};
     var waiting = try io.concurrent(Core.waitFrom, .{ harness.core, wait_arena.allocator(), null, 1, &never });
     const interrupted = harness.core.interruptFrom(arena, null, 1, null);
-    try testing.expectEqualStrings(
-        "interrupted agent 1. These prompts were in its queue:\n\ntyped\n\n" ++
-            "<message from-agent=\"0\">from the root</message>",
-        interrupted.text,
-    );
+    try testing.expectEqualStrings("interrupted agent 1. These prompts were in its queue:\n\ntyped", interrupted.text);
     const waited = waiting.await(io);
     try testing.expectStringStartsWith(waited.text, "agent 1 finished\n\nworking");
     try harness.script.waitForCount(4);
     try harness.waitIdle(harness.core.id);
     try testing.expectEqual(4, harness.script.count());
+
+    const held = harness.core.sendFrom(arena, harness.core.id, &.{1}, "again", false);
+    try testing.expect(!held.is_error);
+    try testing.expectEqualStrings(
+        "sent to agent 1; it is held after an interrupt and reads the message when the user prompts it",
+        held.text,
+    );
+    try testing.expectEqual(4, harness.script.count());
+    try testing.expectEqual(0, jobs.runningFor(harness.core.id));
+
+    const resume_child: Request.Method = .{ .prompt_send = .{
+        .agent = try testing.allocator.dupe(u8, UnloadDir.sid ++ "/1"),
+        .text = try testing.allocator.dupe(u8, "resume"),
+    } };
+    try testing.expectEqual(.ok, try harness.roundTrip(resume_child));
+    try harness.script.waitForCount(5);
+    const read = harness.request(4).messages;
+    try testing.expectEqualStrings("resume", read[read.len - 1].user.text);
+    var posted: [2][]const u8 = undefined;
+    var count: usize = 0;
+    for (read) |message| if (message == .post and message.post.from.len > 0) {
+        if (count < posted.len) posted[count] = message.post.text;
+        count += 1;
+    };
+    try testing.expectEqual(3, count);
+    try testing.expectStringEndsWith(posted[0], "first");
+    try testing.expectEqualStrings("from the root", posted[1]);
 }
 
 test "a prompt queued on a child agent at run end keeps its owner job active until the next run finishes" {
@@ -18999,7 +19033,7 @@ test "a message to a running child agent reaches it at its next turn boundary an
         for (harness.script.answered(1).?.messages[1..]) |msg| try testing.expect(msg != .user);
         const second = harness.script.answered(4).?.messages;
         try testing.expectEqualDeep(
-            Message{ .user = .{ .text = "also check b", .from = harness.core.id } },
+            Message{ .post = .{ .text = "also check b", .from = harness.core.id } },
             second[second.len - 1],
         );
         try testing.expect(second[second.len - 2] == .tool_result);
@@ -19008,7 +19042,7 @@ test "a message to a running child agent reaches it at its next turn boundary an
     }
 }
 
-test "a child agent's message to its parent runs the parent with the prompt and makes no job" {
+test "a child agent's message to its parent runs the parent with the post and makes no job" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -19055,11 +19089,11 @@ test "a child agent's message to its parent runs the parent with the prompt and 
 
         const asked = harness.script.answered(3).?.messages;
         try testing.expectEqualStrings("sent to agent 0", asked[asked.len - 1].tool_result.text);
-        const prompt: Message = .{ .user = .{ .text = "which file?", .from = "s/1" } };
+        const prompt: Message = .{ .post = .{ .text = "which file?", .from = "s/1" } };
         var prompted = false;
         for ([_]usize{ 4, 5 }) |step| {
             for (harness.script.answered(step).?.messages) |msg| {
-                if (std.meta.eql(std.meta.activeTag(msg), .user) and std.mem.eql(u8, msg.user.from, "s/1")) {
+                if (msg == .post and std.mem.eql(u8, msg.post.from, "s/1")) {
                     try testing.expectEqualDeep(prompt, msg);
                     prompted = true;
                 }
@@ -20063,7 +20097,7 @@ test "after a restart, the child agents of the session's files are in the tree, 
     }
 }
 
-test "a message is a prompt from its sender, framed only in the model request, and keeps its sender after a restart" {
+test "a message is a post from its sender, framed only in the model request, and keeps its sender after a restart" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -20117,7 +20151,7 @@ fn messageFromSender(io: std.Io, unload: Core.Unload) !void {
         try harness.waitIdle(harness.core.id);
 
         const messages = harness.script.answered(5).?.messages;
-        try testing.expectEqualDeep(provider.Prompt{ .text = "again", .from = sid }, messages[messages.len - 1].user);
+        try testing.expectEqualDeep(provider.Posted{ .text = "again", .from = sid }, messages[messages.len - 1].post);
 
         const replay: Request.Method = .{ .replay = .{ .agent = try testing.allocator.dupe(u8, child_id) } };
         try harness.sendFrom(replayed.deliveries(), replay);
@@ -26399,7 +26433,7 @@ test "message with duplicate recipient numbers sends once" {
         var pings: usize = 0;
         for (harness.script.requests.items) |req| {
             for (req.messages) |msg| switch (msg) {
-                .user => |prompt| if (std.mem.eql(u8, prompt.text, "ping")) {
+                .post => |post| if (std.mem.eql(u8, post.text, "ping")) {
                     pings += 1;
                 },
                 else => {},
@@ -27092,7 +27126,7 @@ test "a wait on a reply ends when its waiter aborts" {
     try testing.expect(!reply.waitDone(&abort, null));
 }
 
-test "a full-queue send failure from an ancestor cleans up safely" {
+test "a full event list send failure from an ancestor cleans up safely" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -27132,25 +27166,18 @@ test "a full-queue send failure from an ancestor cleans up safely" {
         try harness.waitQuiescent(child_id);
         try harness.waitQuiescent(harness.core.id);
 
-        const hold_res = harness.core.sendPayloadFrom(arena, null, &.{1}, .{ .text = "hold" }, false, true);
+        const hold_res = harness.core.sendFrom(arena, harness.core.id, &.{1}, "hold", false);
         try testing.expect(!hold_res.is_error);
         try harness.script.waitForCount(5);
 
-        for (0..Core.max_queued) |_| {
-            const q = harness.core.sendPayloadFrom(arena, null, &.{1}, .{ .text = "fill" }, false, true);
+        for (0..Core.max_events) |_| {
+            const q = harness.core.sendFrom(arena, harness.core.id, &.{1}, "fill", false);
             try testing.expect(!q.is_error);
         }
 
-        const refused = harness.core.sendPayloadFrom(
-            arena,
-            harness.core.id,
-            &.{1},
-            .{ .text = "overflow" },
-            false,
-            true,
-        );
+        const refused = harness.core.sendFrom(arena, harness.core.id, &.{1}, "overflow", false);
         try testing.expect(refused.is_error);
-        try testing.expectEqualStrings("not sent to agent 1: the queue of agent 1 is full", refused.text);
+        try testing.expectEqualStrings("not sent to agent 1: the event list is full", refused.text);
 
         harness.script.release();
         try harness.waitQuiescent(child_id);
@@ -27766,7 +27793,7 @@ fn testIdleCompressRootAndChild(io: std.Io, unload: Core.Unload) !void {
 
     const answered = harness.script.answered(6) orelse return error.TestUnexpectedResult;
     const child_msgs = answered.messages;
-    try testing.expectEqualStrings("wake up", child_msgs[child_msgs.len - 1].user.text);
+    try testing.expectEqualStrings("wake up", child_msgs[child_msgs.len - 1].post.text);
 }
 
 test "idle compression trims and compresses root and child, replays gz, and inflates on resume" {

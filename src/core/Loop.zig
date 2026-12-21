@@ -2834,12 +2834,6 @@ fn refreshCustomActions(self: *Loop) bool {
     return true;
 }
 
-/// Whether the queue of `agent` holds a prompt from the user.
-fn hasUserPrompts(agent: *const Node) bool {
-    for (agent.queued.items) |queued| if (queued.prompt.from.len == 0) return true;
-    return false;
-}
-
 /// Contextual core actions that `agent` can run now: `recall`, `send_now`,
 /// `interrupt`, `compact`, and `stop`.
 fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) []const actions.Available {
@@ -2853,10 +2847,8 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
         return buffer[0..count];
     }
     if (agent.queued.items.len > 0) {
-        if (hasUserPrompts(agent)) {
-            buffer[count] = actions.recall;
-            count += 1;
-        }
+        buffer[count] = actions.recall;
+        count += 1;
         const steerable = !agent.machine().interrupted and agent.pending_interrupt != .stop;
         if (agent.isActive() and !self.tree.stopping and steerable) {
             buffer[count] = actions.send_now;
@@ -3004,10 +2996,10 @@ fn runAction(
         return true;
     }
     if (std.mem.eql(u8, name, actions.recall.name)) {
-        if (!hasUserPrompts(agent)) return false;
+        if (agent.queued.items.len == 0) return false;
         agent.return_to = caller_serial;
         const before = agent.queued.items.len;
-        self.returnQueued(agent, true);
+        self.returnQueued(agent);
         self.advanceAgent(agent, .{ .unqueued = @intCast(before - agent.queued.items.len) });
         self.publish();
         return true;
@@ -4895,7 +4887,8 @@ fn deliverMessage(self: *Loop, sending: *Core.Sending) void {
                 return;
             },
         };
-        if (wakes(sending.payload) and target.parent() != null and target.machine().quiescent()) waking += 1;
+        const quiet = target.machine().quiescent() and !target.machine().waitsForPrompt();
+        if (wakes(sending.payload) and target.parent() != null and quiet) waking += 1;
         targets[count] = target;
         count += 1;
     }
@@ -4920,7 +4913,6 @@ fn deliverMessage(self: *Loop, sending: *Core.Sending) void {
 /// Whether `payload` starts a run of an idle recipient.
 fn wakes(payload: Core.Sending.Payload) bool {
     return switch (payload) {
-        .text => true,
         .event => |raw| raw.run_if_idle,
         .post => |raw| raw.wake,
     };
@@ -4949,7 +4941,6 @@ fn checkRecipient(self: *Loop, sender: ?*Node, number: u32, sending: *const Core
         .agent_limit => .{ .refused = "maximum active agents reached" },
     };
     const needs_model = switch (sending.payload) {
-        .text => true,
         .event => false,
         .post => |raw| raw.wake,
     };
@@ -4957,12 +4948,7 @@ fn checkRecipient(self: *Loop, sender: ?*Node, number: u32, sending: *const Core
     if (!target.machine().busy() and !self.load(target)) {
         return notSent("could not load agent {d}", arena, .{number});
     }
-    switch (sending.payload) {
-        .text => if (target.queued.items.len >= Core.max_queued) {
-            return notSent("the queue of agent {d} is full", arena, .{number});
-        },
-        .event, .post => if (sentEvents(target) >= Core.max_events) return .{ .refused = "the event list is full" },
-    }
+    if (sentEvents(target) >= Core.max_events) return .{ .refused = "the event list is full" };
     return .{ .target = target };
 }
 
@@ -4970,7 +4956,7 @@ fn notSent(comptime format: []const u8, arena: Allocator, args: anytype) Recipie
     return .{ .refused = arena.print(format, args) catch "out of memory" };
 }
 
-/// Sends the message or event of `sending` from `sender` (null for the user)
+/// Sends the post of `sending` from `sender` (null for the user)
 /// to the agent `number`.
 fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sending) Core.Sending.Outcome {
     return switch (self.checkRecipient(sender, number, sending)) {
@@ -4983,52 +4969,20 @@ fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sendin
 fn deliverTo(self: *Loop, sender: ?*Node, target: *Node, sending: *const Core.Sending) Core.Sending.Outcome {
     const was_quiescent = target.machine().quiescent();
     var outcome: Core.Sending.Outcome = .sent;
-    if (wakes(sending.payload) or !was_quiescent) {
+    if (wakes(sending.payload) and was_quiescent and target.machine().waitsForPrompt()) {
+        outcome = .held;
+    } else if (wakes(sending.payload) or !was_quiescent) {
         if (sender) |by| if (isBelow(target, by)) {
             outcome = .{ .below = !was_quiescent };
         };
     }
 
     const result = switch (sending.payload) {
-        .text => |raw_text| self.deliverText(sender, target, target.number, raw_text, sending, outcome),
         .event => |raw_event| self.deliverSentEvent(target, raw_event, sending.interrupt, outcome),
         .post => |raw_post| self.deliverPost(sender, target, raw_post, sending.interrupt, outcome),
     };
     if (target.machine().quiescent()) self.finishWork(target);
     return result;
-}
-
-fn deliverText(
-    self: *Loop,
-    sender: ?*Node,
-    target: *Node,
-    number: u32,
-    raw_text: []const u8,
-    sending: *const Core.Sending,
-    outcome: Core.Sending.Outcome,
-) Core.Sending.Outcome {
-    const gpa = self.core.gpa;
-    const text = gpa.dupe(u8, raw_text) catch {
-        return .{ .failed = "out of memory" };
-    };
-    const from: []const u8 = if (sender) |by|
-        if (by != target)
-            gpa.dupe(u8, by.id) catch {
-                gpa.free(text);
-                return .{ .failed = "out of memory" };
-            }
-        else
-            ""
-    else
-        "";
-    const prompt: provider.Prompt = .{ .text = text, .from = from };
-    if (!self.enqueue(target, prompt)) {
-        prompt.deinit(gpa);
-        return failed("the queue of agent {d} is full", sending.arena, .{number});
-    }
-    self.prompted(target);
-    if (sending.interrupt) _ = self.steer(target);
-    return outcome;
 }
 
 fn deliverSentEvent(
@@ -5244,10 +5198,6 @@ fn promptsText(arena: Allocator, prompts: []const Queued, done: []const u8, numb
     return out.written();
 }
 
-fn failed(comptime format: []const u8, arena: Allocator, args: anytype) Core.Sending.Outcome {
-    return .{ .failed = arena.print(format, args) catch "out of memory" };
-}
-
 /// The last assistant text in the history of `session`, trimmed.
 fn lastText(session: *const Session) []const u8 {
     const messages = session.history.items(.message);
@@ -5372,7 +5322,7 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     const sending: Core.Sending = .{
         .sender = parent.id,
         .to = &.{child.number},
-        .payload = .{ .text = spawn.task },
+        .payload = .{ .post = .{ .text = spawn.task, .origin = .agent } },
         .arena = spawn.arena,
     };
     spawn.send_outcome = self.sendOne(parent, child.number, &sending);
@@ -5614,7 +5564,7 @@ fn unloadQuiescent(self: *Loop) void {
 
 /// Returns the queued prompts of `agent` and drops its pending events.
 fn dropInput(self: *Loop, agent: *Node) void {
-    self.returnQueued(agent, false);
+    self.returnQueued(agent);
     for (agent.events.items) |event| event.deinit(self.core.gpa);
     agent.events.clearRetainingCapacity();
 }
@@ -5807,7 +5757,7 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
             self.takeInput(agent, hook_prompts, queued) catch return .out_of_memory;
         },
         .return_prompts => {
-            self.returnQueued(agent, false);
+            self.returnQueued(agent);
             self.publish();
         },
         .notice => |problem| self.executeNotice(agent, problem),
@@ -6356,8 +6306,6 @@ fn stop(self: *Loop) void {
     self.interruptStopped(self.tree.stop(null));
 }
 
-/// Clears the queue of `agent` and sends the text of the user's prompts in
-/// it back to its subscribers. With `keep_messages`, the prompts from other
 fn validatePromptImages(images: []const tools.content.Image) ?[]const u8 {
     if (images.len > tools.content.max_prompt_images) {
         return "too many images on one prompt";
@@ -6376,8 +6324,8 @@ fn validatePromptImages(images: []const tools.content.Image) ?[]const u8 {
     return null;
 }
 
-/// Sends queued prompts back to the editor, keeping agent messages if asked.
-fn returnQueued(self: *Loop, agent: *Node, keep_messages: bool) void {
+/// Sends queued prompts back to the editor.
+fn returnQueued(self: *Loop, agent: *Node) void {
     const gpa = self.core.gpa;
     const to_serial = agent.return_to;
     agent.return_to = null;
@@ -6388,7 +6336,6 @@ fn returnQueued(self: *Loop, agent: *Node, keep_messages: bool) void {
     assert(taken.len <= Core.max_queued);
     var parts: [Core.max_queued][]const u8 = undefined;
     var returned: usize = 0;
-    var kept: usize = 0;
     {
         agent.queued.lockPointers();
         defer agent.queued.unlockPointers();
@@ -6400,7 +6347,6 @@ fn returnQueued(self: *Loop, agent: *Node, keep_messages: bool) void {
         var image_oom = false;
         for (taken) |queued| {
             const prompt = queued.prompt;
-            if (prompt.from.len > 0) continue;
             const has_text = std.mem.trim(u8, prompt.text, &std.ascii.whitespace).len > 0;
             if (!has_text and prompt.images.len == 0) continue;
             if (has_text) {
@@ -6437,28 +6383,14 @@ fn returnQueued(self: *Loop, agent: *Node, keep_messages: bool) void {
             break :blk &.{};
         };
         self.clients.sendReturned(gpa, agent.id, @intCast(taken.len), text, images_slice, to_serial);
-        for (taken) |queued| {
-            if (keep_messages and queued.prompt.from.len > 0) {
-                taken[kept] = queued;
-                kept += 1;
-            } else {
-                queued.prompt.deinit(gpa);
-            }
-        }
+        for (taken) |queued| queued.prompt.deinit(gpa);
     }
-    agent.queued.shrinkRetainingCapacity(kept);
-    for (agent.queued.items) |queued| {
-        const message = queuedPrompt(gpa, queued) catch {
-            self.lose(agent, .queued_prompt);
-            continue;
-        };
-        self.sendTo(agent, message);
-    }
+    agent.queued.clearRetainingCapacity();
 }
 
 fn queuedPrompt(gpa: Allocator, queued: Queued) Allocator.Error!protocol.Message {
     const copy = try queued.prompt.dupe(gpa);
-    return .{ .queued_prompt = .{ .id = queued.id, .text = copy.text, .from = copy.from, .images = copy.images } };
+    return .{ .queued_prompt = .{ .id = queued.id, .text = copy.text, .images = copy.images } };
 }
 
 /// Sends the method result for `reply`.

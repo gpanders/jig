@@ -201,6 +201,7 @@ pub const Scripted = struct {
         if (self.taken.bit_length < self.steps.len) try self.taken.resize(arena, self.steps.len, false);
         const first: []const u8 = for (request.messages) |message| switch (message) {
             .user => |prompt| break prompt.text,
+            .post => |post| break post.text,
             else => {},
         } else "";
         for (self.steps, 0..) |step, index| {

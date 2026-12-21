@@ -1758,10 +1758,6 @@ pub fn pushHistoryEntry(state: State, arena: std.mem.Allocator, entry: Journal.S
         .user => |prompt| {
             lua.pushString(state, prompt.text);
             c.lua_setfield(state, -2, "text");
-            if (prompt.from.len > 0) {
-                lua.pushString(state, prompt.from);
-                c.lua_setfield(state, -2, "from");
-            }
         },
         .summary => |text| {
             lua.pushString(state, text);

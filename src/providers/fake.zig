@@ -256,6 +256,7 @@ pub const Fake = struct {
             index -= 1;
             switch (messages[index]) {
                 .user => |prompt| return prompt.text,
+                .post => |post| return post.text,
                 else => {},
             }
         }

@@ -280,6 +280,11 @@ fn requestStop(self: *Agent) void {
     self.waiting_for_user = true;
 }
 
+/// Whether the agent holds waiting input until the user prompts it.
+pub fn waitsForPrompt(self: *const Agent) bool {
+    return self.waiting_for_user;
+}
+
 /// Whether the input that waits may start a run.
 fn mayRunAgain(self: *const Agent) bool {
     return !self.stopping and !self.pausing and !self.interrupted and !self.out_of_memory;

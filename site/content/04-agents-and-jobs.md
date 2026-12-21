@@ -50,6 +50,8 @@ Three operations end work early. They differ in what continues afterwards.
 
 Interrupt is the safe default. It is what `esc` does in the TUI. Use stop when work must not continue. Stopping the session stops every agent in it.
 
+After an interrupt or a stop, the agent is held until the user prompts it again. Messages, posts, and job results that arrive in the meantime wait for that prompt. Without the hold, a child's reply or a finished build would start the agent again a moment after the user stopped it. A message to a held agent opens no job. A run that runs out of memory or a compaction that fails also holds the agent, so a failure does not repeat in a loop.
+
 Each run has one abort signal. Model requests, tool calls, hooks, and network lookups in the run all check it, so an interrupt ends all of them promptly.
 
 The figure below runs the real tree and agent state machines, compiled to WebAssembly. It steps through spawns, a limit, a refused interrupt, an interrupt, and a stop.

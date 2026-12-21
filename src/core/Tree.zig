@@ -185,7 +185,8 @@ pub fn Tree(comptime Node: type) type {
             if (send.interrupt and from != to and !self.isBelow(to, from)) return .not_below;
             const recipient = self.agent(to);
             if (self.stopping or recipient.stopping) return .stopping;
-            if (send.wakes and to != 0 and recipient.quiescent() and self.atAgentLimit(limits)) return .agent_limit;
+            const starts = send.wakes and recipient.quiescent() and !recipient.waitsForPrompt();
+            if (starts and to != 0 and self.atAgentLimit(limits)) return .agent_limit;
             return null;
         }
 
@@ -467,6 +468,22 @@ test "a message that wakes a quiescent child is refused at the agent limit" {
     try testing.expectEqual(null, tree.refusal(0, 2, .{}, .{ .agents = 1 }));
     try testing.expectEqual(null, tree.refusal(0, 1, .{ .wakes = true }, .{ .agents = 1 }));
     try testing.expectEqual(null, tree.refusal(1, 0, .{ .wakes = true }, .{ .agents = 1 }));
+}
+
+test "a message to a child held after a stop is not refused at the agent limit" {
+    var tree: Test = .init(0, 3);
+    defer tree.deinit(testing.allocator);
+    _ = try spawnBusy(&tree, 1, 0, .{});
+    try tree.reserve(testing.allocator);
+    try testing.expectEqual(.started, tree.spawn(2, 0, 2, .{}, 3));
+    var buffer: [Agent.max_commands]Agent.Command = undefined;
+    var out: Agent.Commands = .initBuffer(&buffer);
+    tree.handle(2, .{ .hold = true }, &out);
+    tree.handle(2, .event_added, &out);
+    try expectStopped(tree.stop(2), &.{2});
+    tree.handle(2, .{ .interrupt = .stop }, &out);
+    try testing.expect(tree.agent(2).quiescent());
+    try testing.expectEqual(null, tree.refusal(0, 2, .{ .wakes = true }, .{ .agents = 1 }));
 }
 
 test "a stopping agent refuses messages, and after shutdown every agent does" {

@@ -188,7 +188,8 @@ pub const User = struct {
     parent: ?u32,
     time: i64,
     text: []const u8,
-    /// The sender's agent id. Null for the user.
+    /// The sending agent's id. A record with a sender reads as a post from
+    /// that agent.
     from: ?[]const u8 = null,
     images: []const content.Image = &.{},
     artifacts: []const Display.Artifact = &.{},
@@ -1221,17 +1222,22 @@ pub fn read(arena: Allocator, text: []const u8) ParseError!File {
     return readLines(true, arena, text, null, null);
 }
 
+/// The message of `record`: a post when an agent sent it, or a prompt.
+fn userMessage(arena: Allocator, source: ?ArtifactSource, record: User) Allocator.Error!Message {
+    if (record.from) |from| return .{ .post = .{ .from = from, .text = record.text } };
+    return .{ .user = .{
+        .text = record.text,
+        .images = try hydrateUserImagesArena(arena, source, record.images, record.artifacts),
+    } };
+}
+
 fn recordToMessage(
     arena: Allocator,
     record: Record,
     source: ?ArtifactSource,
 ) Allocator.Error!?struct { id: u32, message: Message } {
     return switch (record) {
-        .user => |r| .{ .id = r.id, .message = .{ .user = .{
-            .text = r.text,
-            .from = r.from orelse "",
-            .images = try hydrateUserImagesArena(arena, source, r.images, r.artifacts),
-        } } },
+        .user => |r| .{ .id = r.id, .message = try userMessage(arena, source, r) },
         .assistant => |r| blk: {
             const calls = try arena.alloc(provider.ToolCall, r.calls.len);
             for (calls, r.calls) |*call, stored| call.* = .{
@@ -1832,12 +1838,7 @@ fn parseLinearReader(
                     };
                     return err;
                 };
-                const prompt: provider.Prompt = .{
-                    .text = record.text,
-                    .from = record.from orelse "",
-                    .images = try hydrateUserImagesArena(arena, source, record.images, record.artifacts),
-                };
-                try appendOwned(gpa, &history, record.id, .{ .user = prompt });
+                try appendOwned(gpa, &history, record.id, try userMessage(arena, source, record));
                 last_time_ms = @max(last_time_ms, record.time);
                 resume_run = false;
                 deep.deinit(gpa, restart_jobs);
@@ -4188,7 +4189,6 @@ pub fn userWithArtifacts(
         .parent = self.leaf,
         .time = time,
         .text = prompt.text,
-        .from = if (prompt.from.len > 0) prompt.from else null,
         .images = if (artifacts.len > 0) &.{} else prompt.images,
         .artifacts = artifacts,
     });
@@ -4745,29 +4745,28 @@ test "a session that was written loads with the same history, selection and tota
     );
 }
 
-test "a prompt from an agent keeps its sender when the session loads and is read" {
+test "a prompt record from an agent loads and reads as a post from that agent" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var journal: Journal = undefined;
-    try journal.create(testing.io, tmp.dir, test_id, "/work");
-    _ = try journal.user(.{ .text = "go" }, 0);
-    _ = try journal.user(.{ .text = "again", .from = "s/2" }, 0);
-    const parsed = try read(arena, try journal.snapshot(arena));
-    journal.close();
-    try testing.expectEqual(null, parsed.path[0].user.from);
-    try testing.expectEqualStrings("s/2", parsed.path[1].user.from.?);
-
-    var reopened: Journal = undefined;
-    const loaded = try reopened.open(testing.allocator, testing.io, tmp.dir, test_id, null);
+    const text =
+        \\{"type":"session","version":1,"id":"20260102T030405-0123abcd","cwd":"/work","time":0}
+        \\{"type":"user","id":0,"parent":null,"time":0,"text":"go"}
+        \\{"type":"user","id":1,"parent":0,"time":0,"text":"again","from":"s/2"}
+        \\
+    ;
+    var loaded = try parse(testing.allocator, text);
     defer loaded.deinit(testing.allocator);
-    defer reopened.close();
     try expectHistory(&.{
         .{ .user = .{ .text = "go" } },
-        .{ .user = .{ .text = "again", .from = "s/2" } },
+        .{ .post = .{ .text = "again", .from = "s/2" } },
     }, loaded.history.items(.message));
+
+    const snaps = try branchSnapshots(arena, text, null, false, null);
+    try testing.expectEqualStrings("go", snaps[0].body.user.text);
+    try testing.expectEqualStrings("again", snaps[1].body.post.text);
+    try testing.expectEqual(Post.Origin.agent, snaps[1].body.post.origin);
+    try testing.expectEqualStrings("s/2", snaps[1].body.post.from);
 }
 
 test "reopened session continues appending to one parent chain" {

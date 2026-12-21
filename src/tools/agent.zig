@@ -17,10 +17,10 @@ pub const tool_name = "agent__spawn";
 const namespace_description =
     \\Agents form a tree. Each agent has a number. The root is 0. An agent is
     \\running (it has a run), idle (no run, but jobs) or quiescent (no run, no
-    \\jobs, no unread messages). A message from another agent comes as a
-    \\prompt in `<message from-agent="N">` tags. To answer it, send a message to
-    \\agent N. A message to an agent below you continues in the background
-    \\as a job that ends with the agent's last reply when the agent becomes
+    \\jobs, no unread messages). A message from another agent comes in
+    \\`<message from-agent="N">` tags. To answer it, send a message to agent
+    \\N. A message to an agent below you continues in the background as a
+    \\job that ends with the agent's last reply when the agent becomes
     \\quiescent. When one of your jobs already waits for that agent, the
     \\message joins that job. A message to any other agent returns at once.
     \\Block on a job with `job__wait`. Stop a job with `job__stop`.
@@ -217,9 +217,13 @@ pub const message_tool_name = "agent__message";
 pub const max_recipients: usize = 64;
 
 const message_description =
-    \\Send a message to other agents by number. A message to an agent that
-    \\runs waits for the end of its current turn. A message to a quiescent
-    \\agent starts a run. The result has one line for each recipient.
+    \\Send a message to other agents by number. Every recipient gets the
+    \\message, or none does. If one recipient cannot take it, the call fails
+    \\and names that recipient and the reason. A message to an agent that runs
+    \\waits for the end of its current turn. A message to a quiescent agent
+    \\starts a run. An agent that the user stopped reads the message when the
+    \\user prompts it again. On success, the result has one line for each
+    \\recipient.
 ;
 
 const MessageSchema = struct {
