@@ -270,7 +270,7 @@ pub fn build(b: *std.Build) void {
     run_lint.setCwd(b.path("."));
     run_lint.addFileArg(b.path("lint/config.zon"));
     run_lint.addFileInput(b.path("AGENTS.md"));
-    for ([_][]const u8{ "src", "docs", "examples", "site/content", "lint", "bench", "scripts" }) |dir| {
+    for ([_][]const u8{ "src", "docs", "examples", "site/content", "lint", "bench", "eval", "scripts" }) |dir| {
         addFileInputs(b, run_lint, dir);
     }
     run_lint.expectExitCode(0);

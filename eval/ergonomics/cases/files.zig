@@ -20,6 +20,10 @@ pub const cases = [_]Case{
     .{
         .name = "prompt",
         .fixture = "azimuth\n",
+        .extra_files = &.{.{
+            .path = "AGENTS.md",
+            .data = "Project conventions for generated documentation.\n",
+        }},
         .task = "Copy the word in input to answer in uppercase.",
         .expected = "AZIMUTH",
         .settings = "jig.on('turn_start', function(_, e) e.prompt.jig.context = nil end)",

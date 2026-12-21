@@ -40,7 +40,7 @@
     },
     .words = .{
         .root = "src",
-        .docs = .{ "docs", "site/content" },
+        .docs = .{ "docs", "site/content", "eval" },
         .words = .{
             .{ .word = "say", .use = "notify, print or state" },
             .{ .word = "says", .use = "notifies, prints or states" },
@@ -71,8 +71,8 @@
     },
     .paths = .{
         .files = .{"AGENTS.md"},
-        .docs = .{ "docs", "examples", "site/content" },
-        .prefixes = .{ "src/", "docs/", "examples/", "lint/", "bench/", "scripts/" },
+        .docs = .{ "docs", "examples", "site/content", "eval" },
+        .prefixes = .{ "src/", "docs/", "examples/", "lint/", "bench/", "eval/", "scripts/" },
         .allowed = .{
             .{ .path = "docs/tui.md", .target = "src/scanner.c" },
             .{ .path = "examples/web/README.md", .target = "src/web/generated/" },

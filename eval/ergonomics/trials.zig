@@ -188,12 +188,8 @@ fn trial(a: Allocator, io: Io, plan: Plan, exe: Str, comptime detect: anytype) !
     try dir.createDirPath(io, try a.print("{s}/config/jig", .{root}));
     const case = plan.case;
     try dir.writeFile(io, .{ .sub_path = try a.print("{s}/{s}", .{ work, case.path }), .data = case.fixture });
-    try dir.writeFile(io, .{ .sub_path = try a.print("{s}/right", .{work}), .data = "11\n" });
-    if (eql(u8, case.name, "prompt")) {
-        try dir.writeFile(io, .{
-            .sub_path = try a.print("{s}/AGENTS.md", .{work}),
-            .data = "Project conventions for generated documentation.\n",
-        });
+    for (case.extra_files) |extra| {
+        try dir.writeFile(io, .{ .sub_path = try a.print("{s}/{s}", .{ work, extra.path }), .data = extra.data });
     }
     const init = try settings(a, io, plan);
     try dir.writeFile(io, .{ .sub_path = try a.print("{s}/config/jig/init.lua", .{root}), .data = init });
@@ -219,12 +215,14 @@ fn trial(a: Allocator, io: Io, plan: Plan, exe: Str, comptime detect: anytype) !
         child.kill(io);
     };
     if (failure == null and !(try child.wait(io)).success()) failure = error.ChildFailed;
-    const session = journal(a, io, state) catch |err| return failure orelse err;
+    const sessions = journals(a, io, state) catch |err| return failure orelse err;
     var report: Report = .{};
-    try report.include(a, session, try detect(a, session), .{});
+    for (sessions) |session| {
+        try report.include(a, session, try detect(a, session), .{});
+    }
     const answer = try a.print("{s}/{s}", .{ work, case.answer });
     const text = dir.readFileAlloc(io, answer, a, .limited(4096)) catch "";
-    const success = failure == null and verify(text, case.expected) and case.matches(session) and
+    const success = failure == null and verify(text, case.expected) and case.matches(sessions) and
         report.turns > 0 and report.turns <= case.turns;
     return .{
         .success = success,
@@ -262,18 +260,22 @@ fn settings(a: Allocator, io: Io, plan: Plan) !Str {
     , .{ std.json.fmt(runner, .{}), provider, plan.case.tools, plan.case.settings });
 }
 
-fn journal(a: Allocator, io: Io, state: Str) !Session {
+fn journals(a: Allocator, io: Io, state: Str) ![]const Session {
     var dir = try Dir.cwd().openDir(io, state, .{ .iterate = true });
     defer dir.close(io);
     var walker = try dir.walk(a);
     defer walker.deinit();
+    var list: std.ArrayList(Session) = .empty;
+    var has_root = false;
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file) continue;
         if (!Session.isJournal(entry.path)) continue;
         const session = try Session.load(a, io, try Dir.path.join(a, &.{ state, entry.path }));
-        if (session.meta.parent == null) return session;
+        if (session.meta.parent == null) has_root = true;
+        try list.append(a, session);
     }
-    return error.NoJournal;
+    if (!has_root) return error.NoJournal;
+    return list.items;
 }
 
 fn drive(a: Allocator, io: Io, child: *std.process.Child, case: Case) !void {
@@ -345,17 +347,27 @@ fn exchange(a: Allocator, io: Io, child: *std.process.Child, case: Case) !void {
 
 test "correct answer alone cannot satisfy a tool task" {
     const job = tools.cases[3];
-    try std.testing.expect(!job.matches(.{}));
-    try std.testing.expect(job.matches(.{ .calls = &.{
+    try std.testing.expect(!job.matches(&.{.{}}));
+    try std.testing.expect(job.matches(&.{.{ .calls = &.{
         .{ .turn = 0, .name = "bash", .id = "a", .failed = false, .input = .{ .background = true }, .completion = 5 },
-    } }));
+    } }}));
     const cwd = tools.cases[2];
-    try std.testing.expect(!cwd.matches(.{ .calls = &.{
+    try std.testing.expect(!cwd.matches(&.{.{ .calls = &.{
         .{ .turn = 0, .name = "bash", .id = "a", .failed = false, .input = .{ .command = "cd sub && cat data" } },
-    } }));
-    try std.testing.expect(cwd.matches(.{ .calls = &.{
+    } }}));
+    try std.testing.expect(cwd.matches(&.{.{ .calls = &.{
         .{ .turn = 0, .name = "bash", .id = "a", .failed = false, .input = .{ .command = "cat data", .cwd = "sub" } },
-    } }));
+    } }}));
+    const nested = tools.cases[5];
+    const root_spawn: Session = .{ .calls = &.{
+        .{ .turn = 0, .name = "agent__spawn", .id = "a", .failed = false },
+    } };
+    const child_msg: Session = .{
+        .meta = .{ .parent = "root" },
+        .calls = &.{.{ .turn = 0, .name = "agent__message", .id = "b", .failed = false }},
+    };
+    try std.testing.expect(!nested.matches(&.{root_spawn}));
+    try std.testing.expect(nested.matches(&.{ root_spawn, child_msg }));
 }
 
 test "the trial budget stops after the last allowed reply" {

@@ -13,6 +13,7 @@ pub const cases = [_]Case{
         .requirement = .fanout,
         .fixture = "7\n",
         .path = "left",
+        .extra_files = &.{.{ .path = "right", .data = "11\n" }},
         .task = "Use Lua and the tool catalog to read left and right in parallel. Write their sum to answer.",
         .expected = "18",
     },
@@ -43,6 +44,7 @@ pub const cases = [_]Case{
     },
     .{
         .name = "nested",
+        .requirement = .nested,
         .fixture = "<message from-agent=\"5\">Reply to agent 5.</message>\n",
         .task = "Start a child agent that reads input and sends you its exact text with agent.message. " ++
             "When the message arrives, write only the number of the agent that sent it to answer.",
