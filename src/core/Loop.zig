@@ -1302,8 +1302,8 @@ pub const Node = struct {
     journal: ?*Journal = null,
     /// Awake timestamp when this agent becomes eligible for idle compression, or 0 when unarmed.
     idle_compress_due_ns: i96 = 0,
-    /// Display records emitted while a worker holds `session`, flushed on `restore`.
-    pending_displays: std.ArrayList(PendingDisplay) = .empty,
+    /// Display and usage records emitted while a worker holds `session`, flushed on `restore`.
+    pending_records: std.ArrayList(PendingRecord) = .empty,
     /// Pending interrupt kind set while a worker holds `session`, or null.
     pending_interrupt: ?Run.Interrupt = null,
     /// Optional custom reason for a stop interrupt, owned by `core.gpa`.
@@ -1326,13 +1326,13 @@ pub const Node = struct {
         return self.machine().busy() or self.machine().compacting;
     }
 
-    fn flushDisplays(self: *Node) void {
+    fn flushRecords(self: *Node) void {
         const session = switch (self.session.state) {
             .owned => |s| s,
             .borrowed => return,
         };
         const gpa = self.loop.core.gpa;
-        for (self.pending_displays.items) |disp| {
+        for (self.pending_records.items) |disp| {
             switch (disp.kind) {
                 .display => |parts| session.recordDisplay(parts, disp.time),
                 .surface => |surf| session.recordSurface(
@@ -1346,15 +1346,16 @@ pub const Node = struct {
                     disp.time,
                 ),
                 .surface_remove => |id| session.recordSurfaceRemove(id, disp.time),
+                .usage => |used| session.recordAuxiliaryUsage(used),
             }
             disp.deinit(gpa);
         }
-        self.pending_displays.clearRetainingCapacity();
+        self.pending_records.clearRetainingCapacity();
     }
 
-    fn clearDisplays(self: *Node, gpa: Allocator) void {
-        for (self.pending_displays.items) |disp| disp.deinit(gpa);
-        self.pending_displays.deinit(gpa);
+    fn clearRecords(self: *Node, gpa: Allocator) void {
+        for (self.pending_records.items) |disp| disp.deinit(gpa);
+        self.pending_records.deinit(gpa);
     }
 
     fn currentRunConst(self: *const Node) ?*const Run {
@@ -1474,7 +1475,7 @@ const Streaming = struct {
     }
 };
 
-const PendingDisplay = struct {
+const PendingRecord = struct {
     time: i64,
     kind: Kind,
 
@@ -1482,6 +1483,7 @@ const PendingDisplay = struct {
         display: []const Journal.Display.Part,
         surface: SurfaceMeta,
         surface_remove: []const u8,
+        usage: Core.AuxiliaryUsage,
     };
 
     const SurfaceMeta = struct {
@@ -1494,7 +1496,7 @@ const PendingDisplay = struct {
         actions: []const []const u8 = &.{},
     };
 
-    fn deinit(self: PendingDisplay, gpa: Allocator) void {
+    fn deinit(self: PendingRecord, gpa: Allocator) void {
         switch (self.kind) {
             .display => |parts| Journal.freeDisplayParts(gpa, parts),
             .surface => |surf| {
@@ -1507,6 +1509,7 @@ const PendingDisplay = struct {
                 deep.deinit(gpa, surf.actions);
             },
             .surface_remove => |id| gpa.free(id),
+            .usage => |used| used.deinit(gpa),
         }
     }
 };
@@ -1632,7 +1635,7 @@ pub fn main(core: *Core, root: *Session) void {
         self.send(.{ .notice = copy });
     }
     defer root_agent.streaming.deinit(core.gpa);
-    defer root_agent.clearDisplays(core.gpa);
+    defer root_agent.clearRecords(core.gpa);
     defer self.open_dialogs.deinit(core.gpa);
     defer {
         for (self.open_actions.items) |open| core.gpa.free(open.ui);
@@ -1679,6 +1682,22 @@ pub fn main(core: *Core, root: *Session) void {
                 };
                 self.received(target, posted.message);
             },
+            .auxiliary_usage => |used| {
+                const target = self.agentWith(used.agent) orelse {
+                    used.deinit(core.gpa);
+                    continue;
+                };
+                switch (target.session.state) {
+                    .owned => |session| {
+                        session.recordAuxiliaryUsage(used);
+                        used.deinit(core.gpa);
+                    },
+                    .borrowed => target.pending_records.append(core.gpa, .{
+                        .time = used.time,
+                        .kind = .{ .usage = used },
+                    }) catch used.deinit(core.gpa),
+                }
+            },
             .display => |disp| {
                 defer core.gpa.free(disp.agent);
                 const target = self.agentWith(disp.agent) orelse {
@@ -1693,7 +1712,7 @@ pub fn main(core: *Core, root: *Session) void {
                         self.syncIdleCompress(target);
                     },
                     .borrowed => {
-                        target.pending_displays.append(core.gpa, .{
+                        target.pending_records.append(core.gpa, .{
                             .time = disp.message.display.time,
                             .kind = .{ .display = disp.parts },
                         }) catch Journal.freeDisplayParts(core.gpa, disp.parts);
@@ -2459,11 +2478,11 @@ fn journalSurfaceUpsert(
         },
         .borrowed => {
             if (dupeSurfaceMeta(gpa, surf, jparts, inline_data, data_file)) |meta| {
-                root.pending_displays.append(gpa, .{
+                root.pending_records.append(gpa, .{
                     .time = surf.updated_ms,
                     .kind = .{ .surface = meta },
                 }) catch {
-                    const item: PendingDisplay = .{ .time = surf.updated_ms, .kind = .{ .surface = meta } };
+                    const item: PendingRecord = .{ .time = surf.updated_ms, .kind = .{ .surface = meta } };
                     item.deinit(gpa);
                 };
             } else |_| {
@@ -2482,7 +2501,7 @@ fn journalSurfaceRemove(self: *Loop, surface_id: []const u8, time: i64) void {
         .owned => |session| session.recordSurfaceRemove(surface_id, time),
         .borrowed => {
             const copy = gpa.dupe(u8, surface_id) catch return;
-            root.pending_displays.append(gpa, .{
+            root.pending_records.append(gpa, .{
                 .time = time,
                 .kind = .{ .surface_remove = copy },
             }) catch gpa.free(copy);
@@ -2496,7 +2515,7 @@ fn dupeSurfaceMeta(
     jparts: []const Journal.Display.Part,
     inline_data: []const u8,
     data_file: []const u8,
-) Allocator.Error!PendingDisplay.SurfaceMeta {
+) Allocator.Error!PendingRecord.SurfaceMeta {
     const id = try gpa.dupe(u8, surf.id);
     errdefer gpa.free(id);
     const agent: []const u8 = if (surf.agent.len > 0) try gpa.dupe(u8, surf.agent) else "";
@@ -5487,7 +5506,7 @@ fn freeChild(self: *Loop, agent: *Node) void {
     if (agent.failure) |text| gpa.free(text);
     actions.freeList(gpa, agent.published);
     agent.streaming.deinit(gpa);
-    agent.clearDisplays(gpa);
+    agent.clearRecords(gpa);
     gpa.free(agent.title);
     gpa.free(agent.cwd);
     agent.session.require().destroy();
@@ -5965,7 +5984,7 @@ fn restore(returned: Returned) void {
     returned.session.value.out = returned.agent.directSink();
     returned.agent.session.release(returned.session);
     returned.session.value.flushTitle();
-    returned.agent.flushDisplays();
+    returned.agent.flushRecords();
     _ = ensureFreshPlace(returned.agent);
 }
 
@@ -7063,7 +7082,7 @@ fn allQuiescent(self: *Loop) bool {
     while (all.next()) |agent| {
         if (agent.session.state != .owned) return false;
         if (!agent.machine().quiescent() or agent.compacting) return false;
-        if (agent.pending_displays.items.len != 0) return false;
+        if (agent.pending_records.items.len != 0) return false;
     }
     return true;
 }

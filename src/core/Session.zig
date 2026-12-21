@@ -2512,6 +2512,11 @@ pub fn recordWarmUsage(self: *Session, name: []const u8, context_window: u32, us
     if (self.core.addUsage(self.id, name, usage, context)) |found| self.send(.{ .usage = found });
 }
 
+/// Records the usage of a model request made outside a turn.
+pub fn recordAuxiliaryUsage(self: *Session, used: Core.AuxiliaryUsage) void {
+    if (self.recorder()) |journal| self.keep(journal.auxiliaryUsage(used.model, used.usage, used.cost_usd, used.time));
+}
+
 /// Keeps the last request. The caller holds the core's `usage_lock`.
 pub fn keepLast(self: *Session, model: []const u8, request: provider.Usage, context: ?Core.ContextSize) void {
     const gpa = self.core.gpa;

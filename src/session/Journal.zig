@@ -4351,12 +4351,28 @@ pub fn writeUsage(
     turn: bool,
     usd: ?f64,
 ) Error!void {
+    return self.appendUsage(model, used, if (turn) .turn else .auxiliary, usd, self.now());
+}
+
+/// Records the usage of a request outside a turn that ended at `time`.
+pub fn auxiliaryUsage(self: *Journal, model: []const u8, used: provider.Usage, usd: ?f64, time: i64) Error!void {
+    return self.appendUsage(model, used, .auxiliary, usd, time);
+}
+
+fn appendUsage(
+    self: *Journal,
+    model: []const u8,
+    used: provider.Usage,
+    source: @FieldType(Usage, "source"),
+    usd: ?f64,
+    time: i64,
+) Error!void {
     _ = try self.appendRecord(Usage{
-        .source = if (turn) .turn else .auxiliary,
+        .source = source,
         .cost_usd = usd,
         .id = self.next_id,
         .parent = self.leaf,
-        .time = self.now(),
+        .time = time,
         .model = model,
         .input = used.input,
         .output = used.output,

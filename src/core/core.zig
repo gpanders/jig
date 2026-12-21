@@ -203,6 +203,21 @@ pub const Core = struct {
         }
     };
 
+    /// The usage of one model request outside a turn.
+    pub const AuxiliaryUsage = struct {
+        agent: []const u8,
+        model: []const u8,
+        usage: provider.Usage,
+        cost_usd: ?f64,
+        /// Unix milliseconds when the request ended.
+        time: i64,
+
+        pub fn deinit(self: AuxiliaryUsage, gpa: std.mem.Allocator) void {
+            gpa.free(self.agent);
+            gpa.free(self.model);
+        }
+    };
+
     pub const DisplayEvent = struct {
         agent: []const u8,
         parts: []const Journal.Display.Part,
@@ -240,6 +255,8 @@ pub const Core = struct {
         posted: JobOutput,
         /// A display artifact recorded and broadcast on the single-writer loop.
         display: DisplayEvent,
+        /// The usage of a model request outside a turn, for the agent's journal.
+        auxiliary_usage: AuxiliaryUsage,
         /// Renders custom `render_progress` on a worker task without blocking the loop or LuaActor.
         render_progress: RenderProgress,
         /// Completion of a `renderProgressWorker` task (null on OOM; still decrements workers).
@@ -1540,7 +1557,7 @@ pub const Core = struct {
             &diag,
         ) catch |err| {
             if (req.agent) |agent| {
-                if (collector.usage.total() > 0) self.chatUsage(agent, resolved.full_name, collector.usage);
+                if (collector.usage.total() > 0) self.chatUsage(agent, &entry, resolved.full_name, collector.usage);
             }
             return switch (err) {
                 error.OutOfMemory => .oom,
@@ -1554,7 +1571,7 @@ pub const Core = struct {
         };
 
         if (req.agent) |agent| {
-            if (collector.usage.total() > 0) self.chatUsage(agent, resolved.full_name, collector.usage);
+            if (collector.usage.total() > 0) self.chatUsage(agent, &entry, resolved.full_name, collector.usage);
         }
         if (collector.oom) return .oom;
         const text = arena.dupe(u8, collector.text.items) catch return .oom;
@@ -1568,9 +1585,35 @@ pub const Core = struct {
         } };
     }
 
-    fn chatUsage(self: *Core, agent: []const u8, name: []const u8, usage: provider.Usage) void {
+    fn chatUsage(
+        self: *Core,
+        agent: []const u8,
+        entry: *const models.Entry,
+        name: []const u8,
+        usage: provider.Usage,
+    ) void {
+        self.recordAuxiliaryUsage(agent, entry, name, usage);
         const report = self.addUsage(agent, name, usage, null) orelse return;
         self.postTo(agent, .{ .usage = report });
+    }
+
+    fn recordAuxiliaryUsage(
+        self: *Core,
+        agent: []const u8,
+        entry: *const models.Entry,
+        name: []const u8,
+        usage: provider.Usage,
+    ) void {
+        const owner = self.gpa.dupe(u8, agent) catch return;
+        const model = self.gpa.dupe(u8, name) catch return self.gpa.free(owner);
+        const now = std.Io.Clock.real.now(self.io);
+        _ = self.postEvent(.{ .auxiliary_usage = .{
+            .agent = owner,
+            .model = model,
+            .usage = usage,
+            .cost_usd = if (entry.cost) |prices| meter.cost(prices, usage) else null,
+            .time = @intCast(@divTrunc(now.nanoseconds, std.time.ns_per_ms)),
+        } });
     }
 
     fn watchChatStop(
@@ -2132,6 +2175,7 @@ pub const Core = struct {
             .agent_message => |tagged| tagged.message.deinit(self.gpa),
             .posted => |out| out.deinit(self.gpa),
             .display => |disp| disp.deinit(self.gpa),
+            .auxiliary_usage => |used| used.deinit(self.gpa),
             .render_progress => |work| work.deinit(self.gpa),
             .progress_rendered => |out| if (out) |value| value.deinit(self.gpa),
             .jobs_resumed => {},
@@ -6128,6 +6172,52 @@ test "the agent records the conversation, the usage and the selection in its jou
         try testing.expectEqual(1, std.mem.count(u8, text, "\"type\":\"selection\""));
         try testing.expectEqual(1, std.mem.count(u8, text, "\"type\":\"tool_result\""));
         try testing.expect(std.mem.find(u8, text, "\"summary\":{\"text\":\"") != null);
+    }
+}
+
+test "chat requests are recorded in the agent's journal with or without a run" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var tmp = try helpers.TempDir.init(io);
+        defer tmp.cleanup();
+        const journal = try testing.allocator.create(Journal);
+        try journal.create(io, tmp.dir, session_id, "/work");
+
+        var options = testOptions(&.{});
+        options.journal = journal;
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .text = &.{"idle"}, .usage = .{ .input = 3 }, .prompt = "idle" },
+            .{ .text = &.{"working"}, .hold = true, .prompt = "go" },
+            .{ .text = &.{"busy"}, .usage = .{ .input = 5 }, .prompt = "busy" },
+        }, options);
+        defer harness.deinit();
+
+        const root = harness.core.root.agentId();
+        const idle = [_]Message{.{ .user = .{ .text = "idle" } }};
+        _ = harness.core.chat(arena, .{ .agent = root, .messages = &idle }).ok;
+        try harness.log.waitFor(.usage, 1);
+
+        const ends = harness.log.runEnds();
+        try harness.submit("go");
+        try harness.script.waitForCount(2);
+        const busy = [_]Message{.{ .user = .{ .text = "busy" } }};
+        _ = harness.core.chat(arena, .{ .agent = root, .messages = &busy }).ok;
+        harness.script.release();
+        try harness.log.waitForRunEnds(ends + 1);
+        harness.core.stop();
+
+        const text = try tmp.dir.readFileAlloc(io, session_id ++ ".jsonl", testing.allocator, .limited(1 << 20));
+        defer testing.allocator.free(text);
+        try testing.expectEqual(2, std.mem.count(u8, text, "\"source\":\"auxiliary\""));
+        const loaded = try loadSession(io, tmp.dir);
+        defer loaded.deinit(testing.allocator);
+        try testing.expectEqual(8, meter.totalOf(loaded.used).input);
     }
 }
 
