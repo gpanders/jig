@@ -227,9 +227,12 @@ pub fn isNameSegment(text: []const u8) bool {
     return true;
 }
 
+pub const max_post_name_len = 128;
+
 /// Whether `name` is a post name that a client or an extension may use:
 /// `namespace.name` with a namespace other than `jig`.
 pub fn isPostName(name: []const u8) bool {
+    if (name.len > max_post_name_len) return false;
     const dot = std.mem.findScalar(u8, name, '.') orelse return false;
     const namespace = name[0..dot];
     return isNameSegment(namespace) and isNameSegment(name[dot + 1 ..]) and !std.mem.eql(u8, namespace, "jig");
@@ -531,7 +534,7 @@ pub const Response = struct {
         /// The core accepted the prompt. It can still be queued.
         prompt_send,
         /// The core delivered the post to every target agent.
-        post_send,
+        post,
         /// The core processed the interrupt request.
         interrupt,
         /// The core applied the agent update.
@@ -592,8 +595,8 @@ pub const Response = struct {
             /// To `prompt_send` and `agent_update`: no model can be used yet.
             no_model,
             /// To `restart`: the core cannot restart now, or the UI sent
-            /// more before the response. To `post_send`: an agent's event
-            /// list is full, the agent is stopping, or too many agents would run. To `agent_update` with
+            /// more before the response. To `post`: an agent's pending-post
+            /// limit is full, the agent is stopping, or too many agents would run. To `agent_update` with
             /// `cwd`: the agent is not idle. To any method: the core cannot
             /// take it now, for example when it is out of memory.
             busy,
@@ -608,7 +611,7 @@ pub const Response = struct {
             /// raised an error or was interrupted.
             action_failed,
             /// To `subscribe`, `unsubscribe`, `replay`, `prompt_send`,
-            /// `post_send`, `interrupt`, `action_run`, `action_options`,
+            /// `post`, `interrupt`, `action_run`, `action_options`,
             /// `agent_update` and `status`: no agent of the session has this id.
             unknown_agent,
             /// To `job_stop`: no job of this session has this id.
@@ -1246,20 +1249,22 @@ pub const Request = struct {
             interrupt: bool = false,
         },
         /// Delivers a post to each agent in `agents`. The post's origin is
-        /// `client`. The model receives the text in `<message>` tags, not as
-        /// a prompt from the user. After the user interrupts or stops an
-        /// agent, the post waits for the user's next prompt. Refused as a
-        /// whole, delivering to no agent, when any agent cannot take it.
-        post_send: struct {
-            /// Target agent ids.
+        /// `client`. The model receives `text` in `<message>` tags, not as a
+        /// prompt from the user. After the user interrupts or stops an agent,
+        /// the post waits for the user's next prompt. Refused as a whole,
+        /// delivering to no agent, when any agent cannot take it.
+        post: struct {
+            /// Target agent ids (at most 64, without duplicates).
             agents: []const []const u8,
             /// `namespace.name`, or empty. The namespace `jig` is reserved.
             name: []const u8 = "",
-            /// Post text. Must not be empty.
-            text: []const u8,
-            /// Who receives the text. Defaults to `both`.
-            visibility: PostVisibility = .both,
-            /// Defaults to `queue` when the model receives the text, and to
+            /// Post text, or empty for a name/data-only post.
+            text: []const u8 = "",
+            /// Optional structured JSON payload.
+            data: Json = .{},
+            /// Who receives `text`. Defaults to `both`. Only valid with `text`.
+            visibility: ?PostVisibility = null,
+            /// Defaults to `queue` when the model receives `text`, and to
             /// `defer` otherwise. Only a post whose text the model receives
             /// may set it.
             delivery: ?PostDelivery = null,

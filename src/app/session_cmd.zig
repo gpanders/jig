@@ -783,6 +783,8 @@ const SendOpts = struct {
     stdin: bool = false,
     agent: ?u32 = null,
     name: ?[]const u8 = null,
+    visibility: ?protocol.PostVisibility = null,
+    data: ?[]const u8 = null,
     no_run: bool = false,
     interrupt: bool = false,
     wait: bool = false,
@@ -799,7 +801,9 @@ const SendOpts = struct {
             .stdin = .{ .help = "read text from standard input" },
             .agent = .{ .value = "N", .help = "target agent number (default: 0 / root)" },
             .name = .{ .value = "NAME", .help = "send a post named NAMESPACE.NAME instead of a user prompt" },
-            .no_run = .{ .help = "with --name, deliver the post at the agent's next run without starting one" },
+            .visibility = .{ .value = "VIS", .help = "post visibility: both, user, or agent" },
+            .data = .{ .value = "JSON", .help = "attach structured JSON data to a post" },
+            .no_run = .{ .help = "deliver a post at the agent's next run without starting one" },
             .interrupt = .{ .help = "steer an active run immediately instead of queueing" },
             .wait = .{ .help = "block until the run finishes (default --until: any)" },
             .until = .{ .value = "COND", .help = "quiescent, idle, dialog, failed, or any" },
@@ -815,15 +819,20 @@ fn cmdSend(ctx: *Context, args: []const []const u8) !u8 {
         ctx,
         args,
         "jig session send",
-        "Submits a prompt (or a post with --name NAMESPACE.NAME) to TARGET. " ++
-            "Reads stdin when --stdin is set or TEXT is omitted.",
+        "Submits a prompt (or a post with --name, --visibility, or --data) to TARGET. " ++
+            "Reads stdin when --stdin is set or TEXT is omitted without --data.",
     )) {
         .ok => |v| v,
         .exit => |code| return code,
     };
     const opts = parsed.options;
-    if (opts.no_run and opts.name == null) {
-        try ctx.stderr.writeAll("jig session send: --no-run requires --name\n");
+    const is_post = opts.name != null or opts.visibility != null or opts.data != null;
+    if (opts.no_run and !is_post) {
+        try ctx.stderr.writeAll("jig session send: --no-run requires --name, --visibility, or --data\n");
+        return exit_usage;
+    }
+    if (opts.no_run and opts.interrupt) {
+        try ctx.stderr.writeAll("jig session send: --no-run cannot be combined with --interrupt\n");
         return exit_usage;
     }
     if (opts.no_run and opts.wait) {
@@ -834,12 +843,35 @@ fn cmdSend(ctx: *Context, args: []const []const u8) !u8 {
         try ctx.stderr.writeAll("jig session send: --name must be NAMESPACE.NAME, and the namespace jig is reserved\n");
         return exit_usage;
     };
-    const text = if (opts.stdin or parsed.positional(1) == null)
+    const data_json: protocol.Json = if (opts.data) |raw| blk: {
+        const value = std.json.parseFromSliceLeaky(std.json.Value, ctx.arena, raw, .{}) catch {
+            try ctx.stderr.writeAll("jig session send: --data must be valid JSON\n");
+            return exit_usage;
+        };
+        if (value == .null) {
+            try ctx.stderr.writeAll("jig session send: --data must not be null\n");
+            return exit_usage;
+        }
+        break :blk .{ .text = try std.json.Stringify.valueAlloc(ctx.arena, value, .{}) };
+    } else .{};
+    const read_stdin = opts.stdin or (parsed.positional(1) == null and opts.data == null);
+    const text = if (read_stdin)
         try ctx.stdin.allocRemaining(ctx.arena, .limited(4 << 20))
     else
-        parsed.positional(1).?;
-    if (std.mem.trim(u8, text, " \t\r\n").len == 0) {
+        parsed.positional(1) orelse "";
+    const has_text = std.mem.trim(u8, text, " \t\r\n").len > 0;
+    if (!has_text and opts.data == null) {
         try ctx.stderr.writeAll("jig session send: empty prompt text\n");
+        return exit_usage;
+    }
+    if (opts.visibility != null and !has_text) {
+        try ctx.stderr.writeAll("jig session send: --visibility requires text\n");
+        return exit_usage;
+    }
+    const post_text = if (has_text) text else "";
+    const model_receives = !is_post or (post_text.len > 0 and opts.visibility != .user);
+    if (!model_receives and (opts.no_run or opts.interrupt or opts.wait)) {
+        try ctx.stderr.writeAll("jig session send: --no-run, --interrupt, and --wait require text for the model\n");
         return exit_usage;
     }
 
@@ -863,12 +895,22 @@ fn cmdSend(ctx: *Context, args: []const []const u8) !u8 {
         owned.deinit(ctx.gpa, sub);
     }
 
-    const method: protocol.Request.Method = if (opts.name) |name|
-        .{ .post_send = .{
+    const delivery: ?protocol.PostDelivery = if (!model_receives)
+        null
+    else if (opts.interrupt)
+        .interrupt
+    else if (opts.no_run)
+        .@"defer"
+    else
+        .queue;
+    const method: protocol.Request.Method = if (is_post)
+        .{ .post = .{
             .agents = &.{opened.agent_id},
-            .name = name,
-            .text = text,
-            .delivery = if (opts.interrupt) .interrupt else if (opts.no_run) .@"defer" else .queue,
+            .name = opts.name orelse "",
+            .text = post_text,
+            .data = data_json,
+            .visibility = opts.visibility,
+            .delivery = delivery,
         } }
     else
         .{ .prompt_send = .{
@@ -876,7 +918,7 @@ fn cmdSend(ctx: *Context, args: []const []const u8) !u8 {
             .text = text,
             .interrupt = opts.interrupt,
         } };
-    const op_name: []const u8 = if (opts.name != null) "post_send" else "prompt_send";
+    const op_name: []const u8 = if (is_post) "post" else "prompt_send";
     const res = opened.conn.callTracking(
         ctx.gpa,
         method,
@@ -1005,10 +1047,10 @@ fn cmdTail(ctx: *Context, args: []const []const u8) !u8 {
         switch (turn.role) {
             .user => try ctx.stdout.writeAll("[user]\n"),
             .assistant => try ctx.stdout.writeAll("[assistant]\n"),
-            .post => if (turn.from.len > 0) {
-                try ctx.stdout.print("[from {s}]\n", .{turn.from});
-            } else if (turn.name.len > 0) {
+            .post => if (turn.name.len > 0) {
                 try ctx.stdout.print("[post:{s}]\n", .{turn.name});
+            } else if (turn.from.len > 0) {
+                try ctx.stdout.print("[from {s}]\n", .{turn.from});
             } else if (turn.origin) |origin| {
                 try ctx.stdout.print("[post:{t}]\n", .{origin});
             } else {
@@ -1506,6 +1548,21 @@ test "jig session help and invalid usage return expected exit codes" {
         "send", "abc", "hi", "--name", "ci.build", "--no-run", "--wait",
     });
     try testing.expectEqual(exit_usage, bad_no_run_wait.code);
+
+    const bad_no_run_interrupt = try runInMemory(arena, io, &env, ".", null, "", &.{
+        "send", "abc", "hi", "--name", "ci.build", "--no-run", "--interrupt",
+    });
+    try testing.expectEqual(exit_usage, bad_no_run_interrupt.code);
+
+    const bad_vis_data = try runInMemory(arena, io, &env, ".", null, "", &.{
+        "send", "abc", "--data", "{\"n\":1}", "--visibility", "agent",
+    });
+    try testing.expectEqual(exit_usage, bad_vis_data.code);
+
+    const bad_json_data = try runInMemory(arena, io, &env, ".", null, "", &.{
+        "send", "abc", "--data", "{not-json}",
+    });
+    try testing.expectEqual(exit_usage, bad_json_data.code);
 
     for ([_][]const u8{ "ci", "jig.build", "CI.build" }) |name| {
         const bad_name = try runInMemory(arena, io, &env, ".", null, "", &.{ "send", "abc", "hi", "--name", name });

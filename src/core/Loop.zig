@@ -3476,7 +3476,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             request.deinit(self.core.gpa);
             self.fail(reply, .unsupported);
         },
-        .post_send => |sent| {
+        .post => |sent| {
             defer deep.deinit(self.core.gpa, sent);
             self.sendPost(reply, sent);
         },
@@ -4709,10 +4709,14 @@ fn hasRunningJobs(self: *const Loop, agent: *const Node) bool {
 
 /// Delivers `sent`'s post to each specified agent, or to none when any target
 /// is unknown, stopping, or at the pending-post limit.
-fn sendPost(self: *Loop, reply: Reply, sent: @FieldType(Request.Method, "post_send")) void {
-    if (sent.agents.len == 0 or sent.text.len == 0) return self.fail(reply, .invalid);
+fn sendPost(self: *Loop, reply: Reply, sent: @FieldType(Request.Method, "post")) void {
+    if (sent.agents.len == 0 or sent.agents.len > tools.agent.max_recipients) return self.fail(reply, .invalid);
+    const has_data = sent.data.text.len > 0;
+    if (sent.name.len == 0 and sent.text.len == 0 and !has_data) return self.fail(reply, .invalid);
     if (sent.name.len > 0 and !protocol.isPostName(sent.name)) return self.fail(reply, .invalid);
-    const receives = sent.visibility != .user;
+    if (sent.visibility != null and sent.text.len == 0) return self.fail(reply, .invalid);
+    const visibility = sent.visibility orelse .both;
+    const receives = sent.text.len > 0 and visibility != .user;
     if (sent.delivery != null and !receives) return self.fail(reply, .invalid);
     const delivery: protocol.PostDelivery = sent.delivery orelse if (receives) .queue else .@"defer";
 
@@ -4720,9 +4724,10 @@ fn sendPost(self: *Loop, reply: Reply, sent: @FieldType(Request.Method, "post_se
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const to = arena.alloc(u32, sent.agents.len) catch return self.fail(reply, .busy);
-    for (sent.agents, to) |id, *number| {
+    for (sent.agents, 0..) |id, index| {
         const target = self.agentWith(id) orelse return self.fail(reply, .unknown_agent);
-        number.* = target.number;
+        if (std.mem.findScalar(u32, to[0..index], target.number) != null) return self.fail(reply, .invalid);
+        to[index] = target.number;
     }
     var sending: Core.Sending = .{
         .sender = null,
@@ -4730,7 +4735,8 @@ fn sendPost(self: *Loop, reply: Reply, sent: @FieldType(Request.Method, "post_se
         .payload = .{
             .name = sent.name,
             .text = sent.text,
-            .visibility = sent.visibility,
+            .data = if (has_data) sent.data.text else null,
+            .visibility = visibility,
             .wake = delivery != .@"defer",
             .origin = .client,
         },
@@ -4739,7 +4745,7 @@ fn sendPost(self: *Loop, reply: Reply, sent: @FieldType(Request.Method, "post_se
     };
     self.deliverMessage(&sending);
     if (sending.failure != null) return self.fail(reply, .busy);
-    self.answer(reply, .post_send);
+    self.answer(reply, .post);
 }
 
 /// The events that wait for `agent`, apart from job completions.

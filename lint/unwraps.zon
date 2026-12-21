@@ -5,7 +5,7 @@
         .{ .path = "app/client.zig", .unwraps = 1 },
         .{ .path = "app/remote.zig", .unwraps = 1 },
         .{ .path = "app/serve.zig", .unwraps = 15 },
-        .{ .path = "app/session_cmd.zig", .unwraps = 14 },
+        .{ .path = "app/session_cmd.zig", .unwraps = 13 },
         .{ .path = "base/cli.zig", .unwraps = 2 },
         .{ .path = "base/owned.zig", .unwraps = 2 },
         .{ .path = "base/tripwire.zig", .unwraps = 1 },

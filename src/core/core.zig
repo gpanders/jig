@@ -23228,7 +23228,7 @@ test "submit with interrupt starts a normal run when idle" {
 }
 
 fn sendPost(targets: []const []const u8, delivery: ?protocol.PostDelivery) !Request.Method {
-    return owned_mem.dupe(testing.allocator, Request.Method{ .post_send = .{
+    return owned_mem.dupe(testing.allocator, Request.Method{ .post = .{
         .agents = targets,
         .name = "watcher.changed",
         .text = "changed",
@@ -23236,7 +23236,7 @@ fn sendPost(targets: []const []const u8, delivery: ?protocol.PostDelivery) !Requ
     } });
 }
 
-test "post_send shows a post in live UI and replay unless only the agent receives it" {
+test "post shows a post in live UI and replay unless only the agent receives it" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -23255,7 +23255,7 @@ test "post_send shows a post in live UI and replay unless only the agent receive
         try harness.initOptions(io, &.{ .{ .text = &.{"handled"} }, .{ .text = &.{"shown"} } }, options);
         defer harness.deinit();
 
-        const hidden_req = try owned_mem.dupe(testing.allocator, Request.Method{ .post_send = .{
+        const hidden_req = try owned_mem.dupe(testing.allocator, Request.Method{ .post = .{
             .agents = &.{harness.core.id},
             .name = "watcher.silent",
             .text = "silent signal",
@@ -23270,7 +23270,7 @@ test "post_send shows a post in live UI and replay unless only the agent receive
             harness.request(0).messages,
         );
 
-        const shown_req = try owned_mem.dupe(testing.allocator, Request.Method{ .post_send = .{
+        const shown_req = try owned_mem.dupe(testing.allocator, Request.Method{ .post = .{
             .agents = &.{harness.core.id},
             .name = "watcher.shown",
             .text = "shown signal",
@@ -23298,7 +23298,7 @@ test "post_send shows a post in live UI and replay unless only the agent receive
     }
 }
 
-test "post_send to an idle agent starts a run" {
+test "post to an idle agent starts a run" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -23315,7 +23315,7 @@ test "post_send to an idle agent starts a run" {
     }
 }
 
-test "post_send with defer delivery waits for the next run" {
+test "post with defer delivery waits for the next run" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -23335,7 +23335,7 @@ test "post_send with defer delivery waits for the next run" {
     }
 }
 
-test "post_send with an unknown agent or invalid options delivers to no agent" {
+test "post with an unknown agent or invalid options delivers to no agent" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -23351,14 +23351,30 @@ test "post_send with an unknown agent or invalid options delivers to no agent" {
             try harness.roundTrip(try sendPost(&.{ harness.core.id, unknown }, null)),
         );
         try testing.expectEqual(.invalid, try harness.roundTrip(try sendPost(&.{}, null)));
+        var too_many: [tools.agent.max_recipients + 1][]const u8 = undefined;
+        @memset(&too_many, harness.core.id);
         for ([_]Request.Method{
-            .{ .post_send = .{ .agents = &.{harness.core.id}, .name = "jig.notice", .text = "hi" } },
-            .{ .post_send = .{ .agents = &.{harness.core.id}, .name = "nodot", .text = "hi" } },
-            .{ .post_send = .{ .agents = &.{harness.core.id}, .text = "" } },
-            .{ .post_send = .{ .agents = &.{harness.core.id}, .text = "hi", .visibility = .user, .delivery = .queue } },
+            .{ .post = .{ .agents = &.{harness.core.id}, .name = "jig.notice", .text = "hi" } },
+            .{ .post = .{ .agents = &.{harness.core.id}, .name = "nodot", .text = "hi" } },
+            .{ .post = .{ .agents = &.{harness.core.id}, .text = "" } },
+            .{ .post = .{ .agents = &.{harness.core.id}, .name = "ci.data", .visibility = .agent } },
+            .{ .post = .{ .agents = &.{harness.core.id}, .data = .{ .text = "1" }, .delivery = .queue } },
+            .{ .post = .{ .agents = &.{harness.core.id}, .text = "hi", .visibility = .user, .delivery = .queue } },
+            .{ .post = .{ .agents = &.{ harness.core.id, harness.core.id }, .text = "hi" } },
+            .{ .post = .{ .agents = &too_many, .text = "hi" } },
         }) |method| {
             try testing.expectEqual(.invalid, try harness.roundTrip(try owned_mem.dupe(testing.allocator, method)));
         }
+        try testing.expectEqual(.ok, try harness.roundTrip(try owned_mem.dupe(testing.allocator, Request.Method{
+            .post = .{ .agents = &.{harness.core.id}, .name = "ci.metric", .data = .{ .text = "{\"n\":1}" } },
+        })));
+        var snap_arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer snap_arena.deinit();
+        const snaps = try harness.core.root.snapshotHistory(snap_arena.allocator(), null, false);
+        try testing.expectEqual(@as(usize, 1), snaps.len);
+        try testing.expectEqualStrings("ci.metric", snaps[0].body.post.name);
+        try testing.expectEqualStrings("{\"n\":1}", snaps[0].body.post.data.?);
+        try testing.expectEqual(Journal.Post.Origin.client, snaps[0].body.post.origin);
         try testing.expectEqual(0, harness.log.count(.post));
         try testing.expectEqual(0, harness.script.requests.items.len);
     }
@@ -23413,7 +23429,7 @@ test "a post that runs out of memory for one recipient reaches no agent" {
     }
 }
 
-test "post_send to an agent whose event list is full is refused with busy" {
+test "post to an agent whose event list is full is refused with busy" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -23441,7 +23457,7 @@ test "post_send to an agent whose event list is full is refused with busy" {
     }
 }
 
-test "post_send with interrupt delivery steers a running agent" {
+test "post with interrupt delivery steers a running agent" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -23466,7 +23482,7 @@ test "post_send with interrupt delivery steers a running agent" {
     }
 }
 
-test "post_send reaches every agent it names" {
+test "post reaches every agent it names" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -23571,7 +23587,7 @@ test "a deferred post to a quiescent child ignores the agent limit and creates n
     }
 }
 
-test "post_send with defer delivery during manual compaction does not start a run" {
+test "post with defer delivery during manual compaction does not start a run" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -23607,7 +23623,7 @@ test "post_send with defer delivery during manual compaction does not start a ru
     }
 }
 
-test "post_send with defer delivery keeps FIFO order behind a held post" {
+test "post with defer delivery keeps FIFO order behind a held post" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -23625,10 +23641,10 @@ test "post_send with defer delivery keeps FIFO order behind a held post" {
         try harness.log.waitForRunEnds(1);
 
         try testing.expectEqual(.ok, try harness.roundTrip(try owned_mem.dupe(testing.allocator, Request.Method{
-            .post_send = .{ .agents = &.{harness.core.id}, .name = "test.first", .text = "one" },
+            .post = .{ .agents = &.{harness.core.id}, .name = "test.first", .text = "one" },
         })));
         try testing.expectEqual(.ok, try harness.roundTrip(try owned_mem.dupe(testing.allocator, Request.Method{
-            .post_send = .{
+            .post = .{
                 .agents = &.{harness.core.id},
                 .name = "test.second",
                 .text = "two",

@@ -704,10 +704,11 @@ test "every request is one line and reads back as the same request" {
         .{ .id = 1, .method = .detach },
         .{ .id = 2, .method = .{ .prompt_send = .{ .agent = "20260102T030405-0123abcd", .text = tricky } } },
         .{ .id = 3, .method = .{ .prompt_send = .{ .agent = "", .text = "", .interrupt = true } } },
-        .{ .id = 3, .method = .{ .post_send = .{
+        .{ .id = 3, .method = .{ .post = .{
             .agents = &.{ "20260102T030405-0123abcd", "20260102T030405-0123abcd/1" },
             .name = "watcher.changed",
             .text = tricky,
+            .data = .{ .text = "{\"ok\":true}" },
             .visibility = .agent,
             .delivery = .interrupt,
         } } },
