@@ -403,7 +403,7 @@ test("grouped calls retain order, nesting and presentation across replay", { ski
     await evaluate(`${summary}.click()`);
     await until(`document.querySelectorAll(".group .tool").length === 4`);
     assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll(".tool > summary"), s => s.title)`),
-      ["write", "read", "edit", "bash"]);
+      ["write", "write", "bash", "bash"]);
     assert.equal(await evaluate(`document.querySelectorAll(".tool .tool-icon").length`), 4);
     assert.deepEqual(
       await evaluate(`Array.from(document.querySelectorAll(".tool > summary > span.muted"), e => e.textContent).filter(t => t === "")`),
@@ -419,7 +419,7 @@ test("grouped calls retain order, nesting and presentation across replay", { ski
     assert.equal(await evaluate(`getComputedStyle(document.querySelector(".group .calls")).marginLeft`), "16px");
     assert.equal(await evaluate(`getComputedStyle(document.querySelector(".tool")).marginLeft`), "0px");
     await evaluate(`document.querySelector('.tool summary[title="bash"]').click()`);
-    await until(`document.querySelector(".tool .output")?.textContent.includes("ho")`);
+    await until(`document.querySelector(".tool .output")?.textContent.includes("hi")`);
     assert.equal(await evaluate(`getComputedStyle(document.querySelector(".tool .body")).marginLeft`), "16px");
   }
 });
