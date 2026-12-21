@@ -23310,6 +23310,55 @@ test "post_send with an unknown agent or invalid options delivers to no agent" {
     }
 }
 
+test "a post that runs out of memory for one recipient reaches no agent" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var jobs: Jobs = .init(testing.allocator, io);
+        defer jobs.deinit();
+        var kinds: tools.agent.Agents = .{};
+        const registry = try agentRegistry(arena, &kinds);
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        options.jobs = &jobs;
+        var gate: std.Io.Event = .unset;
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{
+                .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"look\"}")},
+                .finish = .tool_calls,
+                .prompt = "go",
+            },
+            .{ .text = &.{"waiting"}, .prompt = "go" },
+            .{ .text = &.{"looked"}, .gate = &gate, .prompt = "look" },
+            .{ .text = &.{"thanks"}, .prompt = "go" },
+        }, options);
+        defer harness.deinit();
+        defer gate.set(io);
+
+        try harness.submit("go");
+        try harness.script.waitForStep(1);
+        gate.set(io);
+        try harness.script.waitForCount(4);
+        const child = try arena.print("{s}/1", .{harness.core.id});
+        try harness.waitQuiescent(child);
+        try harness.waitIdle(harness.core.id);
+
+        defer Loop.deliver_tw.reset();
+        Loop.deliver_tw.errorAfter(.post, error.OutOfMemory, 1);
+        try testing.expectEqual(
+            .busy,
+            try harness.roundTrip(try sendPost(&.{ harness.core.id, child }, .@"defer")),
+        );
+        try Loop.deliver_tw.end(.reset);
+        try testing.expectEqual(0, harness.log.count(.event));
+    }
+}
+
 test "post_send to an agent whose event list is full is refused with busy" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();

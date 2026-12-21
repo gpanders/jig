@@ -2692,6 +2692,7 @@ fn sendUsageAbove(self: *Loop, agent: *const Node) void {
 }
 
 pub const keep_tw = tripwire.Module(enum { text_delta }, error{OutOfMemory});
+pub const deliver_tw = tripwire.Module(enum { post }, error{OutOfMemory});
 
 /// Keeps a copy of `message` when it is part of `agent`'s reply. Out of memory
 /// marks `agent.streaming.lost` so `sendReply` resyncs non-streaming
@@ -4857,15 +4858,25 @@ fn deliverMessage(self: *Loop, sending: *Core.Sending) void {
         }
     }
 
-    var lines: std.ArrayList(Core.Sending.Line) = .empty;
-    lines.ensureTotalCapacity(arena, count) catch {
+    const lines = arena.alloc(Core.Sending.Line, count) catch {
         sending.failure = out_of_memory;
         return;
     };
-    for (targets[0..count]) |target| {
-        lines.appendAssumeCapacity(.{ .number = target.number, .outcome = self.deliverTo(sender, target, sending) });
+    const posts = arena.alloc(Core.Post, count) catch {
+        sending.failure = out_of_memory;
+        return;
+    };
+    for (targets[0..count], posts, 0..) |target, *post, index| {
+        post.* = self.preparePost(sender, target, sending.payload) catch {
+            for (posts[0..index]) |copy| copy.deinit(self.core.gpa);
+            sending.failure = out_of_memory;
+            return;
+        };
     }
-    sending.lines = lines.items;
+    for (targets[0..count], posts, lines) |target, post, *line| {
+        line.* = .{ .number = target.number, .outcome = self.deliverTo(sender, target, post, sending) };
+    }
+    sending.lines = lines;
 }
 
 const Recipient = union(enum) {
@@ -4904,14 +4915,44 @@ fn notSent(comptime format: []const u8, arena: Allocator, args: anytype) Recipie
 /// Sends the post of `sending` from `sender` (null for the user)
 /// to the agent `number`.
 fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sending) Core.Sending.Outcome {
-    return switch (self.checkRecipient(sender, number, sending)) {
-        .target => |target| self.deliverTo(sender, target, sending),
-        .refused => |reason| .{ .failed = reason },
+    const target = switch (self.checkRecipient(sender, number, sending)) {
+        .target => |found| found,
+        .refused => |reason| return .{ .failed = reason },
     };
+    const post = self.preparePost(sender, target, sending.payload) catch return .{ .failed = "out of memory" };
+    return self.deliverTo(sender, target, post, sending);
+}
+
+/// Copies `payload` into a post from `sender` and reserves room for it in
+/// `target`'s events, so that delivering it cannot fail.
+fn preparePost(self: *Loop, sender: ?*Node, target: *Node, payload: Core.Sending.Payload) Allocator.Error!Core.Post {
+    std.debug.assert(payload.origin != .agent or sender != null);
+    const gpa = self.core.gpa;
+    try deliver_tw.check(.post);
+    const template: Core.Post = .{
+        .name = payload.name,
+        .text = payload.text,
+        .data = payload.data,
+        .visibility = payload.visibility,
+        .origin = payload.origin,
+    };
+    var post = try template.dupe(gpa);
+    errdefer post.deinit(gpa);
+    if (payload.origin == .agent) if (sender) |by| {
+        post.from = try gpa.dupe(u8, by.id);
+    };
+    try target.events.ensureUnusedCapacity(gpa, 1);
+    return post;
 }
 
 /// Delivers `sending` to `target`, which `checkRecipient` accepted.
-fn deliverTo(self: *Loop, sender: ?*Node, target: *Node, sending: *const Core.Sending) Core.Sending.Outcome {
+fn deliverTo(
+    self: *Loop,
+    sender: ?*Node,
+    target: *Node,
+    post: Core.Post,
+    sending: *const Core.Sending,
+) Core.Sending.Outcome {
     const was_quiescent = target.machine().quiescent();
     var outcome: Core.Sending.Outcome = .sent;
     if (sending.payload.wake and was_quiescent and target.machine().waitsForPrompt()) {
@@ -4922,54 +4963,32 @@ fn deliverTo(self: *Loop, sender: ?*Node, target: *Node, sending: *const Core.Se
         };
     }
 
-    const result = self.deliverPost(sender, target, sending.payload, sending.interrupt, outcome);
+    self.deliverPost(target, post, sending.payload.wake, sending.interrupt);
     if (target.machine().quiescent()) self.finishWork(target);
-    return result;
+    return outcome;
 }
 
-fn deliverPost(
-    self: *Loop,
-    sender: ?*Node,
-    target: *Node,
-    raw_post: Core.Sending.Payload,
-    interrupt_now: bool,
-    outcome: Core.Sending.Outcome,
-) Core.Sending.Outcome {
-    std.debug.assert(!(raw_post.wake or interrupt_now) or (raw_post.visibility != .user and raw_post.text.len > 0));
+/// Delivers `post`, which `target` now owns.
+fn deliverPost(self: *Loop, target: *Node, post: Core.Post, wake: bool, interrupt_now: bool) void {
+    std.debug.assert(!(wake or interrupt_now) or (post.visibility != .user and post.text.len > 0));
     const gpa = self.core.gpa;
-    std.debug.assert(raw_post.origin != .agent or sender != null);
-    var post: Core.Post = .{
-        .name = raw_post.name,
-        .text = raw_post.text,
-        .data = raw_post.data,
-        .visibility = raw_post.visibility,
-        .origin = raw_post.origin,
-    };
-    post = post.dupe(gpa) catch return .{ .failed = "out of memory" };
-    if (raw_post.origin == .agent) if (sender) |by| {
-        post.from = gpa.dupe(u8, by.id) catch {
-            post.deinit(gpa);
-            return .{ .failed = "out of memory" };
-        };
-    };
     const time = self.clock();
     target.events.append(gpa, .{
         .post = post,
-        .run_if_idle = raw_post.wake,
+        .run_if_idle = wake,
         .time = time,
     }) catch {
         post.deinit(gpa);
-        return .{ .failed = "out of memory" };
+        return self.sendNoticeTo(target, .err, "Out of memory; an event was lost");
     };
     self.showPost(target, post, time);
-    if (raw_post.wake) {
+    if (wake) {
         self.advanceAgent(target, .event_added);
     } else {
         self.flushQuietEvents(target);
         self.showState(target);
     }
     if (interrupt_now) _ = self.steer(target);
-    return outcome;
 }
 
 fn postShown(gpa: Allocator, post: Core.Post, time: i64) ?protocol.Message {
