@@ -2,6 +2,7 @@
 //! sockets inside it stay well below macOS's 104-byte `sun_path` limit
 //! regardless of checkout depth.
 
+const builtin = @import("builtin");
 const std = @import("std");
 
 const TempDir = @This();
@@ -13,10 +14,17 @@ path_len: usize = 0,
 
 var next_seq: std.atomic.Value(u64) = .init(0);
 
+fn pid() i32 {
+    return switch (builtin.os.tag) {
+        .linux => std.os.linux.getpid(),
+        else => std.c.getpid(),
+    };
+}
+
 pub fn init(io: std.Io) !TempDir {
     var raw_buf: [64]u8 = undefined;
     const seq = next_seq.fetchAdd(1, .monotonic);
-    const raw = std.mem.print(&raw_buf, "/tmp/j-{d}-{d}", .{ std.c.getpid(), seq }) catch unreachable;
+    const raw = std.mem.print(&raw_buf, "/tmp/j-{d}-{d}", .{ pid(), seq }) catch unreachable;
     // ziglint-ignore: Z026 -- best-effort cleanup of stale path before recreate
     std.Io.Dir.cwd().deleteTree(io, raw) catch {};
     try std.Io.Dir.cwd().createDirPath(io, raw);
