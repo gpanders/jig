@@ -72,10 +72,11 @@ causation.
 commands, model and tool names, raw results, and messages. It retains detector
 versions, counts, sums, token and time distributions, prices when available,
 edit batch counts, and recovery outcomes. Bucket zero counts zero. Bucket
-`k > 0` covers integers from `2^(k-1)` through `2^k - 1`. Edit arrays start
-at one edit and end at seven or more. Compare only compatible versions,
-filters and coverage. Review aggregates before sharing, especially for
-small cohorts. No data is uploaded.
+`k > 0` covers integers from `2^(k-1)` through `2^k - 1`. Bucket arrays
+end at the highest nonempty bucket. Edit arrays start at one edit and end
+at seven or more. Compare only compatible versions, filters, and coverage.
+Review aggregates before sharing, especially for small cohorts. No data is
+uploaded.
 
 ## Controlled trials
 

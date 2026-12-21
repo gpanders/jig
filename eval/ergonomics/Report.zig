@@ -26,6 +26,22 @@ test "overlapping episodes count one affected turn and keep evidence local" {
     try std.testing.expectEqualStrings(json, try std.json.Stringify.valueAlloc(a, report, .{}));
 }
 
+test "histogram JSON ends at the highest nonempty bucket" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var used: Histogram = .{};
+    used.add(0);
+    used.add(5);
+    try std.testing.expectEqualStrings(
+        \\{"counts":[1,0,0,1],"sum":5,"samples":2}
+    , try std.json.Stringify.valueAlloc(a, used, .{}));
+    const empty: Histogram = .{};
+    try std.testing.expectEqualStrings(
+        \\{"counts":[],"sum":0,"samples":0}
+    , try std.json.Stringify.valueAlloc(a, empty, .{}));
+}
+
 test "a split counts each request on the side of its own time" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -63,6 +79,11 @@ const Histogram = struct {
         self.samples += 1;
         self.sum +|= value;
         self.counts[64 - @as(u8, @clz(value))] += 1;
+    }
+
+    pub fn jsonStringify(self: Histogram, jw: anytype) !void {
+        const used = if (std.mem.findLastNone(u64, &self.counts, &.{0})) |last| last + 1 else 0;
+        try jw.write(.{ .counts = self.counts[0..used], .sum = self.sum, .samples = self.samples });
     }
 };
 const Metric = struct {
