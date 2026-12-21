@@ -884,9 +884,7 @@ fn snapshotUnloadedEntries(
     const path = std.mem.print(&path_buf, "{s}/agents/{d}.jsonl", .{ self.core.id, self.number }) catch return &.{};
     const text = if (dir.openFile(self.core.io, path, .{ .mode = .read_only })) |file| blk: {
         defer file.close(self.core.io);
-        var buffer: [4096]u8 = undefined;
-        var reader = file.reader(self.core.io, &buffer);
-        break :blk try reader.interface.allocRemaining(scratch, .limited(1 << 30));
+        break :blk try Journal.readFileSnapshot(scratch, self.core.io, file, 1 << 30);
     } else |err| switch (err) {
         error.FileNotFound => blk: {
             const gz_path = std.mem.print(

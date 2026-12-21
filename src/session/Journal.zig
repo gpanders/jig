@@ -3423,13 +3423,22 @@ pub fn snapshot(self: *Journal, gpa: Allocator) ![]u8 {
             }
             return out.toOwnedSlice();
         },
-        .open => |open_file| {
-            var buffer: [4096]u8 = undefined;
-            var reader = open_file.file.reader(self.io, &buffer);
-            return reader.interface.allocRemaining(gpa, .limited(1 << 30));
-        },
+        .open => |open_file| return readFileSnapshot(gpa, self.io, open_file.file, 1 << 30),
         .compressed => |comp| return readGzipFile(gpa, self.io, comp.file),
     }
+}
+
+/// Reads a positional snapshot of `file` up to its current size (capped at `max_bytes`).
+/// Safe while another task appends to `file`.
+pub fn readFileSnapshot(gpa: Allocator, io: Io, file: Io.File, max_bytes: usize) ![]u8 {
+    const stat = try file.stat(io);
+    const size = std.math.cast(usize, stat.size) orelse return error.StreamTooLong;
+    if (size > max_bytes) return error.StreamTooLong;
+    const out = try gpa.alloc(u8, size);
+    errdefer gpa.free(out);
+    const got = try file.readPositionalAll(io, out, 0);
+    if (got == out.len) return out;
+    return gpa.realloc(out, got);
 }
 
 /// The open backing file of this journal, or null for closed, in-memory, pending,
@@ -6676,4 +6685,37 @@ test "branched parse keeps legacy events, readIndex respects hidden events, and 
     const head = try parseLine(Header, index_arena.allocator(), trimmed.written()[0..first_nl]);
     try testing.expect(head.sealed.?.has_message);
     try testing.expectEqualStrings("build passed", head.sealed.?.preview.?);
+}
+
+test "snapshot on an open journal file does not panic during concurrent appends" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal: Journal = undefined;
+    const sid = "20260102T030405-abcdef88";
+    try journal.create(io, tmp.dir, sid, "/work");
+    defer journal.close();
+    const payload: [4096]u8 = @splat('x');
+    for (0..32) |i| {
+        _ = try journal.user(.{ .text = &payload }, @intCast(i + 2));
+    }
+
+    var done = std.atomic.Value(bool).init(false);
+    const Writer = struct {
+        fn run(j: *Journal, text: []const u8, flag: *std.atomic.Value(bool)) !void {
+            defer flag.store(true, .release);
+            for (0..64) |i| {
+                _ = try j.user(.{ .text = text }, @intCast(100 + i));
+            }
+        }
+    };
+    var writer = try io.concurrent(Writer.run, .{ &journal, &payload, &done });
+    defer writer.cancel(io) catch {};
+
+    while (!done.load(.acquire)) {
+        const snap = try journal.snapshot(testing.allocator);
+        defer testing.allocator.free(snap);
+        try testing.expect(snap.len > 0);
+    }
+    try writer.await(io);
 }
