@@ -322,7 +322,7 @@ fn emitRecord(
             .tokens_after = done.tokens_after,
             .elapsed_ms = done.elapsed_ms,
         } }),
-        .surface, .surface_remove, .selection, .usage, .cwd, .title, .@"var", .observation, .restart => {},
+        .surface, .surface_remove, .selection, .usage, .cwd, .title, .@"var", .restart => {},
     }
 }
 
@@ -346,7 +346,7 @@ fn isDisplayRecord(comptime T: type, item: T) bool {
     if (!isShown(T, item)) return false;
     return switch (tagOf(T, item)) {
         .user, .assistant, .tool_result, .nested_call, .event, .display, .compaction, .post => true,
-        .surface, .surface_remove, .selection, .usage, .cwd, .title, .@"var", .observation, .restart => false,
+        .surface, .surface_remove, .selection, .usage, .cwd, .title, .@"var", .restart => false,
     };
 }
 
@@ -364,7 +364,6 @@ fn isTurnBoundary(comptime T: type, item: T) bool {
         .cwd,
         .title,
         .@"var",
-        .observation,
         .restart,
         => false,
     };
@@ -475,6 +474,7 @@ fn isShown(comptime T: type, item: T) bool {
     if (T == Journal.LineRef or T == Journal.FileLineRef) return item.shown;
     return switch (item) {
         .post => |post| post.isShown(),
+        .event => |event| Journal.eventPost(event).isShown(),
         else => true,
     };
 }

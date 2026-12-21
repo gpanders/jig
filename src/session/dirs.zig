@@ -603,14 +603,16 @@ fn searchFile(
 
         const kind = kindPrefix(raw) orelse continue;
         const is_title = std.mem.eql(u8, kind, "title");
+        const is_post = std.mem.eql(u8, kind, "post");
+        const is_event = std.mem.eql(u8, kind, "event");
         const is_primary = is_title or
             std.mem.eql(u8, kind, "user") or
             std.mem.eql(u8, kind, "assistant") or
-            std.mem.eql(u8, kind, "event");
+            is_post or
+            is_event;
         const is_tool = !is_primary and std.mem.eql(u8, kind, "tool_result");
         if (!is_primary and !is_tool) continue;
 
-        // Skip JSON parsing on lines that cannot match any query term.
         if (!hasAnyTerm(raw, terms)) continue;
 
         _ = scratch_state.reset(.retain_capacity);
@@ -619,6 +621,14 @@ fn searchFile(
             if (is_title) {
                 const parsed = Journal.parseLine(struct { title: []const u8 }, scratch, raw) catch break :blk "";
                 break :blk parsed.title;
+            } else if (is_post) {
+                const PostText = struct { text: []const u8 = "", visibility: Journal.Post.Visibility = .both };
+                const parsed = Journal.parseLine(PostText, scratch, raw) catch break :blk "";
+                break :blk if (parsed.visibility == .agent) "" else parsed.text;
+            } else if (is_event) {
+                const EventText = struct { text: []const u8 = "", visible: bool = false };
+                const parsed = Journal.parseLine(EventText, scratch, raw) catch break :blk "";
+                break :blk if (parsed.visible) parsed.text else "";
             } else if (is_tool) {
                 const parsed = Journal.parseLine(struct { parts: content.Body }, scratch, raw) catch break :blk "";
                 break :blk content.bodyText(scratch, parsed.parts) catch break :blk "";
@@ -1504,6 +1514,29 @@ test "search matches multi-word queries across user, assistant, title, and tool_
     const s2 = "20260102T080000-abcdef22";
     try j.create(io, dir, s2, proj);
     _ = try j.user(.{ .text = "Unrelated billing cleanup" }, 0);
+    _ = try j.appendPost(.{
+        .id = 0,
+        .parent = null,
+        .time = 1,
+        .name = "ci.status",
+        .text = "Visible post sapphire build",
+        .visibility = .both,
+    }, 1);
+    _ = try j.appendPost(.{
+        .id = 0,
+        .parent = null,
+        .time = 2,
+        .name = "ci.internal",
+        .text = "Hidden obsidian watcher note",
+        .visibility = .agent,
+    }, 2);
+    _ = try j.appendPost(.{
+        .id = 0,
+        .parent = null,
+        .time = 3,
+        .name = "ci.metric",
+        .data = "{\"tag\":\"topaz\"}",
+    }, 3);
     try j.setTitle("Quarterly Quartz Audit");
     j.close();
 
@@ -1513,7 +1546,16 @@ test "search matches multi-word queries across user, assistant, title, and tool_
     try testing.expectEqualStrings(s1, both[1].id);
     try testing.expect(findIgnoreCase(both[0].snippet, "quartz") != null);
 
-    // Multi-word AND query matches across user and assistant records of s1 only.
+    const post_hit = try search(arena, io, state, "sapphire", 10);
+    try testing.expectEqual(@as(usize, 1), post_hit.len);
+    try testing.expectEqualStrings(s2, post_hit[0].id);
+
+    const hidden_hit = try search(arena, io, state, "obsidian", 10);
+    try testing.expectEqual(@as(usize, 0), hidden_hit.len);
+
+    const data_hit = try search(arena, io, state, "topaz", 10);
+    try testing.expectEqual(@as(usize, 0), data_hit.len);
+
     const narrow = try search(arena, io, state, "QUARTZ backoff", 10);
     try testing.expectEqual(@as(usize, 1), narrow.len);
     try testing.expectEqualStrings(s1, narrow[0].id);

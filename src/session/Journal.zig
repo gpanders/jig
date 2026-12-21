@@ -598,7 +598,6 @@ pub fn dupePost(gpa: Allocator, post: Post) Allocator.Error!Post {
     return out;
 }
 
-/// A posted entry for a legacy `observation` record.
 /// The post that an event record from an older journal loads as.
 pub fn eventPost(record: Event) Post {
     return .{
@@ -609,18 +608,6 @@ pub fn eventPost(record: Event) Post {
         .text = record.text,
         .visibility = if (record.visible) .both else .agent,
         .origin = .jig,
-    };
-}
-
-fn observationPost(record: Var) Post {
-    return .{
-        .type = "post",
-        .id = record.id,
-        .parent = record.parent,
-        .time = record.time,
-        .name = record.name,
-        .data = record.value.text,
-        .visibility = .both,
     };
 }
 
@@ -850,7 +837,6 @@ pub const Record = union(enum) {
     cwd: Cwd,
     title: Title,
     @"var": Var,
-    observation: Var,
     post: Post,
     restart: Restart,
 };
@@ -947,9 +933,9 @@ pub fn readFileIndex(
             linear = false;
         }
         const line_len = std.math.cast(u32, line.len) orelse return error.Invalid;
-        const shown = meta.tag != .post or blk: {
+        const shown = (meta.tag != .post and meta.tag != .event) or blk: {
             defer _ = fallback_arena_state.reset(.retain_capacity);
-            break :blk try isPostLineShown(fallback_arena_state.allocator(), line);
+            break :blk try isRecordLineShown(fallback_arena_state.allocator(), meta.tag, line);
         };
         try nodes.append(arena, .{
             .tag = meta.tag,
@@ -1010,9 +996,9 @@ pub fn readIndex(arena: Allocator, text: []const u8) ParseError!Index {
             .id = meta.id,
             .parent = meta.parent,
             .line = line,
-            .shown = meta.tag != .post or blk: {
+            .shown = (meta.tag != .post and meta.tag != .event) or blk: {
                 defer _ = scratch_state.reset(.retain_capacity);
-                break :blk try isPostLineShown(scratch_state.allocator(), line);
+                break :blk try isRecordLineShown(scratch_state.allocator(), meta.tag, line);
             },
         });
     }
@@ -1094,6 +1080,13 @@ pub fn trim(
                 const Shown = struct { text: []const u8 = "", visibility: Post.Visibility = .both };
                 const post = try parseLine(Shown, scratch, line);
                 node.read = post.visibility != .user and post.text.len > 0;
+                if (node.read) {
+                    sealed.has_message = true;
+                    if (sealed.preview == null) {
+                        const formatted = try formatPreview(arena, post.text);
+                        if (formatted.len > 0) sealed.preview = formatted;
+                    }
+                }
             },
             else => {},
         }
@@ -1171,8 +1164,15 @@ fn parsePost(arena: Allocator, tag: std.meta.Tag(Record), line: []const u8) Pars
     return parseLine(Post, arena, line);
 }
 
-fn isPostLineShown(arena: Allocator, line: []const u8) ParseError!bool {
-    return (try parseLine(Post, arena, line)).isShown();
+fn isRecordLineShown(arena: Allocator, tag: std.meta.Tag(Record), line: []const u8) ParseError!bool {
+    if (tag == .event) {
+        const EventShown = struct { text: []const u8 = "", visible: bool = false };
+        const event = try parseLine(EventShown, arena, line);
+        return event.visible and event.text.len > 0;
+    }
+    const PostShown = struct { text: []const u8 = "", visibility: Post.Visibility = .both };
+    const post = try parseLine(PostShown, arena, line);
+    return post.visibility != .agent and post.text.len > 0;
 }
 
 const LineMeta = struct {
@@ -1273,7 +1273,6 @@ fn recordToMessage(
         .cwd,
         .title,
         .@"var",
-        .observation,
         .usage,
         .nested_call,
         .display,
@@ -1318,19 +1317,6 @@ pub fn branchSnapshots(
                 .visibility = post.visibility,
             } } });
             continue;
-        }
-        switch (record) {
-            .observation => |obs| {
-                if (context) continue;
-                const post = observationPost(obs);
-                try entries.append(arena, .{ .id = post.id, .body = .{ .post = .{
-                    .name = post.name,
-                    .data = post.data,
-                    .visibility = post.visibility,
-                } } });
-                continue;
-            },
-            else => {},
         }
         if (try recordToMessage(arena, record, source)) |item| {
             try entries.append(arena, .{
@@ -1608,7 +1594,6 @@ fn checkLastResults(path: []const Record, damage: ?*Damage) ParseError!void {
         .cwd,
         .title,
         .@"var",
-        .observation,
         .post,
         .restart,
         => {},
@@ -2035,7 +2020,7 @@ fn parseLinearReader(
                 };
                 try replaceOwned(gpa, &renamed_title, record.title);
             },
-            .observation, .@"var" => {
+            .@"var" => {
                 const record = parseLine(Var, arena, line) catch |err| {
                     if (damage) |found| found.line = line_number;
                     return err;
@@ -2046,11 +2031,7 @@ fn parseLinearReader(
                     };
                     return err;
                 };
-                if (std.mem.eql(u8, record.type, "var")) {
-                    try putVarEntry(gpa, &var_map, record.name, record.value.text);
-                } else {
-                    try posts.append(gpa, try dupePost(gpa, observationPost(record)));
-                }
+                try putVarEntry(gpa, &var_map, record.name, record.value.text);
             },
             .post, .event => {
                 const record = parsePost(arena, tag, line) catch |err| {
@@ -2063,7 +2044,8 @@ fn parseLinearReader(
                     };
                     return err;
                 };
-                try posts.append(gpa, try dupePost(gpa, record));
+                try posts.ensureUnusedCapacity(gpa, 1);
+                posts.appendAssumeCapacity(try dupePost(gpa, record));
                 last_time_ms = @max(last_time_ms, record.time);
                 if (record.visibility != .user and record.text.len > 0) {
                     const message: Message = .{ .post = .{
@@ -2117,6 +2099,9 @@ fn parseLinearReader(
 
     const vars_json = try serializeVarMap(gpa, &var_map);
     errdefer if (vars_json.len > 0) gpa.free(vars_json);
+    const surfaces_slice = try loaded_surfaces.toOwnedSlice(gpa);
+    errdefer freeLoadedSurfaces(gpa, surfaces_slice);
+    const posts_slice = try posts.toOwnedSlice(gpa);
 
     return .{
         .loaded = .{
@@ -2130,8 +2115,8 @@ fn parseLinearReader(
             .cwd = moved_cwd,
             .title = renamed_title,
             .vars = vars_json,
-            .surfaces = try loaded_surfaces.toOwnedSlice(gpa),
-            .posts = try posts.toOwnedSlice(gpa),
+            .surfaces = surfaces_slice,
+            .posts = posts_slice,
             .used = used,
             .leaf = leaf,
             .last_time_ms = last_time_ms,
@@ -2184,7 +2169,6 @@ fn parseBranched(
             .cwd => |r| r.time,
             .title => |r| r.time,
             .@"var" => |r| r.time,
-            .observation => |r| r.time,
             .post => |r| r.time,
             .restart => |r| r.time,
             .usage => |r| r.time,
@@ -2194,8 +2178,14 @@ fn parseBranched(
         };
         last_time_ms = @max(last_time_ms, entry_time);
         switch (entry) {
-            .post => |record| try posts.append(gpa, try dupePost(gpa, record)),
-            .observation => |record| try posts.append(gpa, try dupePost(gpa, observationPost(record))),
+            .post => |record| {
+                try posts.ensureUnusedCapacity(gpa, 1);
+                posts.appendAssumeCapacity(try dupePost(gpa, record));
+            },
+            .event => |record| {
+                try posts.ensureUnusedCapacity(gpa, 1);
+                posts.appendAssumeCapacity(try dupePost(gpa, eventPost(record)));
+            },
             else => {},
         }
         if (try recordToMessage(arena, entry, source)) |item| {
@@ -2254,6 +2244,7 @@ fn parseBranched(
     const restart_jobs = try deep.dupe(gpa, jobs_view);
     errdefer deep.deinit(gpa, restart_jobs);
     const surfaces_slice = try loaded_surfaces.toOwnedSlice(gpa);
+    errdefer freeLoadedSurfaces(gpa, surfaces_slice);
     const posts_slice = try posts.toOwnedSlice(gpa);
     return .{
         .last_request = last_request,
@@ -4337,17 +4328,6 @@ pub fn compaction(
     });
 }
 
-pub fn observe(self: *Journal, name: []const u8, json: []const u8) Error!void {
-    _ = try self.appendRecord(Var{
-        .type = "observation",
-        .id = self.next_id,
-        .parent = self.leaf,
-        .time = self.now(),
-        .name = name,
-        .value = .{ .text = json },
-    });
-}
-
 pub fn appendPost(self: *Journal, entry: Post, time: i64) Error!u32 {
     return self.appendRecord(Post{
         .id = self.next_id,
@@ -5316,7 +5296,7 @@ test "a compressed session opens with its history, child agents and outputs" {
     var agent: Journal = undefined;
     try agent.createAgent(io, tmp.dir, test_id, 1, "/work", .{ .parent = test_id });
     _ = try agent.user(.{ .text = "task" }, 3);
-    try agent.observe("test.future", "42");
+    _ = try agent.appendPost(.{ .id = 0, .parent = null, .time = 4, .name = "test.future", .data = "42" }, 4);
     agent.close();
     try tmp.dir.createDirPath(io, test_id ++ "/output");
     try tmp.dir.writeFile(io, .{ .sub_path = test_id ++ "/output/c1.txt", .data = "long output\n" });
@@ -6379,8 +6359,8 @@ test "Journal persists vars lazily while pending, restores on open, and seals in
     try journal.setVar("ticket", "\"CC-1\"");
     try journal.setVar("project", "\"/repo2\"");
     try journal.setVar("ticket", null);
-    try journal.observe("test.sample", "42");
-    try journal.observe("test.sample", "null");
+    _ = try journal.appendPost(.{ .id = 0, .parent = null, .time = 11, .name = "test.sample", .data = "42" }, 11);
+    _ = try journal.appendPost(.{ .id = 0, .parent = null, .time = 12, .name = "test.sample", .data = "null" }, 12);
     journal.close();
 
     var reopened: Journal = undefined;
@@ -6443,7 +6423,6 @@ test "posts project to model messages and branch snapshots keep every entry" {
         .origin = .client,
     }, 5);
     _ = try journal.assistant("m", .{ .text = "reply", .tool_calls = &.{} }, &.{}, 6);
-    try journal.observe("legacy.note", "7");
     const text = try journal.snapshot(arena);
 
     const messages = try branchEntries(arena, text, null, false);
@@ -6456,7 +6435,7 @@ test "posts project to model messages and branch snapshots keep every entry" {
     try testing.expectEqualStrings("reply", messages[3].message.assistant.text);
 
     const snaps = try branchSnapshots(arena, text, null, false, null);
-    try testing.expectEqual(@as(usize, 7), snaps.len);
+    try testing.expectEqual(@as(usize, 6), snaps.len);
     try testing.expectEqualStrings("test.sample", snaps[1].body.post.name);
     try testing.expectEqualStrings("{\"n\":1}", snaps[1].body.post.data.?);
     try testing.expectEqualStrings("watch.changed", snaps[2].body.post.name);
@@ -6464,12 +6443,9 @@ test "posts project to model messages and branch snapshots keep every entry" {
     try testing.expectEqual(Post.Origin.extension, snaps[1].body.post.origin);
     try testing.expectEqual(Post.Origin.agent, snaps[2].body.post.origin);
     try testing.expectEqual(Post.Origin.client, snaps[4].body.post.origin);
-    try testing.expectEqual(Post.Origin.extension, snaps[6].body.post.origin);
     try testing.expectEqualStrings("private note", snaps[3].body.post.text);
     try testing.expectEqual(Post.Visibility.agent, snaps[3].body.post.visibility);
     try testing.expectEqualStrings("for user", snaps[4].body.post.text);
-    try testing.expectEqualStrings("legacy.note", snaps[6].body.post.name);
-    try testing.expectEqualStrings("7", snaps[6].body.post.data.?);
 
     const earlier = try branchSnapshots(arena, text, 3, false, null);
     try testing.expectEqual(@as(usize, 4), earlier.len);
@@ -6484,11 +6460,10 @@ test "posts project to model messages and branch snapshots keep every entry" {
 
     var loaded = try parse(testing.allocator, text);
     defer loaded.deinit(testing.allocator);
-    try testing.expectEqual(@as(usize, 5), loaded.posts.len);
+    try testing.expectEqual(@as(usize, 4), loaded.posts.len);
     try testing.expectEqualStrings("test.sample", loaded.posts[0].name);
     try testing.expectEqualStrings("for user", loaded.posts[3].text);
     try testing.expectEqual(Post.Origin.client, loaded.posts[3].origin);
-    try testing.expectEqualStrings("legacy.note", loaded.posts[4].name);
     try testing.expectEqual(@as(usize, 4), loaded.history.len);
     const loaded_messages = loaded.history.items(.message);
     try testing.expectEqualStrings("start", loaded_messages[0].user.text);
@@ -6539,4 +6514,45 @@ test "compaction counts posted entries in the model context" {
     try testing.expectEqual(@as(usize, 2), loaded.history.len);
     try testing.expectEqualStrings("sum", loaded.history.items(.message)[0].summary);
     try testing.expectEqual(@as(usize, 2), loaded.posts.len);
+}
+
+test "branched parse keeps legacy events, readIndex respects hidden events, and trim previews posts" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sid = "20260102T030405-abcdef99";
+    const raw =
+        "{\"type\":\"session\",\"version\":1,\"id\":\"" ++ sid ++ "\",\"time\":1,\"cwd\":\"/work\"}\n" ++
+        "{\"type\":\"event\",\"id\":0,\"parent\":null,\"time\":2," ++
+        "\"source\":\"legacy.hidden\",\"text\":\"secret\",\"visible\":false}\n" ++
+        "{\"type\":\"post\",\"id\":1,\"parent\":0,\"time\":3," ++
+        "\"name\":\"ci.done\",\"text\":\"build passed\",\"visibility\":\"both\",\"origin\":\"extension\"}\n" ++
+        "{\"type\":\"post\",\"id\":2,\"parent\":0,\"time\":4," ++
+        "\"name\":\"ci.alt\",\"text\":\"branch preview\",\"visibility\":\"both\",\"origin\":\"extension\"}\n";
+
+    var loaded = try parse(testing.allocator, raw);
+    defer loaded.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), loaded.posts.len);
+    try testing.expectEqualStrings("legacy.hidden", loaded.posts[0].name);
+    try testing.expectEqual(Post.Visibility.agent, loaded.posts[0].visibility);
+    try testing.expectEqualStrings("ci.alt", loaded.posts[1].name);
+
+    var index_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer index_arena.deinit();
+    const index = try readIndex(index_arena.allocator(), raw);
+    try testing.expectEqual(@as(usize, 2), index.branch.len);
+    try testing.expect(!index.branch[0].shown);
+    try testing.expect(index.branch[1].shown);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = sid ++ extension, .data = raw });
+    var trimmed: Io.Writer.Allocating = .init(testing.allocator);
+    defer trimmed.deinit();
+    const file = try tmp.dir.openFile(io, sid ++ extension, .{});
+    defer file.close(io);
+    try trim(testing.allocator, io, file, &trimmed.writer);
+
+    const first_nl = std.mem.findScalar(u8, trimmed.written(), '\n').?;
+    const head = try parseLine(Header, index_arena.allocator(), trimmed.written()[0..first_nl]);
+    try testing.expect(head.sealed.?.has_message);
+    try testing.expectEqualStrings("build passed", head.sealed.?.preview.?);
 }

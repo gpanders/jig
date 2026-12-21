@@ -135,8 +135,6 @@ pub fn sendsImages(result: ToolResult, model: *const models.Entry) bool {
     return result.images.len > 0 and model.images;
 }
 
-/// Something that happened outside the conversation, in a tool, an extension
-/// or jig. The model gets it as an event, not as a prompt of the user.
 /// An entry that a sender other than the user posted into the conversation.
 pub const Posted = struct {
     /// The post's name, or empty.

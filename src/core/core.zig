@@ -1007,12 +1007,14 @@ pub const Core = struct {
             } else .{ .model = null, .level = options.level, .wanted = options.level },
         };
         self.root.agent_used = try meter.cloneUsed(gpa, options.used);
+        errdefer meter.freeUsed(gpa, &self.root.agent_used);
         self.root.used = used;
         errdefer {
             for (self.root.posts.items) |item| Journal.freePost(gpa, item);
             self.root.posts.deinit(gpa);
         }
-        for (options.posts) |entry| try self.root.posts.append(gpa, try Journal.dupePost(gpa, entry));
+        try self.root.posts.ensureTotalCapacity(gpa, options.posts.len);
+        for (options.posts) |entry| self.root.posts.appendAssumeCapacity(try Journal.dupePost(gpa, entry));
         self.sessions.appendAssumeCapacity(&self.root);
         self.jobs.setMaxRunning(self.limits.jobs);
         if (self.caller) |caller| if (caller.set_changed) |set| {
@@ -4278,12 +4280,9 @@ pub const Core = struct {
         const details = try arena.alloc(tools.agent.RecipientResult, sending.lines.len);
         var out: std.Io.Writer.Allocating = .init(arena);
         const writer = &out.writer;
-        var any_sent = false;
         for (sending.lines, details, 0..) |line, *detail, index| {
             if (index > 0) try writer.writeByte('\n');
-            const agent_id: ?[]const u8 = if (line.outcome == .failed)
-                null
-            else if (line.number == 0)
+            const agent_id: []const u8 = if (line.number == 0)
                 self.id
             else
                 try arena.print("{s}/{d}", .{ self.id, line.number });
@@ -4292,9 +4291,16 @@ pub const Core = struct {
                     try writer.print("sent to agent {d}", .{line.number});
                     detail.* = .{ .number = line.number, .agent = agent_id, .sent = true };
                 },
-                .held => {
-                    try writer.print("sent to agent {d}; it is held after an interrupt" ++
-                        " and reads the message when the user prompts it", .{line.number});
+                .held => |interrupted| {
+                    if (interrupted) {
+                        try writer.print("sent to agent {d}; it is held after an interrupt" ++
+                            " and reads the message when the user prompts it", .{line.number});
+                    } else {
+                        try writer.print(
+                            "sent to agent {d}; it is held and reads the message when resumed",
+                            .{line.number},
+                        );
+                    }
                     detail.* = .{ .number = line.number, .agent = agent_id, .sent = true };
                 },
                 .below => |busy| {
@@ -4308,14 +4314,10 @@ pub const Core = struct {
                     }
                     detail.* = .{ .number = line.number, .agent = agent_id, .job = waiting, .sent = true };
                 },
-                .failed => |reason| {
-                    try writer.print("not sent to agent {d}: {s}", .{ line.number, reason });
-                    detail.* = .{ .number = line.number, .sent = false, .@"error" = reason };
-                },
+                .failed => unreachable,
             }
-            if (line.outcome != .failed) any_sent = true;
         }
-        var result = tools.plainResult(arena, out.written(), !any_sent);
+        var result = tools.plainResult(arena, out.written(), false);
         const payload: tools.agent.MessageResult = .{ .recipients = details };
         result.details_json = std.json.Stringify.valueAlloc(
             arena,
@@ -4339,8 +4341,8 @@ pub const Core = struct {
         return self.sendInternal(arena, caller, to, payload, interrupt, false, null);
     }
 
-    /// Sends a prompt or event payload from `caller` (an agent id, or null for
-    /// the user) to `to`, allowing self-delivery when `allow_self` is true.
+    /// Delivers a post payload from `caller` (an agent id, or null for the
+    /// user) to `to`, allowing self-delivery when `allow_self` is true.
     pub fn sendPayloadFrom(
         self: *Core,
         arena: std.mem.Allocator,
@@ -4516,6 +4518,10 @@ pub const Core = struct {
         /// The id of the sending agent when `origin` is `agent`.
         from: []const u8 = "",
 
+        pub fn isShown(self: Post) bool {
+            return self.visibility != .agent and self.text.len > 0;
+        }
+
         pub fn dupe(self: Post, gpa: std.mem.Allocator) std.mem.Allocator.Error!Post {
             var out = self;
             out.name = if (self.name.len > 0) try gpa.dupe(u8, self.name) else "";
@@ -4570,7 +4576,8 @@ pub const Core = struct {
             /// Sent to an agent below the sender that is busy (true) or
             /// that the message wakes (false). The sender may wait for it.
             below: bool,
-            held,
+            /// Sent to an agent held after an interrupt (true) or otherwise held (false).
+            held: bool,
             failed: []const u8,
         };
     };
@@ -18585,6 +18592,55 @@ fn interruptReturns(io: std.Io, unload: Core.Unload) !void {
     try testing.expectEqual(3, count);
     try testing.expectStringEndsWith(posted[0], "first");
     try testing.expectEqualStrings("from the root", posted[1]);
+
+    const snaps = try harness.core.sessions.items[1].snapshotHistory(arena, null, false);
+    var saw_interrupt = false;
+    for (snaps) |snap| {
+        if (snap.body == .post and std.mem.eql(u8, snap.body.post.name, "interrupt")) {
+            try testing.expectEqual(Journal.Post.Visibility.agent, snap.body.post.visibility);
+            saw_interrupt = true;
+        }
+    }
+    try testing.expect(saw_interrupt);
+}
+
+test "messaging a child agent with no model selected holds without opening a wait job" {
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var jobs: Jobs = .init(testing.allocator, io);
+    defer jobs.deinit();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.jobs = &jobs;
+
+    var harness: Harness = undefined;
+    try harness.initOptions(io, &.{
+        .{ .text = &.{"done"}, .prompt = "first" },
+    }, options);
+    defer harness.deinit();
+    harness.log.skip = protocol_testing.isActionState;
+
+    const spawned = harness.core.spawnFrom(arena, harness.core.id, "Idle child", null, "first", null);
+    try testing.expect(spawned == .ok);
+    try harness.script.waitForCount(1);
+    try harness.waitIdle(spawned.ok.agent);
+    {
+        const guard = harness.core.status_lock.lock(io);
+        defer guard.unlock(io);
+        harness.core.sessions.items[1].selection.model = null;
+    }
+
+    const held = harness.core.sendFrom(arena, harness.core.id, &.{1}, "follow-up", false);
+    try testing.expect(!held.is_error);
+    try testing.expectEqualStrings(
+        "sent to agent 1; it is held and reads the message when resumed",
+        held.text,
+    );
+    try testing.expectEqual(@as(usize, 0), jobs.runningFor(harness.core.id));
 }
 
 test "a prompt queued on a child agent at run end keeps its owner job active until the next run finishes" {

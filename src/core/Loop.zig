@@ -1671,8 +1671,12 @@ pub fn main(core: *Core, root: *Session) void {
                 };
                 switch (target.session.state) {
                     .owned => |session| {
-                        session.recordAuxiliaryUsage(used);
-                        used.deinit(core.gpa);
+                        defer used.deinit(core.gpa);
+                        if (self.load(target)) {
+                            session.recordAuxiliaryUsage(used);
+                            if (target.parent() != null and target.machine().quiescent()) self.unload_pending = true;
+                            self.syncIdleCompress(target);
+                        }
                     },
                     .borrowed => target.pending_records.append(core.gpa, .{
                         .time = used.time,
@@ -4211,11 +4215,6 @@ fn replayLiveState(self: *Loop, agent: *Node, stream: bool) void {
             self.send(message);
         }
     }
-    {
-        agent.events.lockPointers();
-        defer agent.events.unlockPointers();
-        for (agent.events.items) |pending| self.sendPendingPost(pending.post, pending.time);
-    }
     const streaming = &agent.streaming;
     if (stream) {
         if (streaming.time) |time| self.send(.{ .reply_started = .{ .time = time } });
@@ -4238,6 +4237,11 @@ fn replayLiveState(self: *Loop, agent: *Node, stream: bool) void {
                 self.sendCopy(self.rootAgent(), .tool_progress, prog);
             }
         }
+    }
+    {
+        agent.events.lockPointers();
+        defer agent.events.unlockPointers();
+        for (agent.events.items) |pending| self.sendPendingPost(pending.post, pending.time);
     }
     {
         self.calls.detached.lockPointers();
@@ -4703,8 +4707,8 @@ fn hasRunningJobs(self: *const Loop, agent: *const Node) bool {
     return agent.resuming_jobs or self.core.jobs.runningFor(agent.id) > 0;
 }
 
-/// Delivers `sent`'s event to each specified agent, or to none when any target
-/// is unknown, stopping, or at the pending-event limit.
+/// Delivers `sent`'s post to each specified agent, or to none when any target
+/// is unknown, stopping, or at the pending-post limit.
 fn sendPost(self: *Loop, reply: Reply, sent: @FieldType(Request.Method, "post_send")) void {
     if (sent.agents.len == 0 or sent.text.len == 0) return self.fail(reply, .invalid);
     if (sent.name.len > 0 and !protocol.isPostName(sent.name)) return self.fail(reply, .invalid);
@@ -4735,7 +4739,6 @@ fn sendPost(self: *Loop, reply: Reply, sent: @FieldType(Request.Method, "post_se
     };
     self.deliverMessage(&sending);
     if (sending.failure != null) return self.fail(reply, .busy);
-    for (sending.lines) |line| if (line.outcome == .failed) return self.fail(reply, .busy);
     self.answer(reply, .post_send);
 }
 
@@ -4761,12 +4764,12 @@ fn wakingEvents(agent: *const Node) u32 {
 /// records the event in its history without starting a run once holds clear.
 fn deliverEvent(self: *Loop, agent: *Node, pending: PendingEvent) void {
     const gpa = self.core.gpa;
-    self.showPost(agent, pending.post, pending.time);
     if (self.tree.stopping) return pending.deinit(gpa);
     agent.events.append(gpa, pending) catch {
         pending.deinit(gpa);
         return self.sendNoticeTo(agent, .err, "Out of memory; an event was lost");
     };
+    self.showPost(agent, pending.post, pending.time);
     if (pending.run_if_idle) return self.advanceAgent(agent, .event_added);
     self.flushQuietEvents(agent);
     self.showState(agent);
@@ -4840,7 +4843,9 @@ fn deliverMessage(self: *Loop, sending: *Core.Sending) void {
                 return;
             },
         };
-        const quiet = target.machine().quiescent() and !target.machine().waitsForPrompt();
+        const quiet = target.machine().quiescent() and
+            !target.machine().waitsForPrompt() and
+            !self.holdsInput(target);
         if (sending.payload.wake and target.parent() != null and quiet) waking += 1;
         targets[count] = target;
         count += 1;
@@ -4949,8 +4954,9 @@ fn deliverTo(
 ) Core.Sending.Outcome {
     const was_quiescent = target.machine().quiescent();
     var outcome: Core.Sending.Outcome = .sent;
-    if (sending.payload.wake and was_quiescent and target.machine().waitsForPrompt()) {
-        outcome = .held;
+    const waits_for_prompt = target.machine().waitsForPrompt();
+    if (sending.payload.wake and was_quiescent and (waits_for_prompt or self.holdsInput(target))) {
+        outcome = .{ .held = waits_for_prompt };
     } else if (sending.payload.wake or !was_quiescent) {
         if (sender) |by| if (isBelow(target, by)) {
             outcome = .{ .below = !was_quiescent };
@@ -4965,16 +4971,12 @@ fn deliverTo(
 /// Delivers `post`, which `target` now owns.
 fn deliverPost(self: *Loop, target: *Node, post: Core.Post, wake: bool, interrupt_now: bool) void {
     std.debug.assert(!(wake or interrupt_now) or (post.visibility != .user and post.text.len > 0));
-    const gpa = self.core.gpa;
     const time = self.clock();
-    target.events.append(gpa, .{
+    target.events.appendAssumeCapacity(.{
         .post = post,
         .run_if_idle = wake,
         .time = time,
-    }) catch {
-        post.deinit(gpa);
-        return self.sendNoticeTo(target, .err, "Out of memory; an event was lost");
-    };
+    });
     self.showPost(target, post, time);
     if (wake) {
         self.advanceAgent(target, .event_added);
@@ -4986,7 +4988,7 @@ fn deliverPost(self: *Loop, target: *Node, post: Core.Post, wake: bool, interrup
 }
 
 fn postShown(gpa: Allocator, post: Core.Post, time: i64) ?protocol.Message {
-    if (post.visibility == .agent or post.text.len == 0) return null;
+    if (!post.isShown()) return null;
     const shown = wire.own(@FieldType(protocol.Message, "post"), gpa, .{
         .name = post.name,
         .text = post.text,
@@ -4998,13 +5000,13 @@ fn postShown(gpa: Allocator, post: Core.Post, time: i64) ?protocol.Message {
 }
 
 fn showPost(self: *Loop, agent: *Node, post: Core.Post, time: i64) void {
-    if (post.visibility == .agent or post.text.len == 0) return;
+    if (!post.isShown()) return;
     const message = postShown(self.core.gpa, post, time) orelse return self.lose(agent, .post);
     self.sendTo(agent, message);
 }
 
 fn sendPendingPost(self: *Loop, post: Core.Post, time: i64) void {
-    if (post.visibility == .agent or post.text.len == 0) return;
+    if (!post.isShown()) return;
     const message = postShown(self.core.gpa, post, time) orelse return self.lose(self.rootAgent(), .post);
     self.send(message);
 }
@@ -5098,8 +5100,7 @@ fn startWait(self: *Loop, operation: *Core.Operation, target: *Node) void {
     if (operation.job != 0) if (target.activity_text) |text| self.showJobProgress(operation.job, text);
 }
 
-/// Takes the prompts out of the queue of `agent` for the caller of an
-/// operation. Each prompt from an agent keeps its frame.
+/// Takes the queued prompts of `agent` for the caller of an operation.
 fn takePrompts(self: *Loop, arena: Allocator, agent: *Node, done: []const u8, number: u32) ![]const u8 {
     const gpa = self.core.gpa;
     const taken = agent.queued.items;

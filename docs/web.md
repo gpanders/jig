@@ -120,5 +120,5 @@ The client must attach before the core sends it messages. To skip a round trip, 
 
 `DELETE /sessions?token=TOKEN&session=ID` removes the saved journal and companion directory for session `ID` and returns `204 No Content`. It returns `409 Conflict` if a live core holds the session, or `404 Not Found` if no saved session matches `ID`.
 
-`GET /search?token=TOKEN&q=QUERY` searches saved session transcripts for all whitespace-separated case-insensitive terms in `QUERY` (across user prompts, assistant replies, titles, events, and tool results). It returns up to 50 matches sorted newest first as `[{"id":"ID","snippet":"..."}]`.
+`GET /search?token=TOKEN&q=QUERY` searches saved session transcripts for all whitespace-separated case-insensitive terms in `QUERY` (across user prompts, assistant replies, titles, shown posts, and tool results). It returns up to 50 matches sorted newest first as `[{"id":"ID","snippet":"..."}]`.
 

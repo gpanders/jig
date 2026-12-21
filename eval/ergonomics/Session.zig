@@ -230,7 +230,6 @@ fn supplement(
     for (path) |entry| {
         const name: Str, const data: Str = switch (entry) {
             .post => |post| .{ post.name, post.data orelse continue },
-            .observation => |item| .{ item.name, item.value.text },
             else => continue,
         };
         const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
@@ -324,13 +323,12 @@ test "normalize matches child script projections with scoped IDs" {
     var ids: std.StringHashMapUnmanaged(u32) = .empty;
     try ids.put(a, "c/1", 0);
     var session: Session = .{ .id = "s/1", .meta = .{ .parent = "s" } };
-    try supplement(a, &session, &.{.{ .observation = .{
-        .type = "observation",
+    try supplement(a, &session, &.{.{ .post = .{
         .id = 4,
         .parent = 3,
         .time = 10,
         .name = "eval.result",
-        .value = .{ .text = "{\"id\":\"s/1/c/1\",\"last\":5}" },
+        .data = "{\"id\":\"s/1/c/1\",\"last\":5}",
     } }}, &calls, ids);
     try testing.expectEqual(5, calls[0].facts.last);
 }

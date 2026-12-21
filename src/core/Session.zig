@@ -265,7 +265,6 @@ pub fn restore(core: *Core, options: RestoreOptions) error{OutOfMemory}!*Session
     self.last_active_ms = options.loaded.last_time_ms;
     self.used = try meter.cloneUsed(gpa, options.loaded.used);
     self.agent_used = try meter.cloneUsed(gpa, options.loaded.used);
-    try self.clonePosts(gpa, options.loaded.posts);
     if (options.loaded.last_request) |last| {
         const window = window: {
             const status_guard = core.status_lock.lock(core.io);
@@ -335,12 +334,22 @@ pub fn load(self: *Session) !void {
         const status_guard = core.status_lock.lock(core.io);
         defer status_guard.unlock(core.io);
         var loaded = try journal.openAgent(core.gpa, core.io, core.session_dir.?, core.id, self.number, null);
+        errdefer journal.close();
         defer loaded.deinit(core.gpa);
+        var cloned: std.ArrayList(Journal.Post) = .empty;
+        errdefer {
+            Journal.freePostItems(core.gpa, cloned.items);
+            cloned.deinit(core.gpa);
+        }
+        try cloned.ensureTotalCapacity(core.gpa, loaded.posts.len);
+        for (loaded.posts) |post| cloned.appendAssumeCapacity(try Journal.dupePost(core.gpa, post));
         const history_guard = self.history_lock.lock(core.io);
         defer history_guard.unlock(core.io);
+        Journal.freePostItems(core.gpa, self.posts.items);
+        self.posts.deinit(core.gpa);
+        self.posts = cloned;
         self.history = loaded.history.toMultiArrayList();
         loaded.history = .empty;
-        try self.clonePosts(core.gpa, loaded.posts);
         self.next_id = nextId(self.history.slice(), journal);
         self.loaded = true;
     }
@@ -382,20 +391,6 @@ pub fn deinit(self: *Session) void {
     for (self.left.items) |place| self.core.leave(place);
     self.left.deinit(self.core.gpa);
     self.* = undefined;
-}
-
-fn clonePosts(self: *Session, gpa: std.mem.Allocator, posts: []const Journal.Post) !void {
-    Journal.freePostItems(gpa, self.posts.items);
-    self.posts.clearRetainingCapacity();
-    errdefer {
-        Journal.freePostItems(gpa, self.posts.items);
-        self.posts.clearRetainingCapacity();
-    }
-    for (posts) |post| {
-        const copy = try Journal.dupePost(gpa, post);
-        errdefer Journal.freePost(gpa, copy);
-        try self.posts.append(gpa, copy);
-    }
 }
 
 /// Writes any pending title change to `journal`. Called only by the task that
@@ -719,6 +714,74 @@ fn postBody(arena: std.mem.Allocator, post: Journal.Post) !Journal.Snapshot.Body
     } };
 }
 
+fn mergeHistoryAndPosts(
+    arena: std.mem.Allocator,
+    out: *std.ArrayList(Journal.Snapshot),
+    ids: []const u32,
+    messages: []const provider.Message,
+    posts: []const Journal.Post,
+    at: ?u32,
+    context: bool,
+) !bool {
+    var hi: usize = 0;
+    var pi: usize = 0;
+    while (hi < ids.len or pi < posts.len) {
+        const next_history: u32 = if (hi < ids.len) ids[hi] else std.math.maxInt(u32);
+        const next_post: u32 = if (pi < posts.len) posts[pi].id else std.math.maxInt(u32);
+        const id = @min(next_history, next_post);
+        if (next_post == id) {
+            const post = posts[pi];
+            pi += 1;
+            if (next_history == id) hi += 1;
+            if (context and (post.visibility == .user or post.text.len == 0)) continue;
+            try out.append(arena, .{ .id = id, .body = try postBody(arena, post) });
+        } else {
+            try out.append(arena, try Journal.Snapshot.fromEntry(arena, .{ .id = id, .message = messages[hi] }));
+            hi += 1;
+        }
+        if (at) |target| if (id == target) return true;
+    }
+    return at == null;
+}
+
+fn snapshotCompacted(
+    arena: std.mem.Allocator,
+    ids: []const u32,
+    messages: []const provider.Message,
+    posts: []const Journal.Post,
+    by_id: *const std.AutoHashMapUnmanaged(u32, usize),
+    at: ?u32,
+) ![]const Journal.Snapshot {
+    const Ref = struct {
+        id: u32,
+        source: union(enum) { post: usize, history: usize },
+    };
+    var refs: std.ArrayList(Ref) = .empty;
+    try refs.ensureTotalCapacity(arena, ids.len + posts.len);
+    for (ids, 0..) |id, index| {
+        if (by_id.contains(id)) continue;
+        refs.appendAssumeCapacity(.{ .id = id, .source = .{ .history = index } });
+    }
+    for (posts, 0..) |post, index| refs.appendAssumeCapacity(.{ .id = post.id, .source = .{ .post = index } });
+    std.mem.sort(Ref, refs.items, {}, struct {
+        fn less(_: void, a: Ref, b: Ref) bool {
+            return a.id < b.id;
+        }
+    }.less);
+    var out: std.ArrayList(Journal.Snapshot) = .empty;
+    for (refs.items) |ref| {
+        switch (ref.source) {
+            .post => |index| try out.append(arena, .{ .id = ref.id, .body = try postBody(arena, posts[index]) }),
+            .history => |index| try out.append(arena, try Journal.Snapshot.fromEntry(arena, .{
+                .id = ref.id,
+                .message = messages[index],
+            })),
+        }
+        if (at) |target| if (ref.id == target) return out.items;
+    }
+    return if (at != null) &.{} else out.items;
+}
+
 fn snapshotFromMemory(
     self: *const Session,
     arena: std.mem.Allocator,
@@ -738,66 +801,17 @@ fn snapshotFromMemory(
         } else self.history.len;
         const out = try arena.alloc(Journal.Snapshot, count);
         for (out, ids[0..count], messages[0..count]) |*dst, id, message| {
-            if (by_id.get(id)) |index| {
-                dst.* = .{ .id = id, .body = try postBody(arena, posts[index]) };
-            } else {
-                dst.* = try Journal.Snapshot.fromEntry(arena, .{ .id = id, .message = message });
-            }
+            dst.* = if (by_id.get(id)) |index|
+                .{ .id = id, .body = try postBody(arena, posts[index]) }
+            else
+                try Journal.Snapshot.fromEntry(arena, .{ .id = id, .message = message });
         }
         return out;
     }
-    if (self.hasCompacted()) {
-        const Ref = struct {
-            id: u32,
-            source: union(enum) { post: usize, history: usize },
-        };
-        var refs: std.ArrayList(Ref) = .empty;
-        try refs.ensureTotalCapacity(arena, ids.len + posts.len);
-        for (ids, 0..) |id, index| {
-            if (by_id.contains(id)) continue;
-            refs.appendAssumeCapacity(.{ .id = id, .source = .{ .history = index } });
-        }
-        for (posts, 0..) |post, index| refs.appendAssumeCapacity(.{ .id = post.id, .source = .{ .post = index } });
-        std.mem.sort(Ref, refs.items, {}, struct {
-            fn less(_: void, a: Ref, b: Ref) bool {
-                return a.id < b.id;
-            }
-        }.less);
-        var out: std.ArrayList(Journal.Snapshot) = .empty;
-        for (refs.items) |ref| {
-            switch (ref.source) {
-                .post => |index| try out.append(arena, .{
-                    .id = ref.id,
-                    .body = try postBody(arena, posts[index]),
-                }),
-                .history => |index| try out.append(arena, try Journal.Snapshot.fromEntry(arena, .{
-                    .id = ref.id,
-                    .message = messages[index],
-                })),
-            }
-            if (at) |target| if (ref.id == target) return out.items;
-        }
-        return if (at != null) &.{} else out.items;
-    }
+    if (self.hasCompacted()) return snapshotCompacted(arena, ids, messages, posts, &by_id, at);
     var out: std.ArrayList(Journal.Snapshot) = .empty;
-    var hi: usize = 0;
-    var pi: usize = 0;
-    while (hi < ids.len or pi < posts.len) {
-        const next_history: u32 = if (hi < ids.len) ids[hi] else std.math.maxInt(u32);
-        const next_post: u32 = if (pi < posts.len) posts[pi].id else std.math.maxInt(u32);
-        const id = @min(next_history, next_post);
-        if (next_post == id) {
-            try out.append(arena, .{ .id = id, .body = try postBody(arena, posts[pi]) });
-            pi += 1;
-            if (next_history == id) hi += 1;
-        } else {
-            try out.append(arena, try Journal.Snapshot.fromEntry(arena, .{ .id = id, .message = messages[hi] }));
-            hi += 1;
-        }
-        if (at) |target| if (id == target) return out.items;
-    }
-    if (at != null) return &.{};
-    return out.items;
+    const found = try mergeHistoryAndPosts(arena, &out, ids, messages, posts, at, false);
+    return if (found) out.items else &.{};
 }
 
 /// Conversation entries on the branch ending at `at` (or the current position)
@@ -825,26 +839,8 @@ fn readUnrecorded(
     while (hi < ids.len and @as(i64, ids[hi]) <= cutoff) hi += 1;
     var pi: usize = 0;
     while (pi < posts.len and @as(i64, posts[pi].id) <= cutoff) pi += 1;
-    while (hi < ids.len or pi < posts.len) {
-        const next_history: u32 = if (hi < ids.len) ids[hi] else std.math.maxInt(u32);
-        const next_post: u32 = if (pi < posts.len) posts[pi].id else std.math.maxInt(u32);
-        const id = @min(next_history, next_post);
-        if (next_post == id) {
-            if (context and (posts[pi].visibility == .user or posts[pi].text.len == 0)) {
-                pi += 1;
-                if (next_history == id) hi += 1;
-                continue;
-            }
-            try out.append(scratch, .{ .id = id, .body = try postBody(scratch, posts[pi]) });
-            pi += 1;
-            if (next_history == id) hi += 1;
-        } else {
-            try out.append(scratch, try Journal.Snapshot.fromEntry(scratch, .{ .id = id, .message = messages[hi] }));
-            hi += 1;
-        }
-        if (at) |target| if (id == target) return out.items;
-    }
-    return if (at != null) &.{} else out.items;
+    const found = try mergeHistoryAndPosts(scratch, &out, ids[hi..], messages[hi..], posts[pi..], at, context);
+    return if (found) out.items else &.{};
 }
 
 /// Copies conversation entries on the branch ending at `at` (or the current
@@ -1376,7 +1372,7 @@ fn keepText(self: *Session, ctx: *RunContext) !void {
 
 pub fn recordInterrupted(self: *Session, reason: ?[]const u8) !void {
     const label = if (reason) |given| if (given.len > 0) given else "interrupted" else "interrupted";
-    try self.addPost(.{ .name = "interrupt", .text = label, .origin = .jig }, self.clock());
+    try self.addPost(.{ .name = "interrupt", .text = label, .origin = .jig, .visibility = .agent }, self.clock());
 }
 
 fn clearRetry(self: *Session, ctx: *RunContext) void {
