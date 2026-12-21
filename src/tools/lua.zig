@@ -207,7 +207,8 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "---@type {{ id?: string, session?: string, number?: integer, parent?: string, name?: string, " ++
             "model?: string, thinking?: string, cwd?: string }}\n" ++
             "jig.agent = {{}}\n" ++
-            "---@alias jig.CatalogEntry {{ name: string, description: string, signature: string }}\n" ++
+            "---@alias jig.CatalogEntry " ++
+            "{{ name: string, description: string, signature: string, constraints?: string }}\n" ++
             "---@param opts? {{ limit?: integer, prefix?: string }}\n" ++
             "---@return jig.CatalogEntry[]\n" ++
             "function jig.catalog.search(query, opts) end\n" ++
@@ -408,6 +409,7 @@ fn appendEllipsis(buf: *[max_doc_summary_bytes + 3]u8, raw_len: usize) []const u
 const ParamInfo = struct {
     type_text: []const u8,
     optional: bool,
+    constraints: ?[]const u8 = null,
 };
 
 fn rootParamType(arena: Allocator, parameters_json: []const u8) !ParamInfo {
@@ -426,11 +428,108 @@ fn rootParamType(arena: Allocator, parameters_json: []const u8) !ParamInfo {
     const req = obj.get("required");
     const has_required = req != null and req.? == .array and req.?.array.items.len > 0;
     const text = try formatObjectSchema(arena, obj, 0);
-    return .{ .type_text = text, .optional = !has_required };
+    var constraints_buf: std.ArrayList(u8) = .empty;
+    var count: usize = 0;
+    try collectConstraints(arena, obj, "", 0, &constraints_buf, &count);
+    return .{
+        .type_text = text,
+        .optional = !has_required,
+        .constraints = if (constraints_buf.items.len > 0) constraints_buf.items else null,
+    };
 }
 
 const max_schema_depth = 3;
 const max_object_fields = 24;
+const max_constraints = 12;
+const js_max_safe_int: i64 = 9007199254740991;
+
+fn isUsefulBound(value: std.json.Value) bool {
+    return switch (value) {
+        .integer => |n| n != js_max_safe_int and n != -js_max_safe_int,
+        .float => |f| std.math.isFinite(f) and
+            f != @as(f64, @floatFromInt(js_max_safe_int)) and
+            f != @as(f64, @floatFromInt(-js_max_safe_int)),
+        else => false,
+    };
+}
+
+fn writeBoundNumber(arena: Allocator, value: std.json.Value, out: *std.ArrayList(u8)) Allocator.Error!void {
+    switch (value) {
+        .integer => |n| try out.print(arena, "{d}", .{n}),
+        .float => |f| try out.print(arena, "{d}", .{f}),
+        else => {},
+    }
+}
+
+fn formatNumericConstraint(arena: Allocator, obj: std.json.ObjectMap) Allocator.Error!?[]const u8 {
+    const min = if (obj.get("minimum")) |v| (if (isUsefulBound(v)) v else null) else null;
+    const max = if (obj.get("maximum")) |v| (if (isUsefulBound(v)) v else null) else null;
+    const ex_min = if (obj.get("exclusiveMinimum")) |v| (if (isUsefulBound(v)) v else null) else null;
+    const ex_max = if (obj.get("exclusiveMaximum")) |v| (if (isUsefulBound(v)) v else null) else null;
+    if (min == null and max == null and ex_min == null and ex_max == null) return null;
+
+    var buf: std.ArrayList(u8) = .empty;
+    if (min) |lo| if (max) |hi| if (ex_min == null and ex_max == null) {
+        try writeBoundNumber(arena, lo, &buf);
+        try buf.appendSlice(arena, "..");
+        try writeBoundNumber(arena, hi, &buf);
+        return buf.items;
+    };
+    var parts: usize = 0;
+    if (min) |v| {
+        try buf.appendSlice(arena, ">=");
+        try writeBoundNumber(arena, v, &buf);
+        parts += 1;
+    }
+    if (ex_min) |v| {
+        if (parts > 0) try buf.append(arena, ' ');
+        try buf.append(arena, '>');
+        try writeBoundNumber(arena, v, &buf);
+        parts += 1;
+    }
+    if (max) |v| {
+        if (parts > 0) try buf.append(arena, ' ');
+        try buf.appendSlice(arena, "<=");
+        try writeBoundNumber(arena, v, &buf);
+        parts += 1;
+    }
+    if (ex_max) |v| {
+        if (parts > 0) try buf.append(arena, ' ');
+        try buf.append(arena, '<');
+        try writeBoundNumber(arena, v, &buf);
+    }
+    return buf.items;
+}
+
+fn collectConstraints(
+    arena: Allocator,
+    obj: std.json.ObjectMap,
+    prefix: []const u8,
+    depth: usize,
+    out: *std.ArrayList(u8),
+    count: *usize,
+) Allocator.Error!void {
+    if (depth >= max_schema_depth or count.* >= max_constraints) return;
+    const props_val = obj.get("properties") orelse return;
+    if (props_val != .object) return;
+    var it = props_val.object.iterator();
+    while (it.next()) |entry| {
+        if (count.* >= max_constraints) return;
+        const field_val = entry.value_ptr.*;
+        if (field_val != .object) continue;
+        const field_name = entry.key_ptr.*;
+        const path = if (prefix.len == 0)
+            field_name
+        else
+            try arena.print("{s}.{s}", .{ prefix, field_name });
+        if (try formatNumericConstraint(arena, field_val.object)) |bound| {
+            if (out.items.len > 0) try out.appendSlice(arena, ", ");
+            try out.print(arena, "{s}: {s}", .{ path, bound });
+            count.* += 1;
+        }
+        try collectConstraints(arena, field_val.object, path, depth + 1, out, count);
+    }
+}
 
 fn formatObjectSchema(arena: Allocator, obj: std.json.ObjectMap, depth: usize) Allocator.Error![]const u8 {
     if (depth >= max_schema_depth) return "table";
@@ -496,6 +595,9 @@ fn formatSchemaType(arena: Allocator, value: std.json.Value, depth: usize) Alloc
             return formatSchemaType(arena, members.array.items[0], depth);
         }
         return "table";
+    }
+    if (obj.get("const")) |const_val| {
+        if (try formatLiteral(arena, const_val)) |formatted| return formatted;
     }
     if (obj.get("enum")) |enum_val| {
         if (enum_val == .array and enum_val.array.items.len > 0 and enum_val.array.items.len <= 10) {
@@ -563,17 +665,26 @@ const Union = struct {
     }
 };
 
+fn formatLiteral(arena: Allocator, item: std.json.Value) Allocator.Error!?[]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    switch (item) {
+        .string => |s| try writeQuoted(arena, s, &buf),
+        .integer => |n| try buf.print(arena, "{d}", .{n}),
+        .float => |f| try buf.print(arena, "{d}", .{f}),
+        .bool => |b| try buf.appendSlice(arena, if (b) "true" else "false"),
+        .null => try buf.appendSlice(arena, "nil"),
+        else => return null,
+    }
+    return buf.items;
+}
+
 fn formatEnum(arena: Allocator, items: []const std.json.Value) Allocator.Error!?[]const u8 {
     var buf: std.ArrayList(u8) = .empty;
     for (items, 0..) |item, index| {
         if (index > 0) try buf.append(arena, '|');
-        switch (item) {
-            .string => |s| try writeQuoted(arena, s, &buf),
-            .integer => |n| try buf.print(arena, "{d}", .{n}),
-            .float => |f| try buf.print(arena, "{d}", .{f}),
-            .bool => |b| try buf.appendSlice(arena, if (b) "true" else "false"),
-            else => return null,
-        }
+        const formatted = (try formatLiteral(arena, item)) orelse return null;
+        if (std.mem.eql(u8, formatted, "nil")) return null;
+        try buf.appendSlice(arena, formatted);
     }
     return buf.items;
 }
@@ -2083,6 +2194,7 @@ const Runner = struct {
                 .name = tool.name,
                 .description = summaryParagraph(tool.target.description, &summary_buf) orelse "",
                 .signature = param_info.type_text,
+                .constraints = param_info.constraints,
             });
             lua.c.lua_rawseti(state, -2, out_idx);
         }
@@ -2215,6 +2327,7 @@ const Runner = struct {
                 .name = hit.tool.name,
                 .description = summaryParagraph(hit.tool.target.description, &summary_buf) orelse "",
                 .signature = param_info.type_text,
+                .constraints = param_info.constraints,
             });
             lua.c.lua_rawseti(state, -2, @intCast(idx));
         }
@@ -2360,13 +2473,17 @@ fn executeNestedCall(
     if (result.is_error and isValidationError(result.text)) {
         if (registered) |tool| {
             const param_info = try rootParamType(arena, tool.parameters_json);
-            result.text = if (std.mem.eql(u8, param_info.type_text, "table"))
+            const expected = if (std.mem.eql(u8, param_info.type_text, "table"))
                 try arena.print(
                     "{s}\nexpected args: see jig.catalog.describe(\"{s}\").parameters",
                     .{ result.text, try protocol.dottedToolName(arena, name) },
                 )
             else
                 try arena.print("{s}\nexpected args: {s}", .{ result.text, param_info.type_text });
+            result.text = if (param_info.constraints) |constraints|
+                try arena.print("{s}\nconstraints: {s}", .{ expected, constraints })
+            else
+                expected;
         }
     }
 
@@ -3025,6 +3142,7 @@ fn isValidationError(text: []const u8) bool {
     return std.mem.find(u8, text, "Input validation error") != null or
         std.mem.find(u8, text, "Invalid arguments") != null or
         std.mem.find(u8, text, "invalid arguments") != null or
+        std.mem.find(u8, text, "validation error") != null or
         std.mem.find(u8, text, "MCP error -32602") != null;
 }
 
@@ -4357,7 +4475,7 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
         "- jig.tools.alpha (1 tool)\n- jig.tools[\"cf-portal\"] (1 tool)\n- jig.tools.portal (300 tools)",
     ) != null);
     try testing.expect(std.mem.find(u8, many_desc, "portal.tool_0") == null);
-    try testing.expect(many_desc.len < 4300);
+    try testing.expect(many_desc.len < 4350);
 }
 
 test "lua tool description lists lua-eligible built-in tools and stays compact" {
@@ -4736,6 +4854,86 @@ test "nested tool validation errors include expected parameter signature" {
     const res = registry.call(ctx, arena, "lua", args);
     try testing.expect(!res.is_error);
     try testing.expectEqualStrings("ok", res.text);
+}
+
+test "lua signatures format const literals and surface numeric constraints cleanly" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const search_schema =
+        \\{"type":"object","required":["query"],"properties":{"query":{"type":"object",
+        \\"required":["scope","term"],"properties":{
+        \\"scope":{"type":"string","const":"blobs"},
+        \\"term":{"type":"string"},
+        \\"max_results":{"type":"integer","minimum":10,"maximum":200},
+        \\"page":{"type":"integer","exclusiveMinimum":0,"maximum":9007199254740991}}}}}
+    ;
+    const info = try rootParamType(arena, search_schema);
+    try testing.expectEqualStrings(
+        "{ query: { scope: \"blobs\", term: string, max_results?: integer, page?: integer } }",
+        info.type_text,
+    );
+    try testing.expectEqualStrings("query.max_results: 10..200, query.page: >0", info.constraints.?);
+
+    const plain = try rootParamType(arena,
+        \\{"type":"object","properties":{"flag":{"const":true},"count":{"const":7}}}
+    );
+    try testing.expectEqualStrings("{ flag?: true, count?: 7 }", plain.type_text);
+    try testing.expect(plain.constraints == null);
+
+    var dir = try tools.TestDir.init(testing.io);
+    defer dir.deinit();
+    const dir_arena = dir.arena();
+
+    const Handlers = struct {
+        fn pydanticErr(_: *const tools.Tool, _: tools.Context, a: Allocator, _: []const u8) tools.Result {
+            return tools.plainResult(
+                a,
+                "2 validation errors for call[search]\nquery\n  Missing required argument",
+                true,
+            );
+        }
+    };
+
+    var builder: Registry.Builder = try .init(dir_arena);
+    try builder.register(.{
+        .name = "idx__search",
+        .description = "Search index.",
+        .parameters_json = search_schema,
+        .visibility = .lua,
+        .execute = Handlers.pydanticErr,
+    });
+    try builder.register(.{
+        .name = "idx__ping",
+        .description = "Ping index.",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}",
+        .visibility = .lua,
+        .execute = Handlers.pydanticErr,
+    });
+    const registry = builder.registry();
+
+    var ctx = dir.context();
+    ctx.runtime = .{ .tools = .{ .registry = &registry } };
+
+    const script =
+        \\local hits = jig.catalog.search("search")
+        \\assert(#hits == 1)
+        \\assert(hits[1].signature:find('scope: "blobs"', 1, true) ~= nil, hits[1].signature)
+        \\assert(hits[1].constraints == "query.max_results: 10..200, query.page: >0", tostring(hits[1].constraints))
+        \\local listed = jig.catalog.list("idx.")
+        \\assert(#listed == 2)
+        \\assert(listed[1].constraints == nil)
+        \\assert(listed[2].constraints == "query.max_results: 10..200, query.page: >0")
+        \\local _, err = jig.tools.idx.search({})
+        \\assert(err:find("expected args:", 1, true) ~= nil, err)
+        \\assert(err:find('scope: "blobs"', 1, true) ~= nil, err)
+        \\assert(err:find("constraints: query.max_results: 10..200, query.page: >0", 1, true) ~= nil, err)
+        \\return "ok"
+    ;
+    const args = try std.json.Stringify.valueAlloc(dir_arena, .{ .script = script }, .{});
+    const res = registry.call(ctx, dir_arena, "lua", args);
+    try testing.expect(!res.is_error);
 }
 
 test "lua renderCall emits a lua code part with the script lines" {
