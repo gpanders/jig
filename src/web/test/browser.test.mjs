@@ -245,7 +245,7 @@ after(() => {
       if (child) process.kill(-child.pid, "SIGKILL");
     } catch {}
   }
-  if (root) rmSync(root, { recursive: true, force: true });
+  if (root) rmSync(root, { recursive: true, force: true, maxRetries: 10 });
 });
 
 test("a prompt goes to the pane's agent", { skip }, async () => {
