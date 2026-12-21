@@ -14,7 +14,7 @@ tools: []const u8 = "'read','write','edit','lua'",
 settings: []const u8 = "",
 seconds: u32 = 90,
 turns: u32 = 12,
-requirement: enum { none, read, edit, cwd, job, fanout, mcp, nested } = .none,
+requirement: enum { none, read, edit, cwd, job, fanout, mcp, mcp_bounds, nested } = .none,
 const std = @import("std");
 const Session = @import("Session.zig");
 const Case = @This();
@@ -46,6 +46,7 @@ pub fn matches(self: Case, sessions: []const Session) bool {
                 .fanout => if (call.is("lua") and std.mem.find(u8, call.input.script, "parallel") != null and
                     std.mem.find(u8, call.input.script, "jig.catalog") != null) return true,
                 .mcp => if (call.is("parcel-test__lookup") and call.parent != null) return true,
+                .mcp_bounds => if (call.is("parcel-test__search") and call.parent != null) return true,
             }
         }
     }

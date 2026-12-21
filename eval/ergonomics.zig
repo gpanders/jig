@@ -21,12 +21,12 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     if (std.mem.eql(u8, command, "trial")) {
         var buffer: [4096]u8 = undefined;
         var output = std.Io.File.stdout().writerStreaming(init.io, &buffer);
-        try trials.run(init.io, rest, &output.interface, detect);
+        try trials.run(init, rest, &output.interface, detect);
         return output.interface.flush();
     }
     try std.Io.File.stdout().writeStreamingAll(init.io,
         \\Usage: eval ergonomics analyze [OPTIONS] JOURNAL_OR_DIRECTORY...
-        \\       eval ergonomics trial --case=CASE --model=MODEL --trials=N --budget=USD JIG [JIG]
+        \\       eval ergonomics trial --case=CASE --model=MODEL --trials=N --budget=USD [--providers=FILE] JIG [JIG]
         \\See eval/ergonomics/README.md for options and examples.
         \\
     );

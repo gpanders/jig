@@ -1,18 +1,45 @@
 const std = @import("std");
 const Session = @import("Session.zig");
+const Episode = @import("Episode.zig");
 const Report = @import("Report.zig");
 const Io = std.Io;
 const Str = Session.Str;
 
-test "trial options reject spend, excess repetitions, missing options and empty comparisons" {
+test "trial options validate budget, providers, repetitions, and executables" {
     const plan = try parse(&.{ "--trials=2", "a", "--case=smoke", "--model=fake", "--budget=0", "b" });
     try std.testing.expectEqualStrings("smoke", plan.case.name);
     try std.testing.expectEqual(2, plan.n);
+    try std.testing.expectEqual(0, plan.budget);
+    try std.testing.expect(plan.providers == null);
     try std.testing.expectEqualStrings("a", plan.executables[0]);
     try std.testing.expectEqualStrings("b", plan.executables[1]);
     try std.testing.expectEqual(2, plan.conditions);
-    const spend = parse(&.{ "--case=smoke", "--model=fake", "--trials=1", "--budget=5", "a" });
-    try std.testing.expectError(error.SpendDisabled, spend);
+    const paid = try parse(&.{
+        "--case=mcp-bounds",
+        "--model=cloudflare/gemini-4-neon",
+        "--trials=4",
+        "--budget=1.5",
+        "--providers=providers.lua",
+        "a",
+    });
+    try std.testing.expectEqual(1.5, paid.budget);
+    try std.testing.expectEqualStrings("providers.lua", paid.providers.?);
+    try std.testing.expectError(
+        error.BadBudget,
+        parse(&.{ "--case=smoke", "--model=fake", "--trials=1", "--budget=5", "a" }),
+    );
+    try std.testing.expectError(
+        error.BadBudget,
+        parse(&.{ "--case=mcp", "--model=m", "--trials=1", "--budget=-1", "a" }),
+    );
+    try std.testing.expectError(
+        error.BadBudget,
+        parse(&.{ "--case=mcp", "--model=m", "--trials=1", "--budget=nan", "a" }),
+    );
+    try std.testing.expectError(
+        error.SpendDisabled,
+        parse(&.{ "--case=mcp", "--model=m", "--trials=1", "--budget=0", "--providers=p.lua", "a" }),
+    );
     const many = parse(&.{ "--case=smoke", "--model=fake", "--trials=21", "--budget=0", "a" });
     try std.testing.expectError(error.BadTrials, many);
     try std.testing.expectError(error.MissingCase, parse(&.{ "--model=fake", "--trials=1", "--budget=0", "a" }));
@@ -23,13 +50,17 @@ test "trial options reject spend, excess repetitions, missing options and empty 
     try std.testing.expectError(error.UnknownOption, parse(&.{"--seed=1"}));
 }
 
-test "trial verifiers reject incorrect answers and count failed time" {
+test "trial verifiers reject incorrect answers and track failed time and spend" {
     try std.testing.expect(!verify("wrong", "correct"));
     try std.testing.expect(verify("correct\n", "correct"));
     var stats: Stats = .{};
-    stats.add(.{ .success = false, .ms = 10 });
-    stats.add(.{ .success = true, .ms = 5 });
+    stats.add(.{ .success = false, .ms = 10, .cost_usd = 0.05 });
+    stats.add(.{ .success = true, .ms = 5, .cost_usd = 0.02 });
     try std.testing.expectEqual(15, stats.perSuccess().?.ms);
+    try std.testing.expectApproxEqAbs(0.07, stats.cost_usd.?, 1e-9);
+    try std.testing.expect(!budgetReached(0, 10));
+    try std.testing.expect(!budgetReached(1.0, 0.5));
+    try std.testing.expect(budgetReached(1.0, 1.0));
 }
 
 const Case = @import("Case.zig");
@@ -39,10 +70,24 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Dir = Io.Dir;
 const eql = std.mem.eql;
-const Plan = struct { case: Case, model: Str, n: u32, executables: [2]Str, conditions: u8 };
+const Plan = struct {
+    case: Case,
+    model: Str,
+    n: u32,
+    budget: f64,
+    providers: ?Str,
+    executables: [2]Str,
+    conditions: u8,
+};
 
 fn parse(args: []const Str) !Plan {
-    const Options = struct { case: ?Str = null, model: ?Str = null, trials: ?Str = null, budget: ?Str = null };
+    const Options = struct {
+        case: ?Str = null,
+        model: ?Str = null,
+        trials: ?Str = null,
+        budget: ?Str = null,
+        providers: ?Str = null,
+    };
     var opts: Options = .{};
     var executables: [2]Str = @splat("");
     var conditions: u8 = 0;
@@ -65,13 +110,16 @@ fn parse(args: []const Str) !Plan {
     const case_name = opts.case orelse return error.MissingCase;
     const model = opts.model orelse return error.MissingModel;
     const trials = opts.trials orelse return error.MissingTrials;
-    const budget = opts.budget orelse return error.MissingBudget;
+    const budget_text = opts.budget orelse return error.MissingBudget;
     if (conditions == 0) return error.ExpectedExecutable;
-    if (!eql(u8, budget, "0")) return error.SpendDisabled;
+    const budget = std.fmt.parseFloat(f64, budget_text) catch return error.BadBudget;
+    if (!std.math.isFinite(budget) or budget < 0) return error.BadBudget;
+    if (opts.providers != null and budget == 0) return error.SpendDisabled;
     const n = try std.fmt.parseInt(u32, trials, 10);
     if (n == 0 or n > 20) return error.BadTrials;
     const fake = eql(u8, model, "fake");
     if (fake != eql(u8, case_name, "smoke")) return error.WrongProvider;
+    if (fake and budget > 0) return error.BadBudget;
     if (!fake and builtin.os.tag != .macos) return error.RequiresCommandSandbox;
     if (model.len == 0) return error.BadModel;
     for (model) |ch| {
@@ -83,6 +131,8 @@ fn parse(args: []const Str) !Plan {
                 .case = case,
                 .model = model,
                 .n = n,
+                .budget = budget,
+                .providers = opts.providers,
                 .executables = executables,
                 .conditions = conditions,
             };
@@ -91,19 +141,50 @@ fn parse(args: []const Str) !Plan {
     return error.UnknownCase;
 }
 
+fn budgetReached(budget: f64, spent: f64) bool {
+    return budget > 0 and spent >= budget;
+}
+
 fn verify(answer: Str, expected: Str) bool {
     return eql(u8, answer, expected) or (answer.len == expected.len + 1 and answer[expected.len] == '\n' and
         std.mem.startsWith(u8, answer, expected));
 }
+
+const EpisodeCounts = struct {
+    const kind_names = @typeInfo(Episode.Kind).@"enum".field_names;
+    counts: [kind_names.len]u64 = @splat(0),
+
+    fn from(report: Report) EpisodeCounts {
+        var out: EpisodeCounts = .{};
+        inline for (kind_names, 0..) |name, i| {
+            out.counts[i] = @field(report.metrics, name).values.samples;
+        }
+        return out;
+    }
+
+    pub fn jsonStringify(self: EpisodeCounts, jw: anytype) !void {
+        try jw.beginObject();
+        inline for (kind_names, 0..) |name, i| {
+            if (self.counts[i] > 0) {
+                try jw.objectField(name);
+                try jw.write(self.counts[i]);
+            }
+        }
+        try jw.endObject();
+    }
+};
 
 const Result = struct {
     success: bool,
     ms: u64,
     turns: u64 = 0,
     tokens: ?u64 = null,
+    cost_usd: ?f64 = null,
     affected: u64 = 0,
     projections: u64 = 0,
     errors: u64 = 0,
+    nested_errors: u64 = 0,
+    episodes: EpisodeCounts = .{},
     failure: ?Str = null,
 };
 const Stats = struct {
@@ -112,6 +193,7 @@ const Stats = struct {
     ms: u64 = 0,
     turns: u64 = 0,
     tokens: ?u64 = 0,
+    cost_usd: ?f64 = 0,
     const Average = struct { ms: f64, turns: f64, tokens: ?f64 };
 
     fn add(self: *Stats, result: Result) void {
@@ -121,6 +203,10 @@ const Stats = struct {
         self.turns += result.turns;
         self.tokens = if (result.tokens != null and self.tokens != null)
             (result.tokens orelse unreachable) + (self.tokens orelse unreachable)
+        else
+            null;
+        self.cost_usd = if (result.cost_usd != null and self.cost_usd != null)
+            (result.cost_usd orelse unreachable) + (self.cost_usd orelse unreachable)
         else
             null;
     }
@@ -136,6 +222,7 @@ const Stats = struct {
     }
 
     fn interval(self: Stats) [2]f64 {
+        if (self.n == 0) return .{ 0, 0 };
         const n: f64 = @floatFromInt(self.n);
         const p = @as(f64, @floatFromInt(self.successes)) / n;
         const z = 1.96;
@@ -145,18 +232,33 @@ const Stats = struct {
     }
 };
 
-pub fn run(io: Io, args: []const Str, writer: *Io.Writer, comptime detect: anytype) !void {
+pub fn run(init: std.process.Init, args: []const Str, writer: *Io.Writer, comptime detect: anytype) !void {
+    const io = init.io;
     const plan = try parse(args);
     var stats: [2]Stats = @splat(.{});
-    for (0..plan.n) |round| {
+    var spent: f64 = 0;
+    var stopped_by_budget = false;
+    rounds: for (0..plan.n) |round| {
         for (0..plan.conditions) |position| {
+            if (budgetReached(plan.budget, spent)) {
+                stopped_by_budget = true;
+                break :rounds;
+            }
             const i = (round + position) % plan.conditions;
             var memory = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer memory.deinit();
             const started = Io.Clock.awake.now(io);
-            var result = trial(memory.allocator(), io, plan, plan.executables[i], detect) catch |err|
+            var result = trial(
+                memory.allocator(),
+                io,
+                init.environ_map,
+                plan,
+                plan.executables[i],
+                detect,
+            ) catch |err|
                 Result{ .success = false, .failure = @errorName(err), .ms = 0 };
             result.ms = @intCast(@divFloor(started.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms));
+            if (result.cost_usd) |cost| spent += cost;
             stats[i].add(result);
             try writer.print("{f}\n", .{std.json.fmt(.{ .condition = i, .trial = round, .result = result }, .{})});
             try writer.flush();
@@ -170,11 +272,35 @@ pub fn run(io: Io, args: []const Str, writer: *Io.Writer, comptime detect: anyty
             .successes = stat.successes,
             .wilson95 = stat.interval(),
             .per_success = stat.perSuccess(),
+            .cost_usd = stat.cost_usd,
+            .budget_reached = stopped_by_budget,
         }, .{})});
     }
 }
 
-fn trial(a: Allocator, io: Io, plan: Plan, exe: Str, comptime detect: anytype) !Result {
+fn copyAuthFile(a: Allocator, io: Io, parent_env: *const std.process.Environ.Map, state: Str) void {
+    const src = if (parent_env.get("XDG_STATE_HOME")) |dir|
+        a.print("{s}/jig/auth.json", .{dir}) catch return
+    else if (parent_env.get("HOME")) |home|
+        a.print("{s}/.local/state/jig/auth.json", .{home}) catch return
+    else
+        return;
+    const dir = Dir.cwd();
+    const data = dir.readFileAlloc(io, src, a, .limited(1 << 20)) catch return;
+    const dest_dir = a.print("{s}/jig", .{state}) catch return;
+    dir.createDirPath(io, dest_dir) catch return;
+    const dest = a.print("{s}/auth.json", .{dest_dir}) catch return;
+    dir.writeFile(io, .{ .sub_path = dest, .data = data }) catch return;
+}
+
+fn trial(
+    a: Allocator,
+    io: Io,
+    parent_env: *const std.process.Environ.Map,
+    plan: Plan,
+    exe: Str,
+    comptime detect: anytype,
+) !Result {
     const dir = Dir.cwd();
     var random: [12]u8 = undefined;
     io.random(&random);
@@ -194,12 +320,24 @@ fn trial(a: Allocator, io: Io, plan: Plan, exe: Str, comptime detect: anytype) !
     const init = try settings(a, io, plan);
     try dir.writeFile(io, .{ .sub_path = try a.print("{s}/config/jig/init.lua", .{root}), .data = init });
     var env: std.process.Environ.Map = .init(a);
-    for ([_]Str{ "HOME", "TMPDIR", "XDG_RUNTIME_DIR" }) |name| try env.put(name, root);
+    if (plan.budget > 0) {
+        var it = parent_env.iterator();
+        while (it.next()) |entry| try env.put(entry.key_ptr.*, entry.value_ptr.*);
+        copyAuthFile(a, io, parent_env, state);
+    } else {
+        try env.put("HOME", root);
+        try env.put("PATH", "/usr/bin:/bin");
+    }
+    for ([_]Str{ "TMPDIR", "XDG_RUNTIME_DIR" }) |name| try env.put(name, root);
     try env.put("XDG_CONFIG_HOME", try a.print("{s}/config", .{root}));
     try env.put("XDG_STATE_HOME", state);
-    try env.put("PATH", "/usr/bin:/bin");
     const binary = try dir.realPathFileAlloc(io, exe, a);
-    const model: Str = if (eql(u8, plan.model, "fake")) "fake" else "local_eval/trial";
+    const model: Str = if (eql(u8, plan.model, "fake"))
+        "fake"
+    else if (plan.budget > 0)
+        plan.model
+    else
+        "local_eval/trial";
     var child = try std.process.spawn(io, .{
         .argv = &.{ binary, "serve", "--stdio", "--model", model, "--thinking", "off" },
         .cwd = .{ .path = work },
@@ -230,24 +368,36 @@ fn trial(a: Allocator, io: Io, plan: Plan, exe: Str, comptime detect: anytype) !
         .affected = report.affected,
         .projections = report.projections,
         .errors = report.errors,
+        .nested_errors = report.nested_errors,
+        .episodes = EpisodeCounts.from(report),
         .ms = 0,
         .tokens = if (report.requests > 0) report.recorded_tokens else null,
+        .cost_usd = report.cost_usd,
         .failure = if (failure) |err| @errorName(err) else if (success) null else "verification",
     };
 }
 
 fn settings(a: Allocator, io: Io, plan: Plan) !Str {
     const runner = try std.process.executablePathAlloc(io, a);
-    const provider = if (eql(u8, plan.model, "fake")) "" else try a.print(
-        \\jig.providers.local_eval = {{
-        \\  url="http://127.0.0.1:8080/v1/chat/completions",
-        \\  models={{trial={{id="{s}",context_window=32768,max_output=2048}}}}
-        \\}}
-    , .{plan.model});
+    const providers_block = if (plan.budget > 0) blk: {
+        if (plan.providers) |path| {
+            const real = try Dir.cwd().realPathFileAlloc(io, path, a);
+            break :blk try a.print("dofile({f})", .{std.json.fmt(real, .{})});
+        }
+        break :blk "";
+    } else if (eql(u8, plan.model, "fake"))
+        "jig.models.catalog = nil\njig.providers = {}"
+    else
+        try a.print(
+            \\jig.models.catalog = nil
+            \\jig.providers = {{}}
+            \\jig.providers.local_eval = {{
+            \\  url="http://127.0.0.1:8080/v1/chat/completions",
+            \\  models={{trial={{id="{s}",context_window=32768,max_output=2048}}}}
+            \\}}
+        , .{plan.model});
     return a.print(
         \\local runner = {f}
-        \\jig.models.catalog = nil
-        \\jig.providers = {{}}
         \\{s}
         \\jig.limits.depth = 0
         \\jig.sandbox = {{
@@ -257,7 +407,7 @@ fn settings(a: Allocator, io: Io, plan: Plan) !Str {
         \\jig.agents.default.tools = {{ {s} }}
         \\{s}
         \\
-    , .{ std.json.fmt(runner, .{}), provider, plan.case.tools, plan.case.settings });
+    , .{ std.json.fmt(runner, .{}), providers_block, plan.case.tools, plan.case.settings });
 }
 
 fn journals(a: Allocator, io: Io, state: Str) ![]const Session {
@@ -358,7 +508,7 @@ test "correct answer alone cannot satisfy a tool task" {
     try std.testing.expect(cwd.matches(&.{.{ .calls = &.{
         .{ .turn = 0, .name = "bash", .id = "a", .failed = false, .input = .{ .command = "cat data", .cwd = "sub" } },
     } }}));
-    const nested = tools.cases[5];
+    const nested = tools.cases[6];
     const root_spawn: Session = .{ .calls = &.{
         .{ .turn = 0, .name = "agent__spawn", .id = "a", .failed = false },
     } };
@@ -368,6 +518,13 @@ test "correct answer alone cannot satisfy a tool task" {
     };
     try std.testing.expect(!nested.matches(&.{root_spawn}));
     try std.testing.expect(nested.matches(&.{ root_spawn, child_msg }));
+    const mcp_bounds = tools.cases[5];
+    try std.testing.expect(!mcp_bounds.matches(&.{.{ .calls = &.{
+        .{ .turn = 0, .name = "parcel-test__search", .id = "a", .failed = false },
+    } }}));
+    try std.testing.expect(mcp_bounds.matches(&.{.{ .calls = &.{
+        .{ .turn = 0, .name = "parcel-test__search", .id = "a", .parent = "lua-1", .failed = false },
+    } }}));
 }
 
 test "the trial budget stops after the last allowed reply" {

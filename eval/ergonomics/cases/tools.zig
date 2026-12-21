@@ -43,6 +43,15 @@ pub const cases = [_]Case{
         .settings = "jig.mcp['parcel-test'] = { command = { runner, 'ergonomics', 'fixture' }, sandbox = false }",
     },
     .{
+        .name = "mcp-bounds",
+        .requirement = .mcp_bounds,
+        .task = "Find the parcel search tool and search for \"cobalt\" with a small max_results limit " ++
+            "(such as 5). Write only its color to the file answer.",
+        .expected = "vermilion",
+        .tools = "'lua','write','parcel-test.search'",
+        .settings = "jig.mcp['parcel-test'] = { command = { runner, 'ergonomics', 'fixture' }, sandbox = false }",
+    },
+    .{
         .name = "nested",
         .requirement = .nested,
         .fixture = "<message from-agent=\"5\">Reply to agent 5.</message>\n",

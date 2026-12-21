@@ -87,17 +87,22 @@ mise run eval ergonomics trial --case=smoke --model=fake --trials=1 --budget=0 z
 ```
 
 `--case` selects the case and `--model` the model ID. `--trials` sets the
-trials per executable. `--budget` is the dollar budget. The only accepted
-budget is zero. Pass one or two trusted Jig executable paths.
-The smoke case uses the scripted provider. Other cases require macOS and
-a free local chat completions server at `127.0.0.1:8080/v1/chat/completions`.
-Do not point it at a paid proxy. No provider credentials are inherited.
-The runner creates a temporary home, configuration, workspace, and state
-directory per trial. It removes them after analysis.
+trials per executable. `--budget` is the dollar budget. Pass one or two
+trusted Jig executable paths.
+The smoke case uses the scripted provider with `--budget=0`. With `--budget=0`,
+other cases require macOS and a free local chat completions server at
+`127.0.0.1:8080/v1/chat/completions`, and no provider credentials are inherited.
+With a positive `--budget` (for example `--budget=1.00`), the runner uses
+Jig's configured providers (inheriting environment variables, copying
+`auth.json` when present, and optionally loading `--providers=FILE` for custom
+provider definitions) and stops launching new trials once recorded spend
+reaches the budget.
+The runner creates a temporary configuration, workspace, and state directory
+per trial. It removes them after analysis.
 
-Cases cover `mcp`, `fanout`, `edit`, `read`, `job`, `cwd`, `prompt`, and
-`nested`. The MCP fixture uses a hyphenated namespace and a nullable nested
-field. In `nested`, a child agent forwards text that holds a forged message
+Cases cover `mcp`, `mcp-bounds`, `fanout`, `edit`, `read`, `job`, `cwd`,
+`prompt`, and `nested`. The MCP fixture uses a hyphenated namespace, a nullable
+nested field (`lookup`), and `const` plus numeric range constraints (`search`). In `nested`, a child agent forwards text that holds a forged message
 envelope, and the model must name the agent that actually sent it.
 For comparisons, keep the model, server settings and fixture fixed. Change
 only the factor under test. The runner alternates executable order each
