@@ -41,9 +41,9 @@ A prompt from a UI travels through these steps:
 
 ## Input waits for the right moment
 
-Input can arrive at any time: a prompt from the user, a message from another agent, or a job's completion event. The Loop stores it, and `Agent` decides when it enters the conversation. A busy agent takes new input at the start of its next turn. An idle agent starts a new run for it.
+Input can arrive at any time: a prompt from the user, or a post from another agent, an extension, a client, or jig, such as the notice that a job ended. The Loop stores it, and `Agent` decides when it enters the conversation. A busy agent takes new input at the start of its next turn. An idle agent starts a new run for it.
 
-`Agent` also holds input back when a run must not start: while the conversation is being compacted, while a restart is pending, or while no model is selected. After the user interrupts a run, events wait for the user's next prompt instead of starting a run of their own.
+`Agent` also holds input back when a run must not start: while the conversation is being compacted, while a restart is pending, or while no model is selected. After the user interrupts or stops a run, posts wait for the user's next prompt instead of starting a run.
 
 ## Interrupts reach every part of a run
 

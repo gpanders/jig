@@ -23,7 +23,7 @@ A reply can contain several tool calls. jig runs up to 16 calls at the same time
 
 ## Background calls
 
-Any tool can declare a `background` parameter. A call with `background` set to true runs as a job: the call returns at once with a job id, and the work continues. Its completion arrives later as an event (section 4).
+Any tool can declare a `background` parameter. A call with `background` set to true runs as a job: the call returns at once with a job id, and the work continues. Its completion arrives later as a post (section 4).
 
 One rule decides whether a call runs in the background, whoever makes it: the model, a `lua` script, or an extension. A call runs as a job when its `background` argument is true, or when it leaves the argument out and the tool's default is true. `agent__spawn` and `agent__message` default to true and hide the parameter from the model, so a model's spawn never blocks its turn.
 

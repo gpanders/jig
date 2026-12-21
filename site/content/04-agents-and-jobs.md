@@ -12,9 +12,9 @@ One code path for all agents keeps the core small. A feature built for the root 
 
 ## Nothing waits
 
-Spawning a child returns at once. The parent continues while the child runs. When the child finishes, its result arrives at the parent as an event. If the parent is idle, the event starts a new run.
+Spawning a child returns at once. The parent continues while the child runs. When the child finishes, its result arrives at the parent as a post from jig. If the parent is idle, the post starts a new run.
 
-Jig does this work with jobs. A job is a tool call that runs in the background, such as a long build. A call to `agent__spawn` is a job too. Its first step starts the child in the foreground. Its next step waits for the child in the background. An agent can check a job, read its output, wait for it, or stop it. Usually an agent does none of these. It ends its turn. The job's completion event starts its next run. A restart does not end the wait. The new core runs the job's wait step again (section 7).
+Jig does this work with jobs. A job is a tool call that runs in the background, such as a long build. A call to `agent__spawn` is a job too. Its first step starts the child in the foreground. Its next step waits for the child in the background. An agent can check a job, read its output, wait for it, or stop it. Usually an agent does none of these. It ends its turn. The `job_end` post that reports the job's end starts its next run. A restart does not end the wait. The new core runs the job's wait step again (section 7).
 
 A model that blocks on a child loses its turn and cannot react to anything else. With background jobs, one agent can run several children at the same time and still answer the user.
 

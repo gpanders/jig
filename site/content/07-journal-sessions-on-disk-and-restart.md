@@ -34,7 +34,7 @@ A restart has two forms. When only the configuration changed, the core reloads `
 
 The core replaces itself only at a safe point, where no agent is in the middle of a turn. If agents are busy, the restart waits. Each busy agent pauses at the end of its current turn. A background job that can continue from a saved step, such as a job that waits for a child agent, does not block the restart (section 8). Other jobs must finish first. The user can cancel the waiting restart, or force it and interrupt the work.
 
-Before it replaces itself, the core writes everything that is only in memory to the journals: queued prompts, waiting events, and the jobs to resume. The new core reads them, resumes the paused agents, and continues each saved job with the same id. Connected UIs stay connected and attach again to the new core.
+Before it replaces itself, the core writes everything that is only in memory to the journals: queued prompts, waiting posts, and the jobs to resume. The new core reads them, resumes the paused agents, and continues each saved job with the same id. Connected UIs stay connected and attach again to the new core.
 
 ## A crash does not repeat a tool call
 
