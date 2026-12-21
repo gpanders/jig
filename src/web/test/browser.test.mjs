@@ -302,7 +302,9 @@ test("panes on two sessions show their own transcripts", { skip }, async () => {
   const id = await evaluate(`decodeURIComponent(location.hash.slice(1))`);
   const first = `document.querySelector(${JSON.stringify(`.session[data-session="${id}"]`)})`;
   await evaluate(`location.hash = "new"`);
-  await until(`!paneText(0).includes("pong") && ${first}`);
+  const expand = `[...document.querySelectorAll("button.more:not(.agent-more)")]
+    .find((button) => button.textContent.trim() !== "Show less")?.click()`;
+  await until(`(${expand}, !paneText(0).includes("pong") && ${first})`);
   await evaluate(`altClick(${first})`);
   await until(`document.querySelectorAll(".pane").length === 2 && paneText(1).includes("pong")`);
   assert.equal(await evaluate(`streams.size`), 2);
