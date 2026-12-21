@@ -99,7 +99,25 @@
      "name": "compact",
      "label": "Compact",
      "description": "Summarize earlier conversation",
-     "source": "core"
+     "source": "core",
+     "params": [
+      {
+       "name": "instructions",
+       "label": "Compact instructions (optional)",
+       "description": "",
+       "kind": "text",
+       "required": false,
+       "prompt": true,
+       "placeholder": "Enter for default compaction",
+       "value": "",
+       "options": [],
+       "selected": [],
+       "multiple": false,
+       "custom": false,
+       "skip_single": false,
+       "dynamic": false
+      }
+     ]
     }
    ]
   }
@@ -112,7 +130,6 @@
    "params": {
     "id": 0,
     "text": "agent",
-    "from": "",
     "images": []
    }
   }
@@ -134,25 +151,29 @@
      "name": "recall",
      "label": "Recall queued",
      "description": "Return queued prompts to the editor",
-     "source": "core"
+     "source": "core",
+     "params": []
     },
     {
      "name": "send_now",
      "label": "Send now",
      "description": "Interrupt and send queued prompts",
-     "source": "core"
+     "source": "core",
+     "params": []
     },
     {
      "name": "interrupt",
      "label": "Interrupt",
      "description": "Stop the active run",
-     "source": "core"
+     "source": "core",
+     "params": []
     },
     {
      "name": "stop",
      "label": "Stop",
      "description": "Stop the agent and its jobs",
-     "source": "core"
+     "source": "core",
+     "params": []
     }
    ]
   }
@@ -193,7 +214,7 @@
    "agent": "20260101T120000-5e55a1d0",
    "params": {
     "id": 0,
-    "time": 1767268800002
+    "time": 1767268800003
    }
   }
  },
@@ -207,13 +228,15 @@
      "name": "interrupt",
      "label": "Interrupt",
      "description": "Stop the active run",
-     "source": "core"
+     "source": "core",
+     "params": []
     },
     {
      "name": "stop",
      "label": "Stop",
      "description": "Stop the agent and its jobs",
-     "source": "core"
+     "source": "core",
+     "params": []
     }
    ]
   }
@@ -224,7 +247,7 @@
    "method": "reply_started",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "time": 1767268800007
+    "time": 1767268800011
    }
   }
  },
@@ -274,6 +297,7 @@
     "id": "call-agent",
     "parent": null,
     "name": "agent.spawn",
+    "icon": "bot",
     "summary": {
      "text": "default: Count slowly",
      "runs": [
@@ -301,19 +325,21 @@
    "agent": "20260101T120000-5e55a1d0",
    "params": {
     "call_id": "call-agent",
-    "started_ms": 1767268800010,
+    "started_ms": 1767268800014,
     "actions": [
      {
       "name": "tool.stop",
       "label": "Stop",
       "description": "",
-      "source": "core"
+      "source": "core",
+      "params": []
      },
      {
       "name": "tool.background",
       "label": "Run in background",
       "description": "",
-      "source": "core"
+      "source": "core",
+      "params": []
      }
     ]
    }
@@ -340,7 +366,7 @@
      "activity": null,
      "retry": null,
      "calls": 0,
-     "active_ms": 1767268800012
+     "active_ms": 1767268800017
     }
    }
   }
@@ -361,7 +387,7 @@
      "level": null
     },
     "state": {
-     "started_ms": 1767268800012,
+     "started_ms": 1767268800018,
      "ended": null,
      "activity": {
       "text": "Working",
@@ -369,7 +395,7 @@
      },
      "retry": null,
      "calls": 0,
-     "active_ms": 1767268800012
+     "active_ms": 1767268800018
     }
    }
   }
@@ -383,13 +409,14 @@
     "agent": "20260101T120000-5e55a1d0",
     "call_id": "call-agent",
     "tool": "agent.spawn",
+    "icon": "bot",
     "summary": "default: Count slowly",
     "progress": "",
     "display": {
      "text": "",
      "runs": []
     },
-    "started_ms": 1767268800017,
+    "started_ms": 1767268800022,
     "status": null,
     "code": null,
     "result": [],
@@ -426,8 +453,8 @@
       }
      }
     ],
-    "time": 1767268800019,
-    "elapsed_ms": null
+    "time": 1767268800024,
+    "elapsed_ms": 7
    }
   }
  },
@@ -448,13 +475,15 @@
      "name": "interrupt",
      "label": "Interrupt",
      "description": "Stop the active run",
-     "source": "core"
+     "source": "core",
+     "params": []
     },
     {
      "name": "stop",
      "label": "Stop",
      "description": "Stop the agent and its jobs",
-     "source": "core"
+     "source": "core",
+     "params": []
     }
    ]
   }
@@ -465,7 +494,7 @@
    "method": "reply_started",
    "agent": "20260101T120000-5e55a1d0/1",
    "params": {
-    "time": 1767268800022
+    "time": 1767268800029
    }
   }
  },
@@ -483,7 +512,7 @@
    "method": "reply_started",
    "agent": "20260101T120000-5e55a1d0",
    "params": {
-    "time": 1767268800023
+    "time": 1767268800030
    }
   }
  },
@@ -505,13 +534,32 @@
      "name": "compact",
      "label": "Compact",
      "description": "Summarize earlier conversation",
-     "source": "core"
+     "source": "core",
+     "params": [
+      {
+       "name": "instructions",
+       "label": "Compact instructions (optional)",
+       "description": "",
+       "kind": "text",
+       "required": false,
+       "prompt": true,
+       "placeholder": "Enter for default compaction",
+       "value": "",
+       "options": [],
+       "selected": [],
+       "multiple": false,
+       "custom": false,
+       "skip_single": false,
+       "dynamic": false
+      }
+     ]
     },
     {
      "name": "stop",
      "label": "Stop",
      "description": "Stop the agent and its jobs",
-     "source": "core"
+     "source": "core",
+     "params": []
     }
    ]
   }
@@ -535,13 +583,13 @@
      "started_ms": null,
      "ended": {
       "reason": "completed",
-      "time": 1767268800024,
+      "time": 1767268800031,
       "error": null
      },
      "activity": null,
      "retry": null,
      "calls": 1,
-     "active_ms": 1767268800024
+     "active_ms": 1767268800031
     }
    }
   }
@@ -576,7 +624,7 @@
    "params": {
     "kind": "warning",
     "content": {
-     "text/plain": "interrupted"
+     "text/plain": "Interrupted"
     },
     "agents": [
      "20260101T120000-5e55a1d0/1"
@@ -595,7 +643,25 @@
      "name": "compact",
      "label": "Compact",
      "description": "Summarize earlier conversation",
-     "source": "core"
+     "source": "core",
+     "params": [
+      {
+       "name": "instructions",
+       "label": "Compact instructions (optional)",
+       "description": "",
+       "kind": "text",
+       "required": false,
+       "prompt": true,
+       "placeholder": "Enter for default compaction",
+       "value": "",
+       "options": [],
+       "selected": [],
+       "multiple": false,
+       "custom": false,
+       "skip_single": false,
+       "dynamic": false
+      }
+     ]
     }
    ]
   }
@@ -619,13 +685,13 @@
      "started_ms": null,
      "ended": {
       "reason": "interrupted",
-      "time": 1767268801024,
+      "time": 1767268801037,
       "error": null
      },
      "activity": null,
      "retry": null,
      "calls": 0,
-     "active_ms": 1767268801024
+     "active_ms": 1767268801037
     }
    }
   }
@@ -645,7 +711,7 @@
       }
      }
     ],
-    "ended_ms": 1767268801025
+    "ended_ms": 1767268801036
    }
   }
  }

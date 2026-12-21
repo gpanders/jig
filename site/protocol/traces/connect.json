@@ -98,7 +98,25 @@
      "name": "compact",
      "label": "Compact",
      "description": "Summarize earlier conversation",
-     "source": "core"
+     "source": "core",
+     "params": [
+      {
+       "name": "instructions",
+       "label": "Compact instructions (optional)",
+       "description": "",
+       "kind": "text",
+       "required": false,
+       "prompt": true,
+       "placeholder": "Enter for default compaction",
+       "value": "",
+       "options": [],
+       "selected": [],
+       "multiple": false,
+       "custom": false,
+       "skip_single": false,
+       "dynamic": false
+      }
+     ]
     }
    ]
   }

@@ -9,7 +9,7 @@ A hook is a Lua function that runs at one point in an agent's run. The points fo
 | Point | A hook can |
 | --- | --- |
 | `run_start`, `run_end` | Observe the start and the end of a run. |
-| `turn_start` | Change the system prompt sections, the tools, and the events that go into one request. |
+| `turn_start` | Change the system prompt sections, the tools, and the messages that go into one request. |
 | `tool_call` | Block a call, or ask the user about it first. |
 | `tool_result` | Change a result before the model receives it. |
 | `turn_end` | Observe a finished turn. |
@@ -44,9 +44,9 @@ Lua code cannot hide an interrupt. jig replaces `pcall`, `xpcall`, and `coroutin
 
 ## Extensions use the same operations
 
-An extension steers agents through the same operations as the model and the user: spawn, send, wait, interrupt, and stop (section 4). There is no separate API with its own rules.
+An extension steers agents through the same operations as the model and the user: spawn, post, wait, interrupt, and stop (section 4). There is no separate API with its own rules.
 
-A callback's context decides what it may do. A context tied to an agent acts as that agent. It can interrupt or stop only the agent and its descendants. A context without an agent, such as a timer or a UI action, acts as the user and can reach any agent.
+A callback's context decides what it may do. A context tied to an agent acts with that agent's permissions. It can interrupt or stop only the agent and its descendants. A context without an agent, such as a UI action or global timer, has user-level permissions and can wait on, interrupt, or stop any agent (entries posted through `ctx.post` still carry `origin = "extension"`).
 
 The `lua` tool runs model-written Lua in a fresh VM with no access to the extension's VM. It can call other tools and open dialogs, but it cannot register hooks or reach the user's configuration.
 

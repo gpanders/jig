@@ -32,7 +32,7 @@ The [state machine page](/docs/machine) charts every state of `Agent` that a new
 A prompt from a UI travels through these steps:
 
 1. The UI sends the prompt to one agent. The Loop queues it on that agent and sends it to the agent's subscribers.
-2. If the agent is idle, `Agent` starts a run. It runs the `run_start` hooks, then moves the queued prompts and waiting events into the conversation.
+2. If the agent is idle, `Agent` starts a run. It runs the `run_start` hooks, then moves the queued prompts and waiting posts into the conversation.
 3. `Run` runs the `turn_start` hooks, builds the request, and streams the reply. Text arrives at the UIs as it streams.
 4. If the reply has tool calls, `Run` runs them in batches. Each batch passes three phases: `tool_call` hooks check the calls, the allowed calls run, and `tool_result` hooks can change the results.
 5. `Run` sends the results back to the model. Steps 3 to 5 repeat until a reply has no tool calls.

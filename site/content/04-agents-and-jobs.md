@@ -22,7 +22,7 @@ A model that blocks on a child loses its turn and cannot react to anything else.
 
 An agent owns every agent below it. An agent can interrupt or stop itself and any agent below it. Only a strict ancestor can wait for an agent. Any agent can send a message to any other agent. A sibling or a cousin can message an agent, but it does not own the agent. The user is above the root, so the user owns every agent.
 
-When an agent sends a message to one of its descendants, the `agent__message` call continues as a job that waits for the recipient. When the recipient becomes quiescent, the job ends and the sender receives the recipient's last reply. Another message from the same sender to a busy recipient joins the job that already waits for it. A message to a sibling or a cousin opens no job. No agent waits for its result. A Lua extension that spawns or messages an agent outside a tool call opens no job either. It waits with `ctx.wait`.
+When an agent sends a message to one of its descendants, the `agent__message` call continues as a job that waits for the recipient. When the recipient becomes quiescent, the job ends and the sender receives the recipient's last reply. Another message from the same sender to a busy recipient joins the job that already waits for it. A message to a sibling or a cousin opens no job. No agent waits for its result. A Lua extension calling `ctx.spawn` or `ctx.post` opens no job either. It waits with `ctx.wait`.
 
 A recipient is quiescent when it is idle with no queued input and no running jobs of its own. A child waiting for its own children has not finished. Results move up the tree one level at a time.
 
