@@ -725,6 +725,11 @@ pub const Post = struct {
     from: []const u8 = "",
 
     pub const Visibility = enum { both, user, agent };
+
+    /// Returns whether UIs display the post.
+    pub fn isShown(self: Post) bool {
+        return self.visibility != .agent and self.text.len > 0;
+    }
 };
 
 /// A summary took the place of the conversation before the last `kept`
@@ -858,6 +863,8 @@ pub const LineRef = struct {
     id: u32,
     parent: ?u32,
     line: []const u8,
+    /// False for a post that UIs do not display.
+    shown: bool = true,
 };
 
 /// Lightweight file-offset metadata for one complete record line on disk.
@@ -867,6 +874,8 @@ pub const FileLineRef = struct {
     parent: ?u32,
     offset: u64,
     len: u32,
+    /// False for a post that UIs do not display.
+    shown: bool = true,
 };
 
 /// Active branch of a journal file stored as byte offsets without reading payloads.
@@ -922,12 +931,17 @@ pub fn readFileIndex(
             linear = false;
         }
         const line_len = std.math.cast(u32, line.len) orelse return error.Invalid;
+        const shown = meta.tag != .post or blk: {
+            defer _ = fallback_arena_state.reset(.retain_capacity);
+            break :blk try isPostLineShown(fallback_arena_state.allocator(), line);
+        };
         try nodes.append(arena, .{
             .tag = meta.tag,
             .id = meta.id,
             .parent = meta.parent,
             .offset = line_offset,
             .len = line_len,
+            .shown = shown,
         });
     }
     if (!has_header) return error.Invalid;
@@ -950,6 +964,8 @@ pub const Index = struct {
 /// Scans a journal file into its active branch of record line slices without
 /// parsing record payloads. Drops an incomplete trailing line.
 pub fn readIndex(arena: Allocator, text: []const u8) ParseError!Index {
+    var scratch_state: std.heap.ArenaAllocator = .init(arena);
+    defer scratch_state.deinit();
     var nodes: std.ArrayList(LineRef) = .empty;
     var header: ?Header = null;
     var linear = true;
@@ -962,7 +978,10 @@ pub fn readIndex(arena: Allocator, text: []const u8) ParseError!Index {
             try checkHeader(header.?);
             continue;
         }
-        const meta = try scanLineMeta(arena, line);
+        const meta = blk: {
+            defer _ = scratch_state.reset(.retain_capacity);
+            break :blk try scanLineMeta(scratch_state.allocator(), line);
+        };
         if (meta.id != nodes.items.len) return error.Invalid;
         if (meta.parent) |parent| if (parent >= meta.id) return error.Invalid;
         if (meta.id == 0) {
@@ -975,6 +994,10 @@ pub fn readIndex(arena: Allocator, text: []const u8) ParseError!Index {
             .id = meta.id,
             .parent = meta.parent,
             .line = line,
+            .shown = meta.tag != .post or blk: {
+                defer _ = scratch_state.reset(.retain_capacity);
+                break :blk try isPostLineShown(scratch_state.allocator(), line);
+            },
         });
     }
     _ = header orelse return error.Invalid;
@@ -1125,6 +1148,10 @@ pub fn parseRecord(arena: Allocator, tag: std.meta.Tag(Record), line: []const u8
             try parseLine(@FieldType(Record, @tagName(known)), arena, line),
         ),
     };
+}
+
+fn isPostLineShown(arena: Allocator, line: []const u8) ParseError!bool {
+    return (try parseLine(Post, arena, line)).isShown();
 }
 
 const LineMeta = struct {

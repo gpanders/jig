@@ -76,7 +76,7 @@ pub fn fromFile(
             const got = try file.readPositionalAll(io, buf, first_offset);
             if (got < span_len) return error.Invalid;
             for (window) |entry| {
-                if (!isDisplayRecord(entry.tag)) continue;
+                if (!isDisplayRecord(@TypeOf(entry), entry)) continue;
                 defer _ = line_arena_state.reset(.retain_capacity);
                 std.debug.assert(entry.offset >= first_offset);
                 std.debug.assert(entry.offset + entry.len <= span_end);
@@ -89,7 +89,7 @@ pub fn fromFile(
             var line_buf: std.ArrayList(u8) = .empty;
             defer line_buf.deinit(gpa);
             for (window) |entry| {
-                if (!isDisplayRecord(entry.tag)) continue;
+                if (!isDisplayRecord(@TypeOf(entry), entry)) continue;
                 defer _ = line_arena_state.reset(.retain_capacity);
                 try line_buf.resize(gpa, entry.len);
                 const got = try file.readPositionalAll(io, line_buf.items, entry.offset);
@@ -140,7 +140,7 @@ pub fn fromText(
 
     var hidden: std.ArrayList([]const u8) = .empty;
     for (index.branch[start..end]) |entry| {
-        if (!isDisplayRecord(entry.tag)) continue;
+        if (!isDisplayRecord(@TypeOf(entry), entry)) continue;
         defer _ = line_arena_state.reset(.retain_capacity);
         const record = try Journal.parseRecord(line_arena_state.allocator(), entry.tag, entry.line);
         try emitRecord(gpa, index_arena, options.io, options, &record, &hidden, sink);
@@ -311,7 +311,7 @@ fn emitRecord(
             },
         ) }),
         .post => |*post| {
-            if (post.visibility == .agent or post.text.len == 0) return;
+            if (!post.isShown()) return;
             if (post.name.len > 0) {
                 sink.send(.{ .event = try wire.own(@FieldType(protocol.Message, "event"), gpa, .{
                     .source = post.name,
@@ -347,15 +347,17 @@ fn scopedId(arena: Allocator, prefix: []const u8, id: []const u8) Allocator.Erro
     return arena.print("{s}/{s}", .{ prefix, id });
 }
 
-fn isDisplayRecord(tag: RecordTag) bool {
-    return switch (tag) {
+fn isDisplayRecord(comptime T: type, item: T) bool {
+    if (!isShown(T, item)) return false;
+    return switch (tagOf(T, item)) {
         .user, .assistant, .tool_result, .nested_call, .event, .display, .compaction, .post => true,
         .surface, .surface_remove, .selection, .usage, .cwd, .title, .@"var", .observation, .restart => false,
     };
 }
 
-fn isTurnBoundary(tag: RecordTag) bool {
-    return switch (tag) {
+fn isTurnBoundary(comptime T: type, item: T) bool {
+    if (!isShown(T, item)) return false;
+    return switch (tagOf(T, item)) {
         .user, .assistant, .event, .compaction, .post => true,
         .tool_result,
         .nested_call,
@@ -452,12 +454,12 @@ fn clampStartForBytes(
     var cursor = end;
     while (cursor > start) {
         var turn_start = cursor - 1;
-        while (turn_start > start and !isTurnBoundary(branch[turn_start].tag)) {
+        while (turn_start > start and !isTurnBoundary(T, branch[turn_start])) {
             turn_start -= 1;
         }
         var turn_bytes: usize = 0;
         for (branch[turn_start..cursor]) |entry| {
-            if (!isDisplayRecord(entry.tag)) continue;
+            if (!isDisplayRecord(@TypeOf(entry), entry)) continue;
             turn_bytes +|= try reader.entryBytes(&line_buf, entry);
         }
         if (turn_bytes > 0 and kept_start < end and total +| turn_bytes > budget) break;
@@ -467,11 +469,19 @@ fn clampStartForBytes(
     }
     if (kept_start > 0) {
         const has_earlier = for (branch[0..kept_start]) |entry| {
-            if (isDisplayRecord(entry.tag)) break true;
+            if (isDisplayRecord(@TypeOf(entry), entry)) break true;
         } else false;
         if (!has_earlier) return 0;
     }
     return kept_start;
+}
+
+fn isShown(comptime T: type, item: T) bool {
+    if (T == Journal.LineRef or T == Journal.FileLineRef) return item.shown;
+    return switch (item) {
+        .post => |post| post.isShown(),
+        else => true,
+    };
 }
 
 fn tagOf(comptime T: type, item: T) RecordTag {
@@ -488,16 +498,16 @@ fn computeStart(comptime T: type, path: []const T, end: usize, limit: ?u32) usiz
     var count: u32 = 0;
     while (idx > 0 and count < max_records) {
         idx -= 1;
-        if (isDisplayRecord(tagOf(T, path[idx]))) count += 1;
+        if (isDisplayRecord(T, path[idx])) count += 1;
     }
     // Extend back to the enclosing turn boundary so tool_result and nested_call
     // records always follow the assistant turn that issued their tool_call.
-    while (idx > 0 and !isTurnBoundary(tagOf(T, path[idx]))) {
+    while (idx > 0 and !isTurnBoundary(T, path[idx])) {
         idx -= 1;
     }
     // If only metadata records precede `idx`, start at 0 so the caller gets a null cursor.
     for (path[0..idx]) |rec| {
-        if (isDisplayRecord(tagOf(T, rec))) return idx;
+        if (isDisplayRecord(T, rec)) return idx;
     }
     return 0;
 }
@@ -620,6 +630,13 @@ test "fromText paginates large sessions without parsing records outside the page
             .{ id, id - 1, turn, payload },
         );
         id += 1;
+        try text.print(
+            testing.allocator,
+            "{{\"type\":\"post\",\"id\":{d},\"parent\":{d},\"time\":3,\"name\":\"test.data\"," ++
+                "\"data\":\"{s}\\n\"}}\n",
+            .{ id, id - 1, payload },
+        );
+        id += 1;
     }
 
     const Collector = struct {
@@ -642,13 +659,12 @@ test "fromText paginates large sessions without parsing records outside the page
     var page1: Collector = .{ .gpa = testing.allocator };
     defer page1.deinit();
     const cursor1 = try fromText(counting.allocator(), text.items, null, 2, .{}, &page1);
-    try testing.expectEqual(@as(?u64, 238), cursor1);
+    try testing.expectEqual(@as(?u64, 317), cursor1);
     try testing.expectEqual(@as(usize, 4), page1.items.items.len);
     try testing.expectEqual(.reply_started, std.meta.activeTag(page1.items.items[0]));
     try testing.expectEqual(.text_delta, std.meta.activeTag(page1.items.items[1]));
     try testing.expectEqual(.tool_call, std.meta.activeTag(page1.items.items[2]));
     try testing.expectEqual(.tool_result, std.meta.activeTag(page1.items.items[3]));
-    // Must not parse or unescape the 79 earlier 8 KiB tool_result lines (~640 KiB).
     try testing.expect(counting.counts().bytes < text.items.len / 4);
 }
 
@@ -692,6 +708,49 @@ test "fromText follows active branch with reordered keys and hides omitted calls
     try testing.expectEqualStrings("right", out.items.items[3].text_delta);
     try testing.expectEqualStrings("v1", out.items.items[4].tool_call.id);
     try testing.expectEqualStrings("v1", out.items.items[5].tool_result.call_id);
+}
+
+test "fromText pages skip posts that the UI does not show" {
+    const head = "{\"type\":\"session\",\"version\":1,\"id\":\"20260102T030405-0123abcd\",\"cwd\":\"/w\",\"time\":1}\n";
+    const Collector = struct {
+        const Self = @This();
+        gpa: Allocator,
+        items: std.ArrayList(protocol.Message) = .empty,
+
+        pub fn send(self: *Self, msg: protocol.Message) void {
+            self.items.append(self.gpa, msg) catch unreachable;
+        }
+
+        fn deinit(self: *Self) void {
+            for (self.items.items) |m| m.deinit(self.gpa);
+            self.items.deinit(self.gpa);
+            self.* = undefined;
+        }
+    };
+
+    const trailing = head ++
+        "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":1,\"text\":\"first\"}\n" ++
+        "{\"type\":\"assistant\",\"id\":1,\"parent\":0,\"time\":2,\"model\":\"m\",\"text\":\"one\"}\n" ++
+        "{\"type\":\"user\",\"id\":2,\"parent\":1,\"time\":3,\"text\":\"second\"}\n" ++
+        "{\"type\":\"assistant\",\"id\":3,\"parent\":2,\"time\":4,\"model\":\"m\",\"text\":\"two\"}\n" ++
+        "{\"type\":\"post\",\"id\":4,\"parent\":3,\"time\":5,\"text\":\"note\",\"visibility\":\"agent\"}\n" ++
+        "{\"type\":\"post\",\"id\":5,\"parent\":4,\"time\":6,\"name\":\"eval.result\"}\n";
+    var page: Collector = .{ .gpa = testing.allocator };
+    defer page.deinit();
+    try testing.expectEqual(@as(?u64, 2), try fromText(testing.allocator, trailing, null, 2, .{}, &page));
+    try testing.expectEqualStrings("second", page.items.items[0].user_message.text);
+
+    const between = head ++
+        "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":1,\"text\":\"go\"}\n" ++
+        "{\"type\":\"assistant\",\"id\":1,\"parent\":0,\"time\":2,\"model\":\"m\",\"text\":\"\"," ++
+        "\"calls\":[{\"id\":\"c1\",\"name\":\"read\",\"args\":\"{}\"}]}\n" ++
+        "{\"type\":\"post\",\"id\":2,\"parent\":1,\"time\":3,\"text\":\"note\",\"visibility\":\"agent\"}\n" ++
+        "{\"type\":\"tool_result\",\"id\":3,\"parent\":2,\"time\":4,\"call_id\":\"c1\"," ++
+        "\"is_error\":false,\"parts\":[{\"bundle\":{\"text/plain\":\"ok\"}}]}\n";
+    var paired: Collector = .{ .gpa = testing.allocator };
+    defer paired.deinit();
+    try testing.expectEqual(@as(?u64, 1), try fromText(testing.allocator, between, null, 1, .{}, &paired));
+    try testing.expectEqualStrings("c1", paired.items.items[1].tool_call.id);
 }
 
 test "fromFile paginates a large journal file without reading the whole file into memory" {
