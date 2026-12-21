@@ -3,9 +3,9 @@ local function collect(ctx, event)
   if not call.id or call.origin == "extension" or type(result) ~= "table" then return end
   local facts = { id = call.id }
   local found = false
-  for _, key in ipairs({ "job", "code", "last", "truncated" }) do
+  for _, key in ipairs({ "job", "code", "last", "truncated", "killed", "signal" }) do
     local value = result[key]
-    if type(value) == "number" or type(value) == "boolean" then
+    if type(value) == "number" or type(value) == "boolean" or type(value) == "string" then
       facts[key] = value
       found = true
     end

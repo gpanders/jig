@@ -13,6 +13,34 @@ test "failure distinguishes shell exit, timeout and missing results" {
     try std.testing.expect(classify(timed) == null);
 }
 
+test "a kill reason from the collector decides the failure over the result text" {
+    const killed: Session.Call = .{
+        .name = "bash",
+        .turn = 0,
+        .id = "a",
+        .failed = true,
+        .text = "retrying: aborted by user\n[timed out after 5s, killed, elapsed 5.00s]",
+        .facts = .{ .id = "a", .killed = .timed_out },
+    };
+    try std.testing.expectEqual(.timeout, classify(killed).?);
+    var interrupted = killed;
+    interrupted.facts.killed = .aborted;
+    interrupted.text = "curl: (28) Operation timed out";
+    try std.testing.expectEqual(.aborted, classify(interrupted).?);
+}
+
+test "result text that mentions a timeout is not a timeout when the collector recorded the call" {
+    const call: Session.Call = .{
+        .name = "lua",
+        .turn = 0,
+        .id = "a",
+        .failed = true,
+        .text = "script error: lock wait timed out, request aborted",
+        .facts = .{ .id = "a", .code = 1 },
+    };
+    try std.testing.expectEqual(.unknown_failure, classify(call).?);
+}
+
 test "a nested call the harness did not run is a harness failure" {
     const call: Session.Call = .{
         .name = "read",
@@ -38,9 +66,15 @@ pub fn classify(call: Session.Call) ?Episode.Kind {
         }
     }
     if (call.failed != true) return null;
+    if (call.facts.killed) |killed| return switch (killed) {
+        .timed_out => .timeout,
+        .aborted, .stopped => .aborted,
+    };
     const text = call.text;
-    if (has(u8, text, "aborted by user") != null or has(u8, text, "stopped by user") != null) return .aborted;
-    if (has(u8, text, "timed out") != null) return .timeout;
+    if (call.facts.id.len == 0) {
+        if (has(u8, text, "aborted by user") != null or has(u8, text, "stopped by user") != null) return .aborted;
+        if (has(u8, text, "timed out") != null) return .timeout;
+    }
     if (has(u8, text, "unknown tool") != null or has(u8, text, "did not offer") != null) return .unknown_tool;
     if (has(u8, text, "invalid arguments") != null) return .invalid_args;
     if (call.is("bash")) {

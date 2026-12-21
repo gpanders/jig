@@ -71,6 +71,8 @@ pub const Facts = struct {
     code: ?i32 = null,
     last: ?u64 = null,
     truncated: ?bool = null,
+    killed: ?enum { timed_out, aborted, stopped } = null,
+    signal: ?u32 = null,
 };
 
 pub const Call = struct {
