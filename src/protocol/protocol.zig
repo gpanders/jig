@@ -189,6 +189,40 @@ pub const Retry = struct {
 /// How much the model reasons before it answers.
 pub const Level = enum { off, low, medium, high, max };
 
+/// Who receives a post's text: the user and the model, only the user, or
+/// only the model.
+pub const PostVisibility = enum { both, user, agent };
+
+/// How a post reaches its agent.
+pub const PostDelivery = enum {
+    /// Ends the agent's current turn so that it reads the post at once.
+    interrupt,
+    /// Arrives before the agent's next request and starts an idle agent.
+    queue,
+    /// Waits for the agent's next run.
+    @"defer",
+};
+
+/// Whether `text` is one segment of a name: a lowercase letter followed by
+/// lowercase letters, digits, and underscores.
+pub fn isNameSegment(text: []const u8) bool {
+    if (text.len == 0) return false;
+    if (text[0] < 'a' or text[0] > 'z') return false;
+    for (text[1..]) |ch| {
+        const ok = (ch >= 'a' and ch <= 'z') or (ch >= '0' and ch <= '9') or ch == '_';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/// Whether `name` is a post name that a client or an extension may use:
+/// `namespace.name` with a namespace other than `jig`.
+pub fn isPostName(name: []const u8) bool {
+    const dot = std.mem.findScalar(u8, name, '.') orelse return false;
+    const namespace = name[0..dot];
+    return isNameSegment(namespace) and isNameSegment(name[dot + 1 ..]) and !std.mem.eql(u8, namespace, "jig");
+}
+
 pub const default_level: Level = .medium;
 pub const Action = Available;
 pub const ActionOptions = actions.OptionsResult;
@@ -484,8 +518,8 @@ pub const Response = struct {
         replay,
         /// The core accepted the prompt. It can still be queued.
         prompt_send,
-        /// The core accepted the event for all target agents.
-        event_send,
+        /// The core delivered the post to every target agent.
+        post_send,
         /// The core processed the interrupt request.
         interrupt,
         /// The core applied the agent update.
@@ -546,8 +580,8 @@ pub const Response = struct {
             /// To `prompt_send` and `agent_update`: no model can be used yet.
             no_model,
             /// To `restart`: the core cannot restart now, or the UI sent
-            /// more before the response. To `event_send`: an agent's event
-            /// list is full or the agent is stopping. To `agent_update` with
+            /// more before the response. To `post_send`: an agent's event
+            /// list is full, the agent is stopping, or too many agents would run. To `agent_update` with
             /// `cwd`: the agent is not idle. To any method: the core cannot
             /// take it now, for example when it is out of memory.
             busy,
@@ -562,7 +596,7 @@ pub const Response = struct {
             /// raised an error or was interrupted.
             action_failed,
             /// To `subscribe`, `unsubscribe`, `replay`, `prompt_send`,
-            /// `event_send`, `interrupt`, `action_run`, `action_options`,
+            /// `post_send`, `interrupt`, `action_run`, `action_options`,
             /// `agent_update` and `status`: no agent of the session has this id.
             unknown_agent,
             /// To `job_stop`: no job of this session has this id.
@@ -1197,27 +1231,24 @@ pub const Request = struct {
             /// Interrupt the current turn before delivery. Defaults to false.
             interrupt: bool = false,
         },
-        /// Delivers an event to each agent in `agents`. The model receives
-        /// it as `<event source="...">`, not as a prompt from the user. A
-        /// running agent receives it in its current run. With `run_if_idle`,
-        /// an idle agent starts a run. Otherwise the event waits for the
-        /// agent's next run. With `interrupt`, ends the current turn of each
-        /// running agent so that it reads the event at once. Refused as a
-        /// whole, delivering to no agent, when any id is unknown or any
-        /// agent's event list is full.
-        event_send: struct {
+        /// Delivers a post to each agent in `agents`. The post's origin is
+        /// `client`. The model receives the text in `<message>` tags, not as
+        /// a prompt from the user. After the user interrupts or stops an
+        /// agent, the post waits for the user's next prompt. Refused as a
+        /// whole, delivering to no agent, when any agent cannot take it.
+        post_send: struct {
             /// Target agent ids.
             agents: []const []const u8,
-            /// Event source label.
-            source: []const u8,
-            /// Event text.
+            /// `namespace.name`, or empty. The namespace `jig` is reserved.
+            name: []const u8 = "",
+            /// Post text. Must not be empty.
             text: []const u8,
-            /// Interrupt the current turn. Defaults to false.
-            interrupt: bool = false,
-            /// Start idle agents. Defaults to true.
-            run_if_idle: bool = true,
-            /// Show the event in the transcript. Defaults to false.
-            visible: bool = false,
+            /// Who receives the text. Defaults to `both`.
+            visibility: PostVisibility = .both,
+            /// Defaults to `queue` when the model receives the text, and to
+            /// `defer` otherwise. Only a post whose text the model receives
+            /// may set it.
+            delivery: ?PostDelivery = null,
         },
         /// Ends the run of the agent with this id. The root agent's id is
         /// the session's id. The agents and the jobs that it started keep

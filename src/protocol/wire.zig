@@ -703,12 +703,12 @@ test "every request is one line and reads back as the same request" {
         .{ .id = 1, .method = .detach },
         .{ .id = 2, .method = .{ .prompt_send = .{ .agent = "20260102T030405-0123abcd", .text = tricky } } },
         .{ .id = 3, .method = .{ .prompt_send = .{ .agent = "", .text = "", .interrupt = true } } },
-        .{ .id = 3, .method = .{ .event_send = .{
+        .{ .id = 3, .method = .{ .post_send = .{
             .agents = &.{ "20260102T030405-0123abcd", "20260102T030405-0123abcd/1" },
-            .source = "watcher",
+            .name = "watcher.changed",
             .text = tricky,
-            .interrupt = true,
-            .run_if_idle = false,
+            .visibility = .agent,
+            .delivery = .interrupt,
         } } },
         .{ .id = 3, .method = .{ .prompt_send = .{
             .agent = "s",

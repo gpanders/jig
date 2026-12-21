@@ -3489,9 +3489,9 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             request.deinit(self.core.gpa);
             self.fail(reply, .unsupported);
         },
-        .event_send => |sent| {
+        .post_send => |sent| {
             defer deep.deinit(self.core.gpa, sent);
-            self.sendEvent(reply, sent);
+            self.sendPost(reply, sent);
         },
         .prompt_send => |prompt| {
             defer self.core.gpa.free(prompt.agent);
@@ -4738,40 +4738,38 @@ fn hasRunningJobs(self: *const Loop, agent: *const Node) bool {
 
 /// Delivers `sent`'s event to each specified agent, or to none when any target
 /// is unknown, stopping, or at the pending-event limit.
-fn sendEvent(self: *Loop, reply: Reply, sent: @FieldType(Request.Method, "event_send")) void {
-    if (sent.agents.len == 0 or sent.source.len == 0 or sent.text.len == 0) return self.fail(reply, .invalid);
-    if (self.tree.stopping) return self.fail(reply, .busy);
-    const gpa = self.core.gpa;
-    const targets = gpa.alloc(*Node, sent.agents.len) catch return self.fail(reply, .busy);
-    defer gpa.free(targets);
-    var waking: usize = 0;
-    for (sent.agents, targets, 0..) |id, *target, index| {
-        target.* = self.agentWith(id) orelse return self.fail(reply, .unknown_agent);
-        for (targets[0..index]) |before| if (before == target.*) return self.fail(reply, .invalid);
-        if (target.*.machine().stopping or sentEvents(target.*) >= Core.max_events) return self.fail(reply, .busy);
-        if (sent.run_if_idle and target.*.parent() != null and target.*.machine().quiescent()) waking += 1;
+fn sendPost(self: *Loop, reply: Reply, sent: @FieldType(Request.Method, "post_send")) void {
+    if (sent.agents.len == 0 or sent.text.len == 0) return self.fail(reply, .invalid);
+    if (sent.name.len > 0 and !protocol.isPostName(sent.name)) return self.fail(reply, .invalid);
+    const receives = sent.visibility != .user;
+    if (sent.delivery != null and !receives) return self.fail(reply, .invalid);
+    const delivery: protocol.PostDelivery = sent.delivery orelse if (receives) .queue else .@"defer";
+
+    var arena_state = std.heap.ArenaAllocator.init(self.core.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const to = arena.alloc(u32, sent.agents.len) catch return self.fail(reply, .busy);
+    for (sent.agents, to) |id, *number| {
+        const target = self.agentWith(id) orelse return self.fail(reply, .unknown_agent);
+        number.* = target.number;
     }
-    if (self.core.currentLimits().agents) |limit| {
-        if (waking > 0 and self.tree.busyChildren() + waking > limit) return self.fail(reply, .busy);
-    }
-    const copies = gpa.alloc(provider.Event, targets.len) catch return self.fail(reply, .busy);
-    defer gpa.free(copies);
-    const given: provider.Event = .{ .source = sent.source, .text = sent.text };
-    for (copies, 0..) |*copy, index| {
-        copy.* = given.dupe(gpa) catch {
-            for (copies[0..index]) |prev| prev.deinit(gpa);
-            return self.fail(reply, .busy);
-        };
-    }
-    for (targets, copies) |target, event| {
-        self.deliverEvent(target, .{
-            .input = .{ .event = event },
-            .run_if_idle = sent.run_if_idle,
-            .visible = sent.visible,
-        });
-        if (sent.interrupt and target.events.items.len > 0) _ = self.steer(target);
-    }
-    self.answer(reply, .event_send);
+    var sending: Core.Sending = .{
+        .sender = null,
+        .to = to,
+        .payload = .{
+            .name = sent.name,
+            .text = sent.text,
+            .visibility = sent.visibility,
+            .wake = delivery != .@"defer",
+            .origin = .client,
+        },
+        .interrupt = delivery == .interrupt,
+        .arena = arena,
+    };
+    self.deliverMessage(&sending);
+    if (sending.failure != null) return self.fail(reply, .busy);
+    for (sending.lines) |line| if (line.outcome == .failed) return self.fail(reply, .busy);
+    self.answer(reply, .post_send);
 }
 
 /// The events that wait for `agent`, apart from job completions.

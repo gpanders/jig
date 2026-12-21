@@ -27,7 +27,7 @@ pub const usage =
     \\                    [--timeout SEC] [--json]
     \\  jig session status TARGET [--timeout SEC] [--json]
     \\  jig session inspect TARGET [--agent N] [--full] [--timeout SEC] [--json]
-    \\  jig session send TARGET [TEXT] [--stdin] [--agent N] [--event SOURCE]
+    \\  jig session send TARGET [TEXT] [--stdin] [--agent N] [--name NAME]
     \\                   [--no-run] [--interrupt] [--wait] [--until COND]
     \\                   [--timeout SEC] [--json]
     \\  jig session tail TARGET [--agent N] [--turns N] [--limit N] [--tools]
@@ -782,7 +782,7 @@ fn writeInspectJson(
 const SendOpts = struct {
     stdin: bool = false,
     agent: ?u32 = null,
-    event: ?[]const u8 = null,
+    name: ?[]const u8 = null,
     no_run: bool = false,
     interrupt: bool = false,
     wait: bool = false,
@@ -798,8 +798,8 @@ const SendOpts = struct {
         .flags = .{
             .stdin = .{ .help = "read text from standard input" },
             .agent = .{ .value = "N", .help = "target agent number (default: 0 / root)" },
-            .event = .{ .value = "SOURCE", .help = "send an event with source SOURCE instead of a user prompt" },
-            .no_run = .{ .help = "with --event, record in history without starting a run if idle" },
+            .name = .{ .value = "NAME", .help = "send a post named NAMESPACE.NAME instead of a user prompt" },
+            .no_run = .{ .help = "with --name, deliver the post at the agent's next run without starting one" },
             .interrupt = .{ .help = "steer an active run immediately instead of queueing" },
             .wait = .{ .help = "block until the run finishes (default --until: any)" },
             .until = .{ .value = "COND", .help = "quiescent, idle, dialog, failed, or any" },
@@ -815,23 +815,23 @@ fn cmdSend(ctx: *Context, args: []const []const u8) !u8 {
         ctx,
         args,
         "jig session send",
-        "Submits a prompt (or an event with --event SOURCE) to TARGET. " ++
+        "Submits a prompt (or a post with --name NAMESPACE.NAME) to TARGET. " ++
             "Reads stdin when --stdin is set or TEXT is omitted.",
     )) {
         .ok => |v| v,
         .exit => |code| return code,
     };
     const opts = parsed.options;
-    if (opts.no_run and opts.event == null) {
-        try ctx.stderr.writeAll("jig session send: --no-run requires --event\n");
+    if (opts.no_run and opts.name == null) {
+        try ctx.stderr.writeAll("jig session send: --no-run requires --name\n");
         return exit_usage;
     }
     if (opts.no_run and opts.wait) {
         try ctx.stderr.writeAll("jig session send: --no-run cannot be combined with --wait\n");
         return exit_usage;
     }
-    if (opts.event) |src| if (src.len == 0) {
-        try ctx.stderr.writeAll("jig session send: --event source must not be empty\n");
+    if (opts.name) |name| if (!protocol.isPostName(name)) {
+        try ctx.stderr.writeAll("jig session send: --name must be NAMESPACE.NAME, and the namespace jig is reserved\n");
         return exit_usage;
     };
     const text = if (opts.stdin or parsed.positional(1) == null)
@@ -863,13 +863,12 @@ fn cmdSend(ctx: *Context, args: []const []const u8) !u8 {
         owned.deinit(ctx.gpa, sub);
     }
 
-    const method: protocol.Request.Method = if (opts.event) |src|
-        .{ .event_send = .{
+    const method: protocol.Request.Method = if (opts.name) |name|
+        .{ .post_send = .{
             .agents = &.{opened.agent_id},
-            .source = src,
+            .name = name,
             .text = text,
-            .interrupt = opts.interrupt,
-            .run_if_idle = !opts.no_run,
+            .delivery = if (opts.interrupt) .interrupt else if (opts.no_run) .@"defer" else .queue,
         } }
     else
         .{ .prompt_send = .{
@@ -877,7 +876,7 @@ fn cmdSend(ctx: *Context, args: []const []const u8) !u8 {
             .text = text,
             .interrupt = opts.interrupt,
         } };
-    const op_name: []const u8 = if (opts.event != null) "event_send" else "prompt_send";
+    const op_name: []const u8 = if (opts.name != null) "post_send" else "prompt_send";
     const res = opened.conn.callTracking(
         ctx.gpa,
         method,
@@ -1502,9 +1501,14 @@ test "jig session help and invalid usage return expected exit codes" {
     try testing.expectEqual(exit_usage, bad_no_run.code);
 
     const bad_no_run_wait = try runInMemory(arena, io, &env, ".", null, "", &.{
-        "send", "abc", "hi", "--event", "watch", "--no-run", "--wait",
+        "send", "abc", "hi", "--name", "ci.build", "--no-run", "--wait",
     });
     try testing.expectEqual(exit_usage, bad_no_run_wait.code);
+
+    for ([_][]const u8{ "ci", "jig.build", "CI.build" }) |name| {
+        const bad_name = try runInMemory(arena, io, &env, ".", null, "", &.{ "send", "abc", "hi", "--name", name });
+        try testing.expectEqual(exit_usage, bad_name.code);
+    }
 }
 
 test "jig session lifecycle end-to-end against a real fake-model core" {
@@ -1621,7 +1625,7 @@ test "jig session lifecycle end-to-end against a real fake-model core" {
     try testing.expect(stdin_res.stdout.len > 0);
 
     const event_quiet = try runInMemory(arena, io, &env, work, jig_exe, "", &.{
-        "send", st.id, "quiet event body", "--event", "ci", "--no-run", "--json",
+        "send", st.id, "quiet post body", "--name", "ci.build", "--no-run", "--json",
     });
     try testing.expectEqual(exit_ok, event_quiet.code);
     try testing.expect(std.mem.find(u8, event_quiet.stdout, "\"submitted\":true") != null);
@@ -1630,20 +1634,19 @@ test "jig session lifecycle end-to-end against a real fake-model core" {
     try testing.expect(std.mem.find(u8, after_quiet.stdout, "state:    idle") != null);
 
     const event_wake = try runInMemory(arena, io, &env, work, jig_exe, "", &.{
-        "send", st.id, "wake event body", "--event", "ci", "--wait", "--timeout", "10", "--json",
+        "send", st.id, "wake post body", "--name", "ci.build", "--wait", "--timeout", "10", "--json",
     });
     try testing.expectEqual(exit_ok, event_wake.code);
     try testing.expect(std.mem.find(u8, event_wake.stdout, "\"quiescent\"") != null);
     const events_tail = try runInMemory(arena, io, &env, work, jig_exe, "", &.{ "tail", st.id, "--turns=3", "--json" });
     try testing.expectEqual(exit_ok, events_tail.code);
-    try testing.expect(std.mem.find(u8, events_tail.stdout, "quiet event body") == null);
-    try testing.expect(std.mem.find(u8, events_tail.stdout, "wake event body") == null);
+    try testing.expect(std.mem.find(u8, events_tail.stdout, "wake post body") != null);
     var sess_dir = try session_dirs.openDir(io, try session_dirs.root(arena, &env), work);
     defer sess_dir.close(io);
     const journal_name = try arena.print("{s}.jsonl", .{st.id});
     const journal_text = try sess_dir.readFileAlloc(io, journal_name, arena, .limited(1 << 20));
-    const quiet_at = std.mem.find(u8, journal_text, "quiet event body").?;
-    const wake_at = std.mem.find(u8, journal_text, "wake event body").?;
+    const quiet_at = std.mem.find(u8, journal_text, "quiet post body").?;
+    const wake_at = std.mem.find(u8, journal_text, "wake post body").?;
     try testing.expect(quiet_at < wake_at);
     try testing.expect(std.mem.find(u8, journal_text[quiet_at..wake_at], "\"type\":\"assistant\"") == null);
 

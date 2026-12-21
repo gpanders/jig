@@ -1988,7 +1988,7 @@ pub const Tui = struct {
                 },
                 .detach,
                 .subscribe,
-                .event_send,
+                .post_send,
                 .unsubscribe,
                 .replay,
                 .interrupt,

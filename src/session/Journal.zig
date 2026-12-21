@@ -734,7 +734,7 @@ pub const Post = struct {
     /// The id of the agent that posted the entry when `origin` is `agent`.
     from: []const u8 = "",
 
-    pub const Visibility = enum { both, user, agent };
+    pub const Visibility = protocol.PostVisibility;
 
     /// The kind of sender that posted an entry.
     pub const Origin = enum {

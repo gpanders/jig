@@ -1946,7 +1946,7 @@ pub const Post = struct {
     /// The numbers of the receiving agents.
     to: []const u32,
 
-    pub const Delivery = enum { interrupt, queue, @"defer" };
+    pub const Delivery = protocol.PostDelivery;
 };
 
 /// Reads the post options in the table at index 1. `own` is the number of
@@ -2075,16 +2075,7 @@ pub fn agentNumberAt(state: State, index: c_int, invalid: []const u8) u32 {
     return @intCast(value);
 }
 
-/// Whether `text` is a valid segment of a hook, event, or post name.
-pub fn isValidEventSegment(text: []const u8) bool {
-    if (text.len == 0) return false;
-    if (text[0] < 'a' or text[0] > 'z') return false;
-    for (text[1..]) |ch| {
-        const ok = (ch >= 'a' and ch <= 'z') or (ch >= '0' and ch <= '9') or ch == '_';
-        if (!ok) return false;
-    }
-    return true;
-}
+pub const isValidEventSegment = protocol.isNameSegment;
 
 /// Raises unless `namespace` is a valid extension namespace.
 pub fn validateNamespace(state: State, namespace: []const u8, who: []const u8) void {
