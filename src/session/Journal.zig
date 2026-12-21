@@ -440,7 +440,6 @@ pub const Snapshot = struct {
             text: []const u8,
             images: []const Image,
         },
-        event: provider.Event,
         summary: []const u8,
         post: Posted,
     };
@@ -477,10 +476,6 @@ pub const Snapshot = struct {
                     .images = images,
                 } };
             },
-            .event => |ev| .{ .event = .{
-                .source = try arena.dupe(u8, ev.source),
-                .text = try arena.dupe(u8, ev.text),
-            } },
             .summary => |text| .{ .summary = try arena.dupe(u8, text) },
             .post => |post| .{ .post = .{
                 .name = try arena.dupe(u8, post.name),
@@ -521,10 +516,6 @@ pub fn dupeSnapshot(arena: Allocator, snap: Snapshot) Allocator.Error!Snapshot {
                 .images = images,
             } };
         },
-        .event => |ev| .{ .event = .{
-            .source = try arena.dupe(u8, ev.source),
-            .text = try arena.dupe(u8, ev.text),
-        } },
         .summary => |text| .{ .summary = try arena.dupe(u8, text) },
         .post => |post| .{ .post = .{
             .name = if (post.name.len > 0) try arena.dupe(u8, post.name) else "",
@@ -608,6 +599,18 @@ pub fn dupePost(gpa: Allocator, post: Post) Allocator.Error!Post {
 }
 
 /// A posted entry for a legacy `observation` record.
+fn eventPost(record: Event) Post {
+    return .{
+        .id = record.id,
+        .parent = record.parent,
+        .time = record.time,
+        .name = record.source,
+        .text = record.text,
+        .visibility = if (record.visible) .both else .agent,
+        .origin = .jig,
+    };
+}
+
 fn observationPost(record: Var) Post {
     return .{
         .type = "post",
@@ -1172,6 +1175,11 @@ pub fn parseRecord(arena: Allocator, tag: std.meta.Tag(Record), line: []const u8
     };
 }
 
+fn parsePost(arena: Allocator, tag: std.meta.Tag(Record), line: []const u8) ParseError!Post {
+    if (tag == .event) return eventPost(try parseLine(Event, arena, line));
+    return parseLine(Post, arena, line);
+}
+
 fn isPostLineShown(arena: Allocator, line: []const u8) ParseError!bool {
     return (try parseLine(Post, arena, line)).isShown();
 }
@@ -1231,11 +1239,18 @@ fn userMessage(arena: Allocator, source: ?ArtifactSource, record: User) Allocato
     } };
 }
 
+const Projected = struct { id: u32, message: Message };
+
+fn postMessage(post: Post) ?Projected {
+    if (post.visibility == .user or post.text.len == 0) return null;
+    return .{ .id = post.id, .message = .{ .post = .{ .name = post.name, .from = post.from, .text = post.text } } };
+}
+
 fn recordToMessage(
     arena: Allocator,
     record: Record,
     source: ?ArtifactSource,
-) Allocator.Error!?struct { id: u32, message: Message } {
+) Allocator.Error!?Projected {
     return switch (record) {
         .user => |r| .{ .id = r.id, .message = try userMessage(arena, source, r) },
         .assistant => |r| blk: {
@@ -1260,11 +1275,8 @@ fn recordToMessage(
                 .images = model.images,
             } } };
         },
-        .event => |r| .{ .id = r.id, .message = .{ .event = .{ .source = r.source, .text = r.text } } },
-        .post => |r| if (r.visibility != .user and r.text.len > 0) .{
-            .id = r.id,
-            .message = .{ .post = .{ .name = r.name, .from = r.from, .text = r.text } },
-        } else null,
+        .event => |r| postMessage(eventPost(r)),
+        .post => |r| postMessage(r),
         .compaction,
         .selection,
         .cwd,
@@ -1298,20 +1310,25 @@ pub fn branchSnapshots(
     const file = try readLines(false, arena, text, null, at);
     var entries: std.ArrayList(Snapshot) = .empty;
     for (file.path) |record| {
+        const posted: ?Post = switch (record) {
+            .post => |post| post,
+            .event => |event| eventPost(event),
+            else => null,
+        };
+        if (posted) |post| {
+            const model = post.visibility != .user and post.text.len > 0;
+            if (context and !model) continue;
+            try entries.append(arena, .{ .id = post.id, .body = .{ .post = .{
+                .name = post.name,
+                .text = post.text,
+                .data = post.data,
+                .origin = post.origin,
+                .from = post.from,
+                .visibility = post.visibility,
+            } } });
+            continue;
+        }
         switch (record) {
-            .post => |post| {
-                const model = post.visibility != .user and post.text.len > 0;
-                if (context and !model) continue;
-                try entries.append(arena, .{ .id = post.id, .body = .{ .post = .{
-                    .name = post.name,
-                    .text = post.text,
-                    .data = post.data,
-                    .origin = post.origin,
-                    .from = post.from,
-                    .visibility = post.visibility,
-                } } });
-                continue;
-            },
             .observation => |obs| {
                 if (context) continue;
                 const post = observationPost(obs);
@@ -1952,28 +1969,6 @@ fn parseLinearReader(
                 removeLoadedSurface(gpa, &loaded_surfaces, record.surface);
                 last_time_ms = @max(last_time_ms, record.time);
             },
-            .event => {
-                const record = parseLine(Event, arena, line) catch |err| {
-                    if (damage) |found| found.line = line_number;
-                    return err;
-                };
-                checkLinearOrder(node_count, record.id, record.parent) catch |err| {
-                    if (err != error.Branched) if (damage) |found| {
-                        found.line = line_number;
-                    };
-                    return err;
-                };
-                try appendOwned(gpa, &history, record.id, .{ .event = .{
-                    .source = record.source,
-                    .text = record.text,
-                } });
-                resume_run = false;
-                deep.deinit(gpa, restart_jobs);
-                restart_jobs = &.{};
-                trailing_assistant = null;
-                trailing_answered = 0;
-                trailing_bad_line = null;
-            },
             .compaction => {
                 const record = parseLine(Compaction, arena, line) catch |err| {
                     if (damage) |found| found.line = line_number;
@@ -2066,8 +2061,8 @@ fn parseLinearReader(
                     try posts.append(gpa, try dupePost(gpa, observationPost(record)));
                 }
             },
-            .post => {
-                const record = parseLine(Post, arena, line) catch |err| {
+            .post, .event => {
+                const record = parsePost(arena, tag, line) catch |err| {
                     if (damage) |found| found.line = line_number;
                     return err;
                 };
@@ -3623,18 +3618,6 @@ pub fn close(self: *Journal) void {
     self.storage = .closed;
 }
 
-pub fn event(self: *Journal, source: []const u8, text: []const u8, body: content.Body, visible: bool) Error!u32 {
-    return self.appendRecord(Event{
-        .id = self.next_id,
-        .parent = self.leaf,
-        .time = self.now(),
-        .source = source,
-        .text = text,
-        .body = body,
-        .visible = visible,
-    });
-}
-
 /// Appends a user-facing `display` record. `time` is in Unix milliseconds.
 pub fn display(self: *Journal, parts: []const Display.Part, time: i64) Error!u32 {
     return self.appendRecord(Display{
@@ -4700,7 +4683,15 @@ test "a session that was written loads with the same history, selection and tota
     try journal.usage("gpt-oss-120b", .{ .input = 2_000_000 });
     try journal.usage("gone", .{ .input = 3 });
     _ = try journal.assistant("gpt-oss-120b", .{ .text = "done", .tool_calls = &.{} }, &.{}, 0);
-    _ = try journal.event("bash", "job 1 ended", &.{}, true);
+    _ = try journal.appendPost(.{
+        .id = 0,
+        .parent = null,
+        .time = 0,
+        .name = "job_end",
+        .text = "job 1 ended",
+        .visibility = .agent,
+        .origin = .jig,
+    }, 0);
     journal.close();
 
     var reopened: Journal = undefined;
@@ -4728,7 +4719,7 @@ test "a session that was written loads with the same history, selection and tota
             },
         },
         .{ .assistant = .{ .text = "done", .tool_calls = &.{} } },
-        .{ .event = .{ .source = "bash", .text = "job 1 ended" } },
+        .{ .post = .{ .name = "job_end", .text = "job 1 ended" } },
     }, loaded.history.items(.message));
     try testing.expectEqual(0, loaded.added);
     try testing.expectEqualStrings("gpt-oss-120b", loaded.selection.?.model);
@@ -4745,7 +4736,7 @@ test "a session that was written loads with the same history, selection and tota
     );
 }
 
-test "a prompt record from an agent loads and reads as a post from that agent" {
+test "prompt records from an agent and event records load and read as posts" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -4753,6 +4744,8 @@ test "a prompt record from an agent loads and reads as a post from that agent" {
         \\{"type":"session","version":1,"id":"20260102T030405-0123abcd","cwd":"/work","time":0}
         \\{"type":"user","id":0,"parent":null,"time":0,"text":"go"}
         \\{"type":"user","id":1,"parent":0,"time":0,"text":"again","from":"s/2"}
+        \\{"type":"event","id":2,"parent":1,"time":0,"source":"bash","text":"job 1 ended","visible":false}
+        \\{"type":"event","id":3,"parent":2,"time":0,"source":"user","text":"interrupted","visible":true}
         \\
     ;
     var loaded = try parse(testing.allocator, text);
@@ -4760,6 +4753,8 @@ test "a prompt record from an agent loads and reads as a post from that agent" {
     try expectHistory(&.{
         .{ .user = .{ .text = "go" } },
         .{ .post = .{ .text = "again", .from = "s/2" } },
+        .{ .post = .{ .name = "bash", .text = "job 1 ended" } },
+        .{ .post = .{ .name = "user", .text = "interrupted" } },
     }, loaded.history.items(.message));
 
     const snaps = try branchSnapshots(arena, text, null, false, null);
@@ -4767,6 +4762,10 @@ test "a prompt record from an agent loads and reads as a post from that agent" {
     try testing.expectEqualStrings("again", snaps[1].body.post.text);
     try testing.expectEqual(Post.Origin.agent, snaps[1].body.post.origin);
     try testing.expectEqualStrings("s/2", snaps[1].body.post.from);
+    try testing.expectEqualStrings("job 1 ended", snaps[2].body.post.text);
+    try testing.expectEqual(Post.Origin.jig, snaps[2].body.post.origin);
+    try testing.expectEqual(Post.Visibility.agent, snaps[2].body.post.visibility);
+    try testing.expectEqual(Post.Visibility.both, snaps[3].body.post.visibility);
 }
 
 test "reopened session continues appending to one parent chain" {

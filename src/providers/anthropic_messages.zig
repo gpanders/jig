@@ -277,7 +277,7 @@ fn hasContent(message: provider.Message, model: *const models.Entry) bool {
             assistant,
             model,
         ).len > 0,
-        .tool_result, .event, .post, .summary => true,
+        .tool_result, .post, .summary => true,
     };
 }
 
@@ -299,12 +299,6 @@ fn writeBlocks(
             );
             if (has_text or !sends) try writeText(json, &prompt.parts(model), cache);
         },
-        // The format has no role for an event, so it goes as marked user text.
-        .event => |event| try writeText(
-            json,
-            &http.eventParts(event),
-            cache,
-        ),
         .post => |post| try writeText(json, &post.parts(), cache),
         .summary => |text| try writeText(json, &provider.summaryParts(text), cache),
         .tool_result => |result| {
@@ -771,7 +765,7 @@ test "request body includes model, cached system prompt, turns and tools" {
         .{ .assistant = .{ .text = "", .thinking = "hm", .tool_calls = &calls, .state = state } },
         .{ .tool_result = .{ .call_id = "toolu_1", .text = "A" } },
         .{ .tool_result = .{ .call_id = "toolu_2", .text = "B" } },
-        .{ .event = .{ .source = "bash", .text = "job 1 \"x\" ended" } },
+        .{ .post = .{ .name = "job_end", .text = "job 1 \"x\" ended" } },
     };
     const body = try http.bodyOf(
         @This(),
@@ -810,7 +804,7 @@ test "request body includes model, cached system prompt, turns and tools" {
     try expectJson(
         "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":\"A\"}," ++
             "{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_2\",\"content\":\"B\"}," ++
-            "{\"type\":\"text\",\"text\":\"<event source=\\\"bash\\\">job 1 \\\"x\\\" ended</event>\"," ++
+            "{\"type\":\"text\",\"text\":\"<message name=\\\"job_end\\\">job 1 \\\"x\\\" ended</message>\"," ++
             "\"cache_control\":{\"type\":\"ephemeral\"}}]}",
         sent[2],
     );

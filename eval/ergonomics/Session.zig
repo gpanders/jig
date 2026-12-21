@@ -34,7 +34,17 @@ test "normalize distinguishes missing usage, zero tokens and background launches
         .name = "eval.result",
         .data = "{\"id\":\"c\",\"job\":7}",
     }, 4);
+    const ended = try journal.appendPost(.{
+        .id = 0,
+        .parent = null,
+        .time = 5,
+        .name = "job_end",
+        .text = "job 7 (bash) completed after 1.0s",
+        .visibility = .agent,
+        .origin = .jig,
+    }, 5);
     const session = try normalize(arena, try Journal.read(arena, try journal.snapshot(arena)));
+    try testing.expectEqual(ended, session.calls[0].completion.?);
     try testing.expect(session.turns[0].tokens == null);
     try testing.expectEqual(0, session.turns[1].tokens.?);
     try testing.expectEqualStrings("c", session.calls[1].parent.?);
@@ -253,17 +263,30 @@ fn supplement(
         }
     }
     for (path) |entry| {
-        if (entry != .event or !std.mem.startsWith(u8, entry.event.text, "job ")) continue;
-        var words = std.mem.tokenizeScalar(u8, entry.event.text[4..], ' ');
+        const end: JobEnd = switch (entry) {
+            .event => |event| .{ .id = event.id, .text = event.text, .tool = event.source },
+            .post => |post| if (post.origin == .jig and eql(u8, post.name, "job_end"))
+                .{ .id = post.id, .text = post.text }
+            else
+                continue,
+            else => continue,
+        };
+        if (!std.mem.startsWith(u8, end.text, "job ")) continue;
+        var words = std.mem.tokenizeScalar(u8, end.text[4..], ' ');
         const job = std.fmt.parseInt(u64, words.next() orelse continue, 10) catch continue;
         if (jobs.get(job)) |index| {
             const call = &calls[index];
-            if (call.is(entry.event.source) and entry.event.id > (call.result orelse continue)) {
-                call.completion = entry.event.id;
-            }
+            if (end.tool) |tool| if (!call.is(tool)) continue;
+            if (end.id > (call.result orelse continue)) call.completion = end.id;
         }
     }
 }
+
+const JobEnd = struct {
+    id: u32,
+    text: Str,
+    tool: ?Str = null,
+};
 
 test "normalize retains legacy counts without attributing a request" {
     var memory = std.heap.ArenaAllocator.init(testing.allocator);

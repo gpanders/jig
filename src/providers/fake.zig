@@ -33,7 +33,8 @@ pub const Fake = struct {
         _ = diagnostics;
         const self: *Fake = @ptrCast(@alignCast(ctx));
         if (request.messages.len > 0) switch (request.messages[request.messages.len - 1]) {
-            .tool_result, .event => return replyText(out, "done"),
+            .tool_result => return replyText(out, "done"),
+            .post => |post| if (isNotice(post)) return replyText(out, "done"),
             else => {},
         };
         const prompt = lastParagraph(lastUser(request.messages));
@@ -186,6 +187,10 @@ pub const Fake = struct {
         return .tool_calls;
     }
 
+    fn isNotice(post: provider.Posted) bool {
+        return post.name.len > 0 and std.mem.findScalar(u8, post.name, '.') == null;
+    }
+
     fn lastParagraph(prompt: []const u8) []const u8 {
         const end = std.mem.findLast(u8, prompt, "\n\n") orelse return prompt;
         return prompt[end + 2 ..];
@@ -269,11 +274,11 @@ const models = @import("models.zig");
 const Recorder = @import("http.zig").Recorder;
 const helpers = @import("../testing.zig");
 
-test "an event after the agent script gets the closing answer" {
+test "a job notice after the agent script gets the closing answer" {
     const model: models.Entry = .{ .name = "fake", .id = "fake", .provider = "fake", .max_output = 1024 };
     const messages = [_]provider.Message{
         .{ .user = .{ .text = "agent" } },
-        .{ .event = .{ .source = "agent__spawn", .text = "the child agent ended" } },
+        .{ .post = .{ .name = "job_end", .text = "the child agent ended" } },
     };
     var fake: Fake = .{ .io = testing.io };
     var recorder: Recorder = .{ .gpa = testing.allocator };

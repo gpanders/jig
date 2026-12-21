@@ -1668,7 +1668,7 @@ pub fn filterHistory(
                     const name = call_names.get(result.call_id) orelse break :blk false;
                     break :blk std.mem.eql(u8, name, wanted);
                 },
-                .user, .event, .summary, .post => false,
+                .user, .summary, .post => false,
             };
             if (!matched) continue;
         }
@@ -1761,12 +1761,6 @@ pub fn pushHistoryEntry(state: State, arena: std.mem.Allocator, entry: Journal.S
         },
         .summary => |text| {
             lua.pushString(state, text);
-            c.lua_setfield(state, -2, "text");
-        },
-        .event => |ev| {
-            lua.pushString(state, protocol.dottedToolName(arena, ev.source) catch outOfMemory(state));
-            c.lua_setfield(state, -2, "source");
-            lua.pushString(state, ev.text);
             c.lua_setfield(state, -2, "text");
         },
         .assistant => |reply| {

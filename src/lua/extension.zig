@@ -15336,7 +15336,7 @@ test "ctx.history filters by kind and tool, slices by position or id, omits imag
             .{ .id = 6, .body = .{ .user = .{ .text = "second" } } },
             .{ .id = 7, .body = .{ .assistant = .{ .text = "", .thinking = "", .calls = &calls_docs } } },
             .{ .id = 8, .body = .{ .tool_result = .{ .call_id = "c2", .text = "ok", .images = &.{} } } },
-            .{ .id = 9, .body = .{ .event = .{ .source = "agent__spawn", .text = "done" } } },
+            .{ .id = 9, .body = .{ .post = .{ .name = "job_end", .text = "done", .origin = .jig } } },
         };
         var source: Source = .{ .entries = &entries };
         t.host.core = .{ .ctx = &source, .read_history = Source.read };
@@ -15356,7 +15356,7 @@ test "ctx.history filters by kind and tool, slices by position or id, omits imag
             \\  assert(all[6].calls[1].name == "docs.list")
             \\  assert(#ctx.history({ tool = "docs.list" }) == 2)
             \\  assert(all[7].images == nil)
-            \\  assert(all[8].kind == "event" and all[8].source == "agent.spawn" and all[8].text == "done")
+            \\  assert(all[8].kind == "post" and all[8].name == "job_end" and all[8].origin == "jig")
             \\
             \\  -- Kind filter and positions count after filter (positive and negative).
             \\  local u, un = ctx.history({ kind = "user", from = -1 })
@@ -17807,8 +17807,8 @@ test "Lua tool composing ctx.spawn and ctx.wait matches agent__spawn" {
                 const msgs = script.answered(final_step).?.messages;
                 if (mode == .agent_start) {
                     for (msgs) |msg| {
-                        if (msg == .event and std.mem.eql(u8, msg.event.source, "agent__spawn")) {
-                            return try arena.dupe(u8, msg.event.text);
+                        if (msg == .post and std.mem.eql(u8, msg.post.name, "job_end")) {
+                            return try arena.dupe(u8, msg.post.text);
                         }
                     }
                     return error.MissingJobEvent;

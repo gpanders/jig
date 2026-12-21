@@ -952,11 +952,6 @@ pub fn writeString(json: *std.json.Stringify, parts: []const []const u8) std.Io.
     json.endWriteRaw();
 }
 
-/// The parts of an event rendered as marked user text.
-pub fn eventParts(event: provider.Event) [5][]const u8 {
-    return .{ "<event source=\"", event.source, "\">", event.text, "</event>" };
-}
-
 /// Writes `image` as a `data:<media_type>;base64,<data>` JSON string.
 pub fn writeDataUrl(json: *std.json.Stringify, image: anytype) std.Io.Writer.Error!void {
     return writeString(json, &.{ "data:", image.media_type, ";base64,", image.data });

@@ -77,7 +77,7 @@ jig = {}
 ---@field list fun(): jig.JobInfo[] Returns all background jobs belonging to the calling agent.
 ---@field get fun(id: integer): jig.JobInfo? Returns one background job belonging to the calling agent, including its buffered `output`, or nil if unknown.
 
----@alias jig.HistoryKind "user"|"assistant"|"tool_result"|"event"|"summary"|"post"
+---@alias jig.HistoryKind "user"|"assistant"|"tool_result"|"summary"|"post"
 
 ---@class jig.HistoryOptions
 ---@field kind? jig.HistoryKind|jig.HistoryKind[] Keep only entries with this kind or one of these kinds.
@@ -107,7 +107,6 @@ jig = {}
 ---@field from_agent? integer Present on posted entries from an agent: the sender's agent number.
 ---@field call_id? string Present on `tool_result` entries.
 ---@field images? jig.HistoryImage[] Present on `tool_result` entries that carry images.
----@field source? string Present on `event` entries.
 ---@field name? string Present on posted entries with a name.
 ---@field data? any Present on posted entries with data.
 ---@field visibility? "user"|"agent" Present on posted entries whose text is not visible to both audiences.

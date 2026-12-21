@@ -165,8 +165,6 @@ fn writeItems(
         } else if (prompt.text.len > 0 or prompt.images.len > 0) {
             try writeMessage(json, "user", &prompt.parts(model), "");
         },
-        // The format has no role for an event, so it goes as a marked user message.
-        .event => |event| try writeMessage(json, "user", &http.eventParts(event), ""),
         .post => |post| try writeMessage(json, "user", &post.parts(), ""),
         .summary => |text| try writeMessage(json, "user", &provider.summaryParts(text), ""),
         .tool_result => |result| {
@@ -1006,7 +1004,7 @@ test "request body includes model, instructions, input items and tools with stor
         .{ .assistant = .{ .text = "Reading.", .thinking = "hm", .tool_calls = &calls, .state = state } },
         .{ .tool_result = .{ .call_id = "call_A", .text = "A" } },
         .{ .tool_result = .{ .call_id = "call_B", .text = "B" } },
-        .{ .event = .{ .source = "bash", .text = "job 1 \"x\" ended" } },
+        .{ .post = .{ .name = "job_end", .text = "job 1 \"x\" ended" } },
     };
     const body = try http.bodyOf(
         @This(),
@@ -1045,7 +1043,7 @@ test "request body includes model, instructions, input items and tools with stor
     try expectJson("{\"type\":\"function_call_output\",\"call_id\":\"call_A\",\"output\":\"A\"}", input[5]);
     try expectJson("{\"type\":\"function_call_output\",\"call_id\":\"call_B\",\"output\":\"B\"}", input[6]);
     try expectJson(
-        "{\"role\":\"user\",\"content\":\"<event source=\\\"bash\\\">job 1 \\\"x\\\" ended</event>\"}",
+        "{\"role\":\"user\",\"content\":\"<message name=\\\"job_end\\\">job 1 \\\"x\\\" ended</message>\"}",
         input[7],
     );
 

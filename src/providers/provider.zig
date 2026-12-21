@@ -137,23 +137,6 @@ pub fn sendsImages(result: ToolResult, model: *const models.Entry) bool {
 
 /// Something that happened outside the conversation, in a tool, an extension
 /// or jig. The model gets it as an event, not as a prompt of the user.
-pub const Event = struct {
-    /// What raised it, such as the name of a tool.
-    source: []const u8,
-    text: []const u8,
-
-    pub fn dupe(self: Event, gpa: std.mem.Allocator) error{OutOfMemory}!Event {
-        const source = try gpa.dupe(u8, self.source);
-        errdefer gpa.free(source);
-        return .{ .source = source, .text = try gpa.dupe(u8, self.text) };
-    }
-
-    pub fn deinit(self: Event, gpa: std.mem.Allocator) void {
-        gpa.free(self.source);
-        gpa.free(self.text);
-    }
-};
-
 /// An entry that a sender other than the user posted into the conversation.
 pub const Posted = struct {
     /// The post's name, or empty.
@@ -238,7 +221,6 @@ pub const Message = union(enum) {
     user: Prompt,
     assistant: Assistant,
     tool_result: ToolResult,
-    event: Event,
     post: Posted,
     /// Stands for the part of the conversation before it, which was compacted.
     summary: []const u8,
@@ -263,7 +245,6 @@ pub const Message = union(enum) {
                 }
                 gpa.free(result.images);
             },
-            .event => |event| event.deinit(gpa),
             .post => |post| post.deinit(gpa),
         }
     }

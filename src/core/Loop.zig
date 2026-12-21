@@ -1215,28 +1215,16 @@ const Reported = struct {
 };
 
 const PendingEvent = struct {
-    input: Input,
-    body: tools.content.Body = &.{},
+    post: Core.Post,
     /// Whether a job's completion raised it.
     job: bool = false,
     /// Whether this input may start a run on an idle agent.
     run_if_idle: bool = true,
-    /// Whether UIs show this input in the transcript.
-    visible: bool = false,
-    /// When a posted entry arrived, in Unix milliseconds.
+    /// When the post arrived, in Unix milliseconds.
     time: i64 = 0,
 
-    const Input = union(enum) {
-        event: provider.Event,
-        post: Core.Post,
-    };
-
     fn deinit(self: PendingEvent, gpa: Allocator) void {
-        switch (self.input) {
-            .event => |event| event.deinit(gpa),
-            .post => |post| post.deinit(gpa),
-        }
-        tools.content.deinitBody(gpa, self.body);
+        self.post.deinit(gpa);
     }
 };
 
@@ -2364,7 +2352,7 @@ fn sessionDetails(self: *Loop, agent: *const Node) protocol.AgentDetails {
                 },
                 .tool_result => tool_results += 1,
                 .summary => compactions += 1,
-                .event, .post => {},
+                .post => {},
             };
         },
         .borrowed => {},
@@ -3565,7 +3553,7 @@ fn shouldResumeAgent(agent: *const Node) bool {
     const messages = session.history.items(.message);
     if (messages.len == 0) return false;
     return switch (messages[messages.len - 1]) {
-        .user, .event, .post, .tool_result, .summary => true,
+        .user, .post, .tool_result, .summary => true,
         .assistant => |said| said.tool_calls.len > 0,
     };
 }
@@ -4231,23 +4219,7 @@ fn replayLiveState(self: *Loop, agent: *Node, stream: bool) void {
     {
         agent.events.lockPointers();
         defer agent.events.unlockPointers();
-        for (agent.events.items) |pending| {
-            if (!pending.visible) continue;
-            switch (pending.input) {
-                .event => |event| {
-                    const copy = wire.own(
-                        @FieldType(protocol.Message, "event"),
-                        gpa,
-                        .{ .source = event.source, .text = event.text, .body = pending.body },
-                    ) catch {
-                        self.lose(self.rootAgent(), .event);
-                        continue;
-                    };
-                    self.send(.{ .event = copy });
-                },
-                .post => |post| self.sendPendingPost(post, pending.time),
-            }
-        }
+        for (agent.events.items) |pending| self.sendPendingPost(pending.post, pending.time);
     }
     const streaming = &agent.streaming;
     if (stream) {
@@ -4724,7 +4696,7 @@ fn deliverWake(self: *Loop, given: Core.Wake) void {
             } else |_| self.lose(self.rootAgent(), .job_removed);
         }
     }
-    const pending: PendingEvent = .{ .input = .{ .event = given.event }, .body = given.body, .job = given.job_id != 0 };
+    const pending: PendingEvent = .{ .post = given.post, .job = given.job_id != 0, .time = self.clock() };
     const target = if (given.agent) |id| target: {
         defer gpa.free(id);
         break :target self.agentWith(id) orelse return pending.deinit(gpa);
@@ -4794,7 +4766,7 @@ fn wakingEvents(agent: *const Node) u32 {
 /// records the event in its history without starting a run once holds clear.
 fn deliverEvent(self: *Loop, agent: *Node, pending: PendingEvent) void {
     const gpa = self.core.gpa;
-    self.showEvent(agent, pending);
+    self.showPost(agent, pending.post, pending.time);
     if (self.tree.stopping) return pending.deinit(gpa);
     agent.events.append(gpa, pending) catch {
         pending.deinit(gpa);
@@ -4816,18 +4788,6 @@ fn flushQuietEvents(self: *Loop, agent: *Node) void {
     };
     if (agent.parent() != null and agent.machine().quiescent()) self.unload_pending = true;
     self.syncIdleCompress(agent);
-}
-
-fn showEvent(self: *Loop, agent: *Node, pending: PendingEvent) void {
-    if (!pending.visible) return;
-    const gpa = self.core.gpa;
-    switch (pending.input) {
-        .post => {},
-        .event => |event| if (event.dupe(gpa)) |shown| {
-            const body = tools.content.dupeBody(gpa, pending.body) catch &.{};
-            self.sendTo(agent, .{ .event = .{ .source = shown.source, .text = shown.text, .body = body } });
-        } else |_| self.lose(agent, .event),
-    }
 }
 
 /// The number of `agent` in its tree. The root is 0.
@@ -4994,9 +4954,8 @@ fn deliverPost(
     };
     const time = self.clock();
     target.events.append(gpa, .{
-        .input = .{ .post = post },
+        .post = post,
         .run_if_idle = raw_post.wake,
-        .visible = post.visibility != .agent and post.text.len > 0,
         .time = time,
     }) catch {
         post.deinit(gpa);
@@ -5233,21 +5192,11 @@ fn addEvents(self: *Loop, agent: *Node) !void {
     waiting.lockPointers();
     defer waiting.unlockPointers();
     for (waiting.items, 0..) |pending, index| {
-        defer tools.content.deinitBody(gpa, pending.body);
-        const session = agent.session.require();
-        switch (pending.input) {
-            .event => |event| session.addEvent(event, pending.body, pending.visible) catch |err| {
-                for (waiting.items[index + 1 ..]) |rest| rest.deinit(gpa);
-                return err;
-            },
-            .post => |post| {
-                defer post.deinit(gpa);
-                session.addPost(post, pending.time) catch |err| {
-                    for (waiting.items[index + 1 ..]) |rest| rest.deinit(gpa);
-                    return err;
-                };
-            },
-        }
+        defer pending.deinit(gpa);
+        agent.session.require().addPost(pending.post, pending.time) catch |err| {
+            for (waiting.items[index + 1 ..]) |rest| rest.deinit(gpa);
+            return err;
+        };
     }
 }
 

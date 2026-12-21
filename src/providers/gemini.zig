@@ -120,7 +120,7 @@ fn hasContent(message: provider.Message) bool {
     return switch (message) {
         .user => |prompt| prompt.text.len > 0 or prompt.images.len > 0,
         .assistant => |assistant| assistant.text.len > 0 or assistant.tool_calls.len > 0,
-        .tool_result, .event, .post, .summary => true,
+        .tool_result, .post, .summary => true,
     };
 }
 
@@ -133,8 +133,6 @@ fn writeParts(json: *std.json.Stringify, request: provider.Request, at: usize) s
             });
             if (prompt.text.len > 0 or !sends) try writeText(json, &prompt.parts(request.model));
         },
-        // The format has no role for an event, so it goes as marked user text.
-        .event => |event| try writeText(json, &http.eventParts(event)),
         .post => |post| try writeText(json, &post.parts()),
         .summary => |text| try writeText(json, &provider.summaryParts(text)),
         .tool_result => |result| {
@@ -483,7 +481,7 @@ test "the body holds the system prompt, the contents by role, the tools and the 
     const state: provider.State = .{ .shape = .gemini, .model = "fake/gemini", .json = "[\"sigT\",\"sig1\",\"\"]" };
     const messages = [_]provider.Message{
         .{ .user = .{ .text = "read them" } },
-        .{ .event = .{ .source = "bash", .text = "job 1 ended" } },
+        .{ .post = .{ .name = "job_end", .text = "job 1 ended" } },
         .{ .assistant = .{ .text = "on it", .thinking = "plan", .tool_calls = &calls, .state = state } },
         .{ .tool_result = .{ .call_id = "call_1", .text = "apple" } },
         .{ .tool_result = .{ .call_id = "call_2", .text = "ok" } },
@@ -503,7 +501,7 @@ test "the body holds the system prompt, the contents by role, the tools and the 
     try testing.expectEqual(5, contents.len);
     try http.expectJson(
         "{\"role\":\"user\",\"parts\":[{\"text\":\"read them\"}," ++
-            "{\"text\":\"<event source=\\\"bash\\\">job 1 ended</event>\"}]}",
+            "{\"text\":\"<message name=\\\"job_end\\\">job 1 ended</message>\"}]}",
         contents[0],
     );
     try http.expectJson(

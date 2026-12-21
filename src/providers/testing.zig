@@ -255,7 +255,6 @@ pub const Scripted = struct {
                 .call_id = try arena.dupe(u8, result.call_id),
                 .text = try arena.dupe(u8, result.text),
             } },
-            .event => |event| .{ .event = try event.dupe(arena) },
             .post => |post| .{ .post = try post.dupe(arena) },
             .summary => |text| .{ .summary = try arena.dupe(u8, text) },
         };

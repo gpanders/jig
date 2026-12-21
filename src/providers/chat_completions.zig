@@ -124,15 +124,6 @@ pub fn writeBody(scratch: Allocator, writer: *std.Io.Writer, request: provider.R
             }
             try json.endObject();
         },
-        // The format has no role for an event, so it goes as a marked user message.
-        .event => |event| {
-            try json.beginObject();
-            try json.objectField("role");
-            try json.write("user");
-            try json.objectField("content");
-            try http.writeString(&json, &http.eventParts(event));
-            try json.endObject();
-        },
         .post => |post| {
             try json.beginObject();
             try json.objectField("role");
@@ -538,7 +529,7 @@ test "the body holds the model, the system prompt, each message and the tools" {
         .{ .assistant = .{ .text = "", .thinking = "list them", .tool_calls = &calls } },
         .{ .tool_result = .{ .call_id = "call-1", .text = "a.txt" } },
         .{ .assistant = .{ .text = "one file", .tool_calls = &.{} } },
-        .{ .event = .{ .source = "bash", .text = "job 1 \"x\" ended" } },
+        .{ .post = .{ .name = "job_end", .text = "job 1 \"x\" ended" } },
         .{ .post = .{ .text = "check it", .from = "s" } },
         .{ .post = .{ .text = "checked", .from = "s/2" } },
         .{ .post = .{ .name = "watch.changed", .text = "changed" } },
@@ -566,7 +557,7 @@ test "the body holds the model, the system prompt, each message and the tools" {
     try testing.expectEqual(@as(usize, 9), sent.len);
     try testing.expectEqualStrings("user", sent[5].object.get("role").?.string);
     try testing.expectEqualStrings(
-        "<event source=\"bash\">job 1 \"x\" ended</event>",
+        "<message name=\"job_end\">job 1 \"x\" ended</message>",
         sent[5].object.get("content").?.string,
     );
     try testing.expectEqualStrings("user", sent[6].object.get("role").?.string);

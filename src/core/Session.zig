@@ -923,28 +923,6 @@ fn snapshotJournalEntries(
     return self.readUnrecorded(scratch, journal, at, context);
 }
 
-pub fn addEvent(self: *Session, given: provider.Event, body: tools.content.Body, visible: bool) !void {
-    const gpa = self.core.gpa;
-    var event = given;
-    {
-        const history_guard = self.history_lock.lock(self.core.io);
-        defer history_guard.unlock(self.core.io);
-        self.history.ensureUnusedCapacity(gpa, 1) catch |err| {
-            event.deinit(gpa);
-            return err;
-        };
-    }
-    const id = self.recordEntry(if (self.recorder()) |journal| journal.event(
-        event.source,
-        event.text,
-        body,
-        visible,
-    ) else null);
-    const history_guard = self.history_lock.lock(self.core.io);
-    defer history_guard.unlock(self.core.io);
-    self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .event = event } });
-}
-
 /// Adds a prompt of the user and takes ownership of it. `time` is in Unix
 /// milliseconds.
 pub fn addPrompt(self: *Session, prompt: provider.Prompt, time: i64) !void {
@@ -1397,21 +1375,8 @@ fn keepText(self: *Session, ctx: *RunContext) !void {
 }
 
 pub fn recordInterrupted(self: *Session, reason: ?[]const u8) !void {
-    const gpa = self.core.gpa;
-    {
-        const history_guard = self.history_lock.lock(self.core.io);
-        defer history_guard.unlock(self.core.io);
-        try self.history.ensureUnusedCapacity(gpa, 1);
-    }
-    const source = try gpa.dupe(u8, "user");
-    errdefer gpa.free(source);
     const label = if (reason) |given| if (given.len > 0) given else "interrupted" else "interrupted";
-    const text = try gpa.dupe(u8, label);
-    errdefer gpa.free(text);
-    const id = self.recordEntry(if (self.recorder()) |journal| journal.event(source, text, &.{}, true) else null);
-    const history_guard = self.history_lock.lock(self.core.io);
-    defer history_guard.unlock(self.core.io);
-    self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .event = .{ .source = source, .text = text } } });
+    try self.addPost(.{ .name = "interrupt", .text = label, .origin = .jig }, self.clock());
 }
 
 fn clearRetry(self: *Session, ctx: *RunContext) void {

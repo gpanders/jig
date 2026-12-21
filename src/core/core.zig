@@ -177,19 +177,16 @@ pub const Core = struct {
     };
 
     pub const Wake = struct {
-        /// The agent that gets `event`, or null for the root agent. Owned by
+        /// The agent that gets `post`, or null for the root agent. Owned by
         /// the loop when non-null.
         agent: ?[]const u8 = null,
-        event: provider.Event,
-        /// Optional MIME-bundled body for UI rendering and journaling.
-        body: tools.content.Body = &.{},
+        post: Post,
         /// Background job id whose notification is acknowledged on delivery.
         job_id: u32 = 0,
 
         pub fn deinit(self: Wake, gpa: std.mem.Allocator) void {
             if (self.agent) |id| gpa.free(id);
-            self.event.deinit(gpa);
-            tools.content.deinitBody(gpa, self.body);
+            self.post.deinit(gpa);
         }
     };
 
@@ -1866,21 +1863,22 @@ pub const Core = struct {
         self.events.putUncancelable(self.io, .{ .catalog = state }) catch unreachable;
     }
 
-    /// Raises an external event for the agent `agent` from any task. An
-    /// empty id names the root. Delivers it immediately if idle,
-    /// before the next request during a run, or with the next prompt after an
-    /// interrupt or when no model is usable. Copies `source` and `text`,
-    /// replacing invalid UTF-8 with U+FFFD.
-    pub fn raise(self: *Core, agent: []const u8, source: []const u8, text: []const u8) void {
+    /// Posts a notice from jig to the agent `agent` from any task. An empty
+    /// id names the root. Delivers it immediately if idle, before the next
+    /// request during a run, or with the next prompt after an interrupt or
+    /// when no model is usable. Copies `name` and `text`, replacing invalid
+    /// UTF-8 with U+FFFD.
+    pub fn raise(self: *Core, agent: []const u8, name: []const u8, text: []const u8) void {
         const owner = self.gpa.dupe(u8, agent) catch return;
-        const event = self.textEvent(source, text) catch return self.gpa.free(owner);
-        self.events.putUncancelable(self.io, .{ .wake = .{ .agent = owner, .event = event } }) catch unreachable;
+        const posted = self.jigPost(name, text) catch return self.gpa.free(owner);
+        self.events.putUncancelable(self.io, .{ .wake = .{ .agent = owner, .post = posted } }) catch unreachable;
     }
 
-    fn textEvent(self: *Core, source: []const u8, text: []const u8) !provider.Event {
-        const clean_source = try self.gpa.print("{f}", .{std.unicode.fmtUtf8(source)});
-        errdefer self.gpa.free(clean_source);
-        return .{ .source = clean_source, .text = try self.gpa.print("{f}", .{std.unicode.fmtUtf8(text)}) };
+    fn jigPost(self: *Core, name: []const u8, text: []const u8) !Post {
+        const clean_name = try self.gpa.print("{f}", .{std.unicode.fmtUtf8(name)});
+        errdefer self.gpa.free(clean_name);
+        const clean_text = try self.gpa.print("{f}", .{std.unicode.fmtUtf8(text)});
+        return .{ .name = clean_name, .text = clean_text, .visibility = .agent, .origin = .jig };
     }
 
     pub fn protocolJob(self: *const Core, gpa: std.mem.Allocator, entry: Jobs.Snapshot) !protocol.Job {
@@ -2080,31 +2078,25 @@ pub const Core = struct {
     fn jobEnded(
         ctx: *anyopaque,
         agent_id: []const u8,
-        tool: []const u8,
+        _: []const u8,
         id: u32,
         text: []const u8,
-        body: tools.content.Body,
+        _: tools.content.Body,
     ) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
         var dropped: [16]u32 = undefined;
-        const event = self.textEvent(tool, text) catch {
+        const posted = self.jigPost("job_end", text) catch {
             for (self.jobs.markNotified(id, &dropped)) |removed| jobRemoved(self, removed);
             _ = self.postEvent(.jobs_changed);
             return;
         };
         const target: ?[]const u8 = if (agent_id.len > 0) self.gpa.dupe(u8, agent_id) catch {
-            event.deinit(self.gpa);
+            posted.deinit(self.gpa);
             for (self.jobs.markNotified(id, &dropped)) |removed| jobRemoved(self, removed);
             _ = self.postEvent(.jobs_changed);
             return;
         } else null;
-        const owned_body = tools.content.dupeBody(self.gpa, body) catch &.{};
-        _ = self.postEvent(.{ .wake = .{
-            .agent = target,
-            .event = event,
-            .body = owned_body,
-            .job_id = id,
-        } });
+        _ = self.postEvent(.{ .wake = .{ .agent = target, .post = posted, .job_id = id } });
     }
 
     /// Opens a connection to `ui`. Valid after `start`. The caller closes
@@ -3416,7 +3408,6 @@ pub const Core = struct {
         return switch (msg) {
             .user => |prompt| .{ .user = try prompt.dupe(arena) },
             .summary => |text| .{ .summary = try arena.dupe(u8, text) },
-            .event => |ev| .{ .event = try ev.dupe(arena) },
             .post => |posted| .{ .post = try posted.dupe(arena) },
             .tool_result => |res| .{ .tool_result = .{
                 .call_id = try arena.dupe(u8, res.call_id),
@@ -5722,10 +5713,6 @@ fn expectMessages(expected: []const Message, actual: []const Message) !void {
         switch (want) {
             .user => |prompt| try testing.expectEqualDeep(prompt, got.user),
             .summary => |text| try testing.expectEqualStrings(text, got.summary),
-            .event => |event| {
-                try testing.expectEqualStrings(event.source, got.event.source);
-                try testing.expectEqualStrings(event.text, got.event.text);
-            },
             .post => |post| {
                 try testing.expectEqualStrings(post.name, got.post.name);
                 try testing.expectEqualStrings(post.from, got.post.from);
@@ -6864,7 +6851,7 @@ test "an interrupted prompt is recorded with the partial text" {
             @as([]const Message, &.{
                 .{ .user = .{ .text = "go" } },
                 .{ .assistant = .{ .text = "partial", .tool_calls = &.{} } },
-                .{ .event = .{ .source = "user", .text = "interrupted" } },
+                .{ .post = .{ .name = "interrupt", .text = "interrupted" } },
             }),
             loaded.history.items(.message),
         );
@@ -9908,8 +9895,8 @@ test "a restart resumes a job in a continue step with its id and delivers its re
         try resumed.waitIdle("");
         const answered = resumed.script.answered(0) orelse return error.TestUnexpectedResult;
         const delivered = for (answered.messages) |message| switch (message) {
-            .event => |event| if (std.mem.startsWith(u8, event.text, "job 1 (waiter) completed")) {
-                break std.mem.find(u8, event.text, "resumed {\"phase\":\"wait\"}") != null;
+            .post => |posted| if (std.mem.startsWith(u8, posted.text, "job 1 (waiter) completed")) {
+                break std.mem.find(u8, posted.text, "resumed {\"phase\":\"wait\"}") != null;
             },
             else => {},
         } else false;
@@ -11419,8 +11406,8 @@ test "resume_run stays idle when no model is selected" {
         errdefer Journal.deinitHistory(testing.allocator, &history);
         try history.append(testing.allocator, .{
             .id = 1,
-            .message = .{ .event = .{
-                .source = try testing.allocator.dupe(u8, "lua"),
+            .message = .{ .post = .{
+                .name = try testing.allocator.dupe(u8, "job_end"),
                 .text = try testing.allocator.dupe(u8, "job stopped"),
             } },
         });
@@ -15042,7 +15029,7 @@ test "compaction does not run turn_start or turn_end hooks" {
         try testing.expectEqual(2, counter.starts.load(.seq_cst));
         try testing.expectEqual(2, counter.ends.load(.seq_cst));
         const summary_req = harness.request(1);
-        for (summary_req.messages) |message| try testing.expect(message != .event);
+        for (summary_req.messages) |message| try testing.expect(message != .post);
     }
 }
 
@@ -16376,9 +16363,9 @@ fn inJob(comptime text: []const u8, comptime job: u32) []const u8 {
     );
 }
 
-/// Whether `message` is the event of a job whose result ends with `text`.
+/// Whether `message` is the notice of a job whose result ends with `text`.
 fn jobEventEndsWith(message: Message, text: []const u8) bool {
-    return message == .event and std.mem.endsWith(u8, message.event.text, text);
+    return message == .post and std.mem.endsWith(u8, message.post.text, text);
 }
 
 test "an agent call sends the task as a message from the caller, and the child agent's reply wakes its parent" {
@@ -16418,10 +16405,7 @@ test "an agent call sends the task as a message from the caller, and the child a
         );
         const woken = harness.script.answered(3).?.messages;
         try testing.expect(jobEventEndsWith(woken[woken.len - 1], "agent 1 finished\n\nfound"));
-        try testing.expectEqualStrings(
-            "agent__spawn",
-            woken[woken.len - 1].event.source,
-        );
+        try testing.expectEqualStrings("job_end", woken[woken.len - 1].post.name);
 
         const task = harness.script.answered(2).?.messages;
         try testing.expectEqual(1, task.len);
@@ -17015,7 +16999,7 @@ test "a new child agent skips ids whose files exist" {
             started[started.len - 1].tool_result.text,
         );
         const woken = harness.script.answered(3).?.messages;
-        try testing.expect(std.mem.find(u8, woken[woken.len - 1].event.text, "agent 2 finished") != null);
+        try testing.expect(std.mem.find(u8, woken[woken.len - 1].post.text, "agent 2 finished") != null);
         const text = try tmp.dir.readFileAlloc(io, session_id ++ "/agents/2.jsonl", arena, .limited(1 << 16));
         try testing.expect(std.mem.find(u8, text, "look") != null);
     }
@@ -17103,10 +17087,10 @@ test "parallel child agent calls run concurrently and each reply names its agent
         var texts: [2][]const u8 = undefined;
         var found: usize = 0;
         const final_messages = harness.script.answered(harness.script.requests.items.len - 1).?.messages;
-        for (final_messages) |msg| if (msg == .event) {
-            try testing.expectEqualStrings("agent__spawn", msg.event.source);
-            const header_end = std.mem.find(u8, msg.event.text, "\n\n").? + 2;
-            texts[found] = msg.event.text[header_end..];
+        for (final_messages) |msg| if (msg == .post) {
+            try testing.expectEqualStrings("job_end", msg.post.name);
+            const header_end = std.mem.find(u8, msg.post.text, "\n\n").? + 2;
+            texts[found] = msg.post.text[header_end..];
             found += 1;
         };
         try testing.expectEqual(@as(usize, 2), found);
@@ -17216,14 +17200,14 @@ test "a child agent waits for its background job and gets its end event" {
 
     const sub_wake = harness.script.answered(4).?.messages;
     const last_sub = sub_wake[sub_wake.len - 1];
-    try testing.expect(last_sub == .event);
-    try testing.expectEqualStrings("bash", last_sub.event.source);
-    try testing.expect(std.mem.find(u8, last_sub.event.text, "ended with exit code 0") != null);
+    try testing.expect(last_sub == .post);
+    try testing.expectEqualStrings("job_end", last_sub.post.name);
+    try testing.expect(std.mem.find(u8, last_sub.post.text, "ended with exit code 0") != null);
 
     const root_wake = harness.script.answered(5).?.messages;
     try testing.expect(jobEventEndsWith(root_wake[root_wake.len - 1], "agent 1 finished\n\njob finished"));
     for (root_wake) |msg| {
-        if (msg == .event) try testing.expect(!std.mem.eql(u8, msg.event.source, "bash"));
+        if (msg == .post) try testing.expect(std.mem.find(u8, msg.post.text, "`read < gate`") == null);
     }
 }
 
@@ -17285,7 +17269,11 @@ test "an event for a child agent waits while it compacts and starts a run after"
     try harness.script.waitForCount(5);
     harness.core.events.putUncancelable(io, .{ .wake = .{
         .agent = try testing.allocator.dupe(u8, "s/1"),
-        .event = .{ .source = try testing.allocator.dupe(u8, "test"), .text = try testing.allocator.dupe(u8, "ping") },
+        .post = .{
+            .name = try testing.allocator.dupe(u8, "test"),
+            .text = try testing.allocator.dupe(u8, "ping"),
+            .origin = .jig,
+        },
     } }) catch unreachable;
     // The loop takes the wake before this request.
     _ = try harness.roundTrip(try runAction("none", ""));
@@ -17295,7 +17283,7 @@ test "an event for a child agent waits while it compacts and starts a run after"
     try harness.script.waitForCount(6);
     const woken = harness.script.answered(6).?.messages;
     try testing.expect(woken[0] == .summary);
-    try testing.expectEqualDeep(Message{ .event = .{ .source = "test", .text = "ping" } }, woken[woken.len - 1]);
+    try testing.expectEqualDeep(Message{ .post = .{ .name = "test", .text = "ping" } }, woken[woken.len - 1]);
 
     const gate = try dir.tmp.dir.openFile(io, "gate", .{ .mode = .write_only });
     try gate.writeStreamingAll(io, "\n");
@@ -17362,7 +17350,7 @@ test "a stopped child agent's background job event is dropped" {
 
     const last_root = harness.script.answered(5).?.messages;
     for (last_root) |msg| {
-        if (msg == .event) try testing.expect(!std.mem.eql(u8, msg.event.source, "bash"));
+        if (msg == .post) try testing.expect(std.mem.find(u8, msg.post.text, "`read < gate`") == null);
     }
 }
 
@@ -17464,10 +17452,10 @@ test "any allowed tool called with background=true wakes its agent with its resu
 
         const wake_req = harness.script.answered(2).?.messages;
         const last = wake_req[wake_req.len - 1];
-        try testing.expect(last == .event);
-        try testing.expectEqualStrings("remote_task", last.event.source);
-        try testing.expect(std.mem.find(u8, last.event.text, "job 1 (remote_task) completed") != null);
-        try testing.expect(std.mem.find(u8, last.event.text, "finished remote call") != null);
+        try testing.expect(last == .post);
+        try testing.expectEqualStrings("job_end", last.post.name);
+        try testing.expect(std.mem.find(u8, last.post.text, "job 1 (remote_task) completed") != null);
+        try testing.expect(std.mem.find(u8, last.post.text, "finished remote call") != null);
     }
 }
 
@@ -20825,7 +20813,7 @@ test "an interrupt while streaming keeps the partial text without the thinking" 
             &.{
                 .{ .user = .{ .text = "first" } },
                 .{ .assistant = .{ .text = "par", .tool_calls = &.{} } },
-                .{ .event = .{ .source = "user", .text = "interrupted" } },
+                .{ .post = .{ .name = "interrupt", .text = "interrupted" } },
                 .{ .user = .{ .text = "second" } },
             },
             harness.request(1).messages,
@@ -20887,7 +20875,7 @@ test "an interrupt that the provider does not report keeps the text and drops th
             &.{
                 .{ .user = .{ .text = "first" } },
                 .{ .assistant = .{ .text = "par", .tool_calls = &.{} } },
-                .{ .event = .{ .source = "user", .text = "interrupted" } },
+                .{ .post = .{ .name = "interrupt", .text = "interrupted" } },
                 .{ .user = .{ .text = "second" } },
             },
             harness.request(1).messages,
@@ -20956,7 +20944,7 @@ test "an interrupt during a tool call keeps its own result" {
     try testing.expectEqual(5, messages.len);
     try testing.expectStringStartsWith(messages[2].tool_result.text, "partial\n[aborted by user, elapsed ");
     try expectMessages(&.{
-        .{ .event = .{ .source = "user", .text = "interrupted" } },
+        .{ .post = .{ .name = "interrupt", .text = "interrupted" } },
         .{ .user = .{ .text = "next" } },
     }, messages[3..]);
 }
@@ -22320,7 +22308,7 @@ test "a child agent interrupted during its run_start hooks ends its run" {
         try harness.log.waitForRunEnds(1);
 
         const woken = harness.script.answered(2).?.messages;
-        try testing.expectStringEndsWith(woken[woken.len - 1].event.text, "[the child agent was stopped]");
+        try testing.expectStringEndsWith(woken[woken.len - 1].post.text, "[the child agent was stopped]");
     }
 }
 
@@ -23623,7 +23611,7 @@ test "interruptFrom takes a custom reason, and an interrupting post steers a run
             try expectMessages(&.{
                 .{ .user = .{ .text = "go" } },
                 .{ .assistant = .{ .text = "partial", .tool_calls = &.{} } },
-                .{ .event = .{ .source = "user", .text = "budget exceeded" } },
+                .{ .post = .{ .name = "interrupt", .text = "budget exceeded" } },
                 .{ .user = .{ .text = "resume" } },
             }, harness.request(1).messages);
         }
@@ -23801,18 +23789,18 @@ test "an event with bytes that are not UTF-8 reaches the user, the provider and 
         });
         const sent = body.get("messages").?.array.items;
         try testing.expectEqualStrings(
-            "<event source=\"ba\u{FFFD}sh\">job \u{FFFD} ended \u{FFFD}</event>",
+            "<message name=\"ba\u{FFFD}sh\">job \u{FFFD} ended \u{FFFD}</message>",
             sent[sent.len - 1].object.get("content").?.string,
         );
         const text = try tmp.dir.readFileAlloc(io, session_id ++ ".jsonl", arena, .limited(1 << 20));
         const file = try Journal.read(arena, text);
-        try testing.expectEqualStrings("job \u{FFFD} ended \u{FFFD}", file.path[0].event.text);
+        try testing.expectEqualStrings("job \u{FFFD} ended \u{FFFD}", file.path[0].post.text);
     }
 }
 
 fn eventTag(message: Message) ?[]const u8 {
     return switch (message) {
-        .event => |event| event.text,
+        .post => |posted| posted.text,
         else => null,
     };
 }
@@ -23838,8 +23826,8 @@ test "an event starts a run on an idle agent and goes into the history as an eve
         );
         const sent = harness.request(0).messages;
         try testing.expectEqual(1, sent.len);
-        try testing.expectEqualStrings("bash", sent[0].event.source);
-        try testing.expectEqualStrings("job 1 ended", sent[0].event.text);
+        try testing.expectEqualStrings("bash", sent[0].post.name);
+        try testing.expectEqualStrings("job 1 ended", sent[0].post.text);
     }
 }
 
@@ -27671,7 +27659,15 @@ fn testIdleCompressRootAndChild(io: std.Io, unload: Core.Unload) !void {
     _ = try journal.display(&disp_parts, 1);
     const big_event = try arena.alloc(u8, 80 * 1024);
     @memset(big_event, 'z');
-    _ = try journal.event("test", big_event, &.{}, false);
+    _ = try journal.appendPost(.{
+        .id = 0,
+        .parent = null,
+        .time = 0,
+        .name = "test",
+        .text = big_event,
+        .visibility = .agent,
+        .origin = .jig,
+    }, 0);
 
     var kinds: tools.agent.Agents = .{};
     const registry = try agentRegistry(arena, &kinds);
