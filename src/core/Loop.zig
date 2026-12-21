@@ -5059,6 +5059,7 @@ fn deliverPost(
     interrupt_now: bool,
     outcome: Core.Sending.Outcome,
 ) Core.Sending.Outcome {
+    std.debug.assert(!(raw_post.wake or interrupt_now) or (raw_post.visibility != .user and raw_post.text.len > 0));
     const gpa = self.core.gpa;
     var post: Core.Post = .{
         .name = raw_post.name,

@@ -3799,19 +3799,21 @@ fn ctxPost(state_or_null: ?State) callconv(.c) c_int {
     };
     c.lua_pop(state, 1);
 
-    const interrupt = switch (c.lua_getfield(state, 1, "delivery")) {
-        c.LUA_TNIL => false,
-        c.LUA_TSTRING => blk: {
-            const raw = lua.string(state, -1).?;
-            if (std.mem.eql(u8, raw, "queue")) break :blk false;
-            if (std.mem.eql(u8, raw, "interrupt")) break :blk true;
-            lua.raise(state, "ctx.post: delivery must be queue or interrupt", .{});
-        },
+    const Delivery = enum { interrupt, queue, @"defer" };
+    const given_delivery: ?Delivery = switch (c.lua_getfield(state, 1, "delivery")) {
+        c.LUA_TNIL => null,
+        c.LUA_TSTRING => std.meta.stringToEnum(Delivery, lua.string(state, -1).?) orelse
+            lua.raise(state, "ctx.post: delivery must be interrupt, queue, or defer", .{}),
         else => lua.raise(state, "ctx.post: delivery must be a string", .{}),
     };
     c.lua_pop(state, 1);
-
-    const wake = boolField(state, 1, "ctx.post", "wake") orelse true;
+    const model_receives = text != null and visibility != .user;
+    if (given_delivery != null and !model_receives) {
+        lua.raise(state, "ctx.post: delivery applies only to text that the model receives", .{});
+    }
+    const delivery = given_delivery orelse if (model_receives) Delivery.queue else Delivery.@"defer";
+    const interrupt = delivery == .interrupt;
+    const wake = delivery != .@"defer";
 
     const to = postRecipients(state, arena, caller);
     const payload: Core.Sending.Payload = .{ .post = .{
@@ -16963,7 +16965,7 @@ test "ctx.usage returns usage for the agent's tree and nil outside an agent" {
             \\  assert(not pcall(ctx.post, { name = "x", data = {} }))
             \\  assert(not pcall(ctx.post, { name = "jig.x", data = {} }))
             \\  assert(not pcall(ctx.usage, "invalid"))
-            \\  ctx.post({ name = "test.sample", data = ctx.agent.id, wake = false })
+            \\  ctx.post({ name = "test.sample", data = ctx.agent.id })
             \\  got[ctx.agent.id] = ctx.usage()
             \\end)
         );
@@ -17063,7 +17065,8 @@ test "ctx.post validates options and forwards recipients and payload" {
             \\  elseif step == 2 then
             \\    ctx.post({ to = { 1, 3 }, name = "watch.changed", text = "two", delivery = "interrupt" })
             \\  elseif step == 3 then
-            \\    ctx.post({ to = 9, name = "test.sample", data = { a = 1 }, visibility = "agent", wake = false })
+            \\    ctx.post({ to = 9, name = "test.sample", data = { a = 1 }, text = "later",
+            \\      visibility = "agent", delivery = "defer" })
             \\  elseif step == 4 then
             \\    assert(not pcall(ctx.post, { to = "parent", text = "x" }))
             \\    assert(not pcall(ctx.post, { to = 1 }))
@@ -17071,7 +17074,8 @@ test "ctx.post validates options and forwards recipients and payload" {
             \\    assert(not pcall(ctx.post, { to = { "a" }, text = "x" }))
             \\    assert(not pcall(ctx.post, { to = 1, text = "x", delivery = "yes" }))
             \\    assert(not pcall(ctx.post, { to = 1, text = "x", visibility = "none" }))
-            \\    assert(not pcall(ctx.post, { to = 1, text = "x", wake = 1 }))
+            \\    assert(not pcall(ctx.post, { to = 1, data = 1, delivery = "queue" }))
+            \\    assert(not pcall(ctx.post, { to = 1, text = "x", visibility = "user", delivery = "defer" }))
             \\    assert(not pcall(ctx.post, { name = "bare", data = 1 }))
             \\    assert(not pcall(ctx.post, { name = "jig.x", data = 1 }))
             \\    assert(not pcall(ctx.post, "x"))
@@ -17111,10 +17115,11 @@ test "ctx.post validates options and forwards recipients and payload" {
         made.runEnd(meta, t.host.sink);
         try testing.expectEqualSlices(u32, &.{9}, cap.to);
         try testing.expectEqualStrings("test.sample", cap.name);
-        try testing.expectEqualStrings("", cap.text);
+        try testing.expectEqualStrings("later", cap.text);
         try testing.expectEqualStrings("{\"a\":1}", cap.data);
         try testing.expectEqual(Journal.Post.Visibility.agent, cap.visibility);
         try testing.expect(!cap.wake);
+        try testing.expect(!cap.interrupt);
         cap.reset();
 
         made.runEnd(meta, t.host.sink);
@@ -17699,8 +17704,8 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
             \\jig.on("ui_attach", function(ctx)
             \\  assert(ctx.post({ text = "hi", delivery = "interrupt" }) == nil)
             \\  ctx.post({ name = "watch.changed", text = "changed", delivery = "interrupt" })
-            \\  ctx.post({ name = "watch.changed", text = "changed", wake = false })
-            \\  assert(not pcall(ctx.post, { text = "hi", wake = 1 }))
+            \\  ctx.post({ name = "watch.changed", text = "changed", delivery = "defer" })
+            \\  assert(not pcall(ctx.post, { data = 1, delivery = "queue" }))
             \\  assert(not pcall(ctx.post, { text = "hi", delivery = "bogus" }))
             \\  assert(ctx.stop({ agent = 2 }) == "stopped")
             \\  local n, err = ctx.spawn({ title = "task", prompt = "go" })

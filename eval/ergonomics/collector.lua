@@ -10,7 +10,7 @@ local function collect(ctx, event)
       found = true
     end
   end
-  if found then ctx.post({ name = "eval.result", data = facts, wake = false }) end
+  if found then ctx.post({ name = "eval.result", data = facts }) end
 end
 
 jig.on("tool_result", function(ctx, event) pcall(collect, ctx, event) end)

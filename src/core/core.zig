@@ -4560,7 +4560,8 @@ pub const Core = struct {
             text: []const u8 = "",
             data: ?[]const u8 = null,
             visibility: Journal.Post.Visibility = .both,
-            /// Whether an idle recipient starts a run.
+            /// Whether an idle recipient starts a run. Only a post with text
+            /// that the model receives may wake its recipient.
             wake: bool = true,
         };
 
