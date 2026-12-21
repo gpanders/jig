@@ -44,9 +44,10 @@ compaction do not count as turn requests. Check coverage before comparing.
 
 ## Reading the report
 
-Each assistant record counts as one turn. A batch contains multiple model
-calls in one turn. Work excludes turns spent entirely on catalog discovery
-or status and output polling. The affected count includes each matching turn
+Each assistant record counts as one turn. A batch contains multiple non-UI
+model calls (`status` and `notify` are excluded) in one turn. Work counts
+tool-using turns outside pure catalog discovery or status and output polling
+(text-only turns are excluded). The affected count includes each matching turn
 once. Episodes can overlap. A nonzero shell exit, an abort or an unclassified
 error alone does not mark a turn as affected.
 

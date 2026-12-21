@@ -102,6 +102,10 @@ pub const Call = struct {
     pub fn is(self: Call, name: Str) bool {
         return eql(u8, self.name, name);
     }
+
+    pub fn isUi(self: Call) bool {
+        return self.is("status") or self.is("notify");
+    }
 };
 
 pub fn isJournal(path: Str) bool {

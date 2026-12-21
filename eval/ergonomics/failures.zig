@@ -53,10 +53,67 @@ test "a nested call the harness did not run is a harness failure" {
     try std.testing.expectEqual(.harness, classify(call).?);
 }
 
+test "classify detects capitalized MCP invalid arguments, lua nil-index, and legacy bash timeouts" {
+    const mcp_err: Session.Call = .{
+        .name = "api__get",
+        .turn = 0,
+        .id = "a",
+        .parent = "p",
+        .failed = true,
+        .text = "Input validation error: Invalid arguments for tool get: missing id",
+    };
+    try std.testing.expectEqual(.invalid_args, classify(mcp_err).?);
+
+    const lua_index: Session.Call = .{
+        .name = "lua",
+        .turn = 0,
+        .id = "b",
+        .failed = true,
+        .text = "script:1: attempt to index a nil value (field 'portal')",
+    };
+    try std.testing.expectEqual(.lua_nil, classify(lua_index).?);
+
+    const legacy_timeout: Session.Call = .{
+        .name = "bash",
+        .turn = 0,
+        .id = "c",
+        .failed = false,
+        .text = "output\n[timed out after 120s, killed, elapsed 120.00s]",
+    };
+    try std.testing.expectEqual(.timeout, classify(legacy_timeout).?);
+
+    const legacy_abort: Session.Call = .{
+        .name = "bash",
+        .turn = 0,
+        .id = "d",
+        .failed = false,
+        .text = "[aborted by user, elapsed 0.96s]",
+    };
+    try std.testing.expectEqual(.aborted, classify(legacy_abort).?);
+}
+
 const has = std.mem.find;
+
+fn hasIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (haystack.len < needle.len) return false;
+    for (0..haystack.len - needle.len + 1) |i| {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
 
 pub fn classify(call: Session.Call) ?Episode.Kind {
     if (call.failed == false and call.is("bash")) {
+        if (call.facts.killed) |killed| return switch (killed) {
+            .timed_out => .timeout,
+            .aborted, .stopped => .aborted,
+        };
+        if (!call.facts.recorded) {
+            if (has(u8, call.text, "[aborted by user") != null or
+                has(u8, call.text, "[stopped by user") != null) return .aborted;
+            if (has(u8, call.text, "[timed out after ") != null) return .timeout;
+        }
         if ((call.facts.code orelse 0) != 0) return .domain;
         const prefix = "[exit code ";
         if (std.mem.findLast(u8, call.text, prefix)) |pos| {
@@ -76,14 +133,14 @@ pub fn classify(call: Session.Call) ?Episode.Kind {
         if (has(u8, text, "timed out") != null) return .timeout;
     }
     if (has(u8, text, "unknown tool") != null or has(u8, text, "did not offer") != null) return .unknown_tool;
-    if (has(u8, text, "invalid arguments") != null) return .invalid_args;
+    if (hasIgnoreCase(text, "invalid arguments")) return .invalid_args;
     if (call.is("bash")) {
         if ((call.facts.code orelse 0) != 0 or has(u8, text, "exit code") != null) return .domain;
         return .unknown_failure;
     }
     if (call.is("read") and has(u8, text, "past the last line") != null) return .past_eof;
     if (call.is("lua")) {
-        if (has(u8, text, "call a nil value") != null) return .lua_nil;
+        if (has(u8, text, "call a nil value") != null or has(u8, text, "index a nil value") != null) return .lua_nil;
         if (has(u8, text, "syntax") != null or has(u8, text, "near '") != null) return .lua_syntax;
     }
     if (call.is("edit") and has(u8, text, "edit ") != null) return .edit_abort;
