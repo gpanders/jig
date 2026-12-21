@@ -109,7 +109,7 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 | `marks.aside` | `◆` | Gutter mark for posted asides. |
 | `marks.running` | Pulsing `●` | Gutter mark for running tool calls. |
 | `marks.job` | Pulsing `●` | Mark for running background jobs in the jobs strip. |
-| `marks.background` | `◌` | Gutter mark for tool calls whose background job still runs. |
+| `marks.background` | `◌` (pulsing) | Gutter mark for tool calls whose background job still runs. |
 | `marks.done`, `marks.failed` | `✓`, `✗` | Gutter mark for completed or failed tool calls. |
 | `marks.focus` | `▎` | Indicator mark for the focused transcript item. |
 | `cursor.style` | `"beam"` | Editor cursor shape: `"block"`, `"beam"`, or `"underline"`. |

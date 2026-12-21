@@ -44,13 +44,13 @@ const Key = struct {
     to_rgb: [3]u8 = .{ 0, 0, 0 },
     width: u16,
     height: u16,
-    bleed: bool = false,
+    fit: svg.Fit = .padded,
 
-    fn matches(self: Key, name: []const u8, rgb: [3]u8, width: u16, height: u16, bleed: bool) bool {
+    fn matches(self: Key, name: []const u8, rgb: [3]u8, width: u16, height: u16, fit: svg.Fit) bool {
         return self.to_name.len == 0 and
             self.width == width and
             self.height == height and
-            self.bleed == bleed and
+            self.fit == fit and
             std.mem.eql(u8, &self.rgb, &rgb) and
             std.mem.eql(u8, self.name, name);
     }
@@ -67,7 +67,7 @@ const Key = struct {
         return self.to_name.len > 0 and
             self.width == width and
             self.height == height and
-            !self.bleed and
+            self.fit == .padded and
             std.mem.eql(u8, &self.rgb, &from_rgb) and
             std.mem.eql(u8, &self.to_rgb, &to_rgb) and
             std.mem.eql(u8, self.name, from_name) and
@@ -343,8 +343,9 @@ pub const Icons = struct {
         const px_w = @min(cell.width *| cols, max_canvas_px);
         const px_h = @min(cell.height *| rows, max_canvas_px);
         const rgb = colorToRgb(color, palette);
+        const fit = iconFit(name, bleed);
         for (self.entries.items) |entry| {
-            if (entry.kind == .static and entry.key.matches(name, rgb, px_w, px_h, bleed)) {
+            if (entry.kind == .static and entry.key.matches(name, rgb, px_w, px_h, fit)) {
                 return .{ .id = entry.id, .cols = cols, .rows = rows };
             }
         }
@@ -352,10 +353,7 @@ pub const Icons = struct {
             self.clearEntries();
         }
 
-        const raster = (if (bleed)
-            try svg.rasterizeFullBleedRgba(self.gpa, source, rgb, px_w, px_h)
-        else
-            try svg.rasterizeRgba(self.gpa, source, rgb, px_w, px_h)) orelse return null;
+        const raster = (try svg.rasterizeFitRgba(self.gpa, source, rgb, px_w, px_h, fit)) orelse return null;
         errdefer self.gpa.free(raster.pixels);
         const name_copy = try self.gpa.dupe(u8, name);
         errdefer self.gpa.free(name_copy);
@@ -364,7 +362,7 @@ pub const Icons = struct {
         try self.appendEntry(.{
             .id = id,
             .kind = .static,
-            .key = .{ .name = name_copy, .rgb = rgb, .width = px_w, .height = px_h, .bleed = bleed },
+            .key = .{ .name = name_copy, .rgb = rgb, .width = px_w, .height = px_h, .fit = fit },
             .px_w = raster.width,
             .px_h = raster.height,
             .terminal_bytes = raster.pixels.len,
@@ -435,7 +433,7 @@ pub const Icons = struct {
         for (self.entries.items) |entry| {
             if (entry.kind == .spinner and
                 entry.gap_ms == effective_ms and
-                entry.key.matches(anim_key, rgb, px_w, px_h, false))
+                entry.key.matches(anim_key, rgb, px_w, px_h, .padded))
             {
                 return .{ .id = entry.id, .cols = icon_cols, .rows = rows };
             }
@@ -456,7 +454,7 @@ pub const Icons = struct {
         try self.appendEntry(.{
             .id = id,
             .kind = .spinner,
-            .key = .{ .name = name_copy, .rgb = rgb, .width = px_w, .height = px_h, .bleed = false },
+            .key = .{ .name = name_copy, .rgb = rgb, .width = px_w, .height = px_h, .fit = .padded },
             .px_w = px_w,
             .px_h = px_h,
             .terminal_bytes = frame_bytes * spinner_frame_count,
@@ -514,8 +512,9 @@ pub const Icons = struct {
         const px_h = @min(cell.height *| rows, max_canvas_px);
         const rgb = colorToRgb(color, palette);
         const gap_ms = pulseGapMs(period_ms);
+        const fit = iconFit(name, false);
         for (self.entries.items) |entry| {
-            if (entry.kind == .pulse and entry.gap_ms == gap_ms and entry.key.matches(name, rgb, px_w, px_h, false)) {
+            if (entry.kind == .pulse and entry.gap_ms == gap_ms and entry.key.matches(name, rgb, px_w, px_h, fit)) {
                 return .{ .id = entry.id, .cols = 1, .rows = rows };
             }
         }
@@ -530,6 +529,7 @@ pub const Icons = struct {
             px_w,
             px_h,
             &factors,
+            fit,
         )) orelse return null;
         errdefer {
             self.gpa.free(series.first);
@@ -543,7 +543,7 @@ pub const Icons = struct {
         try self.appendEntry(.{
             .id = id,
             .kind = .pulse,
-            .key = .{ .name = name_copy, .rgb = rgb, .width = px_w, .height = px_h, .bleed = false },
+            .key = .{ .name = name_copy, .rgb = rgb, .width = px_w, .height = px_h, .fit = fit },
             .px_w = px_w,
             .px_h = px_h,
             .terminal_bytes = frame_bytes * pulse_frame_count,
@@ -645,7 +645,7 @@ pub const Icons = struct {
                 .to_rgb = to_rgb,
                 .width = px_w,
                 .height = px_h,
-                .bleed = false,
+                .fit = .padded,
             },
             .px_w = px_w,
             .px_h = px_h,
@@ -665,23 +665,14 @@ pub const Icons = struct {
         switch (entry.kind) {
             .static => {
                 const source = self.sourceFor(entry.key.name) orelse return false;
-                const maybe = if (entry.key.bleed)
-                    try svg.rasterizeFullBleedRgba(
-                        self.gpa,
-                        source,
-                        entry.key.rgb,
-                        entry.key.width,
-                        entry.key.height,
-                    )
-                else
-                    try svg.rasterizeRgba(
-                        self.gpa,
-                        source,
-                        entry.key.rgb,
-                        entry.key.width,
-                        entry.key.height,
-                    );
-                const raster = maybe orelse return false;
+                const raster = (try svg.rasterizeFitRgba(
+                    self.gpa,
+                    source,
+                    entry.key.rgb,
+                    entry.key.width,
+                    entry.key.height,
+                    entry.key.fit,
+                )) orelse return false;
                 entry.px_w = raster.width;
                 entry.px_h = raster.height;
                 entry.terminal_bytes = raster.pixels.len;
@@ -708,6 +699,7 @@ pub const Icons = struct {
                     entry.key.width,
                     entry.key.height,
                     &factors,
+                    entry.key.fit,
                 )) orelse return false;
                 entry.rgba = series.first;
                 entry.extra_frames = series.extras;
@@ -972,6 +964,7 @@ pub const pulse_frame_count: usize = 24;
 pub fn pulseIconName(text: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, text, "\u{25cf}")) return "dot-filled";
     if (std.mem.eql(u8, text, "\u{25cb}")) return "dot-hollow";
+    if (std.mem.eql(u8, text, "\u{25cc}")) return "dot-dashed";
     return null;
 }
 
@@ -1203,6 +1196,34 @@ fn svg24(comptime body: []const u8) []const u8 {
         body ++ "</svg>";
 }
 
+fn iconFit(name: []const u8, bleed: bool) svg.Fit {
+    if (bleed) return .stretch;
+    if (std.mem.eql(u8, name, "dot-filled") or
+        std.mem.eql(u8, name, "dot-hollow") or
+        std.mem.eql(u8, name, "dot-dashed"))
+    {
+        return .contain;
+    }
+    return .padded;
+}
+
+const dot_dashed_svg: []const u8 = blk: {
+    @setEvalBranchQuota(20_000);
+    const dots: usize = 12;
+    const cx: f64 = 6.0;
+    const cy: f64 = 6.0;
+    const r: f64 = 4.75;
+    const dot_r: f64 = 0.75;
+    var body: []const u8 = "";
+    for (0..dots) |k| {
+        const angle = -std.math.pi / 2.0 + std.math.tau * @as(f64, @floatFromInt(k)) / @as(f64, @floatFromInt(dots));
+        const x = cx + r * @cos(angle);
+        const y = cy + r * @sin(angle);
+        body = body ++ std.fmt.comptimePrint("<circle cx=\"{d:.3}\" cy=\"{d:.3}\" r=\"{d:.3}\"/>", .{ x, y, dot_r });
+    }
+    break :blk "<svg viewBox=\"0 0 12 12\" fill=\"currentColor\">" ++ body ++ "</svg>";
+};
+
 const builtins = std.StaticStringMap([]const u8).initComptime(.{
     .{
         "rule-wave-up",
@@ -1317,14 +1338,15 @@ const builtins = std.StaticStringMap([]const u8).initComptime(.{
     .{ "arrow-down", "M12 5v14M19 12l-7 7-7-7" },
     .{
         "dot-filled",
-        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
-            "<circle cx=\"6\" cy=\"12\" r=\"5.8\"/></svg>",
+        "<svg viewBox=\"0 0 12 12\" fill=\"currentColor\">" ++
+            "<circle cx=\"6\" cy=\"6\" r=\"5.5\"/></svg>",
     },
     .{
         "dot-hollow",
-        "<svg viewBox=\"0 0 12 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\">" ++
-            "<circle cx=\"6\" cy=\"12\" r=\"4.9\"/></svg>",
+        "<svg viewBox=\"0 0 12 12\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\">" ++
+            "<circle cx=\"6\" cy=\"6\" r=\"4.7\"/></svg>",
     },
+    .{ "dot-dashed", dot_dashed_svg },
     .{
         "chevron-right",
         "<svg viewBox=\"0 0 12 24\" fill=\"none\" stroke=\"currentColor\" " ++
@@ -1750,6 +1772,35 @@ test "horizontal context pill icons rasterize monotonically from left to right w
     try testing.expectEqualStrings("pill-20", pillName(100));
     try testing.expectEqualStrings("pill-20", pillName(150));
 
+    try testing.expectEqualStrings("dot-dashed", pulseIconName("\u{25cc}") orelse "");
+    const filled_src = builtinSource("dot-filled") orelse return error.TestUnexpectedResult;
+    const dashed_src = builtinSource("dot-dashed") orelse return error.TestUnexpectedResult;
+    const dot_rgb: [3]u8 = .{ 0x88, 0xc0, 0xd0 };
+    for ([_]vxfw.Size{ .{ .width = 10, .height = 20 }, .{ .width = 20, .height = 40 } }) |sz| {
+        const filled = (try svg.rasterizeFitRgba(
+            testing.allocator,
+            filled_src,
+            dot_rgb,
+            sz.width,
+            sz.height,
+            .contain,
+        )) orelse return error.TestUnexpectedResult;
+        defer testing.allocator.free(filled.pixels);
+        const dashed = (try svg.rasterizeFitRgba(
+            testing.allocator,
+            dashed_src,
+            dot_rgb,
+            sz.width,
+            sz.height,
+            .contain,
+        )) orelse return error.TestUnexpectedResult;
+        defer testing.allocator.free(dashed.pixels);
+        const fb = alphaBounds(filled);
+        const db = alphaBounds(dashed);
+        try testing.expect(@abs(@as(isize, @intCast(fb.width)) - @as(isize, @intCast(db.width))) <= 1);
+        try testing.expect(@abs(@as(isize, @intCast(fb.height)) - @as(isize, @intCast(db.height))) <= 1);
+    }
+
     try testing.expectEqualStrings("\u{2500}\u{2500}\u{2500}\u{2500}", pillFallback(0));
     try testing.expectEqualStrings("\u{2501}\u{2500}\u{2500}\u{2500}", pillFallback(10));
     try testing.expectEqualStrings("\u{2501}\u{2501}\u{2500}\u{2500}", pillFallback(50));
@@ -1799,4 +1850,21 @@ test "horizontal context pill icons rasterize monotonically from left to right w
         if (step > 0 and step < pill_steps) try testing.expect(left_half > right_half);
         prev_sum = sum;
     }
+}
+
+fn alphaBounds(raster: svg.Raster) struct { width: u16, height: u16 } {
+    var min_x: u16 = raster.width;
+    var max_x: u16 = 0;
+    var min_y: u16 = raster.height;
+    var max_y: u16 = 0;
+    for (0..raster.height) |y| {
+        for (0..raster.width) |x| {
+            if (raster.pixels[(y * raster.width + x) * 4 + 3] == 0) continue;
+            min_x = @min(min_x, @as(u16, @intCast(x)));
+            max_x = @max(max_x, @as(u16, @intCast(x)));
+            min_y = @min(min_y, @as(u16, @intCast(y)));
+            max_y = @max(max_y, @as(u16, @intCast(y)));
+        }
+    }
+    return .{ .width = max_x - min_x + 1, .height = max_y - min_y + 1 };
 }

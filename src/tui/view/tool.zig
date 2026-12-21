@@ -39,11 +39,21 @@ pub fn mark(tool: *const transcripts.ToolResult, look: *const Look) gutters.Mark
         .running => if (look.running.animated())
             .{ .glyph = " ", .style = look.running.style }
         else
-            .{ .glyph = look.running.text, .style = look.running.style },
+            .{
+                .glyph = look.running.text,
+                .style = look.running.style,
+                .icon = tui_icons.pulseIconName(look.running.text),
+                .icon_cols = 1,
+            },
         .background => if (look.background.animated())
             .{ .glyph = " ", .style = look.background.style }
         else
-            .{ .glyph = look.background.text, .style = look.background.style },
+            .{
+                .glyph = look.background.text,
+                .style = look.background.style,
+                .icon = tui_icons.pulseIconName(look.background.text),
+                .icon_cols = 1,
+            },
         .ok => look.done,
         .failed => look.failed,
     };
@@ -1026,7 +1036,7 @@ const Header = struct {
                 arena,
                 try segmentsOfBase(arena, try oneLine(arena, tool.summary), theme, theme.role(.muted)),
             );
-            if (tool.elapsed_ms) |elapsed_ms| if (elapsed_ms >= 50) {
+            if (!tool.job_running) if (tool.elapsed_ms) |elapsed_ms| if (elapsed_ms >= 50) {
                 if (summary_segments.items.len > 0) {
                     try summary_segments.append(arena, .{ .text = " \u{b7} ", .style = theme.role(.muted) });
                 }
@@ -1412,8 +1422,9 @@ test "a collapsed call is one row: the mark of its state, the name, the call and
 
     var bg = try TestTool.init(arena, .ok, "sleep 9", &.{}, "", false);
     bg.tool.job_running = true;
+    bg.tool.elapsed_ms = 250;
     const bg_surface = try bg.draw(arena, 32);
-    try testing.expectEqualStrings("\u{25cc} bash sleep 9  background", try rowText(arena, bg_surface, 0));
+    try testing.expectEqualStrings("  bash sleep 9  background", try rowText(arena, bg_surface, 0));
     try testing.expectEqual(default_theme.running, cellAt(bg_surface, 0, 0).?.style);
     try testing.expectEqual(default_theme.tool_running_name, cellAt(bg_surface, 2, 0).?.style);
     try testing.expectEqual(default_theme.tool_running, cellAt(bg_surface, 8, 0).?.style);
@@ -1422,8 +1433,9 @@ test "a collapsed call is one row: the mark of its state, the name, the call and
     var bg_failed = try TestTool.init(arena, .ok, "false", &.{}, "", false);
     bg_failed.tool.job_status = .exited;
     bg_failed.tool.job_code = 1;
-    const bg_failed_surface = try bg_failed.draw(arena, 30);
-    try testing.expectEqualStrings("\u{2717} bash false  exit 1", try rowText(arena, bg_failed_surface, 0));
+    bg_failed.tool.elapsed_ms = 2100;
+    const bg_failed_surface = try bg_failed.draw(arena, 36);
+    try testing.expectEqualStrings("\u{2717} bash false  2.1s \u{b7} exit 1", try rowText(arena, bg_failed_surface, 0));
     try testing.expectEqual(default_theme.failed, cellAt(bg_failed_surface, 0, 0).?.style);
     try testing.expectEqual(default_theme.tool_failed_name, cellAt(bg_failed_surface, 2, 0).?.style);
     try testing.expectEqual(default_theme.tool_failed, cellAt(bg_failed_surface, 8, 0).?.style);

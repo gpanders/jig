@@ -329,3 +329,30 @@ test("whitespace-only replies and deltas do not insert empty items or split tool
   );
   transcript.dispose();
 });
+
+test("toolElapsedMs uses background job duration once the job ends", async () => {
+  const { toolElapsedMs } = await import("../src/transcript/model.svelte.ts");
+  const tool = {
+    startedMs: 1000,
+    elapsedMs: 3,
+  } as Parameters<typeof toolElapsedMs>[0];
+  const runningJob = {
+    id: "j1",
+    agent: "s/0",
+    call_id: "c1",
+    title: "sleep",
+    started_ms: 1000,
+    ended_ms: null,
+    status: null,
+    code: null,
+    progress: "",
+    display: { text: "", runs: [] },
+    result: [],
+  };
+  assert.equal(toolElapsedMs(tool, runningJob, "running", 4500), 3500);
+  assert.equal(
+    toolElapsedMs(tool, { ...runningJob, status: "exited", code: 0, ended_ms: 3400 }, "done", 5000),
+    2400,
+  );
+  assert.equal(toolElapsedMs({ startedMs: null, elapsedMs: 650 } as Parameters<typeof toolElapsedMs>[0], undefined, "done", 5000), 650);
+});

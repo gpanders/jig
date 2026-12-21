@@ -9,7 +9,7 @@
   import { workspace } from "../stream.ts";
   import { formatToolElapsed, ticker } from "../time.svelte.ts";
   import Body from "./Body.svelte";
-  import { jobOf, shownState } from "./model.svelte.ts";
+  import { jobOf, shownState, toolElapsedMs } from "./model.svelte.ts";
   import type { Tool } from "./model.svelte.ts";
   import Self from "./ToolCall.svelte";
   import Stamp from "./Stamp.svelte";
@@ -22,7 +22,7 @@
   const name = $derived(toolLabel(mode, tool.call.name, icon));
   const job = $derived(jobOf(pane.connection.jobs, tool.call.id));
   const state = $derived(shownState(pane.connection.jobs, tool));
-  const clock = ticker(() => tool.held !== "hidden" && state === "running" && tool.startedMs != null);
+  const clock = ticker(() => tool.held !== "hidden" && state === "running" && (tool.startedMs != null || job != null));
   const marks = { pending: "○", running: "●", done: "✓", failed: "✗" };
 
   const label = $derived.by(() => {
@@ -34,9 +34,8 @@
   });
 
   const elapsed = $derived.by(() => {
-    if (state === "running" && tool.startedMs != null) return formatToolElapsed(clock.now - tool.startedMs, true);
-    if (state !== "running" && tool.elapsedMs != null) return formatToolElapsed(tool.elapsedMs, false);
-    return "";
+    const ms = toolElapsedMs(tool, job, state, clock.now);
+    return ms != null ? formatToolElapsed(ms, state === "running") : "";
   });
 
   const summary = $derived(tool.held === "running" ? null : tool.summary);

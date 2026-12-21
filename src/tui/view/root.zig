@@ -1917,7 +1917,10 @@ test "open groups dim completed calls and retain background and failure styles" 
 
     try draw_state.redraw();
 
-    try testing.expectEqual(themes.default.running.fg, draw_state.fixture.style(2, 1).fg);
+    try testing.expectEqual(
+        Look.default.background.resolve(draw_state.view.builder.now_ms, &.{}).style.fg,
+        draw_state.fixture.style(2, 1).fg,
+    );
     try testing.expectEqual(themes.default.tool_running_name, draw_state.fixture.style(4, 1));
     try testing.expectEqual(themes.default.tool_running, draw_state.fixture.style(10, 1));
     try testing.expectEqual(themes.default.done.fg, draw_state.fixture.style(2, 2).fg);

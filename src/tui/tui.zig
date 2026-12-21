@@ -3887,9 +3887,21 @@ pub const Tui = struct {
         return count;
     }
 
+    fn jobElapsedMs(started_ms: i64, ended_ms: ?i64) ?u64 {
+        const end_ms = ended_ms orelse return null;
+        if (end_ms < started_ms) return null;
+        return @intCast(end_ms - started_ms);
+    }
+
     fn onJobStart(self: *Tui, job: protocol.Job) !void {
         if (self.feedOf(job.agent)) |feed| {
-            feed.transcript.startJob(job.call_id, job.status, job.code, job.result);
+            feed.transcript.startJob(
+                job.call_id,
+                job.status,
+                job.code,
+                job.result,
+                jobElapsedMs(job.started_ms, job.ended_ms),
+            );
             if (job.status == null and (job.progress.len > 0 or job.display.text.len > 0)) {
                 feed.transcript.setJobProgress(job.call_id, job.progress, job.display);
             }
@@ -3925,7 +3937,13 @@ pub const Tui = struct {
             job.result = ended.result;
             job.ended_ms = ended.ended_ms;
             const feed = self.feedOf(job.agent) orelse return;
-            feed.transcript.endJob(job.call_id, ended.status, ended.code, job.result);
+            feed.transcript.endJob(
+                job.call_id,
+                ended.status,
+                ended.code,
+                job.result,
+                jobElapsedMs(job.started_ms, ended.ended_ms),
+            );
             return;
         }
         content.deinitBody(self.gpa, ended.result);
@@ -4011,7 +4029,13 @@ pub const Tui = struct {
         defer self.jobs.unlockPointers();
         for (self.jobs.items) |job| {
             if (!std.mem.eql(u8, job.agent, self.agentOf(feed))) continue;
-            feed.transcript.startJob(job.call_id, job.status, job.code, job.result);
+            feed.transcript.startJob(
+                job.call_id,
+                job.status,
+                job.code,
+                job.result,
+                jobElapsedMs(job.started_ms, job.ended_ms),
+            );
             if (job.status == null and (job.progress.len > 0 or job.display.text.len > 0)) {
                 feed.transcript.setJobProgress(job.call_id, job.progress, job.display);
             }
@@ -10161,7 +10185,10 @@ test "spinners redraw at the fastest active interval and stop when none show" {
     try harness.endRun();
     try harness.apply(.{ .job_started = try makeJob(gpa, "s1/1", "call", "bash", "ls", 0) });
     harness.tui.pane.view.job_rows = &.{};
-    try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
+    try testing.expectEqual(
+        tui_options.Look.default.background.redrawInterval(&harness.tui.palette),
+        harness.tui.spinInterval(),
+    );
     try harness.setOptions("{\"marks\":{\"background\":[\"a\\nb\",{\"spinner\":0.25}]}}");
     harness.tui.pane.view.job_rows = &.{};
     try testing.expectEqual(@as(?u16, 250), harness.tui.spinInterval());

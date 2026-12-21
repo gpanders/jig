@@ -483,6 +483,23 @@ export function shownState(jobs: Map<string, Job>, tool: Tool): Tool["state"] {
   return tool.held === "running" ? "running" : stateOf(jobs, tool);
 }
 
+/** Elapsed milliseconds for a tool call, using its background job duration when available. */
+export function toolElapsedMs(
+  tool: Pick<Tool, "startedMs" | "elapsedMs">,
+  job: Job | undefined,
+  state: Tool["state"],
+  now: number,
+): number | null {
+  if (state === "running") {
+    const started = tool.startedMs ?? job?.started_ms ?? null;
+    return started != null ? now - started : null;
+  }
+  if (job?.status && job.ended_ms != null && job.ended_ms >= job.started_ms) {
+    return job.ended_ms - job.started_ms;
+  }
+  return tool.elapsedMs;
+}
+
 export function jobFailed(job: Job) {
   return job.status === "failed" || job.status === "signal" || (job.status === "exited" && (job.code ?? 0) !== 0);
 }

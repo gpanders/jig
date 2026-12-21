@@ -1963,7 +1963,7 @@ test "active and settled groups coalesce failed calls past the tail and count fa
     try testing.expect(std.mem.find(u8, try rowOf(arena, ok_row, 0), "\u{2713} read") != null);
     const bg_row = try surfaceOf(arena, &done, 1);
     try testing.expect(std.mem.find(u8, try rowOf(arena, bg_row, 0), "\u{25cc} read") != null);
-    try testing.expectEqual(default_theme.running, cellAt(bg_row, 2, 0).?.style);
+    try testing.expectEqual(Look.default.background.resolve(0, &.{}).style, cellAt(bg_row, 2, 0).?.style);
 
     done.setTools(.coalesced);
     done.items.items[1].tool.job_running = false;
@@ -2596,6 +2596,16 @@ test "running tool pulse mark shares the native kitty animation with job rows an
     const tool_img0 = cell0.image orelse return error.TestUnexpectedResult;
     const tool_img1 = cell1.image orelse return error.TestUnexpectedResult;
     try testing.expectEqual(tool_img0.img_id, tool_img1.img_id);
+
+    owned.items.items[0].tool.state = .ok;
+    owned.items.items[0].tool.job_running = true;
+    const bg0 = try item.widget().draw(ctx);
+    const bg_cell = cellAt(bg0, 2, 0) orelse return error.TestUnexpectedResult;
+    const bg_img = bg_cell.image orelse return error.TestUnexpectedResult;
+    try testing.expect(bg_img.img_id != tool_img0.img_id);
+    try testing.expectEqual(@as(?u16, 1), bg_img.options.size.?.cols);
+    owned.items.items[0].tool.state = .running;
+    owned.items.items[0].tool.job_running = false;
 
     const owner: vxfw.Widget = .{ .userdata = undefined, .drawFn = undefined };
     const job_seg: row_view.Segment = &.{

@@ -592,7 +592,7 @@ pub const Transcript = struct {
                 tool.state = if (result.is_error) .failed else .ok;
                 if (!isRunning(tool)) self.removeRunning(tool);
                 tool.ended_ms = result.time;
-                tool.elapsed_ms = result.elapsed_ms;
+                if (tool.job_status == null) tool.elapsed_ms = result.elapsed_ms;
                 tool.summary = result.summary;
                 self.gpa.free(tool.pictures);
                 tool.pictures = self.pictures(result.body) catch &.{};
@@ -1279,12 +1279,16 @@ pub const Transcript = struct {
         status: ?protocol.Job.Status,
         code: ?u32,
         result: ui_content.Body,
+        elapsed_ms: ?u64,
     ) void {
         if (call_id.len == 0) return;
         const tool = self.findToolResult(call_id) orelse return;
         tool.job_running = status == null;
         tool.job_status = status;
         tool.job_code = code;
+        if (status != null) if (elapsed_ms) |ms| {
+            tool.elapsed_ms = ms;
+        };
         if (isRunning(tool)) self.addRunning(tool) else self.removeRunning(tool);
         const has_body = status != null and result.len > 0;
         if (has_body) self.setJobBody(tool, result);
@@ -1376,12 +1380,14 @@ pub const Transcript = struct {
         status: protocol.Job.Status,
         code: ?u32,
         result: ui_content.Body,
+        elapsed_ms: ?u64,
     ) void {
         if (call_id.len == 0) return;
         const tool = self.findToolResult(call_id) orelse return;
         tool.job_running = false;
         tool.job_status = status;
         tool.job_code = code;
+        if (elapsed_ms) |ms| tool.elapsed_ms = ms;
         if (!isRunning(tool)) self.removeRunning(tool);
         if (result.len > 0) {
             self.setJobBody(tool, result);
@@ -1932,11 +1938,15 @@ test "the transcript lists running calls and calls with a running background job
     transcript.apply(try makeResult(gpa, "a", "done", "", false));
     try expectRunning(&transcript, &.{ "b", "a/1" });
 
-    transcript.startJob("b", null, null, &.{});
+    transcript.startJob("b", null, null, &.{}, null);
     transcript.apply(try makeResult(gpa, "b", "started", "", false));
     try expectRunning(&transcript, &.{ "b", "a/1" });
-    transcript.endJob("b", .completed, 0, &.{});
+    transcript.endJob("b", .completed, 0, &.{}, 2350);
     try expectRunning(&transcript, &.{"a/1"});
+    try testing.expectEqual(@as(?u64, 2350), transcript.findToolResult("b").?.elapsed_ms);
+
+    transcript.startJob("a", .exited, 0, &.{}, 4100);
+    try testing.expectEqual(@as(?u64, 4100), transcript.findToolResult("a").?.elapsed_ms);
 
     transcript.clear();
     try expectRunning(&transcript, &.{});
@@ -2537,23 +2547,21 @@ test "syntax notice during job updates does not invalidate tool pointer" {
     defer transcript.deinit();
     transcript.languages = &langs;
 
-    // startJob with result body while items is at capacity.
     transcript.apply(try makeCall(gpa, "call-2"));
     transcript.items.shrinkAndFree(gpa, transcript.items.items.len);
     langs.pending_notice = try gpa.dupe(u8, "syntax notice 2");
     const job_body_1: ui_content.Body = &.{.{
         .bundle = .{ .entries = &.{.{ .mime = ui_content.mime_plain, .value = .{ .text = "job-start-body" } }} },
     }};
-    transcript.startJob("call-2", .completed, 0, job_body_1);
+    transcript.startJob("call-2", .completed, 0, job_body_1, null);
     try testing.expectEqualStrings("job-start-body", transcript.findToolResult("call-2").?.expanded.text);
 
-    // endJob with result body while items is at capacity.
     transcript.items.shrinkAndFree(gpa, transcript.items.items.len);
     langs.pending_notice = try gpa.dupe(u8, "syntax notice 3");
     const job_body_2: ui_content.Body = &.{.{
         .bundle = .{ .entries = &.{.{ .mime = ui_content.mime_plain, .value = .{ .text = "job-end-body" } }} },
     }};
-    transcript.endJob("call-2", .completed, 0, job_body_2);
+    transcript.endJob("call-2", .completed, 0, job_body_2, null);
     try testing.expectEqualStrings("job-end-body", transcript.findToolResult("call-2").?.expanded.text);
 }
 
@@ -2957,12 +2965,12 @@ test "a failed background job stays coalesced inside an active group" {
         transcript.apply(try makeCall(gpa, id));
         transcript.apply(try makeResult(gpa, id, "ok", "", false));
     }
-    transcript.startJob("c", null, null, &.{});
+    transcript.startJob("c", null, null, &.{}, null);
     const running_job = try transcript.places(arena.allocator());
     try testing.expectEqual(2, running_job[0].group.?.last);
     try testing.expect(running_job[2].hidden);
 
-    transcript.endJob("c", .exited, 1, &.{});
+    transcript.endJob("c", .exited, 1, &.{}, 1500);
     const failed_job = try transcript.places(arena.allocator());
     try testing.expectEqual(2, failed_job[0].group.?.last);
     try testing.expect(failed_job[2].hidden);

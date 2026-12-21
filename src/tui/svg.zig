@@ -40,6 +40,16 @@ const PaintStyle = struct {
     };
 };
 
+/// How an SVG viewBox fits into the target pixel canvas.
+pub const Fit = enum {
+    /// Uniform scale inside padded margins (standard UI icons).
+    padded,
+    /// Uniform scale filling the full canvas while preserving aspect ratio (1-cell glyphs).
+    contain,
+    /// Non-uniform edge-to-edge fill (scrollbar segments and pill endcaps).
+    stretch,
+};
+
 const Transform = struct {
     min_x: f64,
     min_y: f64,
@@ -49,38 +59,51 @@ const Transform = struct {
     ox: f64,
     oy: f64,
 
-    fn init(vb: ViewBox, px_w: u16, px_h: u16) Transform {
+    fn init(vb: ViewBox, px_w: u16, px_h: u16, fit: Fit) Transform {
         const fw: f64 = @floatFromInt(px_w);
         const fh: f64 = @floatFromInt(px_h);
-        const pad_x = @min(fw, fh) * 0.08;
-        const target_w = fw - 2.0 * pad_x;
-        const target_h = fh * 0.76;
-        const scale = @min(target_w / vb.width, target_h / vb.height);
-        return .{
-            .min_x = vb.min_x,
-            .min_y = vb.min_y,
-            .sx = scale,
-            .sy = scale,
-            .scale = scale,
-            .ox = (fw - vb.width * scale) * 0.5,
-            .oy = (fh - vb.height * scale) * 0.5,
-        };
-    }
-
-    fn initBleed(vb: ViewBox, px_w: u16, px_h: u16) Transform {
-        const fw: f64 = @floatFromInt(px_w);
-        const fh: f64 = @floatFromInt(px_h);
-        const sx = fw / vb.width;
-        const sy = fh / vb.height;
-        return .{
-            .min_x = vb.min_x,
-            .min_y = vb.min_y,
-            .sx = sx,
-            .sy = sy,
-            .scale = @min(sx, sy),
-            .ox = 0,
-            .oy = 0,
-        };
+        switch (fit) {
+            .padded => {
+                const pad_x = @min(fw, fh) * 0.08;
+                const target_w = fw - 2.0 * pad_x;
+                const target_h = fh * 0.76;
+                const scale = @min(target_w / vb.width, target_h / vb.height);
+                return .{
+                    .min_x = vb.min_x,
+                    .min_y = vb.min_y,
+                    .sx = scale,
+                    .sy = scale,
+                    .scale = scale,
+                    .ox = (fw - vb.width * scale) * 0.5,
+                    .oy = (fh - vb.height * scale) * 0.5,
+                };
+            },
+            .contain => {
+                const scale = @min(fw / vb.width, fh / vb.height);
+                return .{
+                    .min_x = vb.min_x,
+                    .min_y = vb.min_y,
+                    .sx = scale,
+                    .sy = scale,
+                    .scale = scale,
+                    .ox = (fw - vb.width * scale) * 0.5,
+                    .oy = (fh - vb.height * scale) * 0.5,
+                };
+            },
+            .stretch => {
+                const sx = fw / vb.width;
+                const sy = fh / vb.height;
+                return .{
+                    .min_x = vb.min_x,
+                    .min_y = vb.min_y,
+                    .sx = sx,
+                    .sy = sy,
+                    .scale = @min(sx, sy),
+                    .ox = 0,
+                    .oy = 0,
+                };
+            },
+        }
     }
 
     fn x(self: Transform, vx: f64) f64 {
@@ -109,7 +132,7 @@ pub fn rasterizeRgba(
     px_w: u16,
     px_h: u16,
 ) Allocator.Error!?Raster {
-    return rasterizeAlphaRgba(gpa, source, rgb, px_w, px_h, false);
+    return rasterizeFitRgba(gpa, source, rgb, px_w, px_h, .padded);
 }
 
 /// Like `rasterizeRgba`, mapping the SVG viewBox edge-to-edge without icon
@@ -121,16 +144,17 @@ pub fn rasterizeFullBleedRgba(
     px_w: u16,
     px_h: u16,
 ) Allocator.Error!?Raster {
-    return rasterizeAlphaRgba(gpa, source, rgb, px_w, px_h, true);
+    return rasterizeFitRgba(gpa, source, rgb, px_w, px_h, .stretch);
 }
 
-fn rasterizeAlphaRgba(
+/// Like `rasterizeRgba`, fitting the SVG viewBox according to `fit`.
+pub fn rasterizeFitRgba(
     gpa: Allocator,
     source: []const u8,
     rgb: [3]u8,
     px_w: u16,
     px_h: u16,
-    full_bleed: bool,
+    fit: Fit,
 ) Allocator.Error!?Raster {
     const trimmed = std.mem.trim(u8, source, " \t\r\n");
     if (trimmed.len == 0 or trimmed.len > max_source_bytes or px_w == 0 or px_h == 0) return null;
@@ -150,9 +174,9 @@ fn rasterizeAlphaRgba(
     };
 
     var surface: z2d.Surface = .{ .image_surface_alpha8 = alpha_surface };
-    if (!try renderToSurface(arena, &surface, trimmed, px_w, px_h, full_bleed)) return null;
+    if (!try renderToSurface(arena, &surface, trimmed, px_w, px_h, fit)) return null;
 
-    const dims = if (full_bleed)
+    const dims = if (fit == .stretch)
         collapsedDimensions(&surface.image_surface_alpha8)
     else
         CollapsedSize{ .width = px_w, .height = px_h };
@@ -181,6 +205,7 @@ pub fn rasterizeAlphaSeriesRgba(
     px_w: u16,
     px_h: u16,
     factors: []const f64,
+    fit: Fit,
 ) Allocator.Error!?PixelSeries {
     std.debug.assert(factors.len >= 2);
     const trimmed = std.mem.trim(u8, source, " \t\r\n");
@@ -201,7 +226,7 @@ pub fn rasterizeAlphaSeriesRgba(
     };
 
     var surface: z2d.Surface = .{ .image_surface_alpha8 = alpha_surface };
-    if (!try renderToSurface(arena, &surface, trimmed, px_w, px_h, false)) return null;
+    if (!try renderToSurface(arena, &surface, trimmed, px_w, px_h, fit)) return null;
 
     const rgba_len = @as(usize, px_w) * px_h * 4;
     const first = try gpa.alloc(u8, rgba_len);
@@ -261,7 +286,7 @@ pub fn rasterizeTransitionRgba(
         else => return null,
     };
     var from_surface: z2d.Surface = .{ .image_surface_alpha8 = from_alpha };
-    if (!try renderToSurface(arena, &from_surface, from_trimmed, px_w, px_h, false)) return null;
+    if (!try renderToSurface(arena, &from_surface, from_trimmed, px_w, px_h, .padded)) return null;
 
     const to_alpha = z2d.surface.ImageSurface(z2d.pixel.Alpha8).init(
         arena,
@@ -273,7 +298,7 @@ pub fn rasterizeTransitionRgba(
         else => return null,
     };
     var to_surface: z2d.Surface = .{ .image_surface_alpha8 = to_alpha };
-    if (!try renderToSurface(arena, &to_surface, to_trimmed, px_w, px_h, false)) return null;
+    if (!try renderToSurface(arena, &to_surface, to_trimmed, px_w, px_h, .padded)) return null;
 
     const rgba_len = @as(usize, px_w) * px_h * 4;
     const first = try gpa.alloc(u8, rgba_len);
@@ -461,10 +486,10 @@ fn renderToSurface(
     source: []const u8,
     hi_w: u16,
     hi_h: u16,
-    full_bleed: bool,
+    fit: Fit,
 ) Allocator.Error!bool {
     if (source[0] != '<') {
-        const tf = if (full_bleed) Transform.initBleed(.{}, hi_w, hi_h) else Transform.init(.{}, hi_w, hi_h);
+        const tf: Transform = .init(.{}, hi_w, hi_h, fit);
         var path: z2d.Path = .{};
         defer path.deinit(gpa);
         if (!try parsePathData(gpa, &path, source, tf)) return false;
@@ -474,7 +499,7 @@ fn renderToSurface(
     var parser: XmlParser = .{ .src = source };
     var style_stack: [max_group_depth]PaintStyle = undefined;
     var depth: usize = 0;
-    var tf = if (full_bleed) Transform.initBleed(.{}, hi_w, hi_h) else Transform.init(.{}, hi_w, hi_h);
+    var tf: Transform = .init(.{}, hi_w, hi_h, fit);
     var saw_svg = false;
     var elements: usize = 0;
     var painted = false;
@@ -489,7 +514,7 @@ fn renderToSurface(
         if (std.mem.eql(u8, tag.name, "svg")) {
             saw_svg = true;
             const vb = parseSvgViewBox(tag.attrs) orelse return false;
-            tf = if (full_bleed) Transform.initBleed(vb, hi_w, hi_h) else Transform.init(vb, hi_w, hi_h);
+            tf = Transform.init(vb, hi_w, hi_h, fit);
             var root: PaintStyle = .{};
             applyStyleAttrs(&root, tag.attrs);
             style_stack[0] = root;
