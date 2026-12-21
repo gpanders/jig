@@ -8844,6 +8844,196 @@ test "an attach during a call gets the call, its start and its output so far, th
     }
 }
 
+fn tagFastResult(
+    _: ?*anyopaque,
+    arena: std.mem.Allocator,
+    call: HookCall,
+    result: *tools.Result,
+) anyerror!void {
+    if (!std.mem.eql(u8, call.name, "echo")) return;
+    const text = try arena.print("hooked:{s}", .{result.text});
+    result.* = tools.plainResult(arena, text, result.is_error);
+}
+
+test "concurrent tool calls report each result before slower siblings finish" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const journal = try testing.allocator.create(Journal);
+        try journal.createMemory(testing.allocator, io, "/work");
+        var held: HeldTool = .{ .io = io };
+        var builder: Registry.Builder = try .init(arena);
+        try builder.register(
+            .{ .name = "held", .description = "", .parameters_json = "{}", .ctx = &held, .execute = HeldTool.execute },
+        );
+        try builder.register(
+            .{ .name = "echo", .description = "", .parameters_json = "{}", .execute = echoTool },
+        );
+        try builder.hook(.{ .name = "tag-fast", .tool_result = tagFastResult });
+        const registry = builder.registry();
+        var options = testOptions(&.{});
+        options.journal = journal;
+        options.registry = &registry;
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{
+                .calls = &.{
+                    toolCall("call-1", "held", "{}"),
+                    toolCall("call-2", "echo", "{}"),
+                },
+                .finish = .tool_calls,
+            },
+            .{ .text = &.{"done"} },
+        }, options);
+        defer harness.deinit();
+        defer held.open.set(io);
+
+        try harness.submit("go");
+        held.entered.waitUncancelable(io);
+        try harness.log.waitFor(.tool_result, 1);
+
+        harness.log.collect();
+        var early_count: usize = 0;
+        var fast_time: i64 = 0;
+        var fast_elapsed: ?u64 = null;
+        for (harness.log.events.items) |event| switch (event) {
+            .tool_result => |result| {
+                early_count += 1;
+                try testing.expectEqualStrings("call-2", result.call_id);
+                try testing.expect(!result.is_error);
+                try testing.expect(result.elapsed_ms != null);
+                fast_time = result.time;
+                fast_elapsed = result.elapsed_ms;
+            },
+            else => {},
+        };
+        try testing.expectEqual(@as(usize, 1), early_count);
+
+        held.open.set(io);
+        try harness.log.waitForRunEnds(1);
+
+        harness.log.collect();
+        try testing.expectEqual(@as(usize, 2), harness.log.count(.tool_result));
+        var slow_time: i64 = 0;
+        var slow_elapsed: ?u64 = null;
+        for (harness.log.events.items) |event| switch (event) {
+            .tool_result => |result| if (std.mem.eql(u8, result.call_id, "call-1")) {
+                slow_time = result.time;
+                slow_elapsed = result.elapsed_ms;
+            },
+            else => {},
+        };
+
+        const messages = harness.request(1).messages;
+        try testing.expectEqualStrings("call-1", messages[2].tool_result.call_id);
+        try testing.expectEqualStrings("held", messages[2].tool_result.text);
+        try testing.expectEqualStrings("call-2", messages[3].tool_result.call_id);
+        try testing.expectEqualStrings("hooked:echo got {}", messages[3].tool_result.text);
+
+        const file = try Journal.read(arena, try journal.snapshot(arena));
+        var recorded_ids: std.ArrayList([]const u8) = .empty;
+        var recorded_times: std.ArrayList(i64) = .empty;
+        var recorded_elapsed: std.ArrayList(?u64) = .empty;
+        for (file.path) |record| switch (record) {
+            .tool_result => |result| {
+                try recorded_ids.append(arena, result.call_id);
+                try recorded_times.append(arena, result.time);
+                try recorded_elapsed.append(arena, result.elapsed_ms);
+            },
+            else => {},
+        };
+        try testing.expectEqual(@as(usize, 2), recorded_ids.items.len);
+        try testing.expectEqualStrings("call-1", recorded_ids.items[0]);
+        try testing.expectEqualStrings("call-2", recorded_ids.items[1]);
+        try testing.expectEqual(slow_time, recorded_times.items[0]);
+        try testing.expectEqual(fast_time, recorded_times.items[1]);
+        try testing.expectEqual(slow_elapsed, recorded_elapsed.items[0]);
+        try testing.expectEqual(fast_elapsed, recorded_elapsed.items[1]);
+    }
+}
+
+test "an attach during a parallel tool batch replays settled sibling results without duplicates" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const journal = try testing.allocator.create(Journal);
+        try journal.createMemory(testing.allocator, io, "/work");
+        var held: HeldTool = .{ .io = io };
+        var builder: Registry.Builder = try .init(arena);
+        try builder.register(
+            .{ .name = "held", .description = "", .parameters_json = "{}", .ctx = &held, .execute = HeldTool.execute },
+        );
+        try builder.register(
+            .{ .name = "echo", .description = "", .parameters_json = "{}", .execute = echoTool },
+        );
+        const registry = builder.registry();
+        var options = testOptions(&.{});
+        options.journal = journal;
+        options.registry = &registry;
+        var second: EventLog = .{ .io = io };
+        defer second.deinit();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{
+                .calls = &.{
+                    toolCall("call-1", "held", "{}"),
+                    toolCall("call-2", "echo", "{}"),
+                },
+                .finish = .tool_calls,
+            },
+            .{ .text = &.{"done"} },
+        }, options);
+        defer harness.deinit();
+        defer held.open.set(io);
+        harness.log.skip = null;
+
+        try harness.submit("go");
+        held.entered.waitUncancelable(io);
+        try harness.log.waitFor(.tool_result, 1);
+
+        try testing.expectEqual(.ok, try harness.roundTripOn(&second, .{ .attach = .{ .version = protocol.version } }));
+        try harness.subscribeFrom(second.deliveries());
+        try second.waitFor(.replay_ended, 1);
+
+        second.collect();
+        var replay_started: usize = 0;
+        var replay_results: usize = 0;
+        for (second.events.items) |event| switch (event) {
+            .tool_started => |start| {
+                replay_started += 1;
+                try testing.expectEqualStrings("call-1", start.call_id);
+            },
+            .tool_result => |result| {
+                replay_results += 1;
+                try testing.expectEqualStrings("call-2", result.call_id);
+            },
+            else => {},
+        };
+        try testing.expectEqual(@as(usize, 1), replay_started);
+        try testing.expectEqual(@as(usize, 1), replay_results);
+
+        held.open.set(io);
+        try second.waitForRunEnds(1);
+        try harness.log.waitForRunEnds(1);
+
+        try testing.expectEqual(@as(usize, 2), second.count(.tool_result));
+        try testing.expectEqual(@as(usize, 2), harness.log.count(.tool_result));
+        var early = try Shown.of(harness.log.events.items);
+        defer early.deinit();
+        var shown = try Shown.of(second.events.items);
+        defer shown.deinit();
+        try Shown.expectEqual(early, shown);
+    }
+}
+
 test "a replay leaves out the running calls of child agents" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();

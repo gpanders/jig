@@ -2066,6 +2066,8 @@ pub const Batch = struct {
         arena: std.heap.ArenaAllocator,
         state: State = .unchecked,
         elapsed_ms: ?u64 = null,
+        time: ?i64 = null,
+        sent: bool = false,
     };
 
     pub const State = union(enum) {
@@ -2155,7 +2157,14 @@ pub fn runStep(self: *Session, batch: *Batch) void {
 
 pub fn recordBatch(self: *Session, batch: *const Batch) !void {
     for (batch.calls, batch.results) |call, outcome| switch (outcome.state) {
-        .done => |result| try self.recordResult(batch.stream, call.id, result, outcome.elapsed_ms),
+        .done => |result| try self.recordResult(
+            batch.stream,
+            call.id,
+            result,
+            outcome.elapsed_ms,
+            outcome.time,
+            outcome.sent,
+        ),
         .out_of_memory => return error.OutOfMemory,
         .unchecked, .allowed, .ran => unreachable,
     };
@@ -2163,21 +2172,70 @@ pub fn recordBatch(self: *Session, batch: *const Batch) !void {
 
 fn stepCall(self: *Session, batch: *const Batch, outcome: *Batch.Outcome, call: ToolCall) void {
     const arena = outcome.arena.allocator();
-    const next: Batch.State = switch (batch.step) {
+    switch (batch.step) {
         .check => switch (outcome.state) {
-            .unchecked => self.checkCall(batch, arena, call),
+            .unchecked => outcome.state = self.checkCall(batch, arena, call) catch .out_of_memory,
             else => return,
         },
         .run => switch (outcome.state) {
-            .allowed => self.runCall(batch, outcome, arena, call),
+            .allowed => {
+                const ran = self.runCall(batch, outcome, arena, call) catch {
+                    outcome.state = .out_of_memory;
+                    return;
+                };
+                const next: Batch.State = switch (ran) {
+                    .ran => |result| self.changeResult(batch, arena, call, result) catch .out_of_memory,
+                    else => ran,
+                };
+                outcome.state = next;
+                if (next == .done) self.sendEarlyResult(batch.stream, call.id, outcome);
+            },
+            .done => if (!outcome.sent) self.sendEarlyResult(batch.stream, call.id, outcome),
             else => return,
         },
         .change => switch (outcome.state) {
-            .ran => |result| self.changeResult(batch, arena, call, result),
+            .ran => |result| outcome.state = self.changeResult(batch, arena, call, result) catch .out_of_memory,
             else => return,
         },
-    } catch .out_of_memory;
-    outcome.state = next;
+    }
+}
+
+fn sendEarlyResult(
+    self: *const Session,
+    stream: *const Stream,
+    call_id: []const u8,
+    outcome: *Batch.Outcome,
+) void {
+    const result = switch (outcome.state) {
+        .done => |done| done,
+        else => return,
+    };
+    const time = outcome.time orelse self.clock();
+    outcome.time = time;
+    if (self.hides(stream, call_id)) {
+        outcome.sent = true;
+        return;
+    }
+    const gpa = self.core.gpa;
+    const id = self.wireId(call_id) catch return;
+    const summary: Block = Block.init(gpa, result.summary) catch {
+        gpa.free(id);
+        return;
+    };
+    const body = tools.content.dupeBody(gpa, result.body) catch {
+        summary.deinit(gpa);
+        gpa.free(id);
+        return;
+    };
+    self.send(.{ .tool_result = .{
+        .call_id = id,
+        .is_error = result.is_error,
+        .summary = summary,
+        .body = body,
+        .time = time,
+        .elapsed_ms = outcome.elapsed_ms,
+    } });
+    outcome.sent = true;
 }
 
 fn checkCall(self: *Session, batch: *const Batch, arena: std.mem.Allocator, call: ToolCall) !Batch.State {
@@ -2615,7 +2673,7 @@ fn skipRemaining(self: *Session, stream: *const Stream, index: u32) !void {
 fn recordPlain(self: *Session, stream: *const Stream, call_id: []const u8, text: []const u8) !void {
     var arena_state = std.heap.ArenaAllocator.init(self.core.gpa);
     defer arena_state.deinit();
-    try self.recordResult(stream, call_id, tools.plainResult(arena_state.allocator(), text, true), null);
+    try self.recordResult(stream, call_id, tools.plainResult(arena_state.allocator(), text, true), null, null, false);
 }
 
 fn recordResult(
@@ -2624,6 +2682,8 @@ fn recordResult(
     call_id: []const u8,
     result: tools.Result,
     elapsed_ms: ?u64,
+    recorded_time: ?i64,
+    sent: bool,
 ) !void {
     const gpa = self.core.gpa;
     {
@@ -2640,9 +2700,10 @@ fn recordResult(
         try gpa.print("{f}", .{std.unicode.fmtUtf8(result.text)});
     errdefer gpa.free(text);
     const images = try provider.dupeImages(gpa, result.images);
+    const time = recorded_time orelse self.clock();
     // A call without a result breaks every later request, so a failure here
     // only hides the result from clients.
-    const entry_id = self.showResult(stream, call_id, text, result, elapsed_ms) catch self.recordEntry(
+    const entry_id = self.showResult(stream, call_id, text, result, elapsed_ms, time, sent) catch self.recordEntry(
         if (self.recorder()) |journal| blk: {
             const fallback_parts = [_]tools.content.Part{.{
                 .bundle = .{ .entries = &.{
@@ -2675,7 +2736,7 @@ fn recordResult(
                 .{},
                 ext.parts,
                 ext.artifacts,
-                self.clock(),
+                time,
                 elapsed_ms,
                 result.journalDetails(),
             );
@@ -2766,15 +2827,17 @@ fn showResult(
     text: []const u8,
     result: tools.Result,
     elapsed_ms: ?u64,
+    time: i64,
+    sent: bool,
 ) !u32 {
     const gpa = self.core.gpa;
-    const id = try self.wireId(call_id);
-    errdefer gpa.free(id);
+    const skip_send = sent or self.hides(stream, call_id);
+    const id: ?[]u8 = if (skip_send) null else try self.wireId(call_id);
+    errdefer if (id) |owned| gpa.free(owned);
     const summary: Block = try .init(gpa, result.summary);
     errdefer summary.deinit(gpa);
-    const body = try tools.content.dupeBody(gpa, result.body);
-    errdefer tools.content.deinitBody(gpa, body);
-    const time = self.clock();
+    const body = if (skip_send) result.body else try tools.content.dupeBody(gpa, result.body);
+    errdefer if (!skip_send) tools.content.deinitBody(gpa, body);
     const entry_id = self.recordEntry(if (self.recorder()) |journal| blk: {
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
@@ -2792,21 +2855,20 @@ fn showResult(
             result.journalDetails(),
         );
     } else null);
-    const message: protocol.Message = .{
+    const wire_id = id orelse {
+        summary.deinit(gpa);
+        return entry_id;
+    };
+    self.send(.{
         .tool_result = .{
-            .call_id = id,
+            .call_id = wire_id,
             .is_error = result.is_error,
             .summary = summary,
             .body = body,
             .time = time,
             .elapsed_ms = elapsed_ms,
         },
-    };
-    if (self.hides(stream, call_id)) {
-        message.deinit(gpa);
-        return entry_id;
-    }
-    self.send(message);
+    });
     return entry_id;
 }
 
