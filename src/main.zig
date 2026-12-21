@@ -712,6 +712,7 @@ test {
     _ = @import("core/Agent.zig");
     _ = @import("core/Tree.zig");
     _ = @import("core/Run.zig");
+    _ = @import("core/replay.zig");
     _ = @import("app/attach.zig");
     _ = @import("app/child.zig");
     _ = @import("app/client.zig");
