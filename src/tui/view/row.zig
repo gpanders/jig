@@ -29,6 +29,8 @@ pub const Span = struct {
     animation: ui_spinner.Animation = .none,
     /// Optional vector icon placed before `text` when icons are enabled.
     icon: ?[]const u8 = null,
+    /// Optional plain-text replacement rendered when `icon` is set and cannot be displayed.
+    fallback: []const u8 = "",
 
     /// The static display text of this span, or null when `text` is a
     /// multi-frame animation table rather than literal text.
@@ -219,6 +221,7 @@ fn pieceOf(
         const whole = span.text;
         const line = whole[0 .. std.mem.findScalar(u8, whole, '\n') orelse whole.len];
         if (span.icon) |icon_name| {
+            var placed_icon = false;
             if (frame.icons) |cache| {
                 const fg = tui_icons.styleForeground(rendered_style, frame.palette);
                 if (try cache.resolve(icon_name, fg, frame.palette, ctx.cell_size)) |placed| {
@@ -226,9 +229,18 @@ fn pieceOf(
                         .col = @intCast(@min(width, std.math.maxInt(u16))),
                         .placed = placed,
                     });
-                    const pad: []const u8 = if (line.len > 0) "   " else "  ";
-                    text.appendAssumeCapacity(.{ .text = pad, .style = rendered_style });
-                    width += pad.len;
+                    const pad_cols: usize = placed.cols + @intFromBool(line.len > 0);
+                    text.appendAssumeCapacity(.{ .text = try blank(ctx.arena, pad_cols), .style = rendered_style });
+                    width += pad_cols;
+                    placed_icon = true;
+                }
+            }
+            if (!placed_icon and span.fallback.len > 0) {
+                text.appendAssumeCapacity(.{ .text = span.fallback, .style = rendered_style });
+                width += ctx.stringWidth(span.fallback);
+                if (line.len > 0) {
+                    text.appendAssumeCapacity(.{ .text = " ", .style = rendered_style });
+                    width += 1;
                 }
             }
         }
@@ -289,7 +301,7 @@ fn glyphIconName(line: []const u8) ?[]const u8 {
 
 const testing = std.testing;
 
-test "status dot spans and radial context ring icons render via vector cache" {
+test "status dot spans and context pill icons render via vector cache and fall back to text" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -306,24 +318,34 @@ test "status dot spans and radial context ring icons render via vector cache" {
     const seg: Segment = &.{
         .{ .text = "\u{25cf}" },
         .{ .text = " " },
-        .{ .text = "50.0%", .icon = tui_icons.ringName(50.0) },
+        .{ .text = "50.0%", .icon = tui_icons.pillName(50.0), .fallback = tui_icons.pillFallback(50.0) },
         .{ .text = " " },
+        .{ .text = "", .icon = tui_icons.ringName(50.0) },
         .{ .text = "\u{25b8}" },
         .{ .text = "\u{25be}" },
     };
     const surface = try row(ctx, owner, &themes.default, 30, &.{seg}, .{ .icons = &icons });
     const buf = surface.children[0].surface.buffer;
     const dot = buf[0].image orelse return error.TestUnexpectedResult;
-    const ring = buf[2].image orelse return error.TestUnexpectedResult;
-    const right = buf[11].image orelse return error.TestUnexpectedResult;
-    const down = buf[12].image orelse return error.TestUnexpectedResult;
-    try testing.expect(dot.img_id != ring.img_id);
+    const pill = buf[2].image orelse return error.TestUnexpectedResult;
+    const ring = buf[13].image orelse return error.TestUnexpectedResult;
+    const right = buf[15].image orelse return error.TestUnexpectedResult;
+    const down = buf[16].image orelse return error.TestUnexpectedResult;
+    try testing.expect(dot.img_id != pill.img_id);
+    try testing.expect(pill.img_id != ring.img_id);
     try testing.expect(right.img_id != down.img_id);
+    try testing.expectEqual(@as(?u16, tui_icons.pill_cols), pill.options.size.?.cols);
+    try testing.expectEqual(@as(?u16, tui_icons.icon_cols), ring.options.size.?.cols);
     try testing.expectEqual(@as(?u16, 1), right.options.size.?.cols);
     try testing.expectEqual(@as(?u16, 1), down.options.size.?.cols);
-    try testing.expectEqualStrings("ring-0", tui_icons.ringName(0));
-    try testing.expectEqualStrings("ring-6", tui_icons.ringName(50));
-    try testing.expectEqualStrings("ring-12", tui_icons.ringName(100));
+
+    const plain_surface = try row(ctx, owner, &themes.default, 30, &.{seg}, .{});
+    const plain_buf = plain_surface.children[0].surface.buffer;
+    try testing.expect(plain_buf[2].image == null);
+    try testing.expectEqualStrings("\u{2501}", plain_buf[2].char.grapheme);
+    try testing.expectEqualStrings("\u{2501}", plain_buf[3].char.grapheme);
+    try testing.expectEqualStrings("\u{2500}", plain_buf[4].char.grapheme);
+    try testing.expectEqualStrings("\u{2500}", plain_buf[5].char.grapheme);
 }
 
 test "default spinner span renders rotating and native-animated vector frames when icons are enabled" {

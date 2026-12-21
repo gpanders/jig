@@ -252,6 +252,7 @@ test("a prompt goes to the pane's agent", { skip }, async () => {
   await load();
   await evaluate(`send(0, "ping")`);
   await until(`paneText(0).includes("pong")`);
+  assert.equal(await evaluate(`document.querySelector(".meta-right button[title='Compact the conversation']")`), null);
 });
 
 test("a child agent picked in the sidebar shows in the focused pane", { skip }, async () => {

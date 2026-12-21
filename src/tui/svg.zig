@@ -52,7 +52,8 @@ const Transform = struct {
     fn init(vb: ViewBox, px_w: u16, px_h: u16) Transform {
         const fw: f64 = @floatFromInt(px_w);
         const fh: f64 = @floatFromInt(px_h);
-        const target_w = fw * 0.84;
+        const pad_x = @min(fw, fh) * 0.08;
+        const target_w = fw - 2.0 * pad_x;
         const target_h = fh * 0.76;
         const scale = @min(target_w / vb.width, target_h / vb.height);
         return .{

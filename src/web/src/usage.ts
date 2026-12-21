@@ -17,3 +17,26 @@ export function cacheHit(usage: Usage): number | null {
   const prompt = usage.input + usage.cache_read + usage.cache_write;
   return prompt === 0 ? null : usage.cache_read / prompt;
 }
+
+export type ContextMeter = {
+  percent: number;
+  fill: number;
+  level: "normal" | "warning" | "error";
+  title: string;
+};
+
+/** Context usage summary for the horizontal meter pill. Null when the model window is unknown. */
+export function contextMeter(usage: { context_tokens: number; context_window: number } | null | undefined): ContextMeter | null {
+  if (!usage || usage.context_window <= 0) return null;
+  const raw = Math.max(0, Math.min(100, (100 * usage.context_tokens) / usage.context_window));
+  const percent = Math.round(raw);
+  const fill = usage.context_tokens > 0 ? Math.max(4, raw) : 0;
+  const level = raw > 90 ? "error" : raw > 70 ? "warning" : "normal";
+  const k = (n: number) => `${Math.round(n / 1000)}k`;
+  return {
+    percent,
+    fill,
+    level,
+    title: `Context: ${percent}% (${k(usage.context_tokens)} of ${k(usage.context_window)} tokens)`,
+  };
+}

@@ -3,6 +3,7 @@
   import type { Level } from "$protocol";
   import { app, levels, shortPath } from "../state.svelte.ts";
   import { workspace } from "../stream.ts";
+  import { contextMeter } from "../usage.ts";
   import Picker from "./Picker.svelte";
   import { encode, imageFiles } from "./image.ts";
 
@@ -34,13 +35,7 @@
     return usd || unpriced ? `$${usd.toFixed(2)}${unpriced ? "+" : ""}` : "";
   });
 
-  const context = $derived.by(() => {
-    const usage = feed.usage;
-    if (!usage?.context_window) return null;
-    const percent = Math.min(100, Math.round((100 * usage.context_tokens) / usage.context_window));
-    const k = (n: number) => `${Math.round(n / 1000)}k`;
-    return { percent, title: `Context: ${percent}% (${k(usage.context_tokens)} of ${k(usage.context_window)} tokens)` };
-  });
+  const context = $derived(contextMeter(feed.usage));
 
   $effect(() => {
     void pane.prompt;
@@ -201,16 +196,19 @@
       <span class="cost">{cost}</span>
     {/if}
     {#if context}
-      <svg class="context" class:full={context.percent >= 80} viewBox="0 0 20 20">
-        <title>{context.title}</title>
-        <circle cx="10" cy="10" r="7" />
-        <circle class="used" cx="10" cy="10" r="7" pathLength="100" stroke-dasharray={`${context.percent} 100`} />
-      </svg>
-    {/if}
-    {#if feed.available.has("compact")}
-      <button class="icon-button" title="Compact the conversation" onclick={() => pane.run("compact")}>
-        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2v5M7 4.5l3 3 3-3M10 18v-5M7 15.5l3-3 3 3M4 10h12" /></svg>
-      </button>
+      <span
+        class="context"
+        class:warning={context.level === "warning"}
+        class:error={context.level === "error"}
+        role="meter"
+        aria-label="Context usage"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={context.percent}
+        title={context.title}
+      >
+        <span class="context-fill" style:width={`${context.fill}%`}></span>
+      </span>
     {/if}
   </div>
 </div>
@@ -260,9 +258,15 @@
     display: flex; align-items: center; gap: 10px; flex-shrink: 0; margin-left: auto;
   }
   .cost { font-variant-numeric: tabular-nums; }
-  .context { width: 16px; height: 16px; transform: rotate(-90deg); fill: none; stroke-width: 2.6; }
-  .context circle { stroke: var(--line); }
-  .context .used { stroke: var(--accent); stroke-linecap: round; }
-  .context.full .used { stroke: var(--warning); }
+  .context {
+    display: inline-flex; align-items: center; width: 32px; height: 6px;
+    border-radius: 999px; background: var(--line); overflow: hidden; flex-shrink: 0;
+    transform: translateY(0.5px);
+  }
+  .context-fill {
+    display: block; height: 100%; background: var(--accent); transition: width 150ms ease;
+  }
+  .context.warning .context-fill { background: var(--warning); }
+  .context.error .context-fill { background: var(--error); }
   .meta :global(svg) { width: 15px; height: 15px; }
 </style>

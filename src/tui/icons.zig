@@ -14,6 +14,9 @@ const vxfw = vaxis.vxfw;
 /// Default number of terminal columns occupied by one UI icon.
 pub const icon_cols: u16 = 2;
 
+/// Number of terminal columns occupied by the horizontal context usage pill.
+pub const pill_cols: u16 = 4;
+
 const default_cell: vxfw.Size = .{ .width = 10, .height = 20 };
 const min_cell_w: u16 = 4;
 const min_cell_h: u16 = 8;
@@ -267,7 +270,7 @@ pub const Icons = struct {
     }
 
     /// Returns a cached or freshly rasterized icon placement sized to
-    /// `icon_cols` columns, tinted with `color`.
+    /// `defaultCols(name)` columns, tinted with `color`.
     pub fn resolve(
         self: *Icons,
         name: []const u8,
@@ -275,7 +278,7 @@ pub const Icons = struct {
         palette: *const ui_spinner.Palette,
         cell_size: vxfw.Size,
     ) Allocator.Error!?Placement {
-        return self.resolveCols(name, icon_cols, color, palette, cell_size);
+        return self.resolveCols(name, defaultCols(name), color, palette, cell_size);
     }
 
     /// Returns a cached or freshly rasterized icon placement sized to `cols`
@@ -1029,23 +1032,117 @@ pub fn spinnerFrameName(interval_ms: u16, now_ms: i64) []const u8 {
     return spinner_frame_names[index];
 }
 
+/// Number of steps in the built-in horizontal progress pill (`pill-0`..`pill-20`).
+pub const pill_steps: usize = 20;
+
+const pill_names: [pill_steps + 1][]const u8 = blk: {
+    var names: [pill_steps + 1][]const u8 = undefined;
+    for (0..pill_steps + 1) |i| {
+        names[i] = std.fmt.comptimePrint("pill-{d}", .{i});
+    }
+    break :blk names;
+};
+
+const pill_fallbacks = [pill_cols + 1][]const u8{
+    "\u{2500}\u{2500}\u{2500}\u{2500}",
+    "\u{2501}\u{2500}\u{2500}\u{2500}",
+    "\u{2501}\u{2501}\u{2500}\u{2500}",
+    "\u{2501}\u{2501}\u{2501}\u{2500}",
+    "\u{2501}\u{2501}\u{2501}\u{2501}",
+};
+
+/// Returns the built-in horizontal progress pill icon name for `percent` in `0..100`.
+pub fn pillName(percent: f64) []const u8 {
+    if (percent <= 0 or std.math.isNan(percent)) return pill_names[0];
+    if (percent >= 100) return pill_names[pill_steps];
+    const scaled = @ceil(percent * @as(f64, @floatFromInt(pill_steps)) / 100.0);
+    const index: usize = @intFromFloat(std.math.clamp(scaled, 1.0, @as(f64, @floatFromInt(pill_steps))));
+    return pill_names[index];
+}
+
+/// Returns the 4-column plain-text bar for `percent` when vector icons are unavailable.
+pub fn pillFallback(percent: f64) []const u8 {
+    if (percent <= 0 or std.math.isNan(percent)) return pill_fallbacks[0];
+    if (percent >= 100) return pill_fallbacks[pill_cols];
+    const scaled = @ceil(percent * @as(f64, @floatFromInt(pill_cols)) / 100.0);
+    const index: usize = @intFromFloat(std.math.clamp(scaled, 1.0, @as(f64, @floatFromInt(pill_cols))));
+    return pill_fallbacks[index];
+}
+
+fn pillIndex(name: []const u8) ?usize {
+    if (!std.mem.startsWith(u8, name, "pill-")) return null;
+    const idx = std.fmt.parseInt(usize, name["pill-".len..], 10) catch return null;
+    if (idx > pill_steps) return null;
+    return idx;
+}
+
+/// Default terminal column width for the named icon.
+pub fn defaultCols(name: []const u8) u16 {
+    if (pillIndex(name) != null) return pill_cols;
+    return icon_cols;
+}
+
+const pill_svgs: [pill_steps + 1][]const u8 = blk: {
+    @setEvalBranchQuota(40_000);
+    var svgs: [pill_steps + 1][]const u8 = undefined;
+    const x0: f64 = 0.0;
+    const y0: f64 = 5.4;
+    const w: f64 = 38.0;
+    const h: f64 = 6.2;
+    const r: f64 = h / 2.0;
+    const cy: f64 = y0 + r;
+    const y1: f64 = y0 + h;
+    const left_cx: f64 = x0 + r;
+    const right_cx: f64 = x0 + w - r;
+    const track = "<svg viewBox=\"0 0 38 15\" fill=\"currentColor\">" ++
+        "<rect x=\"0\" y=\"5.4\" width=\"38\" height=\"6.2\" rx=\"3.1\" fill-opacity=\"0.24\"/>";
+
+    svgs[0] = track ++ "</svg>";
+    const steps: f64 = @floatFromInt(pill_steps);
+    for (1..pill_steps) |i| {
+        const x_cut = x0 + w * @as(f64, @floatFromInt(i)) / steps;
+        if (x_cut <= left_cx) {
+            const dx = r - (x_cut - x0);
+            const dy = @sqrt(@max(0.0, r * r - dx * dx));
+            svgs[i] = std.fmt.comptimePrint(
+                track ++ "<path d=\"M{d:.3} {d:.3}A{d:.1} {d:.1} 0 0 0 {d:.3} {d:.3}Z\"/></svg>",
+                .{ x_cut, cy - dy, r, r, x_cut, cy + dy },
+            );
+        } else if (x_cut < right_cx) {
+            svgs[i] = std.fmt.comptimePrint(
+                track ++ "<path d=\"M{d:.1} {d:.1}H{d:.3}V{d:.1}H{d:.1}A{d:.1} {d:.1} 0 0 1 {d:.1} {d:.1}Z\"/></svg>",
+                .{ left_cx, y0, x_cut, y1, left_cx, r, r, left_cx, y0 },
+            );
+        } else {
+            const dx = r - ((x0 + w) - x_cut);
+            const dy = @sqrt(@max(0.0, r * r - dx * dx));
+            svgs[i] = std.fmt.comptimePrint(
+                track ++
+                    "<path d=\"M{d:.1} {d:.1}H{d:.1}A{d:.1} {d:.1} 0 0 1 {d:.3} {d:.3}" ++
+                    "V{d:.3}A{d:.1} {d:.1} 0 0 1 {d:.1} {d:.1}" ++
+                    "H{d:.1}A{d:.1} {d:.1} 0 0 1 {d:.1} {d:.1}Z\"/></svg>",
+                .{
+                    left_cx, y0,      right_cx, r,        r,  x_cut,   cy - dy,
+                    cy + dy, r,       r,        right_cx, y1, left_cx, r,
+                    r,       left_cx, y0,
+                },
+            );
+        }
+    }
+    svgs[pill_steps] = track ++
+        "<rect x=\"0\" y=\"5.4\" width=\"38\" height=\"6.2\" rx=\"3.1\"/></svg>";
+    break :blk svgs;
+};
+
 /// Number of steps in the built-in radial progress ring (`ring-0`..`ring-12`).
 pub const ring_steps: usize = 12;
 
-const ring_names = [ring_steps + 1][]const u8{
-    "ring-0",
-    "ring-1",
-    "ring-2",
-    "ring-3",
-    "ring-4",
-    "ring-5",
-    "ring-6",
-    "ring-7",
-    "ring-8",
-    "ring-9",
-    "ring-10",
-    "ring-11",
-    "ring-12",
+const ring_names: [ring_steps + 1][]const u8 = blk: {
+    var names: [ring_steps + 1][]const u8 = undefined;
+    for (0..ring_steps + 1) |i| {
+        names[i] = std.fmt.comptimePrint("ring-{d}", .{i});
+    }
+    break :blk names;
 };
 
 /// Returns the built-in radial progress ring icon name for `percent` in `0..100`.
@@ -1096,6 +1193,7 @@ pub fn builtinSource(name: []const u8) ?[]const u8 {
         if (idx <= ring_steps) return ring_svgs[idx];
         return null;
     }
+    if (pillIndex(name)) |idx| return pill_svgs[idx];
     return builtins.get(name);
 }
 
@@ -1636,4 +1734,69 @@ test "icons evicts least-recently-used off-screen uploads within max_bytes and r
     defer testing.allocator.free(want_tx_a);
     try testing.expect(std.mem.find(u8, out.written(), want_tx_a) != null);
     try testing.expectEqual(icon_bytes * 2, cache.uploaded_bytes);
+}
+
+test "horizontal context pill icons rasterize monotonically from left to right without colliding with pill endcaps" {
+    var cache: Icons = .init(testing.allocator);
+    defer cache.deinit();
+    const palette: ui_spinner.Palette = .{};
+    const cell: vxfw.Size = .{ .width = 10, .height = 20 };
+
+    try testing.expectEqualStrings("pill-0", pillName(0));
+    try testing.expectEqualStrings("pill-0", pillName(-5));
+    try testing.expectEqualStrings("pill-0", pillName(std.math.nan(f64)));
+    try testing.expectEqualStrings("pill-1", pillName(0.5));
+    try testing.expectEqualStrings("pill-10", pillName(50));
+    try testing.expectEqualStrings("pill-20", pillName(100));
+    try testing.expectEqualStrings("pill-20", pillName(150));
+
+    try testing.expectEqualStrings("\u{2500}\u{2500}\u{2500}\u{2500}", pillFallback(0));
+    try testing.expectEqualStrings("\u{2501}\u{2500}\u{2500}\u{2500}", pillFallback(10));
+    try testing.expectEqualStrings("\u{2501}\u{2501}\u{2500}\u{2500}", pillFallback(50));
+    try testing.expectEqualStrings("\u{2501}\u{2501}\u{2501}\u{2501}", pillFallback(100));
+
+    try testing.expectEqualStrings("ring-0", ringName(0));
+    try testing.expectEqualStrings("ring-6", ringName(50));
+    try testing.expectEqualStrings("ring-12", ringName(100));
+    try testing.expectEqual(icon_cols, defaultCols("ring-6"));
+    try testing.expect(builtinSource("ring-6") != null);
+
+    try testing.expectEqual(pill_cols, defaultCols("pill-0"));
+    try testing.expectEqual(pill_cols, defaultCols("pill-20"));
+    try testing.expectEqual(icon_cols, defaultCols("pill-left"));
+    try testing.expectEqual(icon_cols, defaultCols("pill-right"));
+    try testing.expect(builtinSource("pill-left") != null);
+    try testing.expect(builtinSource("pill-right") != null);
+    try testing.expectEqual(@as(?[]const u8, null), builtinSource("pill-21"));
+
+    const rgb: [3]u8 = .{ 0xe0, 0xe0, 0xe0 };
+    const px_w = cell.width * pill_cols;
+    const px_h = cell.height;
+    var prev_sum: u64 = 0;
+    for (0..pill_steps + 1) |step| {
+        const name = try testing.allocator.print("pill-{d}", .{step});
+        defer testing.allocator.free(name);
+        const placed = (try cache.resolve(name, .{ .rgb = rgb }, &palette, cell)) orelse
+            return error.TestUnexpectedResult;
+        try testing.expectEqual(pill_cols, placed.cols);
+        const src = builtinSource(name) orelse return error.TestUnexpectedResult;
+        const raster = (try svg.rasterizeRgba(testing.allocator, src, rgb, px_w, px_h)) orelse
+            return error.TestUnexpectedResult;
+        defer testing.allocator.free(raster.pixels);
+
+        var sum: u64 = 0;
+        var left_half: u64 = 0;
+        var right_half: u64 = 0;
+        for (0..raster.height) |y| {
+            for (0..raster.width) |x| {
+                const alpha = raster.pixels[(y * raster.width + x) * 4 + 3];
+                sum += alpha;
+                if (x < raster.width / 2) left_half += alpha else right_half += alpha;
+            }
+        }
+        try testing.expect(sum > 0);
+        if (step > 0) try testing.expect(sum > prev_sum);
+        if (step > 0 and step < pill_steps) try testing.expect(left_half > right_half);
+        prev_sum = sum;
+    }
 }

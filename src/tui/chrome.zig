@@ -230,6 +230,7 @@ fn evalSlice(
                             .text = item.text,
                             .style = base_style,
                             .icon = item.icon,
+                            .fallback = item.fallback,
                         });
                     },
                     .spinner => {
@@ -281,6 +282,7 @@ fn appendSpans(
                 .resolved = span.resolved,
                 .animation = span.animation,
                 .icon = span.icon,
+                .fallback = span.fallback,
             });
         }
     }
@@ -323,7 +325,7 @@ fn isValidVarName(name: []const u8) bool {
 const VarValue = union(enum) {
     empty,
     text: []const u8,
-    icon_text: struct { icon: []const u8, text: []const u8 },
+    icon_text: struct { icon: []const u8, text: []const u8, fallback: []const u8 = "" },
     spans: tui_options.Segment,
     spinner,
 };
@@ -440,9 +442,13 @@ fn resolveUsageVar(arena: Allocator, field: []const u8, status: Status) Allocato
         if (std.mem.eql(u8, sub, "window")) return formatTokens(arena, context.window);
         const percent = @as(f64, @floatFromInt(context.tokens)) * 100 / @as(f64, @floatFromInt(context.window));
         if (std.mem.eql(u8, sub, "percent")) {
+            return .{ .text = try arena.print("{d:.1}", .{percent}) };
+        }
+        if (std.mem.eql(u8, sub, "pill")) {
             return .{ .icon_text = .{
-                .icon = tui_icons.ringName(percent),
-                .text = try arena.print("{d:.1}", .{percent}),
+                .icon = tui_icons.pillName(percent),
+                .text = "",
+                .fallback = tui_icons.pillFallback(percent),
             } };
         }
         if (std.mem.eql(u8, sub, "ring")) {
@@ -785,7 +791,7 @@ test "template variable jobs hides when zero and formats the running count" {
     try expectTemplateRows(&.{&.{"3 bg"}}, row, status);
 }
 
-test "conditional groups preserve span icons such as usage.context.ring" {
+test "conditional groups preserve context pill icon and fallback while percent is plain text" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -793,14 +799,28 @@ test "conditional groups preserve span icons such as usage.context.ring" {
     var empty_ctx = sample;
     empty_ctx.context = null;
     var empty_spans: std.ArrayList(Span) = .empty;
-    try expandText(arena, "( $usage.context.ring)", .{}, empty_ctx, &empty_spans);
+    try expandText(arena, "( $usage.context.pill)", .{}, empty_ctx, &empty_spans);
     try testing.expectEqual(@as(usize, 0), empty_spans.items.len);
 
-    var spans: std.ArrayList(Span) = .empty;
-    try expandText(arena, "( $usage.context.ring)", .{}, sample, &spans);
-    try testing.expectEqual(@as(usize, 2), spans.items.len);
-    try testing.expectEqualStrings(" ", spans.items[0].text);
-    try testing.expectEqual(@as(?[]const u8, null), spans.items[0].icon);
-    try testing.expectEqualStrings("", spans.items[1].text);
-    try testing.expectEqualStrings("ring-1", spans.items[1].icon orelse "");
+    var ring_spans: std.ArrayList(Span) = .empty;
+    try expandText(arena, "( $usage.context.ring)", .{}, sample, &ring_spans);
+    try testing.expectEqual(@as(usize, 2), ring_spans.items.len);
+    try testing.expectEqualStrings(" ", ring_spans.items[0].text);
+    try testing.expectEqualStrings("", ring_spans.items[1].text);
+    try testing.expectEqualStrings("ring-1", ring_spans.items[1].icon orelse "");
+
+    var pill_spans: std.ArrayList(Span) = .empty;
+    try expandText(arena, "( $usage.context.pill)", .{}, sample, &pill_spans);
+    try testing.expectEqual(@as(usize, 2), pill_spans.items.len);
+    try testing.expectEqualStrings(" ", pill_spans.items[0].text);
+    try testing.expectEqual(@as(?[]const u8, null), pill_spans.items[0].icon);
+    try testing.expectEqualStrings("", pill_spans.items[1].text);
+    try testing.expectEqualStrings("pill-1", pill_spans.items[1].icon orelse "");
+    try testing.expectEqualStrings("\u{2501}\u{2500}\u{2500}\u{2500}", pill_spans.items[1].fallback);
+
+    var pct_spans: std.ArrayList(Span) = .empty;
+    try expandText(arena, "$usage.context.percent%", .{}, sample, &pct_spans);
+    try testing.expectEqual(@as(usize, 1), pct_spans.items.len);
+    try testing.expectEqual(@as(?[]const u8, null), pct_spans.items[0].icon);
+    try testing.expectEqualStrings("4.3%", pct_spans.items[0].text);
 }
