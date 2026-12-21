@@ -284,26 +284,21 @@ fn emitRecord(
                 .elapsed_ms = result.elapsed_ms,
             }) });
         },
-        .nested_call => |*nested| switch (nested.shown) {
-            .nothing => {},
+        .tool_call => |*call| switch (call.shown) {
+            .nothing => try hidden.append(arena, try arena.dupe(u8, call.call_id)),
             .view => |view| {
-                const wire_id = try scopedId(arena, options.call_id_prefix, nested.call_id);
-                const wire_parent = try scopedId(arena, options.call_id_prefix, nested.parent_call_id);
+                const wire_id = try scopedId(arena, options.call_id_prefix, call.call_id);
+                const wire_parent = if (call.parent_call_id) |parent_id|
+                    try scopedId(arena, options.call_id_prefix, parent_id)
+                else
+                    null;
                 sink.send(.{ .tool_call = try wire.own(@FieldType(protocol.Message, "tool_call"), gpa, .{
                     .id = wire_id,
                     .parent = wire_parent,
-                    .name = view.name orelse nested.name,
+                    .name = view.name orelse call.name,
                     .icon = view.icon,
                     .summary = view.summary,
                     .body = view.body,
-                }) });
-                sink.send(.{ .tool_result = try wire.own(@FieldType(protocol.Message, "tool_result"), gpa, .{
-                    .call_id = wire_id,
-                    .is_error = nested.is_error,
-                    .summary = nested.summary,
-                    .body = nested.body,
-                    .time = nested.time,
-                    .elapsed_ms = nested.elapsed_ms,
                 }) });
             },
         },
@@ -322,7 +317,7 @@ fn emitRecord(
             .tokens_after = done.tokens_after,
             .elapsed_ms = done.elapsed_ms,
         } }),
-        .surface, .surface_remove, .selection, .usage, .cwd, .title, .@"var", .restart => {},
+        .surface, .surface_remove, .selection, .usage, .cwd, .title, .@"var", .restart, .unknown => {},
     }
 }
 
@@ -345,8 +340,8 @@ fn scopedId(arena: Allocator, prefix: []const u8, id: []const u8) Allocator.Erro
 fn isDisplayRecord(comptime T: type, item: T) bool {
     if (!isShown(T, item)) return false;
     return switch (tagOf(T, item)) {
-        .user, .assistant, .tool_result, .nested_call, .event, .display, .compaction, .post => true,
-        .surface, .surface_remove, .selection, .usage, .cwd, .title, .@"var", .restart => false,
+        .user, .assistant, .tool_call, .tool_result, .event, .display, .compaction, .post => true,
+        .surface, .surface_remove, .selection, .usage, .cwd, .title, .@"var", .restart, .unknown => false,
     };
 }
 
@@ -354,8 +349,8 @@ fn isTurnBoundary(comptime T: type, item: T) bool {
     if (!isShown(T, item)) return false;
     return switch (tagOf(T, item)) {
         .user, .assistant, .event, .compaction, .post => true,
+        .tool_call,
         .tool_result,
-        .nested_call,
         .display,
         .surface,
         .surface_remove,
@@ -365,6 +360,7 @@ fn isTurnBoundary(comptime T: type, item: T) bool {
         .title,
         .@"var",
         .restart,
+        .unknown,
         => false,
     };
 }
@@ -495,8 +491,8 @@ fn computeStart(comptime T: type, path: []const T, end: usize, limit: ?u32) usiz
         idx -= 1;
         if (isDisplayRecord(T, path[idx])) count += 1;
     }
-    // Extend back to the enclosing turn boundary so tool_result and nested_call
-    // records always follow the assistant turn that issued their tool_call.
+    // Extend back to the enclosing turn boundary so tool_call and tool_result
+    // records always follow the assistant turn that issued them.
     while (idx > 0 and !isTurnBoundary(T, path[idx])) {
         idx -= 1;
     }

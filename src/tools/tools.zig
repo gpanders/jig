@@ -517,33 +517,36 @@ pub const Notify = struct {
 /// An image payload for a model.
 pub const Image = content.Image;
 
-/// One completed nested call made by a tool, recorded in the session journal
-/// for UI replay without entering the model's history.
-pub const NestedCall = struct {
+/// A tool call emitted while a parent tool runs, for UI display and journaling.
+pub const CallEvent = struct {
     call_id: []const u8,
-    parent_call_id: []const u8,
+    parent_call_id: ?[]const u8 = null,
     name: []const u8,
-    display_name: ?[]const u8 = null,
-    icon: ?[]const u8 = null,
-    call_summary: content.Content = &.{},
-    call_body: content.Body = &.{},
+    args_json: []const u8 = "",
+    rendered: ?RenderedCall = null,
+    hidden: bool = false,
+    time: i64 = 0,
+};
+
+/// A completed tool call result emitted while a parent tool runs.
+pub const ResultEvent = struct {
+    call_id: []const u8,
+    parent_call_id: ?[]const u8 = null,
     hidden: bool = false,
     is_error: bool = false,
-    result_summary: content.Content = &.{},
-    result_body: content.Body = &.{},
+    summary: content.Content = &.{},
+    body: content.Body = &.{},
+    details: []const u8 = "",
     time: i64 = 0,
     elapsed_ms: ?u64 = null,
 };
 
-/// Reports nested tool call lifecycle events to the UI while a parent tool runs.
+/// Reports child tool call lifecycle events while a parent tool runs.
 pub const Nested = struct {
     ctx: *anyopaque,
     on_call: *const fn (
         ctx: *anyopaque,
-        call_id: []const u8,
-        parent_call_id: []const u8,
-        name: []const u8,
-        rendered: RenderedCall,
+        call: CallEvent,
     ) void,
     on_start: *const fn (
         ctx: *anyopaque,
@@ -553,10 +556,7 @@ pub const Nested = struct {
     ) void,
     on_result: *const fn (
         ctx: *anyopaque,
-        call_id: []const u8,
-        result: Result,
-        time: i64,
-        elapsed_ms: ?u64,
+        result: ResultEvent,
     ) void,
 };
 
@@ -568,11 +568,15 @@ pub const Result = struct {
     details_json: []const u8 = "",
     summary: content.Content = &.{},
     body: content.Body = &.{},
-    /// Nested tool calls made while this call ran, kept in the journal for UI replay.
-    nested: []const NestedCall = &.{},
     /// The JSON state of the call's next step. A call whose step returns it
     /// has not finished: `Tool.continue` runs the next step from the state.
     next: ?[]const u8 = null,
+
+    /// Structured result JSON for the session journal, or empty when none applies.
+    pub fn journalDetails(self: Result) []const u8 {
+        if (self.details_json.len == 0 or std.mem.eql(u8, self.details_json, "{}")) return "";
+        return self.details_json;
+    }
 };
 
 /// Ends a step of a call with `state`, which the tool's next step receives
@@ -761,47 +765,28 @@ pub const Tool = struct {
         var owned_state: ?[]u8 = null;
         defer if (owned_state) |buf| backing.free(buf);
 
-        var nested: std.ArrayList(NestedCall) = .empty;
-        if (first.nested.len > 0) {
-            nested.appendSlice(arena, first.nested) catch return fail(arena, "out of memory", .{});
-        }
-
         while (true) {
-            if (ctx.call.abort.isSet()) return failSteps("interrupted", arena, nested.items, .{});
+            if (ctx.call.abort.isSet()) return fail(arena, "interrupted", .{});
             if (next_state.len > max_continue_state_bytes) {
-                return failSteps("continue state exceeds {d} bytes", arena, nested.items, .{max_continue_state_bytes});
+                return fail(arena, "continue state exceeds {d} bytes", .{max_continue_state_bytes});
             }
             const step = self.@"continue" orelse {
-                return failSteps("{s} has no continue step", arena, nested.items, .{self.name});
+                return fail(arena, "{s} has no continue step", .{self.name});
             };
             if (ctx.call.job) |handle| handle.setNext(next_state) catch |err| return switch (err) {
-                error.StateTooLarge => failSteps(
-                    "continue state exceeds {d} bytes",
-                    arena,
-                    nested.items,
-                    .{max_continue_state_bytes},
-                ),
-                error.OutOfMemory => failSteps("out of memory", arena, nested.items, .{}),
+                error.StateTooLarge => fail(arena, "continue state exceeds {d} bytes", .{max_continue_state_bytes}),
+                error.OutOfMemory => fail(arena, "out of memory", .{}),
             };
 
             _ = step_arena.reset(.retain_capacity);
-            var current = step(self, step_ctx, step_arena.allocator(), next_state);
-            appendNested(arena, &nested, current.nested) catch {
-                return failSteps("out of memory", arena, nested.items, .{});
-            };
-            current.nested = &.{};
+            const current = step(self, step_ctx, step_arena.allocator(), next_state);
 
             if (current.next) |following| {
                 if (following.len > max_continue_state_bytes) {
-                    return failSteps(
-                        "continue state exceeds {d} bytes",
-                        arena,
-                        nested.items,
-                        .{max_continue_state_bytes},
-                    );
+                    return fail(arena, "continue state exceeds {d} bytes", .{max_continue_state_bytes});
                 }
                 const copied = backing.dupe(u8, following) catch {
-                    return failSteps("out of memory", arena, nested.items, .{});
+                    return fail(arena, "out of memory", .{});
                 };
                 if (owned_state) |prev| backing.free(prev);
                 owned_state = copied;
@@ -810,28 +795,11 @@ pub const Tool = struct {
             }
 
             var final = owned.dupe(arena, current) catch {
-                return failSteps("out of memory", arena, nested.items, .{});
+                return fail(arena, "out of memory", .{});
             };
             if (final.details_json.len == 0) final.details_json = first.details_json;
-            final.nested = nested.items;
             return final;
         }
-    }
-
-    fn failSteps(comptime fmt: []const u8, arena: Allocator, nested: []const NestedCall, args: anytype) Result {
-        var result = fail(arena, fmt, args);
-        result.nested = nested;
-        return result;
-    }
-
-    fn appendNested(
-        arena: Allocator,
-        out: *std.ArrayList(NestedCall),
-        items: []const NestedCall,
-    ) Allocator.Error!void {
-        if (items.len == 0) return;
-        try out.ensureUnusedCapacity(arena, items.len);
-        for (items) |item| out.appendAssumeCapacity(try owned.dupe(arena, item));
     }
 
     /// Reports whether calls of this tool take a `background` boolean flag
@@ -1161,13 +1129,11 @@ fn executeTool(
     };
 
     const is_error = if (@hasField(@TypeOf(output), "is_error")) output.is_error else false;
-    const nested = if (@hasField(@TypeOf(output), "nested")) output.nested else &.{};
     if (is_error and !@hasField(@TypeOf(output), "details")) {
         return .{
             .text = output.text,
             .is_error = true,
             .body = content.plainBody(arena, output.text) catch &.{},
-            .nested = nested,
         };
     }
 
@@ -1192,7 +1158,6 @@ fn executeTool(
         .details_json = details_json,
         .summary = shown.summary,
         .body = body,
-        .nested = nested,
     };
 }
 
@@ -1672,9 +1637,9 @@ test "Context.snapshot clears turn-scoped callbacks, retains runtime, and surviv
         fn activity(_: *anyopaque, _: []const u8) void {}
         fn cd(_: *anyopaque, _: []const u8) anyerror!void {}
         fn output(_: *anyopaque, _: []const u8, _: []const u8) void {}
-        fn onCall(_: *anyopaque, _: []const u8, _: []const u8, _: []const u8, _: RenderedCall) void {}
+        fn onCall(_: *anyopaque, _: CallEvent) void {}
         fn onStart(_: *anyopaque, _: []const u8, _: i64, _: []const Action) void {}
-        fn onResult(_: *anyopaque, _: []const u8, _: Result, _: i64, _: ?u64) void {}
+        fn onResult(_: *anyopaque, _: ResultEvent) void {}
     };
 
     var snap: Context = undefined;
@@ -2542,56 +2507,79 @@ test "Tool.steps rejects oversized continue state" {
     try testing.expect(std.mem.find(u8, result.text, "continue state exceeds") != null);
 }
 
-test "Tool.steps preserves and concatenates nested calls across steps" {
+test "Tool.steps forwards ctx.call.nested across steps" {
+    const Recorder = struct {
+        const Self = @This();
+        ids: [3][]const u8 = undefined,
+        count: usize = 0,
+
+        fn onCall(_: *anyopaque, _: CallEvent) void {}
+        fn onStart(_: *anyopaque, _: []const u8, _: i64, _: []const Action) void {}
+        fn onResult(raw: *anyopaque, result: ResultEvent) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.ids[self.count] = result.call_id;
+            self.count += 1;
+        }
+    };
     const NestedStepper = struct {
-        fn makeNested(arena: Allocator, id: []const u8) []const NestedCall {
-            const items = arena.alloc(NestedCall, 1) catch unreachable;
-            items[0] = .{
-                .call_id = arena.dupe(u8, id) catch unreachable,
-                .parent_call_id = "p",
-                .name = "inner",
-            };
-            return items;
+        fn emit(ctx: Context, id: []const u8) void {
+            const nested = ctx.call.nested.?;
+            nested.on_result(nested.ctx, .{ .call_id = id, .parent_call_id = "p" });
         }
 
-        fn execute(_: *const Tool, _: Context, arena: Allocator, _: []const u8) Result {
-            var res = continueWith(arena, .{ .n = @as(u32, 1) });
-            res.nested = makeNested(arena, "n0");
-            return res;
+        fn execute(_: *const Tool, ctx: Context, arena: Allocator, _: []const u8) Result {
+            emit(ctx, "n0");
+            return continueWith(arena, .{ .n = @as(u32, 1) });
         }
 
-        fn step(_: *const Tool, _: Context, arena: Allocator, state_json: []const u8) Result {
+        fn step(_: *const Tool, ctx: Context, arena: Allocator, state_json: []const u8) Result {
             const parsed = std.json.parseFromSliceLeaky(struct { n: u32 }, arena, state_json, .{}) catch unreachable;
             if (parsed.n == 1) {
-                var res = continueWith(arena, .{ .n = @as(u32, 2) });
-                res.nested = makeNested(arena, "n1");
-                return res;
+                emit(ctx, "n1");
+                return continueWith(arena, .{ .n = @as(u32, 2) });
             }
-            var res = plainResult(arena, "ok", false);
-            res.nested = makeNested(arena, "n2");
-            return res;
+            emit(ctx, "n2");
+            return plainResult(arena, "ok", false);
         }
     };
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var abort: Latch = .{};
+    var rec: Recorder = .{};
     const tool: Tool = .{
         .name = "nested_stepper",
-        .description = "Records nested calls on each step.",
+        .description = "Reports nested calls on each step.",
         .parameters_json = "{}",
         .execute = NestedStepper.execute,
         .@"continue" = NestedStepper.step,
     };
     const ctx: Context = .{
         .env = .{ .io = testing.io, .gpa = testing.allocator, .environ = .empty },
-        .call = .{ .abort = &abort },
+        .call = .{
+            .abort = &abort,
+            .nested = .{
+                .ctx = &rec,
+                .on_call = Recorder.onCall,
+                .on_start = Recorder.onStart,
+                .on_result = Recorder.onResult,
+            },
+        },
     };
     const result = tool.run(ctx, arena_state.allocator(), "{}");
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("ok", result.text);
-    try testing.expectEqual(3, result.nested.len);
-    try testing.expectEqualStrings("n0", result.nested[0].call_id);
-    try testing.expectEqualStrings("n1", result.nested[1].call_id);
-    try testing.expectEqualStrings("n2", result.nested[2].call_id);
+    try testing.expectEqual(@as(usize, 3), rec.count);
+    try testing.expectEqualStrings("n0", rec.ids[0]);
+    try testing.expectEqualStrings("n1", rec.ids[1]);
+    try testing.expectEqualStrings("n2", rec.ids[2]);
+}
+
+test "Result.journalDetails preserves non-empty details_json and omits empty objects" {
+    const with_data: Result = .{ .text = "ok", .details_json = "{\"job\":7}" };
+    try testing.expectEqualStrings("{\"job\":7}", with_data.journalDetails());
+    const empty_obj: Result = .{ .text = "ok", .details_json = "{}" };
+    try testing.expectEqualStrings("", empty_obj.journalDetails());
+    const missing: Result = .{ .text = "ok" };
+    try testing.expectEqualStrings("", missing.journalDetails());
 }

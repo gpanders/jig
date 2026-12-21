@@ -394,10 +394,7 @@ pub const Jobs = struct {
         on_call: *const fn (
             ctx: *anyopaque,
             agent_id: []const u8,
-            call_id: []const u8,
-            parent_call_id: []const u8,
-            name: []const u8,
-            rendered: tools.RenderedCall,
+            call: tools.CallEvent,
         ) void,
         on_start: *const fn (
             ctx: *anyopaque,
@@ -409,10 +406,7 @@ pub const Jobs = struct {
         on_result: *const fn (
             ctx: *anyopaque,
             agent_id: []const u8,
-            call_id: []const u8,
-            result: tools.Result,
-            time: i64,
-            elapsed_ms: ?u64,
+            result: tools.ResultEvent,
         ) void,
     };
 
@@ -1533,14 +1527,12 @@ const CallState = struct {
         self.ctx.call.job = handle;
         self.ctx.call.output = .{ .ctx = handle.job, .send = Job.sendOutput };
         self.ctx.call.progress = .{ .ctx = handle.job, .set = Job.sendProgress };
-        if (!self.ctx.call.hidden) {
-            self.ctx.call.nested = .{
-                .ctx = handle.job,
-                .on_call = Job.sendNestedCall,
-                .on_start = Job.sendNestedStart,
-                .on_result = Job.sendNestedResult,
-            };
-        }
+        self.ctx.call.nested = .{
+            .ctx = handle.job,
+            .on_call = Job.sendNestedCall,
+            .on_start = Job.sendNestedStart,
+            .on_result = Job.sendNestedResult,
+        };
         const arena = self.arena.allocator();
         const result = if (self.resumed)
             self.tool.resumeFrom(self.ctx, arena, self.args_json)
@@ -1655,14 +1647,12 @@ const DetachState = struct {
         }
         self.call.ctx.call.output = .{ .ctx = self, .send = sendOutput };
         self.call.ctx.call.progress = .{ .ctx = self, .set = sendProgress };
-        if (ctx.call.nested != null or !self.call.ctx.call.hidden) {
-            self.call.ctx.call.nested = .{
-                .ctx = self,
-                .on_call = sendNestedCall,
-                .on_start = sendNestedStart,
-                .on_result = sendNestedResult,
-            };
-        }
+        self.call.ctx.call.nested = .{
+            .ctx = self,
+            .on_call = sendNestedCall,
+            .on_start = sendNestedStart,
+            .on_result = sendNestedResult,
+        };
     }
 
     fn destroy(self: *DetachState) void {
@@ -1845,22 +1835,14 @@ const DetachState = struct {
         return .{ .fg = fg };
     }
 
-    fn sendNestedCall(
-        raw: *anyopaque,
-        call_id: []const u8,
-        parent_call_id: []const u8,
-        name: []const u8,
-        rendered: tools.RenderedCall,
-    ) void {
+    fn sendNestedCall(raw: *anyopaque, call: tools.CallEvent) void {
         const self: *DetachState = @ptrCast(@alignCast(raw));
         switch (self.enterNested()) {
             .none => {},
-            .job => |job| if (!self.call.ctx.call.hidden) {
-                Job.sendNestedCall(job, call_id, parent_call_id, name, rendered);
-            },
+            .job => |job| Job.sendNestedCall(job, call),
             .fg => |nested| {
                 defer self.leaveForeground();
-                nested.on_call(nested.ctx, call_id, parent_call_id, name, rendered);
+                nested.on_call(nested.ctx, call);
             },
         }
     }
@@ -1877,22 +1859,14 @@ const DetachState = struct {
         }
     }
 
-    fn sendNestedResult(
-        raw: *anyopaque,
-        call_id: []const u8,
-        result: tools.Result,
-        time: i64,
-        elapsed_ms: ?u64,
-    ) void {
+    fn sendNestedResult(raw: *anyopaque, result: tools.ResultEvent) void {
         const self: *DetachState = @ptrCast(@alignCast(raw));
         switch (self.enterNested()) {
             .none => {},
-            .job => |job| if (!self.call.ctx.call.hidden) {
-                Job.sendNestedResult(job, call_id, result, time, elapsed_ms);
-            },
+            .job => |job| Job.sendNestedResult(job, result),
             .fg => |nested| {
                 defer self.leaveForeground();
-                nested.on_result(nested.ctx, call_id, result, time, elapsed_ms);
+                nested.on_result(nested.ctx, result);
             },
         }
     }
@@ -2234,17 +2208,11 @@ const Job = struct {
         return .{ .ctx = ended.ctx, .cb = cb };
     }
 
-    fn sendNestedCall(
-        ctx: *anyopaque,
-        call_id: []const u8,
-        parent_call_id: []const u8,
-        name: []const u8,
-        rendered: tools.RenderedCall,
-    ) void {
+    fn sendNestedCall(ctx: *anyopaque, call: tools.CallEvent) void {
         const self: *Job = @ptrCast(@alignCast(ctx));
         const active = self.acquireNested() orelse return;
         defer self.jobs.finishSending();
-        active.cb.on_call(active.ctx, self.agent_id, call_id, parent_call_id, name, rendered);
+        active.cb.on_call(active.ctx, self.agent_id, call);
     }
 
     fn sendNestedStart(
@@ -2259,17 +2227,11 @@ const Job = struct {
         active.cb.on_start(active.ctx, self.agent_id, call_id, started_ms, call_actions);
     }
 
-    fn sendNestedResult(
-        ctx: *anyopaque,
-        call_id: []const u8,
-        result: tools.Result,
-        time: i64,
-        elapsed_ms: ?u64,
-    ) void {
+    fn sendNestedResult(ctx: *anyopaque, result: tools.ResultEvent) void {
         const self: *Job = @ptrCast(@alignCast(ctx));
         const active = self.acquireNested() orelse return;
         defer self.jobs.finishSending();
-        active.cb.on_result(active.ctx, self.agent_id, call_id, result, time, elapsed_ms);
+        active.cb.on_result(active.ctx, self.agent_id, result);
     }
 
     fn runTask(self: *Job) void {

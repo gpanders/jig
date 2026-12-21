@@ -278,11 +278,13 @@ pub const ToolResult = struct {
     parent: ?u32,
     time: i64,
     call_id: []const u8,
+    parent_call_id: ?[]const u8 = null,
     is_error: bool,
     summary: content.Block = .{},
     parts: content.Body,
     artifacts: []const PartArtifact = &.{},
     elapsed_ms: ?u64 = null,
+    details: protocol.Json = .{},
 
     pub const PartArtifact = struct {
         part: u32,
@@ -293,13 +295,25 @@ pub const ToolResult = struct {
 
     pub fn jsonStringify(self: ToolResult, json: *std.json.Stringify) Io.Writer.Error!void {
         try json.beginObject();
-        inline for (.{ "type", "id", "parent", "time", "call_id", "is_error", "summary", "parts" }) |name| {
+        inline for (.{ "type", "id", "parent", "time", "call_id" }) |name| {
+            try json.objectField(name);
+            try json.write(@field(self, name));
+        }
+        if (self.parent_call_id) |parent_call_id| {
+            try json.objectField("parent_call_id");
+            try json.write(parent_call_id);
+        }
+        inline for (.{ "is_error", "summary", "parts" }) |name| {
             try json.objectField(name);
             try json.write(@field(self, name));
         }
         if (self.elapsed_ms) |ms| {
             try json.objectField("elapsed_ms");
             try json.write(ms);
+        }
+        if (self.details.text.len > 0) {
+            try json.objectField("details");
+            try json.write(self.details);
         }
         if (self.artifacts.len > 0) {
             try json.objectField("artifacts");
@@ -754,22 +768,43 @@ pub const Compaction = struct {
     elapsed_ms: ?u64 = null,
 };
 
-/// A nested tool call made inside a parent tool. Stored for UI replay only
-/// and omitted from model history.
-pub const NestedCall = struct {
-    type: []const u8 = "nested_call",
+/// A tool call issued outside `assistant.tool_calls`, such as a child call
+/// invoked by a parent tool. Stored for replay and analysis without entering
+/// the model's history.
+pub const ToolCall = struct {
+    type: []const u8 = "tool_call",
     id: u32,
     parent: ?u32,
     time: i64,
     call_id: []const u8,
-    parent_call_id: []const u8,
+    parent_call_id: ?[]const u8 = null,
     name: []const u8,
-    shown: Assistant.Shown,
-    is_error: bool,
-    summary: content.Block = .{},
-    body: content.Body = &.{},
-    /// Duration of the nested call in milliseconds, when recorded.
-    elapsed_ms: ?u64 = null,
+    args: []const u8 = "",
+    shown: Assistant.Shown = .nothing,
+
+    pub fn jsonStringify(self: ToolCall, json: *std.json.Stringify) Io.Writer.Error!void {
+        try json.beginObject();
+        inline for (.{ "type", "id", "parent", "time", "call_id" }) |name| {
+            try json.objectField(name);
+            try json.write(@field(self, name));
+        }
+        if (self.parent_call_id) |parent_call_id| {
+            try json.objectField("parent_call_id");
+            try json.write(parent_call_id);
+        }
+        inline for (.{ "name", "args", "shown" }) |name| {
+            try json.objectField(name);
+            try json.write(@field(self, name));
+        }
+        try json.endObject();
+    }
+};
+
+/// Unrecognized record type kept only to preserve the id/parent chain across
+/// older or newer session files.
+pub const Unknown = struct {
+    id: u32,
+    parent: ?u32,
 };
 
 /// User-facing visual content displayed inline in the transcript.
@@ -826,8 +861,8 @@ pub const Record = union(enum) {
     user: User,
     event: Event,
     assistant: Assistant,
+    tool_call: ToolCall,
     tool_result: ToolResult,
-    nested_call: NestedCall,
     display: Display,
     surface: Surface,
     surface_remove: SurfaceRemove,
@@ -839,6 +874,7 @@ pub const Record = union(enum) {
     @"var": Var,
     post: Post,
     restart: Restart,
+    unknown: Unknown,
 };
 
 /// A session file as its records.
@@ -1181,11 +1217,14 @@ const LineMeta = struct {
     parent: ?u32,
 };
 
+fn recordTag(kind: []const u8) std.meta.Tag(Record) {
+    return std.meta.stringToEnum(std.meta.Tag(Record), kind) orelse .unknown;
+}
+
 fn scanLineMeta(arena: Allocator, line: []const u8) ParseError!LineMeta {
     if (scanPrefixMeta(line)) |meta| return meta;
     const raw = try parseLine(struct { type: []const u8, id: u32, parent: ?u32 }, arena, line);
-    const tag = std.meta.stringToEnum(std.meta.Tag(Record), raw.type) orelse return error.Invalid;
-    return .{ .tag = tag, .id = raw.id, .parent = raw.parent };
+    return .{ .tag = recordTag(raw.type), .id = raw.id, .parent = raw.parent };
 }
 
 fn scanPrefixMeta(line: []const u8) ?LineMeta {
@@ -1193,7 +1232,7 @@ fn scanPrefixMeta(line: []const u8) ?LineMeta {
     if (!std.mem.startsWith(u8, line, type_prefix)) return null;
     const kind_end = std.mem.findAnyPos(u8, line, type_prefix.len, "\"\\") orelse return null;
     if (line[kind_end] != '"') return null;
-    const tag = std.meta.stringToEnum(std.meta.Tag(Record), line[type_prefix.len..kind_end]) orelse return null;
+    const tag = recordTag(line[type_prefix.len..kind_end]);
 
     const id_prefix = ",\"id\":";
     const after_kind = line[kind_end + 1 ..];
@@ -1258,7 +1297,7 @@ fn recordToMessage(
                 .state = r.state,
             } } };
         },
-        .tool_result => |r| blk: {
+        .tool_result => |r| if (r.parent_call_id != null) null else blk: {
             const model = try projectToolResultForModel(arena, source, r.parts, r.artifacts);
             break :blk .{ .id = r.id, .message = .{ .tool_result = .{
                 .call_id = r.call_id,
@@ -1274,11 +1313,12 @@ fn recordToMessage(
         .title,
         .@"var",
         .usage,
-        .nested_call,
+        .tool_call,
         .display,
         .surface,
         .surface_remove,
         .restart,
+        .unknown,
         => null,
     };
 }
@@ -1402,6 +1442,7 @@ const HistoryToolResult = struct {
     parent: ?u32,
     time: i64 = 0,
     call_id: []const u8,
+    parent_call_id: ?[]const u8 = null,
     is_error: bool = false,
     parts: content.Body,
     artifacts: []const ToolResult.PartArtifact = &.{},
@@ -1412,6 +1453,7 @@ const HistoryToolResult = struct {
             .parent = self.parent,
             .time = self.time,
             .call_id = self.call_id,
+            .parent_call_id = self.parent_call_id,
             .is_error = self.is_error,
             .parts = self.parts,
             .artifacts = self.artifacts,
@@ -1419,7 +1461,7 @@ const HistoryToolResult = struct {
     }
 };
 
-const HistoryNestedCall = struct {
+const HistoryStub = struct {
     id: u32,
     parent: ?u32,
 };
@@ -1449,7 +1491,7 @@ fn readLines(
             continue;
         }
         const kind = try kindOf(arena, line);
-        const tag = std.meta.stringToEnum(std.meta.Tag(Record), kind) orelse return error.Invalid;
+        const tag = recordTag(kind);
         const node: Node = switch (tag) {
             .assistant => if (!include_views) blk: {
                 const raw = try parseLine(HistoryAssistant, arena, line);
@@ -1473,28 +1515,25 @@ fn readLines(
                 if (record.parent) |parent| if (parent >= record.id) return error.Invalid;
                 break :blk .{ .parent = record.parent, .record = .{ .tool_result = record } };
             },
-            .nested_call => if (!include_views) blk: {
-                const raw = try parseLine(HistoryNestedCall, arena, line);
+            .tool_call => if (!include_views) blk: {
+                const raw = try parseLine(HistoryStub, arena, line);
                 if (raw.id != nodes.items.len) return error.Invalid;
                 if (raw.parent) |parent| if (parent >= raw.id) return error.Invalid;
-                break :blk .{ .parent = raw.parent, .record = .{ .nested_call = .{
+                break :blk .{ .parent = raw.parent, .record = .{ .tool_call = .{
                     .id = raw.id,
                     .parent = raw.parent,
                     .time = 0,
                     .call_id = "",
-                    .parent_call_id = "",
                     .name = "",
-                    .shown = .nothing,
-                    .is_error = false,
                 } } };
             } else blk: {
-                const record = try parseLine(NestedCall, arena, line);
+                const record = try parseLine(ToolCall, arena, line);
                 if (record.id != nodes.items.len) return error.Invalid;
                 if (record.parent) |parent| if (parent >= record.id) return error.Invalid;
-                break :blk .{ .parent = record.parent, .record = .{ .nested_call = record } };
+                break :blk .{ .parent = record.parent, .record = .{ .tool_call = record } };
             },
             .display => if (!include_views) blk: {
-                const raw = try parseLine(HistoryNestedCall, arena, line);
+                const raw = try parseLine(HistoryStub, arena, line);
                 if (raw.id != nodes.items.len) return error.Invalid;
                 if (raw.parent) |parent| if (parent >= raw.id) return error.Invalid;
                 break :blk .{ .parent = raw.parent, .record = .{ .display = .{
@@ -1507,6 +1546,12 @@ fn readLines(
                 if (record.id != nodes.items.len) return error.Invalid;
                 if (record.parent) |parent| if (parent >= record.id) return error.Invalid;
                 break :blk .{ .parent = record.parent, .record = .{ .display = record } };
+            },
+            .unknown => blk: {
+                const raw = try parseLine(Unknown, arena, line);
+                if (raw.id != nodes.items.len) return error.Invalid;
+                if (raw.parent) |parent| if (parent >= raw.id) return error.Invalid;
+                break :blk .{ .parent = raw.parent, .record = .{ .unknown = raw } };
             },
             inline else => |known| node: {
                 const record = try parseLine(@FieldType(Record, @tagName(known)), arena, line);
@@ -1584,8 +1629,8 @@ fn checkLastResults(path: []const Record, damage: ?*Damage) ParseError!void {
     var calls: []const Assistant.Call = &.{};
     var first = path.len;
     while (first > 0) : (first -= 1) switch (path[first - 1]) {
+        .tool_call,
         .tool_result,
-        .nested_call,
         .display,
         .surface,
         .surface_remove,
@@ -1596,6 +1641,7 @@ fn checkLastResults(path: []const Record, damage: ?*Damage) ParseError!void {
         .@"var",
         .post,
         .restart,
+        .unknown,
         => {},
         .assistant => |record| {
             calls = record.calls;
@@ -1604,7 +1650,7 @@ fn checkLastResults(path: []const Record, damage: ?*Damage) ParseError!void {
         else => break,
     };
     var answered: usize = 0;
-    for (path[first..]) |record| if (record == .tool_result) {
+    for (path[first..]) |record| if (record == .tool_result and record.tool_result.parent_call_id == null) {
         const result = record.tool_result;
         if (answered >= calls.len or !std.mem.eql(u8, calls[answered].id, result.call_id)) {
             if (damage) |found| found.line = lineOf(result.id);
@@ -1814,10 +1860,7 @@ fn parseLinearReader(
             if (damage) |found| found.line = line_number;
             return err;
         };
-        const tag = std.meta.stringToEnum(std.meta.Tag(Record), kind) orelse {
-            if (damage) |found| found.line = line_number;
-            return error.Invalid;
-        };
+        const tag = recordTag(kind);
 
         switch (tag) {
             .user => {
@@ -1882,31 +1925,33 @@ fn parseLinearReader(
                     };
                     return err;
                 };
-                if (trailing_bad_line == null) {
-                    const calls: []const provider.ToolCall = if (trailing_assistant) |idx|
-                        history.items(.message)[idx].assistant.tool_calls
-                    else
-                        &.{};
-                    if (trailing_answered >= calls.len or
-                        !std.mem.eql(u8, calls[trailing_answered].id, raw.call_id))
-                    {
-                        trailing_bad_line = lineOf(raw.id);
+                if (raw.parent_call_id == null) {
+                    if (trailing_bad_line == null) {
+                        const calls: []const provider.ToolCall = if (trailing_assistant) |idx|
+                            history.items(.message)[idx].assistant.tool_calls
+                        else
+                            &.{};
+                        if (trailing_answered >= calls.len or
+                            !std.mem.eql(u8, calls[trailing_answered].id, raw.call_id))
+                        {
+                            trailing_bad_line = lineOf(raw.id);
+                        }
                     }
+                    trailing_answered += 1;
+                    const model = try projectToolResultForModel(arena, source, raw.parts, raw.artifacts);
+                    try appendOwned(gpa, &history, raw.id, .{ .tool_result = .{
+                        .call_id = raw.call_id,
+                        .text = model.text,
+                        .images = model.images,
+                    } });
+                    last_time_ms = @max(last_time_ms, raw.time);
+                    resume_run = false;
+                    deep.deinit(gpa, restart_jobs);
+                    restart_jobs = &.{};
                 }
-                trailing_answered += 1;
-                const model = try projectToolResultForModel(arena, source, raw.parts, raw.artifacts);
-                try appendOwned(gpa, &history, raw.id, .{ .tool_result = .{
-                    .call_id = raw.call_id,
-                    .text = model.text,
-                    .images = model.images,
-                } });
-                last_time_ms = @max(last_time_ms, raw.time);
-                resume_run = false;
-                deep.deinit(gpa, restart_jobs);
-                restart_jobs = &.{};
             },
-            .nested_call, .display => {
-                const raw = parseLine(HistoryNestedCall, arena, line) catch |err| {
+            .tool_call, .display, .unknown => {
+                const raw = parseLine(HistoryStub, arena, line) catch |err| {
                     if (damage) |found| found.line = line_number;
                     return err;
                 };
@@ -2174,7 +2219,7 @@ fn parseBranched(
             .usage => |r| r.time,
             .surface => |r| r.time,
             .surface_remove => |r| r.time,
-            .nested_call, .display => 0,
+            .tool_call, .display, .unknown => 0,
         };
         last_time_ms = @max(last_time_ms, entry_time);
         switch (entry) {
@@ -4192,7 +4237,57 @@ pub fn toolResult(
     parts: content.Body,
     time: i64,
 ) Error!u32 {
-    return self.toolResultWithArtifacts(call_id, is_error, summary, parts, &.{}, time, null);
+    return self.toolResultWithArtifacts(call_id, is_error, summary, parts, &.{}, time, null, "");
+}
+
+pub const ToolCallInput = struct {
+    call_id: []const u8,
+    parent_call_id: ?[]const u8 = null,
+    name: []const u8,
+    args: []const u8 = "",
+    shown: Assistant.Shown = .nothing,
+    time: i64,
+};
+
+pub fn toolCallRecord(self: *Journal, entry: *const ToolCallInput) Error!u32 {
+    return self.appendRecord(ToolCall{
+        .id = self.next_id,
+        .parent = self.leaf,
+        .time = entry.time,
+        .call_id = entry.call_id,
+        .parent_call_id = entry.parent_call_id,
+        .name = entry.name,
+        .args = entry.args,
+        .shown = entry.shown,
+    });
+}
+
+pub const ToolResultInput = struct {
+    call_id: []const u8,
+    parent_call_id: ?[]const u8 = null,
+    is_error: bool,
+    summary: content.Block = .{},
+    parts: content.Body = &.{},
+    artifacts: []const ToolResult.PartArtifact = &.{},
+    time: i64,
+    elapsed_ms: ?u64 = null,
+    details: []const u8 = "",
+};
+
+pub fn toolResultRecord(self: *Journal, entry: *const ToolResultInput) Error!u32 {
+    return self.appendRecord(ToolResult{
+        .id = self.next_id,
+        .parent = self.leaf,
+        .time = entry.time,
+        .call_id = entry.call_id,
+        .parent_call_id = entry.parent_call_id,
+        .is_error = entry.is_error,
+        .summary = entry.summary,
+        .parts = entry.parts,
+        .artifacts = entry.artifacts,
+        .elapsed_ms = entry.elapsed_ms,
+        .details = .{ .text = entry.details },
+    });
 }
 
 /// Records a tool result whose binary image entries may be externalized to
@@ -4206,45 +4301,17 @@ pub fn toolResultWithArtifacts(
     artifacts: []const ToolResult.PartArtifact,
     time: i64,
     elapsed_ms: ?u64,
+    details: []const u8,
 ) Error!u32 {
-    return self.appendRecord(ToolResult{
-        .elapsed_ms = elapsed_ms,
-        .id = self.next_id,
-        .parent = self.leaf,
-        .time = time,
+    return self.toolResultRecord(&.{
         .call_id = call_id,
         .is_error = is_error,
         .summary = summary,
         .parts = parts,
         .artifacts = artifacts,
-    });
-}
-
-pub const NestedCallInput = struct {
-    call_id: []const u8,
-    parent_call_id: []const u8,
-    name: []const u8,
-    shown: Assistant.Shown,
-    is_error: bool,
-    summary: content.Block,
-    body: content.Body,
-    time: i64,
-    elapsed_ms: ?u64 = null,
-};
-
-pub fn nestedCall(self: *Journal, entry: *const NestedCallInput) Error!void {
-    _ = try self.appendRecord(NestedCall{
-        .id = self.next_id,
-        .parent = self.leaf,
-        .time = entry.time,
-        .call_id = entry.call_id,
-        .parent_call_id = entry.parent_call_id,
-        .name = entry.name,
-        .shown = entry.shown,
-        .is_error = entry.is_error,
-        .summary = entry.summary,
-        .body = entry.body,
-        .elapsed_ms = entry.elapsed_ms,
+        .time = time,
+        .elapsed_ms = elapsed_ms,
+        .details = details,
     });
 }
 
@@ -5131,7 +5198,7 @@ test "text that is not a session file of this version is refused" {
         .{ error.UnsupportedVersion, "{\"type\":\"session\",\"version\":2,\"id\":\"x\",\"cwd\":\"/\",\"time\":1}\n" },
         .{ error.Invalid, header ++ "not json\n" },
         .{ error.Invalid, header ++ "\n" },
-        .{ error.Invalid, header ++ "{\"type\":\"summary\",\"id\":0,\"parent\":null,\"time\":2}\n" },
+        .{ error.Invalid, header ++ "{\"type\":\"summary\",\"parent\":null,\"time\":2}\n" },
         .{
             error.Invalid,
             header ++ "{\"type\":\"user\",\"id\":1,\"parent\":null,\"time\":2,\"text\":\"skipped an id\"}\n",
@@ -5786,7 +5853,7 @@ test "user and tool_result image artifacts hydrate on open and survive pruneArti
         .file = "a2.png",
         .bytes = png_bytes.len,
     }};
-    _ = try root.toolResultWithArtifacts("c1", false, .{}, &parts, &tr_arts, 3, null);
+    _ = try root.toolResultWithArtifacts("c1", false, .{}, &parts, &tr_arts, 3, null, "");
     root.close();
 
     const raw_jsonl = try tmp.dir.readFileAlloc(io, test_id ++ extension, testing.allocator, .unlimited);
@@ -5840,7 +5907,7 @@ test "branched openPath hydrates image artifacts and missing artifacts skip empt
         .file = "missing.png",
         .bytes = 12,
     }};
-    _ = try j.toolResultWithArtifacts("c1", false, .{}, &tr_parts, &tr_arts, 5, null);
+    _ = try j.toolResultWithArtifacts("c1", false, .{}, &tr_parts, &tr_arts, 5, null, "");
     j.close();
 
     var reopened: Journal = undefined;
@@ -6069,7 +6136,7 @@ test "a journal in memory holds its records until it is cleared" {
     try testing.expectEqual(0, (try read(arena, try journal.snapshot(arena))).path.len);
 }
 
-test "nested_call records round-trip and do not affect model history or result order" {
+test "child tool_call and tool_result records round-trip without affecting model history or result order" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var journal: Journal = undefined;
@@ -6088,48 +6155,102 @@ test "nested_call records round-trip and do not affect model history or result o
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try journal.nestedCall(&.{
+    _ = try journal.toolCallRecord(&.{
         .call_id = "call-cm/1",
         .parent_call_id = "call-cm",
         .name = "read",
+        .args = "{\"path\":\"a.txt\"}",
         .shown = .{ .view = .{ .summary = .{ .text = "a.txt" } } },
+        .time = 3,
+    });
+    _ = try journal.toolResultRecord(&.{
+        .call_id = "call-cm/1",
+        .parent_call_id = "call-cm",
         .is_error = false,
         .summary = .{ .text = "1 line" },
-        .body = try content.plainBody(arena, "1│ hi"),
+        .parts = try content.plainBody(arena, "1│ hi"),
         .time = 3,
         .elapsed_ms = 340,
+        .details = "{\"offset\":1,\"last\":1}",
     });
-    try journal.nestedCall(&.{
+    _ = try journal.toolCallRecord(&.{
         .call_id = "call-cm/2",
         .parent_call_id = "call-cm",
         .name = "read",
+        .args = "{\"path\":\"b.txt\"}",
         .shown = .{ .view = .{ .summary = .{ .text = "b.txt" } } },
+        .time = 3,
+    });
+    _ = try journal.toolResultRecord(&.{
+        .call_id = "call-cm/2",
+        .parent_call_id = "call-cm",
         .is_error = false,
         .summary = .{ .text = "0 lines" },
-        .body = &.{},
+        .parts = &.{},
         .time = 3,
-        .elapsed_ms = null,
     });
-    _ = try journal.toolResult("call-cm", false, .{}, try content.plainBody(arena, "hi"), 4);
+    _ = try journal.toolResultWithArtifacts(
+        "call-cm",
+        false,
+        .{},
+        try content.plainBody(arena, "hi"),
+        &.{},
+        4,
+        12,
+        "{\"code\":0}",
+    );
 
     const bytes = try journal.snapshot(arena);
     const file = try read(arena, bytes);
-    try testing.expectEqual(5, file.path.len);
-    const nested = file.path[2].nested_call;
-    try testing.expectEqualStrings("call-cm/1", nested.call_id);
-    try testing.expectEqualStrings("call-cm", nested.parent_call_id);
-    try testing.expectEqualStrings("read", nested.name);
-    try testing.expectEqualStrings("a.txt", nested.shown.view.summary.text);
-    try testing.expectEqualStrings("1 line", nested.summary.text);
-    try testing.expectEqualStrings("1│ hi", nested.body[0].bundle.plain().?);
-    try testing.expectEqual(@as(?u64, 340), nested.elapsed_ms);
-    try testing.expectEqual(@as(?u64, null), file.path[3].nested_call.elapsed_ms);
+    try testing.expectEqual(7, file.path.len);
+    const call1 = file.path[2].tool_call;
+    try testing.expectEqualStrings("call-cm/1", call1.call_id);
+    try testing.expectEqualStrings("call-cm", call1.parent_call_id.?);
+    try testing.expectEqualStrings("read", call1.name);
+    try testing.expectEqualStrings("{\"path\":\"a.txt\"}", call1.args);
+    try testing.expectEqualStrings("a.txt", call1.shown.view.summary.text);
+    const res1 = file.path[3].tool_result;
+    try testing.expectEqualStrings("call-cm/1", res1.call_id);
+    try testing.expectEqualStrings("call-cm", res1.parent_call_id.?);
+    try testing.expectEqualStrings("1 line", res1.summary.text);
+    try testing.expectEqualStrings("1│ hi", res1.parts[0].bundle.plain().?);
+    try testing.expectEqual(@as(?u64, 340), res1.elapsed_ms);
+    try testing.expectEqualStrings("{\"offset\":1,\"last\":1}", res1.details.text);
+    try testing.expectEqual(@as(?u64, null), file.path[5].tool_result.elapsed_ms);
+    try testing.expectEqualStrings("", file.path[5].tool_result.details.text);
+    try testing.expectEqual(@as(?[]const u8, null), file.path[6].tool_result.parent_call_id);
+    try testing.expectEqualStrings("{\"code\":0}", file.path[6].tool_result.details.text);
 
     var loaded = try parse(testing.allocator, bytes);
     defer loaded.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 3), loaded.history.len);
-    try testing.expectEqualSlices(u32, &.{ 0, 1, 4 }, loaded.history.items(.id));
+    try testing.expectEqualSlices(u32, &.{ 0, 1, 6 }, loaded.history.items(.id));
     try testing.expectEqualStrings("call-cm", loaded.history.items(.message)[2].tool_result.call_id);
+}
+
+test "unknown record types degrade cleanly without breaking history or branch chains" {
+    const header = "{\"type\":\"session\",\"version\":1,\"id\":\"" ++ test_id ++ "\",\"cwd\":\"/work\",\"time\":1}\n";
+    const text = header ++
+        "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":1,\"text\":\"go\"}\n" ++
+        "{\"type\":\"assistant\",\"id\":1,\"parent\":0,\"time\":2,\"model\":\"m\",\"text\":\"\"," ++
+        "\"calls\":[{\"id\":\"c1\",\"name\":\"lua\",\"args\":\"{}\"}]}\n" ++
+        "{\"type\":\"nested_call\",\"id\":2,\"parent\":1,\"time\":3,\"call_id\":\"c1/1\"," ++
+        "\"parent_call_id\":\"c1\",\"name\":\"read\"}\n" ++
+        "{\"type\":\"tool_result\",\"id\":3,\"parent\":2,\"time\":4,\"call_id\":\"c1\"," ++
+        "\"is_error\":false,\"summary\":{},\"parts\":[]}\n";
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const file = try read(arena, text);
+    try testing.expectEqual(@as(usize, 4), file.path.len);
+    try testing.expectEqual(.unknown, std.meta.activeTag(file.path[2]));
+
+    var loaded = try parse(testing.allocator, text);
+    defer loaded.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 3), loaded.history.len);
+    try testing.expectEqualSlices(u32, &.{ 0, 1, 3 }, loaded.history.items(.id));
+    try testing.expectEqualStrings("c1", loaded.history.items(.message)[2].tool_result.call_id);
 }
 
 test "surface_remove folds out persisted surfaces and recreating starts at version 1" {

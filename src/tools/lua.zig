@@ -112,7 +112,6 @@ pub const Args = struct {
 pub const Output = struct {
     text: []const u8,
     is_error: bool = false,
-    nested: []const tools.NestedCall = &.{},
 };
 
 pub const Data = struct {};
@@ -681,7 +680,6 @@ const PoolSlot = struct {
     model_outcome: provider.ChatOutcome = .{ .err = "" },
     arena: std.heap.ArenaAllocator = undefined,
     result: tools.Result = .{ .text = "" },
-    nested: ?tools.NestedCall = null,
     oom: bool = false,
 };
 
@@ -924,7 +922,6 @@ const ToolPool = struct {
     ) Allocator.Error!void {
         var indices: [max_concurrent_calls]u8 = undefined;
         const count = self.done_queue.getUncancelable(self.runner.ctx.env.io, &indices, min) catch unreachable;
-        const persist_arena = self.runner.arena;
         for (indices[0..count]) |idx| {
             std.debug.assert(self.slot_used[idx]);
             const slot = &self.slots[idx];
@@ -937,9 +934,6 @@ const ToolPool = struct {
             switch (slot.kind) {
                 .tool => {
                     const duped = try owned.dupe(reply_arena, slot.result);
-                    if (slot.nested) |nested| {
-                        try self.runner.nested.append(persist_arena, try owned.dupe(persist_arena, nested));
-                    }
                     try replies.append(reply_arena, .{ .token = slot.token, .payload = .{ .tool = duped } });
                 },
                 .sleep => {
@@ -966,7 +960,7 @@ fn runPoolSlot(pool: *ToolPool, idx: u8) void {
     const io = pool.runner.ctx.env.io;
     switch (slot.kind) {
         .tool => {
-            const outcome = executeNestedCall(
+            slot.result = executeNestedCall(
                 pool.runner.ctx,
                 slot.arena.allocator(),
                 slot.call_id,
@@ -977,8 +971,6 @@ fn runPoolSlot(pool: *ToolPool, idx: u8) void {
                 pool.done_queue.putOneUncancelable(io, idx) catch unreachable;
                 return;
             };
-            slot.result = outcome.result;
-            slot.nested = outcome.nested;
         },
         .sleep => {
             slot.sleep_ok = sleepAtRestartPoint(
@@ -1011,7 +1003,6 @@ const Runner = struct {
     format_truncated: bool = false,
     streamed: bool = false,
     last_byte_newline: bool = true,
-    nested: std.ArrayList(tools.NestedCall) = .empty,
     offered_tools: []const Offered = &.{},
     script: []const u8,
     call_seq: u32 = 0,
@@ -1992,9 +1983,7 @@ const Runner = struct {
         }
         self.calls_made += 1;
         const child_id = try self.nextChildId(call_arena);
-        const outcome = try executeNestedCall(self.ctx, call_arena, child_id, name, args_json);
-        if (outcome.nested) |nested| try self.nested.append(self.arena, try owned.dupe(self.arena, nested));
-        return outcome.result;
+        return executeNestedCall(self.ctx, call_arena, child_id, name, args_json);
     }
 
     fn luaPrint(raw: ?lua.State) callconv(.c) c_int {
@@ -2301,28 +2290,25 @@ const Runner = struct {
     }
 };
 
-const NestedOutcome = struct {
-    result: tools.Result,
-    nested: ?tools.NestedCall = null,
-};
-
 fn executeNestedCall(
     ctx: tools.Context,
     arena: Allocator,
     child_id: []const u8,
     name: []const u8,
     args_json: []const u8,
-) Allocator.Error!NestedOutcome {
-    const available = (if (ctx.runtime) |rt| rt.tools else null) orelse return .{
-        .result = tools.plainResult(arena, "tool calls are not available here", true),
-    };
+) Allocator.Error!tools.Result {
+    const available = (if (ctx.runtime) |rt| rt.tools else null) orelse return tools.plainResult(
+        arena,
+        "tool calls are not available here",
+        true,
+    );
     if (available.depth >= max_nesting) {
-        return .{ .result = tools.plainResult(arena, "not run: tool call nesting limit reached", true) };
+        return tools.plainResult(arena, "not run: tool call nesting limit reached", true);
     }
     const registered = available.registry.find(name);
     if (registered) |tool| {
         if (!tool.visibility.inLua()) {
-            return .{ .result = tools.plainResult(arena, "not run: tool is not available in lua", true) };
+            return tools.plainResult(arena, "not run: tool is not available in lua", true);
         }
     }
     const found = available.find(name);
@@ -2335,11 +2321,19 @@ fn executeNestedCall(
     const hidden = ctx.call.hidden or rendered == null;
     const emitted = !hidden and ctx.call.nested != null;
     const started = std.Io.Timestamp.now(ctx.env.io, .awake);
-    if (emitted) {
-        const nested = ctx.call.nested.?;
-        nested.on_call(nested.ctx, child_id, ctx.call.call_id, name, rendered.?);
-        const started_ms = std.Io.Clock.real.now(ctx.env.io).toMilliseconds();
-        nested.on_start(nested.ctx, child_id, started_ms, &.{});
+    const started_ms = std.Io.Clock.real.now(ctx.env.io).toMilliseconds();
+    const parent_call_id: ?[]const u8 = if (ctx.call.call_id.len > 0) ctx.call.call_id else null;
+    if (ctx.call.nested) |nested| {
+        nested.on_call(nested.ctx, .{
+            .call_id = child_id,
+            .parent_call_id = parent_call_id,
+            .name = name,
+            .args_json = args_json,
+            .rendered = if (hidden) null else rendered,
+            .hidden = hidden,
+            .time = started_ms,
+        });
+        if (!hidden) nested.on_start(nested.ctx, child_id, started_ms, &.{});
     }
 
     var child_ctx = ctx;
@@ -2379,34 +2373,20 @@ fn executeNestedCall(
     const elapsed_ns = started.untilNow(ctx.env.io, .awake).nanoseconds;
     const elapsed_ms: u64 = @intCast(@divTrunc(@max(elapsed_ns, 0), std.time.ns_per_ms));
     const finished_ms = std.Io.Clock.real.now(ctx.env.io).toMilliseconds();
-    if (!hidden) {
-        if (ctx.call.nested) |nested| {
-            nested.on_result(nested.ctx, child_id, result, finished_ms, elapsed_ms);
-        }
-    }
-
-    const display_name = if (rendered) |shown|
-        if (shown.name) |custom| if (!std.mem.eql(u8, custom, name)) custom else null else null
-    else
-        null;
-    return .{
-        .result = result,
-        .nested = .{
+    if (ctx.call.nested) |nested| {
+        nested.on_result(nested.ctx, .{
             .call_id = child_id,
-            .parent_call_id = ctx.call.call_id,
-            .name = name,
-            .display_name = display_name,
-            .icon = if (hidden) null else if (rendered) |shown| shown.icon else null,
-            .call_summary = if (hidden) &.{} else if (rendered) |shown| shown.summary else &.{},
-            .call_body = if (hidden) &.{} else if (rendered) |shown| shown.body else &.{},
+            .parent_call_id = parent_call_id,
             .hidden = hidden,
             .is_error = result.is_error,
-            .result_summary = if (hidden) &.{} else result.summary,
-            .result_body = if (hidden) &.{} else result.body,
+            .summary = if (hidden) &.{} else result.summary,
+            .body = if (hidden) &.{} else result.body,
+            .details = result.journalDetails(),
             .time = finished_ms,
             .elapsed_ms = elapsed_ms,
-        },
-    };
+        });
+    }
+    return result;
 }
 
 fn pushResultTriple(state: lua.State, arena: Allocator, result: tools.Result) void {
@@ -2820,9 +2800,9 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                     }
                 }
                 if (bg_stream) {
-                    return .{ .text = "", .nested = runner.nested.items };
+                    return .{ .text = "" };
                 }
-                return .{ .text = try runner.finishOutput(), .nested = runner.nested.items };
+                return .{ .text = try runner.finishOutput() };
             },
             .yielded => |yielded| {
                 const is_tool_call = yielded == 3 and
@@ -3207,7 +3187,7 @@ fn yieldScriptForRestart(runner: *Runner) Allocator.Error!Output {
         try std.mem.concat(runner.arena, u8, &.{ prefix, "\n", note })
     else
         note;
-    return .{ .text = text, .is_error = false, .nested = runner.nested.items };
+    return .{ .text = text, .is_error = false };
 }
 
 fn failScript(vm: *lua.Vm, runner: *Runner, thread: lua.State, message: []const u8) Allocator.Error!Output {
@@ -3216,10 +3196,10 @@ fn failScript(vm: *lua.Vm, runner: *Runner, thread: lua.State, message: []const 
         const err_only = try formatError(vm, runner.arena, "", detailed, thread);
         if (runner.streamed and !runner.last_byte_newline) runner.emitStream("\n");
         runner.emitStream(err_only);
-        return .{ .text = "", .is_error = true, .nested = runner.nested.items };
+        return .{ .text = "", .is_error = true };
     }
     const text = try formatError(vm, runner.arena, try runner.errorPrefix(), detailed, thread);
-    return .{ .text = text, .is_error = true, .nested = runner.nested.items };
+    return .{ .text = text, .is_error = true };
 }
 
 fn stopMessage(

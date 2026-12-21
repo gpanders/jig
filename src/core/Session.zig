@@ -1587,7 +1587,7 @@ fn callContext(
             .hidden = hidden,
             .output = if (hidden) null else self.outputSender(),
             .progress = if (hidden) null else self.progressSender(),
-            .nested = if (hidden or self.quiet) null else self.nestedReporter(),
+            .nested = self.nestedReporter(),
         },
         .runtime = if (core.runtime(self.id)) |rt| rt.withTools(.{
             .registry = core.currentRegistry(),
@@ -2010,44 +2010,9 @@ fn nestedReporter(self: *Session) tools.Nested {
     };
 }
 
-fn nestedOnCall(
-    raw: *anyopaque,
-    call_id: []const u8,
-    parent_call_id: []const u8,
-    name: []const u8,
-    rendered: tools.RenderedCall,
-) void {
+fn nestedOnCall(raw: *anyopaque, call: tools.CallEvent) void {
     const self: *const Session = @ptrCast(@alignCast(raw));
-    const message = buildNestedCall(self.core.gpa, call_id, parent_call_id, name, rendered) catch return;
-    self.send(message);
-}
-
-pub fn buildNestedCall(
-    gpa: std.mem.Allocator,
-    call_id: []const u8,
-    parent_call_id: []const u8,
-    name: []const u8,
-    rendered: tools.RenderedCall,
-) std.mem.Allocator.Error!protocol.Message {
-    const id = try gpa.dupe(u8, call_id);
-    errdefer gpa.free(id);
-    const parent = try gpa.dupe(u8, parent_call_id);
-    errdefer gpa.free(parent);
-    const display = try gpa.dupe(u8, rendered.name orelse name);
-    errdefer gpa.free(display);
-    const icon = if (rendered.icon) |value| try gpa.dupe(u8, value) else null;
-    errdefer if (icon) |value| gpa.free(value);
-    const summary: Block = try .init(gpa, rendered.summary);
-    errdefer summary.deinit(gpa);
-    const body = try tools.content.dupeBody(gpa, rendered.body);
-    return .{ .tool_call = .{
-        .id = id,
-        .parent = parent,
-        .name = display,
-        .icon = icon,
-        .summary = summary,
-        .body = body,
-    } };
+    self.core.emitToolCall(self.id, call);
 }
 
 fn nestedOnStart(
@@ -2072,38 +2037,9 @@ pub fn buildNestedStart(
     });
 }
 
-fn nestedOnResult(
-    raw: *anyopaque,
-    call_id: []const u8,
-    result: tools.Result,
-    time: i64,
-    elapsed_ms: ?u64,
-) void {
+fn nestedOnResult(raw: *anyopaque, result: tools.ResultEvent) void {
     const self: *const Session = @ptrCast(@alignCast(raw));
-    const message = buildNestedResult(self.core.gpa, call_id, result, time, elapsed_ms) catch return;
-    self.send(message);
-}
-
-pub fn buildNestedResult(
-    gpa: std.mem.Allocator,
-    call_id: []const u8,
-    result: tools.Result,
-    time: i64,
-    elapsed_ms: ?u64,
-) std.mem.Allocator.Error!protocol.Message {
-    const id = try gpa.dupe(u8, call_id);
-    errdefer gpa.free(id);
-    const summary: Block = try .init(gpa, result.summary);
-    errdefer summary.deinit(gpa);
-    const body = try tools.content.dupeBody(gpa, result.body);
-    return .{ .tool_result = .{
-        .call_id = id,
-        .is_error = result.is_error,
-        .summary = summary,
-        .body = body,
-        .time = time,
-        .elapsed_ms = elapsed_ms,
-    } };
+    self.core.emitToolResult(self.id, result);
 }
 
 /// Concurrent tool calls from one reply and their results. A worker runs
@@ -2741,6 +2677,7 @@ fn recordResult(
                 ext.artifacts,
                 self.clock(),
                 elapsed_ms,
+                result.journalDetails(),
             );
         } else null,
     );
@@ -2822,14 +2759,6 @@ fn discardStream(self: *Session, stream: *const Stream) void {
 }
 
 /// Removes this child agent's wire-id prefix so journal records match raw call ids.
-fn unscopeId(self: *const Session, id: []const u8) []const u8 {
-    if (self.isRoot()) return id;
-    if (std.mem.startsWith(u8, id, self.id) and id.len > self.id.len and id[self.id.len] == '/') {
-        return id[self.id.len + 1 ..];
-    }
-    return id;
-}
-
 fn showResult(
     self: *Session,
     stream: *const Stream,
@@ -2847,41 +2776,21 @@ fn showResult(
     errdefer tools.content.deinitBody(gpa, body);
     const time = self.clock();
     const entry_id = self.recordEntry(if (self.recorder()) |journal| blk: {
-        for (result.nested) |nested| {
-            const call_summary: Block = try .init(gpa, nested.call_summary);
-            defer call_summary.deinit(gpa);
-            const shown: Journal.Assistant.Shown = if (nested.hidden)
-                .nothing
-            else
-                .{ .view = .{
-                    .name = nested.display_name,
-                    .icon = nested.icon,
-                    .summary = call_summary,
-                    .body = nested.call_body,
-                } };
-            const nested_summary: Block = try .init(gpa, nested.result_summary);
-            defer nested_summary.deinit(gpa);
-            self.keep(journal.nestedCall(&.{
-                .call_id = self.unscopeId(nested.call_id),
-                .parent_call_id = self.unscopeId(nested.parent_call_id),
-                .name = nested.name,
-                .shown = shown,
-                .is_error = nested.is_error,
-                .summary = nested_summary,
-                .body = nested.result_body,
-                .time = nested.time,
-                .elapsed_ms = nested.elapsed_ms,
-            }));
-        }
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
         const parts = try tools.content.splitForModel(arena_state.allocator(), text, result.images, body);
         const ext = self.core.externalizeToolResultParts(arena_state.allocator(), parts) catch
             Core.ExternalizedParts{ .parts = parts };
-        break :blk if (self.recorder()) |still|
-            still.toolResultWithArtifacts(call_id, result.is_error, summary, ext.parts, ext.artifacts, time, elapsed_ms)
-        else
-            null;
+        break :blk journal.toolResultWithArtifacts(
+            call_id,
+            result.is_error,
+            summary,
+            ext.parts,
+            ext.artifacts,
+            time,
+            elapsed_ms,
+            result.journalDetails(),
+        );
     } else null);
     const message: protocol.Message = .{
         .tool_result = .{

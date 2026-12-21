@@ -227,6 +227,55 @@ pub const Core = struct {
         }
     };
 
+    pub const ToolCallEvent = struct {
+        agent: []const u8,
+        call_id: []const u8,
+        parent_call_id: ?[]const u8 = null,
+        name: []const u8,
+        args: []const u8,
+        shown: Journal.Assistant.Shown,
+        time: i64,
+
+        pub fn deinit(self: ToolCallEvent, gpa: std.mem.Allocator) void {
+            gpa.free(self.agent);
+            gpa.free(self.call_id);
+            if (self.parent_call_id) |p| gpa.free(p);
+            gpa.free(self.name);
+            if (self.args.len > 0) gpa.free(self.args);
+            switch (self.shown) {
+                .nothing => {},
+                .view => |view| {
+                    if (view.name) |n| gpa.free(n);
+                    if (view.icon) |i| gpa.free(i);
+                    view.summary.deinit(gpa);
+                    tools.content.deinitBody(gpa, view.body);
+                },
+            }
+        }
+    };
+
+    pub const ToolResultEvent = struct {
+        agent: []const u8,
+        call_id: []const u8,
+        parent_call_id: ?[]const u8 = null,
+        hidden: bool,
+        is_error: bool,
+        summary: tools.content.Block,
+        body: tools.content.Body,
+        details: []const u8,
+        time: i64,
+        elapsed_ms: ?u64,
+
+        pub fn deinit(self: ToolResultEvent, gpa: std.mem.Allocator) void {
+            gpa.free(self.agent);
+            gpa.free(self.call_id);
+            if (self.parent_call_id) |p| gpa.free(p);
+            self.summary.deinit(gpa);
+            tools.content.deinitBody(gpa, self.body);
+            if (self.details.len > 0) gpa.free(self.details);
+        }
+    };
+
     pub const RenderProgress = struct {
         agent: []const u8,
         job_id: ?u32 = null,
@@ -254,6 +303,10 @@ pub const Core = struct {
         display: DisplayEvent,
         /// The usage of a model request outside a turn, for the agent's journal.
         auxiliary_usage: AuxiliaryUsage,
+        /// A tool call (optionally with a parent call) emitted to the loop for journaling and UI broadcast.
+        tool_call: ToolCallEvent,
+        /// A completed tool result (optionally with a parent call) emitted to the loop for journaling and UI broadcast.
+        tool_result: ToolResultEvent,
         /// Renders custom `render_progress` on a worker task without blocking the loop or LuaActor.
         render_progress: RenderProgress,
         /// Completion of a `renderProgressWorker` task (null on OOM; still decrements workers).
@@ -2039,17 +2092,9 @@ pub const Core = struct {
         _ = self.postEvent(.{ .posted = posted });
     }
 
-    fn jobNestedCall(
-        ctx: *anyopaque,
-        agent_id: []const u8,
-        call_id: []const u8,
-        parent_call_id: []const u8,
-        name: []const u8,
-        rendered: tools.RenderedCall,
-    ) void {
+    fn jobNestedCall(ctx: *anyopaque, agent_id: []const u8, call: tools.CallEvent) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
-        const message = Session.buildNestedCall(self.gpa, call_id, parent_call_id, name, rendered) catch return;
-        self.postAgentMessage(agent_id, message);
+        self.emitToolCall(agent_id, call);
     }
 
     fn jobNestedStart(
@@ -2064,17 +2109,103 @@ pub const Core = struct {
         self.postAgentMessage(agent_id, message);
     }
 
-    fn jobNestedResult(
-        ctx: *anyopaque,
-        agent_id: []const u8,
-        call_id: []const u8,
-        result: tools.Result,
-        time: i64,
-        elapsed_ms: ?u64,
-    ) void {
+    fn jobNestedResult(ctx: *anyopaque, agent_id: []const u8, result: tools.ResultEvent) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
-        const message = Session.buildNestedResult(self.gpa, call_id, result, time, elapsed_ms) catch return;
-        self.postAgentMessage(agent_id, message);
+        self.emitToolResult(agent_id, result);
+    }
+
+    pub fn emitToolCall(self: *Core, agent_id: []const u8, call: tools.CallEvent) void {
+        const event = self.buildToolCallEvent(agent_id, call) catch return;
+        _ = self.postEvent(.{ .tool_call = event });
+    }
+
+    pub fn emitToolResult(self: *Core, agent_id: []const u8, result: tools.ResultEvent) void {
+        const event = self.buildToolResultEvent(agent_id, result) catch return;
+        _ = self.postEvent(.{ .tool_result = event });
+    }
+
+    pub fn unscopeCallId(self: *const Core, agent_id: []const u8, id: []const u8) []const u8 {
+        if (agent_id.len == 0 or std.mem.eql(u8, agent_id, self.id)) return id;
+        if (std.mem.startsWith(u8, id, agent_id) and id.len > agent_id.len and id[agent_id.len] == '/') {
+            return id[agent_id.len + 1 ..];
+        }
+        return id;
+    }
+
+    fn buildToolCallEvent(
+        self: *const Core,
+        agent_id: []const u8,
+        call: tools.CallEvent,
+    ) std.mem.Allocator.Error!ToolCallEvent {
+        const gpa = self.gpa;
+        const agent = try gpa.dupe(u8, agent_id);
+        errdefer gpa.free(agent);
+        const call_id = try gpa.dupe(u8, call.call_id);
+        errdefer gpa.free(call_id);
+        const parent_call_id = if (call.parent_call_id) |p| try gpa.dupe(u8, p) else null;
+        errdefer if (parent_call_id) |p| gpa.free(p);
+        const name = try gpa.dupe(u8, call.name);
+        errdefer gpa.free(name);
+        const args = if (call.args_json.len > 0) try gpa.dupe(u8, call.args_json) else "";
+        errdefer if (args.len > 0) gpa.free(args);
+        const shown: Journal.Assistant.Shown = if (call.hidden) .nothing else if (call.rendered) |rendered| blk: {
+            const custom = if (rendered.name) |dn|
+                if (!std.mem.eql(u8, dn, call.name)) try gpa.dupe(u8, dn) else null
+            else
+                null;
+            errdefer if (custom) |dn| gpa.free(dn);
+            const icon = if (rendered.icon) |ic| try gpa.dupe(u8, ic) else null;
+            errdefer if (icon) |ic| gpa.free(ic);
+            const call_summary: tools.content.Block = try .init(gpa, rendered.summary);
+            errdefer call_summary.deinit(gpa);
+            const call_body = try tools.content.dupeBody(gpa, rendered.body);
+            break :blk .{ .view = .{
+                .name = custom,
+                .icon = icon,
+                .summary = call_summary,
+                .body = call_body,
+            } };
+        } else .nothing;
+        return .{
+            .agent = agent,
+            .call_id = call_id,
+            .parent_call_id = parent_call_id,
+            .name = name,
+            .args = args,
+            .shown = shown,
+            .time = call.time,
+        };
+    }
+
+    fn buildToolResultEvent(
+        self: *const Core,
+        agent_id: []const u8,
+        result: tools.ResultEvent,
+    ) std.mem.Allocator.Error!ToolResultEvent {
+        const gpa = self.gpa;
+        const agent = try gpa.dupe(u8, agent_id);
+        errdefer gpa.free(agent);
+        const call_id = try gpa.dupe(u8, result.call_id);
+        errdefer gpa.free(call_id);
+        const parent_call_id = if (result.parent_call_id) |p| try gpa.dupe(u8, p) else null;
+        errdefer if (parent_call_id) |p| gpa.free(p);
+        const summary: tools.content.Block = try .init(gpa, result.summary);
+        errdefer summary.deinit(gpa);
+        const body = try tools.content.dupeBody(gpa, result.body);
+        errdefer tools.content.deinitBody(gpa, body);
+        const details = if (result.details.len > 0) try gpa.dupe(u8, result.details) else "";
+        return .{
+            .agent = agent,
+            .call_id = call_id,
+            .parent_call_id = parent_call_id,
+            .hidden = result.hidden,
+            .is_error = result.is_error,
+            .summary = summary,
+            .body = body,
+            .details = details,
+            .time = result.time,
+            .elapsed_ms = result.elapsed_ms,
+        };
     }
 
     fn jobEnded(
@@ -2170,6 +2301,8 @@ pub const Core = struct {
             .posted => |out| out.deinit(self.gpa),
             .display => |disp| disp.deinit(self.gpa),
             .auxiliary_usage => |used| used.deinit(self.gpa),
+            .tool_call => |call| call.deinit(self.gpa),
+            .tool_result => |result| result.deinit(self.gpa),
             .render_progress => |work| work.deinit(self.gpa),
             .progress_rendered => |out| if (out) |value| value.deinit(self.gpa),
             .jobs_resumed => {},
@@ -7223,6 +7356,92 @@ test "lua tool nested calls emit parent tool_call events, replay from journal, a
         try testing.expectEqual(parent_ms, replayed_ms);
         try testing.expect(replayed_call);
         try testing.expect(replayed_result);
+
+        const raw = try journal.snapshot(arena);
+        const file = try Journal.read(arena, raw);
+        var saw_child_call = false;
+        var saw_child_result = false;
+        for (file.path) |entry| switch (entry) {
+            .tool_call => |call| if (std.mem.eql(u8, call.call_id, "call-cm/1")) {
+                try testing.expectEqualStrings("call-cm", call.parent_call_id.?);
+                try testing.expectEqualStrings("read", call.name);
+                try testing.expect(std.mem.find(u8, call.args, "hello.txt") != null);
+                saw_child_call = true;
+            },
+            .tool_result => |result| if (std.mem.eql(u8, result.call_id, "call-cm/1")) {
+                try testing.expectEqualStrings("call-cm", result.parent_call_id.?);
+                try testing.expect(std.mem.find(u8, result.details.text, "\"offset\":1") != null);
+                saw_child_result = true;
+            },
+            else => {},
+        };
+        try testing.expect(saw_child_call);
+        try testing.expect(saw_child_result);
+    }
+}
+
+test "background lua streams nested calls with structured details to the journal" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var dir = try tools.TestDir.init(io);
+        defer dir.deinit();
+        const file_path = try dir.write("bg.txt", "from background read\n");
+        const script = try arena.print(
+            "local res, err = jig.tools.read{{ path = \"{s}\" }}\nassert(not err, err)\nprint(res.content)",
+            .{file_path},
+        );
+        const lua_args = try std.json.Stringify.valueAlloc(arena, .{
+            .script = script,
+            .background = true,
+        }, .{});
+
+        var tmp = try helpers.TempDir.init(io);
+        defer tmp.cleanup();
+        const journal = try testing.allocator.create(Journal);
+        try journal.create(io, tmp.dir, session_id, dir.root);
+        var jobs: Jobs = .init(testing.allocator, io);
+        defer jobs.deinit();
+        var options = testOptions(&.{});
+        options.journal = journal;
+        options.registry = &dir.registry;
+        options.jobs = &jobs;
+        options.cwd = dir.root;
+
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{ .calls = &.{toolCall("call-bg", "lua", lua_args)}, .finish = .tool_calls },
+            .{ .calls = &.{toolCall("call-wait", "job__wait", "{\"id\":1}")}, .finish = .tool_calls },
+            .{ .text = &.{"finished"} },
+        }, options);
+        defer harness.deinit();
+
+        try harness.run("go");
+
+        const raw = try journal.snapshot(arena);
+        const file = try Journal.read(arena, raw);
+        var saw_bg_call = false;
+        var saw_bg_result = false;
+        for (file.path) |entry| switch (entry) {
+            .tool_call => |call| if (call.parent_call_id) |parent_id| if (std.mem.eql(u8, parent_id, "call-bg")) {
+                try testing.expectEqualStrings("read", call.name);
+                try testing.expect(std.mem.find(u8, call.args, "bg.txt") != null);
+                saw_bg_call = true;
+            },
+            .tool_result => |result| if (result.parent_call_id) |parent_id| if (std.mem.eql(u8, parent_id, "call-bg")) {
+                try testing.expect(!result.is_error);
+                try testing.expect(std.mem.find(u8, result.details.text, "\"offset\":1") != null);
+                saw_bg_result = true;
+            },
+            else => {},
+        };
+        try testing.expect(saw_bg_call);
+        try testing.expect(saw_bg_result);
     }
 }
 

@@ -16,14 +16,18 @@ test "normalize distinguishes missing usage, zero tokens and background launches
         .{ .id = "c", .name = "bash", .args_json = "{}" },
     } }, &.{null}, 2);
     try journal.usage("aux", .{ .input = 42 });
-    try journal.nestedCall(&.{
+    _ = try journal.toolCallRecord(&.{
         .call_id = "n",
         .parent_call_id = "c",
         .name = "api__get",
+        .args = "{}",
         .shown = .nothing,
+        .time = 2,
+    });
+    _ = try journal.toolResultRecord(&.{
+        .call_id = "n",
+        .parent_call_id = "c",
         .is_error = true,
-        .summary = .{},
-        .body = &.{},
         .time = 2,
     });
     _ = try journal.toolResult("c", false, .{}, &.{}, 3);
@@ -157,26 +161,28 @@ pub fn normalize(arena: Allocator, file: Journal.File) !Session {
                 try calls.append(arena, .{ .turn = index, .id = call.id, .name = call.name, .args = call.args });
             }
         },
+        .tool_call => |c| {
+            const turn = if (c.parent_call_id) |parent_id|
+                calls.items[ids.get(parent_id) orelse continue].turn
+            else if (turns.items.len > 0)
+                @as(u32, @intCast(turns.items.len - 1))
+            else
+                continue;
+            try ids.put(arena, c.call_id, @intCast(calls.items.len));
+            try calls.append(arena, .{
+                .turn = turn,
+                .id = c.call_id,
+                .name = c.name,
+                .args = c.args,
+                .parent = c.parent_call_id,
+            });
+        },
         .tool_result => |r| {
             const call = &calls.items[ids.get(r.call_id) orelse continue];
             call.failed = r.is_error;
             call.result = r.id;
             call.elapsed_ms = r.elapsed_ms;
             call.text = try bodyText(arena, r.parts);
-        },
-        .nested_call => |n| {
-            const turn = calls.items[ids.get(n.parent_call_id) orelse continue].turn;
-            try ids.put(arena, n.call_id, @intCast(calls.items.len));
-            try calls.append(arena, .{
-                .turn = turn,
-                .id = n.call_id,
-                .name = n.name,
-                .parent = n.parent_call_id,
-                .result = n.id,
-                .failed = n.is_error,
-                .elapsed_ms = n.elapsed_ms,
-                .text = try bodyText(arena, n.body),
-            });
         },
         else => {},
     };

@@ -151,8 +151,6 @@ pub const Host = struct {
         run_id: u64 = 0,
         /// Result returned by the last `ctx.tools` call.
         last: ?tools.Result = null,
-        /// Nested calls returned by replaced `ctx.tools` calls, forwarded for journal replay.
-        nested: std.ArrayList(tools.NestedCall) = .empty,
     };
 
     const Rendering = struct {
@@ -3322,7 +3320,7 @@ fn runStep(
     work.request.start = ToolRun.start;
     work.request.finish = ToolRun.finish;
     host.lua_actor.call(&work.request);
-    var result = if (ctx.call.restart != null and ctx.call.restart.?.didYield())
+    return if (ctx.call.restart != null and ctx.call.restart.?.didYield())
         tools.Result{ .text = "" }
     else if (work.request.failure) |failure|
         tools.fail(arena, "{s}", .{failure})
@@ -3330,8 +3328,6 @@ fn runStep(
         tools.fail(arena, "{s}: {s}", .{ self.name, problem })
     else
         run.result;
-    result.nested = run.running.nested.items;
-    return result;
 }
 
 /// The key that marks a value of `ctx.continue`.
@@ -4326,9 +4322,6 @@ fn executedTool(state_or_null: ?State, _: c_int, context: c.lua_KContext) callco
     const result = nested.result;
     const arena = nested.running.arena;
     nested.running.last = result;
-    if (nested.replaced == .itself and result.nested.len > 0) {
-        nested.running.nested.appendSlice(arena, result.nested) catch outOfMemory(state);
-    }
     return pushResult(state, arena, result);
 }
 
@@ -7091,10 +7084,7 @@ const HookRun = struct {
         const text = lua.string(state, -1).?;
         const is_error = c.lua_getfield(state, 1, "is_error") == c.LUA_TBOOLEAN and c.lua_toboolean(state, -1) != 0;
         if (!std.mem.eql(u8, text, result.text)) {
-            const nested = result.nested;
-            // Reset summary, details, and images so the UI matches the modified text.
             result.* = tools.plainResult(self.arena, self.dupe(state, text), is_error);
-            result.nested = nested;
         } else {
             result.is_error = is_error;
         }
@@ -8441,18 +8431,26 @@ test "replacement Lua tool for lua preserves nested call reporting and journal r
             starts: u32 = 0,
             results: u32 = 0,
             last_elapsed_ms: ?u64 = null,
-            fn onCall(raw: *anyopaque, _: []const u8, _: []const u8, _: []const u8, _: tools.RenderedCall) void {
+            last_hidden: bool = true,
+            last_parent_matched: bool = false,
+            last_name_matched: bool = false,
+            last_details_matched: bool = false,
+            fn onCall(raw: *anyopaque, call: tools.CallEvent) void {
                 const self: *Self = @ptrCast(@alignCast(raw));
                 self.calls += 1;
+                self.last_hidden = call.hidden;
+                self.last_parent_matched = if (call.parent_call_id) |p| std.mem.eql(u8, p, "call-wrap") else false;
+                self.last_name_matched = std.mem.eql(u8, call.name, "read");
             }
             fn onStart(raw: *anyopaque, _: []const u8, _: i64, _: []const tools.Action) void {
                 const self: *Self = @ptrCast(@alignCast(raw));
                 self.starts += 1;
             }
-            fn onResult(raw: *anyopaque, _: []const u8, _: tools.Result, _: i64, elapsed_ms: ?u64) void {
+            fn onResult(raw: *anyopaque, res: tools.ResultEvent) void {
                 const self: *Self = @ptrCast(@alignCast(raw));
                 self.results += 1;
-                self.last_elapsed_ms = elapsed_ms;
+                self.last_elapsed_ms = res.elapsed_ms;
+                self.last_details_matched = std.mem.find(u8, res.details, "\"offset\":1") != null;
             }
         };
         var rec: Recorder = .{};
@@ -8473,11 +8471,10 @@ test "replacement Lua tool for lua preserves nested call reporting and journal r
         try testing.expectEqual(@as(u32, 1), rec.starts);
         try testing.expectEqual(@as(u32, 1), rec.results);
         try testing.expect(rec.last_elapsed_ms != null);
-        try testing.expectEqual(@as(usize, 1), result.nested.len);
-        try testing.expect(!result.nested[0].hidden);
-        try testing.expect(result.nested[0].elapsed_ms != null);
-        try testing.expectEqualStrings("call-wrap", result.nested[0].parent_call_id);
-        try testing.expectEqualStrings("read", result.nested[0].name);
+        try testing.expect(!rec.last_hidden);
+        try testing.expect(rec.last_parent_matched);
+        try testing.expect(rec.last_name_matched);
+        try testing.expect(rec.last_details_matched);
     }
 }
 
