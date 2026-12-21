@@ -4227,7 +4227,7 @@ pub const Core = struct {
     ) tools.Result {
         const sender = if (agent_id.len > 0) agent_id else (env.metadata.agent_id orelse self.id);
         const open = self.jobs.continuing(arena, sender) catch return tools.plainResult(arena, "out of memory", true);
-        const payload: Sending.Payload = .{ .post = .{ .text = text, .origin = .agent } };
+        const payload: Sending.Payload = .{ .text = text, .origin = .agent };
         return self.sendInternal(arena, sender, to, payload, interrupt, false, open);
     }
 
@@ -4344,7 +4344,7 @@ pub const Core = struct {
         text: []const u8,
         interrupt: bool,
     ) tools.Result {
-        const payload: Sending.Payload = .{ .post = .{ .text = text, .origin = .agent } };
+        const payload: Sending.Payload = .{ .text = text, .origin = .agent };
         return self.sendInternal(arena, caller, to, payload, interrupt, false, null);
     }
 
@@ -4559,12 +4559,8 @@ pub const Core = struct {
         failure: ?[]const u8 = null,
         answered: std.Io.Event = .unset,
 
-        pub const Payload = union(enum) {
-            event: EventPayload,
-            post: PostPayload,
-        };
-
-        pub const PostPayload = struct {
+        /// A post to deliver to each recipient.
+        pub const Payload = struct {
             name: []const u8 = "",
             text: []const u8 = "",
             data: ?[]const u8 = null,
@@ -4574,16 +4570,6 @@ pub const Core = struct {
             wake: bool = true,
             /// An agent post records its sender as `from`.
             origin: Journal.Post.Origin,
-        };
-
-        pub const EventPayload = struct {
-            source: []const u8,
-            text: []const u8,
-            /// Whether an idle recipient starts a run. Otherwise the event
-            /// waits for the recipient's next run.
-            run_if_idle: bool = true,
-            /// Whether UIs show this event in the transcript.
-            visible: bool = false,
         };
 
         pub const Line = struct { number: u32, outcome: Outcome };
@@ -6034,20 +6020,20 @@ test "posted entries without a journal stay in memory and ordered in history" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const data: Core.Sending.Payload = .{ .post = .{
+    const data: Core.Sending.Payload = .{
         .name = "test.sample",
         .data = "{\"n\":1}",
         .wake = false,
         .origin = .extension,
-    } };
+    };
     const sent_data = core.sendPayloadFrom(arena, core.id, &.{0}, data, false, true);
     try testing.expect(!sent_data.is_error);
-    const note: Core.Sending.Payload = .{ .post = .{
+    const note: Core.Sending.Payload = .{
         .text = "note",
         .visibility = .agent,
         .wake = false,
         .origin = .agent,
-    } };
+    };
     const sent_note = core.sendPayloadFrom(arena, core.id, &.{0}, note, false, true);
     try testing.expect(!sent_note.is_error);
 
@@ -6095,19 +6081,19 @@ test "journal-less compaction keeps data-only posts and hides them from model co
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const data: Core.Sending.Payload = .{ .post = .{
+        const data: Core.Sending.Payload = .{
             .name = "test.sample",
             .data = "1",
             .wake = false,
             .origin = .extension,
-        } };
+        };
         try testing.expect(!harness.core.sendPayloadFrom(arena, harness.core.id, &.{0}, data, false, true).is_error);
-        const user_only: Core.Sending.Payload = .{ .post = .{
+        const user_only: Core.Sending.Payload = .{
             .text = "for user",
             .visibility = .user,
             .wake = false,
             .origin = .extension,
-        } };
+        };
         try testing.expect(!harness.core.sendPayloadFrom(
             arena,
             harness.core.id,
@@ -8233,7 +8219,7 @@ test "status reports running background jobs while idle" {
     }
 }
 
-test "background lua job wakes idle agent with jig.send, or records a quiet event without a run" {
+test "a background lua job posts to its own agent, which runs on a queued post and not on a deferred one" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -8288,13 +8274,11 @@ test "background lua job wakes idle agent with jig.send, or records a quiet even
 
         const script =
             \\jig.tools.wait_gate({ which = "first" })
-            \\local ok1, err1 = jig.send({ event = { text = "alert one" } })
-            \\assert(ok1 ~= nil and err1 == nil)
+            \\jig.post({ text = "alert one" })
             \\jig.tools.wait_gate({ which = "second" })
-            \\local ok2, err2 = jig.send({ event = { source = "watcher", text = "alert two" } })
-            \\assert(ok2 ~= nil and err2 == nil)
+            \\jig.post({ name = "watcher.alert", text = "alert two" })
             \\jig.tools.wait_gate({ which = "third" })
-            \\assert(jig.send({ event = { text = "quiet note" }, run_if_idle = false, visible = true }))
+            \\jig.post({ text = "quiet note", delivery = "defer" })
             \\jig.tools.wait_gate({ which = "finish" })
             \\return "watcher stopped"
         ;
@@ -8323,22 +8307,23 @@ test "background lua job wakes idle agent with jig.send, or records a quiet even
         try testing.expectEqual(@as(usize, 1), harness.core.jobs.running());
         const req1 = harness.request(2);
         const last1 = req1.messages[req1.messages.len - 1];
-        try testing.expectEqual(.event, std.meta.activeTag(last1));
-        try testing.expectEqualStrings("job #1", last1.event.source);
-        try testing.expectEqualStrings("alert one", last1.event.text);
+        try testing.expectEqual(.post, std.meta.activeTag(last1));
+        try testing.expectEqualStrings(harness.core.id, last1.post.from);
+        try testing.expectEqualStrings("", last1.post.name);
+        try testing.expectEqualStrings("alert one", last1.post.text);
 
         gate.second.set(io);
         try harness.log.waitForRunEnds(3);
         try testing.expectEqual(@as(usize, 1), harness.core.jobs.running());
         const req2 = harness.request(3);
         const last2 = req2.messages[req2.messages.len - 1];
-        try testing.expectEqual(.event, std.meta.activeTag(last2));
-        try testing.expectEqualStrings("watcher", last2.event.source);
-        try testing.expectEqualStrings("alert two", last2.event.text);
+        try testing.expectEqual(.post, std.meta.activeTag(last2));
+        try testing.expectEqualStrings("watcher.alert", last2.post.name);
+        try testing.expectEqualStrings("alert two", last2.post.text);
 
-        const events = harness.log.count(.event);
+        const shown = harness.log.count(.user_message);
         gate.third.set(io);
-        try harness.log.waitFor(.event, events + 1);
+        try harness.log.waitFor(.user_message, shown + 1);
         var probe: EventLog = .{ .io = io };
         defer probe.deinit();
         try harness.sendFrom(probe.deliveries(), .{ .status = .{} });
@@ -8352,8 +8337,8 @@ test "background lua job wakes idle agent with jig.send, or records a quiet even
         try testing.expectEqual(@as(usize, 0), harness.core.jobs.running());
         const req3 = harness.request(4);
         const quiet = req3.messages[req3.messages.len - 2];
-        try testing.expectEqual(.event, std.meta.activeTag(quiet));
-        try testing.expectEqualStrings("quiet note", quiet.event.text);
+        try testing.expectEqual(.post, std.meta.activeTag(quiet));
+        try testing.expectEqualStrings("quiet note", quiet.post.text);
     }
 }
 
@@ -8740,7 +8725,7 @@ test "an attach after a failed stream does not replay partial deltas" {
     }
 }
 
-test "an attach while a wake event waits in held replays the event" {
+test "an attach while a waking post waits in held replays the post" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -8781,7 +8766,7 @@ test "an attach while a wake event waits in held replays the event" {
             arena_state.allocator(),
             null,
             &.{0},
-            .{ .event = .{ .source = "bg", .text = "job 1 ended", .visible = true } },
+            .{ .name = "bg.ended", .text = "job 1 ended", .origin = .extension },
             false,
             true,
         );
@@ -23351,7 +23336,7 @@ test "event_send to an agent whose event list is full is refused with busy" {
 
         try harness.submit("go");
         try harness.log.waitFor(.text_delta, 1);
-        const event: Core.Sending.Payload = .{ .event = .{ .source = "watcher", .text = "changed", .visible = true } };
+        const event: Core.Sending.Payload = .{ .name = "watcher.changed", .text = "changed", .origin = .extension };
         for (0..Core.max_events) |_| {
             try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, event, false, true).is_error);
         }
@@ -23430,7 +23415,7 @@ test "event_send reaches every agent it names" {
     }
 }
 
-test "sendPayloadFrom with run_if_idle false to a quiescent child ignores agent limit and creates no work" {
+test "a deferred post to a quiescent child ignores the agent limit and creates no work" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -23476,7 +23461,10 @@ test "sendPayloadFrom with run_if_idle false to a quiescent child ignores agent 
         try harness.log.waitForRunEndsOf(harness.core.id, 3);
 
         const quiet: Core.Sending.Payload = .{
-            .event = .{ .source = "watcher", .text = "quiet-note", .run_if_idle = false },
+            .name = "watcher.quiet",
+            .text = "quiet-note",
+            .wake = false,
+            .origin = .agent,
         };
         const res = harness.core.sendPayloadFrom(arena, harness.core.id, &.{1}, quiet, false, true);
         try testing.expect(!res.is_error);
@@ -23569,7 +23557,7 @@ test "event_send without run_if_idle keeps FIFO order behind a held event" {
     }
 }
 
-test "an event sent to an agent whose event list is full is refused" {
+test "a post to an agent whose event list is full is refused" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -23586,7 +23574,7 @@ test "an event sent to an agent whose event list is full is refused" {
 
         try harness.submit("go");
         try harness.log.waitFor(.text_delta, 1);
-        const event: Core.Sending.Payload = .{ .event = .{ .source = "watcher", .text = "changed", .visible = true } };
+        const event: Core.Sending.Payload = .{ .name = "watcher.changed", .text = "changed", .origin = .extension };
         for (0..Core.max_events) |_| {
             try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, event, false, true).is_error);
         }
@@ -23600,7 +23588,7 @@ test "an event sent to an agent whose event list is full is refused" {
     }
 }
 
-test "interruptFrom supports custom reason and sendPayloadFrom supports urgent event steering" {
+test "interruptFrom takes a custom reason, and an interrupting post steers a running agent or starts an idle one" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -23648,10 +23636,11 @@ test "interruptFrom supports custom reason and sendPayloadFrom supports urgent e
 
             try harness.submit("go");
             try harness.log.waitFor(.text_delta, 1);
-            const res = harness.core.sendPayloadFrom(arena, null, &.{0}, .{ .event = .{
-                .source = "watcher",
+            const res = harness.core.sendPayloadFrom(arena, null, &.{0}, .{
+                .name = "watcher.config",
                 .text = "config changed",
-            } }, true, true);
+                .origin = .extension,
+            }, true, true);
             try testing.expect(!res.is_error);
             try harness.log.waitForRunEnds(1);
 
@@ -23660,7 +23649,7 @@ test "interruptFrom supports custom reason and sendPayloadFrom supports urgent e
             try expectMessages(&.{
                 .{ .user = .{ .text = "go" } },
                 .{ .assistant = .{ .text = "partial", .tool_calls = &.{} } },
-                .{ .event = .{ .source = "watcher", .text = "config changed" } },
+                .{ .post = .{ .name = "watcher.config", .text = "config changed" } },
             }, harness.request(1).messages);
         }
 
@@ -23671,17 +23660,18 @@ test "interruptFrom supports custom reason and sendPayloadFrom supports urgent e
             });
             defer harness.deinit();
 
-            const res = harness.core.sendPayloadFrom(arena, null, &.{0}, .{ .event = .{
-                .source = "watcher",
+            const res = harness.core.sendPayloadFrom(arena, null, &.{0}, .{
+                .name = "watcher.wake",
                 .text = "wake up",
-            } }, true, true);
+                .origin = .extension,
+            }, true, true);
             try testing.expect(!res.is_error);
             try harness.log.waitForRunEnds(1);
 
             try testing.expectEqual(0, harness.log.count(.notice));
             try testing.expectEqual(1, harness.script.count());
             try expectMessages(&.{
-                .{ .event = .{ .source = "watcher", .text = "wake up" } },
+                .{ .post = .{ .name = "watcher.wake", .text = "wake up" } },
             }, harness.request(0).messages);
         }
     }
@@ -25768,7 +25758,7 @@ test "retained tools.Runtime gates Lua runtime and Store calls safely after core
 
     const chat_out = retained.modelText(arena, .{ .system = "", .messages = &.{} });
     try testing.expect(chat_out == .err);
-    const send_out = retained.send(arena, &.{0}, .{ .text = "hi" }, false, false);
+    const send_out = retained.send(arena, &.{ .text = "hi", .delivery = .queue, .to = &.{0} });
     try testing.expect(send_out.is_error);
 
     var abort: Latch = .{};
@@ -27185,7 +27175,7 @@ test "a full event list send failure from an ancestor cleans up safely" {
     }
 }
 
-test "cancelling a pending restart resumes a paused run and runs waking events" {
+test "cancelling a pending restart resumes a paused run and runs waking posts" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -27247,7 +27237,7 @@ test "cancelling a pending restart resumes a paused run and runs waking events" 
             arena,
             null,
             &.{0},
-            .{ .event = .{ .source = "watcher", .text = "ping" } },
+            .{ .name = "watcher.ping", .text = "ping", .origin = .extension },
             false,
             true,
         );
@@ -27260,7 +27250,7 @@ test "cancelling a pending restart resumes a paused run and runs waking events" 
     }
 }
 
-test "an event held while no model is selected runs once a model is picked" {
+test "a post held while no model is selected runs once a model is picked" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -27279,7 +27269,7 @@ test "an event held while no model is selected runs once a model is picked" {
             arena,
             null,
             &.{0},
-            .{ .event = .{ .source = "watcher", .text = "ready" } },
+            .{ .name = "watcher.ready", .text = "ready", .origin = .extension },
             false,
             true,
         );
@@ -27905,43 +27895,43 @@ test "posts respect visibility and wake on an idle agent, and replay shows only 
         const events_before = harness.log.count(.event);
         const prompts_before = harness.log.count(.user_message);
 
-        const user_only: Core.Sending.Payload = .{ .post = .{
+        const user_only: Core.Sending.Payload = .{
             .text = "for user",
             .visibility = .user,
             .wake = false,
             .origin = .extension,
-        } };
+        };
         try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, user_only, false, true).is_error);
         try harness.log.waitFor(.user_message, prompts_before + 1);
         try testing.expectEqual(requests_before, harness.script.count());
         try testing.expectEqual(history_before, harness.core.root.history.len);
 
-        const data_only: Core.Sending.Payload = .{ .post = .{
+        const data_only: Core.Sending.Payload = .{
             .name = "test.sample",
             .data = "{\"n\":1}",
             .wake = false,
             .origin = .extension,
-        } };
+        };
         try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, data_only, false, true).is_error);
         try testing.expectEqual(requests_before, harness.script.count());
         try testing.expectEqual(history_before, harness.core.root.history.len);
 
-        const model_only: Core.Sending.Payload = .{ .post = .{
+        const model_only: Core.Sending.Payload = .{
             .text = "for model",
             .visibility = .agent,
             .wake = false,
             .origin = .extension,
-        } };
+        };
         try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, model_only, false, true).is_error);
         try testing.expectEqual(requests_before, harness.script.count());
         try testing.expectEqual(history_before + 1, harness.core.root.history.len);
 
-        const named_both: Core.Sending.Payload = .{ .post = .{
+        const named_both: Core.Sending.Payload = .{
             .name = "watch.changed",
             .text = "shown",
             .wake = false,
             .origin = .extension,
-        } };
+        };
         try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, named_both, false, true).is_error);
         try harness.log.waitFor(.event, events_before + 1);
         try testing.expectEqual(requests_before, harness.script.count());
@@ -27949,17 +27939,17 @@ test "posts respect visibility and wake on an idle agent, and replay shows only 
         harness.log.collect();
         try testing.expectEqual(prompts_before + 1, harness.log.count(.user_message));
 
-        const prompt_both: Core.Sending.Payload = .{ .post = .{
+        const prompt_both: Core.Sending.Payload = .{
             .text = "prompt",
             .wake = false,
             .origin = .extension,
-        } };
+        };
         try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, prompt_both, false, true).is_error);
         try harness.log.waitFor(.user_message, prompts_before + 2);
         try testing.expectEqual(requests_before, harness.script.count());
         try testing.expectEqual(history_before + 3, harness.core.root.history.len);
 
-        const wake_up: Core.Sending.Payload = .{ .post = .{ .text = "wake up", .origin = .extension } };
+        const wake_up: Core.Sending.Payload = .{ .text = "wake up", .origin = .extension };
         try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, wake_up, false, true).is_error);
         try harness.log.waitForRunEnds(2);
         try testing.expectEqual(requests_before + 1, harness.script.count());
@@ -28027,15 +28017,15 @@ test "queue and interrupt delivery act on a running agent independently of wake"
             defer harness.deinit();
             try harness.submit("go");
             try harness.log.waitFor(.text_delta, 1);
-            const queued_quiet: Core.Sending.Payload = .{ .post = .{
+            const queued_quiet: Core.Sending.Payload = .{
                 .text = "queued quiet",
                 .wake = false,
                 .origin = .extension,
-            } };
-            const queued_wake: Core.Sending.Payload = .{ .post = .{
+            };
+            const queued_wake: Core.Sending.Payload = .{
                 .text = "queued wake",
                 .origin = .extension,
-            } };
+            };
             try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, queued_quiet, false, true).is_error);
             try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, queued_wake, false, true).is_error);
             try testing.expectEqual(@as(usize, 1), harness.script.count());
@@ -28059,11 +28049,11 @@ test "queue and interrupt delivery act on a running agent independently of wake"
             defer harness.deinit();
             try harness.submit("go");
             try harness.log.waitFor(.text_delta, 1);
-            const steer: Core.Sending.Payload = .{ .post = .{
+            const steer: Core.Sending.Payload = .{
                 .text = "now",
                 .wake = false,
                 .origin = .extension,
-            } };
+            };
             try testing.expect(!harness.core.sendPayloadFrom(arena, null, &.{0}, steer, true, true).is_error);
             try harness.script.waitForCount(2);
             try expectMessages(&.{
@@ -28094,12 +28084,12 @@ test "a resumed session keeps posted entries in history" {
             try harness.run("start");
             var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
             defer arena_state.deinit();
-            const data: Core.Sending.Payload = .{ .post = .{
+            const data: Core.Sending.Payload = .{
                 .name = "test.sample",
                 .data = "{\"n\":1}",
                 .wake = false,
                 .origin = .extension,
-            } };
+            };
             try testing.expect(!harness.core.sendPayloadFrom(
                 arena_state.allocator(),
                 harness.core.id,

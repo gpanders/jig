@@ -98,10 +98,7 @@ pub const VTable = struct {
         ptr: *anyopaque,
         agent_id: []const u8,
         arena: Allocator,
-        to: []const u32,
-        payload: lua.SendPayload,
-        interrupt: bool,
-        allow_self: bool,
+        post: *const lua.Post,
     ) tool_mod.Result = null,
     vars_get: ?*const fn (
         ptr: *anyopaque,
@@ -360,16 +357,9 @@ pub fn hasSend(self: Runtime) bool {
     return self.vtable.send != null;
 }
 
-pub fn send(
-    self: Runtime,
-    arena: Allocator,
-    to: []const u32,
-    payload: lua.SendPayload,
-    interrupt: bool,
-    allow_self: bool,
-) tool_mod.Result {
+pub fn send(self: Runtime, arena: Allocator, post: *const lua.Post) tool_mod.Result {
     const func = self.vtable.send orelse return tool_mod.plainResult(arena, "not sent: unavailable", true);
-    return func(self.ptr, self.agent_id, arena, to, payload, interrupt, allow_self);
+    return func(self.ptr, self.agent_id, arena, post);
 }
 
 pub fn varsGet(self: Runtime, arena: Allocator, name: []const u8) Allocator.Error!?[]u8 {

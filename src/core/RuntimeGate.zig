@@ -251,29 +251,20 @@ fn fillUsageFn(
     return core.fillAgentUsage(arena, agent_id, status);
 }
 
-fn sendFn(
-    ptr: *anyopaque,
-    agent_id: []const u8,
-    arena: Allocator,
-    to: []const u32,
-    payload: tools.lua.SendPayload,
-    interrupt: bool,
-    allow_self: bool,
-) tools.Result {
+fn sendFn(ptr: *anyopaque, agent_id: []const u8, arena: Allocator, post: *const tools.lua.Post) tools.Result {
     const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
     const core = self.enter() orelse return tools.plainResult(arena, "not sent: runtime unavailable", true);
     defer self.leave();
-    const caller: ?[]const u8 = if (agent_id.len > 0) agent_id else core.id;
-    const mapped: Core.Sending.Payload = switch (payload) {
-        .text => |t| .{ .post = .{ .text = t, .origin = .agent } },
-        .event => |ev| .{ .event = .{
-            .source = ev.source,
-            .text = ev.text,
-            .run_if_idle = ev.run_if_idle,
-            .visible = ev.visible,
-        } },
+    const caller: []const u8 = if (agent_id.len > 0) agent_id else core.id;
+    const payload: Core.Sending.Payload = .{
+        .name = post.name,
+        .text = post.text,
+        .data = post.data,
+        .visibility = post.visibility,
+        .wake = post.delivery != .@"defer",
+        .origin = .agent,
     };
-    return core.sendPayloadFrom(arena, caller, to, mapped, interrupt, allow_self);
+    return core.sendPayloadFrom(arena, caller, post.to, payload, post.delivery == .interrupt, true);
 }
 
 fn varsGetFn(ptr: *anyopaque, arena: Allocator, name: []const u8) Allocator.Error!?[]u8 {

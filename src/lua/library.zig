@@ -1935,6 +1935,174 @@ fn tempOf(host: *const Host) []const u8 {
     return if (trimmed.len == 0) "/" else trimmed;
 }
 
+/// A post from Lua: `ctx.post` or `jig.post`.
+pub const Post = struct {
+    name: []const u8 = "",
+    text: []const u8 = "",
+    /// JSON data for extensions. The model never receives it.
+    data: ?[]const u8 = null,
+    visibility: Journal.Post.Visibility = .both,
+    delivery: Delivery,
+    /// The numbers of the receiving agents.
+    to: []const u32,
+
+    pub const Delivery = enum { interrupt, queue, @"defer" };
+};
+
+/// Reads the post options in the table at index 1. `own` is the number of
+/// the agent that receives the post when `to` is not set, or null when no
+/// agent does. Raises a Lua error that starts with `who` on invalid options.
+pub fn parsePost(state: State, comptime who: []const u8, arena: std.mem.Allocator, own: ?u32) Post {
+    if (c.lua_type(state, 1) != c.LUA_TTABLE) lua.raise(state, who ++ ": options must be a table", .{});
+
+    const name = postString(state, who, "name", arena);
+    if (name) |given| {
+        const dot = std.mem.findScalar(u8, given, '.') orelse
+            lua.raise(state, who ++ ": name must be namespace.name", .{});
+        validateNamespace(state, given[0..dot], who);
+        validateEventName(state, given[dot + 1 ..], who);
+    }
+
+    const text = postString(state, who, "text", arena);
+    if (text) |given| if (given.len == 0) lua.raise(state, who ++ ": text must not be empty", .{});
+
+    var data: ?[]const u8 = null;
+    switch (c.lua_getfield(state, 1, "data")) {
+        c.LUA_TNIL, c.LUA_TNONE => {},
+        else => {
+            var problem: []const u8 = "";
+            data = lua.toJson(arena, state, -1, &problem) catch |err| switch (err) {
+                error.OutOfMemory => lua.outOfMemory(state),
+                error.Unsupported => lua.raise(state, who ++ ": {s}", .{problem}),
+            };
+        },
+    }
+    c.lua_pop(state, 1);
+
+    if (name == null and text == null and data == null) {
+        lua.raise(state, who ++ ": name, text, or data is required", .{});
+    }
+
+    const visibility: Journal.Post.Visibility = switch (c.lua_getfield(state, 1, "visibility")) {
+        c.LUA_TNIL => .both,
+        c.LUA_TSTRING => std.meta.stringToEnum(Journal.Post.Visibility, lua.string(state, -1) orelse "") orelse
+            lua.raise(state, who ++ ": visibility must be both, user, or agent", .{}),
+        else => lua.raise(state, who ++ ": visibility must be a string", .{}),
+    };
+    c.lua_pop(state, 1);
+
+    const given_delivery: ?Post.Delivery = switch (c.lua_getfield(state, 1, "delivery")) {
+        c.LUA_TNIL => null,
+        c.LUA_TSTRING => std.meta.stringToEnum(Post.Delivery, lua.string(state, -1) orelse "") orelse
+            lua.raise(state, who ++ ": delivery must be interrupt, queue, or defer", .{}),
+        else => lua.raise(state, who ++ ": delivery must be a string", .{}),
+    };
+    c.lua_pop(state, 1);
+    const model_receives = text != null and visibility != .user;
+    if (given_delivery != null and !model_receives) {
+        lua.raise(state, who ++ ": delivery applies only to text that the model receives", .{});
+    }
+
+    return .{
+        .name = name orelse "",
+        .text = text orelse "",
+        .data = data,
+        .visibility = visibility,
+        .delivery = given_delivery orelse if (model_receives) .queue else .@"defer",
+        .to = postRecipients(state, who, arena, own),
+    };
+}
+
+/// Raises a Lua error that starts with `who` when `result` failed or did not
+/// reach every recipient.
+pub fn raiseUnsent(state: State, comptime who: []const u8, arena: std.mem.Allocator, result: tools.Result) void {
+    if (result.is_error) lua.raise(state, who ++ ": {s}", .{result.text});
+    if (result.details_json.len == 0) return;
+    const sent = std.json.parseFromSliceLeaky(tools.agent.MessageResult, arena, result.details_json, .{
+        .ignore_unknown_fields = true,
+    }) catch return;
+    for (sent.recipients) |recipient| {
+        if (!recipient.sent) lua.raise(state, who ++ ": {s}", .{result.text});
+    }
+}
+
+fn postString(
+    state: State,
+    comptime who: []const u8,
+    comptime key: [:0]const u8,
+    arena: std.mem.Allocator,
+) ?[]const u8 {
+    defer c.lua_pop(state, 1);
+    switch (c.lua_getfield(state, 1, key)) {
+        c.LUA_TNIL => return null,
+        c.LUA_TSTRING => {},
+        else => lua.raise(state, who ++ ": " ++ key ++ " must be a string", .{}),
+    }
+    const bytes = lua.string(state, -1) orelse "";
+    if (std.unicode.utf8ValidateSlice(bytes)) return arena.dupe(u8, bytes) catch lua.outOfMemory(state);
+    return arena.print("{f}", .{std.unicode.fmtUtf8(bytes)}) catch lua.outOfMemory(state);
+}
+
+fn postRecipients(state: State, comptime who: []const u8, arena: std.mem.Allocator, own: ?u32) []const u32 {
+    const invalid = who ++ ": to must be an agent number or a list of them";
+    defer c.lua_pop(state, 1);
+    switch (c.lua_getfield(state, 1, "to")) {
+        c.LUA_TNIL => {
+            const number = own orelse lua.raise(state, who ++ ": cannot resolve this context's agent; set to", .{});
+            return arena.dupe(u32, &.{number}) catch lua.outOfMemory(state);
+        },
+        c.LUA_TNUMBER => return arena.dupe(u32, &.{agentNumberAt(state, -1, invalid)}) catch lua.outOfMemory(state),
+        c.LUA_TTABLE => {
+            const count: usize = @intCast(c.lua_rawlen(state, -1));
+            if (count == 0) lua.raise(state, invalid, .{});
+            const numbers = arena.alloc(u32, count) catch lua.outOfMemory(state);
+            for (numbers, 1..) |*number, index| {
+                if (c.lua_rawgeti(state, -1, @intCast(index)) != c.LUA_TNUMBER) lua.raise(state, invalid, .{});
+                number.* = agentNumberAt(state, -1, invalid);
+                c.lua_pop(state, 1);
+            }
+            return numbers;
+        },
+        else => lua.raise(state, invalid, .{}),
+    }
+}
+
+/// The agent number at `index`. Raises `invalid` when it is not one.
+pub fn agentNumberAt(state: State, index: c_int, invalid: []const u8) u32 {
+    var is_integer: c_int = 0;
+    const value = c.lua_tointegerx(state, index, &is_integer);
+    if (is_integer == 0 or value < 0 or value > std.math.maxInt(u32)) lua.raise(state, "{s}", .{invalid});
+    return @intCast(value);
+}
+
+/// Whether `text` is a valid segment of a hook, event, or post name.
+pub fn isValidEventSegment(text: []const u8) bool {
+    if (text.len == 0) return false;
+    if (text[0] < 'a' or text[0] > 'z') return false;
+    for (text[1..]) |ch| {
+        const ok = (ch >= 'a' and ch <= 'z') or (ch >= '0' and ch <= '9') or ch == '_';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/// Raises unless `namespace` is a valid extension namespace.
+pub fn validateNamespace(state: State, namespace: []const u8, who: []const u8) void {
+    if (!isValidEventSegment(namespace)) {
+        lua.raise(state, "{s}: invalid namespace '{s}'", .{ who, namespace });
+    }
+    if (std.mem.eql(u8, namespace, "jig")) {
+        lua.raise(state, "{s}: namespace 'jig' is reserved", .{who});
+    }
+}
+
+/// Raises unless `name` is a valid name segment.
+pub fn validateEventName(state: State, name: []const u8, who: []const u8) void {
+    if (!isValidEventSegment(name)) {
+        lua.raise(state, "{s}: invalid name '{s}'", .{ who, name });
+    }
+}
+
 const testing = std.testing;
 const helpers = @import("../testing.zig");
 const TestHost = extension.TestHost;

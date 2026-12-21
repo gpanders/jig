@@ -3761,81 +3761,21 @@ fn resolveTargetAgent(state: State, opt_idx: ?c_int, caller: ?[]const u8, fn_nam
 fn ctxPost(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
-    if (c.lua_type(state, 1) != c.LUA_TTABLE) lua.raise(state, "ctx.post: options must be a table", .{});
     const arena = host.jobArena();
     const caller = lua.string(state, c.lua_upvalueindex(2));
-
-    const name = stringField(state, arena, 1, "ctx.post", "name", false);
-    if (name) |given| {
-        if (given.len == 0) lua.raise(state, "ctx.post: name must not be empty", .{});
-        const dot = std.mem.findScalar(u8, given, '.') orelse
-            lua.raise(state, "ctx.post: name must be namespace.name", .{});
-        validateNamespace(state, given[0..dot], "ctx.post");
-        validateEventName(state, given[dot + 1 ..], "ctx.post");
-    }
-
-    const text = textField(state, arena, 1, "ctx.post", "text", false);
-    if (text) |given| if (given.len == 0) lua.raise(state, "ctx.post: text must not be empty", .{});
-
-    var data: ?[]const u8 = null;
-    switch (c.lua_getfield(state, 1, "data")) {
-        c.LUA_TNIL, c.LUA_TNONE => {},
-        else => data = encode(state, arena, -1, "ctx.post"),
-    }
-    c.lua_pop(state, 1);
-
-    if (name == null and text == null and data == null) {
-        lua.raise(state, "ctx.post: name, text, or data is required", .{});
-    }
-
-    const visibility: Journal.Post.Visibility = switch (c.lua_getfield(state, 1, "visibility")) {
-        c.LUA_TNIL => .both,
-        c.LUA_TSTRING => blk: {
-            const raw = lua.string(state, -1).?;
-            break :blk std.meta.stringToEnum(Journal.Post.Visibility, raw) orelse
-                lua.raise(state, "ctx.post: visibility must be both, user, or agent", .{});
-        },
-        else => lua.raise(state, "ctx.post: visibility must be a string", .{}),
-    };
-    c.lua_pop(state, 1);
-
-    const Delivery = enum { interrupt, queue, @"defer" };
-    const given_delivery: ?Delivery = switch (c.lua_getfield(state, 1, "delivery")) {
-        c.LUA_TNIL => null,
-        c.LUA_TSTRING => std.meta.stringToEnum(Delivery, lua.string(state, -1).?) orelse
-            lua.raise(state, "ctx.post: delivery must be interrupt, queue, or defer", .{}),
-        else => lua.raise(state, "ctx.post: delivery must be a string", .{}),
-    };
-    c.lua_pop(state, 1);
-    const model_receives = text != null and visibility != .user;
-    if (given_delivery != null and !model_receives) {
-        lua.raise(state, "ctx.post: delivery applies only to text that the model receives", .{});
-    }
-    const delivery = given_delivery orelse if (model_receives) Delivery.queue else Delivery.@"defer";
-    const interrupt = delivery == .interrupt;
-    const wake = delivery != .@"defer";
-
-    const to = postRecipients(state, arena, caller);
-    const payload: Core.Sending.Payload = .{ .post = .{
-        .name = name orelse "",
-        .text = text orelse "",
-        .data = data,
-        .visibility = visibility,
-        .wake = wake,
+    const own: ?u32 = if (caller) |id| std.fmt.parseInt(u32, protocol.agentNumber(id), 10) catch null else 0;
+    const post = library.parsePost(state, "ctx.post", arena, own);
+    const payload: Core.Sending.Payload = .{
+        .name = post.name,
+        .text = post.text,
+        .data = post.data,
+        .visibility = post.visibility,
+        .wake = post.delivery != .@"defer",
         .origin = .extension,
-    } };
+    };
     const send = host.core.send orelse lua.raise(state, "ctx.post: no agent runs", .{});
-    const result = send(host.core.ctx, arena, caller, to, &payload, interrupt);
-    if (result.is_error) lua.raise(state, "ctx.post: {s}", .{result.text});
-    if (result.details_json.len > 0) {
-        if (std.json.parseFromSliceLeaky(tools.agent.MessageResult, arena, result.details_json, .{
-            .ignore_unknown_fields = true,
-        })) |sent| {
-            for (sent.recipients) |recipient| {
-                if (!recipient.sent) lua.raise(state, "ctx.post: {s}", .{result.text});
-            }
-        } else |_| {}
-    }
+    const result = send(host.core.ctx, arena, caller, post.to, &payload, post.delivery == .interrupt);
+    library.raiseUnsent(state, "ctx.post", arena, result);
     return 0;
 }
 
@@ -3852,40 +3792,7 @@ fn pushFailure(state: State, text: []const u8) c_int {
     return 2;
 }
 
-fn postRecipients(state: State, arena: Allocator, caller: ?[]const u8) []const u32 {
-    const invalid = "ctx.post: to must be an agent number or a list of them";
-    defer c.lua_pop(state, 1);
-    switch (c.lua_getfield(state, 1, "to")) {
-        c.LUA_TNIL => {
-            const number: u32 = if (caller) |id|
-                std.fmt.parseInt(u32, protocol.agentNumber(id), 10) catch
-                    lua.raise(state, "ctx.post: cannot resolve this context's agent; set to", .{})
-            else
-                0;
-            return arena.dupe(u32, &.{number}) catch outOfMemory(state);
-        },
-        c.LUA_TNUMBER => return arena.dupe(u32, &.{agentNumberAt(state, -1, invalid)}) catch outOfMemory(state),
-        c.LUA_TTABLE => {
-            const count: usize = @intCast(c.lua_rawlen(state, -1));
-            if (count == 0) lua.raise(state, invalid, .{});
-            const numbers = arena.alloc(u32, count) catch outOfMemory(state);
-            for (numbers, 1..) |*number, index| {
-                if (c.lua_rawgeti(state, -1, @intCast(index)) != c.LUA_TNUMBER) lua.raise(state, invalid, .{});
-                number.* = agentNumberAt(state, -1, invalid);
-                c.lua_pop(state, 1);
-            }
-            return numbers;
-        },
-        else => lua.raise(state, invalid, .{}),
-    }
-}
-
-fn agentNumberAt(state: State, index: c_int, invalid: []const u8) u32 {
-    var is_integer: c_int = 0;
-    const value = c.lua_tointegerx(state, index, &is_integer);
-    if (is_integer == 0 or value < 0 or value > std.math.maxInt(u32)) lua.raise(state, "{s}", .{invalid});
-    return @intCast(value);
-}
+const agentNumberAt = library.agentNumberAt;
 
 fn parseInterruptReason(state: State, arena: Allocator) ?[]const u8 {
     defer c.lua_pop(state, 1);
@@ -6232,30 +6139,9 @@ const LuaHook = struct {
     function: c_int,
 };
 
-fn isValidEventSegment(text: []const u8) bool {
-    if (text.len == 0) return false;
-    if (text[0] < 'a' or text[0] > 'z') return false;
-    for (text[1..]) |ch| {
-        const ok = (ch >= 'a' and ch <= 'z') or (ch >= '0' and ch <= '9') or ch == '_';
-        if (!ok) return false;
-    }
-    return true;
-}
-
-fn validateNamespace(state: State, namespace: []const u8, who: []const u8) void {
-    if (!isValidEventSegment(namespace)) {
-        lua.raise(state, "{s}: invalid namespace '{s}'", .{ who, namespace });
-    }
-    if (std.mem.eql(u8, namespace, "jig")) {
-        lua.raise(state, "{s}: namespace 'jig' is reserved", .{who});
-    }
-}
-
-fn validateEventName(state: State, name: []const u8, who: []const u8) void {
-    if (!isValidEventSegment(name)) {
-        lua.raise(state, "{s}: invalid name '{s}'", .{ who, name });
-    }
-}
+const isValidEventSegment = library.isValidEventSegment;
+const validateNamespace = library.validateNamespace;
+const validateEventName = library.validateEventName;
 
 fn hookLocation(state: State, arena: Allocator) []const u8 {
     c.luaL_where(state, 1);
@@ -16921,11 +16807,8 @@ test "ctx.usage returns usage for the agent's tree and nil outside an agent" {
             ) tools.Result {
                 const Self = @This();
                 const self: *Self = @ptrCast(@alignCast(ptr));
-                if (payload.* == .post) {
-                    const post = payload.post;
-                    if (std.mem.eql(u8, post.name, "test.sample") and post.data != null and post.text.len == 0) {
-                        self.count += 1;
-                    }
+                if (std.mem.eql(u8, payload.name, "test.sample") and payload.data != null and payload.text.len == 0) {
+                    self.count += 1;
                 }
                 return tools.plainResult(arena, "sent", false);
             }
@@ -17032,7 +16915,7 @@ test "ctx.post validates options and forwards recipients and payload" {
                 self.calls += 1;
                 self.agent = if (agent) |id| testing.allocator.dupe(u8, id) catch unreachable else "";
                 self.to = testing.allocator.dupe(u32, to) catch unreachable;
-                const post = payload.post;
+                const post = payload.*;
                 self.name = testing.allocator.dupe(u8, post.name) catch unreachable;
                 self.text = testing.allocator.dupe(u8, post.text) catch unreachable;
                 self.data = if (post.data) |d| testing.allocator.dupe(u8, d) catch unreachable else "";
@@ -17672,7 +17555,7 @@ test "ctx.spawn, ctx.wait (yielding), ctx.stop, and agentless ctx.post work and 
                 const self: *Self = @ptrCast(@alignCast(raw));
                 self.last_send_agentless = (from == null);
                 self.last_to = to[0];
-                if (payload.* == .post) self.last_wake = payload.post.wake;
+                self.last_wake = payload.wake;
                 return tools.plainResult(arena, "sent as user", false);
             }
 

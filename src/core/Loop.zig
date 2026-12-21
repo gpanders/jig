@@ -4888,7 +4888,7 @@ fn deliverMessage(self: *Loop, sending: *Core.Sending) void {
             },
         };
         const quiet = target.machine().quiescent() and !target.machine().waitsForPrompt();
-        if (wakes(sending.payload) and target.parent() != null and quiet) waking += 1;
+        if (sending.payload.wake and target.parent() != null and quiet) waking += 1;
         targets[count] = target;
         count += 1;
     }
@@ -4910,14 +4910,6 @@ fn deliverMessage(self: *Loop, sending: *Core.Sending) void {
     sending.lines = lines.items;
 }
 
-/// Whether `payload` starts a run of an idle recipient.
-fn wakes(payload: Core.Sending.Payload) bool {
-    return switch (payload) {
-        .event => |raw| raw.run_if_idle,
-        .post => |raw| raw.wake,
-    };
-}
-
 const Recipient = union(enum) {
     target: *Node,
     refused: []const u8,
@@ -4930,7 +4922,7 @@ fn checkRecipient(self: *Loop, sender: ?*Node, number: u32, sending: *const Core
     const target = self.agentNumbered(number) orelse return notSent("there is no agent {d}", arena, .{number});
     const sender_number: ?u32 = if (sender) |by| by.number else null;
     const how: agent_tree.Send = .{
-        .wakes = wakes(sending.payload),
+        .wakes = sending.payload.wake,
         .interrupt = sending.interrupt,
         .allow_self = sending.allow_self,
     };
@@ -4940,11 +4932,6 @@ fn checkRecipient(self: *Loop, sender: ?*Node, number: u32, sending: *const Core
         .stopping => notSent("agent {d} is stopping", arena, .{number}),
         .agent_limit => .{ .refused = "maximum active agents reached" },
     };
-    const needs_model = switch (sending.payload) {
-        .event => false,
-        .post => |raw| raw.wake,
-    };
-    if (needs_model and self.selectionOf(target).isNone()) return .{ .refused = "no model is selected" };
     if (!target.machine().busy() and !self.load(target)) {
         return notSent("could not load agent {d}", arena, .{number});
     }
@@ -4969,47 +4956,24 @@ fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sendin
 fn deliverTo(self: *Loop, sender: ?*Node, target: *Node, sending: *const Core.Sending) Core.Sending.Outcome {
     const was_quiescent = target.machine().quiescent();
     var outcome: Core.Sending.Outcome = .sent;
-    if (wakes(sending.payload) and was_quiescent and target.machine().waitsForPrompt()) {
+    if (sending.payload.wake and was_quiescent and target.machine().waitsForPrompt()) {
         outcome = .held;
-    } else if (wakes(sending.payload) or !was_quiescent) {
+    } else if (sending.payload.wake or !was_quiescent) {
         if (sender) |by| if (isBelow(target, by)) {
             outcome = .{ .below = !was_quiescent };
         };
     }
 
-    const result = switch (sending.payload) {
-        .event => |raw_event| self.deliverSentEvent(target, raw_event, sending.interrupt, outcome),
-        .post => |raw_post| self.deliverPost(sender, target, raw_post, sending.interrupt, outcome),
-    };
+    const result = self.deliverPost(sender, target, sending.payload, sending.interrupt, outcome);
     if (target.machine().quiescent()) self.finishWork(target);
     return result;
-}
-
-fn deliverSentEvent(
-    self: *Loop,
-    target: *Node,
-    raw_event: Core.Sending.EventPayload,
-    interrupt_now: bool,
-    outcome: Core.Sending.Outcome,
-) Core.Sending.Outcome {
-    const given: provider.Event = .{ .source = raw_event.source, .text = raw_event.text };
-    const copy = given.dupe(self.core.gpa) catch {
-        return .{ .failed = "out of memory" };
-    };
-    self.deliverEvent(target, .{
-        .input = .{ .event = copy },
-        .run_if_idle = raw_event.run_if_idle,
-        .visible = raw_event.visible,
-    });
-    if (interrupt_now and target.events.items.len > 0) _ = self.steer(target);
-    return outcome;
 }
 
 fn deliverPost(
     self: *Loop,
     sender: ?*Node,
     target: *Node,
-    raw_post: Core.Sending.PostPayload,
+    raw_post: Core.Sending.Payload,
     interrupt_now: bool,
     outcome: Core.Sending.Outcome,
 ) Core.Sending.Outcome {
@@ -5322,7 +5286,7 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     const sending: Core.Sending = .{
         .sender = parent.id,
         .to = &.{child.number},
-        .payload = .{ .post = .{ .text = spawn.task, .origin = .agent } },
+        .payload = .{ .text = spawn.task, .origin = .agent },
         .arena = spawn.arena,
     };
     spawn.send_outcome = self.sendOne(parent, child.number, &sending);
