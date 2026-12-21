@@ -56,7 +56,7 @@ jig.on("turn_start", function(ctx, event)
   local hit_time = M.minutes and (ctx.now - state.quiet_since) >= M.minutes * 60
   if hit_calls or hit_time then
     state.nudged = true
-    table.insert(event.events, { source = "progress", text = M.message })
+    table.insert(event.messages, { name = "progress.nudge", text = M.message })
   end
 end)
 

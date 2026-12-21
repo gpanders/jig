@@ -207,14 +207,14 @@ jig.tool.namespaces = {}
 ---@field parameters table JSON Schema object for tool arguments.
 ---@field prompt string[] Guidelines added to the system prompt.
 
----@class jig.event.TurnEvent Ephemeral event appended to one turn without entering history or UI transcripts.
----@field source? string Event source name. Defaults to `"hook"`.
----@field text string Event text sent to the model.
+---@class jig.event.TurnMessage Message appended to one turn without entering history or UI transcripts.
+---@field name? string `namespace.name`. The `jig` namespace is reserved.
+---@field text string Text sent to the model.
 
 ---@class jig.event.TurnStart
 ---@field prompt table<string, jig.Section> System prompt sections for the turn. `jig` contains Jig's own sections: lines are the base prompt and subsections are `agents`, `context`, `directory`, `docs`, `sandbox` and `skills`. After hooks run, Jig adds `tools` to `jig`.
 ---@field tools table<string, jig.event.Tool> Offered tools keyed by name. Set a tool to nil to omit it from the turn. Hooks cannot add new tools.
----@field events (string|jig.event.TurnEvent)[] Ephemeral events appended at the tail of this turn only. Never stored in history or shown in UIs. Strings use source `"hook"`.
+---@field messages (string|jig.event.TurnMessage)[] Messages appended at the tail of this turn only. Never stored in history or shown in UIs. A string is a message without a name.
 
 ---@class jig.event.TurnEnd
 ---@field usage? jig.ModelUsage Tokens from the final model request in this turn.
@@ -276,8 +276,8 @@ function jig.converter(converter) end
 ---is reserved.
 ---
 ---`turn_start` runs before each turn's model request and can edit sections in
----`event.prompt`, tools in `event.tools`, and ephemeral tail events in
----`event.events` for that turn.
+---`event.prompt`, tools in `event.tools`, and the messages appended to the
+---request in `event.messages` for that turn.
 ---`turn_end` runs when a turn ends, after the model's reply and any tool calls
 ---finish, including after an interrupt.
 ---`tool_call` can return a string reason to block the call, or a dialog

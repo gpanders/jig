@@ -1059,7 +1059,7 @@ fn buildPrompt(self: *const Session, arena: std.mem.Allocator, run: tools.Contex
         }
     }
     const system = try system_prompt.render(arena, try system_prompt.withTools(arena, shown.sections, prompted));
-    return .{ .system = system, .tools = direct, .offered = shown.tools, .events = shown.events };
+    return .{ .system = system, .tools = direct, .offered = shown.tools, .messages = shown.messages };
 }
 
 /// One run's model check, prompt, reply and compaction. `execute` reads and
@@ -1092,8 +1092,8 @@ pub const Prompt = struct {
     tools: tools.Set = .empty,
     /// All tools surviving `turn_start` hooks, including `lua`-only tools.
     offered: tools.Set = .empty,
-    /// Ephemeral events appended at the tail of this request only.
-    events: []const provider.Event = &.{},
+    /// Messages appended at the tail of this request only.
+    messages: []const provider.Posted = &.{},
 };
 
 pub const Summarized = struct {
@@ -1288,12 +1288,12 @@ fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
     const stream = &ctx.stream.?;
     defer ctx.request_usage = stream.usage;
     const history_messages = self.history.items(.message);
-    const messages = if (ctx.prompt.events.len == 0)
+    const messages = if (ctx.prompt.messages.len == 0)
         history_messages
     else blk: {
-        const joined = try stream.arena.allocator().alloc(Message, history_messages.len + ctx.prompt.events.len);
+        const joined = try stream.arena.allocator().alloc(Message, history_messages.len + ctx.prompt.messages.len);
         @memcpy(joined[0..history_messages.len], history_messages);
-        for (joined[history_messages.len..], ctx.prompt.events) |*dst, ev| dst.* = .{ .event = ev };
+        for (joined[history_messages.len..], ctx.prompt.messages) |*dst, posted| dst.* = .{ .post = posted };
         break :blk joined;
     };
     const span = trace.begin("agent.reply");

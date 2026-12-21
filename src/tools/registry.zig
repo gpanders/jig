@@ -41,9 +41,9 @@ pub const Prompt = struct {
     /// Tools offered in order. Hooks can remove or edit tool definitions but
     /// cannot add new ones.
     tools: tools.Set = .empty,
-    /// Ephemeral events appended at the tail of this request only. Never stored
-    /// in conversation history or sent to UIs.
-    events: []const provider.Event = &.{},
+    /// Messages appended at the tail of this request only. Never stored in
+    /// conversation history or sent to UIs.
+    messages: []const provider.Posted = &.{},
     run: tools.Context.Metadata = .{},
     /// Stops the hooks when the agent of the turn stops. Null leaves them to
     /// the host's latch.

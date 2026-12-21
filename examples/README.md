@@ -20,8 +20,8 @@ Copy any module to the configuration directory (`$XDG_CONFIG_HOME/jig`, default 
 | [hooks/redact.lua](hooks/redact.lua) | Redacting secrets in a `tool_result` hook. |
 | [hooks/timing.lua](hooks/timing.lua) | Sharing state between `run_start` and `run_end`, and calling `jig.notify`. |
 | [hooks/project.lua](hooks/project.lua) | Finding a jj or git project root using custom extension events (`project.resolve`). |
-| [hooks/progress.lua](hooks/progress.lua) | Nudging an agent for a progress note using `ctx.history()` and `event.events`. |
-| [hooks/changed-files.lua](hooks/changed-files.lua) | Noting the files that changed since the model read them, using `tool_result`, `jig.fs.stat()`, and `event.events`. |
+| [hooks/progress.lua](hooks/progress.lua) | Nudging an agent for a progress note using `ctx.history()` and `event.messages`. |
+| [hooks/changed-files.lua](hooks/changed-files.lua) | Noting the files that changed since the model read them, using `tool_result`, `jig.fs.stat()`, and `event.messages`. |
 | [hooks/auto-title.lua](hooks/auto-title.lua) | Generating a session title from the first prompt using `ctx.history()`, `jig.models.text()`, and `ctx.set("title", ...)`. |
 | [hooks/idle-compact.lua](hooks/idle-compact.lua) | Compacting an idle agent when its context exceeds a threshold, using `ctx.usage()`, `ctx.after()`, and `ctx.compact()`. |
 | [web/](web/README.md) | Documentation for the built-in browser UI (`jig web`) and [web/init.lua](web/init.lua), which registers a command-palette action (`web`) that launches `jig web --attach <session>`. |

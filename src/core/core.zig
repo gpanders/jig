@@ -15006,7 +15006,7 @@ test "compaction does not run turn_start or turn_end hooks" {
             fn onStart(ctx: ?*anyopaque, arena: std.mem.Allocator, prompt: *Prompt, _: *Diagnostics) anyerror!void {
                 const self: *Self = @ptrCast(@alignCast(ctx.?));
                 _ = self.starts.fetchAdd(1, .seq_cst);
-                prompt.events = try arena.dupe(provider.Event, &.{.{ .source = "hook", .text = "ephemeral" }});
+                prompt.messages = try arena.dupe(provider.Posted, &.{.{ .text = "ephemeral" }});
             }
 
             fn onEnd(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {

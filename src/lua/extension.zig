@@ -6435,7 +6435,7 @@ const BeforeState = struct {
     prompt: *registry.Prompt,
     prompt_touched: bool = false,
     tools_touched: bool = false,
-    events_touched: bool = false,
+    messages_touched: bool = false,
     tools_dirty: bool = false,
     slots: []ToolSlot = &.{},
     box: ?*BeforeBox = null,
@@ -6574,15 +6574,29 @@ fn beforeEventIndex(state_or_null: ?State) callconv(.c) c_int {
         pushLazyToolsTable(state, before, box_idx);
         c.lua_remove(state, box_idx);
         c.lua_remove(state, box_idx - 1);
-    } else if (std.mem.eql(u8, key, "events")) {
-        if (before.events_touched) return 0;
-        before.events_touched = true;
-        lua.push(state, before.prompt.events);
+    } else if (std.mem.eql(u8, key, "messages")) {
+        if (before.messages_touched) return 0;
+        before.messages_touched = true;
+        pushMessages(state, before.prompt.messages);
     } else return 0;
     lua.pushString(state, key);
     c.lua_pushvalue(state, -2);
     c.lua_rawset(state, 1);
     return 1;
+}
+
+fn pushMessages(state: State, messages: []const provider.Posted) void {
+    lua.createArray(state, messages.len);
+    for (messages, 1..) |message, index| {
+        c.lua_createtable(state, 0, 2);
+        if (message.name.len > 0) {
+            lua.pushString(state, message.name);
+            c.lua_setfield(state, -2, "name");
+        }
+        lua.pushString(state, message.text);
+        c.lua_setfield(state, -2, "text");
+        c.lua_rawseti(state, -2, @intCast(index));
+    }
 }
 
 fn beforeEventNewIndex(state_or_null: ?State) callconv(.c) c_int {
@@ -6593,8 +6607,8 @@ fn beforeEventNewIndex(state_or_null: ?State) callconv(.c) c_int {
                 before.prompt_touched = true;
             } else if (std.mem.eql(u8, key, "tools")) {
                 before.tools_touched = true;
-            } else if (std.mem.eql(u8, key, "events")) {
-                before.events_touched = true;
+            } else if (std.mem.eql(u8, key, "messages")) {
+                before.messages_touched = true;
             }
         }
     };
@@ -6608,7 +6622,7 @@ fn beforeEventPairs(state_or_null: ?State) callconv(.c) c_int {
         inline for (.{
             .{ "prompt", "prompt_touched" },
             .{ "tools", "tools_touched" },
-            .{ "events", "events_touched" },
+            .{ "messages", "messages_touched" },
         }) |pair| {
             if (!@field(before, pair[1])) {
                 _ = c.lua_getfield(state, 1, pair[0]);
@@ -6840,44 +6854,45 @@ const HookRun = struct {
             prompt.tools = self.readTools(state, before);
             c.lua_settop(state, 1);
         }
-        if (before.events_touched) {
-            lua.pushString(state, "events");
+        if (before.messages_touched) {
+            lua.pushString(state, "messages");
             if (c.lua_rawget(state, 1) != c.LUA_TTABLE) {
-                lua.raise(state, "event.events must be a table", .{});
+                lua.raise(state, "event.messages must be a table", .{});
             }
-            prompt.events = self.readEvents(state, c.lua_gettop(state));
+            prompt.messages = self.readMessages(state, c.lua_gettop(state));
         }
     }
 
-    fn readEvents(self: *HookRun, state: State, table: c_int) []const provider.Event {
+    fn readMessages(self: *HookRun, state: State, table: c_int) []const provider.Posted {
         const len = c.lua_rawlen(state, table);
         if (len == 0) return &.{};
-        const out = self.arena.alloc(provider.Event, len) catch outOfMemory(state);
+        const out = self.arena.alloc(provider.Posted, len) catch outOfMemory(state);
         for (out, 1..) |*slot, index| {
             const kind = c.lua_rawgeti(state, table, @intCast(index));
             defer c.lua_settop(state, table);
             switch (kind) {
-                c.LUA_TSTRING => {
-                    slot.* = .{ .source = "hook", .text = utf8Text(state, self.arena, lua.string(state, -1).?) };
-                },
+                c.LUA_TSTRING => slot.* = .{ .text = utf8Text(state, self.arena, lua.string(state, -1) orelse "") },
                 c.LUA_TTABLE => {
                     const entry = c.lua_gettop(state);
                     if (c.lua_getfield(state, entry, "text") != c.LUA_TSTRING) {
-                        lua.raise(state, "event.events[{d}].text must be a string", .{index});
+                        lua.raise(state, "event.messages[{d}].text must be a string", .{index});
                     }
-                    const text = utf8Text(state, self.arena, lua.string(state, -1).?);
+                    const text = utf8Text(state, self.arena, lua.string(state, -1) orelse "");
                     c.lua_settop(state, entry);
-                    const source = switch (c.lua_getfield(state, entry, "source")) {
-                        c.LUA_TNIL => "hook",
+                    const name: []const u8 = switch (c.lua_getfield(state, entry, "name")) {
+                        c.LUA_TNIL => "",
                         c.LUA_TSTRING => blk: {
-                            const raw = lua.string(state, -1).?;
-                            break :blk if (raw.len > 0) utf8Text(state, self.arena, raw) else "hook";
+                            const raw = lua.string(state, -1) orelse "";
+                            if (!protocol.isPostName(raw)) {
+                                lua.raise(state, "event.messages[{d}].name must be namespace.name", .{index});
+                            }
+                            break :blk self.arena.dupe(u8, raw) catch outOfMemory(state);
                         },
-                        else => lua.raise(state, "event.events[{d}].source must be a string", .{index}),
+                        else => lua.raise(state, "event.messages[{d}].name must be a string", .{index}),
                     };
-                    slot.* = .{ .source = source, .text = text };
+                    slot.* = .{ .name = name, .text = text };
                 },
-                else => lua.raise(state, "event.events[{d}] must be a string or a table with text", .{index}),
+                else => lua.raise(state, "event.messages[{d}] must be a string or a table with text", .{index}),
             }
         }
         return out;
@@ -9161,10 +9176,7 @@ test "Lua hooks handle turn_start, turn_end, tool_call, tool_result, run_start, 
         try t.loadClean(
             \\started, ended, turns_ended = 0, 0, 0
             \\assert(not pcall(jig.on, "before_request", function() end))
-            \\jig.on("turn_start", function(_, event)
-            \\  assert(event.messages == nil)
-            \\  table.insert(event.prompt.jig, "Be kind.")
-            \\end)
+            \\jig.on("turn_start", function(_, event) table.insert(event.prompt.jig, "Be kind.") end)
             \\jig.on("turn_start", function(_, event) table.insert(event.prompt.jig, "Twice.") end)
             \\jig.on("turn_end", function(_, event)
             \\  if turns_ended == 0 then assert(event.usage.output == 0) else assert(event.usage == nil) end
@@ -9702,7 +9714,7 @@ test "lazy turn_start event supports pairs, replacements, nil validation, and po
             \\jig.on("turn_start", function(_, event)
             \\  local event_keys = {}
             \\  for k in pairs(event) do event_keys[k] = true end
-            \\  assert(event_keys.prompt and event_keys.tools and event_keys.events)
+            \\  assert(event_keys.prompt and event_keys.tools and event_keys.messages)
             \\
             \\  local tool_keys = {}
             \\  for k in pairs(event.tools) do tool_keys[k] = true end
@@ -15595,7 +15607,7 @@ test "ctx.history sees the prompt or task in run_start, pre-compaction entries, 
     , "=test");
 }
 
-test "turn_start event.events appends ephemeral events to one request without entering history or UI" {
+test "turn_start event.messages appends messages to one request without entering history or UI" {
     var t: TestHost = undefined;
     try t.init(testing.io, .{});
     defer t.deinit();
@@ -15603,29 +15615,35 @@ test "turn_start event.events appends ephemeral events to one request without en
     try t.loadClean(
         \\calls = 0
         \\saw_from_first = nil
-        \\events_in_history = nil
+        \\posts_in_history = nil
         \\jig.tool { name = "ping", execute = function() return "pong" end }
         \\jig.on("turn_start", function(_, event)
         \\  calls = calls + 1
         \\  if calls == 1 then
-        \\    table.insert(event.events, "first note")
-        \\    table.insert(event.events, { source = "nudge", text = "second note" })
+        \\    table.insert(event.messages, "first note")
+        \\    table.insert(event.messages, { name = "test.nudge", text = "second note" })
         \\  end
         \\end)
         \\jig.on("turn_start", function(_, event)
         \\  if calls == 1 then
-        \\    saw_from_first = #event.events .. ":" .. event.events[1].source .. ":" .. event.events[2].source
-        \\    table.insert(event.events, { text = "third note" })
+        \\    local first, second = event.messages[1], event.messages[2]
+        \\    saw_from_first = #event.messages .. ":" .. tostring(first.name) .. ":" .. first.text .. ":" .. second.name
+        \\    table.insert(event.messages, { text = "third note" })
         \\  end
         \\end)
         \\jig.on("turn_start", function(_, event)
         \\  if calls == 1 then
-        \\    event.events = { 123 }
+        \\    event.messages = { 123 }
+        \\  end
+        \\end)
+        \\jig.on("turn_start", function(_, event)
+        \\  if calls == 1 then
+        \\    event.messages = { { name = "jig.note", text = "reserved" } }
         \\  end
         \\end)
         \\jig.on("run_end", function(ctx)
-        \\  local _, n = ctx.history({ kind = "event" })
-        \\  events_in_history = n
+        \\  local _, n = ctx.history({ kind = "post" })
+        \\  posts_in_history = n
         \\end)
     );
     const made = t.builder.registry();
@@ -15677,29 +15695,24 @@ test "turn_start event.events appends ephemeral events to one request without en
     }));
     try log.waitForRunEnds(1);
 
-    // Request 1 gets the 3 events appended at the tail (the 3rd failing hook leaves them intact).
     const first = script.requests.items[0].messages;
     try testing.expectEqual(4, first.len);
     try testing.expectEqualStrings("go", first[0].user.text);
-    try testing.expectEqualStrings("hook", first[1].event.source);
-    try testing.expectEqualStrings("first note", first[1].event.text);
-    try testing.expectEqualStrings("nudge", first[2].event.source);
-    try testing.expectEqualStrings("second note", first[2].event.text);
-    try testing.expectEqualStrings("hook", first[3].event.source);
-    try testing.expectEqualStrings("third note", first[3].event.text);
+    try testing.expectEqualDeep(provider.Posted{ .text = "first note" }, first[1].post);
+    try testing.expectEqualDeep(provider.Posted{ .name = "test.nudge", .text = "second note" }, first[2].post);
+    try testing.expectEqualDeep(provider.Posted{ .text = "third note" }, first[3].post);
 
-    // Request 2 has only user, assistant, and tool_result; ephemeral events do not carry over.
     const second = script.requests.items[1].messages;
     try testing.expectEqual(3, second.len);
     try testing.expectEqualStrings("pong", second[2].tool_result.text);
 
-    // UI transcript received no event messages, and the journal recorded no event records.
-    for (log.events.items) |msg| try testing.expect(msg != .event);
+    for (log.events.items) |msg| try testing.expect(msg != .event and msg != .user_message or
+        std.mem.eql(u8, msg.user_message.text, "go"));
     const snap = try journal.snapshot(t.dir.arena());
-    try testing.expect(std.mem.find(u8, snap, "\"type\":\"event\"") == null);
+    try testing.expect(std.mem.find(u8, snap, "note") == null);
     try t.host.vm.run(
-        \\assert(saw_from_first == "2:hook:nudge", tostring(saw_from_first))
-        \\assert(events_in_history == 0, tostring(events_in_history))
+        \\assert(saw_from_first == "2:nil:first note:test.nudge", tostring(saw_from_first))
+        \\assert(posts_in_history == 0, tostring(posts_in_history))
     , "=test");
 }
 
@@ -15773,7 +15786,7 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
         const hasProgress = struct {
             fn check(messages: []const provider.Message) bool {
                 for (messages) |msg| switch (msg) {
-                    .event => |ev| if (std.mem.eql(u8, ev.source, "progress")) return true,
+                    .post => |posted| if (std.mem.eql(u8, posted.name, "progress.nudge")) return true,
                     else => {},
                 };
                 return false;
@@ -16058,8 +16071,8 @@ test "examples/hooks/changed-files.lua notes files that changed since the model 
             fn of(messages: []const provider.Message) ?[]const u8 {
                 var found: ?[]const u8 = null;
                 for (messages) |msg| switch (msg) {
-                    .event => |ev| if (std.mem.eql(u8, ev.source, "changed-files")) {
-                        found = ev.text;
+                    .post => |posted| if (std.mem.eql(u8, posted.name, "changed_files.note")) {
+                        found = posted.text;
                     },
                     else => {},
                 };

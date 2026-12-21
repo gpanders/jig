@@ -50,7 +50,7 @@ jig.on("turn_start", function(ctx, event)
     text = "[" .. #names .. " files you read changed since you read them: " .. list
       .. ". Read them again before you edit them.]"
   end
-  table.insert(event.events, { source = "changed-files", text = text })
+  table.insert(event.messages, { name = "changed_files.note", text = text })
 end)
 
 return M

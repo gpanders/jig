@@ -340,7 +340,7 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 
 | Event | `event` | To change the outcome |
 | --- | --- | --- |
-| `turn_start` | `prompt`, `tools`, `events` | Change `prompt`, `tools`, or `events`. |
+| `turn_start` | `prompt`, `tools`, `messages` | Change `prompt`, `tools`, or `messages`. |
 | `turn_end` | `usage` when available | None. |
 | `tool_call` | `id`, `origin`, `name`, `args` | Return a reason or a dialog. |
 | `tool_result` | `call`, `details`, `text`, `is_error` | Change `text` or `is_error`. |
@@ -391,11 +391,11 @@ jig.on("turn_start", function(_, event)
 end)
 ```
 
-`event.events` is a list of ephemeral events appended at the tail of this turn only. Each entry is a string (using source `"hook"`) or `{ source = "...", text = "..." }` (where `source` defaults to `"hook"`). The model receives each entry as `<event source="...">...</event>` after the conversation messages. Ephemeral events are not stored in the session journal, do not appear in `ctx.history()`, and are not shown in UI transcripts.
+`event.messages` is a list of messages appended at the tail of this turn only. Each entry is a string or `{ name = "namespace.name", text = "..." }`, where `name` is optional and the `jig` namespace is reserved. The model receives each entry in `<message>` tags after the conversation messages. The tags carry the entry's `name` when it has one. These messages are not stored in the session journal, do not appear in `ctx.history()`, and are not shown in UI transcripts.
 
 ```lua
 jig.on("turn_start", function(_, event)
-  table.insert(event.events, { source = "reminder", text = "Keep your reply brief." })
+  table.insert(event.messages, { name = "reminder.brief", text = "Keep your reply brief." })
 end)
 ```
 
