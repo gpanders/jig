@@ -258,9 +258,8 @@ fn settings(a: Allocator, io: Io, plan: Plan) !Str {
         \\}}
         \\jig.agents.default.tools = {{ {s} }}
         \\{s}
-        \\{s}
         \\
-    , .{ std.json.fmt(runner, .{}), provider, plan.case.tools, plan.case.settings, @embedFile("collector.lua") });
+    , .{ std.json.fmt(runner, .{}), provider, plan.case.tools, plan.case.settings });
 }
 
 fn journal(a: Allocator, io: Io, state: Str) !Session {

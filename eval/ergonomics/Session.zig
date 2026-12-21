@@ -30,14 +30,7 @@ test "normalize distinguishes missing usage, zero tokens and background launches
         .is_error = true,
         .time = 2,
     });
-    _ = try journal.toolResult("c", false, .{}, &.{}, 3);
-    _ = try journal.appendPost(.{
-        .id = 0,
-        .parent = null,
-        .time = 4,
-        .name = "eval.result",
-        .data = "{\"id\":\"c\",\"job\":7}",
-    }, 4);
+    _ = try journal.toolResultWithArtifacts("c", false, .{}, &.{}, &.{}, 3, 12, "{\"job\":7}");
     const ended = try journal.appendPost(.{
         .id = 0,
         .parent = null,
@@ -52,6 +45,7 @@ test "normalize distinguishes missing usage, zero tokens and background launches
     try testing.expect(session.turns[0].tokens == null);
     try testing.expectEqual(0, session.turns[1].tokens.?);
     try testing.expectEqualStrings("c", session.calls[1].parent.?);
+    try testing.expect(session.calls[0].facts.recorded);
     try testing.expectEqual(7, session.calls[0].facts.job.?);
     try testing.expectEqual(false, session.calls[0].failed.?);
 }
@@ -80,6 +74,7 @@ pub const Turn = struct {
 };
 
 pub const Facts = struct {
+    recorded: bool = false,
     id: Str = "",
     job: ?u64 = null,
     code: ?i32 = null,
@@ -183,6 +178,7 @@ pub fn normalize(arena: Allocator, file: Journal.File) !Session {
             call.result = r.id;
             call.elapsed_ms = r.elapsed_ms;
             call.text = try bodyText(arena, r.parts);
+            if (r.details.text.len > 0) call.facts = parseFacts(arena, r.details.text);
         },
         else => {},
     };
@@ -225,6 +221,13 @@ fn bodyText(arena: Allocator, parts: anytype) !Str {
     return text.items;
 }
 
+fn parseFacts(arena: Allocator, raw: Str) Facts {
+    const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    var facts = std.json.parseFromSliceLeaky(Facts, arena, raw, opts) catch return .{};
+    facts.recorded = true;
+    return facts;
+}
+
 fn supplement(
     arena: Allocator,
     out: *Session,
@@ -233,6 +236,11 @@ fn supplement(
     ids: std.StringHashMapUnmanaged(u32),
 ) !void {
     var jobs: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+    for (calls, 0..) |call, i| {
+        if (call.facts.job) |job| {
+            if (!std.mem.startsWith(u8, call.name, "job__")) try jobs.put(arena, job, @intCast(i));
+        }
+    }
     for (path) |entry| {
         const name: Str, const data: Str = switch (entry) {
             .post => |post| .{ post.name, post.data orelse continue },
@@ -246,7 +254,8 @@ fn supplement(
             out.config = ctx.config;
         }
         if (!eql(u8, name, "eval.result")) continue;
-        const facts = std.json.parseFromSliceLeaky(Facts, arena, data, opts) catch continue;
+        var facts = std.json.parseFromSliceLeaky(Facts, arena, data, opts) catch continue;
+        facts.recorded = true;
         const index = ids.get(facts.id) orelse blk: {
             if (out.meta.parent) |parent| {
                 const agent_id = try arena.print("{s}/{s}", .{ parent, out.id });
@@ -262,8 +271,8 @@ fn supplement(
             }
             continue;
         };
-        calls[index].facts = facts;
-        if (facts.job) |job| {
+        if (!calls[index].facts.recorded) calls[index].facts = facts;
+        if (calls[index].facts.job) |job| {
             if (!std.mem.startsWith(u8, calls[index].name, "job__")) try jobs.put(arena, job, index);
         }
     }
@@ -373,4 +382,42 @@ test "normalize sums turn usage across retries and keeps auxiliary usage out of 
     try testing.expectEqual(3, session.usage.len);
     try testing.expectEqual(@as(?u64, 35), session.turns[0].tokens);
     try testing.expectEqual(@as(?f64, 0.75), session.turns[0].cost_usd);
+}
+
+test "normalize reads native args and details from child tool_call and tool_result records" {
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var journal: Journal = undefined;
+    try journal.createMemory(arena, testing.io, "/tmp");
+    defer journal.close();
+    _ = try journal.assistant("m", .{
+        .text = "",
+        .tool_calls = &.{.{ .id = "c1", .name = "lua", .args_json = "{}" }},
+    }, &.{.nothing}, 1);
+    _ = try journal.toolCallRecord(&.{
+        .call_id = "c1/1",
+        .parent_call_id = "c1",
+        .name = "read",
+        .args = "{\"path\":\"a.zig\",\"offset\":1}",
+        .shown = .nothing,
+        .time = 2,
+    });
+    _ = try journal.toolResultRecord(&.{
+        .call_id = "c1/1",
+        .parent_call_id = "c1",
+        .is_error = false,
+        .time = 2,
+        .elapsed_ms = 5,
+        .details = "{\"offset\":1,\"last\":10,\"truncated\":true}",
+    });
+    _ = try journal.toolResultWithArtifacts("c1", false, .{}, &.{}, &.{}, 3, 9, "");
+    const session = try normalize(arena, try Journal.read(arena, try journal.snapshot(arena)));
+    try testing.expectEqual(2, session.calls.len);
+    try testing.expectEqualStrings("c1", session.calls[1].parent.?);
+    try testing.expect(session.calls[1].parsed);
+    try testing.expectEqualStrings("a.zig", session.calls[1].input.path);
+    try testing.expect(session.calls[1].facts.recorded);
+    try testing.expectEqual(@as(?u64, 10), session.calls[1].facts.last);
+    try testing.expectEqual(@as(?bool, true), session.calls[1].facts.truncated);
 }

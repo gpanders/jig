@@ -20,7 +20,7 @@ test "a kill reason from the collector decides the failure over the result text"
         .id = "a",
         .failed = true,
         .text = "retrying: aborted by user\n[timed out after 5s, killed, elapsed 5.00s]",
-        .facts = .{ .id = "a", .killed = .timed_out },
+        .facts = .{ .recorded = true, .killed = .timed_out },
     };
     try std.testing.expectEqual(.timeout, classify(killed).?);
     var interrupted = killed;
@@ -29,14 +29,14 @@ test "a kill reason from the collector decides the failure over the result text"
     try std.testing.expectEqual(.aborted, classify(interrupted).?);
 }
 
-test "result text that mentions a timeout is not a timeout when the collector recorded the call" {
+test "result text that mentions a timeout is not a timeout when structured details are recorded" {
     const call: Session.Call = .{
         .name = "lua",
         .turn = 0,
         .id = "a",
         .failed = true,
         .text = "script error: lock wait timed out, request aborted",
-        .facts = .{ .id = "a", .code = 1 },
+        .facts = .{ .recorded = true, .code = 1 },
     };
     try std.testing.expectEqual(.unknown_failure, classify(call).?);
 }
@@ -71,7 +71,7 @@ pub fn classify(call: Session.Call) ?Episode.Kind {
         .aborted, .stopped => .aborted,
     };
     const text = call.text;
-    if (call.facts.id.len == 0) {
+    if (!call.facts.recorded) {
         if (has(u8, text, "aborted by user") != null or has(u8, text, "stopped by user") != null) return .aborted;
         if (has(u8, text, "timed out") != null) return .timeout;
     }

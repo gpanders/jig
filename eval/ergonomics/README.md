@@ -21,13 +21,11 @@ A truncated final line counts as partial. Check the skipped and partial counts.
 
 ## Collection
 
-The analyzer reads native journal records. To capture structured results,
-load [collector.lua](collector.lua) from your init.lua. For example, copy it
-to the config directory as `ergonomics.lua` and use `require("ergonomics")`.
-It records the call ID and the job, exit code, kill reason, signal, and
-read range fields. It ignores extension calls. It sends no requests.
-Without these records, timeouts and aborts are classified from the result
-text.
+The analyzer reads native journal records, including the structured
+`details` recorded on `tool_result` entries (job ID, exit
+code, kill reason, signal, and read range fields). For older journals without
+structured details, timeouts, aborts, and read continuations fall back to
+result text matching.
 
 To label a local experiment, register a hook with fixed revision and
 configuration identifiers. Use a fresh session for each configuration.

@@ -180,7 +180,7 @@ pub fn include(self: *Report, arena: Allocator, session: Session, episodes: []co
             if (call.failed != null) self.nested_results += 1;
             if (call.failed == true) self.nested_errors += 1;
         }
-        if (call.facts.id.len != 0) self.projections += 1;
+        if (call.facts.recorded) self.projections += 1;
         if (call.elapsed_ms) |ms| self.tool_ms.add(ms);
         if (call.facts.job != null and !std.mem.startsWith(u8, call.name, "job__")) {
             self.jobs += 1;
