@@ -5275,16 +5275,24 @@ fn restoreChildren(self: *Loop, resuming: ?*Core.Resuming) void {
     const core = self.core;
     const dir = core.session_dir orelse return;
     const numbers = Journal.agentNumbers(core.gpa, core.io, dir, core.id) catch {
-        core.sendNotice(.err, "out of memory; child agents of the session could not be restored");
+        self.sendNotice(.err, "out of memory; child agents of the session could not be restored");
         return;
     };
     defer core.gpa.free(numbers);
     for (numbers) |number| {
-        const restored = core.restoreAgent(number) orelse continue;
+        const restored = (core.restoreAgent(number) catch |err| {
+            var buffer: [128]u8 = undefined;
+            const text = std.mem.print(&buffer, "cannot read the session file of agent {d}: {t}", .{
+                number,
+                err,
+            }) catch "cannot read the session file of an agent";
+            self.sendNotice(.err, text);
+            continue;
+        }) orelse continue;
         defer deep.deinit(core.gpa, restored.jobs);
         const child = self.addRestored(restored.session) catch {
             restored.session.destroy();
-            core.sendNotice(.err, "out of memory; a child agent of the session is missing");
+            self.sendNotice(.err, "out of memory; a child agent of the session is missing");
             continue;
         };
         if (restored.resume_run) setFact(child, .restored);
@@ -5296,7 +5304,7 @@ fn restoreChildren(self: *Loop, resuming: ?*Core.Resuming) void {
 fn restoreAll(self: *Loop) void {
     const core = self.core;
     const resuming = core.gpa.create(Core.Resuming) catch {
-        core.sendNotice(.err, "out of memory; jobs could not resume");
+        self.sendNotice(.err, "out of memory; jobs could not resume");
         return self.restoreChildren(null);
     };
     resuming.* = .{ .arena = .init(core.gpa) };
@@ -5334,7 +5342,7 @@ fn addResuming(self: *Loop, resuming: *Core.Resuming, owner: *Node, jobs: []cons
         return;
     }
     self.markResumingOwner(owner, added);
-    self.core.sendNotice(.err, "out of memory; jobs could not resume");
+    self.sendNotice(.err, "out of memory; jobs could not resume");
 }
 
 fn markResumingOwner(self: *Loop, owner: *Node, added: usize) void {
@@ -5361,7 +5369,7 @@ fn startResuming(self: *Loop, resuming: *Core.Resuming) void {
     if (had_calls) {
         if (self.workers.start(core.io, Core.resumeJobsWorker, .{ core, resuming })) |_| {
             return;
-        } else |_| core.sendNotice(.err, "jobs could not resume: no task is free");
+        } else |_| self.sendNotice(.err, "jobs could not resume: no task is free");
     }
     resuming.deinit(core.gpa);
     if (had_calls) self.finishResumingJobs();

@@ -4761,14 +4761,14 @@ pub const Core = struct {
         jobs: []const Journal.Restart.Job,
     };
 
-    pub fn restoreAgent(self: *Core, number: u32) ?RestoredAgent {
+    pub fn restoreAgent(self: *Core, number: u32) !?RestoredAgent {
         const gpa = self.gpa;
         const dir = self.session_dir orelse return null;
-        const file = gpa.create(Journal) catch return self.cannotRestore(number, error.OutOfMemory);
+        const file = try gpa.create(Journal);
         var loaded = file.openAgent(gpa, self.io, dir, self.id, number, null) catch |err| {
             gpa.destroy(file);
             if (err == error.FileNotFound) return null;
-            return self.cannotRestore(number, err);
+            return err;
         };
         defer loaded.deinit(gpa);
         var keep_file = false;
@@ -4789,13 +4789,12 @@ pub const Core = struct {
         const arena = arena_state.allocator();
         const place = parent.place;
         const name = loaded.meta.agent orelse agents.default.name;
-        const inherited = resolveRestoredAgent(arena, parent, place, name) catch
-            return self.cannotRestore(number, error.OutOfMemory);
+        const inherited = try resolveRestoredAgent(arena, parent, place, name);
         const selection = self.restoredSelection(&inherited, caller, parent.selection, loaded.selection);
-        const jobs = owned_mem.dupe(gpa, loaded.restart_jobs) catch
-            return self.cannotRestore(number, error.OutOfMemory);
+        const jobs = try owned_mem.dupe(gpa, loaded.restart_jobs);
+        errdefer owned_mem.deinit(gpa, jobs);
         const resume_run = loaded.resume_run;
-        const session = Session.restore(self, .{
+        const session = try Session.restore(self, .{
             .number = number,
             .caller = caller,
             .call_id = loaded.meta.call orelse "",
@@ -4807,10 +4806,7 @@ pub const Core = struct {
             .place = place,
             .file = file,
             .loaded = &loaded,
-        }) catch {
-            owned_mem.deinit(gpa, jobs);
-            return self.cannotRestore(number, error.OutOfMemory);
-        };
+        });
         keep_file = true;
         self.addRestoredUsage(session);
         return .{ .session = session, .resume_run = resume_run, .jobs = jobs };
@@ -4852,14 +4848,6 @@ pub const Core = struct {
             }
         }
         return selection;
-    }
-
-    fn cannotRestore(self: *Core, number: u32, err: anyerror) ?RestoredAgent {
-        var buffer: [128]u8 = undefined;
-        const text = std.mem.print(&buffer, "cannot read the session file of agent {d}: {t}", .{ number, err }) catch
-            "cannot read the session file of an agent";
-        self.sendNotice(.err, text);
-        return null;
     }
 
     /// Adds the usage of the restored session `child` to the agents above it,
@@ -17414,6 +17402,59 @@ test "a new child agent skips ids whose files exist" {
         try testing.expect(std.mem.find(u8, woken[woken.len - 1].post.text, "agent 2 finished") != null);
         const text = try tmp.dir.readFileAlloc(io, session_id ++ "/agents/2.jsonl", arena, .limited(1 << 16));
         try testing.expect(std.mem.find(u8, text, "look") != null);
+    }
+}
+
+test "restoring more unreadable child session files than the event queue holds does not deadlock" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var tmp = try helpers.TempDir.init(io);
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, session_id ++ "/agents");
+        const count = @typeInfo(@FieldType(Core, "events_buffer")).array.len + 6;
+        for (1..count + 1) |number| {
+            const path = try arena.print("{s}/agents/{d}.jsonl", .{ session_id, number });
+            try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "" });
+        }
+        var script: Scripted = .init(io, &.{});
+        defer script.deinit();
+        var options = testOptions(&.{});
+        options.providers = &.{named(script.asProvider())};
+        options.session_id = session_id;
+        options.session_dir = tmp.dir;
+        const core = try Core.init(testing.allocator, io, options);
+        defer core.deinit();
+        try core.start();
+
+        var log: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+        defer log.deinit();
+        const link = try core.connect(log.deliveries(), null);
+        defer link.close();
+        try testing.expect(link.requests().send(.{
+            .id = 1,
+            .method = .{ .attach = .{ .version = protocol.version } },
+        }));
+        try log.waitFor(.response, 1);
+        try testing.expect(link.requests().send(.{
+            .id = 2,
+            .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
+        }));
+        try log.waitFor(.notice, 1);
+
+        var notices: usize = 0;
+        for (log.events.items) |msg| {
+            if (msg == .notice and
+                std.mem.find(u8, msg.notice.text(), "cannot read the session file of agent") != null)
+            {
+                notices += 1;
+            }
+        }
+        try testing.expect(notices > 0);
     }
 }
 
