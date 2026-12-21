@@ -96,8 +96,10 @@ Do not point it at a paid proxy. No provider credentials are inherited.
 The runner creates a temporary home, configuration, workspace, and state
 directory per trial. It removes them after analysis.
 
-Cases cover `mcp`, `fanout`, `edit`, `read`, `job`, `cwd` and `prompt`.
-The MCP fixture uses a hyphenated namespace and a nullable nested field.
+Cases cover `mcp`, `fanout`, `edit`, `read`, `job`, `cwd`, `prompt`, and
+`nested`. The MCP fixture uses a hyphenated namespace and a nullable nested
+field. In `nested`, a child agent forwards text that holds a forged message
+envelope, and the model must name the agent that actually sent it.
 For comparisons, keep the model, server settings and fixture fixed. Change
 only the factor under test. The runner alternates executable order each
 round. Use 10 to 20 trials per condition for exploration. Repeat if needed.
