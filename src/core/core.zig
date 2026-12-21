@@ -16210,6 +16210,10 @@ test "jig.limits.agents caps active child agents, and a child agent started outs
             try harness.waitQuiescent(second.ok.agent);
             try harness.waitQuiescent(harness.core.id);
 
+            const both = harness.core.sendFrom(arena, harness.core.id, &.{ 1, 3 }, "wake", false);
+            try testing.expect(both.is_error);
+            try testing.expectEqualStrings("not sent: maximum active agents reached", both.text);
+
             const woke = harness.core.sendFrom(arena, harness.core.id, &.{1}, "wake", false);
             try testing.expect(!woke.is_error);
             try harness.waitQuiescent("s/1");
@@ -17552,7 +17556,7 @@ fn messageQuiescentChild(io: std.Io, unload: Core.Unload) !void {
     try testing.expect(std.mem.find(u8, pwd_result, "/work/sub") != null);
 }
 
-test "a message gives one line per recipient, and a follow-up to a quiescent child agent is a new job" {
+test "a message that one recipient refuses reaches no agent, and a follow-up to a quiescent child is a new job" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -17616,8 +17620,8 @@ fn messageLines(io: std.Io, unload: Core.Unload) !void {
         // 3: the root, woken by job 1
         .{
             .calls = &.{
-                toolCall("m1", "agent__message", "{\"to\":[1,99],\"text\":\"again\"}"),
-                toolCall("m2", "agent__message", "{\"to\":[99],\"text\":\"nobody\"}"),
+                toolCall("m1", "agent__message", "{\"to\":[1,99],\"text\":\"nobody\"}"),
+                toolCall("m2", "agent__message", "{\"to\":[1],\"text\":\"again\"}"),
             },
             .finish = .tool_calls,
             .prompt = "go",
@@ -17643,26 +17647,26 @@ fn messageLines(io: std.Io, unload: Core.Unload) !void {
     const woken = harness.script.answered(3).?.messages;
     try testing.expect(jobEventEndsWith(woken[woken.len - 1], "agent 1 finished\n\nlooked"));
     const results = harness.script.answered(4).?.messages;
-    const both = results[results.len - 2].tool_result;
-    try testing.expectEqualStrings(
-        inJob("sent to agent 1\nnot sent to agent 99: there is no agent 99", 2),
-        both.text,
-    );
-    try testing.expect(!try failedCall(&harness.log, "m1"));
-    const nobody = results[results.len - 1].tool_result;
+    const nobody = results[results.len - 2].tool_result;
     try testing.expectEqualStrings("not sent to agent 99: there is no agent 99", nobody.text);
-    try testing.expect(try failedCall(&harness.log, "m2"));
+    try testing.expect(try failedCall(&harness.log, "m1"));
+    const again_result = results[results.len - 1].tool_result;
+    try testing.expectEqualStrings(inJob("sent to agent 1", 2), again_result.text);
+    try testing.expect(!try failedCall(&harness.log, "m2"));
     const again = harness.script.answered(5).?.messages;
     try testing.expectEqualDeep(
         Message{ .user = .{ .text = "again", .from = harness.core.id } },
         again[again.len - 1],
     );
+    for (again) |message| if (message == .user) {
+        try testing.expect(!std.mem.eql(u8, message.user.text, "nobody"));
+    };
     const ended = harness.script.answered(6).?.messages;
     try testing.expect(jobEventEndsWith(ended[ended.len - 1], "agent 1 finished\n\nlooked again"));
     var tracked = false;
     for (harness.log.events.items) |event| switch (event) {
         .job_started => |job| if (std.mem.eql(u8, job.id, UnloadDir.sid ++ "/2")) {
-            try testing.expectEqualStrings("m1", job.call_id);
+            try testing.expectEqualStrings("m2", job.call_id);
             tracked = true;
         },
         else => {},

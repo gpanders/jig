@@ -4880,64 +4880,119 @@ fn deliverMessage(self: *Loop, sending: *Core.Sending) void {
         null;
     const to = sending.to;
 
-    var lines: std.ArrayList(Core.Sending.Line) = .empty;
-    lines.ensureTotalCapacity(arena, to.len) catch {
+    const targets = arena.alloc(*Node, to.len) catch {
         sending.failure = out_of_memory;
         return;
     };
+    var count: usize = 0;
+    var waking: u32 = 0;
     for (to, 0..) |number, index| {
         if (std.mem.findScalar(u32, to[0..index], number) != null) continue;
-        lines.appendAssumeCapacity(.{ .number = number, .outcome = self.sendOne(sender, number, sending) });
+        const target = switch (self.checkRecipient(sender, number, sending)) {
+            .target => |found| found,
+            .refused => |reason| {
+                sending.failure = arena.print("not sent to agent {d}: {s}", .{ number, reason }) catch out_of_memory;
+                return;
+            },
+        };
+        if (wakes(sending.payload) and target.parent() != null and target.machine().quiescent()) waking += 1;
+        targets[count] = target;
+        count += 1;
+    }
+    if (self.limits().agents) |limit| {
+        if (waking > 0 and self.tree.busyChildren() + waking > limit) {
+            sending.failure = "not sent: maximum active agents reached";
+            return;
+        }
+    }
+
+    var lines: std.ArrayList(Core.Sending.Line) = .empty;
+    lines.ensureTotalCapacity(arena, count) catch {
+        sending.failure = out_of_memory;
+        return;
+    };
+    for (targets[0..count]) |target| {
+        lines.appendAssumeCapacity(.{ .number = target.number, .outcome = self.deliverTo(sender, target, sending) });
     }
     sending.lines = lines.items;
 }
 
-/// Sends the message or event of `sending` from `sender` (null for the user)
-/// to the agent `number`.
-fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sending) Core.Sending.Outcome {
-    const arena = sending.arena;
-    const target = self.agentNumbered(number) orelse return failed("there is no agent {d}", arena, .{number});
-    const wakes_target = switch (sending.payload) {
+/// Whether `payload` starts a run of an idle recipient.
+fn wakes(payload: Core.Sending.Payload) bool {
+    return switch (payload) {
         .text => true,
         .event => |raw| raw.run_if_idle,
         .post => |raw| raw.wake,
     };
+}
+
+const Recipient = union(enum) {
+    target: *Node,
+    refused: []const u8,
+};
+
+/// Checks that `sending` can reach agent `number` from `sender` (null for
+/// the user) without delivering it.
+fn checkRecipient(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sending) Recipient {
+    const arena = sending.arena;
+    const target = self.agentNumbered(number) orelse return notSent("there is no agent {d}", arena, .{number});
     const sender_number: ?u32 = if (sender) |by| by.number else null;
     const how: agent_tree.Send = .{
-        .wakes = wakes_target,
+        .wakes = wakes(sending.payload),
         .interrupt = sending.interrupt,
         .allow_self = sending.allow_self,
     };
-    if (self.tree.refusal(sender_number, number, how, self.limits())) |refused| return switch (refused) {
-        .itself => failed("agent {d} is this agent", arena, .{number}),
-        .not_below => failed("not allowed: agent {d} is not below agent {d}", arena, .{ number, sender_number.? }),
-        .stopping => failed("agent {d} is stopping", arena, .{number}),
-        .agent_limit => .{ .failed = "maximum active agents reached" },
+    if (self.tree.refusal(sender_number, number, how, self.limits())) |why| return switch (why) {
+        .itself => notSent("agent {d} is this agent", arena, .{number}),
+        .not_below => notSent("not allowed: agent {d} is not below agent {d}", arena, .{ number, sender_number.? }),
+        .stopping => notSent("agent {d} is stopping", arena, .{number}),
+        .agent_limit => .{ .refused = "maximum active agents reached" },
     };
-    const was_quiescent = target.machine().quiescent();
     const needs_model = switch (sending.payload) {
         .text => true,
         .event => false,
         .post => |raw| raw.wake,
     };
-    if (needs_model and self.selectionOf(target).isNone()) {
-        return failed("no model is selected", arena, .{});
-    }
+    if (needs_model and self.selectionOf(target).isNone()) return .{ .refused = "no model is selected" };
     if (!target.machine().busy() and !self.load(target)) {
-        return failed("could not load agent {d}", arena, .{number});
+        return notSent("could not load agent {d}", arena, .{number});
     }
+    switch (sending.payload) {
+        .text => if (target.queued.items.len >= Core.max_queued) {
+            return notSent("the queue of agent {d} is full", arena, .{number});
+        },
+        .event, .post => if (sentEvents(target) >= Core.max_events) return .{ .refused = "the event list is full" },
+    }
+    return .{ .target = target };
+}
 
+fn notSent(comptime format: []const u8, arena: Allocator, args: anytype) Recipient {
+    return .{ .refused = arena.print(format, args) catch "out of memory" };
+}
+
+/// Sends the message or event of `sending` from `sender` (null for the user)
+/// to the agent `number`.
+fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sending) Core.Sending.Outcome {
+    return switch (self.checkRecipient(sender, number, sending)) {
+        .target => |target| self.deliverTo(sender, target, sending),
+        .refused => |reason| .{ .failed = reason },
+    };
+}
+
+/// Delivers `sending` to `target`, which `checkRecipient` accepted.
+fn deliverTo(self: *Loop, sender: ?*Node, target: *Node, sending: *const Core.Sending) Core.Sending.Outcome {
+    const was_quiescent = target.machine().quiescent();
     var outcome: Core.Sending.Outcome = .sent;
-    if (wakes_target or !was_quiescent) {
+    if (wakes(sending.payload) or !was_quiescent) {
         if (sender) |by| if (isBelow(target, by)) {
             outcome = .{ .below = !was_quiescent };
         };
     }
 
     const result = switch (sending.payload) {
-        .text => |raw_text| self.deliverText(sender, target, number, raw_text, sending, outcome),
-        .event => |raw_event| self.deliverSentEvent(target, raw_event, sending.interrupt, arena, outcome),
-        .post => |raw_post| self.deliverPost(sender, target, raw_post, sending.interrupt, arena, outcome),
+        .text => |raw_text| self.deliverText(sender, target, target.number, raw_text, sending, outcome),
+        .event => |raw_event| self.deliverSentEvent(target, raw_event, sending.interrupt, outcome),
+        .post => |raw_post| self.deliverPost(sender, target, raw_post, sending.interrupt, outcome),
     };
     if (target.machine().quiescent()) self.finishWork(target);
     return result;
@@ -4981,12 +5036,8 @@ fn deliverSentEvent(
     target: *Node,
     raw_event: Core.Sending.EventPayload,
     interrupt_now: bool,
-    arena: Allocator,
     outcome: Core.Sending.Outcome,
 ) Core.Sending.Outcome {
-    if (sentEvents(target) >= Core.max_events) {
-        return failed("the event list is full", arena, .{});
-    }
     const given: provider.Event = .{ .source = raw_event.source, .text = raw_event.text };
     const copy = given.dupe(self.core.gpa) catch {
         return .{ .failed = "out of memory" };
@@ -5006,12 +5057,8 @@ fn deliverPost(
     target: *Node,
     raw_post: Core.Sending.PostPayload,
     interrupt_now: bool,
-    arena: Allocator,
     outcome: Core.Sending.Outcome,
 ) Core.Sending.Outcome {
-    if (sentEvents(target) >= Core.max_events) {
-        return failed("the event list is full", arena, .{});
-    }
     const gpa = self.core.gpa;
     var post: Core.Post = .{
         .name = raw_post.name,
@@ -5028,11 +5075,6 @@ fn deliverPost(
         };
     }
     const time = self.clock();
-    self.showPost(target, post, time);
-    if (self.tree.stopping) {
-        post.deinit(gpa);
-        return .{ .failed = "jig is stopping" };
-    }
     target.events.append(gpa, .{
         .input = .{ .post = post },
         .run_if_idle = raw_post.wake,
@@ -5042,6 +5084,7 @@ fn deliverPost(
         post.deinit(gpa);
         return .{ .failed = "out of memory" };
     };
+    self.showPost(target, post, time);
     if (raw_post.wake) {
         self.advanceAgent(target, .event_added);
     } else {
