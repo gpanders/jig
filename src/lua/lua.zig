@@ -794,6 +794,52 @@ pub const Encoder = struct {
     }
 };
 
+const LimitedJsonWriter = struct {
+    arena: Allocator,
+    limit: usize,
+    buf: std.ArrayList(u8) = .empty,
+    exceeded: bool = false,
+    oom: bool = false,
+    writer: Io.Writer,
+
+    fn init(arena: Allocator, limit: usize) LimitedJsonWriter {
+        return .{
+            .arena = arena,
+            .limit = limit,
+            .writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+        };
+    }
+
+    fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+        const self: *LimitedJsonWriter = @fieldParentPtr("writer", w);
+        var total: usize = 0;
+        const head = data[0 .. data.len - 1];
+        for (head) |slice| {
+            try self.append(slice);
+            total += slice.len;
+        }
+        const pattern = data[data.len - 1];
+        if (pattern.len > 0 and splat > 0) {
+            for (0..splat) |_| {
+                try self.append(pattern);
+                total += pattern.len;
+            }
+        }
+        return total;
+    }
+
+    fn append(self: *LimitedJsonWriter, slice: []const u8) Io.Writer.Error!void {
+        if (slice.len > self.limit - self.buf.items.len) {
+            self.exceeded = true;
+            return error.WriteFailed;
+        }
+        self.buf.appendSlice(self.arena, slice) catch {
+            self.oom = true;
+            return error.WriteFailed;
+        };
+    }
+};
+
 /// Encodes the Lua value at `index` to JSON in `arena`. On `error.Unsupported`,
 /// writes the offending type or reason to `problem`.
 pub fn toJson(
@@ -812,6 +858,30 @@ pub fn toJson(
         },
     };
     return out.written();
+}
+
+/// Encodes the Lua value at `index` to JSON in `arena`, failing with
+/// `error.LimitExceeded` if the encoded output exceeds `max_bytes`.
+pub fn toJsonLimited(
+    arena: Allocator,
+    state: State,
+    index: c_int,
+    max_bytes: usize,
+    problem: *[]const u8,
+) error{ OutOfMemory, Unsupported, LimitExceeded }![]const u8 {
+    var out: LimitedJsonWriter = .init(arena, max_bytes);
+    var encoder: Encoder = .init(&out.writer);
+    encoder.write(state, index) catch |err| switch (err) {
+        error.WriteFailed => {
+            if (out.exceeded) return error.LimitExceeded;
+            return error.OutOfMemory;
+        },
+        error.Unsupported => {
+            problem.* = encoder.problem;
+            return error.Unsupported;
+        },
+    };
+    return out.buf.items;
 }
 
 /// The functions of the `jig.json` table.

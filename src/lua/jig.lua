@@ -27,12 +27,15 @@ jig = {}
 ---@field agent? integer Target agent number (defaults to this context's agent).
 
 ---@class jig.PostOptions Options passed to `ctx.post`.
----@field name? string Namespaced entry name (`namespace.name`) using the custom event naming rules. The model receives the name with the entry's text.
+---@field name? string Namespaced entry name (`namespace.name`, lowercase letters, digits, and underscores; `jig` is reserved). The model receives the name with the entry's text.
 ---@field text? string Non-empty presentation text. An entry without text is invisible to the model and the user.
 ---@field data? any Structured JSON data kept in the entry. It is never serialized into model context or shown to the user.
 ---@field to? integer|integer[] Recipients: agent numbers. The root is 0. Defaults to this context's agent, or the root agent when the context has no agent.
----@field visibility? "both"|"user"|"agent" Who sees `text`. Defaults to `"both"`. Data is always retained in history.
+---@field visibility? "both"|"user"|"agent" Who receives `text`. Defaults to `"both"`. Requires `text`. Data is always retained in history.
 ---@field delivery? "interrupt"|"queue"|"defer" How the model receives `text`. `"queue"` (default) delivers it before the recipient's next request and starts an idle recipient. `"defer"` waits for the recipient's next run. `"interrupt"` ends the recipient's current turn. Only an entry whose text the model receives may set it. An agent may interrupt only itself or agents below it.
+
+---@class jig.UsageOptions Options passed to `ctx.usage`.
+---@field include_children? boolean Whether to include descendant agents in token and cost totals. Defaults to `true`.
 
 ---@class jig.Context First argument to callbacks invoked by Jig (except `catalog.parse`).
 ---@field now number Unix time in seconds (with fraction).
@@ -46,8 +49,8 @@ jig = {}
 ---@field agent? jig.AgentView The callback's agent, or nil in callbacks without an agent. Changes to the table have no effect.
 ---@field set (fun(key: "title", value: string?)) | (fun(key: "activity", value: string?)) | (fun(key: "model", value: string)) | (fun(key: "thinking", value: "off"|"low"|"medium"|"high"|"max")) Updates `"title"`, `"activity"`, `"model"`, or `"thinking"` for this context's agent. Raises an error when the context has no agent. Does not change fields already read from `ctx`.
 ---@field history fun(options?: jig.HistoryOptions): jig.HistoryEntry[]?, integer? Reads one branch of the agent's conversation history as plain tables and returns `(entries, count)`, or nil outside an agent.
----@field post fun(options: jig.PostOptions) Posts a session entry to one or more agents. Raises on invalid options or when the entry cannot be delivered.
----@field usage fun(scope?: "agent"|"tree"): jig.Usage? Returns token, cost, and context usage for this agent's tree, or nil outside an agent.
+---@field post fun(options: jig.PostOptions): boolean?, string? Posts a session entry to one or more agents. Raises on invalid options; returns `true` on delivery or `nil` and an error string when delivery is refused.
+---@field usage fun(options?: jig.UsageOptions): jig.Usage? Returns token, cost, and context usage for this agent (including descendants by default; pass `{ include_children = false }` to exclude them), or nil outside an agent.
 ---@field compact fun(options?: jig.CompactOptions): boolean Queues a compaction of this agent's tree. Returns false if compaction cannot run (busy, no usable model, or outside an agent).
 ---@field spawn fun(options: jig.SpawnOptions): jig.Spawned?, string? Spawns a child agent under this context's agent with its initial prompt and returns `{ number, agent }`, or nil and an error string. It opens no job. Use `ctx.wait` to wait for the agent.
 ---@field wait fun(agent: integer): string?, string? Waits until `agent` becomes quiescent and returns its result text, or nil and an error string. Raises an error outside a yieldable callback.

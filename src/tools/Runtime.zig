@@ -93,6 +93,7 @@ pub const VTable = struct {
         agent_id: []const u8,
         arena: Allocator,
         status: *ui_status.Status,
+        agent_only: bool,
     ) Allocator.Error!bool = null,
     send: ?*const fn (
         ptr: *anyopaque,
@@ -348,9 +349,14 @@ pub fn readHistory(
     return func(self.ptr, self.agent_id, arena, at, context);
 }
 
-pub fn fillUsage(self: Runtime, arena: Allocator, status: *ui_status.Status) Allocator.Error!bool {
+pub fn fillUsage(
+    self: Runtime,
+    arena: Allocator,
+    status: *ui_status.Status,
+    agent_only: bool,
+) Allocator.Error!bool {
     const func = self.vtable.fill_usage orelse return false;
-    return func(self.ptr, self.agent_id, arena, status);
+    return func(self.ptr, self.agent_id, arena, status, agent_only);
 }
 
 pub fn hasSend(self: Runtime) bool {

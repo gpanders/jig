@@ -244,11 +244,12 @@ fn fillUsageFn(
     agent_id: []const u8,
     arena: Allocator,
     status: *ui_status.Status,
+    agent_only: bool,
 ) Allocator.Error!bool {
     const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
     const core = self.enter() orelse return false;
     defer self.leave();
-    return core.fillAgentUsage(arena, agent_id, status);
+    return core.fillScopedUsage(arena, agent_id, status, agent_only);
 }
 
 fn sendFn(ptr: *anyopaque, agent_id: []const u8, arena: Allocator, post: *const tools.lua.Post) tools.Result {

@@ -1615,7 +1615,7 @@ fn parseHistoryKinds(state: State, index: c_int, fn_name: []const u8) HistoryKin
 
 fn parseHistoryKind(state: State, name: []const u8, fn_name: []const u8) HistoryKind {
     return std.meta.stringToEnum(HistoryKind, name) orelse
-        lua.raise(state, "{s}: kind must be one of user, assistant, tool_result, event, summary, post", .{fn_name});
+        lua.raise(state, "{s}: kind must be one of user, assistant, tool_result, summary, post", .{fn_name});
 }
 
 fn parseHistoryBound(state: State, table: c_int, field: [*:0]const u8, fn_name: []const u8) ?HistoryBound {
@@ -1749,7 +1749,7 @@ fn findHistoryBranchIndex(branch: []const Journal.Snapshot, id: u32) ?usize {
 pub fn pushHistoryEntry(state: State, arena: std.mem.Allocator, entry: Journal.Snapshot) void {
     var id_buf: [16]u8 = undefined;
     const id_text = std.mem.print(&id_buf, "{d}", .{entry.id}) catch unreachable;
-    c.lua_createtable(state, 0, 5);
+    c.lua_createtable(state, 0, 8);
     lua.pushString(state, id_text);
     c.lua_setfield(state, -2, "id");
     lua.pushString(state, @tagName(std.meta.activeTag(entry.body)));
@@ -1943,21 +1943,43 @@ pub const Post = struct {
     pub const Delivery = protocol.PostDelivery;
 };
 
+pub const PostLimits = struct {
+    max_text_bytes: ?usize = null,
+    max_data_bytes: ?usize = null,
+};
+
 /// Reads the post options in the table at index 1. `own` is the number of
 /// the agent that receives the post when `to` is not set, or null when no
 /// agent does. Raises a Lua error that starts with `who` on invalid options.
-pub fn parsePost(state: State, comptime who: []const u8, arena: std.mem.Allocator, own: ?u32) Post {
+pub fn parsePost(
+    state: State,
+    comptime who: []const u8,
+    arena: std.mem.Allocator,
+    own: ?u32,
+    limits: PostLimits,
+) Post {
     if (c.lua_type(state, 1) != c.LUA_TTABLE) lua.raise(state, who ++ ": options must be a table", .{});
 
-    const name = postString(state, who, "name", arena);
-    if (name) |given| {
-        const dot = std.mem.findScalar(u8, given, '.') orelse
-            lua.raise(state, who ++ ": name must be namespace.name", .{});
-        validateNamespace(state, given[0..dot], who);
-        validateEventName(state, given[dot + 1 ..], who);
+    c.lua_pushnil(state);
+    while (c.lua_next(state, 1) != 0) {
+        c.lua_pop(state, 1);
+        if (c.lua_type(state, -1) != c.LUA_TSTRING) {
+            lua.raise(state, who ++ ": option keys must be strings", .{});
+        }
+        const key = lua.string(state, -1) orelse "";
+        const allowed = std.mem.eql(u8, key, "name") or
+            std.mem.eql(u8, key, "text") or
+            std.mem.eql(u8, key, "data") or
+            std.mem.eql(u8, key, "to") or
+            std.mem.eql(u8, key, "visibility") or
+            std.mem.eql(u8, key, "delivery");
+        if (!allowed) lua.raise(state, who ++ ": unknown option '{s}'", .{key});
     }
 
-    const text = postString(state, who, "text", arena);
+    const name = postString(state, who, "name", arena, protocol.max_post_name_len);
+    if (name) |given| validatePostName(state, given, who);
+
+    const text = postString(state, who, "text", arena, limits.max_text_bytes);
     if (text) |given| if (given.len == 0) lua.raise(state, who ++ ": text must not be empty", .{});
 
     var data: ?[]const u8 = null;
@@ -1965,10 +1987,17 @@ pub fn parsePost(state: State, comptime who: []const u8, arena: std.mem.Allocato
         c.LUA_TNIL, c.LUA_TNONE => {},
         else => {
             var problem: []const u8 = "";
-            data = lua.toJson(arena, state, -1, &problem) catch |err| switch (err) {
-                error.OutOfMemory => lua.outOfMemory(state),
-                error.Unsupported => lua.raise(state, who ++ ": {s}", .{problem}),
-            };
+            data = if (limits.max_data_bytes) |max_bytes|
+                lua.toJsonLimited(arena, state, -1, max_bytes, &problem) catch |err| switch (err) {
+                    error.OutOfMemory => lua.outOfMemory(state),
+                    error.LimitExceeded => lua.raise(state, who ++ ": data exceeds size limit", .{}),
+                    error.Unsupported => lua.raise(state, who ++ ": {s}", .{problem}),
+                }
+            else
+                lua.toJson(arena, state, -1, &problem) catch |err| switch (err) {
+                    error.OutOfMemory => lua.outOfMemory(state),
+                    error.Unsupported => lua.raise(state, who ++ ": {s}", .{problem}),
+                };
         },
     }
     c.lua_pop(state, 1);
@@ -1977,13 +2006,17 @@ pub fn parsePost(state: State, comptime who: []const u8, arena: std.mem.Allocato
         lua.raise(state, who ++ ": name, text, or data is required", .{});
     }
 
-    const visibility: Journal.Post.Visibility = switch (c.lua_getfield(state, 1, "visibility")) {
-        c.LUA_TNIL => .both,
+    const given_visibility: ?Journal.Post.Visibility = switch (c.lua_getfield(state, 1, "visibility")) {
+        c.LUA_TNIL => null,
         c.LUA_TSTRING => std.meta.stringToEnum(Journal.Post.Visibility, lua.string(state, -1) orelse "") orelse
             lua.raise(state, who ++ ": visibility must be both, user, or agent", .{}),
         else => lua.raise(state, who ++ ": visibility must be a string", .{}),
     };
     c.lua_pop(state, 1);
+    if (given_visibility != null and text == null) {
+        lua.raise(state, who ++ ": visibility requires text", .{});
+    }
+    const visibility = given_visibility orelse .both;
 
     const given_delivery: ?Post.Delivery = switch (c.lua_getfield(state, 1, "delivery")) {
         c.LUA_TNIL => null,
@@ -2007,17 +2040,52 @@ pub fn parsePost(state: State, comptime who: []const u8, arena: std.mem.Allocato
     };
 }
 
-/// Raises a Lua error that starts with `who` when `result` failed or did not
-/// reach every recipient.
-pub fn raiseUnsent(state: State, comptime who: []const u8, arena: std.mem.Allocator, result: tools.Result) void {
-    if (result.is_error) lua.raise(state, who ++ ": {s}", .{result.text});
-    if (result.details_json.len == 0) return;
-    const sent = std.json.parseFromSliceLeaky(tools.agent.MessageResult, arena, result.details_json, .{
-        .ignore_unknown_fields = true,
-    }) catch return;
-    for (sent.recipients) |recipient| {
-        if (!recipient.sent) lua.raise(state, who ++ ": {s}", .{result.text});
+/// Pushes `true` when `result` succeeded, or `nil, result.text` on delivery
+/// failure.
+pub fn pushPostResult(state: State, result: tools.Result) c_int {
+    if (result.is_error) {
+        c.lua_pushnil(state);
+        lua.pushString(state, result.text);
+        return 2;
     }
+    c.lua_pushboolean(state, 1);
+    return 1;
+}
+
+/// Parses optional `{ include_children?: boolean }` at stack index 1 and
+/// returns whether descendants should be excluded (`agent_only`).
+pub fn parseUsageOptions(state: State, comptime who: []const u8) bool {
+    if (c.lua_isnoneornil(state, 1)) return false;
+    if (c.lua_type(state, 1) != c.LUA_TTABLE) lua.raise(state, who ++ ": options must be a table", .{});
+    c.lua_pushnil(state);
+    while (c.lua_next(state, 1) != 0) {
+        c.lua_pop(state, 1);
+        if (c.lua_type(state, -1) != c.LUA_TSTRING) {
+            lua.raise(state, who ++ ": option keys must be strings", .{});
+        }
+        const key = lua.string(state, -1) orelse "";
+        if (!std.mem.eql(u8, key, "include_children")) {
+            lua.raise(state, who ++ ": unknown option '{s}'", .{key});
+        }
+    }
+    defer c.lua_pop(state, 1);
+    return switch (c.lua_getfield(state, 1, "include_children")) {
+        c.LUA_TNIL => false,
+        c.LUA_TBOOLEAN => c.lua_toboolean(state, -1) == 0,
+        else => lua.raise(state, who ++ ": include_children must be a boolean", .{}),
+    };
+}
+
+/// Raises unless `name` is a valid extension/client post name (`namespace.name`,
+/// length <= `protocol.max_post_name_len`, namespace != `jig`).
+pub fn validatePostName(state: State, name: []const u8, who: []const u8) void {
+    if (name.len > protocol.max_post_name_len) {
+        lua.raise(state, "{s}: name exceeds size limit", .{who});
+    }
+    const dot = std.mem.findScalar(u8, name, '.') orelse
+        lua.raise(state, "{s}: name must be namespace.name", .{who});
+    validateNamespace(state, name[0..dot], who);
+    validateEventName(state, name[dot + 1 ..], who);
 }
 
 fn postString(
@@ -2025,6 +2093,7 @@ fn postString(
     comptime who: []const u8,
     comptime key: [:0]const u8,
     arena: std.mem.Allocator,
+    max_bytes: ?usize,
 ) ?[]const u8 {
     defer c.lua_pop(state, 1);
     switch (c.lua_getfield(state, 1, key)) {
@@ -2033,6 +2102,9 @@ fn postString(
         else => lua.raise(state, who ++ ": " ++ key ++ " must be a string", .{}),
     }
     const bytes = lua.string(state, -1) orelse "";
+    if (max_bytes) |limit| if (bytes.len > limit) {
+        lua.raise(state, who ++ ": " ++ key ++ " exceeds size limit", .{});
+    };
     if (std.unicode.utf8ValidateSlice(bytes)) return arena.dupe(u8, bytes) catch lua.outOfMemory(state);
     return arena.print("{f}", .{std.unicode.fmtUtf8(bytes)}) catch lua.outOfMemory(state);
 }
@@ -2049,6 +2121,9 @@ fn postRecipients(state: State, comptime who: []const u8, arena: std.mem.Allocat
         c.LUA_TTABLE => {
             const count: usize = @intCast(c.lua_rawlen(state, -1));
             if (count == 0) lua.raise(state, invalid, .{});
+            if (count > tools.agent.max_recipients) {
+                lua.raise(state, who ++ ": at most {d} recipients per post", .{tools.agent.max_recipients});
+            }
             const numbers = arena.alloc(u32, count) catch lua.outOfMemory(state);
             for (numbers, 1..) |*number, index| {
                 if (c.lua_rawgeti(state, -1, @intCast(index)) != c.LUA_TNUMBER) lua.raise(state, invalid, .{});

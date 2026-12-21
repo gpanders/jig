@@ -154,19 +154,20 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "`background = true` runs a call as a job; tools whose `background` defaults to `true` run as a job " ++
             "unless `background = false` is passed. " ++
             "`jig.parallel` runs up to 16 non-lockstep nestable branches (`jig.tools.*`, `jig.time.sleep`, " ++
-            "`jig.models.text`). `jig.post` messages agents (default: this one, never interrupted).\n" ++
+            "`jig.models.text`). `jig.post` posts to agents (default: self; no self-interrupt).\n" ++
             "Built-ins: `jig.json` (`encode`, `decode`, `array`, `null`), `jig.time` (`now`, `monotonic`, " ++
             "`sleep`, `date`), `jig.crypto` (`randomuuid`, `randombytes`, `sha256`), `jig.platform` (`os`, `arch`), " ++
             "`jig.store` (`get`, `set`, `delete`, `keys`, `clear`; JSON values), " ++
             "`jig.vars` (`get`, `set(name, value, opts?)`, `list`; `{{ persist = true }}`), " ++
             "`jig.ui.surfaces` (`set`, `get`, `list`), `jig.ui.dialog`, `jig.models.list()`.\n" ++
             "Introspection: `jig.agent`, `jig.agents.list()`, `jig.agents.definitions()`, `jig.jobs()`, " ++
-            "`jig.history(opts?)`, `jig.usage()`, `jig.limits`.\n" ++
+            "`jig.history(opts?)`, `jig.usage(opts?)`, `jig.limits`.\n" ++
             "Limits: {s} mem, {d} tool calls, {d} model calls, {s} store, {s} / {d} lines output.\n\n" ++
             "```lua\n" ++
             "function jig.progress(text) end\n" ++
             "---@param opts {{ to?: integer|integer[], name?: string, text?: string, data?: any, " ++
             "visibility?: 'both'|'user'|'agent', delivery?: 'interrupt'|'queue'|'defer' }}\n" ++
+            "---@return boolean?, string?\n" ++
             "function jig.post(opts) end\n" ++
             "---@return table results, table errors\n" ++
             "function jig.parallel(...) end\n" ++
@@ -1716,6 +1717,7 @@ const Runner = struct {
     fn luaUsage(raw: ?lua.State) callconv(.c) c_int {
         const state = raw.?;
         const self = fromUpvalue(state);
+        const only = library.parseUsageOptions(state, "jig.usage");
         if (self.ctx.env.metadata.agent_id == null) {
             lua.c.lua_pushnil(state);
             return 1;
@@ -1726,7 +1728,7 @@ const Runner = struct {
         };
         _ = self.scratch.reset(.retain_capacity);
         var status: ui_status.Status = .{ .model = "", .cwd = "" };
-        const found = rt.fillUsage(self.scratch.allocator(), &status) catch
+        const found = rt.fillUsage(self.scratch.allocator(), &status, only) catch
             return lua.outOfMemory(state);
         if (!found) {
             lua.c.lua_pushnil(state);
@@ -1793,19 +1795,34 @@ const Runner = struct {
         const call_arena = self.scratch.allocator();
         const agent_id = self.ctx.env.metadata.agent_id orelse "";
         const own = std.fmt.parseInt(u32, protocol.agentNumber(agent_id), 10) catch 0;
-        const post = library.parsePost(state, "jig.post", call_arena, own);
-        if (post.text.len > self.limits.output_bytes) lua.raise(state, "jig.post: text exceeds size limit", .{});
+        const post = library.parsePost(state, "jig.post", call_arena, own, .{
+            .max_text_bytes = self.limits.output_bytes,
+            .max_data_bytes = self.limits.output_bytes,
+        });
         if (post.delivery == .interrupt and std.mem.findScalar(u32, post.to, own) != null) {
             lua.raise(state, "jig.post: a script may not interrupt its own agent", .{});
         }
         if (self.calls_made >= self.limits.calls) {
-            lua.raise(state, "jig.post: tool call limit reached ({d} calls per script)", .{self.limits.calls});
+            const msg = call_arena.print(
+                "tool call limit reached ({d} calls per script)",
+                .{self.limits.calls},
+            ) catch "tool call limit reached";
+            lua.c.lua_pushnil(state);
+            lua.pushString(state, msg);
+            return 2;
         }
-        const rt = self.ctx.runtime orelse lua.raise(state, "jig.post: runtime unavailable", .{});
-        if (!rt.hasSend()) lua.raise(state, "jig.post: unavailable", .{});
+        const rt = self.ctx.runtime orelse {
+            lua.c.lua_pushnil(state);
+            lua.pushString(state, "runtime unavailable");
+            return 2;
+        };
+        if (!rt.hasSend()) {
+            lua.c.lua_pushnil(state);
+            lua.pushString(state, "unavailable");
+            return 2;
+        }
         self.calls_made += 1;
-        library.raiseUnsent(state, "jig.post", call_arena, rt.send(call_arena, &post));
-        return 0;
+        return library.pushPostResult(state, rt.send(call_arena, &post));
     }
 
     fn luaBatchCall(raw: ?lua.State) callconv(.c) c_int {
@@ -5483,14 +5500,14 @@ test "lua tool jig.post posts as the script's agent, validates options, and resp
 
     const ok_args = try std.json.Stringify.valueAlloc(arena, .{
         .script =
-        \\assert(jig.post({ text = "ping" }) == nil)
-        \\jig.post({
+        \\assert(jig.post({ text = "ping" }) == true)
+        \\assert(jig.post({
         \\  to = { 0, 1 }, name = "watch.done", text = "done",
         \\  delivery = "interrupt", visibility = "agent",
-        \\})
-        \\jig.post({ to = 1, data = { n = 1 } })
-        \\local ok, err = pcall(jig.post, { text = "over budget" })
-        \\assert(not ok and err:find("call limit", 1, true))
+        \\}) == true)
+        \\assert(jig.post({ to = 1, data = { n = 1 } }) == true)
+        \\local ok, err = jig.post({ text = "over budget" })
+        \\assert(ok == nil and err:find("call limit", 1, true))
         \\return "ok"
         ,
     }, .{});
@@ -5526,8 +5543,10 @@ test "lua tool jig.post posts as the script's agent, validates options, and resp
         "jig.post({ name = 'jig.notice', text = 'hi' })",
         "jig.post({ to = {}, text = 'hi' })",
         "jig.post({ to = -1, text = 'hi' })",
-        "jig.post({ to = 9, text = 'hi' })",
         "jig.post({ text = string.rep('x', 100) })",
+        "jig.post({ data = { blob = string.rep('x', 100) } })",
+        "jig.post({ text = 'hi', visible = false })",
+        "jig.post({ data = 1, visibility = 'agent' })",
         "jig.post({ text = 'hi', visibility = 'all' })",
         "jig.post({ text = 'hi', delivery = 'now' })",
         "jig.post({ data = 1, delivery = 'queue' })",
@@ -5541,6 +5560,16 @@ test "lua tool jig.post posts as the script's agent, validates options, and resp
         try testing.expect(bad_out.is_error);
         try testing.expect(std.mem.find(u8, bad_out.text, "jig.post") != null);
     }
+    const refused = try std.json.Stringify.valueAlloc(arena, .{
+        .script =
+        \\local ok, err = jig.post({ to = 9, text = "hi" })
+        \\assert(ok == nil and err:find("no agent 9", 1, true), tostring(err))
+        \\return "ok"
+        ,
+    }, .{});
+    const refused_out = reg.call(ctx, arena, "lua", refused);
+    try testing.expect(!refused_out.is_error);
+    try testing.expectEqualStrings("ok", refused_out.text);
     try testing.expectEqual(@as(usize, 3), stub.sent.items.len);
 }
 
@@ -6050,8 +6079,12 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
             _: []const u8,
             _: Allocator,
             status: *ui_status.Status,
+            agent_only: bool,
         ) Allocator.Error!bool {
-            status.usage = .{ .input = 100, .output = 40, .cache_read = 20 };
+            status.usage = if (agent_only)
+                .{ .input = 40, .output = 10, .cache_read = 5 }
+            else
+                .{ .input = 100, .output = 40, .cache_read = 20 };
             status.cost = .{ .usd = 0.05 };
             status.context = .{ .tokens = 120, .window = 100_000 };
             return true;
@@ -6127,6 +6160,11 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
         \\-- jig.usage
         \\local u = jig.usage()
         \\assert(u.input == 100 and u.output == 40 and u.context.window == 100000)
+        \\local self_u = jig.usage({ include_children = false })
+        \\assert(self_u.input == 40 and self_u.output == 10)
+        \\assert(not pcall(jig.usage, "agent"))
+        \\assert(not pcall(jig.usage, { include_children = "no" }))
+        \\assert(not pcall(jig.usage, { bogus = true }))
         \\-- jig.limits
         \\assert(jig.limits.calls == 50 and jig.limits.model_calls == 12)
         \\assert(jig.limits.store_bytes == 1024 * 1024 and jig.limits.output_lines == 500)

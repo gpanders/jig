@@ -25860,7 +25860,7 @@ test "retained tools.Runtime gates Lua runtime and Store calls safely after core
     try testing.expectEqual(@as(usize, 0), (try retained.agentsDefs(arena)).len);
     try testing.expectEqual(@as(?[]const Journal.Snapshot, null), try retained.readHistory(arena, null, false));
     var status: ui_status.Status = .{ .model = "", .cwd = "" };
-    try testing.expect(!(try retained.fillUsage(arena, &status)));
+    try testing.expect(!(try retained.fillUsage(arena, &status, false)));
     try testing.expectEqual(@as(?[]u8, null), try retained.varsGet(arena, "flag"));
     try retained.varsSet("flag", "false", false);
     try testing.expectEqual(@as(usize, 0), (try retained.varsList(arena)).len);
