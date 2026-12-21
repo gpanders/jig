@@ -2364,7 +2364,7 @@ fn sessionDetails(self: *Loop, agent: *const Node) protocol.AgentDetails {
                 },
                 .tool_result => tool_results += 1,
                 .summary => compactions += 1,
-                .event => {},
+                .event, .post => {},
             };
         },
         .borrowed => {},
@@ -3573,7 +3573,7 @@ fn shouldResumeAgent(agent: *const Node) bool {
     const messages = session.history.items(.message);
     if (messages.len == 0) return false;
     return switch (messages[messages.len - 1]) {
-        .user, .event, .tool_result, .summary => true,
+        .user, .event, .post, .tool_result, .summary => true,
         .assistant => |said| said.tool_calls.len > 0,
     };
 }

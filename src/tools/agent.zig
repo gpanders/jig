@@ -18,7 +18,7 @@ const namespace_description =
     \\Agents form a tree. Each agent has a number. The root is 0. An agent is
     \\running (it has a run), idle (no run, but jobs) or quiescent (no run, no
     \\jobs, no unread messages). A message from another agent comes as a
-    \\prompt in `<message from="N">` tags. To answer it, send a message to
+    \\prompt in `<message from-agent="N">` tags. To answer it, send a message to
     \\agent N. A message to an agent below you continues in the background
     \\as a job that ends with the agent's last reply when the agent becomes
     \\quiescent. When one of your jobs already waits for that agent, the

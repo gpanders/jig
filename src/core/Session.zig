@@ -638,16 +638,8 @@ pub fn addPost(self: *Session, post: Core.Post, time: i64) !void {
     var message: ?provider.Message = null;
     errdefer if (message) |made| made.deinit(gpa);
     if (model_visible) {
-        if (post.name.len > 0) {
-            const source = try gpa.dupe(u8, post.name);
-            errdefer gpa.free(source);
-            message = .{ .event = .{ .source = source, .text = try gpa.dupe(u8, post.text) } };
-        } else {
-            const text = try gpa.dupe(u8, post.text);
-            errdefer gpa.free(text);
-            const from = if (post.from.len > 0) try gpa.dupe(u8, post.from) else "";
-            message = .{ .user = .{ .text = text, .from = from } };
-        }
+        const posted: provider.Posted = .{ .name = post.name, .from = post.from, .text = post.text };
+        message = .{ .post = try posted.dupe(gpa) };
     }
     const entry: Journal.Post = .{
         .id = 0,

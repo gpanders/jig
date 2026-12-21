@@ -59,6 +59,11 @@ pub fn estimate(message: Message) u64 {
         },
         .tool_result => |result| .{ result.text.len, result.images.len },
         .event => |event| .{ event.source.len + event.text.len, 0 },
+        .post => |post| blk: {
+            var sum: usize = 0;
+            for (post.parts()) |part| sum += part.len;
+            break :blk .{ sum, 0 };
+        },
     };
     return bytes / 4 + @as(u64, image_count) * tokens_per_image;
 }
@@ -127,6 +132,7 @@ fn sized(comptime tag: std.meta.Tag(Message), bytes: usize) Message {
         .tool_result => .{ .tool_result = .{ .call_id = "c", .text = text } },
         .assistant => .{ .assistant = .{ .text = text, .tool_calls = &.{} } },
         .event => .{ .event = .{ .source = "", .text = text } },
+        .post => .{ .post = .{ .text = text } },
     };
 }
 

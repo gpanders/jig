@@ -167,6 +167,7 @@ fn writeItems(
         },
         // The format has no role for an event, so it goes as a marked user message.
         .event => |event| try writeMessage(json, "user", &http.eventParts(event), ""),
+        .post => |post| try writeMessage(json, "user", &post.parts(), ""),
         .summary => |text| try writeMessage(json, "user", &provider.summaryParts(text), ""),
         .tool_result => |result| {
             try json.beginObject();

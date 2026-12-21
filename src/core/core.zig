@@ -3417,6 +3417,7 @@ pub const Core = struct {
             .user => |prompt| .{ .user = try prompt.dupe(arena) },
             .summary => |text| .{ .summary = try arena.dupe(u8, text) },
             .event => |ev| .{ .event = try ev.dupe(arena) },
+            .post => |posted| .{ .post = try posted.dupe(arena) },
             .tool_result => |res| .{ .tool_result = .{
                 .call_id = try arena.dupe(u8, res.call_id),
                 .text = try arena.dupe(u8, res.text),
@@ -5731,6 +5732,11 @@ fn expectMessages(expected: []const Message, actual: []const Message) !void {
             .event => |event| {
                 try testing.expectEqualStrings(event.source, got.event.source);
                 try testing.expectEqualStrings(event.text, got.event.text);
+            },
+            .post => |post| {
+                try testing.expectEqualStrings(post.name, got.post.name);
+                try testing.expectEqualStrings(post.from, got.post.from);
+                try testing.expectEqualStrings(post.text, got.post.text);
             },
             .assistant => |assistant| {
                 try testing.expectEqualStrings(assistant.text, got.assistant.text);
@@ -18568,7 +18574,7 @@ fn interruptReturns(io: std.Io, unload: Core.Unload) !void {
     const interrupted = harness.core.interruptFrom(arena, null, 1, null);
     try testing.expectEqualStrings(
         "interrupted agent 1. These prompts were in its queue:\n\ntyped\n\n" ++
-            "<message from=\"0\">from the root</message>",
+            "<message from-agent=\"0\">from the root</message>",
         interrupted.text,
     );
     const waited = waiting.await(io);
@@ -27933,10 +27939,10 @@ test "posts respect visibility and wake on an idle agent, and replay shows only 
         try expectMessages(&.{
             .{ .user = .{ .text = "start" } },
             .{ .assistant = .{ .text = "ok", .tool_calls = &.{} } },
-            .{ .user = .{ .text = "for model" } },
-            .{ .event = .{ .source = "watch.changed", .text = "shown" } },
-            .{ .user = .{ .text = "prompt" } },
-            .{ .user = .{ .text = "wake up" } },
+            .{ .post = .{ .text = "for model" } },
+            .{ .post = .{ .name = "watch.changed", .text = "shown" } },
+            .{ .post = .{ .text = "prompt" } },
+            .{ .post = .{ .text = "wake up" } },
         }, harness.request(1).messages);
 
         var replay_log: EventLog = .{ .io = io };
@@ -28012,8 +28018,8 @@ test "queue and interrupt delivery act on a running agent independently of wake"
             try expectMessages(&.{
                 .{ .user = .{ .text = "go" } },
                 .{ .assistant = .{ .text = "first", .tool_calls = &.{} } },
-                .{ .user = .{ .text = "queued quiet" } },
-                .{ .user = .{ .text = "queued wake" } },
+                .{ .post = .{ .text = "queued quiet" } },
+                .{ .post = .{ .text = "queued wake" } },
             }, harness.request(1).messages);
             try harness.log.waitForRunEnds(1);
         }
@@ -28036,7 +28042,7 @@ test "queue and interrupt delivery act on a running agent independently of wake"
             try expectMessages(&.{
                 .{ .user = .{ .text = "go" } },
                 .{ .assistant = .{ .text = "partial", .tool_calls = &.{} } },
-                .{ .user = .{ .text = "now" } },
+                .{ .post = .{ .text = "now" } },
             }, harness.request(1).messages);
             try harness.log.waitForRunEnds(1);
         }

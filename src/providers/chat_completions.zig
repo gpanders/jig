@@ -133,6 +133,14 @@ pub fn writeBody(scratch: Allocator, writer: *std.Io.Writer, request: provider.R
             try http.writeString(&json, &http.eventParts(event));
             try json.endObject();
         },
+        .post => |post| {
+            try json.beginObject();
+            try json.objectField("role");
+            try json.write("user");
+            try json.objectField("content");
+            try http.writeString(&json, &post.parts());
+            try json.endObject();
+        },
         .summary => |text| {
             try json.beginObject();
             try json.objectField("role");
@@ -533,6 +541,7 @@ test "the body holds the model, the system prompt, each message and the tools" {
         .{ .event = .{ .source = "bash", .text = "job 1 \"x\" ended" } },
         .{ .user = .{ .text = "check it", .from = "s" } },
         .{ .user = .{ .text = "checked", .from = "s/2" } },
+        .{ .post = .{ .name = "watch.changed", .text = "changed" } },
     };
     var body: std.Io.Writer.Allocating = .init(arena);
     try writeBody(
@@ -554,15 +563,22 @@ test "the body holds the model, the system prompt, each message and the tools" {
     try testing.expectEqual(@as(i64, 4096), object.get("max_completion_tokens").?.integer);
 
     const sent = object.get("messages").?.array.items;
-    try testing.expectEqual(@as(usize, 8), sent.len);
+    try testing.expectEqual(@as(usize, 9), sent.len);
     try testing.expectEqualStrings("user", sent[5].object.get("role").?.string);
     try testing.expectEqualStrings(
         "<event source=\"bash\">job 1 \"x\" ended</event>",
         sent[5].object.get("content").?.string,
     );
     try testing.expectEqualStrings("user", sent[6].object.get("role").?.string);
-    try testing.expectEqualStrings("<message from=\"0\">check it</message>", sent[6].object.get("content").?.string);
-    try testing.expectEqualStrings("<message from=\"2\">checked</message>", sent[7].object.get("content").?.string);
+    const check_it = sent[6].object.get("content").?.string;
+    try testing.expectEqualStrings("<message from-agent=\"0\">check it</message>", check_it);
+    const checked = sent[7].object.get("content").?.string;
+    try testing.expectEqualStrings("<message from-agent=\"2\">checked</message>", checked);
+    try testing.expectEqualStrings("user", sent[8].object.get("role").?.string);
+    try testing.expectEqualStrings(
+        "<message name=\"watch.changed\">changed</message>",
+        sent[8].object.get("content").?.string,
+    );
     try testing.expectEqualStrings("system", sent[0].object.get("role").?.string);
     try testing.expectEqualStrings("be brief", sent[0].object.get("content").?.string);
     try testing.expectEqualStrings("user", sent[1].object.get("role").?.string);

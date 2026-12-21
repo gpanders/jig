@@ -120,7 +120,7 @@ fn hasContent(message: provider.Message) bool {
     return switch (message) {
         .user => |prompt| prompt.text.len > 0 or prompt.images.len > 0,
         .assistant => |assistant| assistant.text.len > 0 or assistant.tool_calls.len > 0,
-        .tool_result, .event, .summary => true,
+        .tool_result, .event, .post, .summary => true,
     };
 }
 
@@ -135,6 +135,7 @@ fn writeParts(json: *std.json.Stringify, request: provider.Request, at: usize) s
         },
         // The format has no role for an event, so it goes as marked user text.
         .event => |event| try writeText(json, &http.eventParts(event)),
+        .post => |post| try writeText(json, &post.parts()),
         .summary => |text| try writeText(json, &provider.summaryParts(text)),
         .tool_result => |result| {
             try json.beginObject();

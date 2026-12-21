@@ -481,6 +481,12 @@ pub const Snapshot = struct {
                 .text = try arena.dupe(u8, ev.text),
             } },
             .summary => |text| .{ .summary = try arena.dupe(u8, text) },
+            .post => |post| .{ .post = .{
+                .name = try arena.dupe(u8, post.name),
+                .text = try arena.dupe(u8, post.text),
+                .origin = if (post.from.len > 0) .agent else .extension,
+                .from = try arena.dupe(u8, post.from),
+            } },
         };
     }
 };
@@ -1251,10 +1257,7 @@ fn recordToMessage(
         .event => |r| .{ .id = r.id, .message = .{ .event = .{ .source = r.source, .text = r.text } } },
         .post => |r| if (r.visibility != .user and r.text.len > 0) .{
             .id = r.id,
-            .message = if (r.name.len > 0)
-                .{ .event = .{ .source = r.name, .text = r.text } }
-            else
-                .{ .user = .{ .text = r.text, .from = r.from } },
+            .message = .{ .post = .{ .name = r.name, .from = r.from, .text = r.text } },
         } else null,
         .compaction,
         .selection,
@@ -2076,10 +2079,11 @@ fn parseLinearReader(
                 try posts.append(gpa, try dupePost(gpa, record));
                 last_time_ms = @max(last_time_ms, record.time);
                 if (record.visibility != .user and record.text.len > 0) {
-                    const message: Message = if (record.name.len > 0)
-                        .{ .event = .{ .source = record.name, .text = record.text } }
-                    else
-                        .{ .user = .{ .text = record.text, .from = record.from } };
+                    const message: Message = .{ .post = .{
+                        .name = record.name,
+                        .from = record.from,
+                        .text = record.text,
+                    } };
                     try appendOwned(gpa, &history, record.id, message);
                     resume_run = false;
                     deep.deinit(gpa, restart_jobs);
@@ -6456,9 +6460,10 @@ test "posts project to model messages and branch snapshots keep every entry" {
     const messages = try branchEntries(arena, text, null, false);
     try testing.expectEqual(@as(usize, 4), messages.len);
     try testing.expectEqualStrings("start", messages[0].message.user.text);
-    try testing.expectEqualStrings("watch.changed", messages[1].message.event.source);
-    try testing.expectEqualStrings("changed", messages[1].message.event.text);
-    try testing.expectEqualStrings("private note", messages[2].message.user.text);
+    try testing.expectEqualStrings("watch.changed", messages[1].message.post.name);
+    try testing.expectEqualStrings("changed", messages[1].message.post.text);
+    try testing.expectEqualStrings("s/1", messages[1].message.post.from);
+    try testing.expectEqualStrings("private note", messages[2].message.post.text);
     try testing.expectEqualStrings("reply", messages[3].message.assistant.text);
 
     const snaps = try branchSnapshots(arena, text, null, false, null);
@@ -6498,8 +6503,8 @@ test "posts project to model messages and branch snapshots keep every entry" {
     try testing.expectEqual(@as(usize, 4), loaded.history.len);
     const loaded_messages = loaded.history.items(.message);
     try testing.expectEqualStrings("start", loaded_messages[0].user.text);
-    try testing.expectEqualStrings("watch.changed", loaded_messages[1].event.source);
-    try testing.expectEqualStrings("private note", loaded_messages[2].user.text);
+    try testing.expectEqualStrings("watch.changed", loaded_messages[1].post.name);
+    try testing.expectEqualStrings("private note", loaded_messages[2].post.text);
     try testing.expectEqualStrings("reply", loaded_messages[3].assistant.text);
 }
 

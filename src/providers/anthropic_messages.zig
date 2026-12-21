@@ -277,7 +277,7 @@ fn hasContent(message: provider.Message, model: *const models.Entry) bool {
             assistant,
             model,
         ).len > 0,
-        .tool_result, .event, .summary => true,
+        .tool_result, .event, .post, .summary => true,
     };
 }
 
@@ -305,6 +305,7 @@ fn writeBlocks(
             &http.eventParts(event),
             cache,
         ),
+        .post => |post| try writeText(json, &post.parts(), cache),
         .summary => |text| try writeText(json, &provider.summaryParts(text), cache),
         .tool_result => |result| {
             try json.beginObject();

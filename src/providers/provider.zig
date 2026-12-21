@@ -154,6 +154,47 @@ pub const Event = struct {
     }
 };
 
+/// An entry that a sender other than the user posted into the conversation.
+pub const Posted = struct {
+    /// The post's name, or empty.
+    name: []const u8 = "",
+    /// The id of the sending agent, or empty when no agent sent it.
+    from: []const u8 = "",
+    text: []const u8,
+
+    /// The parts of the post as marked user text.
+    pub fn parts(self: Posted) [10][]const u8 {
+        const named = self.name.len > 0;
+        const sent = self.from.len > 0;
+        return .{
+            "<message",
+            if (named) " name=\"" else "",
+            self.name,
+            if (named) "\"" else "",
+            if (sent) " from-agent=\"" else "",
+            if (sent) protocol.agentNumber(self.from) else "",
+            if (sent) "\"" else "",
+            ">",
+            self.text,
+            "</message>",
+        };
+    }
+
+    pub fn dupe(self: Posted, gpa: std.mem.Allocator) error{OutOfMemory}!Posted {
+        const name = try gpa.dupe(u8, self.name);
+        errdefer gpa.free(name);
+        const from = try gpa.dupe(u8, self.from);
+        errdefer gpa.free(from);
+        return .{ .name = name, .from = from, .text = try gpa.dupe(u8, self.text) };
+    }
+
+    pub fn deinit(self: Posted, gpa: std.mem.Allocator) void {
+        gpa.free(self.name);
+        gpa.free(self.from);
+        gpa.free(self.text);
+    }
+};
+
 /// A prompt and its sender.
 pub const Prompt = struct {
     text: []const u8,
@@ -191,7 +232,7 @@ pub const Prompt = struct {
         else
             image_left_out;
         if (self.from.len == 0) return .{ "", "", "", self.text, note, "" };
-        return .{ "<message from=\"", protocol.agentNumber(self.from), "\">", self.text, note, "</message>" };
+        return .{ "<message from-agent=\"", protocol.agentNumber(self.from), "\">", self.text, note, "</message>" };
     }
 
     /// Whether `model` gets the images of the prompt.
@@ -205,6 +246,7 @@ pub const Message = union(enum) {
     assistant: Assistant,
     tool_result: ToolResult,
     event: Event,
+    post: Posted,
     /// Stands for the part of the conversation before it, which was compacted.
     summary: []const u8,
 
@@ -229,6 +271,7 @@ pub const Message = union(enum) {
                 gpa.free(result.images);
             },
             .event => |event| event.deinit(gpa),
+            .post => |post| post.deinit(gpa),
         }
     }
 };
@@ -449,10 +492,30 @@ test "Prompt.parts frames agent messages with their sender number and leaves use
     const from_child: Prompt = .{ .text = "hi", .from = "s/2" };
     const child_text = try std.mem.concat(std.testing.allocator, u8, &from_child.parts(null));
     defer std.testing.allocator.free(child_text);
-    try std.testing.expectEqualStrings("<message from=\"2\">hi</message>", child_text);
+    try std.testing.expectEqualStrings("<message from-agent=\"2\">hi</message>", child_text);
 
     const from_root: Prompt = .{ .text = "check", .from = "s" };
     const root_text = try std.mem.concat(std.testing.allocator, u8, &from_root.parts(null));
     defer std.testing.allocator.free(root_text);
-    try std.testing.expectEqualStrings("<message from=\"0\">check</message>", root_text);
+    try std.testing.expectEqualStrings("<message from-agent=\"0\">check</message>", root_text);
+}
+
+test "Posted.parts frames a post with its name and sending agent when present" {
+    const cases = [_]struct { post: Posted, text: []const u8 }{
+        .{ .post = .{ .text = "plain" }, .text = "<message>plain</message>" },
+        .{
+            .post = .{ .name = "watch.changed", .text = "changed" },
+            .text = "<message name=\"watch.changed\">changed</message>",
+        },
+        .{ .post = .{ .from = "s/2", .text = "hi" }, .text = "<message from-agent=\"2\">hi</message>" },
+        .{
+            .post = .{ .name = "test.note", .from = "s", .text = "both" },
+            .text = "<message name=\"test.note\" from-agent=\"0\">both</message>",
+        },
+    };
+    for (cases) |case| {
+        const text = try std.mem.concat(std.testing.allocator, u8, &case.post.parts());
+        defer std.testing.allocator.free(text);
+        try std.testing.expectEqualStrings(case.text, text);
+    }
 }

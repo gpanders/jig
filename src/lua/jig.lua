@@ -27,7 +27,7 @@ jig = {}
 ---@field agent? integer Target agent number (defaults to this context's agent).
 
 ---@class jig.PostOptions Options passed to `ctx.post`.
----@field name? string Namespaced entry name (`namespace.name`) using the custom event naming rules. A named entry with text enters the model context as an event.
+---@field name? string Namespaced entry name (`namespace.name`) using the custom event naming rules. The model receives the name with the entry's text.
 ---@field text? string Non-empty presentation text. An entry without text is invisible to the model and the user.
 ---@field data? any Structured JSON data kept in the entry. It is never serialized into model context or shown to the user.
 ---@field to? integer|integer[] Recipients: agent numbers. The root is 0. Defaults to this context's agent, or the root agent when the context has no agent.
