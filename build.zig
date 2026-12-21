@@ -132,6 +132,7 @@ pub fn build(b: *std.Build) void {
     const test_options = b.addOptions();
     test_options.addOptionPathUntracked("jig_exe", jig);
     test_options.addOption(u64, "sim_seed", b.option(u64, "sim-seed", "First seed of simulated tests") orelse 0);
+    test_options.addOption(bool, "filtered", test_filters.len > 0);
     test_options.addOption(u64, "sim_seeds", b.option(u64, "sim-seeds", "Number of seeds of simulated tests") orelse 1);
     if (test_grammars) |staged| {
         test_options.addOptionPathUntracked("grammars_dir", staged.getDirectory());

@@ -1,3 +1,4 @@
+const builtin = @import("builtin");
 const std = @import("std");
 const vaxis = @import("vaxis");
 
@@ -798,5 +799,46 @@ test {
     _ = @import("protocol/wire.zig");
 }
 
+test "every test declared in src is in the test build" {
+    if (test_support.filtered) return error.SkipZigTest;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var compiled: std.StringHashMapUnmanaged(void) = .empty;
+    for (builtin.test_functions) |test_fn| try compiled.put(arena, test_fn.name, {});
+
+    var src = try std.Io.Dir.cwd().openDir(io, "src", .{ .iterate = true });
+    defer src.close(io);
+    var walker = try src.walkSelectively(arena);
+    defer walker.deinit();
+    var missing: std.ArrayList(u8) = .empty;
+    while (try walker.next(io)) |entry| {
+        if (entry.kind == .directory) {
+            const skip = entry.basename[0] == '.' or std.mem.eql(u8, entry.basename, "node_modules");
+            if (!skip) try walker.enter(io, entry);
+            continue;
+        }
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".zig")) continue;
+        if (std.mem.eql(u8, entry.path, "test_runner.zig") or std.mem.eql(u8, entry.path, "test_timing.zig")) continue;
+        const text = try entry.dir.readFileAlloc(io, entry.basename, arena, .limited(64 << 20));
+        const module = try std.mem.replaceOwned(u8, arena, entry.path[0 .. entry.path.len - ".zig".len], "/", ".");
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            if (line.len <= "test  {".len) continue;
+            if (!std.mem.startsWith(u8, line, "test ") or !std.mem.endsWith(u8, line, " {")) continue;
+            const label = line["test ".len .. line.len - " {".len];
+            const full = if (label[0] == '"')
+                try arena.print("{s}.test.{s}", .{ module, try std.zig.string_literal.parseAlloc(arena, label) })
+            else
+                try arena.print("{s}.decltest.{s}", .{ module, label });
+            if (!compiled.contains(full)) try missing.print(arena, "{s}\n", .{full});
+        }
+    }
+    try testing.expectEqualStrings("", missing.items);
+}
+
 const testing = std.testing;
+const test_support = @import("testing.zig");
 const tools = @import("tools/tools.zig");

@@ -9,6 +9,9 @@ const test_options = @import("test_options");
 /// Directory of compiled tree-sitter test grammars, or empty when built with `-Dtree-sitter=false`.
 pub const grammars_dir = test_options.grammars_dir;
 
+/// Whether the test build includes only the tests that match a filter.
+pub const filtered = test_options.filtered;
+
 /// An allocator that fails only the allocation at `fail_index`. Later
 /// allocations succeed, so code that ignores the failure keeps running.
 pub const FailOnce = struct {
