@@ -1,6 +1,7 @@
 const std = @import("std");
 const Session = @import("Session.zig");
 const Friction = @import("docs/Friction.zig");
+const check = @import("docs/check.zig");
 const Io = std.Io;
 
 pub const name = "docs";
@@ -25,7 +26,8 @@ fn report(arena: std.mem.Allocator, io: Io, path: []const u8, out: *Io.Writer) !
     defer walker.deinit();
     var paths: std.ArrayList([]const u8) = .empty;
     while (try walker.next(io)) |entry| {
-        if (entry.kind == .file and Session.isJournal(entry.path)) try paths.append(arena, try arena.dupe(u8, entry.path));
+        if (entry.kind != .file or !Session.isJournal(entry.path)) continue;
+        try paths.append(arena, try arena.dupe(u8, entry.path));
     }
     if (paths.items.len == 0) return error.NoJournal;
     std.mem.sort([]const u8, paths.items, {}, struct {
@@ -45,4 +47,5 @@ fn report(arena: std.mem.Allocator, io: Io, path: []const u8, out: *Io.Writer) !
 
 test {
     _ = Friction;
+    _ = check;
 }

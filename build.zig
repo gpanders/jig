@@ -259,6 +259,7 @@ pub fn build(b: *std.Build) void {
         .filters = test_filters,
     });
     const run_eval_tests = b.addRunArtifact(eval_tests);
+    run_eval_tests.step.dependOn(b.getInstallStep());
     b.step("test-eval", "Run evaluation tests").dependOn(&run_eval_tests.step);
     test_step.dependOn(&run_eval_tests.step);
     test_step.dependOn(&b.addExecutable(.{ .name = "eval", .root_module = eval_test_module }).step);

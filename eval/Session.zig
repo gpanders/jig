@@ -63,6 +63,7 @@ turns: []const Turn = &.{},
 calls: []const Call = &.{},
 partial: bool = false,
 usage: []const Journal.Usage = &.{},
+posts: []const Journal.Post = &.{},
 
 pub const Turn = struct {
     id: u32,
@@ -129,12 +130,30 @@ pub fn load(arena: Allocator, io: std.Io, path: Str) !Session {
     return session;
 }
 
+/// Loads the journal of the session `id` from somewhere below `root`.
+pub fn find(arena: Allocator, io: std.Io, root: Str, id: Str) !Session {
+    return load(arena, io, try findPath(arena, io, root, id));
+}
+
+pub fn findPath(arena: Allocator, io: std.Io, root: Str, id: Str) !Str {
+    var dir = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walk(arena);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file or !isJournal(entry.path) or !std.mem.startsWith(u8, entry.basename, id)) continue;
+        return std.Io.Dir.path.join(arena, &.{ root, entry.path });
+    }
+    return error.NoJournal;
+}
+
 pub fn normalize(arena: Allocator, file: Journal.File) !Session {
     var out: Session = .{ .id = file.id, .project = file.header_cwd, .meta = file.meta };
     var turns: std.ArrayList(Turn) = .empty;
     var calls: std.ArrayList(Call) = .empty;
     var ids: std.StringHashMapUnmanaged(u32) = .empty;
     var usages: std.ArrayList(Journal.Usage) = .empty;
+    var posts: std.ArrayList(Journal.Post) = .empty;
     var request: ?Journal.Usage = null;
     for (file.path) |entry| switch (entry) {
         .usage => |usage| {
@@ -144,6 +163,7 @@ pub fn normalize(arena: Allocator, file: Journal.File) !Session {
             }
         },
         .user, .compaction, .restart => request = null,
+        .post => |entry_post| try posts.append(arena, entry_post),
         .assistant => |reply| {
             const index: u32 = @intCast(turns.items.len);
             try turns.append(arena, .{
@@ -196,6 +216,7 @@ pub fn normalize(arena: Allocator, file: Journal.File) !Session {
     out.turns = turns.items;
     out.calls = calls.items;
     out.usage = usages.items;
+    out.posts = posts.items;
     try supplement(arena, &out, file.path, calls.items, ids);
     return out;
 }
