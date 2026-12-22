@@ -120,7 +120,6 @@ fn parse(args: []const Str) !Plan {
     const fake = eql(u8, model, "fake");
     if (fake != eql(u8, case_name, "smoke")) return error.WrongProvider;
     if (fake and budget > 0) return error.BadBudget;
-    if (!fake and builtin.os.tag != .macos) return error.RequiresCommandSandbox;
     if (model.len == 0) return error.BadModel;
     for (model) |ch| {
         if (!std.ascii.isAlphanumeric(ch) and std.mem.findScalar(u8, "-._/:", ch) == null) return error.BadModel;
@@ -235,6 +234,7 @@ const Stats = struct {
 pub fn run(init: std.process.Init, args: []const Str, writer: *Io.Writer, comptime detect: anytype) !void {
     const io = init.io;
     const plan = try parse(args);
+    if (!eql(u8, plan.model, "fake") and builtin.os.tag != .macos) return error.RequiresCommandSandbox;
     var stats: [2]Stats = @splat(.{});
     var spent: f64 = 0;
     var stopped_by_budget = false;
