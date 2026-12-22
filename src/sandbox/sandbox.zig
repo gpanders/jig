@@ -130,6 +130,10 @@ pub const Policy = struct {
             arena,
             "(deny file-write* (literal \"/dev/dtracehelper\") (literal \"/dev/tty\") (with no-log))\n",
         );
+        try out.appendSlice(
+            arena,
+            "(deny signal" ++ logged ++ ")\n(allow signal (target same-sandbox) (target children))\n",
+        );
         for (self.write) |rule| try profileRule(arena, &out, rule, "file-write*");
         for (self.read) |rule| try profileRule(arena, &out, rule, "file-read*");
         // Renaming a directory above a write deny would move protected paths
@@ -1237,6 +1241,8 @@ test "Seatbelt profile emits ordered rules, blocks ancestor renames and sets net
         \\(allow default)
         \\(deny file-write* (with message jig-call))
         \\(deny file-write* (literal "/dev/dtracehelper") (literal "/dev/tty") (with no-log))
+        \\(deny signal (with message jig-call))
+        \\(allow signal (target same-sandbox) (target children))
         \\(allow file-write* (subpath "/work"))
         \\(deny file-write* (regex #"^/work/(.*/)?\.env(/.*)?$") (with message jig-call))
         \\(deny file-write* (subpath "/home/me/.config/jig") (with message jig-call))

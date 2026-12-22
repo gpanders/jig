@@ -494,9 +494,14 @@ pub fn explain(
             "a connection to"
         else if (std.mem.startsWith(u8, denial.operation, "process-exec"))
             "running"
+        else if (std.mem.eql(u8, denial.operation, "signal"))
+            "a signal to"
         else
             denial.operation;
-        const target = render.path(denial.target);
+        const target = if (std.mem.eql(u8, denial.operation, "signal"))
+            signalled(denial.target)
+        else
+            render.path(denial.target);
         var out: std.ArrayList(u8) = .empty;
         try out.print(
             arena,
@@ -520,6 +525,13 @@ pub fn explain(
         try lines.append(arena, try arena.print("sandbox denied {d} more", .{denied.len - max_explained}));
     }
     return lines.items;
+}
+
+/// The process in the target of a signal denial, such as `others [sleep(12)] signum:15`.
+fn signalled(target: []const u8) []const u8 {
+    const start = std.mem.findScalar(u8, target, '[') orelse return target;
+    const end = std.mem.findScalarPos(u8, target, start, ']') orelse return target;
+    return target[start + 1 .. end];
 }
 
 pub fn statusLine(buffer: []u8, id: u32, status: Jobs.Status, seconds: f64) []const u8 {
@@ -1733,6 +1745,36 @@ test "bash runs its command inside the sandbox" {
     _ = try expectStatus(result.text, "[exit code 0, elapsed ");
 }
 
+test "a sandboxed command signals its own children and no process outside" {
+    if (!sandbox.supported) {
+        return error.SkipZigTest;
+    }
+    const io = testing.io;
+    var dir = try tools.TestDir.init(io);
+    defer dir.deinit();
+    const arena = dir.arena();
+    const exe = try helpers.builtJig(arena, io);
+    const policy: sandbox.Policy = .{};
+    const limits: sandbox.Sandbox = .{
+        .cwd = dir.root,
+        .policy = policy,
+        .launcher = exe,
+        .profile = try policy.profile(arena),
+    };
+    dir.sandbox = &limits;
+    var outside = try std.process.spawn(io, .{ .argv = &.{ "sleep", "30" } });
+    defer outside.kill(io);
+
+    const command = try arena.print(
+        \\kill -0 {d} || echo outside blocked
+        \\sleep 30 & kill $! && echo child killed
+    , .{outside.id.?});
+    const result = bash(&dir, command, 20);
+    errdefer std.debug.print("{s}\n", .{result.text});
+    try testing.expect(std.mem.find(u8, result.text, "outside blocked") != null);
+    try testing.expect(std.mem.find(u8, result.text, "child killed") != null);
+}
+
 test "bash result reports sandbox denials and which command is allowed" {
     if (!sandbox.supported) {
         return error.SkipZigTest;
@@ -1825,6 +1867,19 @@ test "explain formats process-exec denials as running" {
     }});
     try testing.expectEqual(@as(usize, 1), lines.len);
     try testing.expectEqualStrings("sandbox denied running /usr/bin/curl by bash", lines[0]);
+}
+
+test "explain names the process that a denied signal was for" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const env: tools.Env = .{ .io = testing.io, .environ = .empty };
+    const lines = try explain(env, arena_state.allocator(), &.{.{
+        .process = "bash",
+        .operation = "signal",
+        .target = "others [sleep(12)] signum:15",
+    }});
+    try testing.expectEqual(1, lines.len);
+    try testing.expectEqualStrings("sandbox denied a signal to sleep(12) by bash", lines[0]);
 }
 
 test "bash says why a command did not start when the sandbox profile is bad" {

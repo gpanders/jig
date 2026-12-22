@@ -27,6 +27,7 @@ When the sandbox is enabled:
 - Jig's credential file (`auth.json`) is always denied for both reads and writes and cannot be reopened by any rule.
 - The directory where a session keeps long command output is always readable and never writable, so the model can read output files referenced in tool result notes.
 - On macOS, a write deny also blocks renaming or removing ancestor directories above the denied path.
+- On macOS, a command can send signals only to its child processes and to other processes in its sandbox. Each `bash` call has a separate sandbox. To stop a process that an earlier call started, use `job__stop`, or `jig session stop` for a Jig session.
 
 Path patterns may be absolute, relative to `~` (home directory), or relative to the agent's working directory. Each agent's tools and commands use its directory's rules, so `"."` is the working directory of the agent running the tool.
 
