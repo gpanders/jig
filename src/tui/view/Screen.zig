@@ -36,7 +36,7 @@ info: ?*Info = null,
 /// The text of the toast that shows over the focused pane's transcript.
 toast: ?[]const u8 = null,
 icons: ?*ui_icons.Icons = null,
-/// True when the terminal supports Unicode image placeholders with truecolor.
+/// Whether pictures draw with Unicode image placeholders.
 placeholders: bool = false,
 /// True when the terminal supports OSC 66 scaled text.
 scaled_text: bool = false,
@@ -214,7 +214,6 @@ pub fn render(self: *Screen, win: vaxis.Window, panes: []const Pane) !void {
         const rect = clip(pane.rect, self.area(win.width, win.height));
         pane.view.builder.palette = self.palette;
         pane.view.builder.icons = self.icons;
-        pane.view.builder.placeholders = self.placeholders;
         try pane.view.prepare(pane.transcript, pane.editor, rect.width, screen.width_method);
         pane.view.overlaid = covered;
         pane.view.toast = if (pane.focused) self.toast else null;
@@ -231,6 +230,7 @@ pub fn render(self: *Screen, win: vaxis.Window, panes: []const Pane) !void {
             .width = if (screen.width == 0) 0 else screen.width_pix / screen.width,
             .height = if (screen.height == 0) 0 else screen.height_pix / screen.height,
         },
+        .image_placeholders = self.placeholders,
     });
     const normal = self.theme.role(.normal);
     const canvas: vaxis.Style = .{ .fg = normal.fg, .bg = normal.bg };

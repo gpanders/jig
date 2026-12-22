@@ -23,7 +23,6 @@ const source_map = @import("../text/source.zig");
 const clipboard = @import("../clipboard.zig");
 const syntax = @import("../text/syntax.zig");
 const view_markdown = @import("markdown.zig");
-const view_picture = @import("picture.zig");
 const view_text = @import("text.zig");
 const gutters = @import("gutter.zig");
 const Column = view_text.Column;
@@ -316,9 +315,7 @@ const Body = struct {
                     diffBg(theme, self.palette),
                 )) |expanded| try out.append(arena, expanded);
                 for (tool.pictures) |picture| {
-                    const shown = try arena.create(view_picture.Picture);
-                    shown.* = .{ .picture = picture };
-                    try out.append(arena, shown.widget());
+                    try out.append(arena, try picture.widget(arena));
                 }
             }
         }
@@ -2004,6 +2001,27 @@ test "the call of a body in a box keeps its part of the box while the result scr
     );
     try testing.expectEqualStrings("  \u{2502} a", (try rowText(arena, tall, 2))[0..7]);
     try testing.expectEqualStrings("  \u{2502} 1", (try rowText(arena, tall, 6))[0..7]);
+}
+
+test "the pictures of a result draw with placeholders when the context asks for them" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var shot: TestTool = try .init(arena, .ok, "shot.png", &.{}, "shot.png: image/png", true);
+    shot.tool.pictures = &.{.{ .id = 3, .width = 20, .height = 40 }};
+    var ctx = context(arena);
+    ctx.image_placeholders = true;
+
+    const surface = try (try widget(arena, &shot.tool, default_theme, 0, .{})).draw(ctx);
+
+    var placeholders: usize = 0;
+    for (0..surface.size.height) |row| for (0..surface.size.width) |col| {
+        const cell = cellAt(surface, @intCast(col), @intCast(row)) orelse continue;
+        if (cell.image) |placement| if (placement.placeholder != null) {
+            placeholders += 1;
+        };
+    };
+    try testing.expectEqual(4, placeholders);
 }
 
 test "an open call shows the pictures of its result below its text" {

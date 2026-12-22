@@ -240,6 +240,9 @@ pub fn dropFrames(self: *Workspace, feed: *const Feed) void {
 
 pub fn clearMemos(self: *Workspace) void {
     for (self.panes.items) |pane| pane.view.clearMemo();
+    for (self.saved.items) |saved| {
+        for (saved.panes.items) |pane| pane.view.clearMemo();
+    }
 }
 
 pub fn setLook(self: *Workspace, look: tui_options.Look) void {

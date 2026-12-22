@@ -1103,7 +1103,6 @@ pub const View = struct {
             .theme = &self.theme,
             .languages = self.builder.transcript.languages,
             .base = base,
-            .placeholders = self.builder.placeholders,
             .icons = self.builder.icons,
             .palette = self.builder.palette,
         });

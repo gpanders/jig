@@ -3463,10 +3463,14 @@ pub const Tui = struct {
             self.vx.caps.kitty_graphics_features.animation and
             !self.vx.caps.kitty_graphics_features_guessed;
         self.screen.icons = if (self.opened and self.vx.caps.kitty_graphics) &self.icons else null;
-        self.screen.placeholders = self.opened and
+        const placeholders = self.opened and
             self.vx.caps.kitty_graphics and
-            self.vx.caps.kitty_graphics_features.placeholders and
-            self.vx.caps.rgb;
+            (self.vx.screen.image_placeholders or
+                (self.vx.caps.kitty_graphics_features.placeholders and self.vx.caps.rgb));
+        if (placeholders != self.screen.placeholders) {
+            self.screen.placeholders = placeholders;
+            self.clearMemos();
+        }
         if (self.opened) {
             self.screen.scaled_text = self.vx.caps.scaled_text;
         }
@@ -10460,6 +10464,7 @@ test "cap_kitty_graphics_features enables native animations and stops fast ticks
     harness.tui.vx.caps.kitty_graphics = true;
     harness.tui.vx.caps.kitty_graphics_features = .{ .placeholders = true, .animation = true, .compose = true };
     harness.tui.vx.caps.kitty_graphics_features_guessed = true;
+    harness.tui.vx.screen.image_placeholders = false;
 
     harness.tui.syncGraphicsCaps();
     try testing.expect(!harness.tui.icons.native_animation);
@@ -10475,6 +10480,32 @@ test "cap_kitty_graphics_features enables native animations and stops fast ticks
     try testing.expect(harness.tui.dirty);
     try testing.expect(harness.tui.urgent_frame);
     try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
+}
+
+test "cached rows are laid out again when pictures switch to placeholders" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setSession("s1", "/tmp");
+    try startAgentCall(&harness, "Reading src", 1);
+    try harness.showTools();
+    var screen: Fixture = undefined;
+    try screen.init(12, 40);
+    defer screen.deinit();
+    tui.opened = true;
+    defer tui.opened = false;
+    tui.vx.caps = .{ .kitty_graphics = true, .rgb = true };
+    tui.vx.screen.image_placeholders = false;
+    tui.syncGraphicsCaps();
+    try tui.draw(screen.win);
+    const memo = &tui.pane.view.memo;
+    try testing.expect(memo.entries.count() > 0);
+
+    tui.vx.caps.kitty_graphics_features = .{ .placeholders = true };
+    tui.syncGraphicsCaps();
+
+    try testing.expectEqual(0, memo.entries.count());
 }
 
 test "a notice shows in the feeds of the agents it lists, or in every feed" {

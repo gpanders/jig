@@ -766,7 +766,6 @@ test {
     _ = @import("tui/icons.zig");
     _ = @import("tui/svg.zig");
     _ = @import("tui/images.zig");
-    _ = @import("tui/view/picture.zig");
     _ = @import("tui/transcript.zig");
     _ = @import("tui/local_time.zig");
     _ = @import("base/trace.zig");

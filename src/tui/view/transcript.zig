@@ -13,7 +13,6 @@ const Memo = @import("Memo.zig");
 const trace = @import("../../base/trace.zig");
 const view_tool = @import("tool.zig");
 const view_text = @import("text.zig");
-const view_picture = @import("picture.zig");
 const gutters = @import("gutter.zig");
 const view_markdown = @import("markdown.zig");
 const syntax = @import("../text/syntax.zig");
@@ -63,7 +62,6 @@ pub const Builder = struct {
     now_ms: i64 = 0,
     palette: *const ui_spinner.Palette = &.{},
     icons: ?*tui_icons.Icons = null,
-    placeholders: bool = false,
     look: *const Look = &Look.default,
     theme: *const Theme = &view_theme.default,
     /// Where each item shows. An item past the end shows at no depth.
@@ -104,7 +102,6 @@ pub const Builder = struct {
             .now_ms = self.now_ms,
             .palette = self.palette,
             .icons = self.icons,
-            .placeholders = self.placeholders,
             .look = self.look,
             .theme = self.theme,
             .whole = self.whole,
@@ -475,7 +472,6 @@ const Item = struct {
     now_ms: i64 = 0,
     palette: *const ui_spinner.Palette = &.{},
     icons: ?*tui_icons.Icons = null,
-    placeholders: bool = false,
     look: *const Look = &Look.default,
     theme: *const Theme = &view_theme.default,
     /// Whether an open call shows all of its body.
@@ -1201,9 +1197,7 @@ const Item = struct {
                 }
                 var pic_widgets: std.ArrayList(vxfw.Widget) = try .initCapacity(arena, disp.pictures.len);
                 for (disp.pictures) |pic| {
-                    const shown = try arena.create(view_picture.Picture);
-                    shown.* = .{ .picture = pic, .placeholder = self.placeholders };
-                    pic_widgets.appendAssumeCapacity(shown.widget());
+                    pic_widgets.appendAssumeCapacity(try pic.widget(arena));
                 }
                 const body_widget: ?vxfw.Widget = if (disp.expanded.text.len > 0) blk: {
                     if (pic_widgets.items.len > 0) {
@@ -1256,7 +1250,6 @@ const Item = struct {
             .languages = self.languages(),
             .base = self.theme.user,
             .sources = self.sources,
-            .placeholders = self.placeholders,
             .icons = self.icons,
             .palette = self.palette,
         });
@@ -1270,7 +1263,6 @@ const Item = struct {
         languages: ?*syntax.Languages = null,
         base: vaxis.Style = .{},
         sources: bool = false,
-        placeholders: bool = false,
         icons: ?*tui_icons.Icons = null,
         palette: *const ui_spinner.Palette = &.{},
     };
@@ -1341,9 +1333,7 @@ const Item = struct {
                 } else if (children.items.len > 0 and hasBlankLine(raw_before)) {
                     try children.append(arena, try textWidget(arena, " ", opts.base, false));
                 }
-                const shown = try arena.create(view_picture.Picture);
-                shown.* = .{ .picture = pic, .placeholder = opts.placeholders };
-                try children.append(arena, shown.widget());
+                try children.append(arena, try pic.widget(arena));
                 chunk_start = marker.end;
             }
         }
@@ -1367,9 +1357,7 @@ const Item = struct {
         }
         for (opts.pictures[img_index..]) |maybe_pic| {
             const pic = maybe_pic orelse continue;
-            const shown = try arena.create(view_picture.Picture);
-            shown.* = .{ .picture = pic, .placeholder = opts.placeholders };
-            try children.append(arena, shown.widget());
+            try children.append(arena, try pic.widget(arena));
         }
         if (children.items.len == 1) return children.items[0];
         const column = try arena.create(view_text.Column);

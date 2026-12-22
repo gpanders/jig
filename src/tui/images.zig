@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const vaxis = @import("vaxis");
+const vxfw = vaxis.vxfw;
 const png_codec = @import("png.zig");
 
 const Allocator = std.mem.Allocator;
@@ -35,6 +36,16 @@ pub const Picture = struct {
     id: u32,
     width: u16,
     height: u16,
+
+    /// A widget that draws the picture in at most 100 columns and 36 rows.
+    pub fn widget(self: Picture, arena: Allocator) Allocator.Error!vxfw.Widget {
+        const image = try arena.create(vxfw.Image);
+        image.* = .{
+            .image = .{ .id = self.id, .width = self.width, .height = self.height },
+            .max_size = .{ .width = 100, .height = 36 },
+        };
+        return image.widget();
+    }
 };
 
 /// The images of a transcript, as base64 PNG data keyed by their reserved
@@ -471,6 +482,24 @@ test "the size of a PNG comes from its header" {
     try testing.expectEqual(3, size.height);
     try testing.expectEqual(null, pngSize("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="));
     try testing.expectEqual(null, pngSize("iVBORw0K"));
+}
+
+test "a picture covers at most 100 columns and 36 rows" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena,
+        .min = .{},
+        .max = .{ .width = 200, .height = null },
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+
+    const wide: Picture = .{ .id = 1, .width = 2000, .height = 400 };
+    const tall: Picture = .{ .id = 2, .width = 100, .height = 2000 };
+
+    try testing.expectEqual(vxfw.Size{ .width = 100, .height = 10 }, (try (try wide.widget(arena)).draw(ctx)).size);
+    try testing.expectEqual(vxfw.Size{ .width = 4, .height = 36 }, (try (try tall.widget(arena)).draw(ctx)).size);
 }
 
 test "the store keeps a copy of each PNG under unique ids" {
