@@ -12,6 +12,7 @@ const protocol = @import("../../protocol/protocol.zig");
 const clipboard = @import("../clipboard.zig");
 const editors = @import("../editor.zig");
 const tui_icons = @import("../icons.zig");
+const images = @import("../images.zig");
 const tui_options = @import("../options.zig");
 const Look = tui_options.Look;
 const transcripts = @import("../transcript.zig");
@@ -1148,11 +1149,11 @@ pub const View = struct {
         if (left_cap) |left| if (right_cap) |right| if (box.buffer.len >= 2) {
             box.buffer[0] = .{
                 .char = .{ .grapheme = " ", .width = 1 },
-                .image = .{ .img_id = left.id, .options = .{ .size = .{ .rows = 1, .cols = 1 } } },
+                .image = .{ .img_id = left.id, .options = .{ .z_index = 1, .size = .{ .rows = 1, .cols = 1 } } },
             };
             box.buffer[box.buffer.len - 1] = .{
                 .char = .{ .grapheme = " ", .width = 1 },
-                .image = .{ .img_id = right.id, .options = .{ .size = .{ .rows = 1, .cols = 1 } } },
+                .image = .{ .img_id = right.id, .options = .{ .z_index = 1, .size = .{ .rows = 1, .cols = 1 } } },
             };
         };
         return .{
@@ -3129,7 +3130,6 @@ test "a docked core dialog sits above the footer, hides the editor, and leaves t
 }
 
 test "a modal dialog clips an underlying displayed image around its bounds" {
-    const images = @import("../images.zig");
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -3186,6 +3186,43 @@ test "a modal dialog clips an underlying displayed image around its bounds" {
     }
     try testing.expect(saw_left);
     try testing.expect(saw_right);
+}
+
+test "an image shows behind the rounded ends of a pill" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 14, 120);
+    defer draw_state.deinit();
+    var icons: tui_icons.Icons = .init(testing.allocator);
+    defer icons.deinit();
+    draw_state.screen.icons = &icons;
+
+    var header: [24]u8 = undefined;
+    @memcpy(header[0..8], "\x89PNG\r\n\x1a\n");
+    std.mem.writeInt(u32, header[8..12], 13, .big);
+    @memcpy(header[12..16], "IHDR");
+    std.mem.writeInt(u32, header[16..20], 1000, .big);
+    std.mem.writeInt(u32, header[20..24], 800, .big);
+    var encoded: [32]u8 = undefined;
+    const png_b64 = std.base64.standard.Encoder.encode(&encoded, &header);
+    const img = try content.imagePart(arena, images.mime_png, png_b64, "Tall preview");
+    const parts = try content.dupeBody(testing.allocator, &.{img});
+    draw_state.transcript.apply(.{ .display = .{ .parts = parts, .time = 1 } });
+    draw_state.assistant("one");
+
+    try draw_state.redraw();
+    draw_state.view.scrollUp(8);
+    try draw_state.redraw();
+
+    const pill = draw_state.view.pill orelse return error.TestUnexpectedResult;
+    const start = @as(usize, pill.row) * draw_state.fixture.screen.width + pill.col;
+    const stacked = draw_state.fixture.screen.stacked;
+    try testing.expectEqual(@as(usize, 2), stacked.items().len);
+    try testing.expect(stacked.get(start) != null);
+    try testing.expect(stacked.get(start + pill.width - 1) != null);
 }
 
 test "a screen with more than 65535 cells draws" {
