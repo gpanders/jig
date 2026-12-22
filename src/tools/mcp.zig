@@ -14,6 +14,7 @@ const registry = @import("registry.zig");
 const sse = @import("../net/sse.zig");
 const helpers = @import("../testing.zig");
 const tripwire = @import("../base/tripwire.zig");
+const CountingAllocator = @import("../base/CountingAllocator.zig");
 const Latch = @import("../base/Latch.zig");
 const Locked = @import("../base/Locked.zig").Locked;
 const Signals = @import("../base/Signals.zig");
@@ -2287,6 +2288,589 @@ const Remote = struct {
     header_params: []const HeaderParam,
 };
 
+/// Follows one event type of an MCP server in a background task and queues its events. Must
+/// not move between `start` and `stop`.
+const Subscription = struct {
+    gpa: Allocator,
+    io: Io,
+    source: Source,
+    options: Options,
+    mode: Mode,
+    task: Io.Future(void),
+    queue: Locked(Queue) = .init(.{}),
+    /// Set when the queue or the caller's abort signal changes.
+    wake: Io.Event = .unset,
+
+    /// The position of the last event received.
+    cursor: ?[]const u8 = null,
+    seen: Seen = .{},
+    /// The first `active` item was sent.
+    started: bool = false,
+    /// The next successful request does not continue from the last position.
+    restarted: bool = false,
+    /// The event types were read again and the subscription has not been healthy since.
+    refreshed: bool = false,
+
+    /// State of the current stream.
+    resumed: bool = false,
+    announced: bool = false,
+    terminated: ?Refusal = null,
+    stream_arena: Allocator = undefined,
+    /// Set when a message arrives.
+    activity: Io.Event = .unset,
+    silence_ms: std.atomic.Value(u64) = .init(open_limit_ms),
+
+    const Value = std.json.Value;
+
+    const Error = error{ OutOfMemory, Canceled };
+
+    /// How a server delivers the events of a type.
+    const Mode = enum { push, poll };
+
+    /// One value that a subscription delivers.
+    const Item = union(enum) {
+        /// The subscription is live and earlier events were not received. The
+        /// first item of a subscription, and sent again when events may be lost.
+        active: struct { truncated: bool },
+        /// A JSON object with `eventId`, `name`, `timestamp`, and `data`.
+        event: []const u8,
+        /// The reason the subscription ended. Each later `next` returns it again.
+        ended: []const u8,
+
+        fn deinit(self: Item, gpa: Allocator) void {
+            switch (self) {
+                .active => {},
+                .event, .ended => |text| gpa.free(text),
+            }
+        }
+
+        fn dupe(self: Item, arena: Allocator) Allocator.Error!Item {
+            return switch (self) {
+                .active => self,
+                .event => |text| .{ .event = try arena.dupe(u8, text) },
+                .ended => |text| .{ .ended = try arena.dupe(u8, text) },
+            };
+        }
+
+        fn size(self: Item) usize {
+            return switch (self) {
+                .active => 0,
+                .event, .ended => |text| text.len,
+            };
+        }
+    };
+
+    /// The error that a server returned.
+    const Refusal = struct {
+        code: i64,
+        message: []const u8,
+        /// `data.reason`, or empty.
+        reason: []const u8 = "",
+
+        const header_mismatch = -32020;
+        const not_found = -32023;
+
+        /// Reads a JSON-RPC error object. The strings are borrowed from `failure`.
+        fn of(failure: Value) Refusal {
+            const code = member(failure, "code");
+            const data = member(failure, "data") orelse .null;
+            return .{
+                .code = if (code) |number| if (number == .integer) number.integer else 0 else 0,
+                .message = string(failure, "message") orelse "the server returned an error",
+                .reason = string(data, "reason") orelse "",
+            };
+        }
+
+        const Action = enum {
+            fail,
+            retry,
+            /// Read the event types again and keep the position.
+            refresh,
+            /// Read the event types again and start from now.
+            restart,
+        };
+
+        fn action(self: Refusal) Action {
+            return switch (self.code) {
+                header_mismatch => .refresh,
+                not_found => .restart,
+                -32026 => if (std.mem.eql(u8, self.reason, "schema_changed")) .restart else .fail,
+                -32021, -32022, -32024, -32600, -32601, -32602 => .fail,
+                else => .retry,
+            };
+        }
+    };
+
+    /// The outcome of one request.
+    const Reply = union(enum) {
+        result: Value,
+        refused: Refusal,
+        /// The request failed. Another attempt can succeed.
+        lost: []const u8,
+        /// The request failed. Another attempt fails too.
+        failed: []const u8,
+    };
+
+    /// The outcome of a second look at the event types of a server.
+    const Refreshed = union(enum) {
+        mode: Mode,
+        /// The server no longer offers the type.
+        gone,
+        /// The request failed. Another attempt can succeed.
+        lost: []const u8,
+        /// The request failed. Another attempt fails too.
+        failed: []const u8,
+    };
+
+    /// Receives the messages that arrive before the response to a request.
+    const Receiver = struct {
+        ctx: *anyopaque,
+        receive: *const fn (ctx: *anyopaque, message: Value) Allocator.Error!Flow,
+
+        const Flow = enum { more, stop };
+    };
+
+    /// Sends the requests of one subscription. Each reply is allocated on `arena`.
+    const Source = struct {
+        ctx: *anyopaque,
+        /// Sends `events/stream` and returns when the stream ends or `receiver` stops it.
+        stream: *const fn (ctx: *anyopaque, arena: Allocator, cursor: ?[]const u8, receiver: Receiver) Error!Reply,
+        /// Sends `events/poll`.
+        poll: *const fn (ctx: *anyopaque, arena: Allocator, cursor: ?[]const u8) Error!Reply,
+        /// Sends `events/list` and uses its answer for later requests.
+        refresh: *const fn (ctx: *anyopaque, arena: Allocator) Error!Refreshed,
+    };
+
+    const Options = struct {
+        /// The shortest time between two polls.
+        poll_floor: Io.Duration = .fromSeconds(1),
+        /// The first delay before a new attempt. Each failure in a row doubles it.
+        retry_delay: Io.Duration = .fromSeconds(1),
+        /// Receives a message for each problem that does not end the subscription.
+        report: ?Report = null,
+
+        const Report = struct {
+            ctx: *anyopaque,
+            send: *const fn (ctx: *anyopaque, text: []const u8) void,
+        };
+    };
+
+    const open_limit_ms = 30 * std.time.ms_per_s;
+    const heartbeat_default_ms = 30 * std.time.ms_per_s;
+    const heartbeat_max_ms = 10 * std.time.ms_per_min;
+    const poll_default_ms = 30 * std.time.ms_per_s;
+    const poll_max_ms = std.time.ms_per_hour;
+    const retry_max: Io.Duration = .fromSeconds(30);
+    /// A stream that lasts this long clears earlier failures.
+    const healthy_after: Io.Duration = .fromSeconds(30);
+
+    const Queue = struct {
+        items: std.ArrayList(Item) = .empty,
+        bytes: usize = 0,
+        /// The reason the subscription ended, owned by `gpa`.
+        ended: ?[]const u8 = null,
+
+        const max_items = 256;
+        const max_bytes = 4 * 1024 * 1024;
+
+        fn clear(self: *Queue, gpa: Allocator) void {
+            for (self.items.items) |item| item.deinit(gpa);
+            self.items.clearRetainingCapacity();
+            self.bytes = 0;
+        }
+    };
+
+    /// The IDs of the latest events.
+    const Seen = struct {
+        ids: std.array_hash_map.String(void) = .empty,
+
+        const max = 1024;
+
+        /// Whether `id` is new.
+        fn add(self: *Seen, gpa: Allocator, id: []const u8) Allocator.Error!bool {
+            if (self.ids.contains(id)) return false;
+            if (self.ids.count() == max) {
+                const oldest = self.ids.keys()[0];
+                self.ids.orderedRemoveAt(0);
+                gpa.free(oldest);
+            }
+            const copy = try gpa.dupe(u8, id);
+            errdefer gpa.free(copy);
+            try self.ids.put(gpa, copy, {});
+            return true;
+        }
+
+        fn deinit(self: *Seen, gpa: Allocator) void {
+            for (self.ids.keys()) |id| gpa.free(id);
+            self.ids.deinit(gpa);
+            self.* = undefined;
+        }
+    };
+
+    const Step = union(enum) {
+        /// The poll succeeded. Holds the time until the next one.
+        again: Io.Duration,
+        retry: []const u8,
+        refused: Refusal,
+        failed: []const u8,
+    };
+
+    /// Starts to follow the event type of `source` from now on. `source` must
+    /// outlive the subscription.
+    fn start(
+        self: *Subscription,
+        gpa: Allocator,
+        io: Io,
+        source: Source,
+        mode: Mode,
+        options: Options,
+    ) Io.ConcurrentError!void {
+        self.* = .{
+            .gpa = gpa,
+            .io = io,
+            .source = source,
+            .options = options,
+            .mode = mode,
+            .task = undefined,
+        };
+        self.task = try io.concurrent(run, .{self});
+    }
+
+    /// Ends the subscription and drops the queued items. No task may wait in
+    /// `next`: set its abort signal and join it first.
+    fn stop(self: *Subscription) void {
+        self.task.cancel(self.io);
+        self.queue.inner.clear(self.gpa);
+        self.queue.inner.items.deinit(self.gpa);
+        if (self.queue.inner.ended) |why| self.gpa.free(why);
+        self.seen.deinit(self.gpa);
+        if (self.cursor) |cursor| self.gpa.free(cursor);
+        self.* = undefined;
+    }
+
+    /// Waits for the next item. Only one task may wait at a time.
+    fn next(self: *Subscription, arena: Allocator, abort: *Latch) (Error || error{Aborted})!Item {
+        var on_abort: Latch.Listener = .{ .event = &self.wake };
+        abort.listen(self.io, &on_abort);
+        defer abort.unlisten(self.io, &on_abort);
+        while (true) {
+            self.wake.reset();
+            if (abort.isSet()) return error.Aborted;
+            if (try self.take(arena)) |item| return item;
+            try self.wake.wait(self.io);
+        }
+    }
+
+    fn take(self: *Subscription, arena: Allocator) Allocator.Error!?Item {
+        const guard = self.queue.lock(self.io);
+        defer guard.unlock(self.io);
+        const queue = guard.value;
+        if (queue.items.items.len == 0) {
+            return if (queue.ended) |why| .{ .ended = try arena.dupe(u8, why) } else null;
+        }
+        const first = queue.items.items[0];
+        const copy = try first.dupe(arena);
+        _ = queue.items.orderedRemove(0);
+        queue.bytes -= first.size();
+        first.deinit(self.gpa);
+        return copy;
+    }
+
+    fn run(self: *Subscription) void {
+        const why = self.follow() catch |err| switch (err) {
+            error.Canceled => return,
+            error.OutOfMemory => self.gpa.dupe(u8, "out of memory") catch "",
+        };
+        const guard = self.queue.lock(self.io);
+        defer guard.unlock(self.io);
+        guard.value.ended = why;
+        self.wake.set(self.io);
+    }
+
+    /// Runs until the subscription ends. Returns the reason, owned by `gpa`.
+    fn follow(self: *Subscription) Error![]const u8 {
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var failures: u5 = 0;
+        while (true) {
+            _ = arena_state.reset(.{ .retain_with_limit = 64 * 1024 });
+            const began = Io.Clock.awake.now(self.io);
+            const step = switch (self.mode) {
+                .push => try self.readStream(arena),
+                .poll => try self.pollOnce(arena),
+            };
+            const lasted = began.durationTo(Io.Clock.awake.now(self.io));
+            const healthy = step == .again or
+                (self.mode == .push and self.announced and lasted.nanoseconds >= healthy_after.nanoseconds);
+            if (healthy) {
+                failures = 0;
+                self.refreshed = false;
+            }
+            const why = switch (step) {
+                .again => |pause| {
+                    try Io.sleep(self.io, pause, .awake);
+                    continue;
+                },
+                .failed => |text| return self.gpa.dupe(u8, text),
+                .retry => |text| text,
+                .refused => |refusal| switch (refusal.action()) {
+                    .fail => return self.gpa.dupe(u8, refusal.message),
+                    .retry => refusal.message,
+                    .refresh, .restart => |action| {
+                        if (try self.refresh(arena, refusal, action == .restart)) |text| {
+                            return self.gpa.dupe(u8, text);
+                        }
+                        continue;
+                    },
+                },
+            };
+            if (!self.started) return self.gpa.dupe(u8, why);
+            try self.backOff(arena, why, failures);
+            failures +|= 1;
+        }
+    }
+
+    /// Reads the event types again. Returns the reason to end, or null to go on.
+    fn refresh(self: *Subscription, arena: Allocator, refusal: Refusal, restart: bool) Error!?[]const u8 {
+        if (self.refreshed) return refusal.message;
+        self.refreshed = true;
+        if (restart) self.clearCursor();
+        self.restarted = self.cursor == null;
+        var attempt: std.heap.ArenaAllocator = .init(self.gpa);
+        defer attempt.deinit();
+        var failures: u5 = 0;
+        while (true) : (failures +|= 1) {
+            _ = attempt.reset(.{ .retain_with_limit = 64 * 1024 });
+            switch (try self.source.refresh(self.source.ctx, attempt.allocator())) {
+                .gone => return refusal.message,
+                .mode => |mode| {
+                    self.mode = mode;
+                    return null;
+                },
+                .failed => |why| return try arena.dupe(u8, why),
+                .lost => |why| {
+                    if (!self.started) return try arena.dupe(u8, why);
+                    try self.backOff(attempt.allocator(), why, failures);
+                },
+            }
+        }
+    }
+
+    fn backOff(self: *Subscription, arena: Allocator, why: []const u8, failures: u5) Error!void {
+        self.report(try arena.print("{s}; reconnecting", .{why}));
+        const base: u64 = @intCast(self.options.retry_delay.nanoseconds);
+        const limit: u64 = @intCast(retry_max.nanoseconds);
+        const longest = @max(1, @min(limit, base *| (@as(u64, 1) << failures)));
+        var random: u64 = undefined;
+        self.io.random(std.mem.asBytes(&random));
+        const shortest = longest / 2;
+        const pause = shortest + random % (longest - shortest);
+        try Io.sleep(self.io, .fromNanoseconds(pause), .awake);
+    }
+
+    fn report(self: *Subscription, text: []const u8) void {
+        const target = self.options.report orelse return;
+        target.send(target.ctx, text);
+    }
+
+    fn readStream(self: *Subscription, arena: Allocator) Error!Step {
+        const Done = union(enum) {
+            reply: Error!Reply,
+            silent: void,
+        };
+        self.resumed = self.cursor != null;
+        self.announced = false;
+        self.terminated = null;
+        self.stream_arena = arena;
+        self.activity.reset();
+        self.silence_ms.store(open_limit_ms, .monotonic);
+        const cursor = if (self.cursor) |text| try arena.dupe(u8, text) else null;
+
+        var buffer: [2]Done = undefined;
+        var select: Io.Select(Done) = .init(self.io, &buffer);
+        defer select.cancelDiscard();
+        select.concurrent(.silent, awaitSilence, .{self}) catch return .{ .retry = "cannot start a task" };
+        select.concurrent(.reply, openStream, .{ self, arena, cursor }) catch
+            return .{ .retry = "cannot start a task" };
+        const done = try select.await();
+        select.cancelDiscard();
+        if (self.terminated) |refusal| return .{ .refused = refusal };
+        return switch (done) {
+            .silent => .{ .retry = "the server stopped sending" },
+            .reply => |reply| switch (try reply) {
+                .result => .{ .retry = "the server closed the stream" },
+                .refused => |refusal| .{ .refused = refusal },
+                .lost => |why| .{ .retry = why },
+                .failed => |why| .{ .failed = why },
+            },
+        };
+    }
+
+    fn openStream(self: *Subscription, arena: Allocator, cursor: ?[]const u8) Error!Reply {
+        return self.source.stream(self.source.ctx, arena, cursor, .{ .ctx = self, .receive = receive });
+    }
+
+    /// Returns when no message arrived for the time that the server allows, or on a cancel.
+    fn awaitSilence(self: *Subscription) void {
+        while (true) {
+            const limit: Io.Duration = .fromMilliseconds(@intCast(self.silence_ms.load(.monotonic)));
+            const timeout: Io.Timeout = .{ .duration = .{ .raw = limit, .clock = .awake } };
+            const deadline = timeout.toDeadline(self.io);
+            while (true) {
+                self.activity.waitTimeout(self.io, deadline) catch |err| switch (err) {
+                    error.Canceled => return,
+                    error.Timeout => {
+                        const left = deadline.toDurationFromNow(self.io) orelse return;
+                        if (left.raw.nanoseconds <= 0) return;
+                        continue;
+                    },
+                };
+                break;
+            }
+            self.activity.reset();
+        }
+    }
+
+    fn receive(ctx: *anyopaque, message: Value) Allocator.Error!Receiver.Flow {
+        const self: *Subscription = @ptrCast(@alignCast(ctx));
+        const prefix = "notifications/events/";
+        const method = string(message, "method") orelse return .more;
+        const params = member(message, "params") orelse return .more;
+        if (!std.mem.startsWith(u8, method, prefix)) return .more;
+        const Kind = enum { active, event, heartbeat, @"error", terminated };
+        const kind = std.meta.stringToEnum(Kind, method[prefix.len..]) orelse return .more;
+        if (kind == .active) {
+            const granted = milliseconds(params, "heartbeatMs") orelse heartbeat_default_ms;
+            self.silence_ms.store(3 * std.math.clamp(granted, std.time.ms_per_s, heartbeat_max_ms), .monotonic);
+        }
+        self.activity.set(self.io);
+        switch (kind) {
+            .active => try self.activate(params),
+            .event => {
+                try self.deliver(params);
+                try self.setCursor(string(params, "cursor"));
+            },
+            .heartbeat => try self.setCursor(string(params, "cursor")),
+            .@"error" => self.report(Refusal.of(member(params, "error") orelse .null).message),
+            .terminated => {
+                const refusal: Refusal = .of(member(params, "error") orelse .null);
+                const arena = self.stream_arena;
+                self.terminated = .{
+                    .code = refusal.code,
+                    .message = try arena.dupe(u8, refusal.message),
+                    .reason = try arena.dupe(u8, refusal.reason),
+                };
+                return .stop;
+            },
+        }
+        return .more;
+    }
+
+    /// Applies `notifications/events/active`.
+    fn activate(self: *Subscription, params: Value) Allocator.Error!void {
+        const skipped = self.cursor != null and flag(params, "truncated");
+        const lost = skipped or (!self.announced and !self.resumed);
+        self.announced = true;
+        try self.setCursor(string(params, "cursor"));
+        try self.goLive(lost);
+    }
+
+    /// Sends the first `active` item, or another one when events may be lost.
+    fn goLive(self: *Subscription, lost: bool) Allocator.Error!void {
+        const first = !self.started;
+        self.started = true;
+        self.restarted = false;
+        if (first or lost) try self.push(.{ .active = .{ .truncated = !first } });
+    }
+
+    fn pollOnce(self: *Subscription, arena: Allocator) Error!Step {
+        const cursor = if (self.cursor) |text| try arena.dupe(u8, text) else null;
+        const result = switch (try self.source.poll(self.source.ctx, arena, cursor)) {
+            .result => |result| result,
+            .refused => |refusal| return .{ .refused = refusal },
+            .lost => |why| return .{ .retry = why },
+            .failed => |why| return .{ .failed = why },
+        };
+        try self.goLive(self.restarted or (cursor != null and flag(result, "truncated")));
+        const events = member(result, "events") orelse .null;
+        if (events == .array) for (events.array.items) |event| try self.deliver(event);
+        const position = string(result, "cursor");
+        const moved = if (position) |now| if (cursor) |old| !std.mem.eql(u8, old, now) else true else false;
+        try self.setCursor(position);
+        if (moved and flag(result, "hasMore")) return .{ .again = .zero };
+        const pause: Io.Duration = .fromMilliseconds(
+            @intCast(@min(milliseconds(result, "nextPollMs") orelse poll_default_ms, poll_max_ms)),
+        );
+        const floor = self.options.poll_floor;
+        return .{ .again = if (pause.nanoseconds < floor.nanoseconds) floor else pause };
+    }
+
+    fn setCursor(self: *Subscription, cursor: ?[]const u8) Allocator.Error!void {
+        const copy = if (cursor) |text| try self.gpa.dupe(u8, text) else null;
+        self.clearCursor();
+        self.cursor = copy;
+    }
+
+    fn clearCursor(self: *Subscription) void {
+        if (self.cursor) |old| self.gpa.free(old);
+        self.cursor = null;
+    }
+
+    /// Queues an event unless it was already received.
+    fn deliver(self: *Subscription, event: Value) Allocator.Error!void {
+        const id = string(event, "eventId");
+        const data = member(event, "data");
+        if (id == null or data == null) return self.report("the server sent an event without an eventId or data");
+        if (!try self.seen.add(self.gpa, id orelse "")) return;
+        const text = try std.json.Stringify.valueAlloc(self.gpa, .{
+            .eventId = id,
+            .name = string(event, "name") orelse "",
+            .timestamp = string(event, "timestamp") orelse "",
+            .data = data,
+        }, .{});
+        errdefer self.gpa.free(text);
+        try self.push(.{ .event = text });
+    }
+
+    /// Adds `item`, which the queue then owns. A full queue drops its items
+    /// and `item` and holds one truncated `active` item instead.
+    fn push(self: *Subscription, item: Item) Allocator.Error!void {
+        const guard = self.queue.lock(self.io);
+        defer guard.unlock(self.io);
+        const queue = guard.value;
+        defer self.wake.set(self.io);
+        try queue.items.ensureUnusedCapacity(self.gpa, 1);
+        if (queue.items.items.len >= Queue.max_items or queue.bytes + item.size() > Queue.max_bytes) {
+            queue.clear(self.gpa);
+            item.deinit(self.gpa);
+            queue.items.appendAssumeCapacity(.{ .active = .{ .truncated = true } });
+            return;
+        }
+        queue.items.appendAssumeCapacity(item);
+        queue.bytes += item.size();
+    }
+
+    fn member(value: Value, key: []const u8) ?Value {
+        return if (value == .object) value.object.get(key) else null;
+    }
+
+    fn string(value: Value, key: []const u8) ?[]const u8 {
+        const found = member(value, key) orelse return null;
+        return if (found == .string) found.string else null;
+    }
+
+    fn flag(value: Value, key: []const u8) bool {
+        const found = member(value, key) orelse return false;
+        return found == .bool and found.bool;
+    }
+
+    fn milliseconds(value: Value, key: []const u8) ?u64 {
+        const found = member(value, key) orelse return null;
+        return if (found == .integer) std.math.cast(u64, found.integer) else null;
+    }
+};
+
 /// A tool parameter that a call repeats in an HTTP header.
 const HeaderParam = struct {
     header: []const u8,
@@ -4335,5 +4919,566 @@ test "Servers.init frees partial allocations across all tripwire failure points"
             }),
         );
         try Servers.init_tw.end(.reset);
+    }
+}
+
+/// A server that plays one scene for each request and then stays silent.
+const Script = struct {
+    io: Io,
+    scenes: []const Scene,
+    refreshes: []const Subscription.Refreshed = &.{},
+    played: usize = 0,
+    refreshed: usize = 0,
+    /// One line for each request and each report.
+    log: std.ArrayList(u8) = .empty,
+    /// When each `events/stream` and `events/poll` request arrived, in milliseconds.
+    times: std.ArrayList(i64) = .empty,
+
+    const Scene = struct {
+        /// JSON messages. A number is a pause in milliseconds.
+        messages: []const []const u8 = &.{},
+        end: End = .silent,
+
+        const End = union(enum) {
+            silent,
+            result: []const u8,
+            /// A JSON-RPC error object.
+            refused: []const u8,
+            lost: []const u8,
+            failed: []const u8,
+        };
+    };
+
+    fn deinit(self: *Script) void {
+        self.log.deinit(testing.allocator);
+        self.times.deinit(testing.allocator);
+        self.* = undefined;
+    }
+
+    fn source(self: *Script) Subscription.Source {
+        return .{ .ctx = self, .stream = stream, .poll = poll, .refresh = refresh };
+    }
+
+    fn options(self: *Script) Subscription.Options {
+        return .{ .report = .{ .ctx = self, .send = report } };
+    }
+
+    fn stream(
+        ctx: *anyopaque,
+        arena: Allocator,
+        cursor: ?[]const u8,
+        receiver: Subscription.Receiver,
+    ) Subscription.Error!Subscription.Reply {
+        const self: *Script = @ptrCast(@alignCast(ctx));
+        const scene = try self.begin("stream", cursor);
+        for (scene.messages) |text| {
+            if (std.fmt.parseInt(i64, text, 10) catch null) |pause| {
+                try Io.sleep(self.io, .fromMilliseconds(pause), .awake);
+                continue;
+            }
+            const message = try parse(arena, text);
+            if (try receiver.receive(receiver.ctx, message) == .stop) return .{ .lost = "stopped" };
+        }
+        return self.finish(arena, scene.end);
+    }
+
+    fn poll(ctx: *anyopaque, arena: Allocator, cursor: ?[]const u8) Subscription.Error!Subscription.Reply {
+        const self: *Script = @ptrCast(@alignCast(ctx));
+        return self.finish(arena, (try self.begin("poll", cursor)).end);
+    }
+
+    fn refresh(ctx: *anyopaque, arena: Allocator) Subscription.Error!Subscription.Refreshed {
+        const self: *Script = @ptrCast(@alignCast(ctx));
+        _ = try arena.alloc(u8, 16 * 1024);
+        try self.log.appendSlice(testing.allocator, "list\n");
+        defer self.refreshed += 1;
+        return self.refreshes[self.refreshed];
+    }
+
+    fn report(ctx: *anyopaque, text: []const u8) void {
+        const self: *Script = @ptrCast(@alignCast(ctx));
+        self.log.print(testing.allocator, "report {s}\n", .{text}) catch unreachable;
+    }
+
+    fn parse(arena: Allocator, text: []const u8) Allocator.Error!std.json.Value {
+        return std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => unreachable,
+        };
+    }
+
+    fn begin(self: *Script, kind: []const u8, cursor: ?[]const u8) Subscription.Error!Scene {
+        try self.log.print(testing.allocator, "{s} {s}\n", .{ kind, cursor orelse "-" });
+        try self.times.append(testing.allocator, Io.Clock.awake.now(self.io).toMilliseconds());
+        defer self.played += 1;
+        return if (self.played < self.scenes.len) self.scenes[self.played] else .{};
+    }
+
+    fn finish(self: *Script, arena: Allocator, end: Scene.End) Subscription.Error!Subscription.Reply {
+        switch (end) {
+            .silent => while (true) try Io.sleep(self.io, .fromSeconds(3600), .awake),
+            .lost => |why| return .{ .lost = why },
+            .failed => |why| return .{ .failed = why },
+            .result, .refused => |text| {
+                const value = try parse(arena, text);
+                return if (end == .result) .{ .result = value } else .{ .refused = .of(value) };
+            },
+        }
+    }
+};
+
+fn activeMessage(comptime params: []const u8) []const u8 {
+    return comptime ("{\"method\":\"notifications/events/active\",\"params\":{" ++ params ++ "}}");
+}
+
+fn heartbeatMessage(comptime params: []const u8) []const u8 {
+    return comptime ("{\"method\":\"notifications/events/heartbeat\",\"params\":{" ++ params ++ "}}");
+}
+
+inline fn eventJson(comptime id: []const u8) []const u8 {
+    return comptime ("{\"eventId\":\"" ++ id ++ "\",\"name\":\"n\",\"timestamp\":\"t\",\"data\":{}," ++
+        "\"cursor\":\"c-" ++ id ++ "\"}");
+}
+
+fn eventMessage(comptime id: []const u8) []const u8 {
+    return comptime ("{\"method\":\"notifications/events/event\",\"params\":" ++ eventJson(id) ++ "}");
+}
+
+fn terminatedMessage(comptime failure: []const u8) []const u8 {
+    return comptime ("{\"method\":\"notifications/events/terminated\",\"params\":{\"error\":" ++ failure ++ "}}");
+}
+
+const schema_changed = "{\"code\":-32026,\"message\":\"changed\",\"data\":{\"reason\":\"schema_changed\"}}";
+
+fn appendItem(gpa: Allocator, out: *std.ArrayList(u8), item: Subscription.Item) !void {
+    switch (item) {
+        .active => |state| try out.appendSlice(gpa, if (state.truncated) "truncated\n" else "active\n"),
+        .ended => |why| try out.print(gpa, "ended {s}\n", .{why}),
+        .event => |text| {
+            const parsed = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
+            defer parsed.deinit();
+            try out.print(gpa, "{s}\n", .{Subscription.string(parsed.value, "eventId") orelse "?"});
+        },
+    }
+}
+
+/// Reads as many items as `items` has lines.
+fn expectItems(subscription: *Subscription, items: []const u8) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var abort: Latch = .{};
+    var got: std.ArrayList(u8) = .empty;
+    for (0..std.mem.countScalar(u8, items, '\n')) |_| {
+        try appendItem(arena, &got, try subscription.next(arena, &abort));
+    }
+    try testing.expectEqualStrings(items, got.items);
+}
+
+const Play = struct {
+    mode: Subscription.Mode = .push,
+    scenes: []const Script.Scene,
+    refreshes: []const Subscription.Refreshed = &.{},
+    items: []const u8,
+    log: []const u8,
+};
+
+fn expectPlay(play: Play) !void {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var script: Script = .{ .io = io, .scenes = play.scenes, .refreshes = play.refreshes };
+        defer script.deinit();
+        var subscription: Subscription = undefined;
+        try subscription.start(testing.allocator, io, script.source(), play.mode, script.options());
+        defer subscription.stop();
+        try expectItems(&subscription, play.items);
+        try testing.expectEqualStrings(play.log, script.log.items);
+    }
+}
+
+test "an MCP event stream that resumes from its cursor continues without an active item" {
+    try expectPlay(.{
+        .scenes = &.{
+            .{ .messages = &.{ activeMessage("\"cursor\":\"0\""), eventMessage("a") }, .end = .{ .result = "{}" } },
+            .{
+                .messages = &.{ activeMessage("\"cursor\":\"c-a\""), heartbeatMessage("\"cursor\":\"9\"") },
+                .end = .{ .lost = "gone" },
+            },
+            .{ .messages = &.{ activeMessage("\"cursor\":\"9\",\"truncated\":false"), eventMessage("b") } },
+        },
+        .items = "active\na\nb\n",
+        .log = "stream -\nreport the server closed the stream; reconnecting\n" ++
+            "stream c-a\nreport gone; reconnecting\nstream 9\n",
+    });
+}
+
+test "an MCP active item is truncated when the server skipped events" {
+    try expectPlay(.{
+        .scenes = &.{
+            .{
+                .messages = &.{
+                    activeMessage("\"cursor\":\"0\""),
+                    activeMessage("\"cursor\":\"5\",\"truncated\":true"),
+                    eventMessage("a"),
+                },
+                .end = .{ .lost = "gone" },
+            },
+            .{ .messages = &.{ activeMessage("\"cursor\":\"7\",\"truncated\":true"), eventMessage("b") } },
+        },
+        .items = "active\ntruncated\na\ntruncated\nb\n",
+        .log = "stream -\nreport gone; reconnecting\nstream c-a\n",
+    });
+}
+
+test "a new MCP event stream without a cursor reports that events may be lost" {
+    const without = activeMessage("\"cursor\":null,\"truncated\":false");
+    try expectPlay(.{
+        .scenes = &.{
+            .{ .messages = &.{without}, .end = .{ .lost = "gone" } },
+            .{ .messages = &.{ without, eventMessage("a") } },
+        },
+        .items = "active\ntruncated\na\n",
+        .log = "stream -\nreport gone; reconnecting\nstream -\n",
+    });
+}
+
+test "an MCP event that a new stream repeats is dropped" {
+    try expectPlay(.{
+        .scenes = &.{
+            .{
+                .messages = &.{ activeMessage("\"cursor\":\"0\""), eventMessage("a"), eventMessage("b") },
+                .end = .{ .lost = "gone" },
+            },
+            .{ .messages = &.{
+                activeMessage("\"cursor\":\"0\""),
+                eventMessage("a"),
+                eventMessage("b"),
+                eventMessage("c"),
+            } },
+        },
+        .items = "active\na\nb\nc\n",
+        .log = "stream -\nreport gone; reconnecting\nstream c-b\n",
+    });
+}
+
+test "a transient MCP error or an event without data is reported and the stream goes on" {
+    try expectPlay(.{
+        .scenes = &.{.{ .messages = &.{
+            activeMessage("\"cursor\":\"0\""),
+            "{\"method\":\"notifications/events/error\",\"params\":{\"error\":{\"code\":-32603,\"message\":\"busy\"}}}",
+            "{\"method\":\"notifications/events/event\",\"params\":{\"eventId\":\"x\"}}",
+            "{\"method\":\"notifications/progress\",\"params\":{}}",
+            eventMessage("a"),
+        } }},
+        .items = "active\na\n",
+        .log = "stream -\nreport busy\nreport the server sent an event without an eventId or data\n",
+    });
+}
+
+test "a changed MCP event type is read again and followed from now" {
+    try expectPlay(.{
+        .scenes = &.{
+            .{ .messages = &.{ activeMessage("\"cursor\":\"0\""), terminatedMessage(schema_changed) } },
+            .{ .messages = &.{ activeMessage("\"cursor\":\"1\""), eventMessage("a") } },
+        },
+        .refreshes = &.{ .{ .lost = "offline" }, .{ .mode = .push } },
+        .items = "active\ntruncated\na\n",
+        .log = "stream -\nlist\nreport offline; reconnecting\nlist\nstream -\n",
+    });
+}
+
+test "an MCP event type that changes from push to poll is polled" {
+    try expectPlay(.{
+        .scenes = &.{
+            .{ .messages = &.{ activeMessage("\"cursor\":\"0\""), terminatedMessage(schema_changed) } },
+            .{ .end = .{ .result = "{\"events\":[],\"cursor\":\"1\",\"nextPollMs\":1000}" } },
+            .{ .end = .{ .result = "{\"events\":[" ++ eventJson("a") ++ "],\"cursor\":\"2\"}" } },
+        },
+        .refreshes = &.{.{ .mode = .poll }},
+        .items = "active\ntruncated\na\n",
+        .log = "stream -\nlist\npoll -\npoll 1\n",
+    });
+}
+
+test "an MCP subscription ends when the event type is gone or changes again at once" {
+    const missing = "{\"code\":-32023,\"message\":\"no such event\"}";
+    try expectPlay(.{
+        .scenes = &.{.{ .messages = &.{ activeMessage(""), terminatedMessage(missing) } }},
+        .refreshes = &.{.gone},
+        .items = "active\nended no such event\n",
+        .log = "stream -\nlist\n",
+    });
+    try expectPlay(.{
+        .scenes = &.{
+            .{ .messages = &.{ activeMessage(""), terminatedMessage(schema_changed) } },
+            .{ .messages = &.{ activeMessage(""), terminatedMessage(schema_changed) } },
+        },
+        .refreshes = &.{.{ .mode = .push }},
+        .items = "active\ntruncated\nended changed\nended changed\n",
+        .log = "stream -\nlist\nstream -\n",
+    });
+}
+
+test "a header mismatch reads the MCP event types again and keeps the cursor" {
+    const mismatch: Script.Scene.End = .{ .refused = "{\"code\":-32020,\"message\":\"mismatch\"}" };
+    try expectPlay(.{
+        .scenes = &.{
+            .{ .end = mismatch },
+            .{ .messages = &.{activeMessage("\"cursor\":\"4\"")}, .end = .{ .lost = "gone" } },
+            .{ .messages = &.{ activeMessage("\"cursor\":\"4\""), eventMessage("a") } },
+        },
+        .refreshes = &.{.{ .mode = .push }},
+        .items = "active\na\n",
+        .log = "stream -\nlist\nstream -\nreport gone; reconnecting\nstream 4\n",
+    });
+}
+
+test "an MCP subscription that the server refuses ends with its message" {
+    const forbidden = "{\"code\":-32024,\"message\":\"access revoked\"}";
+    try expectPlay(.{
+        .scenes = &.{.{ .messages = &.{ activeMessage(""), terminatedMessage(forbidden) } }},
+        .items = "active\nended access revoked\n",
+        .log = "stream -\n",
+    });
+    const invalid = "{\"code\":-32602,\"message\":\"bad arguments\"}";
+    for ([_]Subscription.Mode{ .push, .poll }, [_][]const u8{ "stream -\n", "poll -\n" }) |mode, log| try expectPlay(.{
+        .mode = mode,
+        .scenes = &.{.{ .end = .{ .refused = invalid } }},
+        .items = "ended bad arguments\n",
+        .log = log,
+    });
+}
+
+test "a failure ends an MCP subscription that never went live and is retried later" {
+    const exhausted: Script.Scene.End = .{ .refused = "{\"code\":-32025,\"message\":\"too many\"}" };
+    for ([_]Script.Scene.End{ exhausted, .{ .lost = "too many" } }) |end| {
+        try expectPlay(.{
+            .scenes = &.{.{ .end = end }},
+            .items = "ended too many\n",
+            .log = "stream -\n",
+        });
+        try expectPlay(.{
+            .scenes = &.{
+                .{ .messages = &.{activeMessage("\"cursor\":\"0\"")}, .end = .{ .result = "{}" } },
+                .{ .end = end },
+                .{ .messages = &.{ activeMessage("\"cursor\":\"0\""), eventMessage("a") } },
+            },
+            .items = "active\na\n",
+            .log = "stream -\nreport the server closed the stream; reconnecting\n" ++
+                "stream 0\nreport too many; reconnecting\nstream 0\n",
+        });
+    }
+    try expectPlay(.{
+        .scenes = &.{.{ .messages = &.{activeMessage("")}, .end = .{ .failed = "login required" } }},
+        .items = "active\nended login required\n",
+        .log = "stream -\n",
+    });
+}
+
+test "an MCP event poll follows the cursor and reports skipped events before the events that follow" {
+    try expectPlay(.{
+        .mode = .poll,
+        .scenes = &.{
+            .{ .end = .{ .result = "{\"events\":[],\"cursor\":\"1\",\"nextPollMs\":10}" } },
+            .{ .end = .{ .lost = "offline" } },
+            .{ .end = .{ .result = "{\"events\":[" ++ eventJson("a") ++ "],\"cursor\":\"2\",\"hasMore\":true}" } },
+            .{ .end = .{ .result = "{\"events\":[" ++ eventJson("a") ++ "," ++ eventJson("b") ++
+                "],\"cursor\":\"3\",\"truncated\":true}" } },
+        },
+        .items = "active\na\ntruncated\nb\n",
+        .log = "poll -\npoll 1\nreport offline; reconnecting\npoll 1\npoll 2\n",
+    });
+}
+
+/// The times between the first `count` requests, in milliseconds.
+fn gaps(comptime count: usize, mode: Subscription.Mode, scenes: []const Script.Scene) ![count - 1]i64 {
+    var sim: helpers.Sim = undefined;
+    try sim.init(.{ .seed = helpers.Sim.first_seed });
+    defer sim.deinit();
+    const io = try sim.io(0);
+    var script: Script = .{ .io = io, .scenes = scenes };
+    defer script.deinit();
+    var subscription: Subscription = undefined;
+    try subscription.start(testing.allocator, io, script.source(), mode, script.options());
+    defer subscription.stop();
+    while (script.times.items.len < count) try Io.sleep(io, .fromSeconds(1), .awake);
+    var out: [count - 1]i64 = undefined;
+    for (&out, script.times.items[0 .. count - 1], script.times.items[1..count]) |*gap, from, to| gap.* = to - from;
+    return out;
+}
+
+fn expectBetween(low: i64, high: i64, actual: i64) !void {
+    if (actual >= low and actual <= high) return;
+    std.debug.print("{d} is not between {d} and {d}\n", .{ actual, low, high });
+    return error.TestUnexpectedResult;
+}
+
+test "an MCP event poll waits as long as the server asks, but not less than one second" {
+    const times = try gaps(5, .poll, &.{
+        .{ .end = .{ .result = "{\"cursor\":\"1\",\"nextPollMs\":5000}" } },
+        .{ .end = .{ .result = "{\"cursor\":\"2\",\"nextPollMs\":0}" } },
+        .{ .end = .{ .result = "{\"cursor\":\"3\",\"hasMore\":true,\"nextPollMs\":5000}" } },
+        .{ .end = .{ .result = "{\"cursor\":\"3\",\"hasMore\":true,\"nextPollMs\":2000}" } },
+    });
+    try expectBetween(5000, 5100, times[0]);
+    try expectBetween(1000, 1100, times[1]);
+    try expectBetween(0, 100, times[2]);
+    try expectBetween(2000, 2100, times[3]);
+}
+
+test "an MCP event stream without a message for three heartbeats is replaced" {
+    const times = try gaps(3, .push, &.{
+        .{ .messages = &.{ activeMessage("\"heartbeatMs\":2000"), "5000", heartbeatMessage("") } },
+        .{},
+    });
+    try expectBetween(11_500, 12_100, times[0]);
+    try expectBetween(31_000, 32_100, times[1]);
+}
+
+test "each failure in a row doubles the delay before a new MCP event stream up to 30 seconds" {
+    const end: Script.Scene = .{ .end = .{ .lost = "gone" } };
+    const live: Script.Scene = .{ .messages = &.{activeMessage("")}, .end = .{ .lost = "gone" } };
+    const times = try gaps(9, .push, &.{ live, live, end, end, end, end, end, .{
+        .messages = &.{ activeMessage(""), "40000" },
+        .end = .{ .lost = "gone" },
+    } });
+    for ([_]i64{ 1, 2, 4, 8, 16, 30, 30 }, times[0..7]) |longest, time| {
+        try expectBetween(longest * 500, longest * 1000 + 100, time);
+    }
+    try expectBetween(40_500, 41_100, times[7]);
+}
+
+test "a full MCP event queue is replaced by one truncated active item" {
+    var sim: helpers.Sim = undefined;
+    try sim.init(.{ .seed = helpers.Sim.first_seed });
+    defer sim.deinit();
+    const io = try sim.io(0);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var messages: [Subscription.Queue.max_items + 3][]const u8 = undefined;
+    messages[0] = activeMessage("\"cursor\":\"0\"");
+    for (messages[1..], 0..) |*message, index| message.* = try arena.print(
+        "{{\"method\":\"notifications/events/event\",\"params\":{{\"eventId\":\"{d}\",\"data\":{{}}}}}}",
+        .{index},
+    );
+    var script: Script = .{ .io = io, .scenes = &.{.{ .messages = &messages }} };
+    defer script.deinit();
+    var subscription: Subscription = undefined;
+    try subscription.start(testing.allocator, io, script.source(), .push, script.options());
+    defer subscription.stop();
+    try Io.sleep(io, .fromSeconds(1), .awake);
+    try expectItems(&subscription, "truncated\n256\n257\n");
+}
+
+test "an abort ends the wait for an MCP event" {
+    var sim: helpers.Sim = undefined;
+    try sim.init(.{ .seed = helpers.Sim.first_seed });
+    defer sim.deinit();
+    const io = try sim.io(0);
+    var script: Script = .{ .io = io, .scenes = &.{} };
+    defer script.deinit();
+    var subscription: Subscription = undefined;
+    try subscription.start(testing.allocator, io, script.source(), .push, .{});
+    defer subscription.stop();
+    var abort: Latch = .{};
+    var setter = try io.concurrent(setLater, .{ io, &abort });
+    defer setter.cancel(io);
+    try testing.expectError(error.Aborted, subscription.next(testing.allocator, &abort));
+}
+
+fn setLater(io: Io, latch: *Latch) void {
+    Io.sleep(io, .fromSeconds(1), .awake) catch return;
+    latch.set(io);
+}
+
+test "an MCP subscription ends when its event types cannot be read again" {
+    try expectPlay(.{
+        .scenes = &.{.{ .messages = &.{ activeMessage(""), terminatedMessage(schema_changed) } }},
+        .refreshes = &.{ .{ .lost = "offline" }, .{ .failed = "login required" } },
+        .items = "active\nended login required\n",
+        .log = "stream -\nlist\nreport offline; reconnecting\nlist\n",
+    });
+}
+
+test "an MCP subscription holds at most 256 KiB while its event types cannot be read" {
+    var sim: helpers.Sim = undefined;
+    try sim.init(.{ .seed = helpers.Sim.first_seed });
+    defer sim.deinit();
+    const io = try sim.io(0);
+    var script: Script = .{
+        .io = io,
+        .scenes = &.{.{ .messages = &.{ activeMessage(""), terminatedMessage(schema_changed) } }},
+        .refreshes = &(@as([50]Subscription.Refreshed, @splat(.{ .lost = "offline" })) ++ .{.gone}),
+    };
+    defer script.deinit();
+    var counting: CountingAllocator = .init(testing.allocator);
+    var subscription: Subscription = undefined;
+    try subscription.start(counting.allocator(), io, script.source(), .push, .{});
+    defer subscription.stop();
+    try expectItems(&subscription, "active\nended changed\n");
+    try testing.expectEqual(51, script.refreshed);
+    try testing.expect(counting.peak.load(.monotonic) <= 256 * 1024);
+}
+
+test "a cancel ends the wait for MCP stream activity while a message arrives" {
+    var sim: helpers.Sim = undefined;
+    try sim.init(.{ .seed = helpers.Sim.first_seed });
+    defer sim.deinit();
+    const io = try sim.io(0);
+    var script: Script = .{ .io = io, .scenes = &.{} };
+    defer script.deinit();
+    var subscription: Subscription = .{
+        .gpa = testing.allocator,
+        .io = io,
+        .source = script.source(),
+        .options = .{},
+        .mode = .push,
+        .task = undefined,
+        .silence_ms = .init(60_000),
+    };
+    const began = Io.Clock.awake.now(io);
+    var waiter = try io.concurrent(Subscription.awaitSilence, .{&subscription});
+    try Io.sleep(io, .fromSeconds(1), .awake);
+    @atomicStore(Io.Event, &subscription.activity, .is_set, .release);
+    waiter.cancel(io);
+    try testing.expectEqual(1, began.durationTo(Io.Clock.awake.now(io)).toSeconds());
+}
+
+test "a failed allocation ends the MCP subscription and leaks nothing" {
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        try testing.expect(index < 1000);
+        var sim: helpers.Sim = undefined;
+        try sim.init(.{ .seed = helpers.Sim.first_seed });
+        defer sim.deinit();
+        const io = try sim.io(0);
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = index });
+        var script: Script = .{ .io = io, .scenes = &.{
+            .{ .messages = &.{ activeMessage("\"cursor\":\"0\""), eventMessage("a") }, .end = .{ .lost = "gone" } },
+            .{ .messages = &.{ activeMessage("\"cursor\":\"0\""), eventMessage("b") } },
+        } };
+        defer script.deinit();
+        var subscription: Subscription = undefined;
+        try subscription.start(failing.allocator(), io, script.source(), .push, .{});
+        defer subscription.stop();
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        var abort: Latch = .{};
+        var events: usize = 0;
+        while (true) {
+            if (events == 2) {
+                try Io.sleep(io, .fromSeconds(1), .awake);
+                if (!failing.has_induced_failure) return;
+            }
+            switch (try subscription.next(arena_state.allocator(), &abort)) {
+                .active => {},
+                .event => events += 1,
+                .ended => break,
+            }
+        }
+        try testing.expect(failing.has_induced_failure);
     }
 }
