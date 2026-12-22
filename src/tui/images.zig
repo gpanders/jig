@@ -234,7 +234,8 @@ pub fn freeImage(
 
 /// Appends one straight RGBA animation frame of `width` by `height` pixels to
 /// existing image `id` with `gap_ms` display duration (`a=f`). Uses zlib
-/// compression when supported by `vx`. Flushes immediately when `vx` is set.
+/// compression when supported by `vx`, batched into the next render's
+/// synchronized update.
 pub fn transmitFrame(
     vx: ?*vaxis.Vaxis,
     gpa: Allocator,
@@ -256,6 +257,7 @@ pub fn transmitFrame(
             .height = height,
             .gap = gap,
             .compress = v.caps.kitty_graphics_features.compression,
+            .batch = true,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.WriteFailed => return error.WriteFailed,
@@ -279,8 +281,8 @@ pub fn transmitFrame(
 
 /// Starts animation playback on image `id`, setting frame 1's gap to `gap_ms`.
 /// `loops` follows Kitty's `v` key (1 loops forever; 2 plays once). When
-/// `restart` is true, resets the active frame to frame 1 (`c=1`). Flushes
-/// immediately when `vx` is set.
+/// `restart` is true, resets the active frame to frame 1 (`c=1`). Batches into
+/// the next render's synchronized update when `vx` is set.
 pub fn animate(
     vx: ?*vaxis.Vaxis,
     writer: *std.Io.Writer,
@@ -297,7 +299,7 @@ pub fn animate(
         .gap = @intCast(@max(gap_ms, 1)),
     };
     if (vx) |v| {
-        v.animate(writer, vaxis.Image.init(id, 1, 1), anim) catch |err| switch (err) {
+        v.animate(writer, vaxis.Image.init(id, 1, 1), anim, .{ .batch = true }) catch |err| switch (err) {
             error.WriteFailed => return error.WriteFailed,
             else => return,
         };
@@ -646,6 +648,21 @@ test "transmitFrame and animateLoop emit kitty animation commands" {
     try testing.expect(std.mem.find(u8, out.written(), "s=3,v=2") != null);
     try testing.expect(std.mem.find(u8, out.written(), "c=1") != null);
     try testing.expect(std.mem.find(u8, out.written(), "z=40") != null);
+
+    var env_map = try std.testing.environ.createMap(testing.allocator);
+    defer env_map.deinit();
+    var vx = try vaxis.init(testing.io, testing.allocator, &env_map, .{});
+    var vx_out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer vx_out.deinit();
+    defer vx.deinit(testing.allocator, &vx_out.writer);
+    vx.caps.kitty_graphics = true;
+    const id = vx.reserveImageId();
+    try transmitFrame(&vx, testing.allocator, &vx_out.writer, id, 1, 1, &pixel, 83);
+    try animate(&vx, &vx_out.writer, id, 83, 1, false);
+    try testing.expectStringStartsWith(vx_out.written(), vaxis.ctlseqs.sync_set);
+    try testing.expect(std.mem.find(u8, vx_out.written(), "a=f,") != null);
+    try testing.expect(std.mem.find(u8, vx_out.written(), "a=a,") != null);
+    try testing.expect(std.mem.find(u8, vx_out.written(), vaxis.ctlseqs.sync_reset) == null);
 }
 
 test "uploads defers large uncached images and clears their cells while keeping cached images" {
