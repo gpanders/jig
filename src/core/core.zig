@@ -3687,6 +3687,12 @@ pub const Core = struct {
             ctx: tools.Context,
             tool: ?*const tools.Tool,
             job: Jobs.Continuing,
+
+            /// The registry that `ctx` keeps valid.
+            fn registry(self: Call) ?*const Registry {
+                const rt = self.ctx.runtime orelse return null;
+                return (rt.tools orelse return null).registry;
+            }
         };
 
         pub fn deinit(self: *Resuming, gpa: std.mem.Allocator) void {
@@ -3696,18 +3702,31 @@ pub const Core = struct {
         }
     };
 
-    /// Starts each job in `resuming`, off the loop, and frees it.
+    /// Starts each job in `resuming`, off the loop, and frees it. A job whose
+    /// tool is missing starts once the MCP servers have connected.
     pub fn resumeJobsWorker(self: *Core, resuming: *Resuming) void {
         defer resuming.deinit(self.gpa);
+        for (resuming.calls.items) |call| if (call.tool != null) self.resumeJob(call, call.tool);
+        var abort: Latch = .{};
+        const limit: std.Io.Timeout = .{ .duration = .{ .raw = Session.tools_wait, .clock = .awake } };
+        const deadline = limit.toDeadline(self.io);
         for (resuming.calls.items) |call| {
-            _ = self.jobs.resumeCall(call.ctx, call.tool, call.job) catch |err| {
-                var buffer: [160]u8 = undefined;
-                const text = std.mem.print(&buffer, "job {d} could not resume: {t}", .{ call.job.id, err }) catch
-                    "a job could not resume";
-                self.sendNotice(.err, text);
-            };
+            if (call.tool != null) continue;
+            const registry = call.registry() orelse self.currentRegistry();
+            const left = if (deadline.toDurationFromNow(self.io)) |remaining| remaining.raw.nanoseconds else 0;
+            registry.settle(&abort, .fromNanoseconds(@max(left, 0)));
+            self.resumeJob(call, registry.find(call.job.tool));
         }
         self.events.putUncancelable(self.io, .jobs_resumed) catch unreachable;
+    }
+
+    fn resumeJob(self: *Core, call: Resuming.Call, tool: ?*const tools.Tool) void {
+        _ = self.jobs.resumeCall(call.ctx, tool, call.job) catch |err| {
+            var buffer: [160]u8 = undefined;
+            const text = std.mem.print(&buffer, "job {d} could not resume: {t}", .{ call.job.id, err }) catch
+                "a job could not resume";
+            self.sendNotice(.err, text);
+        };
     }
 
     pub fn renderProgressWorker(self: *Core, work: RenderProgress) void {
@@ -10176,7 +10195,7 @@ test "restart pauses a multi-turn child agent at turn boundary and resumes it wi
     }
 }
 
-test "a restart resumes a job in a continue step with its id and delivers its result" {
+test "a restart resumes a job in a continue step with its id once its tool is available" {
     const Waiter = struct {
         const Self = @This();
         io: std.Io,
@@ -10215,6 +10234,24 @@ test "a restart resumes a job in a continue step with its id and delivers its re
                 .@"continue" = step,
                 .ctx = self,
             };
+        }
+    };
+
+    const Connecting = struct {
+        const Self = @This();
+        io: std.Io,
+        tool: *const tools.Tool,
+        ready: std.atomic.Value(bool) = .init(false),
+
+        fn list(ctx: *anyopaque, arena: std.mem.Allocator) std.mem.Allocator.Error![]const *const tools.Tool {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            return if (self.ready.load(.acquire)) arena.dupe(*const tools.Tool, &.{self.tool}) else &.{};
+        }
+
+        fn settle(ctx: *anyopaque, _: *Latch, _: std.Io.Duration) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            std.Io.sleep(self.io, .fromMilliseconds(50), .awake) catch return;
+            self.ready.store(true, .release);
         }
     };
 
@@ -10279,8 +10316,10 @@ test "a restart resumes a job in a continue step with its id and delivers its re
         var waiter2: Waiter = .{ .io = io, .hold = false };
         var builder2: Registry.Builder = try .init(arena);
         for (tools.builtin) |t| try builder2.register(t.*);
-        try builder2.register(waiter2.definition());
-        const registry2 = builder2.registry();
+        var registry2 = builder2.registry();
+        const waiter2_tool = waiter2.definition();
+        var connecting: Connecting = .{ .io = io, .tool = &waiter2_tool };
+        registry2.dynamic = .{ .ctx = &connecting, .list = Connecting.list, .settle = Connecting.settle };
         var options2 = testOptions(&.{});
         options2.session_id = sid;
         options2.session_dir = tmp.dir;

@@ -43,7 +43,7 @@ const Session = @This();
 const ClientSink = protocol.Sink(protocol.Message, .blocking);
 
 /// How long a request waits for the tools of servers that still connect.
-const tools_wait: std.Io.Duration = .fromSeconds(30);
+pub const tools_wait: std.Io.Duration = .fromSeconds(30);
 
 /// Self-contained prompt snapshot from the root session's last real request,
 /// reused for byte-identical idle cache-warming pings.
