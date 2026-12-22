@@ -18589,3 +18589,60 @@ test "a pending restart ends an extension tool that waits for the next value of 
     try testing.expect(!point.inSafeWait());
     try t.loadClean("assert(after_wait == false)");
 }
+
+test "examples/tools/watch_pipeline.lua returns the status when the pipeline has finished" {
+    const Native = struct {
+        fn pipeline(self: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+            const status: *const []const u8 = @ptrCast(@alignCast(self.ctx orelse unreachable));
+            var result = tools.plainResult(arena, "", false);
+            result.details_json = arena.print("{{\"status\":\"{s}\"}}", .{status.*}) catch "";
+            return result;
+        }
+
+        fn changed(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+            const callback = ctx.call.callback orelse return tools.plainResult(arena, "no callback", true);
+            for ([_][]const u8{
+                "{\"type\":\"active\",\"truncated\":false}",
+                "{\"type\":\"event\",\"data\":{\"status\":\"running\"}}",
+                "{\"type\":\"event\",\"data\":{\"status\":\"failed\"}}",
+            }) |item| switch (callback.call(callback.ctx, item)) {
+                .more => {},
+                .done => |json| return tools.plainResult(arena, json, false),
+                .aborted => break,
+            };
+            return tools.plainResult(arena, "access revoked", true);
+        }
+    };
+    for (
+        &[_][]const u8{ "running", "success" },
+        [_][]const u8{ "pipeline 42: failed", "pipeline 42: success" },
+    ) |*now, expected| {
+        var seeds = helpers.Sim.seeds();
+        defer seeds.deinit();
+        while (try seeds.next()) |sim| {
+            const io = try sim.io(0);
+            var t: TestHost = undefined;
+            try t.init(io, .{});
+            defer t.deinit();
+            try t.builder.register(.{
+                .name = "ci__pipeline",
+                .description = "",
+                .parameters_json = "{}",
+                .execute = Native.pipeline,
+                .ctx = @ptrCast(@constCast(now)),
+            });
+            try t.builder.register(.{
+                .name = "ci__wait_pipeline_changed",
+                .description = "",
+                .parameters_json = "{}",
+                .callback = true,
+                .execute = Native.changed,
+            });
+            try t.host.setModuleDirs(&.{"examples"});
+            try t.loadClean("require('tools.watch_pipeline')");
+            const result = t.call("watch_pipeline", "{\"id\":42,\"background\":false}");
+            try testing.expectEqualStrings(expected, result.text);
+            try testing.expect(!result.is_error);
+        }
+    }
+}

@@ -153,7 +153,7 @@ jig = {}
 ---@alias jig.Body jig.Segment|jig.Part[]
 
 ---@class jig.ToolMethods Tool helpers exposed via `ctx.tools`.
----@field execute fun(args: table?): any, string?, string? Runs the tool and returns its result, failure message and model text. The result holds the tool's fields, or its text when it has none. Does not raise on tool failure. Calling a replaced tool runs it directly without re-running hooks. Calling a different tool runs through hooks without showing it in the UI. Raises an error inside `rendercall`, `renderresult`, and `renderprogress`.
+---@field execute fun(args: table?, callback: (fun(value: table): any)?): any, string?, string? Runs the tool and returns its result, failure message and model text. The result holds the tool's fields, or its text when it has none. Does not raise on tool failure. Calling a replaced tool runs it directly without re-running hooks. Calling a different tool runs through hooks without showing it in the UI. Raises an error inside `rendercall`, `renderresult`, and `renderprogress`. Tools for MCP events accept `callback`, which is called for each event until it returns a value other than nil. That value is the result.
 ---@field rendercall fun(args: table?): jig.Segment?, jig.Body? Returns the summary and body for `args` (a span list and a MIME-bundled part list for built-in tools, or the Lua renderer's return values for Lua tools). If the tool has no `rendercall`, returns the raw arguments.
 ---@field renderresult fun(result: { result: any, text: string }): jig.Segment?, jig.Body? Returns the summary and body for `result` (a span list and a MIME-bundled part list for built-in tools, or the Lua renderer's return values for Lua tools). If the tool has no `renderresult`, returns nil and a plain-text part list.
 ---@field renderprogress fun(info: { summary: string, progress: string }): jig.Segment? Formats live progress for a running call. Returns a span list or `nil`.
@@ -554,7 +554,7 @@ jig.compaction = { auto = true, reserve = 16384, keep_recent = 20000 }
 ---@field client_secret? string OAuth client secret. Expands `${NAME}`.
 ---@field scopes? string[] OAuth scopes to request instead of server-advertised defaults.
 
----@class jig.McpServer Model Context Protocol server over HTTP or stdio. Tools are named `<server>.<tool>`.
+---@class jig.McpServer Model Context Protocol server over HTTP or stdio. Tools are named `<server>.<tool>`. Each event type is a tool named `<server>.wait_<event>`.
 ---@field url? string HTTP/HTTPS endpoint URL. Mutually exclusive with `command`. Expands `${NAME}`.
 ---@field headers? table<string, string> Extra HTTP headers for HTTP servers. Values expand `${NAME}`. An explicit `Authorization` header disables OAuth.
 ---@field oauth? jig.McpOAuth OAuth 2.1 overrides for HTTP servers.
@@ -562,7 +562,7 @@ jig.compaction = { auto = true, reserve = 16384, keep_recent = 20000 }
 ---@field env? table<string, string> Extra environment variables for stdio servers. Values expand `${NAME}`. Always passed even when sandboxed.
 ---@field cwd? string Working directory for a stdio server. Relative paths resolve from the session working directory. Defaults to the session working directory.
 ---@field sandbox? boolean|jig.SandboxRules Sandbox override for a stdio server when `jig.sandbox` is active. Defaults to the agent sandbox. `false` disables sandboxing.
----@field tools? string[] Raw server tool names to expose. Default exposes all tools.
+---@field tools? string[] Raw server tool names to expose, and `wait_<event>` for each event type to expose. Default exposes all tools.
 ---@field collapse? boolean Summarize the namespace in the Lua tool description. Defaults to true.
 ---@field visibility? "both"|"direct"|"lua"|"deferred" Where this server's tools are offered. Defaults to `"lua"`.
 ---@field description? string Short summary of what this server provides. Overrides the server's own `instructions`.

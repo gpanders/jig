@@ -32,6 +32,8 @@ An MCP server provides tools over HTTP or standard input and output. jig connect
 
 MCP has two generations of its protocol. Older servers keep a session, which begins with a handshake. Since version 2026-07-28, there is no session, and each request carries everything the server needs. jig asks each server which versions it supports and uses the newer protocol when it can.
 
+A server can also offer events. jig makes each event type a tool that waits for the next event, so events need no new concept: a call runs as a background job, passes through the same hooks, and belongs to the agent that made it. A Lua caller can pass a function to receive every event of one call. jig handles reconnects itself and reports only when events may be lost.
+
 A server that needs a login does not block prompts. jig shows a notice with the login link and continues. Calls to that server fail until the login is complete.
 
 MCP tools are visible only through the `lua` tool by default (section 8). A model can use a large server without its schemas in every request.

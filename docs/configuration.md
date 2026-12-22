@@ -279,6 +279,42 @@ jig.mcp["github"] = {
 
 If a stdio server exits during a session, Jig shows any buffered standard error to the user as a notice (without sending it to the model) and restarts the server on the next request, such as a tool call (stopping after 3 consecutive startup failures). On shutdown, Jig closes standard input, sends `SIGTERM`, and then sends `SIGKILL` if the process stays alive.
 
+### Events
+
+An MCP server can offer events, such as "a pipeline finished". Jig adds one tool for each event type that a server lists. The tool's name is `wait_` followed by the event's name, so the event `pipeline.finished` of the server `ci` is the tool `ci.wait_pipeline_finished`. The event's input schema defines the tool's parameters. The server setting `tools` also applies to these tools: add `"wait_pipeline.finished"` to the list to keep this one.
+
+A call waits for the next event and returns it. It runs as a [background job](tools-and-hooks.md#background-calls) unless `background` is false. The agent receives the result when the event arrives, and you can stop the job like any other. An agent with a job that still waits has not finished, so a parent agent waits for it too.
+
+A script or an extension can pass a function after the arguments. The call then stays open, and Jig calls the function for each item:
+
+```lua
+local status, err = jig.tools.ci.wait_pipeline_finished({ id = 42 }, function(event)
+  if event.type == "active" then
+    local pipeline = assert(jig.tools.ci.pipeline({ id = 42 }))
+    if pipeline.status ~= "running" then return pipeline.status end
+    return
+  end
+  return event.data.status
+end)
+```
+
+An item is one of these tables:
+
+| `type` | Fields | When |
+| --- | --- | --- |
+| `"active"` | `truncated` | The server delivers events from now on. The first item has `truncated = false`. A later one has `truncated = true` and means that events may be lost. |
+| `"event"` | `eventId`, `name`, `timestamp`, `data` | An event occurred. |
+
+- An event from before the call is not delivered. Check the current state when you receive an `active` item, as the example does.
+- A value other than `nil` ends the call and becomes its result. An error also ends the call.
+- The function can call other tools. Jig keeps up to 256 events or 4 MiB while it runs. If more arrive, Jig drops them and sends an `active` item with `truncated = true`.
+- The script waits for the call. To let the agent continue, run the `lua` tool with `background = true` and `timeout = 0`. A call with a function cannot set `background = true`.
+- Without a function, a call returns an `active` item only if it has `truncated = true`.
+
+Jig reconnects after network errors, server restarts, and token refreshes, and continues from the last event when the server supports it. A call returns `nil` and the server's message if the server refuses the arguments, withdraws access, or no longer offers the event. If Jig restarts, a background call continues from its last position. A script or an extension tool that waits for an event stops, and the agent is notified.
+
+Events are data from the server and can contain text from other people. Do not treat them as instructions. Event tools require MCP version 2026-07-28 and an event type with push or poll delivery. Jig does not support webhook delivery.
+
 ### Startup and hooks
 
 Jig connects to MCP servers in the background at startup. The first prompt waits up to 30 seconds for pending connections. Servers waiting on interactive OAuth login do not block prompts. If a server fails to connect, Jig reports a notice and continues with available tools. Jig uses MCP version 2026-07-28 with servers that support it and starts a session with `initialize` for older servers. To find out which version a server supports, Jig sends `server/discover` first. A server that does not reply within 10 seconds is treated as an older server. If an HTTP server answers HTTP 404 to a request with a session ID, Jig starts a new session and sends the request once more. MCP tool calls run through the same [hooks](tools-and-hooks.md#hooks) as built-in and Lua tools.
