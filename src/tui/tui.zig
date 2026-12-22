@@ -2660,7 +2660,7 @@ pub const Tui = struct {
                     deferred = true;
                 }
             } else if (feed.uploads.sent.count() > 0) {
-                try feed.uploads.deleteAll(vx, writer);
+                try feed.uploads.deleteAll(vx, writer, .next_render);
             }
         }
         return deferred;
@@ -2697,7 +2697,7 @@ pub const Tui = struct {
             const stashed = &self.workspace.saved.items[self.workspace.saved.items.len - 1];
             for (stashed.feeds.items) |feed| {
                 // ziglint-ignore: Z026 -- best-effort kitty graphics cleanup on session switch
-                feed.uploads.deleteAll(&self.vx, self.tty.writer()) catch {};
+                feed.uploads.deleteAll(&self.vx, self.tty.writer(), .now) catch {};
             }
         }
         self.clearDividerState();
@@ -2712,7 +2712,7 @@ pub const Tui = struct {
         }
         if (self.opened and self.vx.caps.kitty_graphics) {
             // ziglint-ignore: Z026 -- best-effort kitty graphics cleanup on feed drop
-            feed.uploads.deleteAll(&self.vx, self.tty.writer()) catch {};
+            feed.uploads.deleteAll(&self.vx, self.tty.writer(), .now) catch {};
         }
         self.workspace.dropFeed(self.gpa, feed);
     }
@@ -10561,6 +10561,16 @@ const GraphicsHarness = struct {
         return count;
     }
 
+    /// Checks that one synchronized update holds all output of the last frame.
+    fn expectOneUpdate(self: *GraphicsHarness) !void {
+        const out = self.out.written();
+        try testing.expectStringStartsWith(out, vaxis.ctlseqs.sync_set);
+        try testing.expectEqual(1, std.mem.count(u8, out, vaxis.ctlseqs.sync_set));
+        try testing.expectEqual(1, std.mem.count(u8, out, vaxis.ctlseqs.sync_reset));
+        const end = std.mem.find(u8, out, vaxis.ctlseqs.sync_reset) orelse return error.TestUnexpectedResult;
+        try testing.expect(std.mem.findPos(u8, out, end, "\x1b_G") == null);
+    }
+
     fn addPicture(self: *GraphicsHarness) !u32 {
         const tui = self.harness.tui;
         const picture = try tui.pane.feed.transcript.images.add(testing.allocator, images.test_png);
@@ -10654,6 +10664,29 @@ test "an image that the terminal rejects is not sent forever" {
         try graphics.frame(&.{id});
         try testing.expectEqual(1, try graphics.commands("f=", id));
     }
+}
+
+test "image uploads and deletes are part of the frame's synchronized update" {
+    var graphics: GraphicsHarness = undefined;
+    try graphics.init(testing.io);
+    defer graphics.deinit();
+    const tui = graphics.harness.tui;
+    const feed = tui.pane.feed;
+    const cell: vxfw.Size = .{ .width = 10, .height = 20 };
+    const old = try graphics.addPicture();
+    const old_icon = (try tui.icons.resolveSpinner(80, 0, .default, &tui.palette, cell)).?.id;
+    try graphics.frame(&.{ old, old_icon });
+    try graphics.expectOneUpdate();
+
+    feed.transcript.images.clear(testing.allocator);
+    try testing.expect(try tui.icons.configure(true, &.{.{ .name = "custom", .source = "M4 4L20 20" }}));
+    const picture = try graphics.addPicture();
+    const icon = (try tui.icons.resolveSpinner(80, 0, .default, &tui.palette, cell)).?.id;
+    try graphics.frame(&.{ picture, icon });
+
+    for ([_]u32{ old, old_icon }) |id| try testing.expectEqual(1, try graphics.commands("a=d,d=I", id));
+    for ([_]u32{ picture, icon }) |id| try testing.expectEqual(1, try graphics.commands("f=", id));
+    try graphics.expectOneUpdate();
 }
 
 test "a graphics reply for an unknown image or another error requests no frame" {

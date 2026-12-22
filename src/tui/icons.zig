@@ -727,6 +727,7 @@ pub const Icons = struct {
 
     /// Transmits any cached icons placed in `cells` that the terminal lacks,
     /// releases heap pixel buffers once uploaded, and deletes retired uploads.
+    /// A render must follow.
     pub fn send(
         self: *Icons,
         vx: ?*vaxis.Vaxis,
@@ -734,7 +735,7 @@ pub const Icons = struct {
         cells: []const vaxis.Cell,
     ) (Allocator.Error || std.Io.Writer.Error)!void {
         for (self.retired_ids.items) |id| {
-            try images.freeImage(vx, writer, id);
+            try images.freeImage(vx, writer, id, .next_render);
         }
         self.retired_ids.clearRetainingCapacity();
         if (self.pending_uploads == 0 and self.pending_replays == 0) return;

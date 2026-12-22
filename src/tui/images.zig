@@ -124,7 +124,8 @@ pub fn pngSize(png: []const u8) ?struct { width: u16, height: u16 } {
 }
 
 /// Sends `png` (base64) to the terminal under reserved image `id` without
-/// showing it. The terminal sends no reply.
+/// showing it, in the next render's synchronized update. The terminal sends
+/// no reply.
 pub fn transmit(
     vx: ?*vaxis.Vaxis,
     gpa: Allocator,
@@ -140,6 +141,7 @@ pub fn transmit(
             .quiet = .all,
             .id = id,
             .transient = true,
+            .batch = true,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.WriteFailed => return error.WriteFailed,
@@ -156,8 +158,8 @@ pub fn transmit(
 }
 
 /// Sends straight RGBA pixels of `width` by `height` pixels to the terminal
-/// under reserved image `id` without showing it. Uses zlib compression when
-/// supported by `vx`.
+/// under reserved image `id` without showing it, in the next render's
+/// synchronized update. Uses zlib compression when supported by `vx`.
 pub fn transmitRgba(
     vx: ?*vaxis.Vaxis,
     gpa: Allocator,
@@ -178,6 +180,7 @@ pub fn transmitRgba(
             .compress = v.caps.kitty_graphics_features.compression,
             .quiet = .all,
             .id = id,
+            .batch = true,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.WriteFailed => return error.WriteFailed,
@@ -196,10 +199,26 @@ pub fn transmitRgba(
     try cmd.writeChunked(writer, encoded);
 }
 
+/// When the terminal applies a delete.
+pub const Timing = enum {
+    now,
+    /// In the next render's synchronized update. The terminal shows no
+    /// changes until that render.
+    next_render,
+};
+
 /// Deletes image `id` and its placements from the terminal.
-pub fn freeImage(vx: ?*vaxis.Vaxis, writer: *std.Io.Writer, id: u32) std.Io.Writer.Error!void {
+pub fn freeImage(
+    vx: ?*vaxis.Vaxis,
+    writer: *std.Io.Writer,
+    id: u32,
+    timing: Timing,
+) std.Io.Writer.Error!void {
     if (vx) |v| {
-        try v.deleteImages(writer, .{ .image = .{ .id = id } }, .{ .free = true });
+        try v.deleteImages(writer, .{ .image = .{ .id = id } }, .{
+            .free = true,
+            .batch = timing == .next_render,
+        });
         return;
     }
     const cmd: kitty.Command = .{
@@ -377,10 +396,15 @@ pub const Uploads = struct {
     }
 
     /// Deletes every uploaded image tracked for this store from the terminal.
-    pub fn deleteAll(self: *Uploads, vx: ?*vaxis.Vaxis, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    pub fn deleteAll(
+        self: *Uploads,
+        vx: ?*vaxis.Vaxis,
+        writer: *std.Io.Writer,
+        timing: Timing,
+    ) std.Io.Writer.Error!void {
         var it = self.sent.keyIterator();
         while (it.next()) |id| {
-            try freeImage(vx, writer, id.*);
+            try freeImage(vx, writer, id.*, timing);
         }
         self.sent.clearRetainingCapacity();
     }
@@ -395,6 +419,7 @@ pub const Uploads = struct {
     }
 
     /// Sends each image of `images` that `cells` place and the terminal lacks.
+    /// A render must follow.
     /// Returns true when at least one uncached image was deferred by
     /// `opts.defer_above_bytes`.
     pub fn send(
@@ -408,7 +433,7 @@ pub const Uploads = struct {
     ) (Allocator.Error || std.Io.Writer.Error)!bool {
         if (self.epoch != images.epoch) {
             self.epoch = images.epoch;
-            try self.deleteAll(vx, writer);
+            try self.deleteAll(vx, writer, .next_render);
         }
         if (images.count() == 0) return false;
 
@@ -490,7 +515,10 @@ test "two stores reserve distinct ids from vaxis" {
     defer uploads.deinit(testing.allocator);
     var cells = [_]vaxis.Cell{.{ .image = .{ .img_id = a.id, .options = .{} } }};
     _ = try uploads.send(testing.allocator, &vx, &writer.writer, &first, &cells, .{});
-    const want_tx = try testing.allocator.print("\x1b_Gf=100,i={d},q=2;" ++ test_png ++ "\x1b\\", .{a.id});
+    const want_tx = try testing.allocator.print(
+        vaxis.ctlseqs.sync_set ++ "\x1b_Gf=100,i={d},q=2;" ++ test_png ++ "\x1b\\",
+        .{a.id},
+    );
     defer testing.allocator.free(want_tx);
     try testing.expectEqualStrings(want_tx, writer.written());
 
