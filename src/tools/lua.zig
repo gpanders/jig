@@ -149,10 +149,11 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
         "Run Lua 5.5 in a fresh sandboxed VM. `print` streams live. Only printed output and non-nil " ++
             "returns are kept. Stdlib: `string`, `table`, `math`, `utf8`, `coroutine`, `print`, " ++
             "text-only `load`, `jig` (no `io`, `os`, `require`, `debug`).\n" ++
-            "Tools: `local result, err, text = jig.tools.<name>(args)`. `result` holds the tool's fields, or its " ++
-            "text when it has none. `text` is the text formatted for the model. " ++
+            "Tools: `local result, err, text = jig.tools.<name>(args, callback?)`. `result` holds the tool's " ++
+            "fields, or its text when it has none. `text` is the text formatted for the model. " ++
             "`background = true` runs a call as a job; tools whose `background` defaults to `true` run as a job " ++
             "unless `background = false` is passed. " ++
+            "Event tools run `callback(value)` per item (non-nil stops). " ++
             "`jig.parallel` runs up to 16 non-lockstep nestable branches (`jig.tools.*`, `jig.time.sleep`, " ++
             "`jig.models.text`). `jig.post` posts to agents (default: self; no self-interrupt).\n" ++
             "Built-ins: `jig.json` (`encode`, `decode`, `array`, `null`), `jig.time` (`now`, `monotonic`, " ++
@@ -324,7 +325,12 @@ fn appendToolSignature(
         try out.print(arena, "---@param args {s}\n", .{param_info.type_text});
     }
     if (def.callback) {
-        try out.appendSlice(arena, "---@param callback? fun(value: table): any A returned value ends the call\n");
+        const value_type = result_type orelse "table";
+        try out.print(
+            arena,
+            "---@param callback? fun(value: {s}): any A returned value ends the call\n",
+            .{value_type},
+        );
     }
     const params = if (def.callback) "args, callback" else "args";
     if (result_type) |rt| {
@@ -2347,6 +2353,19 @@ const Runner = struct {
         return self.offered_tools[index];
     }
 
+    fn catalogSignature(
+        arena: Allocator,
+        tool: Offered,
+        param_info: ParamInfo,
+    ) Allocator.Error![]const u8 {
+        if (!tool.target.callback) return param_info.type_text;
+        const value_type = if (tool.target.result_json.len == 0)
+            "table"
+        else
+            try formatResultType(arena, tool.target.result_json);
+        return arena.print("({s}, callback?: fun(value: {s}): any)", .{ param_info.type_text, value_type });
+    }
+
     fn luaCatalogList(raw: ?lua.State) callconv(.c) c_int {
         const state = raw.?;
         const self = fromUpvalue(state);
@@ -2372,10 +2391,11 @@ const Runner = struct {
                 .type_text = "table",
                 .optional = true,
             };
+            const signature = catalogSignature(scratch_alloc, tool, param_info) catch return lua.outOfMemory(state);
             lua.push(state, .{
                 .name = tool.name,
                 .description = summaryParagraph(tool.target.description, &summary_buf) orelse "",
-                .signature = param_info.type_text,
+                .signature = signature,
                 .constraints = param_info.constraints,
             });
             lua.c.lua_rawseti(state, -2, out_idx);
@@ -2504,10 +2524,11 @@ const Runner = struct {
                 .type_text = "table",
                 .optional = true,
             };
+            const signature = catalogSignature(scratch_alloc, hit.tool, param_info) catch return lua.outOfMemory(state);
             lua.push(state, .{
                 .name = hit.tool.name,
                 .description = summaryParagraph(hit.tool.target.description, &summary_buf) orelse "",
-                .signature = param_info.type_text,
+                .signature = signature,
                 .constraints = param_info.constraints,
             });
             lua.c.lua_rawseti(state, -2, @intCast(idx));
@@ -4653,6 +4674,21 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
         .parameters_json = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}",
         .visibility = .lua,
     });
+    try offered.put(arena, "watch_done", .{
+        .description = "Waits for done events.",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}",
+        .result_json = "{\"type\":\"object\",\"required\":[\"type\"],\"properties\":{" ++
+            "\"type\":{\"enum\":[\"event\",\"active\"]},\"truncated\":{\"type\":\"boolean\"}," ++
+            "\"data\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}}}}}",
+        .callback = true,
+        .visibility = .lua,
+    });
+    try offered.put(arena, "watch_raw", .{
+        .description = "Streams untyped values.",
+        .parameters_json = "{}",
+        .callback = true,
+        .visibility = .lua,
+    });
     try offered.put(arena, "later", .{
         .description = "Deferred tool.",
         .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
@@ -4699,6 +4735,27 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
     try testing.expect(
         std.mem.find(u8, desc, "jig.tools[\"dash-tool\"] = function(args) end") != null,
     );
+    try testing.expect(std.mem.find(u8, desc, "jig.tools.<name>(args, callback?)") != null);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            desc,
+            "---@param callback? fun(value: { type: \"event\"|\"active\", truncated?: boolean, " ++
+                "data?: { ok?: boolean } }): any A returned value ends the call\n" ++
+                "---@return { type: \"event\"|\"active\", truncated?: boolean, data?: { ok?: boolean } }? " ++
+                "result, string? err, string? text\n" ++
+                "function jig.tools.watch_done(args, callback) end",
+        ) != null,
+    );
+    try testing.expect(
+        std.mem.find(
+            u8,
+            desc,
+            "---@param callback? fun(value: table): any A returned value ends the call\n" ++
+                "---@return any result, string? err, string? text\n" ++
+                "function jig.tools.watch_raw(args, callback) end",
+        ) != null,
+    );
     try testing.expect(std.mem.find(u8, desc, "background = false") != null);
     try testing.expect(
         std.mem.find(
@@ -4738,7 +4795,7 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
         "- jig.tools.alpha (1 tool)\n- jig.tools[\"cf-portal\"] (1 tool)\n- jig.tools.portal (300 tools)",
     ) != null);
     try testing.expect(std.mem.find(u8, many_desc, "portal.tool_0") == null);
-    try testing.expect(many_desc.len < 4350);
+    try testing.expect(many_desc.len < 4450);
 }
 
 test "lua tool description lists lua-eligible built-in tools and stays compact" {
@@ -4799,7 +4856,7 @@ test "lua tool description lists lua-eligible built-in tools and stays compact" 
     try testing.expect(std.mem.find(u8, custom_desc, "---@alias jig.result.dash-one") == null);
     try testing.expect(std.mem.find(u8, custom_desc, "---@alias jig.result.dash-two") == null);
     try testing.expect(std.mem.find(u8, desc, "Additional tools") == null);
-    try testing.expect(desc.len < 6300);
+    try testing.expect(desc.len < 6400);
 }
 
 test "catalog discovers, describes, lists, and filters lua-only tools" {
@@ -4859,6 +4916,18 @@ test "catalog discovers, describes, lists, and filters lua-only tools" {
         .execute = Handlers.echo,
     });
     try builder.register(.{
+        .name = "ci__wait_done",
+        .description = "Waits for a CI pipeline to finish.",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"pipeline\":{\"type\":\"string\"}}}",
+        .result_json = "{\"type\":\"object\",\"required\":[\"type\"],\"properties\":{" ++
+            "\"type\":{\"enum\":[\"event\",\"active\"]},\"truncated\":{\"type\":\"boolean\"}," ++
+            "\"eventId\":{\"type\":\"string\"}," ++
+            "\"data\":{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\"}}}}}",
+        .callback = true,
+        .visibility = .lua,
+        .execute = Handlers.echo,
+    });
+    try builder.register(.{
         .name = "deferred_only",
         .description = "Deferred tool should stay hidden.",
         .parameters_json = "{\"type\":\"object\"}",
@@ -4900,6 +4969,17 @@ test "catalog discovers, describes, lists, and filters lua-only tools" {
         \\assert(tracker_only[2].name == "tracker.update_ticket")
         \\local exact_prefix = jig.catalog.list("docs.")
         \\assert(#exact_prefix == 1 and exact_prefix[1].name == "docs.search")
+        \\local ci_list = jig.catalog.list("ci.")
+        \\assert(#ci_list == 1 and ci_list[1].name == "ci.wait_done")
+        \\assert(ci_list[1].signature:find('callback?: fun(value: {', 1, true) ~= nil, ci_list[1].signature)
+        \\assert(ci_list[1].signature:find('type: "event"|"active"', 1, true) ~= nil, ci_list[1].signature)
+        \\assert(ci_list[1].signature:find('status?: string', 1, true) ~= nil, ci_list[1].signature)
+        \\local ci_hits = jig.catalog.search("pipeline finish", { prefix = "ci." })
+        \\assert(#ci_hits == 1 and ci_hits[1].signature == ci_list[1].signature)
+        \\local ci_info = jig.catalog.describe("ci.wait_done")
+        \\assert(ci_info.signature:find(
+        \\  '---@param callback? fun(value: { type: "event"|"active"', 1, true
+        \\) ~= nil, ci_info.signature)
         \\
         \\-- jig.catalog.search ranks matching tools and supports prefix and limit.
         \\local hits = jig.catalog.search("get ticket")
