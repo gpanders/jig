@@ -3205,6 +3205,21 @@ test "a screen with more than 65535 cells draws" {
     try testing.expectStringStartsWith(try draw_state.fixture.row(219, arena), "fake · /tmp");
 }
 
+test "the terminal cursor is at the prompt's cursor" {
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 10, 20);
+    defer draw_state.deinit();
+    try draw_state.editor.insert("a");
+    try draw_state.editor.newline();
+    try draw_state.editor.insert("bc");
+
+    try draw_state.redraw();
+
+    try testing.expect(draw_state.fixture.screen.cursor_vis);
+    try testing.expectEqual(@as(u16, 7), draw_state.fixture.screen.cursor.row);
+    try testing.expectEqual(@as(u16, 2), draw_state.fixture.screen.cursor.col);
+}
+
 test "rows that the prompt gives back to the transcript are blank" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
