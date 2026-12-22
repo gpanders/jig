@@ -26,7 +26,7 @@ const Tool = tools.Tool;
 
 const cancel_wait: Io.Duration = .fromSeconds(2);
 const refresh_timeout: Io.Duration = .fromSeconds(30);
-const max_tool_pages: u32 = 100;
+const max_list_pages: u32 = 100;
 const refresh_skew_ms: i64 = 60_000;
 const max_stdio_line: usize = 64 * 1024 * 1024;
 const max_stderr_tail: usize = 4096;
@@ -52,7 +52,9 @@ const client_info: struct { name: []const u8, version: []const u8 } = .{ .name =
 const request_meta: struct {
     @"io.modelcontextprotocol/protocolVersion": []const u8 = stateless_version,
     @"io.modelcontextprotocol/clientInfo": @TypeOf(client_info) = client_info,
-    @"io.modelcontextprotocol/clientCapabilities": Empty = .{},
+    @"io.modelcontextprotocol/clientCapabilities": struct {
+        extensions: struct { @"io.modelcontextprotocol/events": Empty = .{} } = .{},
+    } = .{},
 } = .{};
 
 /// Error codes of `stateless_version`.
@@ -769,6 +771,7 @@ const Connection = struct {
     by_name: std.StringHashMapUnmanaged(*const Tool) = .empty,
     prefix: []const u8,
     remotes: []Remote = &.{},
+    events: Locked(EventTypes) = .init(.{}),
     next_id: std.atomic.Value(u64) = .init(1),
 
     const State = enum { connecting, authorizing, ready, failed };
@@ -794,6 +797,7 @@ const Connection = struct {
         id: ?u64 = null,
         headers: []const std.http.Header = &.{},
         timeout: ?Io.Duration = null,
+        receiver: ?Subscription.Receiver = null,
     };
 
     const RequestOptions = struct {
@@ -804,6 +808,8 @@ const Connection = struct {
         mid_session: bool = false,
         /// Applies only to HTTP.
         timeout: ?Io.Duration = null,
+        /// Receives the messages before the response. Applies only to HTTP.
+        receiver: ?Subscription.Receiver = null,
     };
 
     const TokenState = struct {
@@ -955,6 +961,7 @@ const Connection = struct {
         if (self.stdio) |*st| st.deinit();
         if (self.session.inner) |session| self.owner.gpa.free(session);
         if (self.auth.inner.token) |*tok| tok.deinit();
+        self.events.inner.deinit();
         self.client.deinit();
         self.arena_state.deinit();
         self.* = undefined;
@@ -1293,41 +1300,10 @@ const Connection = struct {
 
         var found: std.ArrayList(Tool) = .empty;
         var remotes: std.ArrayList(Remote) = .empty;
-        var cursor: ?[]const u8 = null;
-        var pages: u32 = 0;
-        while (pages < max_tool_pages) : (pages += 1) {
-            const page = if (cursor) |next|
-                try self.rpcInner(
-                    scratch,
-                    "tools/list",
-                    .{ .cursor = next },
-                    .{},
-                    diagnostics,
-                    challenge_arena,
-                    challenge_out,
-                )
-            else
-                try self.rpcInner(
-                    scratch,
-                    "tools/list",
-                    Empty{},
-                    .{},
-                    diagnostics,
-                    challenge_arena,
-                    challenge_out,
-                );
-            const listed = page.object.get("tools") orelse
-                return failHttp(diagnostics, "tools/list gave no tools", .{});
-            if (listed != .array) return failHttp(diagnostics, "tools/list gave no list of tools", .{});
-            for (listed.array.items) |item| {
-                const tool = try self.toolOf(arena, item) orelse continue;
-                try found.append(arena, tool.tool);
-                try remotes.append(arena, tool.remote);
-            }
-            const next = page.object.get("nextCursor") orelse break;
-            if (next != .string or next.string.len == 0) break;
-            if (cursor) |prev| if (std.mem.eql(u8, prev, next.string)) break;
-            cursor = try scratch.dupe(u8, next.string);
+        for (try self.listAll("tools", scratch, .{}, diagnostics, challenge_arena, challenge_out)) |item| {
+            const tool = try self.toolOf(arena, item) orelse continue;
+            try found.append(arena, tool.tool);
+            try remotes.append(arena, tool.remote);
         }
         self.tools = found.items;
         self.remotes = remotes.items;
@@ -1338,6 +1314,134 @@ const Connection = struct {
             const entry = self.by_name.getOrPutAssumeCapacity(tool.name);
             if (!entry.found_existing) entry.value_ptr.* = tool;
         }
+        if (self.protocol == .stateless and supportsEvents(started)) {
+            self.listEvents(scratch, .{}, diagnostics, challenge_arena, challenge_out) catch |err| switch (err) {
+                error.Http, error.MissingScope => self.notify(
+                    .err,
+                    "MCP server {s}: its events are not available: {s}",
+                    .{ self.name, diagnostics.message() },
+                ),
+                else => return err,
+            };
+        }
+    }
+
+    /// The items of all pages of `<kind>/list`.
+    fn listAll(
+        self: *Connection,
+        comptime kind: []const u8,
+        scratch: Allocator,
+        options: RequestOptions,
+        diagnostics: *Diagnostics,
+        challenge_arena: Allocator,
+        challenge_out: *?oauth.Challenge,
+    ) ![]const std.json.Value {
+        const method = kind ++ "/list";
+        var items: std.ArrayList(std.json.Value) = .empty;
+        var cursor: ?[]const u8 = null;
+        for (0..max_list_pages) |_| {
+            const page = if (cursor) |next| try self.rpcInner(
+                scratch,
+                method,
+                .{ .cursor = next },
+                options,
+                diagnostics,
+                challenge_arena,
+                challenge_out,
+            ) else try self.rpcInner(
+                scratch,
+                method,
+                Empty{},
+                options,
+                diagnostics,
+                challenge_arena,
+                challenge_out,
+            );
+            const listed = page.object.get(kind) orelse .null;
+            if (listed != .array) return failHttp(diagnostics, method ++ " returned no list of " ++ kind, .{});
+            try items.appendSlice(scratch, listed.array.items);
+            const next = page.object.get("nextCursor") orelse break;
+            if (next != .string or next.string.len == 0) break;
+            if (cursor) |previous| if (std.mem.eql(u8, previous, next.string)) break;
+            cursor = next.string;
+        }
+        return items.items;
+    }
+
+    /// Whether the result of `server/discover` lists the events extension.
+    fn supportsEvents(discovered: std.json.Value) bool {
+        var value = discovered;
+        for ([_][]const u8{ "capabilities", "extensions", "io.modelcontextprotocol/events" }) |key| {
+            if (value != .object) return false;
+            value = value.object.get(key) orelse return false;
+        }
+        return value == .object;
+    }
+
+    /// Replaces the event types with the ones that the server lists now.
+    fn listEvents(
+        self: *Connection,
+        scratch: Allocator,
+        options: RequestOptions,
+        diagnostics: *Diagnostics,
+        challenge_arena: Allocator,
+        challenge_out: *?oauth.Challenge,
+    ) !void {
+        const listed = try self.listAll("events", scratch, options, diagnostics, challenge_arena, challenge_out);
+        var arena_state: std.heap.ArenaAllocator = .init(self.owner.gpa);
+        errdefer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var by_name: std.StringHashMapUnmanaged(EventType) = .empty;
+        for (listed) |item| {
+            const event = try self.eventOf(arena, item) orelse continue;
+            try by_name.put(arena, event.name, event);
+        }
+        const guard = self.events.lock(self.owner.io);
+        defer guard.unlock(self.owner.io);
+        guard.value.deinit();
+        guard.value.* = .{ .arena_state = arena_state, .by_name = by_name };
+    }
+
+    /// The event type for an item of `events/list`, or null when jig cannot follow it.
+    fn eventOf(self: *Connection, arena: Allocator, item: std.json.Value) Allocator.Error!?EventType {
+        if (item != .object) return null;
+        const name = item.object.get("name") orelse return null;
+        if (name != .string) return null;
+        const mode = deliveryMode(item.object.get("delivery") orelse .null) orelse {
+            self.notify(
+                .warning,
+                "MCP server {s}: the event {s} is not available because it supports neither push nor poll delivery",
+                .{ self.name, name.string },
+            );
+            return null;
+        };
+        const schema = item.object.get("inputSchema") orelse .null;
+        const header_params = HeaderParam.collect(arena, schema) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidAnnotation => {
+                self.notify(
+                    .err,
+                    "MCP server {s}: the event {s} is not available because " ++
+                        "its x-mcp-header annotations are not valid",
+                    .{ self.name, name.string },
+                );
+                return null;
+            },
+        };
+        return .{ .name = try arena.dupe(u8, name.string), .mode = mode, .header_params = header_params };
+    }
+
+    fn deliveryMode(delivery: std.json.Value) ?Subscription.Mode {
+        if (delivery != .array) return null;
+        var found: ?Subscription.Mode = null;
+        for (delivery.array.items) |item| {
+            if (item != .string) continue;
+            switch (std.meta.stringToEnum(Subscription.Mode, item.string) orelse continue) {
+                .push => return .push,
+                .poll => found = .poll,
+            }
+        }
+        return found;
     }
 
     /// The tool for an item of `tools/list`, or null when it is not kept or
@@ -1507,6 +1611,7 @@ const Connection = struct {
                     .stateless => try routingHeaders(arena, method, params, options.headers),
                 },
                 .timeout = options.timeout,
+                .receiver = options.receiver,
             }, options.abort, diagnostics, options.mid_session, challenge_arena, challenge_out) catch |err| {
                 if (err == error.Aborted and self.protocol == .session) self.cancelRequest(arena, id);
                 return err;
@@ -2062,8 +2167,33 @@ const Connection = struct {
             return null;
         };
         if (exchange.body == .refusal) return exchange.body.refusal;
+        if (message.receiver) |receiver| {
+            return self.passMessages(&exchange, receiver, arena, wanted, diagnostics);
+        }
         while (try exchange.next(arena, diagnostics)) |received| {
             if (isResponseTo(received, wanted)) return received;
+        }
+        return null;
+    }
+
+    /// Passes each message to `receiver` until the response to `wanted`
+    /// arrives. Null when the stream ends or `receiver` stops it first.
+    fn passMessages(
+        self: *Connection,
+        exchange: *Exchange,
+        receiver: Subscription.Receiver,
+        arena: Allocator,
+        wanted: u64,
+        diagnostics: *Diagnostics,
+    ) PostError!?std.json.Value {
+        var scratch: std.heap.ArenaAllocator = .init(self.owner.gpa);
+        defer scratch.deinit();
+        while (try exchange.next(scratch.allocator(), diagnostics)) |received| {
+            if (isResponseTo(received, wanted)) {
+                return parseMessage(arena, try std.json.Stringify.valueAlloc(arena, received, .{}));
+            }
+            if (try receiver.receive(receiver.ctx, received) == .stop) return null;
+            _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         }
         return null;
     }
@@ -2871,6 +3001,132 @@ const Subscription = struct {
     }
 };
 
+/// An event type that a server lists.
+const EventType = struct {
+    name: []const u8,
+    mode: Subscription.Mode,
+    header_params: []const HeaderParam,
+};
+
+const EventTypes = struct {
+    /// Owns the types. Null before the first list.
+    arena_state: ?std.heap.ArenaAllocator = null,
+    by_name: std.StringHashMapUnmanaged(EventType) = .empty,
+
+    fn deinit(self: *EventTypes) void {
+        if (self.arena_state) |*state| state.deinit();
+        self.* = undefined;
+    }
+};
+
+/// Sends the requests of one subscription to an event type.
+const EventSource = struct {
+    connection: *Connection,
+    name: []const u8,
+    arguments: std.json.Value,
+
+    const poll_timeout: Io.Duration = .fromSeconds(60);
+    const Reply = Subscription.Reply;
+
+    fn source(self: *EventSource) Subscription.Source {
+        return .{ .ctx = self, .stream = stream, .poll = poll, .refresh = refresh };
+    }
+
+    /// How the server delivers the type now. Null when it does not offer the type.
+    fn mode(self: *const EventSource) ?Subscription.Mode {
+        const io = self.connection.owner.io;
+        const guard = self.connection.events.lock(io);
+        defer guard.unlock(io);
+        const event = guard.value.by_name.get(self.name) orelse return null;
+        return event.mode;
+    }
+
+    fn stream(
+        ctx: *anyopaque,
+        arena: Allocator,
+        cursor: ?[]const u8,
+        receiver: Subscription.Receiver,
+    ) Subscription.Error!Reply {
+        const self: *EventSource = @ptrCast(@alignCast(ctx));
+        return self.send(arena, "events/stream", cursor, .{ .mid_session = true, .receiver = receiver });
+    }
+
+    fn poll(ctx: *anyopaque, arena: Allocator, cursor: ?[]const u8) Subscription.Error!Reply {
+        const self: *EventSource = @ptrCast(@alignCast(ctx));
+        return self.send(arena, "events/poll", cursor, .{ .mid_session = true, .timeout = poll_timeout });
+    }
+
+    fn refresh(ctx: *anyopaque, arena: Allocator) Subscription.Error!Subscription.Refreshed {
+        const self: *EventSource = @ptrCast(@alignCast(ctx));
+        var diagnostics: Diagnostics = .{};
+        var challenge: ?oauth.Challenge = null;
+        const options: Connection.RequestOptions = .{ .mid_session = true, .timeout = poll_timeout };
+        self.connection.listEvents(arena, options, &diagnostics, arena, &challenge) catch |err| {
+            return self.failure(Subscription.Refreshed, arena, &diagnostics, err);
+        };
+        return if (self.mode()) |found| .{ .mode = found } else .gone;
+    }
+
+    fn send(
+        self: *const EventSource,
+        arena: Allocator,
+        method: []const u8,
+        cursor: ?[]const u8,
+        options: Connection.RequestOptions,
+    ) Subscription.Error!Reply {
+        const connection = self.connection;
+        var with_headers = options;
+        with_headers.headers = try self.paramHeaders(arena);
+        var diagnostics: Diagnostics = .{};
+        var challenge: ?oauth.Challenge = null;
+        const reply = connection.request(arena, method, .{
+            .name = self.name,
+            .arguments = self.arguments,
+            .cursor = cursor,
+        }, with_headers, &diagnostics, arena, &challenge) catch |err| {
+            return self.failure(Reply, arena, &diagnostics, err);
+        };
+        if (reply.object.get("error")) |refusal| return .{ .refused = .of(refusal) };
+        const result = connection.resultOf(reply, method, &diagnostics) catch |err| {
+            return .{ .failed = try describe(arena, &diagnostics, err) };
+        };
+        return .{ .result = result };
+    }
+
+    fn paramHeaders(self: *const EventSource, arena: Allocator) Allocator.Error![]const std.http.Header {
+        const io = self.connection.owner.io;
+        const guard = self.connection.events.lock(io);
+        defer guard.unlock(io);
+        const event = guard.value.by_name.get(self.name) orelse return &.{};
+        const headers = try HeaderParam.headers(arena, event.header_params, self.arguments);
+        return owned.dupe(arena, headers);
+    }
+
+    /// The outcome for a request that got no reply. Only an HTTP failure can pass with time.
+    fn failure(
+        self: *const EventSource,
+        comptime Outcome: type,
+        arena: Allocator,
+        diagnostics: *const Diagnostics,
+        err: anyerror,
+    ) Subscription.Error!Outcome {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Canceled => error.Canceled,
+            error.Http => .{ .lost = try describe(arena, diagnostics, err) },
+            error.AuthRequired => .{ .failed = try arena.print(
+                "MCP server {s} disconnected (authentication required)",
+                .{self.connection.name},
+            ) },
+            else => .{ .failed = try describe(arena, diagnostics, err) },
+        };
+    }
+
+    fn describe(arena: Allocator, diagnostics: *const Diagnostics, err: anyerror) Allocator.Error![]const u8 {
+        return arena.dupe(u8, if (diagnostics.len > 0) diagnostics.message() else @errorName(err));
+    }
+};
+
 /// A tool parameter that a call repeats in an HTTP header.
 const HeaderParam = struct {
     header: []const u8,
@@ -3116,6 +3372,10 @@ const FakeServer = struct {
     versions: Versions = .{ .session = .unknown_method },
     /// Whether the tools of a stateless server have `x-mcp-header` annotations.
     annotated: bool = false,
+    /// The `events` array of a stateless server that supports events.
+    events: ?[]const u8 = null,
+    /// Answer 403 to `events/list` because a scope is missing.
+    events_forbidden: bool = false,
     base_buf: [64]u8 = undefined,
     base_len: usize = 0,
 
@@ -3368,6 +3628,7 @@ const FakeServer = struct {
 
         const Params = struct {
             name: ?[]const u8 = null,
+            cursor: ?[]const u8 = null,
             arguments: struct { q: []const u8 = "" } = .{},
             _meta: ?Meta = null,
         };
@@ -3467,7 +3728,29 @@ const FakeServer = struct {
             return respondError(arena, request, .bad_request, given, failure);
         }
         const method = given.method;
-        const result = if (std.mem.eql(u8, method, "server/discover"))
+        if (self.events_forbidden and std.mem.eql(u8, method, "events/list")) {
+            return request.respond("", .{ .status = .forbidden, .extra_headers = &.{.{
+                .name = "www-authenticate",
+                .value = "Bearer error=\"insufficient_scope\", scope=\"events\"",
+            }} });
+        }
+        if (self.events != null and std.mem.eql(u8, method, "events/stream")) {
+            return self.answerStream(arena, request, headers, given, id);
+        }
+        const result = if (self.events != null and std.mem.eql(u8, method, "server/discover"))
+            "{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{\"tools\":{}," ++
+                "\"extensions\":{\"io.modelcontextprotocol/events\":{}}}}"
+        else if (self.events != null and std.mem.eql(u8, method, "events/list"))
+            try arena.print("{{\"events\":{s}}}", .{self.events orelse ""})
+        else if (self.events != null and std.mem.eql(u8, method, "events/poll"))
+            if (given.params.cursor == null)
+                "{\"events\":[],\"cursor\":\"0\",\"nextPollMs\":0}"
+            else
+                try arena.print(
+                    "{{\"events\":[{s}],\"cursor\":\"c-1\",\"nextPollMs\":0}}",
+                    .{try eventOf(arena, headers, given, 1)},
+                )
+        else if (std.mem.eql(u8, method, "server/discover"))
             "{\"resultType\":\"complete\",\"supportedVersions\":[\"2026-07-28\"]," ++
                 "\"capabilities\":{\"tools\":{}},\"instructions\":\"Stateless instructions.\"}"
         else if (std.mem.eql(u8, method, "tools/list") and self.annotated)
@@ -3493,6 +3776,49 @@ const FakeServer = struct {
         };
         const body = "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{s}}}";
         try respondJson(request, .ok, try arena.print(body, .{ id, result }));
+    }
+
+    /// An event whose data repeats the parts of the request.
+    fn eventOf(arena: Allocator, headers: []const std.http.Header, given: Given, number: u32) ![]const u8 {
+        return arena.print(
+            "{{\"eventId\":\"{d}\",\"name\":\"{s}\",\"timestamp\":\"t\",\"cursor\":\"c-{d}\"," ++
+                "\"data\":{{\"q\":\"{s}\",\"header\":\"{s}\",\"cursor\":\"{s}\"}}}}",
+            .{
+                number,
+                given.params.name orelse "",
+                number,
+                given.params.arguments.q,
+                headerOf(headers, "mcp-param-query") orelse "",
+                given.params.cursor orelse "",
+            },
+        );
+    }
+
+    /// Sends one event and ends the first stream. Later streams stay open.
+    fn answerStream(
+        self: *FakeServer,
+        arena: Allocator,
+        request: *std.http.Server.Request,
+        headers: []const std.http.Header,
+        given: Given,
+        id: u64,
+    ) !void {
+        const first = given.params.cursor == null;
+        var buffer: [1024]u8 = undefined;
+        var body = try request.respondStreaming(&buffer, .{ .respond_options = .{
+            .extra_headers = &.{.{ .name = "content-type", .value = "text/event-stream" }},
+        } });
+        try body.writer.print(
+            "data: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/active\"," ++
+                "\"params\":{{\"cursor\":\"0\"}}}}\n\n" ++
+                "data: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/event\",\"params\":{s}}}\n\n",
+            .{try eventOf(arena, headers, given, if (first) 1 else 2)},
+        );
+        try body.writer.flush();
+        try body.flush();
+        if (!first) try Io.sleep(self.io, .fromSeconds(30), .awake);
+        try body.writer.print("data: {{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{}}}}\n\n", .{id});
+        try body.end();
     }
 
     fn answerOAuth(
@@ -3929,6 +4255,173 @@ test "MCP x-mcp-header annotations are valid only on primitive properties that n
         \\Mcp-Param-Dry: false
         \\
     , text.items);
+}
+
+const push_and_poll =
+    \\[{"name":"work.done","delivery":["webhook","poll","push"],"inputSchema":{"type":"object",
+    \\"properties":{"q":{"type":"string","x-mcp-header":"Query"}}}},
+    \\{"name":"work.started","delivery":["poll"],"inputSchema":{"type":"object",
+    \\"properties":{"q":{"type":"string","x-mcp-header":"Query"}}}}]
+;
+
+/// Follows `name` and compares the first `expected.len` items, written as JSON.
+fn expectEvents(io: Io, servers: *Servers, name: []const u8, expected: []const []const u8) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var arguments: std.json.ObjectMap = .empty;
+    try arguments.put(arena, "q", .{ .string = "cats" });
+    var source: EventSource = .{
+        .connection = &servers.connections[0],
+        .name = name,
+        .arguments = .{ .object = arguments },
+    };
+    const mode = source.mode() orelse return error.TestUnexpectedResult;
+    var subscription: Subscription = undefined;
+    try subscription.start(testing.allocator, io, source.source(), mode, .{
+        .poll_floor = .fromMilliseconds(5),
+        .retry_delay = .fromMilliseconds(5),
+    });
+    defer subscription.stop();
+    var abort: Latch = .{};
+    for (expected) |text| {
+        const item = try subscription.next(arena, &abort);
+        try testing.expectEqualStrings(text, switch (item) {
+            .active => |state| if (state.truncated) "truncated" else "active",
+            .event => |json| json,
+            .ended => |why| why,
+        });
+    }
+}
+
+test "MCP events arrive over a stream that resumes from its cursor, or through polls" {
+    var fake: FakeServer = undefined;
+    try fake.start(testing.io);
+    defer fake.deinit();
+    fake.versions = .stateless;
+    fake.events = push_and_poll;
+    const servers = try connected(testing.io, &fake, null, .{});
+    defer servers.deinit();
+
+    try expectEvents(testing.io, servers, "work.done", &.{
+        "active",
+        \\{"eventId":"1","name":"work.done","timestamp":"t","data":{"q":"cats","header":"cats","cursor":""}}
+        ,
+        \\{"eventId":"2","name":"work.done","timestamp":"t","data":{"q":"cats","header":"cats","cursor":"c-1"}}
+        ,
+    });
+    try expectEvents(testing.io, servers, "work.started", &.{
+        "active",
+        \\{"eventId":"1","name":"work.started","timestamp":"t","data":{"q":"cats","header":"cats","cursor":"0"}}
+        ,
+    });
+    const expected =
+        \\server/discover - -
+        \\tools/list - -
+        \\events/list - -
+        \\events/stream - -
+        \\events/stream - -
+        \\events/poll - -
+        \\events/poll - -
+        \\
+    ;
+    const guard = fake.lock.lock(testing.io);
+    defer guard.unlock(testing.io);
+    try testing.expectStringStartsWith(fake.seen.items, expected);
+}
+
+test "an MCP event type that jig cannot follow is left out with a notice" {
+    var fake: FakeServer = undefined;
+    try fake.start(testing.io);
+    defer fake.deinit();
+    fake.versions = .stateless;
+    fake.events =
+        \\[{"name":"hook","delivery":["webhook"]},{"name":"none"},
+        \\{"name":"header","delivery":["push"],"inputSchema":{"x-mcp-header":"A"}},
+        \\{"name":"good","delivery":["push"]}]
+    ;
+    var notices: Notices = .{ .io = testing.io };
+    defer notices.deinit();
+    const servers = try connected(testing.io, &fake, notices.notify(), .{});
+    defer servers.deinit();
+    const expected = [_][]const u8{
+        "MCP server work: the event hook is not available because it supports neither push nor poll delivery",
+        "MCP server work: the event none is not available because it supports neither push nor poll delivery",
+        "MCP server work: the event header is not available because its x-mcp-header annotations are not valid",
+    };
+    try testing.expectEqual(expected.len, notices.count());
+    for (expected, notices.texts.inner.items) |text, notice| try testing.expectEqualStrings(text, notice);
+    for ([_][]const u8{ "hook", "none", "header", "good" }) |name| {
+        const source: EventSource = .{ .connection = &servers.connections[0], .name = name, .arguments = .null };
+        try testing.expectEqual(std.mem.eql(u8, name, "good"), source.mode() != null);
+    }
+}
+
+test "an MCP server whose events cannot be listed keeps its tools" {
+    var fake: FakeServer = undefined;
+    try fake.start(testing.io);
+    defer fake.deinit();
+    fake.versions = .stateless;
+    fake.events = "7";
+    var notices: Notices = .{ .io = testing.io };
+    defer notices.deinit();
+    const servers = try connected(testing.io, &fake, notices.notify(), .{});
+    defer servers.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectEqual(2, (try servers.dynamic().list(servers, arena_state.allocator())).len);
+    try testing.expectEqual(1, notices.count());
+    try testing.expectEqualStrings(
+        "MCP server work: its events are not available: events/list returned no list of events",
+        notices.texts.inner.items[0],
+    );
+}
+
+test "an MCP server that refuses to list its events keeps its tools and ends subscriptions" {
+    var fake: FakeServer = undefined;
+    try fake.start(testing.io);
+    defer fake.deinit();
+    fake.versions = .stateless;
+    fake.events = "[]";
+    fake.events_forbidden = true;
+    var notices: Notices = .{ .io = testing.io };
+    defer notices.deinit();
+    const servers = try connected(testing.io, &fake, notices.notify(), .{});
+    defer servers.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqual(2, (try servers.dynamic().list(servers, arena)).len);
+    try testing.expectEqual(2, notices.count());
+    try testing.expectEqualStrings(
+        "MCP server work: its events are not available: HTTP 403: insufficient_scope",
+        notices.texts.inner.items[1],
+    );
+    var event: EventSource = .{ .connection = &servers.connections[0], .name = "a", .arguments = .null };
+    const source = event.source();
+    const refreshed = try source.refresh(source.ctx, arena);
+    try testing.expectEqualStrings("HTTP 403: insufficient_scope", refreshed.failed);
+}
+
+test "a changed MCP event list replaces the delivery mode of a type" {
+    var fake: FakeServer = undefined;
+    try fake.start(testing.io);
+    defer fake.deinit();
+    fake.versions = .stateless;
+    fake.events = "[{\"name\":\"a\",\"delivery\":[\"push\"]}]";
+    const servers = try connected(testing.io, &fake, null, .{});
+    defer servers.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var event: EventSource = .{ .connection = &servers.connections[0], .name = "a", .arguments = .null };
+    const source = event.source();
+    try testing.expectEqual(.push, event.mode());
+    fake.events = "[{\"name\":\"a\",\"delivery\":[\"poll\"]}]";
+    try testing.expectEqual(.poll, (try source.refresh(source.ctx, arena)).mode);
+    fake.events = "[]";
+    try testing.expectEqual(.gone, try source.refresh(source.ctx, arena));
+    try testing.expectEqual(null, event.mode());
 }
 
 test "an interrupted call to a 2026-07-28 MCP server closes its request without a cancel notification" {
