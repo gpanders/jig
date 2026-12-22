@@ -423,7 +423,7 @@ test("grouped calls retain order, nesting and presentation across replay", { ski
     assert.equal(await evaluate(`getComputedStyle(document.querySelector(".tool")).marginLeft`), "0px");
     await evaluate(`document.querySelector('.tool .toggle[title="bash"]').click()`);
     await until(`document.querySelector(".tool .output")?.textContent.includes("hi")`);
-    assert.equal(await evaluate(`getComputedStyle(document.querySelector(".tool .body")).marginLeft`), "16px");
+    assert.equal(await evaluate(`getComputedStyle(document.querySelector(".tool .body")).marginLeft`), "22px");
   }
 });
 
@@ -462,6 +462,102 @@ test("only the text and chevron of a tool row or group row toggle it", { skip },
     await clickAt(chevron.x, chevron.y);
     await until(`document.querySelector(${JSON.stringify(opened)})`);
   }
+});
+
+test("tall tool output scrolls in a region with a footer that shows all of it", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, "$ seq 1 200")`);
+  await until(`paneText(0).includes("done") && document.querySelector(".tool .toggle")`);
+  await evaluate(`document.querySelector(".tool .toggle").click()`);
+  const height = `document.querySelector(".tool .output .view").clientHeight`;
+  const full = `document.querySelector(".tool .output .view").scrollHeight`;
+  const footer = `document.querySelector(".tool .output .footer")`;
+  const visible = (selector) => evaluate(`(() => {
+    const view = document.querySelector("#transcript").getBoundingClientRect();
+    const box = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+    return box.top >= view.top && box.bottom <= view.bottom;
+  })()`);
+  await until(`${footer}?.innerText.replace(/\\s+/g, " ").trim() === "200 lines Show all"`);
+  assert.equal(await evaluate(`document.querySelector(".tool .input .footer")`), null);
+  const limit = await evaluate(height);
+  assert.ok(limit < 500, `the region is ${limit}px tall`);
+  assert.ok(await evaluate(full) > 2000);
+  assert.equal(await evaluate(`document.querySelector(".tool .output .view").scrollTop`), 0);
+
+  await evaluate(`${footer}.querySelector("button").click()`);
+  await until(`${height} === ${full} && ${footer}.querySelector("button").textContent.includes("Show less")`);
+  await evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+  assert.equal(await visible(".tool .toggle"), true);
+  assert.equal(await visible(".tool .output .footer button"), true);
+  assert.equal(await evaluate(`document.querySelector(".jump").textContent.trim()`), "↓ Jump to bottom");
+
+  await evaluate(`document.querySelector("#transcript").scrollTop = 1500`);
+  await evaluate(`${footer}.querySelector("button").click()`);
+  await until(`${height} === ${limit}`);
+  await evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+  assert.equal(await visible(".tool .toggle"), true);
+  await until(`!document.querySelector(".jump")`);
+  await evaluate(`send(0, "$ seq 1 60; echo last")`);
+  await until(`document.querySelectorAll(".tool").length === 2 && !document.querySelector(".jump")`);
+});
+
+test("short tool output has no footer", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, "$ echo hi")`);
+  await until(`paneText(0).includes("done") && document.querySelector(".tool .toggle")`);
+  await evaluate(`document.querySelector(".tool .toggle").click()`);
+  await until(`document.querySelector('.tool button[title="Copy output"]')`);
+  await evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+  assert.equal(await evaluate(`document.querySelector(".tool .footer")`), null);
+});
+
+test("an open call shows its input only when the input says more than the row", { skip }, async () => {
+  await load();
+  writeFileSync(join(root, "input.txt"), "first line\n");
+  await evaluate(`send(0, 'lua local r = jig.tools.read({ path = "input.txt" })')`);
+  await until(`paneText(0).includes("done") && document.querySelector(".tool .toggle")`);
+  await evaluate(`document.querySelector(".tool .toggle").click()`);
+  await until(`document.querySelector(".tool .children .toggle")`);
+  assert.ok(await evaluate(`document.querySelector(".tool .input")?.textContent.includes("tools.read")`));
+  await evaluate(`document.querySelector(".tool .children .toggle").click()`);
+  await until(`document.querySelector(".children .output")?.textContent.includes("first line")`);
+  assert.equal(await evaluate(`document.querySelector(".children .input")`), null);
+});
+
+test("a running call's output follows its end until the user scrolls up", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, "$ seq 1 100; while [ ! -e more ]; do sleep 0.05; done; seq 101 200; while [ ! -e end ]; do sleep 0.05; done; seq 201 300; sleep 30")`);
+  await until(`document.querySelector(".tool .toggle")`);
+  await evaluate(`document.querySelector(".tool .toggle").click()`);
+  const output = `document.querySelector(".tool .output .view")`;
+  const atEnd = `${output}.scrollHeight - ${output}.clientHeight - ${output}.scrollTop < 2`;
+  await until(`${output}?.textContent.includes("100") && ${output}.scrollTop > 0 && ${atEnd}`);
+  writeFileSync(join(root, "more"), "");
+  await until(`${output}.textContent.includes("200") && ${atEnd}`);
+
+  await evaluate(`${output}.scrollTop = 40`);
+  await evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+  writeFileSync(join(root, "end"), "");
+  await until(`${output}.textContent.includes("300")`);
+  await evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+  assert.equal(await evaluate(`${output}.scrollTop`), 40);
+  await evaluate(`document.querySelector('.tool .actions button[aria-label="Stop"]').click()`);
+  await until(`!document.querySelector('.tool .actions button[aria-label="Stop"]')`);
+});
+
+test("each section of an open call has a button that copies it", { skip }, async () => {
+  await load();
+  await evaluate(`Object.defineProperty(navigator, "clipboard", { value: { writeText: async (text) => { window.copiedText = text; } } })`);
+  await evaluate(`send(0, "$ printf 'one\\\\n  two\\\\n'")`);
+  await until(`paneText(0).includes("done") && document.querySelector(".tool .toggle")`);
+  await evaluate(`document.querySelector(".tool .toggle").click()`);
+  for (const [section, text] of [["output", "one\n  two"], ["input", "printf 'one\\n  two\\n'"]]) {
+    await until(`document.querySelector('.tool .${section} button[title="Copy ${section}"]')`);
+    await evaluate(`document.querySelector('.tool .${section} button[title="Copy ${section}"]').click()`);
+    await until(`document.querySelector('.tool .${section} button[title="Copied"]')`);
+    assert.equal(await evaluate(`window.copiedText`), text);
+  }
+  assert.ok(await evaluate(`document.querySelector(".tool .body")`));
 });
 
 test("tool call and job actions use right-aligned icon buttons", { skip }, async () => {

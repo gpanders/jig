@@ -56,6 +56,9 @@ The settings menu (the gear icon) sets the theme, the reply font, light or dark,
 - A prompt sent during a run waits in a queue and shows dimmed above the prompt box. `Send now` interrupts the run and sends it. The pencil button puts it back in the prompt box.
 - Paste, drag-and-drop, or attach images from the composer. The images go to the model with the prompt and show in the transcript.
 - Click the text or the chevron of a tool call to expand or collapse it.
+- An expanded tool call shows its input above its output in one card. A call whose input is only the text of its row, such as `read`, shows only its output. The input and the output each show at most 20 lines and scroll when they are taller. `Show all` below the text shows all of it. The output of a running call follows its end until you scroll up. Scroll down to the end to follow it again.
+- The copy buttons in the card copy the input or the output as plain text. Markdown copies as its source.
+- Hover over the text of a tool call to see the tool's full name.
 - Inline `display` items render `text/html` and `image/svg+xml` in sandboxed iframes (`sandbox="allow-scripts"` without `allow-same-origin`) with synced theme variables, auto-sizing height (`Expand` / `Fit`), and `Open` in a sandboxed browser tab. Tool call and result boxes continue highlighting HTML as source code.
 - Each browser tab is a separate UI client, so several tabs can be open at once on the same or different sessions.
 - When the core restarts, each browser tab reconnects and attaches to the new core.

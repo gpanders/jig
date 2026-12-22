@@ -2,6 +2,7 @@
   import { app } from "../state.svelte.ts";
   import { resolveIcon } from "../icons.ts";
   import { toolLabel } from "./group.ts";
+  import type { Part } from "$protocol";
   import Block from "../Block.svelte";
   import Icon from "../Icon.svelte";
   import { usePane } from "../context.ts";
@@ -9,8 +10,9 @@
   import { workspace } from "../stream.ts";
   import { formatToolElapsed, ticker } from "../time.svelte.ts";
   import Body from "./Body.svelte";
-  import { jobOf, shownState, toolElapsedMs } from "./model.svelte.ts";
+  import { inputSource, jobOf, partsText, shownState, toolElapsedMs } from "./model.svelte.ts";
   import type { Tool } from "./model.svelte.ts";
+  import Region from "./Region.svelte";
   import Self from "./ToolCall.svelte";
   import Stamp from "./Stamp.svelte";
 
@@ -46,6 +48,9 @@
         ? job.result
         : tool.body,
   );
+  const hasOutput = $derived(!!tool.output || output.length > 0);
+  const inputText = $derived(tool.open ? inputSource(tool.call.body) || tool.call.summary.text : "");
+  const outputText = $derived(tool.open ? tool.output.replace(/\n+$/, "") || partsText(output) : "");
   const visibleChildren = $derived(tool.children.filter((child) => child.held !== "hidden"));
   const calls = $derived(visibleChildren.length);
   const spawned = $derived.by(() => {
@@ -65,6 +70,10 @@
     } else if (!workspace.focusAgent(spawned.id)) {
       workspace.show(pane, spawned.id);
     }
+  }
+
+  function lineCount(text: string, parts: Part[]) {
+    return text && !parts.some((part) => part.bundle?.["text/x-diff"] != null) ? text.split("\n").length : 0;
   }
 
   function actionIcon(name: string): "stop" | "background" | null {
@@ -150,13 +159,14 @@
   </div>
   {#if tool.open}
     <div class="body">
-      {#if name !== tool.call.name}<span class="muted">{tool.call.name}</span>{/if}
-      <pre>{#if tool.call.body.length > 0}<Body parts={tool.call.body} />{:else}<Block block={tool.call.summary} />{/if}</pre>
-      {#if tool.output}
-        <pre class="output">{tool.output}</pre>
-      {:else if output.length > 0}
-        <pre class="output"><Body parts={output} /></pre>
-      {/if}
+      <div class="card">
+        {#if tool.call.body.length > 0 || !hasOutput}
+          <Region kind="input" text={inputText} lines={lineCount(inputText, tool.call.body)} follow={tool.streaming} bind:full={tool.inputFull}>{#if tool.call.body.length > 0}<Body parts={tool.call.body} />{:else}<Block block={tool.call.summary} />{/if}</Region>
+        {/if}
+        {#if hasOutput}
+          <Region kind="output" text={outputText} lines={lineCount(outputText, tool.output ? [] : output)} follow={status === "running"} failed={status === "failed"} bind:full={tool.outputFull}>{#if tool.output}{tool.output}{:else}<Body parts={output} />{/if}</Region>
+        {/if}
+      </div>
       {#if calls > 0}
         <div class="children">
           {#each visibleChildren as child (child)}<Self tool={child} />{/each}
@@ -206,14 +216,14 @@
   .row-action { padding: 3px; }
   .row-action svg { width: 14px; height: 14px; }
   .row-action.stop:hover { color: var(--error); }
+  .toggle[aria-expanded="true"] .call { white-space: normal; overflow-wrap: anywhere; }
   .body {
-    margin-left: 16px;
-    padding: 0 0 6px;
+    margin-left: calc(1em + 8px);
+    padding: 2px 0 6px;
     display: flex;
     flex-direction: column;
     gap: 6px;
   }
-  .body > pre { padding: 6px 0; }
-  .output { background: var(--soft); }
+  .card { border: 1px solid var(--line); border-radius: 8px; overflow: clip; }
   .children { display: flex; flex-direction: column; gap: 4px; }
 </style>

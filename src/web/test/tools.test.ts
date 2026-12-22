@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { mock, test } from "node:test";
-import { MIN_RUNNING_MS, presentation, SHOW_DELAY_MS, Transcript } from "../src/transcript/model.svelte.ts";
+import { inputSource, MIN_RUNNING_MS, partsText, presentation, SHOW_DELAY_MS, Transcript } from "../src/transcript/model.svelte.ts";
 import type { Tool, TranscriptMessage } from "../src/transcript/model.svelte.ts";
+import type { Part } from "$protocol";
 import { formatToolElapsed } from "../src/time.svelte.ts";
 
 import { app } from "../src/state.svelte.ts";
@@ -355,4 +356,21 @@ test("toolElapsedMs uses background job duration once the job ends", async () =>
     2400,
   );
   assert.equal(toolElapsedMs({ startedMs: null, elapsedMs: 650 } as Parameters<typeof toolElapsedMs>[0], undefined, "done", 5000), 650);
+});
+
+test("partsText returns the displayed text of each part", () => {
+  const diff = "@@ -1 +1 @@\n-a\n+b\n";
+  assert.equal(partsText([{ bundle: { "text/plain": "one\n  two\n\n" } }] as Part[]), "one\n  two");
+  assert.equal(partsText([{ bundle: { "text/plain": "edited", "text/x-diff": diff } }] as Part[]), diff.trimEnd());
+  assert.equal(
+    partsText([{ title: "stdout", bundle: { "text/plain": "a" } }, { title: "stderr", bundle: { "text/plain": "b" } }] as Part[]),
+    "stdout\na\nstderr\nb",
+  );
+  assert.equal(partsText([{ bundle: { "image/png": "aGk=" } }] as Part[]), "");
+});
+
+test("inputSource leaves out the notes after a command", () => {
+  const note = { bundle: { "application/vnd.jig.segments+json": { text: "in /tmp", runs: [] } } };
+  assert.equal(inputSource([{ bundle: { "text/x-shellscript": "ls" } }, note] as Part[]), "ls");
+  assert.equal(inputSource([note] as Part[]), "in /tmp");
 });

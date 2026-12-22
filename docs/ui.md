@@ -52,7 +52,7 @@ Both UIs support `tool_presentation` independently of [tool grouping](tui.md#tra
 - `"both"` shows the icon and full name.
 - `"neither"` hides both.
 
-A tool's explicit icon overrides the namespace default. Open a call to inspect the full name.
+A tool's explicit icon overrides the namespace default. To see the full name, open the call in the TUI, or hover over it in the web UI.
 
 ## Dialogs
 

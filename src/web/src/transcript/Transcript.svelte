@@ -42,10 +42,12 @@
     if (pane.pinned) {
       view.scrollTop = view.scrollHeight;
       lastTop = view.scrollTop;
-    } else if (below() > lastBelow) {
+    } else if (below() > lastBelow && !pane.expanding) {
       pane.unseen = true;
     }
+    pane.expanding = false;
     measure();
+    if (atEnd) pane.pinned = true;
   }
 
   // A transcript that starts again shows its end.
@@ -129,10 +131,11 @@
 <style>
   .wrap { position: relative; flex: 1; display: flex; min-height: 0; }
   main {
+    --transcript-end: 28px;
     flex: 1;
     overflow-y: auto;
     overflow-anchor: none;
-    padding: 20px max(20px, calc((100% - var(--column)) / 2)) 28px;
+    padding: 20px max(20px, calc((100% - var(--column)) / 2)) var(--transcript-end);
   }
   .list { display: flex; flex-direction: column; gap: 16px; }
   .jump {

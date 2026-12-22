@@ -22,10 +22,28 @@ export function bundlePlainText(bundle: Bundle): string {
   const segments = bundle["application/vnd.jig.segments+json"] as Block | undefined;
   if (segments && typeof segments.text === "string") return segments.text;
   if (typeof bundle["text/markdown"] === "string") return bundle["text/markdown"];
-  for (const value of Object.values(bundle)) {
-    if (typeof value === "string") return value;
+  for (const [mime, value] of Object.entries(bundle)) {
+    if (!mime.startsWith("image/") && typeof value === "string") return value;
   }
   return "";
+}
+
+/** The text that `parts` show, with each part's title above it and without trailing newlines. */
+export function partsText(parts: Part[]): string {
+  return parts
+    .flatMap(({ title, bundle = {} }) => {
+      const diff = bundle["text/x-diff"];
+      const text = typeof diff === "string" ? diff : bundlePlainText(bundle);
+      return [title, text.replace(/\n+$/, "")];
+    })
+    .filter(Boolean)
+    .join("\n");
+}
+
+/** The text of a call's input, without the notes that follow a typed part such as a command. */
+export function inputSource(parts: Part[]): string {
+  const typed = parts.filter(({ bundle = {} }) => !("application/vnd.jig.segments+json" in bundle));
+  return partsText(typed.length > 0 ? typed : parts);
 }
 
 export class Notice {
@@ -90,6 +108,10 @@ export class Tool {
   streaming = $state(false);
   state = $state<"pending" | "running" | "done" | "failed">("pending");
   open = $state(app.options.tools === "expanded");
+  /** Whether the open call shows its whole input instead of a scroll region. */
+  inputFull = $state(false);
+  /** Whether the open call shows its whole output instead of a scroll region. */
+  outputFull = $state(false);
   time = $state(0);
   startedMs = $state<number | null>(null);
   elapsedMs = $state<number | null>(null);
