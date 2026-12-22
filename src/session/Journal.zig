@@ -33,6 +33,8 @@ const write_guard_enabled = builtin.mode == .debug or builtin.mode == .safe;
 
 io: Io,
 buffer: [4096]u8 = undefined,
+/// Writes to the `open` file. Only the task that appends records uses it.
+file_writer: Io.File.Writer = undefined,
 next_id: u32,
 leaf: ?u32,
 storage: Storage = .closed,
@@ -47,10 +49,7 @@ const Storage = union(enum) {
         header_len: usize,
     },
     pending: Pending,
-    open: struct {
-        file: Io.File,
-        writer: Io.File.Writer,
-    },
+    open: Io.File,
     compressed: struct {
         gpa: Allocator,
         dir: Io.Dir,
@@ -3364,10 +3363,10 @@ fn begin(self: *Journal, io: Io, file: Io.File, offset: u64, leaf: ?u32) void {
         .io = io,
         .next_id = if (leaf) |id| id + 1 else 0,
         .leaf = leaf,
-        .storage = .{ .open = .{ .file = file, .writer = undefined } },
+        .storage = .{ .open = file },
     };
-    self.storage.open.writer = file.writer(io, &self.buffer);
-    self.storage.open.writer.pos = offset;
+    self.file_writer = file.writer(io, &self.buffer);
+    self.file_writer.pos = offset;
 }
 
 /// Decompresses a gzip file into memory without modifying disk.
@@ -3423,7 +3422,7 @@ pub fn snapshot(self: *Journal, gpa: Allocator) ![]u8 {
             }
             return out.toOwnedSlice();
         },
-        .open => |open_file| return readFileSnapshot(gpa, self.io, open_file.file, 1 << 30),
+        .open => |file| return readFileSnapshot(gpa, self.io, file, 1 << 30),
         .compressed => |comp| return readGzipFile(gpa, self.io, comp.file),
     }
 }
@@ -3447,7 +3446,7 @@ pub fn openFile(self: *Journal) ?Io.File {
     const guard = self.lock.lock(self.io);
     defer guard.unlock(self.io);
     return switch (self.storage) {
-        .open => |open_file| open_file.file,
+        .open => |file| file,
         else => null,
     };
 }
@@ -3536,7 +3535,7 @@ pub fn compressInPlace(self: *Journal, gpa: Allocator, dir: Io.Dir, path: []cons
         self.write_active.store(false, .release);
     };
     const open_file = switch (self.storage) {
-        .open => |open_f| open_f.file,
+        .open => |file| file,
         else => return false,
     };
     const stat = try open_file.stat(self.io);
@@ -3628,9 +3627,9 @@ fn inflateCompressed(self: *Journal) Error!void {
     {
         const guard = self.lock.lock(self.io);
         defer guard.unlock(self.io);
-        self.storage = .{ .open = .{ .file = staged.file, .writer = undefined } };
-        self.storage.open.writer = staged.file.writer(self.io, &self.buffer);
-        self.storage.open.writer.pos = written;
+        self.storage = .{ .open = staged.file };
+        self.file_writer = staged.file.writer(self.io, &self.buffer);
+        self.file_writer.pos = written;
         // ziglint-ignore: Z026 -- best-effort old gz cleanup after locked plain rename
         comp.dir.deleteFile(self.io, gz_path) catch {};
         comp.file.close(self.io);
@@ -3645,7 +3644,7 @@ pub fn close(self: *Journal) void {
         .closed => return,
         .memory => |*mem| mem.writer.deinit(),
         .pending => |*pending| pending.deinit(),
-        .open => |open_file| open_file.file.close(self.io),
+        .open => |file| file.close(self.io),
         .compressed => |comp| {
             comp.file.close(self.io);
             comp.gpa.free(comp.path);
@@ -4563,9 +4562,9 @@ fn materializeWith(
     file.sync(self.io) catch return error.WriteFailed;
     syncParents(self.io, target.dir, name) catch return error.WriteFailed;
     const pos = writer.pos;
-    self.storage = .{ .open = .{ .file = file, .writer = undefined } };
-    self.storage.open.writer = file.writer(self.io, &self.buffer);
-    self.storage.open.writer.pos = pos;
+    self.storage = .{ .open = file };
+    self.file_writer = file.writer(self.io, &self.buffer);
+    self.file_writer.pos = pos;
     pending.deinit();
 }
 
@@ -4578,9 +4577,9 @@ fn write(self: *Journal, value: anytype) Error!void {
             defer guard.unlock(self.io);
             return writeLine(&mem.writer.writer, value);
         },
-        .open => |*open_file| {
-            try writeLine(&open_file.writer.interface, value);
-            open_file.file.sync(self.io) catch return error.WriteFailed;
+        .open => |file| {
+            try writeLine(&self.file_writer.interface, value);
+            file.sync(self.io) catch return error.WriteFailed;
         },
         .closed, .pending, .compressed => return error.WriteFailed,
     }
@@ -4938,7 +4937,7 @@ test "a new session is private and allows only one writer" {
             return error.SessionOpenedTwice;
         } else |err| try testing.expectEqual(error.WouldBlock, err);
         if (@hasDecl(Permissions, "toMode")) {
-            try testing.expectEqual(0o600, (try first.storage.open.file.stat(io)).permissions.toMode() & 0o777);
+            try testing.expectEqual(0o600, (try first.storage.open.stat(io)).permissions.toMode() & 0o777);
             try testing.expectEqual(0o700, (try dir.stat(io)).permissions.toMode() & 0o777);
         }
     }
@@ -5006,10 +5005,10 @@ test "truncated trailing line is ignored on load and next record starts cleanly"
     var journal: Journal = undefined;
     try journal.create(testing.io, tmp.dir, test_id, "/work");
     _ = try journal.user(.{ .text = "one" }, 0);
-    try journal.storage.open.writer.interface.writeAll(
+    try journal.file_writer.interface.writeAll(
         "{\"type\":\"user\",\"id\":1,\"parent\":0,\"time\":5,\"text\":\"cu",
     );
-    try journal.storage.open.writer.interface.flush();
+    try journal.file_writer.interface.flush();
     journal.close();
 
     {
