@@ -3,13 +3,15 @@
 //! Content starts right of it, so every item lines up.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+
 const vaxis = @import("vaxis");
+const vxfw = vaxis.vxfw;
 
 const tui_icons = @import("../icons.zig");
 const ui_spinner = @import("../spinner.zig");
-
-const vxfw = vaxis.vxfw;
-const Allocator = std.mem.Allocator;
+const cellAt = @import("testing.zig").cellAt;
+const view_text = @import("text.zig");
 
 /// The columns of the gutter.
 pub const width = 2;
@@ -147,11 +149,9 @@ pub fn isBar(glyph: []const u8) bool {
 }
 
 const testing = std.testing;
-const cellAt = @import("testing.zig").cellAt;
-const view_text = @import("text.zig");
 
 test "a gutter shows its mark on the first row and its child right of it on every row" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -171,7 +171,7 @@ test "a gutter shows its mark on the first row and its child right of it on ever
 }
 
 test "a gutter around nothing draws nothing, also its mark" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -186,7 +186,7 @@ test "a gutter around nothing draws nothing, also its mark" {
 }
 
 test "a repeating bar gutter draws its mark on every row" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);

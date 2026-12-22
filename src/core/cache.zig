@@ -1,9 +1,10 @@
 //! Prompt caching policy and idle cache warming.
 
 const std = @import("std");
-const models = @import("../providers/models.zig");
+
 const meter = @import("../protocol/meter.zig");
 const protocol = @import("../protocol/protocol.zig");
+const models = @import("../providers/models.zig");
 
 pub const Reason = protocol.CacheWarmingInfo.Reason;
 

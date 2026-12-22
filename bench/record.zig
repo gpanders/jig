@@ -17,12 +17,11 @@
 //! working directory has no repository.
 
 const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
 
 const harness = @import("harness.zig");
 const program = @import("program.zig");
-
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
 
 const counts_path = "zig-out/bench-cachegrind.out";
 const counts_bytes_max = 10 << 20;

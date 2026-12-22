@@ -1,17 +1,16 @@
 //! Default TUI footer rows, editor borders, and chrome template expansion.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 
 const content = @import("../protocol/content.zig");
-const tui_icons = @import("icons.zig");
-const ui_spinner = @import("spinner.zig");
 const ui_status = @import("../protocol/status.zig");
-const tui_options = @import("options.zig");
-const row_view = @import("view/row.zig");
-
-const Allocator = std.mem.Allocator;
 const Status = ui_status.Status;
 const writeTokens = ui_status.writeTokens;
+const tui_icons = @import("icons.zig");
+const tui_options = @import("options.zig");
+const ui_spinner = @import("spinner.zig");
+const row_view = @import("view/row.zig");
 
 /// Segments laid out across one row.
 pub const Row = []const row_view.Segment;
@@ -485,7 +484,7 @@ fn tildePath(arena: Allocator, path: []const u8, home: ?[]const u8) Allocator.Er
 const testing = std.testing;
 
 fn expectTemplateRows(expected: []const []const []const u8, templates: []const tui_options.Row, status: Status) !void {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try testing.expectEqual(expected.len, templates.len);
@@ -524,7 +523,7 @@ const full_footer: []const tui_options.Row = &.{
 };
 
 test "the default footer is empty and default borders show only activity and spinner" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -605,7 +604,7 @@ test "cwd template shows the home directory as ~" {
 }
 
 fn expectEditor(top: []const []const u8, bottom: []const []const u8, status: Status) !void {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const made = [2]Row{
@@ -638,7 +637,7 @@ test "templates expand mode and keys" {
 }
 
 test "many unclosed parentheses expand in linear time" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const many: []const u8 = &(@as([64]u8, @splat('(')) ++ "ok".*);
@@ -648,7 +647,7 @@ test "many unclosed parentheses expand in linear time" {
 }
 
 test "role template warns about a context that is nearly full" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     for ([_]struct { u64, content.Role }{ .{ 45_000, .normal }, .{ 800_000, .warning }, .{ 1_000_000, .err } }) |case| {
         var status = sample;
@@ -660,7 +659,7 @@ test "role template warns about a context that is nearly full" {
 }
 
 test "chrome templates handle conditional groups, literal parens, escapes, braces, and cache hit" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -682,7 +681,7 @@ test "chrome templates handle conditional groups, literal parens, escapes, brace
 }
 
 test "title template variable and expandTitle fallback and sanitization" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -714,7 +713,7 @@ test "title template variable and expandTitle fallback and sanitization" {
 }
 
 test "a template inserts a published value by its name" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -750,7 +749,7 @@ test "a template inserts a published value by its name" {
 }
 
 test "a filter shows a time as the duration since then or a number as tokens" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -792,7 +791,7 @@ test "template variable jobs hides when zero and formats the running count" {
 }
 
 test "conditional groups preserve context pill icon and fallback while percent is plain text" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 

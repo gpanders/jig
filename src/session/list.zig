@@ -2,15 +2,15 @@
 //! directories and queries each live core's current status.
 
 const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
 
 const owned = @import("../base/owned.zig");
 const protocol = @import("../protocol/protocol.zig");
-const session_dirs = @import("dirs.zig");
-const runtime = @import("../runtime/runtime.zig");
 const wire = @import("../protocol/wire.zig");
-
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
+const runtime = @import("../runtime/runtime.zig");
+const helpers = @import("../testing.zig");
+const session_dirs = @import("dirs.zig");
 
 /// Live state reported by a running core.
 pub const LiveState = enum {
@@ -327,7 +327,6 @@ fn probeMethod(_: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(protocol.Re
 }
 
 const testing = std.testing;
-const helpers = @import("../testing.zig");
 
 /// Answers one `status` request on `server` with a session id, or holds the
 /// connection without an answer until canceled.

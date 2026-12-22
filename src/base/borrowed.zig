@@ -1,10 +1,9 @@
 //! Single-owner value that can be temporarily borrowed by another task and
 //! must be returned before the owner accesses it again.
 
-const builtin = @import("builtin");
 const std = @import("std");
-
 const assert = std.debug.assert;
+const builtin = @import("builtin");
 
 pub fn Borrowed(comptime T: type) type {
     return struct {

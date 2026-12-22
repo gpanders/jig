@@ -3,35 +3,34 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const vaxis = @import("vaxis");
+const testing = std.testing;
 
+const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
-const transcripts = @import("../transcript.zig");
-const protocol = @import("../../protocol/protocol.zig");
-const Memo = @import("Memo.zig");
 const trace = @import("../../base/trace.zig");
-const view_tool = @import("tool.zig");
-const view_text = @import("text.zig");
-const gutters = @import("gutter.zig");
-const view_markdown = @import("markdown.zig");
-const syntax = @import("../text/syntax.zig");
-const ui_spinner = @import("../spinner.zig");
+const ui_content = @import("../../protocol/content.zig");
+const protocol = @import("../../protocol/protocol.zig");
+const wire = @import("../../protocol/wire.zig");
+const helpers = @import("../../testing.zig");
 const tui_icons = @import("../icons.zig");
-const view_theme = @import("theme.zig");
-const Theme = view_theme.Theme;
+const tui_images = @import("../images.zig");
+const local_time = @import("../local_time.zig");
 const tui_options = @import("../options.zig");
 const Look = tui_options.Look;
+const ui_spinner = @import("../spinner.zig");
+const syntax = @import("../text/syntax.zig");
+const transcripts = @import("../transcript.zig");
+const gutters = @import("gutter.zig");
+const view_markdown = @import("markdown.zig");
+const Memo = @import("Memo.zig");
 const mouse_view = @import("mouse.zig");
 const row_view = @import("row.zig");
-const local_time = @import("../local_time.zig");
-
-const testing = std.testing;
 const cellAt = @import("testing.zig").cellAt;
-const helpers = @import("../../testing.zig");
-const wire = @import("../../protocol/wire.zig");
-const ui_content = @import("../../protocol/content.zig");
-const tui_images = @import("../images.zig");
+const view_text = @import("text.zig");
+const view_theme = @import("theme.zig");
+const Theme = view_theme.Theme;
+const view_tool = @import("tool.zig");
 
 /// One focusable row in the transcript: either an item or the coalesced group
 /// summary row above a group's first call.
@@ -196,7 +195,7 @@ fn keyOf(
                 0;
         },
         .compaction => |done| {
-            var hasher = std.hash.Wyhash.init(0);
+            var hasher: std.hash.Wyhash = .init(0);
             std.hash.autoHash(&hasher, done.tokens_before);
             std.hash.autoHash(&hasher, done.tokens_after);
             std.hash.autoHash(&hasher, done.elapsed_ms != null);
@@ -210,7 +209,7 @@ fn keyOf(
         .display => |disp| {
             key.texts = .{ disp.title, disp.expanded.text, "" };
             key.open = disp.open;
-            var hasher = std.hash.Wyhash.init(0);
+            var hasher: std.hash.Wyhash = .init(0);
             std.hash.autoHash(&hasher, disp.markdown);
             std.hash.autoHash(&hasher, disp.pictures.len);
             for (disp.pictures) |pic| {
@@ -1461,7 +1460,7 @@ const Stacked = struct {
 };
 
 test "rowEndCol finds the exclusive end column of non-blank cells across child surfaces" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1482,7 +1481,7 @@ test "rowEndCol finds the exclusive end column of non-blank cells across child s
 }
 
 test "items after the first start with a blank separator row" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1510,7 +1509,7 @@ test "items after the first start with a blank separator row" {
 }
 
 test "a prompt draws its pictures below its text" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1533,7 +1532,7 @@ test "a prompt draws its pictures below its text" {
 }
 
 test "user prompt replaces image markers inline with rendered PNG pictures" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1560,7 +1559,7 @@ test "user prompt replaces image markers inline with rendered PNG pictures" {
 }
 
 test "user prompt preserves blank lines around replaced image markers" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1590,7 +1589,7 @@ test "user prompt preserves blank lines around replaced image markers" {
 }
 
 test "user prompt keeps undecoded non-PNG image marker while replacing PNG marker" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1621,7 +1620,7 @@ test "user prompt keeps undecoded non-PNG image marker while replacing PNG marke
 }
 
 test "prompts draw a vertical bar on every line while replies have no visible gutter mark" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1680,7 +1679,7 @@ test "prompts draw a vertical bar on every line while replies have no visible gu
 }
 
 test "agent_marks styles agent-sent gutter and sender header by sender number" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1725,7 +1724,7 @@ test "agent_marks styles agent-sent gutter and sender header by sender number" {
 }
 
 test "tool calls in a row have no blank row between them" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1806,7 +1805,7 @@ fn surfaceOfAt(arena: std.mem.Allocator, transcript: *transcripts.Transcript, in
 }
 
 test "active and settled groups coalesce failed calls past the tail and count failed calls and jobs" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1896,7 +1895,7 @@ test "active and settled groups coalesce failed calls past the tail and count fa
 }
 
 test "a running call stays standalone outside a completed group and folds in once it finishes" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1923,7 +1922,7 @@ test "a running call stays standalone outside a completed group and folds in onc
 }
 
 test "a running call separates completed calls" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1953,7 +1952,7 @@ test "keyOf tracks running seconds while a finished call is held as running" {
 }
 
 test "an open group shows each call's row, and an open call shows its body" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -2017,7 +2016,7 @@ fn ruleOf(arena: std.mem.Allocator, transcript: *transcripts.Transcript, index: 
 }
 
 test "a prompt long after the item above it has a centered rule padded by blank rows" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -2047,7 +2046,7 @@ test "a prompt long after the item above it has a centered rule padded by blank 
 }
 
 test "a prompt soon after the latest time above it has no rule" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -2066,7 +2065,7 @@ test "a prompt soon after the latest time above it has no rule" {
 }
 
 test "a rule after a day changed shows the date" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -2094,7 +2093,7 @@ fn stampedOf(arena: std.mem.Allocator, transcript: *transcripts.Transcript, inde
 }
 
 test "with timestamps, the first row of a prompt, a reply, a call and a group shows its time at the right edge" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -2129,7 +2128,7 @@ test "with timestamps, the first row of a prompt, a reply, a call and a group sh
 }
 
 test "the text of an item with a timestamp wraps short of the time" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -2152,7 +2151,7 @@ test "the text of an item with a timestamp wraps short of the time" {
 }
 
 test "a memoized item is laid out again only when it changes" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -2197,7 +2196,7 @@ test "a memoized item is laid out again only when it changes" {
 }
 
 test "scrolling an open call lays out its row again and not its body" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -2230,7 +2229,7 @@ test "scrolling an open call lays out its row again and not its body" {
 }
 
 test "a memoized parent call redraws when nested calls arrive and keeps its count inside a group" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -2325,7 +2324,7 @@ fn rowOf(arena: std.mem.Allocator, surface: vxfw.Surface, row: u16) ![]const u8 
 }
 
 test "growing reply memoizes finished blocks and relays only its tail" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -2362,7 +2361,7 @@ test "growing reply memoizes finished blocks and relays only its tail" {
 }
 
 test "reply blocks memoize on second layout and persist while unchanged" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -2398,7 +2397,7 @@ test "reply blocks memoize on second layout and persist while unchanged" {
 }
 
 test "running tool call relays once per second without extra work between" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -2428,7 +2427,7 @@ test "running tool call relays once per second without extra work between" {
 }
 
 test "running call updates animated mark without re-laying out its body" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -2462,7 +2461,7 @@ test "running call updates animated mark without re-laying out its body" {
 }
 
 test "running tool pulse mark shares the native kitty animation with job rows and falls back to unicode" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -2543,7 +2542,7 @@ test "running tool pulse mark shares the native kitty animation with job rows an
 }
 
 test "an event is a row with its mark, its source and its text" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -2576,7 +2575,7 @@ test "an event is a row with its mark, its source and its text" {
 }
 
 test "a multi-line event starts collapsed with a muted triangle and opens to show its body" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -2616,7 +2615,7 @@ test "a multi-line event starts collapsed with a muted triangle and opens to sho
 }
 
 test "thinking takes no rows while hidden, one label row while collapsed, and its text while expanded" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -2651,7 +2650,7 @@ test "thinking takes no rows while hidden, one label row while collapsed, and it
 }
 
 test "a hidden thinking block adds no rows and no separator" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -2674,7 +2673,7 @@ test "a hidden thinking block adds no rows and no separator" {
 }
 
 test "a notice that only informs is dim" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -2691,7 +2690,7 @@ test "a notice that only informs is dim" {
 }
 
 test "a compaction item renders as a centered horizontal rule with elapsed time" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -2731,7 +2730,7 @@ test "a compaction item renders as a centered horizontal rule with elapsed time"
 }
 
 test "a notice wraps across lines and links URLs with OSC 8" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -2807,7 +2806,7 @@ test "a notice wraps across lines and links URLs with OSC 8" {
 }
 
 test "a long reply and an expanded long tool result draw every line" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -2851,7 +2850,7 @@ test "a long reply and an expanded long tool result draw every line" {
 }
 
 test "a long line without newlines draws every character" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -2885,7 +2884,7 @@ test "a long line without newlines draws every character" {
 }
 
 test "display items draw open with pictures and collapse to one header row" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -3008,7 +3007,7 @@ test "display items draw open with pictures and collapse to one header row" {
 }
 
 test "long lines that end in spaces stay whole" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -3031,7 +3030,7 @@ test "long lines that end in spaces stay whole" {
 }
 
 test "an item taller than the row limit is cut at the limit" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -3056,12 +3055,12 @@ test "an item taller than the row limit is cut at the limit" {
 }
 
 test "a call highlights its body the first time it shows open" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var languages = try syntax.Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+    var languages: syntax.Languages = try .init(testing.allocator, testing.io, &.{helpers.grammars_dir});
     defer languages.deinit();
     var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
@@ -3090,12 +3089,12 @@ test "a call highlights its body the first time it shows open" {
 
 test "drawing an open call twice while a grammar loads keeps first surface cells valid" {
     if (helpers.grammars_dir.len == 0) return error.SkipZigTest;
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var languages = try syntax.Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+    var languages: syntax.Languages = try .init(testing.allocator, testing.io, &.{helpers.grammars_dir});
     defer languages.deinit();
     const Signaler = struct {
         const Self = @This();
@@ -3169,12 +3168,12 @@ test "drawing an open call twice while a grammar loads keeps first surface cells
 }
 
 test "tool_result arriving after call highlight still renders result body" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var languages = try syntax.Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+    var languages: syntax.Languages = try .init(testing.allocator, testing.io, &.{helpers.grammars_dir});
     defer languages.deinit();
     var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
@@ -3206,7 +3205,7 @@ test "tool_result arriving after call highlight still renders result body" {
 }
 
 test "a group renders only the chevron icon" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);

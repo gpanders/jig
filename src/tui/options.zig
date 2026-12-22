@@ -1,15 +1,16 @@
 //! TUI appearance options customized by Lua `ui_attach` hooks.
 
 const std = @import("std");
+
 const vaxis = @import("vaxis");
 
 const content = @import("../protocol/content.zig");
 const tui_icons = @import("icons.zig");
 const ui_spinner = @import("spinner.zig");
 const syntax = @import("text/syntax.zig");
+const transcripts = @import("transcript.zig");
 const gutters = @import("view/gutter.zig");
 const themes = @import("view/theme.zig");
-const transcripts = @import("transcript.zig");
 
 /// UI identifier exposed as `ui.name` in Lua.
 pub const name = "tui";
@@ -1381,7 +1382,7 @@ test "the Lua annotations name each option" {
 }
 
 test "the defaults written as JSON read back as the defaults" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const defaults: Options = .{};
@@ -1391,7 +1392,7 @@ test "the defaults written as JSON read back as the defaults" {
 }
 
 test "mark parses string or span while omitted options keep defaults" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var problem: []const u8 = "";
@@ -1439,7 +1440,7 @@ test "mark parses string or span while omitted options keep defaults" {
 }
 
 test "the footer and the borders of the editor read as rows of segments" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var problem: []const u8 = "";
@@ -1470,7 +1471,7 @@ test "the footer and the borders of the editor read as rows of segments" {
 }
 
 test "the interval of a spinner reads back as the milliseconds it was written from" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var problem: []const u8 = "";
@@ -1483,7 +1484,7 @@ test "the interval of a spinner reads back as the milliseconds it was written fr
 }
 
 test "an option of the wrong kind or a mark that is not one cell wide names the option" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const cases = [_]struct { []const u8, []const u8 }{

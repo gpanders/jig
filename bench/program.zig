@@ -8,13 +8,12 @@
 //! socket path limit.
 
 const std = @import("std");
-
-const session = @import("session.zig");
-const session_dirs = @import("../src/session/dirs.zig");
-const wire = @import("../src/protocol/wire.zig");
-
-const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+const wire = @import("../src/protocol/wire.zig");
+const session_dirs = @import("../src/session/dirs.zig");
+const session = @import("session.zig");
 
 /// Maximum line length written by the core in a benchmark: one replayed message.
 const line_max = 8 << 20;
@@ -313,7 +312,7 @@ fn debugBytesFile(gpa: Allocator, io: Io, file: Io.File, file_size: u64) !u64 {
 
     var buf: [4096]u8 = undefined;
     var file_reader = file.reader(io, &buf);
-    const header = try std.elf.Header.read(&file_reader.interface);
+    const header: std.elf.Header = try .read(&file_reader.interface);
     if (header.shnum == 0 or header.shstrndx == 0) return 0;
     if (header.shstrndx >= header.shnum) return error.InvalidElf;
 

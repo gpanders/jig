@@ -15,13 +15,13 @@
 //! client stale when it is droppable. Otherwise it sets `gave_up` the same way.
 
 const std = @import("std");
-
-const protocol = @import("../protocol/protocol.zig");
-const Locked = @import("../base/Locked.zig").Locked;
-
-const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+const Locked = @import("../base/locked.zig").Locked;
+const protocol = @import("../protocol/protocol.zig");
 const Message = protocol.Message;
+
 pub const ClientSink = protocol.Sink(protocol.Delivery, .blocking);
 const assert = std.debug.assert;
 

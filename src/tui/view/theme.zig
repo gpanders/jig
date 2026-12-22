@@ -2,6 +2,7 @@
 //! of the transcript.
 
 const std = @import("std");
+
 const vaxis = @import("vaxis");
 
 const Role = @import("../../protocol/content.zig").Role;

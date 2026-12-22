@@ -1,13 +1,15 @@
 //! A model's review of the transcript of one trial.
 
 const std = @import("std");
-const Session = @import("../Session.zig");
-const Review = @This();
 const Allocator = std.mem.Allocator;
+
+const Session = @import("../Session.zig");
 const Str = Session.Str;
 
+const Review = @This();
+
 test "a review must answer each question and cite turns of the transcript" {
-    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     const a = memory.allocator();
     const text =
@@ -29,7 +31,7 @@ test "a review must answer each question and cite turns of the transcript" {
 }
 
 test "a transcript numbers the turns and cuts long results" {
-    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     const a = memory.allocator();
     const long = try std.mem.replaceOwned(u8, a, &@as([5000]u8, @splat('x')), "x", "é");

@@ -1,6 +1,7 @@
 //! Spinners and color-pulse animations shown while work runs.
 
 const std = @import("std");
+
 const vaxis = @import("vaxis");
 
 /// How a span or mark animates over time.

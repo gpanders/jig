@@ -2,17 +2,17 @@
 //! cores and live cores discovered from runtime sockets.
 
 const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
 
+const Locked = @import("../base/locked.zig").Locked;
+const tripwire = @import("../base/tripwire.zig");
 const protocol = @import("../protocol/protocol.zig");
+const wire = @import("../protocol/wire.zig");
+const runtime = @import("../runtime/runtime.zig");
 const session_dirs = @import("../session/dirs.zig");
 const session_list = @import("../session/list.zig");
-const runtime = @import("../runtime/runtime.zig");
-const Locked = @import("../base/Locked.zig").Locked;
-const tripwire = @import("../base/tripwire.zig");
-const wire = @import("../protocol/wire.zig");
-
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
+const helpers = @import("../testing.zig");
 
 pub const Settle = enum { restart, end };
 
@@ -1017,7 +1017,6 @@ fn withoutSessionArgs(gpa: Allocator, args: []const []const u8) Allocator.Error!
 }
 
 const testing = std.testing;
-const helpers = @import("../testing.zig");
 
 test "web: a live session shows its activity while it runs or waits, and its error after it fails" {
     const working = liveOf(.{ .state = .running, .activity = "Reading" });
@@ -1071,7 +1070,7 @@ test "SpawnedCore.socketPath preserves previous id on dupe failure" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "s1");
     const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "s1", "sock" });
@@ -1105,7 +1104,7 @@ test "Cores.startCore cleans up spawned core when started.append fails" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "s1");
     const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "s1", "sock" });
@@ -1175,7 +1174,7 @@ test "web: openSession waits for a restarting core holding the journal lock" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try helpers.TempDir.init(io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     const rt = try Io.Dir.path.join(arena, &.{ tmp.path(), "rt" });
     const sessions_root = try Io.Dir.path.join(arena, &.{ tmp.path(), "sessions" });

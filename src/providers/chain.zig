@@ -2,12 +2,12 @@
 //! sends only the messages after that reply.
 
 const std = @import("std");
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const Allocator = std.mem.Allocator;
+
+const http = @import("http.zig");
 const models = @import("models.zig");
 const provider = @import("provider.zig");
-const http = @import("http.zig");
-
-const Allocator = std.mem.Allocator;
-const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const Error = std.Io.Writer.Error || Allocator.Error;
 

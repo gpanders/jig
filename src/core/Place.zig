@@ -2,9 +2,9 @@
 
 const std = @import("std");
 
-const RefCounted = @import("../base/RefCounted.zig").RefCounted;
-const Sandbox = @import("../sandbox/sandbox.zig").Sandbox;
+const RefCounted = @import("../base/ref_counted.zig").RefCounted;
 const system_prompt = @import("../prompt/prompt.zig");
+const Sandbox = @import("../sandbox/sandbox.zig").Sandbox;
 const tools = @import("../tools/tools.zig");
 const Core = @import("core.zig").Core;
 

@@ -1,14 +1,15 @@
 const std = @import("std");
-const Locked = @import("../base/Locked.zig").Locked;
 
+const browser = @import("../base/browser.zig");
+const Locked = @import("../base/locked.zig").Locked;
+const termios = @import("../base/termios.zig");
+const extension = @import("../lua/extension.zig");
+const http_client = @import("../net/http.zig");
+const oauth = @import("../net/oauth.zig");
 const auth = @import("../providers/auth.zig");
 const config = @import("../providers/config.zig");
-const extension = @import("../lua/extension.zig");
+const helpers = @import("../testing.zig");
 const mcp = @import("../tools/mcp.zig");
-const oauth = @import("../net/oauth.zig");
-const http_client = @import("../net/http.zig");
-const browser = @import("../base/browser.zig");
-const termios = @import("../base/termios.zig");
 
 pub fn authCommand(
     gpa: std.mem.Allocator,
@@ -239,7 +240,7 @@ const Terminal = struct {
     }
 
     fn hideInput(self: *Terminal) void {
-        const stdin = std.Io.File.stdin();
+        const stdin: std.Io.File = .stdin();
         if (!(stdin.isTty(self.io) catch false)) return;
         const saved = termios.get(stdin.handle) catch return;
         var quiet = saved;
@@ -259,7 +260,6 @@ const Terminal = struct {
 };
 
 const testing = std.testing;
-const helpers = @import("../testing.zig");
 
 const MockOAuth = struct {
     io: std.Io,
@@ -270,7 +270,7 @@ const MockOAuth = struct {
     base_len: usize = 0,
 
     fn start(self: *MockOAuth, io: std.Io) !void {
-        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        const addr: std.Io.net.IpAddress = try .parse("127.0.0.1", 0);
         const listener = try addr.listen(io, .{ .reuse_address = true });
         self.* = .{ .io = io, .listener = listener };
         errdefer self.listener.deinit(io);
@@ -477,7 +477,7 @@ test "mcpAuthCommand opens the login URL in $BROWSER and cancels a lingering ope
     try mock.start(io);
     defer mock.deinit();
 
-    var tmp = try helpers.TempDir.init(io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     const opened = try std.Io.Dir.path.join(arena, &.{ tmp.path(), "opened" });
     const script = try std.Io.Dir.path.join(arena, &.{ tmp.path(), "browser" });
@@ -534,7 +534,7 @@ test "mcpAuthCommand still completes login when $BROWSER fails" {
     try mock.start(io);
     defer mock.deinit();
 
-    var tmp = try helpers.TempDir.init(io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     const auth_path = try std.Io.Dir.path.join(arena, &.{ tmp.path(), "auth.json" });
     var env = try tmp.env(arena);

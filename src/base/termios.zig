@@ -7,9 +7,10 @@
 //! size.
 
 const std = @import("std");
-const builtin = @import("builtin");
-const posix = std.posix;
 const linux = std.os.linux;
+const posix = std.posix;
+const builtin = @import("builtin");
+
 const workaround = @import("workaround.zig");
 
 comptime {

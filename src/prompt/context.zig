@@ -2,13 +2,13 @@
 //! ancestor directories down to `cwd`.
 
 const std = @import("std");
-const content = @import("../protocol/content.zig");
-const FileCache = @import("FileCache.zig");
-const helpers = @import("../testing.zig");
-const resources = @import("resources.zig");
-
-const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+const content = @import("../protocol/content.zig");
+const helpers = @import("../testing.zig");
+const FileCache = @import("FileCache.zig");
+const resources = @import("resources.zig");
 
 pub const default_names = [_][]const u8{"AGENTS.md"};
 
@@ -100,7 +100,7 @@ const Tree = struct {
     cache: FileCache,
 
     fn init(self: *Tree, io: Io) !void {
-        self.tmp = try helpers.TempDir.init(io);
+        self.tmp = try .init(io);
         errdefer self.tmp.cleanup();
         self.arena_state = .init(testing.allocator);
         errdefer self.arena_state.deinit();
@@ -220,7 +220,7 @@ test "empty or nonexistent relative cwd skips ancestor root probe" {
 }
 
 test "context section formats files under paths or stays empty without files" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 

@@ -4,15 +4,15 @@
 //! live protocol events, and starts detached `jig serve` cores.
 
 const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
 
-const child_process = @import("child.zig");
 const owned = @import("../base/owned.zig");
 const protocol = @import("../protocol/protocol.zig");
 const wire = @import("../protocol/wire.zig");
 const runtime = @import("../runtime/runtime.zig");
-
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
+const helpers = @import("../testing.zig");
+const child_process = @import("child.zig");
 
 pub const max_line_bytes: usize = 64 << 20;
 pub const default_rpc_timeout_ms: u64 = 10_000;
@@ -1089,7 +1089,6 @@ fn waitForStartedSocket(
 }
 
 const testing = std.testing;
-const helpers = @import("../testing.zig");
 
 test "parseTarget parses exact session, agent suffix, unix socket, and rejects empty" {
     try testing.expectError(error.EmptyTarget, parseTarget(""));
@@ -1128,7 +1127,7 @@ test "resolveLive matches exact id, unique substring, and reports ambiguous matc
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try helpers.TempDir.init(io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     const parent = try Io.Dir.path.join(arena, &.{ tmp.path(), "jig" });
     try runtime.ensurePrivateParent(io, parent);
@@ -1252,7 +1251,7 @@ test "Tracker tracks subtree quiescence, running jobs, dialogs, failures, and re
         },
     };
 
-    var tracker = try Tracker.init(arena, attached, "s1");
+    var tracker: Tracker = try .init(arena, attached, "s1");
     try testing.expect(tracker.check(.quiescent, false) == null);
     try testing.expect(tracker.check(.idle, false) == null);
 
@@ -1330,7 +1329,7 @@ test "after a resync, Tracker matches only once the target's replay ends, with t
         .session = .{ .id = "s1", .cwd = "/tmp", .model = "" },
         .agents = &.{.{ .agent = root_agent, .state = .{ .started_ms = 100 } }},
     } };
-    var tracker = try Tracker.init(arena, attached, "s1");
+    var tracker: Tracker = try .init(arena, attached, "s1");
     try tracker.apply(.{ .agent = "s1", .message = .{ .reply = .{ .time = 101, .thinking = "", .text = "early" } } });
 
     try tracker.apply(.{ .message = .resync });
@@ -1369,7 +1368,7 @@ test "Tracker clears reply on user_message and counts new ended time across resy
         .session = .{ .id = "s1", .cwd = "/tmp", .model = "" },
         .agents = &.{.{ .agent = root_agent, .state = .{ .ended = .{ .reason = .completed, .time = 100 } } }},
     } };
-    var tracker = try Tracker.init(arena, attached, "s1");
+    var tracker: Tracker = try .init(arena, attached, "s1");
 
     try tracker.apply(.{ .message = .{ .job_started = .{
         .id = "s1/1",
@@ -1402,7 +1401,7 @@ test "callTracking clears pre-subscribe resync when subscribe succeeds" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try helpers.TempDir.init(io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "sub.sock" });
     var server = try (try runtime.unixAddress(sock_path)).listen(io, .{});
@@ -1446,7 +1445,7 @@ test "callTracking clears pre-subscribe resync when subscribe succeeds" {
             .cwd = "/tmp",
         } }},
     } };
-    var tracker = try Tracker.init(arena_state.allocator(), attached, "s1");
+    var tracker: Tracker = try .init(arena_state.allocator(), attached, "s1");
     const res = try conn.callTracking(
         testing.allocator,
         .{ .subscribe = .{ .agent = "s1", .stream = false } },
@@ -1498,7 +1497,7 @@ test "Conn status, callRaw, and timeout work over a Unix socket" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try helpers.TempDir.init(io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     const sock = try Io.Dir.path.join(arena, &.{ tmp.path(), "sock" });
     var server = try (try runtime.unixAddress(sock)).listen(io, .{});
@@ -1530,7 +1529,7 @@ test "Conn status, callRaw, and timeout work over a Unix socket" {
 test "Tracker.apply removes a running job when job_started replaces it with a finished status" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    var tracker = try Tracker.init(
+    var tracker: Tracker = try .init(
         arena_state.allocator(),
         .{ .snapshot = .{ .session = .{ .id = "s", .model = "", .cwd = "/" } } },
         "s",

@@ -1,8 +1,8 @@
 //! One row of a widget: segments spread evenly over the width.
 
 const std = @import("std");
-const vaxis = @import("vaxis");
 
+const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const content = @import("../../protocol/content.zig");
@@ -10,10 +10,10 @@ const tui_icons = @import("../icons.zig");
 const images = @import("../images.zig");
 const ui_spinner = @import("../spinner.zig");
 const keycaps = @import("keycaps.zig");
-const Theme = @import("theme.zig").Theme;
-const themes = @import("theme.zig");
 const styleOf = @import("text.zig").styleOf;
+const themes = @import("theme.zig");
 const merge = @import("theme.zig").merge;
+const Theme = @import("theme.zig").Theme;
 
 const spaces: [16]u8 = @splat(' ');
 
@@ -325,7 +325,7 @@ fn glyphIconName(line: []const u8) ?[]const u8 {
 const testing = std.testing;
 
 test "status dot spans and context pill icons render via vector cache and fall back to text" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -372,7 +372,7 @@ test "status dot spans and context pill icons render via vector cache and fall b
 }
 
 test "default spinner span renders rotating and native-animated vector frames when icons are enabled" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -416,7 +416,7 @@ test "default spinner span renders rotating and native-animated vector frames wh
 }
 
 test "pulsing dot uses native kitty animation when supported and unicode fallback otherwise" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -472,7 +472,7 @@ test "pulsing dot uses native kitty animation when supported and unicode fallbac
 }
 
 test "spinner span renders current frame in widest-frame width" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -508,7 +508,7 @@ test "spinner span renders current frame in widest-frame width" {
 }
 
 test "a spinner whose frames differ widely in width keeps the text after it in place" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -532,7 +532,7 @@ test "a spinner whose frames differ widely in width keeps the text after it in p
 }
 
 test "span icon places vector image before text when icons are enabled" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);

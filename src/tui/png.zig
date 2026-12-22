@@ -1,10 +1,9 @@
 //! Streaming PNG downscaler for oversized transcript screenshots.
 
 const std = @import("std");
-
-const Allocator = std.mem.Allocator;
 const base64 = std.base64.standard;
 const flate = std.compress.flate;
+const Allocator = std.mem.Allocator;
 
 /// Maximum decoded pixel count for a terminal-displayed PNG (~6 MiB RGBA).
 pub const max_display_pixels: u64 = 1_500_000;

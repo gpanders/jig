@@ -1,11 +1,11 @@
 const std = @import("std");
 
 const cli = @import("../base/cli.zig");
-const streamOf = @import("child.zig").streamOf;
-const helpers = @import("../testing.zig");
 const protocol = @import("../protocol/protocol.zig");
-const session_dirs = @import("../session/dirs.zig");
 const runtime = @import("../runtime/runtime.zig");
+const session_dirs = @import("../session/dirs.zig");
+const helpers = @import("../testing.zig");
+const streamOf = @import("child.zig").streamOf;
 
 pub const FlagError = error{
     MissingModel,
@@ -433,7 +433,7 @@ test "an argument that jig does not know is an error that names it" {
 }
 
 test "kept preserves value tokens of --log-file even when they look like dropped flags" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const got = try kept(arena, &.{"jig"}, &.{ "jig", "--log-file", "--stdio", "-c", "--model", "m" }, true, true);
@@ -441,7 +441,7 @@ test "kept preserves value tokens of --log-file even when they look like dropped
 }
 
 test "initial core gets UI flags while restarted core resumes session and selection" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const args = [_][]const u8{
@@ -508,7 +508,7 @@ test "initial core gets UI flags while restarted core resumes session and select
 }
 
 test "jig --help prints the usage and an unknown flag fails" {
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

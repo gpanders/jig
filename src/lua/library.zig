@@ -1,22 +1,23 @@
 //! The standard library of jig for Lua: files, paths, commands and hashes.
 
-const builtin = @import("builtin");
 const std = @import("std");
-const Journal = @import("../session/Journal.zig");
-const lua = @import("lua.zig");
-const extension = @import("extension.zig");
-const LuaActor = @import("LuaActor.zig");
-const models = @import("../providers/models.zig");
+const builtin = @import("builtin");
+
+const Latch = @import("../base/Latch.zig");
 const protocol = @import("../protocol/protocol.zig");
+const ui_status = @import("../protocol/status.zig");
+const models = @import("../providers/models.zig");
 const provider = @import("../providers/provider.zig");
 const sandbox = @import("../sandbox/sandbox.zig");
+const Journal = @import("../session/Journal.zig");
+const helpers = @import("../testing.zig");
 const tools = @import("../tools/tools.zig");
-const ui_status = @import("../protocol/status.zig");
-const Latch = @import("../base/Latch.zig");
-
+const extension = @import("extension.zig");
+const Host = extension.Host;
+const lua = @import("lua.zig");
 const c = lua.c;
 const State = lua.State;
-const Host = extension.Host;
+const LuaActor = @import("LuaActor.zig");
 
 /// The most bytes returned by a read.
 pub const max_read = 64 * 1024 * 1024;
@@ -520,7 +521,7 @@ fn fsRename(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const from = checkString(state, 1);
     const to = checkString(state, 2);
-    const cwd = Dir.cwd();
+    const cwd: Dir = .cwd();
     cwd.rename(
         fromCwd(state, from),
         cwd,
@@ -2198,7 +2199,6 @@ pub fn validateEventName(state: State, name: []const u8, who: []const u8) void {
 }
 
 const testing = std.testing;
-const helpers = @import("../testing.zig");
 const TestHost = extension.TestHost;
 
 test "path helpers join, split and resolve paths relative to cwd" {

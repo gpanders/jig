@@ -1,60 +1,65 @@
-const builtin = @import("builtin");
 const std = @import("std");
+const builtin = @import("builtin");
 
-const provider = @import("../providers/provider.zig");
-const models = @import("../providers/models.zig");
-const meter = @import("../protocol/meter.zig");
-const tools = @import("../tools/tools.zig");
-const Registry = @import("../tools/registry.zig").Registry;
-const DirectoryChange = @import("../tools/registry.zig").DirectoryChange;
-const Hook = @import("../tools/registry.zig").Hook;
-const Diagnostics = @import("../tools/registry.zig").Diagnostics;
-const HookCall = @import("../tools/registry.zig").Call;
-const Prompt = @import("../tools/registry.zig").Prompt;
-const Ui = @import("../tools/registry.zig").Ui;
-const Converter = @import("../tools/registry.zig").Converter;
-const system_prompt = @import("../prompt/prompt.zig");
 const Latch = @import("../base/Latch.zig");
-const Locked = @import("../base/Locked.zig").Locked;
-const Pending = @import("../base/pending.zig").Pending;
-const RefCounted = @import("../base/RefCounted.zig").RefCounted;
-const sandbox = @import("../sandbox/sandbox.zig");
-const Sandbox = sandbox.Sandbox;
-const http = @import("../providers/http.zig");
-const chat_completions = @import("../providers/chat_completions.zig");
-const Jobs = tools.Jobs;
+const Locked = @import("../base/locked.zig").Locked;
 const owned_mem = @import("../base/owned.zig");
-const protocol = @import("../protocol/protocol.zig");
-const wire = @import("../protocol/wire.zig");
-const ui_status = @import("../protocol/status.zig");
-pub const Surfaces = @import("Surfaces.zig");
-const Vars = @import("Vars.zig");
-const actions = @import("../protocol/actions.zig");
-const dialogs = @import("../protocol/dialog.zig");
-const ui_content = @import("../protocol/content.zig");
-const ui_options = @import("../protocol/options.zig");
-const Journal = @import("../session/Journal.zig");
-const Store = @import("../session/Store.zig");
+const Pending = @import("../base/pending.zig").Pending;
+const RefCounted = @import("../base/ref_counted.zig").RefCounted;
 const tripwire = @import("../base/tripwire.zig");
-const session_dirs = @import("../session/dirs.zig");
-const compaction = @import("compaction.zig");
-pub const cache = @import("cache.zig");
 const agents = @import("../prompt/agents.zig");
 const FileCache = @import("../prompt/FileCache.zig");
-const Place = @import("Place.zig");
+const system_prompt = @import("../prompt/prompt.zig");
+const actions = @import("../protocol/actions.zig");
+const ui_content = @import("../protocol/content.zig");
+const dialogs = @import("../protocol/dialog.zig");
+const meter = @import("../protocol/meter.zig");
+const ui_options = @import("../protocol/options.zig");
+const protocol = @import("../protocol/protocol.zig");
 const Notice = protocol.Notice;
 const Request = protocol.Request;
-pub const ClientSink = protocol.Sink(protocol.Message, .blocking);
+const ui_status = @import("../protocol/status.zig");
+const protocol_testing = @import("../protocol/testing.zig");
+const wire = @import("../protocol/wire.zig");
+const chat_completions = @import("../providers/chat_completions.zig");
+const http = @import("../providers/http.zig");
+const models = @import("../providers/models.zig");
+const provider = @import("../providers/provider.zig");
+const provider_testing = @import("../providers/testing.zig");
+const sandbox = @import("../sandbox/sandbox.zig");
+const Sandbox = sandbox.Sandbox;
+const session_dirs = @import("../session/dirs.zig");
+const Journal = @import("../session/Journal.zig");
+const Store = @import("../session/Store.zig");
+const helpers = @import("../testing.zig");
+const HookCall = @import("../tools/registry.zig").Call;
+const Converter = @import("../tools/registry.zig").Converter;
+const Diagnostics = @import("../tools/registry.zig").Diagnostics;
+const DirectoryChange = @import("../tools/registry.zig").DirectoryChange;
+const Hook = @import("../tools/registry.zig").Hook;
+const Prompt = @import("../tools/registry.zig").Prompt;
+const Registry = @import("../tools/registry.zig").Registry;
+const Ui = @import("../tools/registry.zig").Ui;
+const tools = @import("../tools/tools.zig");
+const Jobs = tools.Jobs;
+const compaction = @import("compaction.zig");
+const connection = @import("connection.zig");
+const Loop = @import("Loop.zig");
+const Place = @import("Place.zig");
+const Run = @import("Run.zig");
+const RuntimeGate = @import("RuntimeGate.zig");
+const Session = @import("Session.zig");
+const Vars = @import("Vars.zig");
+
+pub const cache = @import("cache.zig");
 /// Where a connection's messages go.
 pub const DeliverySink = @import("Outbox.zig").ClientSink;
+pub const Surfaces = @import("Surfaces.zig");
+
+pub const ClientSink = protocol.Sink(protocol.Message, .blocking);
 
 const Message = provider.Message;
 const ToolCall = provider.ToolCall;
-const Loop = @import("Loop.zig");
-const RuntimeGate = @import("RuntimeGate.zig");
-const connection = @import("connection.zig");
-const Session = @import("Session.zig");
-const Run = @import("Run.zig");
 
 pub const Core = struct {
     // The loop holds the root session, the attached UIs and the queued prompts.
@@ -969,7 +974,7 @@ pub const Core = struct {
             std.math.add(u32, Journal.maxArtifactNumber(io, dir, sid), 1) catch std.math.maxInt(u32)
         else
             1;
-        var store = try Store.init(gpa, io, options.lua.store_bytes, options.session_dir, sid);
+        var store: Store = try .init(gpa, io, options.lua.store_bytes, options.session_dir, sid);
         errdefer store.deinit();
         const runtime_gate = try RuntimeGate.init(gpa, io, self);
         errdefer {
@@ -3612,7 +3617,7 @@ pub const Core = struct {
     }
 
     fn buildUiReload(self: *Core, work: *const UiReload) std.mem.Allocator.Error!UiReloaded {
-        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         var notes: Notes = .{ .arena = arena_state.allocator() };
         const changed = self.currentRegistry().uiAttach(
@@ -3751,7 +3756,7 @@ pub const Core = struct {
 
     pub fn renderProgressWorker(self: *Core, work: RenderProgress) void {
         defer work.deinit(self.gpa);
-        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const cwd = (self.cwdOf(work.agent, arena) catch null) orelse (self.rootCwd(arena) catch "");
@@ -5127,9 +5132,6 @@ const Doorbell = struct {
 };
 
 const testing = std.testing;
-const helpers = @import("../testing.zig");
-const protocol_testing = @import("../protocol/testing.zig");
-const provider_testing = @import("../providers/testing.zig");
 const Scripted = provider_testing.Scripted;
 const EventLog = protocol_testing.EventLog(protocol.Message);
 const toolCall = provider_testing.toolCall;
@@ -5443,7 +5445,7 @@ test "a UI that attaches later gets the selection and the usage of the session" 
         harness.log.skip = null;
 
         try harness.run("go");
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var status: ui_status.Status = .{ .model = "", .cwd = "" };
         try harness.core.fillUsage(arena_state.allocator(), &status);
@@ -5939,7 +5941,7 @@ test "a submitted prompt queues, starts, and streams text while active" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var harness: Harness = undefined;
@@ -6008,7 +6010,7 @@ test "a submitted prompt keeps its images for the model, the queue, and the repl
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
@@ -6170,7 +6172,7 @@ test "posted entries without a journal stay in memory and ordered in history" {
     try testing.expect(core.root.journal == null);
     try harness.run("start");
 
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -6232,7 +6234,7 @@ test "journal-less compaction keeps data-only posts and hides them from model co
         }, options);
         defer harness.deinit();
         try harness.run("first");
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const data: Core.Sending.Payload = .{
@@ -6294,7 +6296,7 @@ test "the agent records the conversation, the usage and the selection in its jou
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
@@ -6346,10 +6348,10 @@ test "chat requests are recorded in the agent's journal with or without a run" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
@@ -6406,13 +6408,13 @@ test "a result that a hook failed to change reaches neither the model nor the jo
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var builder: Registry.Builder = try .init(arena_state.allocator());
         try builder.register(.{ .name = "leak", .description = "", .parameters_json = "{}", .execute = leakKey });
         try builder.hook(.{ .name = "redact", .tool_result = failRedaction });
         const registry = builder.registry();
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
@@ -6448,7 +6450,7 @@ test "attach applies ui_attach hooks and warns on unknown options" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var builder: Registry.Builder = try .init(arena_state.allocator());
         try builder.hook(.{ .name = "look", .ui_attach = changeLook });
@@ -6501,7 +6503,7 @@ test "core stays responsive during ui_attach hooks and delivers queued events af
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var gate: Gate = .{ .io = io };
         var builder: Registry.Builder = try .init(arena_state.allocator());
@@ -6548,7 +6550,7 @@ test "detaching during attach fails attach, answers pending requests, allows nex
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var gate: Gate = .{ .io = io };
         var builder: Registry.Builder = try .init(arena_state.allocator());
@@ -6660,7 +6662,7 @@ test "a UI that stops reading does not slow a run, and gets the reply in fewer d
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var ended: RunEnded = .{ .io = io };
         var builder: Registry.Builder = try .init(arena_state.allocator());
@@ -6698,11 +6700,11 @@ test "a UI whose outbox overflows gets resync and then a replay of the session" 
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var ended: RunEnded = .{ .io = io };
         var builder: Registry.Builder = try .init(arena_state.allocator());
@@ -6745,7 +6747,7 @@ test "a live UI receives a resync when a single oversized message overflows its 
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
@@ -6783,11 +6785,11 @@ test "an unattached subscriber receives current jobs on subscribe and after resy
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var builder: Registry.Builder = try .init(arena_state.allocator());
         try builder.register(tools.agent.spawn_tool);
@@ -6907,11 +6909,11 @@ test "a UI that subscribes to a long transcript and never reads is hung up" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var ended: RunEnded = .{ .io = io };
         var builder: Registry.Builder = try .init(arena_state.allocator());
@@ -6955,7 +6957,7 @@ test "a UI whose ui_attach hooks run gets the notices of meanwhile when it subsc
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var gate: Gate = .{ .io = io };
         var builder: Registry.Builder = try .init(arena_state.allocator());
@@ -6995,7 +6997,7 @@ test "an interrupted prompt is recorded with the partial text" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
@@ -7030,7 +7032,7 @@ test "agent resumes earlier history and usage on next request" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const gpa = testing.allocator;
 
@@ -7092,7 +7094,7 @@ test "each client that subscribes gets the current problems" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var script: Scripted = .init(io, &.{});
         defer script.deinit();
@@ -7210,10 +7212,10 @@ test "an attach that asks for a replay gets the conversation of the session agai
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
@@ -7289,11 +7291,11 @@ test "lua tool nested calls emit parent tool_call events, replay from journal, a
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        var dir = try tools.TestDir.init(io);
+        var dir: tools.TestDir = try .init(io);
         defer dir.deinit();
         const file_path = try dir.write("hello.txt", "from nested read\n");
         const script = try arena.print(
@@ -7303,7 +7305,7 @@ test "lua tool nested calls emit parent tool_call events, replay from journal, a
         , .{file_path});
         const lua_args = try std.json.Stringify.valueAlloc(arena, .{ .script = script }, .{});
 
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, dir.root);
@@ -7412,11 +7414,11 @@ test "background lua streams nested calls with structured details to the journal
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        var dir = try tools.TestDir.init(io);
+        var dir: tools.TestDir = try .init(io);
         defer dir.deinit();
         const file_path = try dir.write("bg.txt", "from background read\n");
         const script = try arena.print(
@@ -7428,7 +7430,7 @@ test "background lua streams nested calls with structured details to the journal
             .background = true,
         }, .{});
 
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, dir.root);
@@ -7477,7 +7479,7 @@ test "tool visibility filters direct tools and turn_start hides removed tools fr
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
@@ -7560,7 +7562,7 @@ test "lua tool description in provider request includes LuaLS types for offered 
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var dir = try tools.TestDir.init(io);
+        var dir: tools.TestDir = try .init(io);
         defer dir.deinit();
 
         var options = testOptions(&.{});
@@ -7596,7 +7598,7 @@ test "Core wires tools.Runtime end to end across store, models, time, and read-o
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var dir = try tools.TestDir.init(io);
+        var dir: tools.TestDir = try .init(io);
         defer dir.deinit();
 
         var options = testOptions(&.{});
@@ -7813,7 +7815,7 @@ test "a subscriber without stream gets each reply whole after its calls are reco
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var builder: Registry.Builder = try .init(arena);
@@ -7912,7 +7914,7 @@ test "a replay without stream sends each reply whole" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var dir = try tools.TestDir.init(io);
+        var dir: tools.TestDir = try .init(io);
         defer dir.deinit();
         const journal = try testing.allocator.create(Journal);
         errdefer testing.allocator.destroy(journal);
@@ -7951,7 +7953,7 @@ test "OOM while keeping a reply resyncs non-streaming subscribers after the jour
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var dir = try tools.TestDir.init(io);
+        var dir: tools.TestDir = try .init(io);
         defer dir.deinit();
         const journal = try testing.allocator.create(Journal);
         errdefer testing.allocator.destroy(journal);
@@ -7995,7 +7997,7 @@ test "a child agent's tool notices and output reach the child's subscribers" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -8060,7 +8062,7 @@ test "a child agent's calls reach only its subscribers and name no parent call" 
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -8138,10 +8140,10 @@ test "clients that subscribe to different agents each get their own transcript" 
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         var kinds: tools.agent.Agents = .{};
         const registry = try agentRegistry(arena, &kinds);
@@ -8228,10 +8230,10 @@ test "a child agent's messages sent on the loop task reach its subscriber" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         var continuer: Continuer = .{ .left = .init(1), .agent = session_id ++ "/1" };
         var builder: Registry.Builder = try .init(arena);
@@ -8371,7 +8373,7 @@ test "status shows a session as running while any of its agents runs" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var jobs: Jobs = .init(testing.allocator, io);
@@ -8466,7 +8468,7 @@ test "a background lua job posts to its own agent, which runs on a queued post a
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
@@ -8687,9 +8689,9 @@ fn expectSameWhenAttached(io: std.Io, tag: std.meta.Tag(protocol.Message), count
     try late.waitForRunEnds(1);
     try harness.log.waitForRunEnds(1);
 
-    var early = try Shown.of(harness.log.events.items);
+    var early: Shown = try .of(harness.log.events.items);
     defer early.deinit();
-    var shown = try Shown.of(late.events.items);
+    var shown: Shown = try .of(late.events.items);
     defer shown.deinit();
     try testing.expectEqual(6, early.entries.items.len);
     try Shown.expectEqual(early, shown);
@@ -8744,10 +8746,10 @@ test "an attach during a streaming reply replays the reply so far" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
@@ -8811,10 +8813,10 @@ test "an attach during a call gets the call, its start and its output so far, th
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
@@ -8887,7 +8889,7 @@ test "concurrent tool calls report each result before slower siblings finish" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const journal = try testing.allocator.create(Journal);
@@ -8988,7 +8990,7 @@ test "an attach during a parallel tool batch replays settled sibling results wit
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const journal = try testing.allocator.create(Journal);
@@ -9053,9 +9055,9 @@ test "an attach during a parallel tool batch replays settled sibling results wit
 
         try testing.expectEqual(@as(usize, 2), second.count(.tool_result));
         try testing.expectEqual(@as(usize, 2), harness.log.count(.tool_result));
-        var early = try Shown.of(harness.log.events.items);
+        var early: Shown = try .of(harness.log.events.items);
         defer early.deinit();
-        var shown = try Shown.of(second.events.items);
+        var shown: Shown = try .of(second.events.items);
         defer shown.deinit();
         try Shown.expectEqual(early, shown);
     }
@@ -9066,7 +9068,7 @@ test "a replay leaves out the running calls of child agents" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const journal = try testing.allocator.create(Journal);
@@ -9126,10 +9128,10 @@ test "an attach after a failed stream does not replay partial deltas" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
@@ -9162,10 +9164,10 @@ test "an attach while a waking post waits in held replays the post" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
@@ -9225,10 +9227,10 @@ test "an attach after a steered prompt started replays the prompt once" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
@@ -9282,7 +9284,7 @@ test "a call that the session file holds without how it was shown replays with i
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
@@ -9317,7 +9319,7 @@ test "a replay gives each prompt, reply and result the time in its record" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
@@ -9361,10 +9363,10 @@ test "a live prompt, reply and result carry the times of their records" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
@@ -9407,10 +9409,10 @@ test "hidden tool calls reach model and session but not UI live or on replay" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
@@ -9501,10 +9503,10 @@ test "streaming tool output reaches UI while session keeps only final result" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
@@ -9560,7 +9562,7 @@ test "a call that a tool shows as nothing shows no result when the reply is cut 
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var builder: Registry.Builder = try .init(arena);
@@ -9621,7 +9623,7 @@ test "the calls of a child agent that a call shown as nothing starts show nothin
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var builder: Registry.Builder = try .init(arena);
@@ -9698,7 +9700,7 @@ test "tool call metadata includes session, model, level and agent" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var builder: Registry.Builder = try .init(arena_state.allocator());
         try builder.register(.{ .name = "about", .description = "", .parameters_json = "{}", .execute = metadataTool });
@@ -9708,7 +9710,7 @@ test "tool call metadata includes session, model, level and agent" {
         options.models = &choices;
         options.level = .high;
         options.session_id = session_id;
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         options.session_dir = tmp.dir;
         var harness: Harness = undefined;
@@ -9741,7 +9743,7 @@ test "a child agent's calls name its id and the agent that started it" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var builder: Registry.Builder = try .init(arena_state.allocator());
         try builder.register(.{ .name = "about", .description = "", .parameters_json = "{}", .execute = metadataTool });
@@ -9750,7 +9752,7 @@ test "a child agent's calls name its id and the agent that started it" {
         var options = testOptions(&.{});
         options.registry = &registry;
         options.session_id = session_id;
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         options.session_dir = tmp.dir;
         var harness: Harness = undefined;
@@ -9788,10 +9790,10 @@ test "the calls of the session and of its child agents keep long output in the d
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         for ([_]?tools.Context.Spill{
             .{ .dir = tmp.dir, .sub_path = "id/output", .path = "/s/id/output" },
@@ -9904,7 +9906,7 @@ test "restart during a reply latches until the turn finishes, then runs hook" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var restart: FailingRestart = .{ .io = io };
         var options = testOptions(&.{});
@@ -9934,7 +9936,7 @@ test "a second restart without force does not interrupt a running turn" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var restart: FailingRestart = .{ .io = io };
         var options = testOptions(&.{});
@@ -9995,7 +9997,7 @@ test "restart during a tool-call turn waits for tool results and logs resume in 
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, "20261202T190000-01234567", tmp.path());
@@ -10038,12 +10040,12 @@ test "restart while a child agent runs latches until the child finishes and logs
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, "20261202T190001-01234567", tmp.path());
 
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -10097,11 +10099,11 @@ test "restart pauses a multi-turn child agent at turn boundary and resumes it wi
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const sid = "20261202T190009-01234567";
 
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const root_file = try arena.print("{s}.jsonl", .{sid});
@@ -10279,11 +10281,11 @@ test "a restart resumes a job in a continue step with its id once its tool is av
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const sid = "20261211T190001-01234567";
 
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
@@ -10413,11 +10415,11 @@ test "forced restart stops a continuing job and records no continuing jobs in th
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const sid = "20261211T190002-01234567";
 
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const root_file = try arena.print("{s}.jsonl", .{sid});
@@ -10521,11 +10523,11 @@ test "restart preserves idle child's resuming continuing job before parent agent
 
     const io = testing.io;
     {
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const sid = "20261211T190003-01234567";
 
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const root_file = try arena.print("{s}.jsonl", .{sid});
@@ -10656,13 +10658,13 @@ test "background lua job yields at sleep safe point on restart and records gener
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const sid = "20261202T190010-01234567";
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, sid, tmp.path());
 
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var builder: Registry.Builder = try .init(arena);
@@ -10713,13 +10715,13 @@ test "background lua job waiting in job__wait yields on restart once child pause
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const sid = "20261202T190011-01234567";
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, sid, tmp.path());
 
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -10793,13 +10795,13 @@ test "pending restart waits for non-yieldable job before yielding sleeping lua j
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const sid = "20261202T190012-01234567";
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, sid, tmp.path());
 
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var builder: Registry.Builder = try .init(arena);
@@ -10873,7 +10875,7 @@ test "pending restart waits for a non-yieldable startCall tool before yielding a
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const sid = "20261202T190014-01234567";
         const journal = try testing.allocator.create(Journal);
@@ -10902,7 +10904,7 @@ test "pending restart waits for a non-yieldable startCall tool before yielding a
             .ctx = &busy,
         };
 
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var builder: Registry.Builder = try .init(arena);
@@ -11134,7 +11136,7 @@ test "in-place reload reclaims retired generations once the loop reaches a safe 
 
         var guard_alloc: helpers.GuardAllocator = .init(testing.allocator, io);
         defer guard_alloc.deinit();
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var spy: HookSpy = .{ .gpa = testing.allocator };
         defer spy.deinit();
@@ -11309,7 +11311,7 @@ test "in-place reload waits to reclaim retired generations while a continuing jo
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var waiter: Waiter = .{ .io = io };
@@ -11631,11 +11633,11 @@ test "prompts submitted while a restart waits on a background job stay queued an
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, "20261202T190005-01234567", tmp.path());
@@ -11689,11 +11691,11 @@ test "cancelling a pending restart clears status, runs queued prompts, and does 
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, "20261202T190006-01234567", tmp.path());
@@ -11783,7 +11785,7 @@ test "forced restart interrupts an active reply with interrupted by restart and 
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, "20261202T190002-01234567", tmp.path());
@@ -11820,7 +11822,7 @@ test "resume_run sends the next request on startup when history ends in a tool r
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var history: Journal.History = .empty;
         errdefer Journal.deinitHistory(testing.allocator, &history);
@@ -12228,7 +12230,7 @@ test "a second UI attaches while the first stays attached, and both get the sess
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var second: EventLog = .{ .io = io, .skip = protocol_testing.isState };
         defer second.deinit();
@@ -12256,7 +12258,7 @@ test "detach is the last message on a sink while the run continues for the next 
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var next: EventLog = .{ .io = io, .skip = protocol_testing.isState };
@@ -12337,7 +12339,7 @@ test "a detach from a client that is not attached is answered and leaves the att
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var harness: Harness = undefined;
         try harness.init(io, &.{.{ .text = &.{"pong"} }});
@@ -12362,7 +12364,7 @@ test "the first request holds the system prompt, the prompt and every tool" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var registry = try Registry.builtin(testing.allocator);
+        var registry: Registry = try .builtin(testing.allocator);
         defer registry.deinit(testing.allocator);
         var options = testOptions(&.{});
         options.registry = &registry;
@@ -12391,10 +12393,10 @@ test "a tool call runs and its result goes back to the model" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var dir = try tools.TestDir.init(io);
+        var dir: tools.TestDir = try .init(io);
         defer dir.deinit();
         const path = try dir.path("out.txt");
         const args = try std.json.Stringify.valueAlloc(arena, .{ .path = path, .content = "hi" }, .{});
@@ -12447,7 +12449,7 @@ fn echoTool(tool: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator,
 
 test "registered tool runs and sends its result to UI and model" {
     const io = testing.io;
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var builder: Registry.Builder = try .init(arena);
@@ -12510,7 +12512,7 @@ test "a namespaced tool reaches UIs with a dot and the model with its own name" 
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const Quiet = struct {
@@ -12537,7 +12539,7 @@ test "a namespaced tool reaches UIs with a dot and the model with its own name" 
         );
         const registry = builder.registry();
 
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
@@ -12613,7 +12615,7 @@ fn waitForStop(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocato
 
 /// Waits until the actions of the core that can run now are `names`.
 fn expectActions(harness: *Harness, names: []const []const u8) !void {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     for (0..2000) |_| {
         _ = arena_state.reset(.retain_capacity);
@@ -12658,7 +12660,7 @@ test "a running call lists its actions, which run only with its call id" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var builder: Registry.Builder = try .init(arena);
@@ -12725,7 +12727,7 @@ test "a child agent lists and triggers the actions of its running call" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -12882,7 +12884,7 @@ test "history entries keep journal record ids across compaction and resume" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
@@ -13347,11 +13349,11 @@ test "a root and its child agent read the place of the root's directory" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const base = buf[0..try tmp.dir.realPath(io, &buf)];
@@ -13475,11 +13477,11 @@ test "a root and its child agent read the place of the root's directory" {
 
 test "a cd moves the agent to the place of another directory and its later child agents with it" {
     const io = testing.io;
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try helpers.TempDir.init(io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const base = buf[0..try tmp.dir.realPath(io, &buf)];
@@ -13600,11 +13602,11 @@ test "a cd out of the writable directories asks, and an allow for the session as
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const base = buf[0..try tmp.dir.realPath(io, &buf)];
@@ -13640,7 +13642,7 @@ test "a cd out of the writable directories asks, and an allow for the session as
         };
         var places: Places = .{ .io = io, .arena = arena };
         const work_limits = try places.limitsOf(arena, work);
-        const registry = try Registry.builtin(arena);
+        const registry: Registry = try .builtin(arena);
 
         var options = testOptions(&.{});
         options.cwd = work;
@@ -13678,11 +13680,11 @@ test "a cd out of the writable directories asks, and an allow for the session as
 
 test "cd through a symlink pointing outside the working directory asks the user" {
     const io = testing.io;
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try helpers.TempDir.init(io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const base = buf[0..try tmp.dir.realPath(io, &buf)];
@@ -13698,7 +13700,7 @@ test "cd through a symlink pointing outside the working directory asks the user"
         .cwd = work,
         .policy = try sandbox.build(arena, io, &.{spec}, .{ .cwd = work }, &problems),
     };
-    const registry = try Registry.builtin(arena);
+    const registry: Registry = try .builtin(arena);
 
     var options = testOptions(&.{});
     options.cwd = work;
@@ -13726,11 +13728,11 @@ test "a UI cd moves the root agent and changes the header of a session with no f
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const base = buf[0..try tmp.dir.realPath(io, &buf)];
@@ -13791,11 +13793,11 @@ test "a cd runs the change_directory hooks with the old and new directory and th
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const base = buf[0..try tmp.dir.realPath(io, &buf)];
@@ -13924,11 +13926,11 @@ test "a UI cd finishes its change_directory hooks before the next run starts" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const base = buf[0..try tmp.dir.realPath(io, &buf)];
@@ -13968,7 +13970,7 @@ test "a UI cd finishes its change_directory hooks before the next run starts" {
         };
         var order: Order = .{ .io = io };
 
-        var registry = try Registry.builtin(arena);
+        var registry: Registry = try .builtin(arena);
         registry.hooks = &.{.{
             .name = "test",
             .ctx = &order,
@@ -13999,11 +14001,11 @@ test "the tools of an agent use the limits of its place" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const base = buf[0..try tmp.dir.realPath(io, &buf)];
@@ -14046,7 +14048,7 @@ test "the tools of an agent use the limits of its place" {
         };
         var places: Places = .{ .io = io, .arena = arena };
         const work_limits = try places.limitsOf(arena, work);
-        const registry = try Registry.builtin(arena);
+        const registry: Registry = try .builtin(arena);
 
         var options = testOptions(&.{});
         options.cwd = work;
@@ -15080,7 +15082,7 @@ test "run hooks mutate requests without changing session prompt, block calls and
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var state: RunHook = .{};
@@ -15163,7 +15165,7 @@ test "an interrupt during the tool_call hooks answers the call without running i
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var held: HeldCall = .{ .io = io };
@@ -15235,7 +15237,7 @@ test "an interrupt during run_start hooks ends the run after they finish" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var gate: StartGate = .{ .io = io };
         var builder: Registry.Builder = try .init(arena_state.allocator());
@@ -15276,7 +15278,7 @@ test "tool removed by turn_start hook is hidden from prompt and blocked if calle
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var builder: Registry.Builder = try .init(arena_state.allocator());
         try builder.hook(.{ .name = "hide", .turn_start = hideBash });
@@ -15381,7 +15383,7 @@ test "turn_start and turn_end pair around each turn across tool calls, interrupt
             }
         };
 
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var trace_state: Trace = .{ .io = io };
         defer trace_state.events.deinit(testing.allocator);
@@ -15461,7 +15463,7 @@ test "compaction does not run turn_start or turn_end hooks" {
             }
         };
 
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var counter: Counter = .{};
         var builder: Registry.Builder = try .init(arena_state.allocator());
@@ -15497,10 +15499,10 @@ test "each call in one reply gets its own result" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var dir = try tools.TestDir.init(io);
+        var dir: tools.TestDir = try .init(io);
         defer dir.deinit();
         const first_path = try dir.path("first.txt");
         const second_path = try dir.path("second.txt");
@@ -15589,7 +15591,7 @@ test "agent__spawn errors return at once and start no agent" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -15638,7 +15640,7 @@ test "a child agent at the depth limit runs in a fresh context without agent__sp
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -15702,7 +15704,7 @@ test "the root agent has the prompt and tools of the default agent" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -15732,7 +15734,7 @@ test "an agent with no model of its own runs on its parent's model and level" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -15801,7 +15803,7 @@ test "a choice for a child agent changes only that child agent's model" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const Pick = struct {
@@ -15854,7 +15856,7 @@ test "a prompt to a running child agent waits in its queue and runs after its tu
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -15944,7 +15946,7 @@ fn promptQuiescentChild(io: std.Io, unload: Core.Unload) !PromptedChild {
     };
     errdefer result.arena.deinit();
     const arena = result.arena.allocator();
-    var tmp = try helpers.TempDir.init(io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "sessions");
     const sessions_dir = try tmp.dir.openDir(io, "sessions", .{ .iterate = true });
@@ -16037,10 +16039,10 @@ test "a prompt to a quiescent grandchild while its parent finishes runs the gran
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         try tmp.dir.createDirPath(io, "sessions");
         const sessions_dir = try tmp.dir.openDir(io, "sessions", .{ .iterate = true });
@@ -16131,7 +16133,7 @@ test "a connection subscribed to two agents gets both transcripts, each tagged w
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -16189,7 +16191,7 @@ test "a subscriber to a child agent gets the child agent's start, run state and 
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -16245,7 +16247,7 @@ test "an agent's notice reaches each connection subscribed to that agent once" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -16296,7 +16298,7 @@ test "every UI gets each agent's model and level in agent_started and agent_upda
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -16354,7 +16356,7 @@ test "a UI that is not subscribed to a child agent gets its run state" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -16405,7 +16407,7 @@ test "a subscriber to a child agent gets its actions, and its interrupt ends the
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -16456,7 +16458,7 @@ test "a child agent's retry discards its streamed text for its subscribers only"
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -16498,7 +16500,7 @@ test "a child agent with agent__spawn starts a child agent above the depth limit
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -16563,7 +16565,7 @@ test "the system prompt shows the agent namespace description once" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -16586,7 +16588,7 @@ test "jig.limits.depth 0 leaves out every agent tool" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -16611,7 +16613,7 @@ test "jig.limits.agents caps active child agents, and a child agent started outs
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -16714,7 +16716,7 @@ test "concurrent spawns cannot exceed jig.limits.agents" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -16737,7 +16739,7 @@ test "concurrent spawns cannot exceed jig.limits.agents" {
             result: Core.SpawnResult = undefined,
 
             fn run(self: *Self) void {
-                var local = std.heap.ArenaAllocator.init(testing.allocator);
+                var local: std.heap.ArenaAllocator = .init(testing.allocator);
                 defer local.deinit();
                 const res = self.core.spawnFrom(local.allocator(), self.core.id, "worker", null, "task", null);
                 self.result = switch (res) {
@@ -16778,7 +16780,7 @@ test "parallel disallowed tool calls do not run in a child agent" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -16832,7 +16834,7 @@ test "an agent call sends the task as a message from the caller, and the child a
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -16878,10 +16880,10 @@ test "a lua script with background = false runs agent__spawn and agent__message 
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         try tmp.dir.createDirPath(io, "sessions");
         const sessions_dir = try tmp.dir.openDir(io, "sessions", .{ .iterate = true });
@@ -16944,7 +16946,7 @@ test "a lua script call of agent__spawn starts a parent-owned job that wakes the
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -16993,10 +16995,10 @@ test "background lua nests its tool calls under the lua call and not its child a
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var dir = try tools.TestDir.init(io);
+        var dir: tools.TestDir = try .init(io);
         defer dir.deinit();
         const file_path = try dir.write("note.txt", "hello\n");
         const read_args = try std.json.Stringify.valueAlloc(arena, .{ .path = file_path }, .{});
@@ -17075,10 +17077,10 @@ test "a root replay during background lua shows the nested agent call and not th
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var dir = try tools.TestDir.init(io);
+        var dir: tools.TestDir = try .init(io);
         defer dir.deinit();
         const file_path = try dir.write("note.txt", "hello\n");
         const read_args = try std.json.Stringify.valueAlloc(arena, .{ .path = file_path }, .{});
@@ -17178,10 +17180,10 @@ test "a child replay during background lua matches live nested call parent ids" 
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var dir = try tools.TestDir.init(io);
+        var dir: tools.TestDir = try .init(io);
         defer dir.deinit();
         const file_path = try dir.write("note.txt", "hello\n");
         const journal = try testing.allocator.create(Journal);
@@ -17282,10 +17284,10 @@ test "a root replay while a detached agent from lua runs shows its nested call a
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var dir = try tools.TestDir.init(io);
+        var dir: tools.TestDir = try .init(io);
         defer dir.deinit();
         const file_path = try dir.write("note.txt", "hello\n");
         const read_args = try std.json.Stringify.valueAlloc(arena, .{ .path = file_path }, .{});
@@ -17381,7 +17383,7 @@ test "agent prompt includes lua guidance only when lua is enabled" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -17424,10 +17426,10 @@ test "a new child agent skips ids whose files exist" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         try tmp.dir.createDirPath(io, session_id ++ "/agents");
         try tmp.dir.writeFile(io, .{ .sub_path = session_id ++ "/agents/1.jsonl", .data = "" });
@@ -17469,10 +17471,10 @@ test "restoring more unreadable child session files than the event queue holds d
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         try tmp.dir.createDirPath(io, session_id ++ "/agents");
         const count = @typeInfo(@FieldType(Core, "events_buffer")).array.len + 6;
@@ -17522,7 +17524,7 @@ test "the job of an agent__spawn call shows the child agent's activity as its pr
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -17565,7 +17567,7 @@ test "parallel child agent calls run concurrently and each reply names its agent
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -17621,7 +17623,7 @@ test "a child agent with running child agents ends after their replies" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -17663,10 +17665,10 @@ test "a child agent with running child agents ends after their replies" {
 
 test "a child agent waits for its background job and gets its end event" {
     const io = testing.io;
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(io);
+    var dir: tools.TestDir = try .init(io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
     var jobs: Jobs = .init(testing.allocator, io);
@@ -17725,10 +17727,10 @@ test "a child agent waits for its background job and gets its end event" {
 
 test "an event for a child agent waits while it compacts and starts a run after" {
     const io = testing.io;
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(io);
+    var dir: tools.TestDir = try .init(io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
     var jobs: Jobs = .init(testing.allocator, io);
@@ -17806,10 +17808,10 @@ test "an event for a child agent waits while it compacts and starts a run after"
 
 test "a stopped child agent's background job event is dropped" {
     const io = testing.io;
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(io);
+    var dir: tools.TestDir = try .init(io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
     var jobs: Jobs = .init(testing.allocator, io);
@@ -17868,10 +17870,10 @@ test "a stopped child agent's background job event is dropped" {
 
 test "stop ends an idle child agent waiting on a background job" {
     const io = testing.io;
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(io);
+    var dir: tools.TestDir = try .init(io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
     var jobs: Jobs = .init(testing.allocator, io);
@@ -17927,7 +17929,7 @@ test "any allowed tool called with background=true wakes its agent with its resu
                 return tools.plainResult(arena, "finished remote call", false);
             }
         };
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var work: Work = .{};
@@ -17978,10 +17980,10 @@ test "a message to a quiescent child agent runs it with its history in its worki
 }
 
 fn messageQuiescentChild(io: std.Io, unload: Core.Unload) !void {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(io);
+    var dir: tools.TestDir = try .init(io);
     defer dir.deinit();
     try dir.tmp.dir.createDirPath(io, "sessions");
     try dir.tmp.dir.createDirPath(io, "work/sub");
@@ -18083,7 +18085,7 @@ const UnloadDir = struct {
     sessions: std.Io.Dir,
 
     fn init(io: std.Io, options: *Core.Options, unload: Core.Unload) !UnloadDir {
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         errdefer tmp.cleanup();
         try tmp.dir.createDirPath(io, "sessions");
         const sessions = try tmp.dir.openDir(io, "sessions", .{ .iterate = true });
@@ -18101,7 +18103,7 @@ const UnloadDir = struct {
 };
 
 fn messageLines(io: std.Io, unload: Core.Unload) !void {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var jobs: Jobs = .init(testing.allocator, io);
@@ -18111,7 +18113,7 @@ fn messageLines(io: std.Io, unload: Core.Unload) !void {
     var options = testOptions(&.{});
     options.registry = &registry;
     options.jobs = &jobs;
-    var store = try UnloadDir.init(io, &options, unload);
+    var store: UnloadDir = try .init(io, &options, unload);
     defer store.deinit();
 
     // A job's end must come after its owner's request, or that request takes it and a step is left over.
@@ -18196,7 +18198,7 @@ test "two messages to a running child agent join the job that waits for it, whic
 }
 
 fn messagesJoin(io: std.Io, unload: Core.Unload) !void {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var jobs: Jobs = .init(testing.allocator, io);
@@ -18206,7 +18208,7 @@ fn messagesJoin(io: std.Io, unload: Core.Unload) !void {
     var options = testOptions(&.{});
     options.registry = &registry;
     options.jobs = &jobs;
-    var store = try UnloadDir.init(io, &options, unload);
+    var store: UnloadDir = try .init(io, &options, unload);
     defer store.deinit();
 
     var child_runs: std.Io.Event = .unset;
@@ -18273,7 +18275,7 @@ test "a message makes a job only for a recipient below the sender, and wakes no 
 }
 
 fn messageOwnership(io: std.Io, unload: Core.Unload) !void {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var jobs: Jobs = .init(testing.allocator, io);
@@ -18283,7 +18285,7 @@ fn messageOwnership(io: std.Io, unload: Core.Unload) !void {
     var options = testOptions(&.{});
     options.registry = &registry;
     options.jobs = &jobs;
-    var store = try UnloadDir.init(io, &options, unload);
+    var store: UnloadDir = try .init(io, &options, unload);
     defer store.deinit();
 
     // A job's end must come after its owner's request, or that request takes it and a step is left over.
@@ -18369,7 +18371,7 @@ test "wait, interrupt, stop and an interrupting message follow the permission ru
 }
 
 fn operationPermissions(io: std.Io, unload: Core.Unload) !void {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var jobs: Jobs = .init(testing.allocator, io);
@@ -18379,7 +18381,7 @@ fn operationPermissions(io: std.Io, unload: Core.Unload) !void {
     var options = testOptions(&.{});
     options.registry = &registry;
     options.jobs = &jobs;
-    var store = try UnloadDir.init(io, &options, unload);
+    var store: UnloadDir = try .init(io, &options, unload);
     defer store.deinit();
 
     // A job's end must come after its owner's request, or that request takes it and a step is left over.
@@ -18536,7 +18538,7 @@ test "agent__message with interrupt steers a running child agent" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -18591,7 +18593,7 @@ test "agent__interrupt ends a child agent's run and returns its queued prompts" 
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var jobs: Jobs = .init(testing.allocator, io);
@@ -18649,10 +18651,10 @@ test "stop action on an idle agent stops its bash job and the child agent whose 
 }
 
 fn stopRequest(io: std.Io, unload: Core.Unload) !void {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(io);
+    var dir: tools.TestDir = try .init(io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
     var jobs: Jobs = .init(testing.allocator, io);
@@ -18664,7 +18666,7 @@ fn stopRequest(io: std.Io, unload: Core.Unload) !void {
     options.cwd = dir.root;
     options.environ = testing.environ;
     options.jobs = &jobs;
-    var store = try UnloadDir.init(io, &options, unload);
+    var store: UnloadDir = try .init(io, &options, unload);
     defer store.deinit();
     const bash_call = try std.json.Stringify.valueAlloc(
         arena,
@@ -18850,7 +18852,7 @@ test "root messaging a grandchild waits for it in a job without waking its paren
 }
 
 fn grandchildMessage(io: std.Io, unload: Core.Unload) !void {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var jobs: Jobs = .init(testing.allocator, io);
@@ -18860,7 +18862,7 @@ fn grandchildMessage(io: std.Io, unload: Core.Unload) !void {
     var options = testOptions(&.{});
     options.registry = &registry;
     options.jobs = &jobs;
-    var store = try UnloadDir.init(io, &options, unload);
+    var store: UnloadDir = try .init(io, &options, unload);
     defer store.deinit();
 
     var gate: std.Io.Event = .unset;
@@ -18922,7 +18924,7 @@ test "stop on an agent stops every busy agent below it, and interrupt leaves the
 }
 
 fn stopReach(io: std.Io, unload: Core.Unload, first: enum { stop, interrupt }) !void {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var jobs: Jobs = .init(testing.allocator, io);
@@ -18932,7 +18934,7 @@ fn stopReach(io: std.Io, unload: Core.Unload, first: enum { stop, interrupt }) !
     var options = testOptions(&.{});
     options.registry = &registry;
     options.jobs = &jobs;
-    var store = try UnloadDir.init(io, &options, unload);
+    var store: UnloadDir = try .init(io, &options, unload);
     defer store.deinit();
 
     // A job's end must come after its owner's request, or that request takes it and a step is left over.
@@ -19013,7 +19015,7 @@ test "interrupt returns typed prompts, and the agent reads agent messages after 
 }
 
 fn interruptReturns(io: std.Io, unload: Core.Unload) !void {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var jobs: Jobs = .init(testing.allocator, io);
@@ -19023,7 +19025,7 @@ fn interruptReturns(io: std.Io, unload: Core.Unload) !void {
     var options = testOptions(&.{});
     options.registry = &registry;
     options.jobs = &jobs;
-    var store = try UnloadDir.init(io, &options, unload);
+    var store: UnloadDir = try .init(io, &options, unload);
     defer store.deinit();
 
     var harness: Harness = undefined;
@@ -19115,7 +19117,7 @@ fn interruptReturns(io: std.Io, unload: Core.Unload) !void {
 
 test "messaging a child agent with no model selected holds without opening a wait job" {
     const io = testing.io;
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var jobs: Jobs = .init(testing.allocator, io);
@@ -19157,7 +19159,7 @@ test "a prompt queued on a child agent at run end keeps its owner job active unt
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var jobs: Jobs = .init(testing.allocator, io);
@@ -19167,7 +19169,7 @@ test "a prompt queued on a child agent at run end keeps its owner job active unt
         var options = testOptions(&.{});
         options.registry = &registry;
         options.jobs = &jobs;
-        var store = try UnloadDir.init(io, &options, .immediately);
+        var store: UnloadDir = try .init(io, &options, .immediately);
         defer store.deinit();
 
         var child_hold: std.Io.Event = .unset;
@@ -19214,10 +19216,10 @@ test "a prompt queued on a child agent at run end keeps its owner job active unt
 
 test "interrupting a running agent leaves its running bash job alive" {
     const io = testing.io;
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(io);
+    var dir: tools.TestDir = try .init(io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
     var jobs: Jobs = .init(testing.allocator, io);
@@ -19264,7 +19266,7 @@ test "readHistory and setTitle work on an unloaded quiescent child agent" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var jobs: Jobs = .init(testing.allocator, io);
@@ -19274,7 +19276,7 @@ test "readHistory and setTitle work on an unloaded quiescent child agent" {
         var options = testOptions(&.{});
         options.registry = &registry;
         options.jobs = &jobs;
-        var store = try UnloadDir.init(io, &options, .immediately);
+        var store: UnloadDir = try .init(io, &options, .immediately);
         defer store.deinit();
 
         var gate: std.Io.Event = .unset;
@@ -19443,10 +19445,10 @@ test "a message reaches a running child agent, a message to an unknown number fa
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         var jobs: Jobs = .init(testing.allocator, io);
         defer jobs.deinit();
@@ -19516,7 +19518,7 @@ test "a message to a running child agent reaches it at its next turn boundary an
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -19581,7 +19583,7 @@ test "a child agent's message to its parent runs the parent with the post and ma
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -19644,7 +19646,7 @@ test "when job limit is full, agent__message to parent succeeds while agent__spa
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -19700,10 +19702,10 @@ test "when job limit is full, agent__message to parent succeeds while agent__spa
 
 test "job and agent ids use separate counters and agent ids advance past existing journals on resume" {
     const io = testing.io;
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(io);
+    var dir: tools.TestDir = try .init(io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
     const sid = "20260102T030405-0123abcd";
@@ -19770,10 +19772,10 @@ test "job and agent ids use separate counters and agent ids advance past existin
 
 test "background jobs emit lifecycle messages, attach snapshots, replay tails, and removal notices" {
     const io = testing.io;
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(io);
+    var dir: tools.TestDir = try .init(io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
 
@@ -19885,10 +19887,10 @@ test "background jobs emit lifecycle messages, attach snapshots, replay tails, a
 
 test "the root and a child agent are idle while their jobs run and quiescent after" {
     const io = testing.io;
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(io);
+    var dir: tools.TestDir = try .init(io);
     defer dir.deinit();
     const fifos = dir.call("bash", .{ .command = "mkfifo gate0 gate1", .timeout = 10, .cwd = dir.root });
     try testing.expect(!fifos.is_error);
@@ -19975,7 +19977,7 @@ test "a prompt queued when a run ends starts the next run without an idle state 
         try harness.waitQuiescent("s");
         try harness.log.waitForState("s", .idle);
 
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const states = try harness.log.states(arena_state.allocator(), "s");
         const running = std.mem.findScalar(protocol_testing.State, states, .running).?;
@@ -19986,10 +19988,10 @@ test "a prompt queued when a run ends starts the next run without an idle state 
 
 test "an interrupt of an agent without a run is a no-op and leaves its jobs running" {
     const io = testing.io;
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(io);
+    var dir: tools.TestDir = try .init(io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
 
@@ -20035,10 +20037,10 @@ test "an interrupt of an agent without a run is a no-op and leaves its jobs runn
 
 test "job_stop from any client stops a running job and validates job ids" {
     const io = testing.io;
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(io);
+    var dir: tools.TestDir = try .init(io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
 
@@ -20117,10 +20119,10 @@ test "background jobs use the tool call summary for generic tools and bash, and 
             };
         }
     };
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(io);
+    var dir: tools.TestDir = try .init(io);
     defer dir.deinit();
     const sub = try dir.write("sub/marker.txt", "ok");
     const sub_dir = std.Io.Dir.path.dirname(sub).?;
@@ -20276,7 +20278,7 @@ test "a nested child agent's reply goes to the agent that started it, whatever i
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -20372,7 +20374,7 @@ test "all tool calls in one reply run concurrently" {
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
 
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var state: State = .{};
@@ -20430,7 +20432,7 @@ test "each agent holds the state of its own run" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var kinds: tools.agent.Agents = .{};
         const registry = try agentRegistry(arena_state.allocator(), &kinds);
@@ -20477,7 +20479,7 @@ test "an interrupt ends the run of any agent and leaves the agents below it runn
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
         for ([_]?[]const u8{ null, "s/1" }) |target| {
-            var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
             defer arena_state.deinit();
             var runs: AgentRuns = .{ .io = io };
             const registry = try agentRunsRegistry(arena_state.allocator(), &runs);
@@ -20524,10 +20526,10 @@ test "after a restart, the child agents of the session's files are in the tree, 
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         try tmp.dir.createDirPath(io, "sessions");
         const sessions_dir = try tmp.dir.openDir(io, "sessions", .{ .iterate = true });
@@ -20642,10 +20644,10 @@ test "a message is a post from its sender, framed only in the model request, and
 }
 
 fn messageFromSender(io: std.Io, unload: Core.Unload) !void {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = try helpers.TempDir.init(io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "sessions");
     const sessions_dir = try tmp.dir.openDir(io, "sessions", .{ .iterate = true });
@@ -20722,7 +20724,7 @@ test "UIs learn when an agent joins the tree, and it stays after its work ends" 
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -20834,7 +20836,7 @@ test "agent_update updates an agent's title for every UI, updates status, persis
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const sid = "20260102T030405-0123abcd";
         const journal = try testing.allocator.create(Journal);
@@ -20927,7 +20929,7 @@ test "Core.chat resolves models, applies max_output and thinking, records usage,
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
@@ -20996,10 +20998,10 @@ test "invalid UTF-8 in a tool result reaches the model and the UI as U+FFFD" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var dir = try tools.TestDir.init(io);
+        var dir: tools.TestDir = try .init(io);
         defer dir.deinit();
         const path = try dir.write("latin1.txt", "caf\xe9\n");
         const args = try std.json.Stringify.valueAlloc(arena, .{ .path = path }, .{});
@@ -21029,7 +21031,7 @@ test "a failed tool call is a result for the model, not the end of the run" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var harness: Harness = undefined;
@@ -21199,10 +21201,10 @@ test "truncated and filtered replies answer tool calls without running them" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var dir = try tools.TestDir.init(io);
+        var dir: tools.TestDir = try .init(io);
         defer dir.deinit();
         const args = try std.json.Stringify.valueAlloc(
             arena,
@@ -21271,7 +21273,7 @@ test "abnormal reply endings and provider errors end the run with an error notic
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const Case = struct { step: Scripted.Step, tags: []const Tag, notice: []const u8 };
@@ -21335,7 +21337,7 @@ test "an interrupt while streaming keeps the partial text without the thinking" 
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var harness: Harness = undefined;
@@ -21389,10 +21391,10 @@ test "an interrupt that the provider does not report keeps the text and drops th
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var dir = try tools.TestDir.init(io);
+        var dir: tools.TestDir = try .init(io);
         defer dir.deinit();
         const args = try std.json.Stringify.valueAlloc(
             arena,
@@ -21448,10 +21450,10 @@ test "an interrupt that the provider does not report keeps the text and drops th
 
 test "an interrupt during a tool call keeps its own result" {
     const io = testing.io;
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(io);
+    var dir: tools.TestDir = try .init(io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo started", .timeout = 10, .cwd = dir.root }).is_error);
     const slow = try std.json.Stringify.valueAlloc(
@@ -21470,7 +21472,7 @@ test "an interrupt during a tool call keeps its own result" {
     }, options);
     defer harness.deinit();
 
-    const started = std.Io.Timestamp.now(io, .awake);
+    const started: std.Io.Timestamp = .now(io, .awake);
     try harness.submit("go");
     try waitForLine(io, dir.tmp.dir, "started");
     try harness.log.waitFor(.tool_output, 1);
@@ -21517,7 +21519,7 @@ test "thinking and the state of the provider go back to the model with their rep
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var harness: Harness = undefined;
@@ -21974,7 +21976,7 @@ test "stop ends a child agent that waits for a pending model along with its idle
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var gate: RunGate = .{ .io = io, .id = "s/2" };
@@ -22027,7 +22029,7 @@ test "subscribing after a detached interrupt delivers the notice once and return
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var second: EventLog = .{ .io = io, .skip = protocol_testing.isState };
@@ -22439,7 +22441,7 @@ test "each request reports its usage, what each model used in the session and it
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var harness: Harness = undefined;
@@ -22499,7 +22501,7 @@ test "an agent's usage counts its child agents' and keeps its own context size" 
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -22563,7 +22565,7 @@ test "usage arrives after the reply it belongs to and before the tool results" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var harness: Harness = undefined;
@@ -22605,7 +22607,7 @@ test "a model without a price leaves its use out of the cost until it has a pric
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var harness: Harness = undefined;
@@ -22640,7 +22642,7 @@ test "an interrupted request and a failed request still report their usage" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var harness: Harness = undefined;
@@ -22752,7 +22754,7 @@ test "the run hooks fire for each agent's run and name its agent" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var runs: AgentRuns = .{ .io = io };
@@ -22787,7 +22789,7 @@ test "a before_run_end hook continues a child agent's run" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var runs: AgentRuns = .{ .io = io, .again = "s/1" };
@@ -22838,7 +22840,7 @@ test "a child agent interrupted during its run_start hooks ends its run" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var gate: ChildGate = .{ .io = io };
         var builder: Registry.Builder = try .init(arena_state.allocator());
@@ -22890,7 +22892,7 @@ test "a run_start hook can select the model of its agent" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var select: StartSelect = .{};
         var builder: Registry.Builder = try .init(arena_state.allocator());
@@ -22923,7 +22925,7 @@ test "prompts queued during the last reply of a run continue the run" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var counts: RunCounts = .{};
@@ -23020,7 +23022,7 @@ test "a before_run_end hook continues the run with its prompt" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var counts: RunCounts = .{};
@@ -23075,7 +23077,7 @@ test "before_run_end hooks continue any agent's run a limited number of times in
             .{ .agent = "s/1", .steps = &(.{ call, first_look } ++ looks ++ waits), .runs = 2 },
         };
         for (cases) |case| {
-            var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
             defer arena_state.deinit();
             var continuer: Continuer = .{ .left = .init(1000) };
             var builder: Registry.Builder = try .init(arena_state.allocator());
@@ -23146,7 +23148,7 @@ test "a new run of any agent resets how often before_run_end hooks continued it"
             .{ .agent = "s/1", .steps = &(tree ++ looks ++ .{done}) },
         };
         for (cases) |case| {
-            var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
             defer arena_state.deinit();
             var continuer: Continuer = .{ .left = .init(1000) };
             var builder: Registry.Builder = try .init(arena_state.allocator());
@@ -23196,7 +23198,7 @@ test "an interrupted run ends without the before_run_end hooks" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var counts: RunCounts = .{};
@@ -23250,7 +23252,7 @@ test "a prompt queued during before_run_end hooks continues the run" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var counts: RunCounts = .{};
@@ -23331,7 +23333,7 @@ test "tool activity text reaches current and attaching UIs without persisting ac
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var stating: Stating = .{ .io = io };
         var builder: Registry.Builder = try .init(arena_state.allocator());
@@ -23404,7 +23406,7 @@ test "a UI that attaches during a run gets the activity, and a repeated activity
             }
         };
 
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var repeating: Repeating = .{ .io = io };
         var builder: Registry.Builder = try .init(arena_state.allocator());
@@ -23457,10 +23459,10 @@ test "prompts submitted during a call join the next request of the same run, in 
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
@@ -23529,7 +23531,7 @@ test "an interrupt during a call returns the prompts that wait for its next requ
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var blocker: Blocker = .{ .io = io };
@@ -23568,7 +23570,7 @@ test "recall returns queued prompts to editor while run continues" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var blocker: Blocker = .{ .io = io };
@@ -23645,7 +23647,7 @@ test "send_now interrupts a running tool call and sends queued prompts in the sa
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
@@ -23750,7 +23752,7 @@ test "post shows a post in live UI and replay unless only the agent receives it"
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, "20261210T120000-abcdef01", tmp.path());
@@ -23877,7 +23879,7 @@ test "post with an unknown agent or invalid options delivers to no agent" {
         try testing.expectEqual(.ok, try harness.roundTrip(try owned_mem.dupe(testing.allocator, Request.Method{
             .post = .{ .agents = &.{harness.core.id}, .name = "ci.metric", .data = .{ .text = "{\"n\":1}" } },
         })));
-        var snap_arena = std.heap.ArenaAllocator.init(testing.allocator);
+        var snap_arena: std.heap.ArenaAllocator = .init(testing.allocator);
         defer snap_arena.deinit();
         const snaps = try harness.core.root.snapshotHistory(snap_arena.allocator(), null, false);
         try testing.expectEqual(@as(usize, 1), snaps.len);
@@ -23894,7 +23896,7 @@ test "a post that runs out of memory for one recipient reaches no agent" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var jobs: Jobs = .init(testing.allocator, io);
@@ -23943,7 +23945,7 @@ test "post to an agent whose event list is full is refused with busy" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var harness: Harness = undefined;
@@ -23996,7 +23998,7 @@ test "post reaches every agent it names" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -24039,7 +24041,7 @@ test "a deferred post to a quiescent child ignores the agent limit and creates n
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var kinds: tools.agent.Agents = .{};
@@ -24180,7 +24182,7 @@ test "a post to an agent whose event list is full is refused" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var harness: Harness = undefined;
@@ -24211,7 +24213,7 @@ test "interruptFrom takes a custom reason, and an interrupting post steers a run
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         {
@@ -24324,7 +24326,7 @@ test "an interrupt returns the queued prompts in order and runs none of them" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var harness: Harness = undefined;
@@ -24391,10 +24393,10 @@ test "an event with bytes that are not UTF-8 reaches the user, the provider and 
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
@@ -24438,7 +24440,7 @@ test "an event starts a run on an idle agent and goes into the history as an eve
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var harness: Harness = undefined;
@@ -24487,7 +24489,7 @@ test "an event during a run reaches the model in the same run, after the result 
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var raiser: Raiser = .{};
@@ -24528,7 +24530,7 @@ test "an event that comes as a run ends starts another request" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var raiser: Raiser = .{ .at_end = true };
@@ -24592,7 +24594,7 @@ test "retryable mid-stream failure discards partial output, retries and succeeds
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var harness: Harness = undefined;
@@ -24891,7 +24893,7 @@ test "after an interrupt, an event waits for the next prompt and comes before it
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var harness: Harness = undefined;
@@ -24987,10 +24989,10 @@ test "attach accept lists filter tool bodies per connection on live messages and
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "hello\nworld\n" });
         try tmp.dir.writeFile(io, .{ .sub_path = "pic.png", .data = "\x89PNG\r\n\x1a\n" });
@@ -25209,7 +25211,7 @@ test "replay paginates with before and limit and sets prepend and cursor" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
@@ -25304,7 +25306,7 @@ test "display tool saves artifacts, runs converters, negotiates per UI, and repl
             }
         };
 
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
@@ -25448,7 +25450,7 @@ test "prompt and tool_result images externalize to artifacts and hydrate on repl
         }
     };
 
-    var tmp = try helpers.TempDir.init(io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
     try journal.create(io, tmp.dir, session_id, "/work");
@@ -25528,7 +25530,7 @@ test "prompt and tool_result images externalize to artifacts and hydrate on repl
 
 test "display with surface broadcasts surface_updated, snapshots on attach, and restores from journal" {
     const io = testing.io;
-    var tmp = try helpers.TempDir.init(io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
@@ -25678,7 +25680,7 @@ test "display with surface broadcasts surface_updated, snapshots on attach, and 
 
 test "jig.ui.surfaces.set with data and actions persists, negotiates json, and enforces allowlist" {
     const io = testing.io;
-    var tmp = try helpers.TempDir.init(io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
@@ -25896,7 +25898,7 @@ test "jig.ui.surfaces.set with data and actions persists, negotiates json, and e
 
 test "non-persisted surfaces skip disk, persisted surfaces reuse body artifacts, and removals broadcast" {
     const io = testing.io;
-    var tmp = try helpers.TempDir.init(io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
 
     const html_body = [_]tools.content.Part{.{
@@ -26025,7 +26027,7 @@ test "non-persisted surfaces skip disk, persisted surfaces reuse body artifacts,
 
 test "persisted surface queued immediately before core.stop is flushed to journal" {
     const io = testing.io;
-    var tmp = try helpers.TempDir.init(io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
 
     const plain_body = [_]ui_content.Part{.{
@@ -26068,7 +26070,7 @@ test "concurrent jig.parallel display calls record cleanly without races" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
@@ -26149,7 +26151,7 @@ test "background lua script can call jig.tools.display for inline and surface up
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
@@ -26434,7 +26436,7 @@ test "tools.Runtime.JobsLease keeps owned_jobs alive until release during core.s
 
 test "lua tool jig.ui.surfaces and jig.ui.dialog work end-to-end" {
     const io = testing.io;
-    var tmp = try helpers.TempDir.init(io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
     try journal.create(io, tmp.dir, session_id, "/work");
@@ -26950,7 +26952,7 @@ test "unseen child notices stay out of root peers and flush to a late child subs
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
@@ -27001,7 +27003,7 @@ test "message with duplicate recipient numbers sends once" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
@@ -27151,7 +27153,7 @@ test "journalInfo returns a path that frees cleanly under the caller allocator" 
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         try tmp.dir.writeFile(io, .{ .sub_path = "s.jsonl", .data = "{}\n" });
 
@@ -27195,7 +27197,7 @@ test "streaming tool calls emit placeholder, progress, completed replacement, an
             };
         };
 
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var builder: Registry.Builder = try .init(arena_state.allocator());
         try builder.register(Echo.def);
@@ -27309,7 +27311,7 @@ test "slow streaming built-in tool call renders partial arguments live" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var builder: Registry.Builder = try .init(arena_state.allocator());
         for (tools.builtin) |tool| try builder.register(tool.*);
@@ -27403,7 +27405,7 @@ test "streaming hidden tool call never emits a placeholder when render_call retu
             };
         };
 
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         var builder: Registry.Builder = try .init(arena_state.allocator());
         try builder.register(Hidden.def);
@@ -27739,10 +27741,10 @@ test "a full event list send failure from an ancestor cleans up safely" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         var jobs: Jobs = .init(testing.allocator, io);
         defer jobs.deinit();
@@ -27798,10 +27800,10 @@ test "cancelling a pending restart resumes a paused run and runs waking posts" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, "20261202T190007-01234567", tmp.path());
@@ -27873,7 +27875,7 @@ test "a post held while no model is selected runs once a model is picked" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var options = testOptions(&.{});
@@ -28050,9 +28052,9 @@ test "agent_update cwd succeeds while idle cache warming is waiting and disarms 
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const base = buf[0..try tmp.dir.realPath(io, &buf)];
@@ -28186,7 +28188,7 @@ test "surface_remove request removes surfaces, broadcasts removal, persists, and
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const sid = "20260102T030405-0123abcd";
         const journal = try testing.allocator.create(Journal);
@@ -28262,10 +28264,10 @@ fn waitForStep(io: std.Io, script: *provider_testing.Scripted, step: usize) !pro
 }
 
 fn testIdleCompressRootAndChild(io: std.Io, unload: Core.Unload) !void {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = try helpers.TempDir.init(io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "sessions");
     const sessions_dir = try tmp.dir.openDir(io, "sessions", .{ .iterate = true });
@@ -28427,7 +28429,7 @@ test "idle compression pauses while root cache warming is active and arms once w
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         try tmp.dir.createDirPath(io, "sessions");
         const sessions_dir = try tmp.dir.openDir(io, "sessions", .{ .iterate = true });
@@ -28499,10 +28501,10 @@ test "posts respect visibility and wake on an idle agent, and replay shows only 
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         const journal = try testing.allocator.create(Journal);
         try journal.create(io, tmp.dir, session_id, "/work");
@@ -28623,7 +28625,7 @@ test "queue and interrupt delivery act on a running agent independently of wake"
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         {
@@ -28689,7 +28691,7 @@ test "a resumed session keeps posted entries in history" {
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
         const io = try sim.io(0);
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         defer tmp.cleanup();
         {
             const journal = try testing.allocator.create(Journal);
@@ -28700,7 +28702,7 @@ test "a resumed session keeps posted entries in history" {
             try harness.initOptions(io, &.{.{ .text = &.{"ok"} }}, options);
             defer harness.deinit();
             try harness.run("start");
-            var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
             defer arena_state.deinit();
             const data: Core.Sending.Payload = .{
                 .name = "test.sample",
@@ -28736,7 +28738,7 @@ test "a resumed session keeps posted entries in history" {
         defer resumed.deinit();
         try testing.expectEqual(@as(usize, 1), resumed.core.root.posts.items.len);
         try testing.expectEqualStrings("test.sample", resumed.core.root.posts.items[0].name);
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const full = (try resumed.core.readHistory(arena_state.allocator(), resumed.core.id, null, false)).?;
         try testing.expectEqual(@as(usize, 3), full.len);

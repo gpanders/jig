@@ -1,9 +1,8 @@
 //! Argument field types that carry their JSON schema options.
 
 const std = @import("std");
-
-const Stringify = std.json.Stringify;
 const WriterError = std.Io.Writer.Error;
+const Stringify = std.json.Stringify;
 
 pub const StringOptions = struct {
     description: []const u8,
@@ -752,7 +751,7 @@ const Limited = struct {
 };
 
 test "the model's schema leaves out lua-only properties and the visibility keyword" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const declared =
@@ -770,7 +769,7 @@ test "the model's schema leaves out lua-only properties and the visibility keywo
 }
 
 test "the background flag of a schema has a default and a boolean type" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const flag = "{\"type\":\"object\",\"properties\":{\"background\":{\"type\":\"boolean\",\"default\":true}}}";
@@ -800,7 +799,7 @@ test "the background flag of a schema has a default and a boolean type" {
 }
 
 test "stripBackground handles unicode-escaped background keys" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const enabled = try stripBackground(arena, "{\"\\u0062ackground\":true,\"a\":1}");
@@ -812,7 +811,7 @@ test "stripBackground handles unicode-escaped background keys" {
 }
 
 test "a property's visibility must be both or lua" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const valid = "{\"properties\":{\"a\":{\"visibility\":\"both\"},\"b\":{\"visibility\":\"lua\"}}}";
@@ -844,7 +843,7 @@ test "string length limits appear in the schema and the expected text" {
 }
 
 test "string length limits count characters, not bytes" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     for ([_][]const u8{ "\u{e9}\u{e9}", "\u{e9}\u{e9}\u{e9}" }) |value| {
@@ -867,7 +866,7 @@ test "a boolean field appears as a boolean in the schema and parses true and fal
             "\"required\":[\"flag\"]}",
         schemaJson(Flagged),
     );
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try std.testing.expect((try std.json.parseFromSliceLeaky(Flagged, arena, "{\"flag\":true}", .{})).flag.value);
@@ -927,7 +926,7 @@ test "schema enum lists values, parses valid entries and rejects others" {
         @typeInfo(@FieldType(Args, "action")).optional.child.expected,
     );
 
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const parsed = try std.json.parseFromSliceLeaky(Args, arena, "{\"action\":\"output\"}", .{});
@@ -939,7 +938,7 @@ test "schema enum lists values, parses valid entries and rejects others" {
 }
 
 test "orderProperties places required keys first then remaining keys alphabetically" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 

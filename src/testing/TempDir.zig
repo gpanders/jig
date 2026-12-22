@@ -2,8 +2,8 @@
 //! sockets inside it stay well below macOS's 104-byte `sun_path` limit
 //! regardless of checkout depth.
 
-const builtin = @import("builtin");
 const std = @import("std");
+const builtin = @import("builtin");
 
 const TempDir = @This();
 
@@ -69,7 +69,7 @@ test "TempDir creates a short canonical directory with isolated runtime env and 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try TempDir.init(std.testing.io);
+    var tmp: TempDir = try .init(std.testing.io);
     const root = try arena.dupe(u8, tmp.path());
     try std.testing.expect(root.len < 48);
     const environ = try tmp.env(arena);

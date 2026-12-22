@@ -2,11 +2,12 @@
 //! and responses and messages from the core.
 
 const std = @import("std");
-const owned = @import("../base/owned.zig");
 
-const meter = @import("meter.zig");
-const dialogs = @import("dialog.zig");
+const owned = @import("../base/owned.zig");
 const actions = @import("actions.zig");
+const dialogs = @import("dialog.zig");
+const meter = @import("meter.zig");
+
 pub const ui_content = @import("content.zig");
 
 /// Picked by the client. The response to a request carries the same id.
@@ -80,7 +81,7 @@ pub const Notice = struct {
     }
 
     pub fn initPlain(gpa: std.mem.Allocator, kind: Kind, msg: []const u8) std.mem.Allocator.Error!Notice {
-        return .{ .kind = kind, .content = try Bundle.initPlain(gpa, msg) };
+        return .{ .kind = kind, .content = try .initPlain(gpa, msg) };
     }
 };
 

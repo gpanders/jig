@@ -3,6 +3,7 @@
 const std = @import("std");
 
 const options = @import("wasm_options");
+
 const agent = @import("wasm/agent.zig");
 const journal = @import("wasm/journal.zig");
 const outbox = @import("wasm/outbox.zig");

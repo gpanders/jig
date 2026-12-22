@@ -3,7 +3,6 @@
 //! construct's outer and inner spans.
 
 const std = @import("std");
-
 const Allocator = std.mem.Allocator;
 
 /// Byte offsets into a source text.
@@ -266,7 +265,7 @@ test "a span widens to the constructs whose content it holds" {
 }
 
 test "a builder joins pieces that continue each other and truncates" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var builder: Builder = .{};

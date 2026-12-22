@@ -3,27 +3,31 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+
 const vaxis = @import("vaxis");
-
 const vxfw = vaxis.vxfw;
-const Memo = @import("Memo.zig");
 
-const editors = @import("../editor.zig");
-const row_view = @import("row.zig");
-const dialog_view = @import("dialog.zig");
+const content = @import("../../protocol/content.zig");
 const protocol = @import("../../protocol/protocol.zig");
-const mouse_view = @import("mouse.zig");
-const transcript_view = @import("transcript.zig");
-const transcripts = @import("../transcript.zig");
-const view_text = @import("text.zig");
-const view_tool = @import("tool.zig");
-const selections = @import("selection.zig");
 const clipboard = @import("../clipboard.zig");
-const gutters = @import("gutter.zig");
-const themes = @import("theme.zig");
+const editors = @import("../editor.zig");
 const tui_icons = @import("../icons.zig");
 const tui_options = @import("../options.zig");
 const Look = tui_options.Look;
+const transcripts = @import("../transcript.zig");
+const dialog_view = @import("dialog.zig");
+const gutters = @import("gutter.zig");
+const Info = @import("Info.zig");
+const Memo = @import("Memo.zig");
+const mouse_view = @import("mouse.zig");
+const row_view = @import("row.zig");
+const Screen = @import("Screen.zig");
+const selections = @import("selection.zig");
+const Fixture = @import("testing.zig").Fixture;
+const view_text = @import("text.zig");
+const themes = @import("theme.zig");
+const view_tool = @import("tool.zig");
+const transcript_view = @import("transcript.zig");
 
 /// The prompt text area: the wrapped editor rows that fit between the prompt
 /// borders, with the cursor placed on its row.
@@ -579,7 +583,7 @@ pub const View = struct {
         count: u2,
     ) !bool {
         if (count < 2) return false;
-        const frame = try selections.Frame.init(arena, &.{.{ .surface = self.last orelse return false }});
+        const frame: selections.Frame = try .init(arena, &.{.{ .surface = self.last orelse return false }});
         const chosen = (if (count == 2) try frame.word(arena, point) else frame.whole(point)) orelse return false;
         self.selection = .{
             .anchor = spotAt(shown, chosen.anchor) orelse return false,
@@ -638,7 +642,7 @@ pub const View = struct {
             out.* = .{ .surface = surface, .row = row, .col = col };
             row += surface.size.height;
         }
-        const frame = try selections.Frame.init(arena, placed);
+        const frame: selections.Frame = try .init(arena, placed);
         return frame.copy(arena, .{
             .anchor = .{ .row = placed[anchor.item - low].row + anchor.row, .col = anchor.col },
             .head = .{ .row = placed[head.item - low].row + head.row, .col = head.col },
@@ -1271,7 +1275,7 @@ pub const View = struct {
             const shown = try shownItems(arena, surface, self.builder.transcript);
             const anchor = pointOf(shown, selection.anchor) orelse return;
             const head = pointOf(shown, selection.head) orelse return;
-            const frame = try selections.Frame.init(arena, &.{.{ .surface = surface }});
+            const frame: selections.Frame = try .init(arena, &.{.{ .surface = surface }});
             try frame.highlight(
                 arena,
                 win,
@@ -1687,11 +1691,6 @@ fn clearCommands(ctx: *vxfw.EventContext) void {
     ctx.cmds.clearRetainingCapacity();
 }
 
-const Fixture = @import("testing.zig").Fixture;
-const Screen = @import("Screen.zig");
-const Info = @import("Info.zig");
-const content = @import("../../protocol/content.zig");
-
 const fake_footer: row_view.Segment = &.{.{ .text = "fake · /tmp" }};
 
 const Draw = struct {
@@ -1702,8 +1701,8 @@ const Draw = struct {
     editor: editors.Editor,
 
     fn init(self: *Draw, io: std.Io, rows: u16, cols: u16) !void {
-        self.transcript = transcripts.Transcript.init(testing.allocator);
-        self.editor = editors.Editor.init(testing.allocator);
+        self.transcript = .init(testing.allocator);
+        self.editor = .init(testing.allocator);
         self.view = .init(testing.allocator, io);
         self.screen = .init(testing.allocator, io);
         self.screen.footer_rows = &.{&.{fake_footer}};
@@ -1781,7 +1780,7 @@ const Draw = struct {
 };
 
 test "the marks of a new look replace those drawn before" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1801,7 +1800,7 @@ test "the marks of a new look replace those drawn before" {
 }
 
 test "a prompt is plain behind its bar and a reply has clean prose" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1824,7 +1823,7 @@ test "a prompt is plain behind its bar and a reply has clean prose" {
 }
 
 test "assistant text is plain and thinking is italic" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1845,7 +1844,7 @@ test "assistant text is plain and thinking is italic" {
 }
 
 test "open groups dim completed calls and retain background and failure styles" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1982,7 +1981,7 @@ test "hitTest after setLook does not walk cleared memo surfaces" {
 }
 
 test "a drawn item shows its changes in the next frame" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2017,7 +2016,7 @@ test "a drawn item shows its changes in the next frame" {
 }
 
 test "a collapsed call shows its summary and hides the output" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2035,7 +2034,7 @@ test "a collapsed call shows its summary and hides the output" {
 }
 
 test "notices are red for errors and yellow when interrupted" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2053,7 +2052,7 @@ test "notices are red for errors and yellow when interrupted" {
 }
 
 test "retry notice renders wrapped in warning style and clears when null" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2088,7 +2087,7 @@ test "retry notice renders wrapped in warning style and clears when null" {
 }
 
 test "text wraps by display width and wide characters take two cells" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2126,7 +2125,7 @@ fn footerRows(arena: std.mem.Allocator, rows: []const []const []const u8) ![]con
 }
 
 test "queued prompts render in full with queued gutter bars, dim italic text, and hints" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2168,7 +2167,7 @@ test "queued prompts render in full with queued gutter bars, dim italic text, an
 }
 
 test "the status rows show borders, the spinner and the footer" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2189,7 +2188,7 @@ test "the status rows show borders, the spinner and the footer" {
 }
 
 test "prompt borders render segments over a rule with spinner frames" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2222,7 +2221,7 @@ test "prompt borders render segments over a rule with spinner frames" {
 }
 
 test "an empty footer takes no rows" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2239,7 +2238,7 @@ test "an empty footer takes no rows" {
 }
 
 test "footer distributes one, two or three segments evenly across a row" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2270,7 +2269,7 @@ test "footer distributes one, two or three segments evenly across a row" {
 }
 
 test "each row of the footer is a row of the screen below the prompt" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2290,7 +2289,7 @@ test "each row of the footer is a row of the screen below the prompt" {
 }
 
 test "a window too short for every row of the footer keeps the prompt and shows the first row" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2308,7 +2307,7 @@ test "a window too short for every row of the footer keeps the prompt and shows 
 }
 
 test "footer span uses its role style and segments show only their first line" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2329,7 +2328,7 @@ test "footer span uses its role style and segments show only their first line" {
 }
 
 test "a footer too narrow for its segments leaves out the last ones and cuts the first" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2350,7 +2349,7 @@ test "a footer too narrow for its segments leaves out the last ones and cuts the
 }
 
 test "an expanded tool shows every line of its output" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2377,7 +2376,7 @@ test "an expanded tool shows every line of its output" {
 }
 
 test "an open call shows its expanded call above its output, also while it runs" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2406,7 +2405,7 @@ test "an open call shows its expanded call above its output, also while it runs"
 }
 
 test "a notice wraps across lines" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2426,7 +2425,7 @@ test "a notice wraps across lines" {
 }
 
 test "the wheel and the page keys move the view and it follows the bottom again" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2454,7 +2453,7 @@ test "the wheel and the page keys move the view and it follows the bottom again"
 }
 
 test "a scrollbar at the right shows where the view is once the transcript is taller than it" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2586,7 +2585,7 @@ test "a drag over the transcript selects its text in reverse and copies it on re
 }
 
 test "the text regions of a drawn transcript come in the order of their rows" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var draw_state: Draw = undefined;
@@ -2615,7 +2614,7 @@ test "the text regions of a drawn transcript come in the order of their rows" {
     try draw_state.redraw();
 
     // Frame.init stops a debug build when the regions come out of order.
-    const frame = try selections.Frame.init(arena, &.{.{ .surface = draw_state.view.last.? }});
+    const frame: selections.Frame = try .init(arena, &.{.{ .surface = draw_state.view.last.? }});
     try testing.expect(frame.regions.len > 8);
     var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .phase = .capturing, .cmds = .empty };
     defer ctx.cmds.deinit(testing.allocator);
@@ -2699,7 +2698,7 @@ test "a selection from the call of a box into its result copies both" {
 }
 
 test "selection tracks text across scrolling and copies off-screen rows" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2788,7 +2787,7 @@ test "double click copies word while triple click copies paragraph" {
 }
 
 test "submitting jumps to the newest output" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2808,7 +2807,7 @@ test "submitting jumps to the newest output" {
 }
 
 test "the view follows a reply taller than the viewport" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2854,7 +2853,7 @@ test "a reply that grows between frames has its rows measured again" {
 }
 
 test "a scrolled up view keeps its rows and follows again at the bottom" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2885,7 +2884,7 @@ test "a scrolled up view keeps its rows and follows again at the bottom" {
 }
 
 test "not-tailing pill appears when scrolled up, highlights on new output, and clears at bottom" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2945,7 +2944,7 @@ test "not-tailing pill appears when scrolled up, highlights on new output, and c
 }
 
 test "a toast shows as a pill above the follow pill, or in its place" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -3010,7 +3009,7 @@ test "not-tailing pill renders rounded vector endcaps when icons are enabled" {
 }
 
 test "a twenty line prompt draws eight rows and keeps the transcript height" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -3037,7 +3036,7 @@ test "a twenty line prompt draws eight rows and keeps the transcript height" {
 }
 
 test "the prompt wraps by the width method of the screen" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -3076,7 +3075,7 @@ test "dialogs draw on a narrow screen" {
 }
 
 test "a docked core dialog sits above the footer, hides the editor, and leaves the transcript visible" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -3131,7 +3130,7 @@ test "a docked core dialog sits above the footer, hides the editor, and leaves t
 
 test "a modal dialog clips an underlying displayed image around its bounds" {
     const images = @import("../images.zig");
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -3190,7 +3189,7 @@ test "a modal dialog clips an underlying displayed image around its bounds" {
 }
 
 test "a screen with more than 65535 cells draws" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -3221,7 +3220,7 @@ test "the terminal cursor is at the prompt's cursor" {
 }
 
 test "rows that the prompt gives back to the transcript are blank" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -3247,7 +3246,7 @@ test "rows that the prompt gives back to the transcript are blank" {
 }
 
 test "the prompt draws the visible rows and places the cursor" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -3294,7 +3293,7 @@ test "the prompt draws the visible rows and places the cursor" {
 }
 
 test "a row that fills the width at the end of the text moves the cursor to a new row" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -3349,7 +3348,7 @@ test "toggleFocused toggles a multi-line event and ignores a single-line event" 
 }
 
 test "job rows sit above the editor with one empty row of padding and queued prompts have one row above" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -3384,7 +3383,7 @@ test "job rows sit above the editor with one empty row of padding and queued pro
 }
 
 test "custom theme applies canvas bg/fg and colors chrome, transcript, selection, and dialogs" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -3432,7 +3431,7 @@ test "custom theme applies canvas bg/fg and colors chrome, transcript, selection
 }
 
 test "job strip buttons render SVG icons when enabled and fall back to glyphs when disabled" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);

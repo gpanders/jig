@@ -1,26 +1,29 @@
 //! The whole terminal: the tab bar, the panes and the footer below them.
 //! The next-key popup and the dialogs draw above all of them.
 
-const Screen = @This();
-
 const std = @import("std");
+
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
-const View = @import("root.zig").View;
-const row_view = @import("row.zig");
+
+const editors = @import("../editor.zig");
+const ui_icons = @import("../icons.zig");
+const layout = @import("../layout.zig");
+const tui_options = @import("../options.zig");
+const Look = tui_options.Look;
+const ui_spinner = @import("../spinner.zig");
+const transcripts = @import("../transcript.zig");
 const dialog_view = @import("dialog.zig");
 const Info = @import("Info.zig");
+const keycaps = @import("keycaps.zig");
+const View = @import("root.zig").View;
+const row_view = @import("row.zig");
 const view_text = @import("text.zig");
 const themes = @import("theme.zig");
-const editors = @import("../editor.zig");
-const transcripts = @import("../transcript.zig");
-const tui_options = @import("../options.zig");
-const ui_spinner = @import("../spinner.zig");
-const ui_icons = @import("../icons.zig");
-const keycaps = @import("keycaps.zig");
+
 pub const tab_bar = @import("tab_bar.zig");
-const Look = tui_options.Look;
-const layout = @import("../layout.zig");
+
+const Screen = @This();
 
 io: std.Io,
 arena: std.heap.ArenaAllocator,

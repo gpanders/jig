@@ -2,14 +2,14 @@
 //! separate UI client.
 
 const std = @import("std");
-
-const Cores = @import("Cores.zig");
-const runtime = @import("../runtime/runtime.zig");
-const Locked = @import("../base/Locked.zig").Locked;
-const tripwire = @import("../base/tripwire.zig");
-
-const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+const Locked = @import("../base/locked.zig").Locked;
+const tripwire = @import("../base/tripwire.zig");
+const runtime = @import("../runtime/runtime.zig");
+const helpers = @import("../testing.zig");
+const Cores = @import("Cores.zig");
 
 const max_queued_events: usize = 16_384;
 const max_core_line_bytes: usize = 64 * 1024 * 1024;
@@ -423,7 +423,6 @@ fn releaseSnapshot(self: *Bridge, snapshot: []*Client) void {
 }
 
 const testing = std.testing;
-const helpers = @import("../testing.zig");
 
 fn checkSlowBrowser(io: Io, dir: []const u8) !void {
     var bridge: Bridge = undefined;
@@ -480,7 +479,7 @@ test "connect fails cleanly when the bridge is stopping" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "sock" });
     const addr = try runtime.unixAddress(sock_path);
@@ -501,7 +500,7 @@ test "connect cleans up across all tripwire failure points" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "sock" });
     const addr = try runtime.unixAddress(sock_path);

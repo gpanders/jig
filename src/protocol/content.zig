@@ -1,6 +1,7 @@
 //! Styled content produced by tool renderers and owned by protocol messages.
 
 const std = @import("std");
+
 const deep = @import("../base/owned.zig");
 
 /// Styled spans. A newline inside a span starts a new line.

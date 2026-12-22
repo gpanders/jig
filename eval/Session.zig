@@ -1,10 +1,12 @@
 const std = @import("std");
-const Journal = @import("../src/session/Journal.zig");
 const testing = std.testing;
+
+const Journal = @import("../src/session/Journal.zig");
+
 const Session = @This();
 
 test "normalize distinguishes missing usage, zero tokens and background launches" {
-    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
     var journal: Journal = undefined;
@@ -332,7 +334,7 @@ const JobEnd = struct {
 };
 
 test "normalize retains legacy counts without attributing a request" {
-    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
     const text =
@@ -360,7 +362,7 @@ pub const Args = struct {
 };
 
 test "normalize matches child script projections with scoped IDs" {
-    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const a = memory.allocator();
     var calls = [_]Call{.{ .name = "read", .id = "c/1", .parent = "c", .turn = 0 }};
@@ -378,7 +380,7 @@ test "normalize matches child script projections with scoped IDs" {
 }
 
 test "normalize matches scoped projections in a child journal with a numeric header id" {
-    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     const a = memory.allocator();
     var calls = [_]Call{.{ .name = "read", .id = "c/1", .parent = "c", .turn = 0 }};
@@ -397,7 +399,7 @@ test "normalize matches scoped projections in a child journal with a numeric hea
 }
 
 test "normalize sums turn usage across retries and keeps auxiliary usage out of turns" {
-    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
     var journal: Journal = undefined;
@@ -414,7 +416,7 @@ test "normalize sums turn usage across retries and keeps auxiliary usage out of 
 }
 
 test "normalize reads native args and details from child tool_call and tool_result records" {
-    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
     var journal: Journal = undefined;

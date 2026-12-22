@@ -4,13 +4,13 @@
 //! latch, and always fence on the internal lock before returning so completers
 //! never access a waiter after its stack frame unwinds.
 
-const builtin = @import("builtin");
 const std = @import("std");
-const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const builtin = @import("builtin");
 
 const Latch = @import("Latch.zig");
-const Locked = @import("Locked.zig").Locked;
+const Locked = @import("locked.zig").Locked;
 
 /// Maximum abort latches accepted by `Pending.wait`.
 pub const max_ends = 4;

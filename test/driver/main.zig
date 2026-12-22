@@ -1,10 +1,12 @@
 const std = @import("std");
-const driver_options = @import("driver_options");
 const Io = std.Io;
-const Allocator = std.mem.Allocator;
-const Value = std.json.Value;
-const vaxis = @import("vaxis");
 const paths = Io.Dir.path;
+const Value = std.json.Value;
+const Allocator = std.mem.Allocator;
+
+const driver_options = @import("driver_options");
+const TempDir = @import("TempDir");
+const vaxis = @import("vaxis");
 
 const usage = "usage: driver JIG DIR start | send JSON | settle [SECONDS] | state | " ++
     "screen [COLSxROWS [TEXT]] | trace JSON | record SCRIPT | stop";
@@ -554,7 +556,6 @@ fn fatal(comptime format: []const u8, args: anytype) noreturn {
 }
 
 const testing = std.testing;
-const TempDir = @import("TempDir");
 
 test "a core is not ready while its socket refuses connections" {
     const io = testing.io;

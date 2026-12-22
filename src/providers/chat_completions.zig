@@ -1,16 +1,16 @@
 //! A client for the OpenAI chat completions API, which many providers offer.
 
 const std = @import("std");
-const models = @import("models.zig");
-const protocol = @import("../protocol/protocol.zig");
-const provider = @import("provider.zig");
-const tools = @import("../tools/tools.zig");
-const Image = @import("../protocol/content.zig").Image;
-const http = @import("http.zig");
-const strict = @import("strict.zig");
-
 const Allocator = std.mem.Allocator;
+
+const Image = @import("../protocol/content.zig").Image;
+const protocol = @import("../protocol/protocol.zig");
+const tools = @import("../tools/tools.zig");
+const http = @import("http.zig");
+const models = @import("models.zig");
+const provider = @import("provider.zig");
 const Diagnostics = provider.Diagnostics;
+const strict = @import("strict.zig");
 
 const finish_reasons: std.StaticStringMap(provider.Finish) = .initComptime(.{
     .{ "stop", .stop },
@@ -404,7 +404,7 @@ const test_model: models.Entry = .{
 };
 
 test "a request without tools has no tools field" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const messages = [_]provider.Message{.{ .user = .{ .text = "hi" } }};
     const body = try http.bodyOf(@This(), arena_state.allocator(), .{
@@ -417,7 +417,7 @@ test "a request without tools has no tools field" {
 }
 
 test "a prompt's images come before its text for vision models or become a note otherwise" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const images = [_]Image{.{ .media_type = "image/png", .data = "iVBO" }};
@@ -465,7 +465,7 @@ test "a prompt's images come before its text for vision models or become a note 
 }
 
 test "tool result images follow in a user message or become notes without vision" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const images = [_]Image{.{ .media_type = "image/png", .data = "iVBO" }};
@@ -519,7 +519,7 @@ test "tool result images follow in a user message or become notes without vision
 }
 
 test "the body holds the model, the system prompt, each message and the tools" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -766,7 +766,7 @@ fn bodyOf(arena: Allocator, model: *const models.Entry, level: protocol.Level) !
 }
 
 test "the body names each level as the model's provider calls it" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -785,7 +785,7 @@ test "the body names each level as the model's provider calls it" {
 }
 
 test "the body of a model without reasoning or without an output limit leaves the fields out" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -797,7 +797,7 @@ test "the body of a model without reasoning or without an output limit leaves th
 }
 
 test "the body asks for usage only when the provider needs to be asked" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var quiet: std.Io.Writer.Allocating = .init(arena);
@@ -813,7 +813,7 @@ test "the body asks for usage only when the provider needs to be asked" {
 }
 
 test "strict_tools enables strict schemas on chat completions only when opted in" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const definitions = try tools.definitionsOf(arena, &tools.builtin);

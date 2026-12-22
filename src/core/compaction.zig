@@ -2,10 +2,10 @@
 //! conversation, so that it goes on when the context is nearly full.
 
 const std = @import("std");
-const models = @import("../providers/models.zig");
-const protocol = @import("../protocol/protocol.zig");
-const provider = @import("../providers/provider.zig");
 
+const protocol = @import("../protocol/protocol.zig");
+const models = @import("../providers/models.zig");
+const provider = @import("../providers/provider.zig");
 const Message = provider.Message;
 
 /// `jig.compaction`.

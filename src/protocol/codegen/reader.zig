@@ -1,12 +1,13 @@
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Ast = std.zig.Ast;
 
-const protocol = @import("../protocol.zig");
-const content = @import("../content.zig");
 const mapValue = @import("../../base/owned.zig").mapValue;
+const content = @import("../content.zig");
+const protocol = @import("../protocol.zig");
 const ir = @import("ir.zig");
 const Node = ir.Node;
-const Ast = std.zig.Ast;
-const Allocator = std.mem.Allocator;
+
 const Text = []const u8;
 pub const NamedType = struct { type, Text };
 
@@ -99,7 +100,7 @@ fn fields(comptime types: []const type, comptime found: []const type) []const ty
 pub fn read(arena: Allocator) !ir.Schema {
     var docs: Reader(&.{}, incoming) = .{ .arena = arena };
     inline for (.{ "protocol", "content", "meter", "dialog", "actions" }) |file| {
-        const tree = try Ast.parse(arena, @embedFile("../" ++ file ++ ".zig"), .{});
+        const tree: Ast = try .parse(arena, @embedFile("../" ++ file ++ ".zig"), .{});
         try docs.collect(&tree, tree.rootDecls(), "");
     }
     return .{

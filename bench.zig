@@ -21,14 +21,13 @@
 const std = @import("std");
 
 const bench_harness = @import("bench/harness.zig");
-const workloads = @import("bench/workloads.zig");
-const replay = @import("bench/replay.zig");
+const Family = bench_harness.Family;
 const program = @import("bench/program.zig");
 const record = @import("bench/record.zig");
+const replay = @import("bench/replay.zig");
 const session = @import("bench/session.zig");
+const workloads = @import("bench/workloads.zig");
 const session_dirs = @import("src/session/dirs.zig");
-
-const Family = bench_harness.Family;
 
 const families = [_]Family{
     .{

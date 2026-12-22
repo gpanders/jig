@@ -1,11 +1,13 @@
 //! Loads a skill's instructions by name from the active skill directories.
 
 const std = @import("std");
-const tools = @import("tools.zig");
-const schema = @import("schema.zig");
-const skills = @import("../prompt/skills.zig");
-const resources = @import("../prompt/resources.zig");
+
 const FileCache = @import("../prompt/FileCache.zig");
+const resources = @import("../prompt/resources.zig");
+const skills = @import("../prompt/skills.zig");
+const sandbox = @import("../sandbox/sandbox.zig");
+const schema = @import("schema.zig");
+const tools = @import("tools.zig");
 
 pub const max_skill_bytes = 256 * 1024;
 
@@ -51,7 +53,7 @@ pub fn execute(env: tools.Env, detail: tools.Detail, arena: std.mem.Allocator, a
     } else return notFound(detail, arena, args.name.value, found.skills);
 
     try tools.permit(env, detail, arena, .read, match.path);
-    const cwd = std.Io.Dir.cwd();
+    const cwd: std.Io.Dir = .cwd();
     const stat = cwd.statFile(env.io, match.path, .{}) catch |err|
         return tools.pathError(detail, arena, match.path, err);
     if (stat.kind != .file) return fail("{s}: not a regular file", detail, arena, .{match.path});
@@ -149,10 +151,9 @@ fn fail(
 }
 
 const testing = std.testing;
-const sandbox = @import("../sandbox/sandbox.zig");
 
 test "skill loads matching SKILL.md with base directory and respects priority order" {
-    var dir = try tools.TestDir.init(testing.io);
+    var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
     const arena = dir.arena();
 
@@ -194,7 +195,7 @@ test "skill loads matching SKILL.md with base directory and respects priority or
 }
 
 test "skill respects sandbox read deny rules and fails when skills are unavailable" {
-    var dir = try tools.TestDir.init(testing.io);
+    var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
     const arena = dir.arena();
 

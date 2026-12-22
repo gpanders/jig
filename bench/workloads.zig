@@ -1,30 +1,30 @@
 //! The benchmarks. Each one builds its fixture, then measures the work.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+
 const vaxis = @import("vaxis");
 
-const harness = @import("harness.zig");
-const http = @import("../src/providers/http.zig");
-const chat_completions = @import("../src/providers/chat_completions.zig");
-const anthropic_messages = @import("../src/providers/anthropic_messages.zig");
-const Journal = @import("../src/session/Journal.zig");
 const extension = @import("../src/lua/extension.zig");
-const markdown = @import("../src/tui/text/markdown.zig");
-const ui_icons = @import("../src/tui/icons.zig");
-const ui_spinner = @import("../src/tui/spinner.zig");
-const Info = @import("../src/tui/view/Info.zig");
-const themes = @import("../src/tui/view/theme.zig");
-const models = @import("../src/providers/models.zig");
 const prompt = @import("../src/prompt/prompt.zig");
 const protocol = @import("../src/protocol/protocol.zig");
+const wire = @import("../src/protocol/wire.zig");
+const anthropic_messages = @import("../src/providers/anthropic_messages.zig");
+const chat_completions = @import("../src/providers/chat_completions.zig");
+const http = @import("../src/providers/http.zig");
+const models = @import("../src/providers/models.zig");
 const provider = @import("../src/providers/provider.zig");
+const Journal = @import("../src/session/Journal.zig");
 const registry = @import("../src/tools/registry.zig");
 const tools = @import("../src/tools/tools.zig");
-const wire = @import("../src/protocol/wire.zig");
-
+const ui_icons = @import("../src/tui/icons.zig");
+const ui_spinner = @import("../src/tui/spinner.zig");
+const markdown = @import("../src/tui/text/markdown.zig");
+const Info = @import("../src/tui/view/Info.zig");
+const themes = @import("../src/tui/view/theme.zig");
+const harness = @import("harness.zig");
 const Harness = harness.Harness;
 const Result = harness.Result;
-const Allocator = std.mem.Allocator;
 
 const session_id = "20260102T030405-0123abcd";
 const model = "bench";
@@ -127,7 +127,7 @@ const Encode = struct {
 };
 
 fn encodeRun(ctx: *Encode) !void {
-    var discarding = std.Io.Writer.Discarding.init(ctx.buffer);
+    var discarding: std.Io.Writer.Discarding = .init(ctx.buffer);
     try wire.writeMessage(&discarding.writer, ctx.message);
     std.mem.doNotOptimizeAway(discarding.fullCount());
 }
@@ -267,7 +267,7 @@ const Request = struct {
 fn requestRun(ctx: *Request) !void {
     var arena_state: std.heap.ArenaAllocator = .init(ctx.h.allocator());
     defer arena_state.deinit();
-    var discarding = std.Io.Writer.Discarding.init(ctx.buffer);
+    var discarding: std.Io.Writer.Discarding = .init(ctx.buffer);
     try chat_completions.writeBody(arena_state.allocator(), &discarding.writer, ctx.request);
     std.mem.doNotOptimizeAway(discarding.fullCount());
 }

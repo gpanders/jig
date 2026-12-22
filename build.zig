@@ -1,5 +1,7 @@
 const std = @import("std");
+
 const ziglint = @import("ziglint");
+
 const workaround = @import("src/base/workaround.zig");
 
 pub fn build(b: *std.Build) void {

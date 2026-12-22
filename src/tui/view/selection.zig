@@ -3,14 +3,18 @@
 //! excluding chrome outside regions (marks, gutters, borders).
 
 const std = @import("std");
-const builtin = @import("builtin");
-const vaxis = @import("vaxis");
-
-const source_map = @import("../text/source.zig");
-const themes = @import("theme.zig");
-
-const vxfw = vaxis.vxfw;
 const Allocator = std.mem.Allocator;
+const builtin = @import("builtin");
+
+const vaxis = @import("vaxis");
+const vxfw = vaxis.vxfw;
+
+const content = @import("../../protocol/content.zig");
+const source_map = @import("../text/source.zig");
+const view_markdown = @import("markdown.zig");
+const Fixture = @import("testing.zig").Fixture;
+const view_text = @import("text.zig");
+const themes = @import("theme.zig");
 
 /// A child whose text a selection copies as one unit.
 pub const Region = struct {
@@ -480,10 +484,6 @@ fn blank(grapheme: []const u8) bool {
 }
 
 const testing = std.testing;
-const Fixture = @import("testing.zig").Fixture;
-const view_text = @import("text.zig");
-const content = @import("../../protocol/content.zig");
-const view_markdown = @import("markdown.zig");
 
 /// Draws `widget` into a screen of `rows` by `cols` and keeps the frame.
 const Drawn = struct {
@@ -516,7 +516,7 @@ fn textRegion(arena: Allocator, source: []const u8) !vxfw.Widget {
 }
 
 test "a selection inside one region copies its text as it was before it wrapped" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var drawn: Drawn = undefined;
@@ -541,7 +541,7 @@ test "a selection inside one region copies its text as it was before it wrapped"
 }
 
 test "word selection spans wrapped whitespace while region selection takes all text" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var drawn: Drawn = undefined;
@@ -565,7 +565,7 @@ test "word selection spans wrapped whitespace while region selection takes all t
 }
 
 test "selection across regions copies each region in order without gaps" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const first = try arena.create(view_text.Prefixed);
@@ -590,7 +590,7 @@ test "selection across regions copies each region in order without gaps" {
 }
 
 test "a selection inside one of two regions side by side stays in it" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const pair = try arena.create(Pair);
@@ -607,7 +607,7 @@ test "a selection inside one of two regions side by side stays in it" {
 }
 
 test "prefix spans indent wrapped rows and stay excluded from selection" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const block: content.Block = try .init(arena, &.{
@@ -634,7 +634,7 @@ fn markdownWidget(arena: Allocator, text: []const u8) !vxfw.Widget {
 }
 
 test "a table cell that fits is a separate region" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var drawn: Drawn = undefined;
@@ -660,7 +660,7 @@ test "a table cell that fits is a separate region" {
 }
 
 test "a blank line separates the source of rendered text from other text" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const column = try arena.create(view_text.Column);
@@ -686,7 +686,7 @@ test "a blank line separates the source of rendered text from other text" {
 }
 
 test "a selection of rendered markdown copies its source" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -865,7 +865,7 @@ const unreachable_ends = [_]struct { why: enum { rule, nothing_shown, tab_after_
 };
 
 test "a selection of all of rendered markdown copies all of its source" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const Example = struct { markdown: []const u8, example: u32 };
@@ -875,7 +875,7 @@ test "a selection of all of rendered markdown copies all of its source" {
         @embedFile("../testdata/commonmark/spec.json"),
         .{ .ignore_unknown_fields = true },
     );
-    var iter_arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var iter_arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer iter_arena_state.deinit();
     var failed: usize = 0;
     for (examples) |example| {
@@ -906,7 +906,7 @@ test "a selection of all of rendered markdown copies all of its source" {
 }
 
 test "a wrapped table cell stays inside its box column and copies as one line" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var drawn: Drawn = undefined;
@@ -948,7 +948,7 @@ test "a wrapped table cell stays inside its box column and copies as one line" {
 }
 
 test "a selection takes only the rows of a clipped surface that show" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const inner = try arena.create(view_text.Column);
@@ -999,7 +999,7 @@ const Clipped = struct {
 };
 
 test "the cells of a selection show in reverse" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var drawn: Drawn = undefined;

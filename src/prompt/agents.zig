@@ -2,11 +2,11 @@
 //! `jig.agents` and the built-in `default` agent.
 
 const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
 const protocol = @import("../protocol/protocol.zig");
 const resources = @import("resources.zig");
-
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
 
 /// `jig.limits`.
 pub const Limits = struct {
@@ -371,7 +371,7 @@ fn editTools(
 const testing = std.testing;
 
 test "an agent file gives its name, description, tools, model, level and prompt" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var notices: std.ArrayList([]const u8) = .empty;
@@ -410,7 +410,7 @@ test "an agent file gives its name, description, tools, model, level and prompt"
 test "higher-priority agent wins, the default agent is built in unless overridden and list sorts by name" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
@@ -467,7 +467,7 @@ test "an agent may use the tools that its list allows" {
 }
 
 test "a tools list of only + and - entries changes the tools of the parent agent" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const files = [_]Definition{
@@ -504,7 +504,7 @@ test "a tools list of only + and - entries changes the tools of the parent agent
 }
 
 test "an agent takes the fields that jig.agents sets over those of its file" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const files = [_]Definition{
@@ -562,7 +562,7 @@ test "an agent takes the fields that jig.agents sets over those of its file" {
 }
 
 test "an agent takes each field that it leaves unset from its parent" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const parent: Definition = .{

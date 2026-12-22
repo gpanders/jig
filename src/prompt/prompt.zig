@@ -1,15 +1,15 @@
 //! Per-request system prompt assembly from named sections.
 
 const std = @import("std");
-const context = @import("context.zig");
-const FileCache = @import("FileCache.zig");
-const skills = @import("skills.zig");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
 const content = @import("../protocol/content.zig");
 const provider = @import("../providers/provider.zig");
 const tools = @import("../tools/tools.zig");
-
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
+const context = @import("context.zig");
+const FileCache = @import("FileCache.zig");
+const skills = @import("skills.zig");
 
 /// Base prompt shared by all sessions. Omits tool names because available tools vary per session.
 pub const base = @embedFile("prompt.md");
@@ -378,7 +378,7 @@ fn write(
 const testing = std.testing;
 
 test "render orders jig first, sorts sections and subsections as headings, drops empty" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -434,7 +434,7 @@ test "render orders jig first, sorts sections and subsections as headings, drops
 }
 
 test "tools section renders bulleted tool guidelines replacing any previous tools section" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -528,7 +528,7 @@ test "tools section renders bulleted tool guidelines replacing any previous tool
 }
 
 test "jig section assembles base, optional agents, context, skills, docs, sandbox and cwd" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
@@ -590,7 +590,7 @@ test "jig section assembles base, optional agents, context, skills, docs, sandbo
 }
 
 test "the built-in tools have their guidelines and namespace descriptions" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -652,7 +652,7 @@ test "the built-in tools have their guidelines and namespace descriptions" {
 }
 
 test "withTools gates background guidance on offered tools and job availability" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 

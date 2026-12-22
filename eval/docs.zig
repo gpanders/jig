@@ -1,11 +1,12 @@
 const std = @import("std");
-const Session = @import("Session.zig");
-const Friction = @import("docs/Friction.zig");
+const Io = std.Io;
+
 const check = @import("docs/check.zig");
+const Friction = @import("docs/Friction.zig");
 const Review = @import("docs/Review.zig");
 const trial = @import("docs/trial.zig");
+const Session = @import("Session.zig");
 const wilson95 = @import("stats.zig").wilson95;
-const Io = std.Io;
 
 pub const name = "docs";
 pub const summary = "Measure how well agents build on jig from its documentation";
@@ -113,7 +114,7 @@ test "task totals add friction and lose the cost when one trial has none" {
 }
 
 test "a report covers each trial and ignores sessions in the agent's files" {
-    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     const a = memory.allocator();
     const io = std.testing.io;

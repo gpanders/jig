@@ -1,14 +1,14 @@
 //! The providers, the models and the defaults of jig.
 
 const std = @import("std");
-const http = @import("../net/http.zig");
-const models = @import("models.zig");
-const protocol = @import("../protocol/protocol.zig");
-const meter = @import("../protocol/meter.zig");
-const trace = @import("../base/trace.zig");
-
 const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
+
+const trace = @import("../base/trace.zig");
+const http = @import("../net/http.zig");
+const meter = @import("../protocol/meter.zig");
+const protocol = @import("../protocol/protocol.zig");
+const models = @import("models.zig");
 
 pub const Header = struct { name: []const u8, value: []const u8 };
 

@@ -2,15 +2,15 @@
 //! environment filtering.
 
 const std = @import("std");
-const owned = @import("../base/owned.zig");
-const denials = @import("denials.zig");
-const Latch = @import("../base/Latch.zig");
-const Locked = @import("../base/Locked.zig").Locked;
-const workaround = @import("../base/workaround.zig");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
 
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
+const Latch = @import("../base/Latch.zig");
+const Locked = @import("../base/locked.zig").Locked;
+const owned = @import("../base/owned.zig");
+const workaround = @import("../base/workaround.zig");
+const denials = @import("denials.zig");
 
 pub const Access = enum { read, write };
 pub const Effect = enum { allow, deny };
@@ -1233,7 +1233,7 @@ test "Seatbelt profile emits ordered rules, blocks ancestor renames and sets net
         .read = &.{.{ .pattern = "/home/me/a \\b", .effect = .deny }},
         .network = .none,
     };
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     try testing.expectEqualStrings(
         \\(define jig-call "jig-1-2")
@@ -1269,7 +1269,7 @@ test "sandbox summary describes writable paths, closed paths and network policy"
         },
         .network = .none,
     };
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const text = try policy.describe(arena_state.allocator());
     for ([_][]const u8{
@@ -1288,7 +1288,7 @@ test "sandbox summary describes writable paths, closed paths and network policy"
 }
 
 test "the environment of a command has only the allowed variables" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var env: std.process.Environ.Map = .init(arena_state.allocator());
     try env.put("PATH", "/bin");

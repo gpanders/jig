@@ -1,10 +1,10 @@
 //! In-memory file cache invalidated on inode, size, or mtime change.
 
 const std = @import("std");
-const Locked = @import("../base/Locked.zig").Locked;
-
-const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+const Locked = @import("../base/locked.zig").Locked;
 
 const FileCache = @This();
 
@@ -143,7 +143,7 @@ fn setTime(io: Io, dir: Io.Dir, sub_path: []const u8, time: Io.Timestamp) !void 
 test "a file is read again only when its inode, its size or its modification time changes" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;

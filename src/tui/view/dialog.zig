@@ -2,23 +2,23 @@
 //! of the TUI itself.
 
 const std = @import("std");
-const vaxis = @import("vaxis");
+const Allocator = std.mem.Allocator;
 
+const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
+const deep = @import("../../base/owned.zig");
+const content = @import("../../protocol/content.zig");
+const dialogs = @import("../../protocol/dialog.zig");
 const editors = @import("../editor.zig");
 const tui_icons = @import("../icons.zig");
 const ui_spinner = @import("../spinner.zig");
-const dialogs = @import("../../protocol/dialog.zig");
-const content = @import("../../protocol/content.zig");
 const keycaps = @import("keycaps.zig");
-const themes = @import("theme.zig");
-const Theme = themes.Theme;
+const surfaceText = @import("testing.zig").surfaceText;
 const view_text = @import("text.zig");
 const styleOf = view_text.styleOf;
-
-const Allocator = std.mem.Allocator;
-const deep = @import("../../base/owned.zig");
+const themes = @import("theme.zig");
+const Theme = themes.Theme;
 
 pub const Option = struct {
     label: []const u8,
@@ -2006,7 +2006,6 @@ const Drawer = struct {
 };
 
 const testing = std.testing;
-const surfaceText = @import("testing.zig").surfaceText;
 
 fn owned(dialog: Dialog) !Dialog {
     return dialog.dupe(testing.allocator);
@@ -2021,7 +2020,7 @@ fn typed(text: []const u8) vaxis.Key {
 }
 
 fn drawAll(set: *Dialogs, width: u16, height: u16) !void {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     vxfw.DrawContext.init(.wcwidth);
     const owner: vxfw.Widget = .{ .userdata = set, .drawFn = undefined };
@@ -2069,7 +2068,7 @@ test "a dialog's label shows before its header in the title" {
     try set.show(try owned(fruit), .core);
     try set.setLabel(.core, fruit.id, "look");
 
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     vxfw.DrawContext.init(.wcwidth);
     const owner: vxfw.Widget = .{ .userdata = &set, .drawFn = undefined };
@@ -2259,7 +2258,7 @@ test "close removes only the dialog of its source" {
 }
 
 test "docked core dialogs wrap option descriptions, show shortcuts and hints, and use dialog theme slots" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -2341,7 +2340,7 @@ test "docked core dialogs wrap option descriptions, show shortcuts and hints, an
 }
 
 test "clicking docked tabs switches questions and clicking multi-select options toggles them" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -2433,7 +2432,7 @@ test "select filter supports readline editing, cursor placement, padding and bol
     try testing.expectEqual(@as(usize, 3), filter.cursor);
 
     // Draw and verify cursor, 1-row padding below filter, and bold match highlight on detail.
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     vxfw.DrawContext.init(.wcwidth);
     const owner: vxfw.Widget = .{ .userdata = &set, .drawFn = undefined };
@@ -2484,7 +2483,7 @@ test "modal picker uses top-anchored Option A layout, multi-token filter, right-
         }},
     }), .command_palette);
 
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     vxfw.DrawContext.init(.wcwidth);
     const owner: vxfw.Widget = .{ .userdata = &set, .drawFn = undefined };
@@ -2568,7 +2567,7 @@ test "a modal picker's footer shows icons for its keys" {
     set.icons = &icons;
     try set.show(try owned(fruit), .command_palette);
 
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     vxfw.DrawContext.init(.wcwidth);
     const owner: vxfw.Widget = .{ .userdata = &set, .drawFn = undefined };
@@ -2646,7 +2645,7 @@ test "Dialog.take transfers ownership and frees cleanly on allocation failure" {
                     },
                 },
             });
-            const taken = try Dialog.take(gpa, source);
+            const taken: Dialog = try .take(gpa, source);
             defer taken.deinit(gpa);
             try testing.expectEqual(@as(u32, 7), taken.id);
             try testing.expectEqualStrings("s/1", taken.agent);

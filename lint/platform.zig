@@ -1,7 +1,8 @@
 const std = @import("std");
 const Io = std.Io;
-const Ast = std.zig.Ast;
 const Allocator = std.mem.Allocator;
+const Ast = std.zig.Ast;
+
 const Finding = @import("Finding.zig");
 const Source = @import("Source.zig");
 

@@ -1,4 +1,5 @@
 const std = @import("std");
+
 const Session = @import("../Session.zig");
 const Episode = @import("Episode.zig");
 
@@ -73,7 +74,7 @@ pub fn detect(arena: std.mem.Allocator, session: Session, out: *Episode.List) !v
 }
 
 test "describe association requires a matching tool in the argument" {
-    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     try recordDescribed(memory.allocator(), &seen, "jig.catalog.describe('sample.lookup')");
@@ -108,7 +109,7 @@ fn isDescribed(seen: std.StringHashMapUnmanaged(void), name: []const u8) bool {
 }
 
 test "unavailable arguments do not count as a default read limit" {
-    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     var list: Episode.List = .empty;
     try detect(memory.allocator(), .{
@@ -119,7 +120,7 @@ test "unavailable arguments do not count as a default read limit" {
 }
 
 test "status batching preserves catalog/poll turns and cross-turn describe associates later calls" {
-    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     const a = memory.allocator();
     const session: Session = .{

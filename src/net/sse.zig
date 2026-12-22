@@ -2,8 +2,9 @@
 //! frames them. Only the data of an event matters to jig.
 
 const std = @import("std");
-
 const Allocator = std.mem.Allocator;
+
+const helpers = @import("../testing.zig");
 
 /// The most bytes one event may hold.
 pub const max_event_bytes = 16 * 1024 * 1024;
@@ -93,7 +94,6 @@ pub const Events = struct {
 };
 
 const testing = std.testing;
-const helpers = @import("../testing.zig");
 
 /// The data of each event in `calls`, read with a buffer of `size` bytes, joined by "|".
 fn collect(calls: []const testing.Reader.Call, size: usize) ![]u8 {

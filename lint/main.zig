@@ -1,16 +1,17 @@
 const std = @import("std");
 const Io = std.Io;
-const Finding = @import("Finding.zig");
-const imports = @import("imports.zig");
-const comments = @import("comments.zig");
-const words = @import("words.zig");
+
 const catches = @import("catches.zig");
+const comments = @import("comments.zig");
+const Finding = @import("Finding.zig");
+const ignores = @import("ignores.zig");
+const imports = @import("imports.zig");
+const locks = @import("locks.zig");
 const paths = @import("paths.zig");
 const platform = @import("platform.zig");
 const test_io = @import("test_io.zig");
-const ignores = @import("ignores.zig");
 const unwraps = @import("unwraps.zig");
-const locks = @import("locks.zig");
+const words = @import("words.zig");
 
 const checkers = .{
     imports,

@@ -3,6 +3,7 @@
 //! OSC 66 vertically centered 2-row layout when `scaled_text` is supported.
 
 const std = @import("std");
+
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
@@ -775,7 +776,7 @@ fn drawScrollButton(
 const testing = std.testing;
 
 test "tab bar draws 2 rows with underline on active tab, shading on inactive tabs, and hit-tests close and +" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -883,7 +884,7 @@ test "tab bar draws 2 rows with underline on active tab, shading on inactive tab
 }
 
 test "tab bar shrinks tabs proportionally and activates overflow controls when narrow" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -923,7 +924,7 @@ test "tab bar shrinks tabs proportionally and activates overflow controls when n
 }
 
 test "tab bar expands to 2 centered OSC 66 rows with full-height hit-testing when scaled_text is true" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -975,7 +976,7 @@ test "tab bar expands to 2 centered OSC 66 rows with full-height hit-testing whe
 }
 
 test "tab bar places status dots at 1-column width matching pulsing dots" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);

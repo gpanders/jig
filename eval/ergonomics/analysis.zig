@@ -1,10 +1,12 @@
 const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
 const Session = @import("../Session.zig");
+const Str = Session.Str;
 const Episode = @import("Episode.zig");
 const Report = @import("Report.zig");
-const Str = Session.Str;
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
+
 const Group = enum { model, provider, revision, config, project, role, tool, origin, namespace, day };
 const Options = struct {
     json: bool = false,
@@ -86,7 +88,7 @@ const Analysis = struct {
     groups: std.StringHashMapUnmanaged(*Report) = .empty,
 
     fn file(self: *Analysis, io: Io, path: Str, comptime detect: anytype) !void {
-        var memory = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        var memory: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
         defer memory.deinit();
         const a = memory.allocator();
         const session = Session.load(a, io, path) catch |err| switch (err) {

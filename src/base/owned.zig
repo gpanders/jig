@@ -4,7 +4,6 @@
 //! terminated slices), structs, tagged unions, and `std.json.ArrayHashMap`.
 
 const std = @import("std");
-
 const Allocator = std.mem.Allocator;
 
 /// Returns a deep copy of `value` whose slices and maps are owned by `gpa`.

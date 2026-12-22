@@ -2,14 +2,15 @@
 //! discovery, RFC 7591 Dynamic Client Registration, and token refresh.
 
 const std = @import("std");
-const http_client = @import("http.zig");
-const owned = @import("../base/owned.zig");
-const Locked = @import("../base/Locked.zig").Locked;
-
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
-const Sha256 = std.crypto.hash.sha2.Sha256;
 const base64url = std.base64.url_safe_no_pad;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+const Locked = @import("../base/locked.zig").Locked;
+const owned = @import("../base/owned.zig");
+const helpers = @import("../testing.zig");
+const http_client = @import("http.zig");
 
 const max_metadata_bytes = 256 * 1024;
 const max_token_bytes = 256 * 1024;
@@ -1183,7 +1184,6 @@ fn buildBasicAuth(arena: Allocator, client_id: []const u8, client_secret: []cons
 }
 
 const testing = std.testing;
-const helpers = @import("../testing.zig");
 
 test "parseChallenge extracts Bearer parameters including custom resource_metadata and scopes" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1447,7 +1447,7 @@ const FakeOAuthServer = struct {
 };
 
 fn sendLoopbackCallback(client: *http_client.Client, url: []const u8) !void {
-    const uri = try std.Uri.parse(url);
+    const uri: std.Uri = try .parse(url);
     var req = try client.request(.GET, uri, .{});
     defer req.deinit();
     try req.sendBodiless();

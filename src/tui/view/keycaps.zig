@@ -2,11 +2,12 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
-const keys = @import("../keys.zig");
 const tui_icons = @import("../icons.zig");
+const keys = @import("../keys.zig");
 const ui_spinner = @import("../spinner.zig");
 
 /// Whether the host platform defaults to macOS keycap glyphs.

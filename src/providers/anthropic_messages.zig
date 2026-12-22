@@ -1,19 +1,19 @@
 //! A client for the Anthropic Messages API.
 
 const std = @import("std");
-const models = @import("models.zig");
-const protocol = @import("../protocol/protocol.zig");
-const provider = @import("provider.zig");
-const tools = @import("../tools/tools.zig");
-const Image = @import("../protocol/content.zig").Image;
-const http = @import("http.zig");
-const chaining = @import("chain.zig");
-const strict = @import("strict.zig");
-
-const Allocator = std.mem.Allocator;
-const Diagnostics = provider.Diagnostics;
 const Sha256 = std.crypto.hash.sha2.Sha256;
+const Allocator = std.mem.Allocator;
+
+const Image = @import("../protocol/content.zig").Image;
+const protocol = @import("../protocol/protocol.zig");
+const tools = @import("../tools/tools.zig");
+const chaining = @import("chain.zig");
 const Chain = chaining.Chain;
+const http = @import("http.zig");
+const models = @import("models.zig");
+const provider = @import("provider.zig");
+const Diagnostics = provider.Diagnostics;
+const strict = @import("strict.zig");
 
 /// Sent with each request besides the headers of the provider.
 pub const headers: []const std.http.Header = &.{.{ .name = "anthropic-version", .value = "2026-10-21" }};
@@ -670,7 +670,7 @@ const test_model: models.Entry = .{
 const expectJson = http.expectJson;
 
 test "a prompt's images come before its text for vision models or become a note otherwise" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const images = [_]Image{.{ .media_type = "image/png", .data = "iVBO" }};
@@ -708,7 +708,7 @@ test "a prompt's images come before its text for vision models or become a note 
 }
 
 test "tool result images follow text for vision models or become notes otherwise" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const images = [_]Image{.{ .media_type = "image/png", .data = "iVBO" }};
@@ -747,7 +747,7 @@ test "tool result images follow text for vision models or become notes otherwise
 }
 
 test "request body includes model, cached system prompt, turns and tools" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -842,7 +842,7 @@ test "request body includes model, cached system prompt, turns and tools" {
 }
 
 test "the body leaves out an empty system prompt, empty text and a reply without content" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -867,7 +867,7 @@ test "the body leaves out an empty system prompt, empty text and a reply without
 }
 
 test "the state of another shape or another model does not go back" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -905,7 +905,7 @@ test "the state of another shape or another model does not go back" {
 }
 
 test "a reasoning level asks for adaptive thinking with the effort that the model calls it" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1012,7 +1012,7 @@ test "thinking streams to sink while signed and redacted blocks persist in state
     );
 
     // The state goes back as it came.
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var kept = state;
     kept.model = "fake/claude";
@@ -1135,7 +1135,7 @@ test "truncated tool input on max_tokens finishes with length instead of error" 
 }
 
 test "tool input that is not a JSON object goes as an empty object" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1160,7 +1160,7 @@ test "tool input that is not a JSON object goes as an empty object" {
 }
 
 test "tool ids that the API does not take are made valid the same way in calls and results" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1233,7 +1233,7 @@ const test_url = "https://api.example/v1/messages";
 const test_headers = [_]std.http.Header{.{ .name = "x-api-key", .value = "secret" }};
 
 test "thread continuation sends only new messages while fixed fields and history match" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var threaded = test_model;
@@ -1444,7 +1444,7 @@ test "thread continuation sends only new messages while fixed fields and history
 }
 
 test "a reply is kept in a thread only after it stops cleanly" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var threaded = test_model;
@@ -1486,7 +1486,7 @@ test "a reply is kept in a thread only after it stops cleanly" {
 }
 
 test "only a thread error about the previous message rejects a continuation" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const cases = [_]struct { std.http.Status, []const u8, bool }{
@@ -1557,7 +1557,7 @@ test "tool_use blocks stream tool_call_start and tool_call_delta before end" {
 }
 
 test "warm request keeps breakpoint on newest reply and omits tail breakpoint and threads" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 

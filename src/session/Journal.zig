@@ -6,23 +6,25 @@
 //! the last record back to the root.
 
 const std = @import("std");
-const Locked = @import("../base/Locked.zig").Locked;
+const Permissions = Io.File.Permissions;
+const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
-const deep = @import("../base/owned.zig");
 
-const content = @import("../protocol/content.zig");
 const CountingAllocator = @import("../base/CountingAllocator.zig");
-const protocol = @import("../protocol/protocol.zig");
-const meter = @import("../protocol/meter.zig");
-const provider = @import("../providers/provider.zig");
+const Locked = @import("../base/locked.zig").Locked;
+const deep = @import("../base/owned.zig");
 const trace = @import("../base/trace.zig");
 const tripwire = @import("../base/tripwire.zig");
 const workaround = @import("../base/workaround.zig");
-const formatPreview = @import("dirs.zig").formatPreview;
+const content = @import("../protocol/content.zig");
+const meter = @import("../protocol/meter.zig");
+const protocol = @import("../protocol/protocol.zig");
+const provider = @import("../providers/provider.zig");
 const Message = provider.Message;
+const helpers = @import("../testing.zig");
+const session_dirs = @import("dirs.zig");
+const formatPreview = @import("dirs.zig").formatPreview;
 
-const Allocator = std.mem.Allocator;
-const Permissions = Io.File.Permissions;
 pub const private_file: Permissions = if (@hasDecl(Permissions, "fromMode")) .fromMode(0o600) else .default_file;
 pub const private_dir: Permissions = if (@hasDecl(Permissions, "fromMode")) .fromMode(0o700) else .default_dir;
 const Io = std.Io;
@@ -3732,7 +3734,7 @@ fn compressLockedFile(
     var out = atomic.file.writer(io, write_buffer);
     const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
     defer gpa.free(window);
-    const gzip = try Gzip.start(gpa, &out.interface, window);
+    const gzip: Gzip = try .start(gpa, &out.interface, window);
     defer gzip.deinit(gpa);
     if (trimmed) {
         try trim(gpa, io, file, &gzip.compress.writer);
@@ -4170,7 +4172,7 @@ pub fn compressInPlace(self: *Journal, gpa: Allocator, dir: Io.Dir, path: []cons
     var out = staged.file.writer(self.io, write_buffer);
     const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
     defer gpa.free(window);
-    const gzip = try Gzip.start(gpa, &out.interface, window);
+    const gzip: Gzip = try .start(gpa, &out.interface, window);
     defer gzip.deinit(gpa);
     try trim(gpa, self.io, open_file, &gzip.compress.writer);
     try gzip.compress.finish();
@@ -5277,9 +5279,6 @@ fn plainParts(comptime text: []const u8) [1]content.Part {
     return .{.{ .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = text } }} } }};
 }
 
-const helpers = @import("../testing.zig");
-const session_dirs = @import("dirs.zig");
-
 fn toolCall(id: []const u8, name: []const u8, args_json: []const u8) provider.ToolCall {
     return .{ .id = id, .name = name, .args_json = args_json };
 }
@@ -5399,7 +5398,7 @@ test "a session that was written loads with the same history, selection and tota
 }
 
 test "prompt records from an agent and event records load and read as posts" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const text =
@@ -5583,7 +5582,7 @@ test "the file of a child agent goes below its session, named after its id" {
         .{ .parent = test_id, .agent = "researcher", .title = "find x", .depth = 1 },
     );
     _ = try journal.user(.{ .text = "find x" }, 0);
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     try testing.expectError(
         error.WouldBlock,
@@ -5896,7 +5895,7 @@ test "a session file stores each result once and opening it holds at most 1.5 ti
     defer testing.allocator.free(written);
     journal.close();
 
-    var counting = CountingAllocator.init(testing.allocator);
+    var counting: CountingAllocator = .init(testing.allocator);
     var reopened: Journal = undefined;
     const loaded = try reopened.open(counting.allocator(), testing.io, tmp.dir, test_id, null);
     const counts = counting.counts();
@@ -7129,7 +7128,7 @@ test "Journal persists vars lazily while pending, restores on open, and seals in
 }
 
 test "posts project to model messages and branch snapshots keep every entry" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var journal: Journal = undefined;
@@ -7218,7 +7217,7 @@ test "posts project to model messages and branch snapshots keep every entry" {
 }
 
 test "compaction counts posted entries in the model context" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var journal: Journal = undefined;
@@ -7282,7 +7281,7 @@ test "branched parse keeps legacy events, readIndex respects hidden events, and 
     try testing.expectEqual(Post.Visibility.agent, loaded.posts[0].visibility);
     try testing.expectEqualStrings("ci.alt", loaded.posts[1].name);
 
-    var index_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var index_arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer index_arena.deinit();
     const index = try readIndex(index_arena.allocator(), raw);
     try testing.expectEqual(@as(usize, 2), index.branch.len);
@@ -7315,7 +7314,7 @@ test "snapshot on an open journal file does not panic during concurrent appends"
         _ = try journal.user(.{ .text = &payload }, @intCast(i + 2));
     }
 
-    var done = std.atomic.Value(bool).init(false);
+    var done: std.atomic.Value(bool) = .init(false);
     const Writer = struct {
         fn run(j: *Journal, text: []const u8, flag: *std.atomic.Value(bool)) !void {
             defer flag.store(true, .release);

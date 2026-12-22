@@ -2,7 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 
 test "parcel lookup requires an explicit nested null tag" {
-    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
     const good = try std.json.parseFromSliceLeaky(std.json.Value, arena,
@@ -16,7 +16,7 @@ test "parcel lookup requires an explicit nested null tag" {
 }
 
 test "parcel search enforces const scope and numeric max_results bounds" {
-    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
     const good = try std.json.parseFromSliceLeaky(std.json.Value, arena,
@@ -149,7 +149,7 @@ pub fn serve(io: Io) !void {
             error.EndOfStream => return,
             else => return err,
         };
-        var memory = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        var memory: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
         defer memory.deinit();
         const Request = struct { id: ?Value = null, method: Str, params: Value = .null };
         const req = try std.json.parseFromSliceLeaky(Request, memory.allocator(), line, .{

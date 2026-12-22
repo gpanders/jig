@@ -10,10 +10,9 @@
 //! commands. It counts the input that waits. The loop holds the input.
 
 const std = @import("std");
+const assert = std.debug.assert;
 
 const Run = @import("Run.zig");
-
-const assert = std.debug.assert;
 
 const Agent = @This();
 

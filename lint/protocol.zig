@@ -2,8 +2,8 @@
 //! source of the protocol module, with their doc comments.
 
 const std = @import("std");
-const Ast = std.zig.Ast;
 const Allocator = std.mem.Allocator;
+const Ast = std.zig.Ast;
 
 /// A variant of a union or an enum.
 pub const Variant = struct {
@@ -120,7 +120,7 @@ test "the protocol's variants are read with their doc comments and payload types
         \\    pub fn deinit() void {}
         \\};
     ;
-    var ast = try Ast.parse(arena, text, .{});
+    var ast: Ast = try .parse(arena, text, .{});
     const protocol = try read(arena, &ast);
 
     try testing.expectEqual(2, protocol.requests.len);
@@ -140,6 +140,6 @@ test "a missing declaration is an error" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var ast = try Ast.parse(arena, "pub const Message = union(enum) {};", .{});
+    var ast: Ast = try .parse(arena, "pub const Message = union(enum) {};", .{});
     try testing.expectError(error.MissingDecl, read(arena, &ast));
 }

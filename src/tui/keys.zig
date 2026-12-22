@@ -4,6 +4,8 @@
 
 const std = @import("std");
 
+const helpers = @import("../testing.zig");
+
 /// Maximum keys in one binding sequence.
 pub const max_sequence = 8;
 
@@ -216,7 +218,6 @@ fn lower(buffer: *[16]u8, text: []const u8) ?[]const u8 {
 }
 
 const testing = std.testing;
-const helpers = @import("../testing.zig");
 
 fn expectSpelling(expected: []const u8, text: []const u8) !void {
     var buffer: [64]u8 = undefined;

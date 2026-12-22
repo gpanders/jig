@@ -1,15 +1,16 @@
 //! One agent's transcript, queue and activity, as its subscription brings
 //! them. Every pane on the agent shows the same feed.
 
-const Feed = @This();
-
 const std = @import("std");
+
 const owned = @import("../base/owned.zig");
-const protocol = @import("../protocol/protocol.zig");
 const actions = @import("../protocol/actions.zig");
+const protocol = @import("../protocol/protocol.zig");
 const ui_status = @import("../protocol/status.zig");
-const transcripts = @import("transcript.zig");
 const syntax = @import("text/syntax.zig");
+const transcripts = @import("transcript.zig");
+
+const Feed = @This();
 
 /// The id of the agent. Empty for the feed that follows the session's root. Owned.
 agent: []const u8 = "",

@@ -3,11 +3,10 @@
 //! below the user. Agents stay in the tree until the core ends.
 
 const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
 
 const Agent = @import("Agent.zig");
-
-const Allocator = std.mem.Allocator;
-const assert = std.debug.assert;
 
 /// The limits on the agents of a tree. Null means no limit.
 pub const Limits = struct {

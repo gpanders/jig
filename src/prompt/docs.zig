@@ -1,9 +1,8 @@
 //! Bundled documentation discovery and the system prompt's docs section.
 
 const std = @import("std");
-
-const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const Allocator = std.mem.Allocator;
 
 const below_prefix = "share/jig/doc";
 
@@ -63,7 +62,7 @@ const Prefix = struct {
 };
 
 test "docs resolve under executable prefix including symlinks or return null if missing" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var prefix: Prefix = try .init(arena, testing.io);
@@ -132,7 +131,7 @@ fn declared(arena: Allocator, types: []const u8) ![]const []const u8 {
 }
 
 test "every name of the Lua API in the docs is in its types" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;

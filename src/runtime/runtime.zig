@@ -1,15 +1,15 @@
 const std = @import("std");
-const builtin = @import("builtin");
-
-const protocol = @import("../protocol/protocol.zig");
-const wire = @import("../protocol/wire.zig");
-const Latch = @import("../base/Latch.zig");
-const peer = @import("peer.zig");
-const workaround = @import("../base/workaround.zig");
-
-const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const net = Io.net;
+const Allocator = std.mem.Allocator;
+const builtin = @import("builtin");
+
+const Latch = @import("../base/Latch.zig");
+const workaround = @import("../base/workaround.zig");
+const protocol = @import("../protocol/protocol.zig");
+const wire = @import("../protocol/wire.zig");
+const helpers = @import("../testing.zig");
+const peer = @import("peer.zig");
 
 pub const socket_name = "sock";
 const pid_name = "pid";
@@ -459,7 +459,6 @@ pub fn checkOf(_: ?*anyopaque, _: protocol.RequestId) ?std.meta.Tag(protocol.Req
 }
 
 const testing = std.testing;
-const helpers = @import("../testing.zig");
 
 const TestCore = struct {
     io: Io,
@@ -476,7 +475,7 @@ const TestCore = struct {
     fn init(self: *TestCore, arena: Allocator, io: Io, ui: ?Ui) !void {
         self.* = .{
             .io = io,
-            .tmp = try helpers.TempDir.init(io),
+            .tmp = try .init(io),
             .socket_set = undefined,
             .socket = undefined,
             .ui = ui,
@@ -545,7 +544,7 @@ fn checkLine(arena: Allocator, arg_len: usize) ![]const u8 {
 }
 
 test "the socket of the core answers a line of up to 1 MiB and closes on a longer one" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var core: TestCore = undefined;
@@ -563,7 +562,7 @@ test "the socket of the core answers a line of up to 1 MiB and closes on a longe
 }
 
 test "the socket gives a client that is not a shim to the UI with its first line" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const Echo = struct {
@@ -599,7 +598,7 @@ test "the socket gives a client that is not a shim to the UI with its first line
 }
 
 fn checkUnsupported(io: Io, root: []const u8) !void {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const set = try Socket.listen(testing.allocator, io, root, .{ .admits = helpers.Sim.admitsAny });
@@ -616,11 +615,11 @@ test "a check on a socket without command rules is unsupported" {
 }
 
 test "a live core's socket is found directly by its session id and requires a listening socket" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     const parent = tmp.path();
 
@@ -662,11 +661,11 @@ test "a live core's socket is found directly by its session id and requires a li
 }
 
 test "runtimeParent uses jig under per-user dirs and jig-<uid> under /tmp" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
 
     var env: std.process.Environ.Map = .init(arena);
@@ -696,11 +695,11 @@ test "runtimeParent uses jig under per-user dirs and jig-<uid> under /tmp" {
 }
 
 test "removeOwned removes session dirs owned by this PID and keeps ui dirs" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     const parent = tmp.path();
 
@@ -719,15 +718,15 @@ test "removeOwned removes session dirs owned by this PID and keeps ui dirs" {
 }
 
 test "Runtime.create refuses to clobber a session directory with a listening socket" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     const env = try tmp.env(arena);
 
-    const rt = try Runtime.create(testing.allocator, arena, io, &env, "sess-busy", null);
+    const rt: Runtime = try .create(testing.allocator, arena, io, &env, "sess-busy", null);
     defer removeRoot(io, rt.root);
     const sock = try Socket.listen(testing.allocator, io, rt.root, .{});
     defer sock.destroy();
@@ -739,7 +738,7 @@ test "Runtime.create refuses to clobber a session directory with a listening soc
 }
 
 test "a line from a shim is at most 1 MiB with its newline" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const text = try arena.alloc(u8, max_line + 1);
@@ -761,7 +760,7 @@ test "a line from a shim is at most 1 MiB with its newline" {
 }
 
 test "a check whose shim ends or sends more is abandoned" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var core: TestCore = undefined;
@@ -793,7 +792,7 @@ test "a check whose shim ends or sends more is abandoned" {
 }
 
 test "stop ends the checks that wait" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
@@ -814,7 +813,7 @@ test "stop ends the checks that wait" {
         }
     };
     var waiter: Waiter = .{ .io = io };
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     const decider: Decider = .{ .ctx = &waiter, .decide = Waiter.decide };
     const set = try Socket.listen(testing.allocator, io, tmp.path(), .{ .decider = decider });
@@ -832,7 +831,7 @@ test "stop ends the checks that wait" {
 
 test "stop ends the accept task while clients keep connecting" {
     const io = testing.io;
-    var tmp = try helpers.TempDir.init(io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
 
     const Connector = struct {

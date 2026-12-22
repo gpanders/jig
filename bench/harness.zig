@@ -14,13 +14,11 @@
 //! the second run.
 
 const std = @import("std");
-
-const CountingAllocator = @import("../src/base/CountingAllocator.zig");
-
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
 const cachegrind = std.valgrind.cachegrind;
 
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
+const CountingAllocator = @import("../src/base/CountingAllocator.zig");
 
 /// How many samples of one benchmark the harness takes.
 const sample_count = 7;

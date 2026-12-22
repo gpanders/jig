@@ -3,14 +3,14 @@
 //! between agents, and `agent__interrupt` ends the run of an agent.
 
 const std = @import("std");
-const tools = @import("tools.zig");
-const agents = @import("../prompt/agents.zig");
-const Latch = @import("../base/Latch.zig");
-const schema = @import("schema.zig");
-
 const Allocator = std.mem.Allocator;
-const Definition = agents.Definition;
+
+const Latch = @import("../base/Latch.zig");
+const agents = @import("../prompt/agents.zig");
 const default = agents.default;
+const Definition = agents.Definition;
+const schema = @import("schema.zig");
+const tools = @import("tools.zig");
 
 pub const tool_name = "agent__spawn";
 
@@ -432,7 +432,7 @@ const Started = struct {
 };
 
 test "agent__spawn starts the default agent with the task after the preamble" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var started: Started = .{};
@@ -448,7 +448,7 @@ test "agent__spawn starts the default agent with the task after the preamble" {
 }
 
 test "agent__spawn forwards optional cwd and includes it in the call summary" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var started: Started = .{};
@@ -466,7 +466,7 @@ test "agent__spawn forwards optional cwd and includes it in the call summary" {
 }
 
 test "agent render emits a markdown body for the task" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -511,7 +511,7 @@ fn sendMessage(io: std.Io, sent: *Sent, args_json: []const u8) tools.Result {
 }
 
 test "agent__message sends to a number or a list of numbers" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var sent: Sent = .{ .arena = arena_state.allocator() };
 
@@ -526,7 +526,7 @@ test "agent__message sends to a number or a list of numbers" {
 }
 
 test "agent__message refuses arguments without recipients or text" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var sent: Sent = .{ .arena = arena_state.allocator() };
 
@@ -565,7 +565,7 @@ test "agent__message refuses arguments without recipients or text" {
 }
 
 test "agent__message render names the recipients and shows the text as markdown" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -583,7 +583,7 @@ test "agent__message render names the recipients and shows the text as markdown"
 }
 
 test "agent__interrupt validates agent number, calls runtime.interruptAgent, and renders target" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -645,7 +645,7 @@ const Waited = struct {
 };
 
 test "the continue step of the agent tools waits for each agent in its state" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var waited: Waited = .{};
@@ -667,7 +667,7 @@ test "the continue step of the agent tools waits for each agent in its state" {
 }
 
 test "waitingFor lists the agents that a job of an agent tool waits for" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try testing.expectEqualSlices(u32, &.{ 1, 4 }, waitingFor(arena, message_tool_name, "{\"agents\":[1,4]}"));
@@ -677,7 +677,7 @@ test "waitingFor lists the agents that a job of an agent tool waits for" {
 }
 
 test "agent__spawn continues by waiting for the agent it started" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const result = waitFor(arena, tools.plainResult(arena, "started agent 5", false), &.{5});

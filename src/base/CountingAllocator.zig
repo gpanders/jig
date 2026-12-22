@@ -2,11 +2,10 @@
 //! many bytes, and how many bytes are alive at once.
 
 const std = @import("std");
+const Alignment = std.mem.Alignment;
+const Allocator = std.mem.Allocator;
 
 const CountingAllocator = @This();
-
-const Allocator = std.mem.Allocator;
-const Alignment = std.mem.Alignment;
 
 child: Allocator,
 allocations: std.atomic.Value(u64) = .init(0),
@@ -98,7 +97,7 @@ fn countResize(self: *CountingAllocator, old_len: usize, new_len: usize) void {
 const testing = std.testing;
 
 test "the counts follow allocations and frees" {
-    var counting = CountingAllocator.init(testing.allocator);
+    var counting: CountingAllocator = .init(testing.allocator);
     const gpa = counting.allocator();
 
     const first = try gpa.alloc(u8, 100);
@@ -113,7 +112,7 @@ test "the counts follow allocations and frees" {
 }
 
 test "reset forgets the counts but keeps the child" {
-    var counting = CountingAllocator.init(testing.allocator);
+    var counting: CountingAllocator = .init(testing.allocator);
     const gpa = counting.allocator();
     const memory = try gpa.alloc(u8, 10);
     gpa.free(memory);

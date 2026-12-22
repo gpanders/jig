@@ -1,8 +1,8 @@
 //! Mouse handling that the view's widgets share.
 
 const std = @import("std");
-const vaxis = @import("vaxis");
 
+const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 /// Clickable widget handlers for state `T`.
@@ -55,7 +55,7 @@ test "a clickable widget shows the pointer and acts only when the left button is
             self.clicks += 1;
         }
     };
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var counter: Counter = .{};
     const widget = clickable(Counter, &counter, .{ .click = Counter.click });

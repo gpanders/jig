@@ -1,8 +1,7 @@
 const std = @import("std");
-
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
-const Io = std.Io;
 
 fn xdgDir(
     arena: Allocator,

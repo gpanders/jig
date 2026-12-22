@@ -40,7 +40,7 @@ pub const mark = Impl.mark;
 pub const count = Impl.count;
 
 const Off = struct {
-    const Span = struct {
+    pub const Span = struct {
         pub inline fn end(_: Off.Span) void {}
     };
 

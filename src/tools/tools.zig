@@ -1,32 +1,33 @@
 const std = @import("std");
-
 const Allocator = std.mem.Allocator;
 
 const Latch = @import("../base/Latch.zig");
-const Locked = @import("../base/Locked.zig").Locked;
-const Signals = @import("../base/Signals.zig");
+const Locked = @import("../base/locked.zig").Locked;
 const owned = @import("../base/owned.zig");
-
-pub const read = @import("read.zig");
-pub const write = @import("write.zig");
-pub const edit = @import("edit.zig");
-pub const bash = @import("bash.zig");
-pub const job = @import("job.zig");
-pub const cd = @import("cd.zig");
-pub const display = @import("display.zig");
-pub const skill = @import("skill.zig");
-pub const lua = @import("lua.zig");
-pub const agent = @import("agent.zig");
-pub const schema = @import("schema.zig");
-pub const diff = @import("diff.zig");
-pub const content = @import("../protocol/content.zig");
-const provider = @import("../providers/provider.zig");
-const Registry = @import("registry.zig").Registry;
-const sandbox = @import("../sandbox/sandbox.zig");
+const Signals = @import("../base/Signals.zig");
 const agents = @import("../prompt/agents.zig");
 const FileCache = @import("../prompt/FileCache.zig");
+const provider = @import("../providers/provider.zig");
+const sandbox = @import("../sandbox/sandbox.zig");
+const helpers = @import("../testing.zig");
+const Registry = @import("registry.zig").Registry;
+
+pub const Action = @import("../protocol/actions.zig").Available;
+pub const content = @import("../protocol/content.zig");
+pub const agent = @import("agent.zig");
+pub const bash = @import("bash.zig");
+pub const cd = @import("cd.zig");
+pub const diff = @import("diff.zig");
+pub const display = @import("display.zig");
+pub const edit = @import("edit.zig");
+pub const job = @import("job.zig");
 pub const Jobs = job.Jobs;
+pub const lua = @import("lua.zig");
+pub const read = @import("read.zig");
 pub const Runtime = @import("Runtime.zig");
+pub const schema = @import("schema.zig");
+pub const skill = @import("skill.zig");
+pub const write = @import("write.zig");
 
 /// The most lines and bytes of text that one call returns by default.
 pub const max_output_lines = 2000;
@@ -660,8 +661,6 @@ pub const Visibility = provider.ToolVisibility;
 pub const Definition = provider.ToolDefinition;
 
 pub const Set = provider.ToolSet;
-
-pub const Action = @import("../protocol/actions.zig").Available;
 
 /// Semantic hints describing a tool's effects, following MCP tool annotations.
 /// Null fields are unspecified.
@@ -1407,8 +1406,6 @@ pub const Target = struct {
     }
 };
 
-const helpers = @import("../testing.zig");
-
 /// Fails unless every body part of `result` is also read by the model,
 /// so the journal stores it once.
 pub fn expectStoredOnce(arena: Allocator, result: Result) !void {
@@ -1436,9 +1433,9 @@ pub const TestDir = struct {
     registry: Registry,
 
     pub fn init(io: std.Io) !TestDir {
-        var tmp = try helpers.TempDir.init(io);
+        var tmp: helpers.TempDir = try .init(io);
         errdefer tmp.cleanup();
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         errdefer arena_state.deinit();
 
         var dir: TestDir = .{ .tmp = tmp, .arena_state = arena_state, .root = &.{}, .registry = undefined };
@@ -1530,7 +1527,7 @@ test "the read schema matches its expected JSON" {
 }
 
 test "builtin comptime background schemas match schema.withBackground" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1546,7 +1543,7 @@ test "builtin comptime background schemas match schema.withBackground" {
 }
 
 test "each schema lists the tool's arguments and requires those without a default" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1585,7 +1582,7 @@ test "each schema lists the tool's arguments and requires those without a defaul
 }
 
 test "each tool with result data has a result schema with the fields of its data" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1606,7 +1603,7 @@ test "each tool with result data has a result schema with the fields of its data
 }
 
 test "the definitions name the tools in order" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const set = try definitionsOf(arena_state.allocator(), &builtin);
     const names = [_][]const u8{
@@ -1750,7 +1747,7 @@ test "Context.snapshot clears turn-scoped callbacks, retains runtime, and surviv
 }
 
 test "bad calls are error results" {
-    var dir = try TestDir.init(testing.io);
+    var dir: TestDir = try .init(testing.io);
     defer dir.deinit();
 
     const unknown = dir.callJson("nope", "{}");
@@ -1793,7 +1790,7 @@ test "bad calls are error results" {
 }
 
 test "read, write and edit accept paths relative to the working directory" {
-    var dir = try TestDir.init(testing.io);
+    var dir: TestDir = try .init(testing.io);
     defer dir.deinit();
     const relative = try dir.relative("rel.txt");
 
@@ -1811,7 +1808,7 @@ test "read, write and edit accept paths relative to the working directory" {
 }
 
 test "read, write and edit refuse a path that the sandbox closes, also through a link" {
-    var dir = try TestDir.init(testing.io);
+    var dir: TestDir = try .init(testing.io);
     defer dir.deinit();
     _ = try dir.write("open/a.txt", "abc");
     _ = try dir.write("closed/b.txt", "abc");
@@ -1881,7 +1878,7 @@ test "read, write and edit refuse a path that the sandbox closes, also through a
 
 test "write and edit replace a file in one step and keep its permissions and a symlink to it" {
     const io = testing.io;
-    var dir = try TestDir.init(io);
+    var dir: TestDir = try .init(io);
     defer dir.deinit();
     _ = try dir.write("f.txt", "old");
     try dir.tmp.dir.setFilePermissions(io, "f.txt", .fromMode(0o751), .{});
@@ -1943,7 +1940,7 @@ test "write and edit replace a file in one step and keep its permissions and a s
 }
 
 test "write creates no directory that a later .. in the path cancels" {
-    var dir = try TestDir.init(testing.io);
+    var dir: TestDir = try .init(testing.io);
     defer dir.deinit();
     try dir.tmp.dir.createDir(testing.io, "a", .default_dir);
 
@@ -1955,7 +1952,7 @@ test "write creates no directory that a later .. in the path cancels" {
 }
 
 test "write makes no parent directory that the sandbox closes, also when it opens the file" {
-    var dir = try TestDir.init(testing.io);
+    var dir: TestDir = try .init(testing.io);
     defer dir.deinit();
     try dir.tmp.dir.createDir(testing.io, "open", .default_dir);
     var problems: std.ArrayList([]const u8) = .empty;
@@ -1980,7 +1977,7 @@ test "write makes no parent directory that the sandbox closes, also when it open
 
 test "write and edit refuse a path or a link target that ends with a separator" {
     const io = testing.io;
-    var dir = try TestDir.init(io);
+    var dir: TestDir = try .init(io);
     defer dir.deinit();
     _ = try dir.write("f.txt", "old");
     try dir.tmp.dir.symLink(io, "f.txt/", "slash.txt", .{});
@@ -1997,7 +1994,7 @@ test "write and edit refuse a path or a link target that ends with a separator" 
 
 test "write and edit reject non-regular, read-only or hard-linked files unchanged" {
     const io = testing.io;
-    var dir = try TestDir.init(io);
+    var dir: TestDir = try .init(io);
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{
         .command = "mkfifo pipe",
@@ -2052,10 +2049,10 @@ test "write and edit reject non-regular, read-only or hard-linked files unchange
 }
 
 test "a call without a renderer or with bad arguments shows the raw arguments" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const registry = try Registry.builtin(arena);
+    const registry: Registry = try .builtin(arena);
 
     for ([_][2][]const u8{ .{ "grep", "{}" }, .{ "bash", "{bad" } }) |call| {
         const shown = (try registry.renderCall(arena, .{}, call[0], call[1])).?.summary;
@@ -2064,10 +2061,10 @@ test "a call without a renderer or with bad arguments shows the raw arguments" {
 }
 
 test "skill call renders its name and read of SKILL.md renders as read" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const registry = try Registry.builtin(arena);
+    const registry: Registry = try .builtin(arena);
 
     const loaded = (try registry.renderCall(arena, .{ .cwd = "/work" }, "skill", "{\"name\":\"pdf\"}")).?;
     try testing.expectEqual(null, loaded.name);
@@ -2084,10 +2081,10 @@ test "skill call renders its name and read of SKILL.md renders as read" {
 }
 
 test "bash call renders command as bash code part and keeps cwd note muted outside it" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const registry = try Registry.builtin(arena);
+    const registry: Registry = try .builtin(arena);
 
     for ([_][]const u8{
         "{\"command\":\"ls\",\"cwd\":\"sub\"}",
@@ -2104,7 +2101,7 @@ test "bash call renders command as bash code part and keeps cwd note muted outsi
 }
 
 test "a failed call has no summary and shows the whole error expanded" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2115,10 +2112,10 @@ test "a failed call has no summary and shows the whole error expanded" {
 }
 
 test "each tool's call line sums up its arguments" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const registry = try Registry.builtin(arena);
+    const registry: Registry = try .builtin(arena);
 
     const calls = [_][3][]const u8{
         .{ "read", "{\"path\":\"a.txt\",\"offset\":2,\"limit\":3}", "a.txt  lines 2-4" },
@@ -2150,7 +2147,7 @@ test {
 }
 
 test "the file tools and bash resolve relative paths from the agent's cwd" {
-    var dir = try TestDir.init(testing.io);
+    var dir: TestDir = try .init(testing.io);
     defer dir.deinit();
     _ = try dir.write("sub/keep.txt", "x");
     dir.metadata.cwd = dir.root;
@@ -2171,7 +2168,7 @@ test "the file tools and bash resolve relative paths from the agent's cwd" {
 }
 
 test "Context.resolve expands leading tilde from HOME" {
-    var dir = try TestDir.init(testing.io);
+    var dir: TestDir = try .init(testing.io);
     defer dir.deinit();
     const arena = dir.arena();
 

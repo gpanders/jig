@@ -1,14 +1,13 @@
 const std = @import("std");
-const lua = @import("lua.zig");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
 const Store = @import("../session/Store.zig");
 const tools = @import("../tools/tools.zig");
-
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
-const c = lua.c;
-
 const StoreError = tools.Runtime.StoreError;
 const ReadError = tools.Runtime.StoreReadError;
+const lua = @import("lua.zig");
+const c = lua.c;
 
 pub const functions = Binding(?*Store).entries;
 

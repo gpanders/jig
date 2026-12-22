@@ -3,10 +3,12 @@
 //! return safely instead of dereferencing a freed `Core`.
 
 const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
 const Latch = @import("../base/Latch.zig");
-const Locked = @import("../base/Locked.zig").Locked;
-const RefCounted = @import("../base/RefCounted.zig").RefCounted;
-const tools = @import("../tools/tools.zig");
+const Locked = @import("../base/locked.zig").Locked;
+const RefCounted = @import("../base/ref_counted.zig").RefCounted;
 const dialogs = @import("../protocol/dialog.zig");
 const protocol = @import("../protocol/protocol.zig");
 const Notice = protocol.Notice;
@@ -14,11 +16,9 @@ const ui_status = @import("../protocol/status.zig");
 const models = @import("../providers/models.zig");
 const provider = @import("../providers/provider.zig");
 const Journal = @import("../session/Journal.zig");
+const tools = @import("../tools/tools.zig");
 const Core = @import("core.zig").Core;
 const Session = @import("Session.zig");
-
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
 
 const RuntimeGate = @This();
 

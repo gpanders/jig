@@ -2,25 +2,27 @@
 //! one end of a socket pair, which carries the requests and the messages.
 
 const std = @import("std");
-
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
+
+const Locked = @import("../base/locked.zig").Locked;
+const logging = @import("../base/log.zig");
 const workaround = @import("../base/workaround.zig");
+const extension = @import("../lua/extension.zig");
 const protocol = @import("../protocol/protocol.zig");
+const Message = protocol.Message;
+const Request = protocol.Request;
+const protocol_testing = @import("../protocol/testing.zig");
+const wire = @import("../protocol/wire.zig");
+const runtime = @import("../runtime/runtime.zig");
 const sandbox = @import("../sandbox/sandbox.zig");
 const shims = @import("../sandbox/shims.zig");
-const runtime = @import("../runtime/runtime.zig");
-const remote = @import("remote.zig");
-const Journal = @import("../session/Journal.zig");
-const logging = @import("../base/log.zig");
-const Locked = @import("../base/Locked.zig").Locked;
 const session_dirs = @import("../session/dirs.zig");
+const Journal = @import("../session/Journal.zig");
+const helpers = @import("../testing.zig");
 const tools = @import("../tools/tools.zig");
-const extension = @import("../lua/extension.zig");
-const Request = protocol.Request;
-const Message = protocol.Message;
-
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
+const remote = @import("remote.zig");
 
 pub const Child = struct {
     gpa: Allocator,
@@ -460,9 +462,6 @@ pub const Tail = struct {
 };
 
 const testing = std.testing;
-const helpers = @import("../testing.zig");
-const protocol_testing = @import("../protocol/testing.zig");
-const wire = @import("../protocol/wire.zig");
 const Messages = protocol_testing.EventLog(Message);
 
 /// The root agent's id, from the last attach response in `messages`.
@@ -542,7 +541,7 @@ test "tail summary keeps panic header and top frames instead of trailing pthread
 
 test "a tail keeps the end of a long stream" {
     const io = testing.io;
-    const pipe = try remote.TestPipe.open();
+    const pipe: remote.TestPipe = try .open();
     defer pipe.read.close(io);
     var tail: Tail = .{};
     var filling = try io.concurrent(Tail.fill, .{ &tail, io, pipe.read });
@@ -740,7 +739,7 @@ const TestCore = struct {
     fn init(self: *TestCore, io: Io) !void {
         self.arena_state = .init(testing.allocator);
         errdefer self.arena_state.deinit();
-        self.tmp = try helpers.TempDir.init(io);
+        self.tmp = try .init(io);
         errdefer self.tmp.cleanup();
         self.environ = try self.tmp.env(self.arena());
         self.exe = try builtJig(io);
@@ -970,7 +969,7 @@ test "Child.disconnect leaves a core running for another attached client" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     const environ = try tmp.env(arena);
     const exe = try builtJig(testing.io);
@@ -1031,7 +1030,7 @@ test "the built jig serve runs without a client until a stop" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     const environ = try tmp.env(arena);
     const exe = try builtJig(testing.io);
@@ -1093,7 +1092,7 @@ test "a core with an unknown --model reports the known models and exits" {
 }
 
 test "the built jig with --log-file writes its problems to the file, but not a bad flag" {
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1129,7 +1128,7 @@ test "the built jig with --log-file writes its problems to the file, but not a b
 }
 
 test "the built jig ends when the client hangs up" {
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1158,7 +1157,7 @@ test "the built jig ends when the client hangs up" {
 }
 
 test "resuming a saved session with title and usage exits with no allocator leaks" {
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1209,7 +1208,7 @@ test "resuming a saved session with title and usage exits with no allocator leak
 }
 
 test "serve resumes automatically when journal ends with a restart record" {
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1272,7 +1271,7 @@ test "serve resumes automatically when journal ends with a restart record" {
 }
 
 test "adopted core answers requests and stop reaps its PID" {
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1372,7 +1371,7 @@ test "an adopted core on a Unix socket answers and sees the client hang up on st
 }
 
 test "a core that writes its problems to a log file reports them when it ends" {
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1406,7 +1405,7 @@ test "built jig starts without key, reports notice and refuses prompts" {
     defer arena_state.deinit();
     const exe = try builtJig(testing.io);
     defer testing.allocator.free(exe);
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     try tmp.dir.createDirPath(testing.io, "jig");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "jig/init.lua", .data =
@@ -1543,7 +1542,7 @@ test "a core compresses its session file when it ends and a new core goes on wit
     const exe = try builtJig(testing.io);
     defer testing.allocator.free(exe);
 
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     const state = tmp.path();
     const environ = try tmp.env(arena);
@@ -1674,7 +1673,7 @@ test "a core that restarts before the first prompt keeps the model that it start
     const exe = try builtJig(testing.io);
     defer testing.allocator.free(exe);
 
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     const environ = try tmp.env(arena);
     const state = environ.get("XDG_STATE_HOME").?;
@@ -1842,7 +1841,7 @@ test "built jig runs the ui_attach hooks on the options of a UI" {
     const exe = try builtJig(testing.io);
     defer testing.allocator.free(exe);
 
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "jig");
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
@@ -1981,7 +1980,7 @@ test "built jig reloads in place without disrupting a running background job" {
 
 test "built jig falls back to exec restart when binary on disk is replaced" {
     const io = testing.io;
-    var temp = try tools.TestDir.init(io);
+    var temp: tools.TestDir = try .init(io);
     defer temp.deinit();
     const arena = temp.arena();
     const dir = temp.tmp.dir;
@@ -2036,7 +2035,7 @@ fn expectSigned(arena: Allocator, io: Io, path: []const u8) !void {
 test "the built jig pins the signed launcher without shims and replaces it on restart" {
     if (!sandbox.supported) return error.SkipZigTest;
     const io = testing.io;
-    var temp = try tools.TestDir.init(io);
+    var temp: tools.TestDir = try .init(io);
     defer temp.deinit();
     const arena = temp.arena();
     const dir = temp.tmp.dir;
@@ -2132,7 +2131,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
 test "the built jig refuses to start a sandbox without a pinned launcher" {
     if (!sandbox.supported) return error.SkipZigTest;
     const io = testing.io;
-    var temp = try tools.TestDir.init(io);
+    var temp: tools.TestDir = try .init(io);
     defer temp.deinit();
     const arena = temp.arena();
     const dir = temp.tmp.dir;
@@ -2160,7 +2159,7 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
     const exe = try builtJig(testing.io);
     defer testing.allocator.free(exe);
 
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "jig");
     try tmp.dir.createDirPath(io, "work/guarded");
@@ -2291,7 +2290,7 @@ test "jig named jig-sandbox runs a program in the sandbox of the profile on the 
     const arena = arena_state.allocator();
     const exe = try builtJig(testing.io);
     defer testing.allocator.free(exe);
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     const blocked = try Io.Dir.path.join(arena, &.{ tmp.path(), "blocked" });
     const jig = try Io.Dir.cwd().realPathFileAlloc(io, exe, arena);

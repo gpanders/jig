@@ -3,8 +3,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
-const provider = @import("provider.zig");
+
 const Latch = @import("../base/Latch.zig");
+const helpers = @import("../testing.zig");
+const Recorder = @import("http.zig").Recorder;
+const models = @import("models.zig");
+const provider = @import("provider.zig");
 
 /// Whether jig offers the fake model. The `fake-model` build option sets it.
 pub const enabled = builtin.is_test or build_options.fake_model;
@@ -270,9 +274,6 @@ pub const Fake = struct {
 };
 
 const testing = std.testing;
-const models = @import("models.zig");
-const Recorder = @import("http.zig").Recorder;
-const helpers = @import("../testing.zig");
 
 test "a job notice after the agent script gets the closing answer" {
     const model: models.Entry = .{ .name = "fake", .id = "fake", .provider = "fake", .max_output = 1024 };

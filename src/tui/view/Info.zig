@@ -1,18 +1,21 @@
 //! A modal box of labeled fields and tables. A field can have a button that
 //! copies a value.
 
-const Info = @This();
-
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
-const Allocator = std.mem.Allocator;
-const themes = @import("theme.zig");
-const Theme = themes.Theme;
-const view_text = @import("text.zig");
-const CopyButton = @import("CopyButton.zig");
+
 const ui_icons = @import("../icons.zig");
 const ui_spinner = @import("../spinner.zig");
+const CopyButton = @import("copy_button.zig");
+const surfaceText = @import("testing.zig").surfaceText;
+const view_text = @import("text.zig");
+const themes = @import("theme.zig");
+const Theme = themes.Theme;
+
+const Info = @This();
 
 const max_width = 96;
 const button = "Copy";
@@ -419,7 +422,6 @@ fn wrapped(ctx: vxfw.DrawContext, segments: []const vaxis.Segment, width: u16, m
 }
 
 const testing = std.testing;
-const surfaceText = @import("testing.zig").surfaceText;
 
 fn drawInfo(info: *Info, arena: Allocator, size: vxfw.Size) !struct { sub: vxfw.SubSurface, rows: []const []const u8 } {
     vxfw.DrawContext.init(.wcwidth);
@@ -444,7 +446,7 @@ fn columnOf(text: []const u8, wanted: []const u8) !u16 {
 }
 
 test "a field with a copy button copies its value on click and the box stays open" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var info: Info = .init(testing.allocator);
@@ -477,7 +479,7 @@ test "a field with a copy button copies its value on click and the box stays ope
 }
 
 test "a long value wraps under itself, not under its label" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var info: Info = .init(testing.allocator);
@@ -496,7 +498,7 @@ test "a long value wraps under itself, not under its label" {
 }
 
 test "a table aligns its first column left and the others right" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var info: Info = .init(testing.allocator);
@@ -515,7 +517,7 @@ test "a table aligns its first column left and the others right" {
 }
 
 test "a closed box draws nothing and a tiny screen does not underflow" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     vxfw.DrawContext.init(.wcwidth);
     var info: Info = .init(testing.allocator);
@@ -545,7 +547,7 @@ test "a closed box draws nothing and a tiny screen does not underflow" {
 }
 
 test "a short screen clips wrapped fields above the footer divider and border" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var info: Info = .init(testing.allocator);
@@ -563,7 +565,7 @@ test "a short screen clips wrapped fields above the footer divider and border" {
 }
 
 test "a narrow screen keeps long labels and copy buttons inside the box without overlap" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var info: Info = .init(testing.allocator);
@@ -593,7 +595,7 @@ fn placedImageId(surf: vxfw.Surface) ?u32 {
 }
 
 test "copy buttons render vector icons with a hover state when icons are enabled" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);

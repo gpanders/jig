@@ -5,18 +5,18 @@
 //! connect to the same socket.
 
 const std = @import("std");
-const builtin = @import("builtin");
-
-const protocol = @import("../protocol/protocol.zig");
-const sandbox = @import("sandbox.zig");
-const denials = @import("denials.zig");
-const wire = @import("../protocol/wire.zig");
-const Latch = @import("../base/Latch.zig");
-const runtime = @import("../runtime/runtime.zig");
-
-const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const net = Io.net;
+const Allocator = std.mem.Allocator;
+const builtin = @import("builtin");
+
+const Latch = @import("../base/Latch.zig");
+const protocol = @import("../protocol/protocol.zig");
+const wire = @import("../protocol/wire.zig");
+const runtime = @import("../runtime/runtime.zig");
+const helpers = @import("../testing.zig");
+const denials = @import("denials.zig");
+const sandbox = @import("sandbox.zig");
 
 /// Evaluates function-valued entries in `jig.sandbox.commands`.
 pub const Judge = struct {
@@ -478,10 +478,9 @@ fn exec(arena: Allocator, io: Io, path: []const u8, args: []const []const u8, en
 }
 
 const testing = std.testing;
-const helpers = @import("../testing.zig");
 
 test "find takes the first program in PATH outside the directory to skip" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
@@ -519,7 +518,7 @@ test "find takes the first program in PATH outside the directory to skip" {
 }
 
 test "shim ask entries run only on approval and respect abandonment" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
@@ -612,7 +611,7 @@ test "shim ask entries run only on approval and respect abandonment" {
 }
 
 test "an ask prompt ends with its bash call while other entries outlive the call" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
@@ -690,7 +689,7 @@ test "an ask prompt ends with its bash call while other entries outlive the call
 }
 
 test "a check takes the rules of its call's place, or of the directory it runs in without one" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
@@ -747,7 +746,7 @@ test "a check takes the rules of its call's place, or of the directory it runs i
 }
 
 test "shim function entries decide each run dynamically" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
@@ -820,11 +819,11 @@ test "shim function entries decide each run dynamically" {
 }
 
 test "a shim reports a missing answer" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     const socket = try Io.Dir.path.join(arena, &.{ tmp.path(), runtime.socket_name });
     var server = try (try runtime.unixAddress(socket)).listen(io, .{});

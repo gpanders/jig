@@ -1,18 +1,20 @@
 //! Tabs, panes, feeds, saved session layouts, and layout placement for the TUI.
 
-const Workspace = @This();
-
 const std = @import("std");
 const testing = std.testing;
+
 const vaxis = @import("vaxis");
-const protocol = @import("../protocol/protocol.zig");
+
 const tripwire = @import("../base/tripwire.zig");
+const protocol = @import("../protocol/protocol.zig");
 const Feed = @import("Feed.zig");
-const Pane = @import("Pane.zig");
 const layout = @import("layout.zig");
+const tui_options = @import("options.zig");
+const Pane = @import("Pane.zig");
 const syntax = @import("text/syntax.zig");
 const transcripts = @import("transcript.zig");
-const tui_options = @import("options.zig");
+
+const Workspace = @This();
 
 /// The feeds of the agents that the panes show.
 feeds: std.ArrayList(*Feed) = .empty,
@@ -788,7 +790,7 @@ pub fn tabIndex(to: std.json.Value, at: u16, count: usize) ?u16 {
 }
 
 test "Workspace opens, shares feeds, switches sessions, and avoids image base collisions" {
-    var languages = try syntax.Languages.init(testing.allocator, testing.io, &.{});
+    var languages: syntax.Languages = try .init(testing.allocator, testing.io, &.{});
     defer languages.deinit();
 
     var ws: Workspace = .{};
@@ -827,7 +829,7 @@ test "Workspace opens, shares feeds, switches sessions, and avoids image base co
 }
 
 test "Workspace place_tw error leaves panes, feeds, and tabs unchanged" {
-    var languages = try syntax.Languages.init(testing.allocator, testing.io, &.{});
+    var languages: syntax.Languages = try .init(testing.allocator, testing.io, &.{});
     defer languages.deinit();
 
     var ws: Workspace = .{};
@@ -859,7 +861,7 @@ test "Workspace place_tw error leaves panes, feeds, and tabs unchanged" {
 }
 
 test "Workspace moveTab and closeTabAt keep active tab tracking consistent" {
-    var languages = try syntax.Languages.init(testing.allocator, testing.io, &.{});
+    var languages: syntax.Languages = try .init(testing.allocator, testing.io, &.{});
     defer languages.deinit();
 
     var ws: Workspace = .{};

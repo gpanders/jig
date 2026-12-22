@@ -1,7 +1,9 @@
 //! Prompt editor model: a text buffer with a grapheme-aligned cursor and word wrapping.
 
 const std = @import("std");
+
 const vaxis = @import("vaxis");
+
 const ui_content = @import("../protocol/content.zig");
 
 /// Maximum number of visible prompt rows.
@@ -49,7 +51,7 @@ pub const Editor = struct {
     width_method: vaxis.gwidth.Method = .wcwidth,
 
     pub fn init(gpa: std.mem.Allocator) Editor {
-        return .{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa) };
+        return .{ .gpa = gpa, .arena = .init(gpa) };
     }
 
     pub fn deinit(self: *Editor) void {
@@ -916,7 +918,7 @@ test "a deletion next to a marker keeps its paste" {
 }
 
 test "home and end move within the wrapped row" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var editor: Editor = .init(testing.allocator);
@@ -930,7 +932,7 @@ test "home and end move within the wrapped row" {
 }
 
 test "up and down move between wrapped rows" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var editor: Editor = .init(testing.allocator);
@@ -945,7 +947,7 @@ test "up and down move between wrapped rows" {
 }
 
 test "the editor wraps by display width and grows to eight rows" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var editor: Editor = .init(testing.allocator);
@@ -988,7 +990,7 @@ test "take expands the paste markers so the agent and the user see the same text
 }
 
 test "end stops at the last grapheme of a soft-wrapped row" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var editor: Editor = .init(testing.allocator);
@@ -1007,7 +1009,7 @@ test "end stops at the last grapheme of a soft-wrapped row" {
 }
 
 test "a twenty line prompt keeps eight visible rows and follows the cursor" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var editor: Editor = .init(testing.allocator);
@@ -1169,7 +1171,7 @@ test "the cursor jumps over a marker" {
 }
 
 test "home, end, up and down never stop inside a marker" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var editor: Editor = .init(testing.allocator);

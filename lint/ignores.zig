@@ -1,7 +1,8 @@
 const std = @import("std");
 const Io = std.Io;
-const Ast = std.zig.Ast;
 const Allocator = std.mem.Allocator;
+const Ast = std.zig.Ast;
+
 const Finding = @import("Finding.zig");
 const Source = @import("Source.zig");
 
@@ -191,7 +192,7 @@ test "bare ziglint-ignore directives fail when above baseline and pass when just
         \\}
         \\
     ;
-    const ast = try Ast.parse(arena, source, .{});
+    const ast: Ast = try .parse(arena, source, .{});
     var findings: std.ArrayList(Finding) = .empty;
     try checkFile(arena, config, .{}, "x.zig", ast, &findings);
     try testing.expectEqual(@as(usize, 1), findings.items.len);

@@ -8,10 +8,9 @@
 //! the run `out_of_memory`.
 
 const std = @import("std");
+const assert = std.debug.assert;
 
 const provider = @import("../providers/provider.zig");
-
-const assert = std.debug.assert;
 
 const Run = @This();
 

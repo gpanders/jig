@@ -2,13 +2,13 @@
 //! and sends one reply (or cancellation) back to the core.
 
 const std = @import("std");
-const owned = @import("../base/owned.zig");
-
-const content = @import("content.zig");
-pub const Ended = @import("Ended.zig");
-
 const Allocator = std.mem.Allocator;
+
+const owned = @import("../base/owned.zig");
+const content = @import("content.zig");
 const Block = content.Block;
+
+pub const Ended = @import("Ended.zig");
 
 /// One answer the user can choose.
 pub const Option = struct {

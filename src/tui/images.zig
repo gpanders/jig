@@ -2,12 +2,13 @@
 //! kitty graphics protocol.
 
 const std = @import("std");
-const vaxis = @import("vaxis");
-const vxfw = vaxis.vxfw;
-const png_codec = @import("png.zig");
-
 const Allocator = std.mem.Allocator;
+
+const vaxis = @import("vaxis");
 const kitty = vaxis.graphics.kitty;
+const vxfw = vaxis.vxfw;
+
+const png_codec = @import("png.zig");
 
 pub const mime_png = "image/png";
 pub const max_display_pixels: u64 = png_codec.max_display_pixels;

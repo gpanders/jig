@@ -7,13 +7,13 @@
 //! `tool.stop` and, when supported, `tool.background`.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+
 const owned = @import("../base/owned.zig");
 const protocol = @import("protocol.zig");
+const Json = protocol.Json;
 
 pub const Ended = @import("Ended.zig");
-
-const Allocator = std.mem.Allocator;
-const Json = protocol.Json;
 
 /// Where an extension action is exposed.
 pub const Visibility = enum {

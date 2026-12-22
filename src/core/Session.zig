@@ -3,39 +3,38 @@
 //! of notices.
 
 const std = @import("std");
-const deep = @import("../base/owned.zig");
-const Locked = @import("../base/Locked.zig").Locked;
+
+const Latch = @import("../base/Latch.zig");
+const Locked = @import("../base/locked.zig").Locked;
 const logging = @import("../base/log.zig");
-
-const log = logging.Scoped(.session);
-
-const provider = @import("../providers/provider.zig");
+const deep = @import("../base/owned.zig");
 const trace = @import("../base/trace.zig");
 const tripwire = @import("../base/tripwire.zig");
-const models = @import("../providers/models.zig");
-const meter = @import("../protocol/meter.zig");
-const tools = @import("../tools/tools.zig");
-const protocol = @import("../protocol/protocol.zig");
-const actions = @import("../protocol/actions.zig");
-
-const Journal = @import("../session/Journal.zig");
-const compaction = @import("compaction.zig");
-const PartialObject = @import("partial_json.zig").PartialObject;
 const agents = @import("../prompt/agents.zig");
 const system_prompt = @import("../prompt/prompt.zig");
+const actions = @import("../protocol/actions.zig");
+const meter = @import("../protocol/meter.zig");
+const protocol = @import("../protocol/protocol.zig");
+const models = @import("../providers/models.zig");
+const provider = @import("../providers/provider.zig");
+const Journal = @import("../session/Journal.zig");
+const HookCall = @import("../tools/registry.zig").Call;
+const DirectoryChange = @import("../tools/registry.zig").DirectoryChange;
 const HookPrompt = @import("../tools/registry.zig").Prompt;
+const Registry = @import("../tools/registry.zig").Registry;
+const tools = @import("../tools/tools.zig");
+const compaction = @import("compaction.zig");
+const Core = @import("core.zig").Core;
+const PartialObject = @import("partial_json.zig").PartialObject;
+const Place = @import("Place.zig");
+const Run = @import("Run.zig");
+
+const log = logging.Scoped(.session);
 const Block = protocol.Block;
 const Notice = protocol.Notice;
 
 const Message = provider.Message;
 const ToolCall = provider.ToolCall;
-const Core = @import("core.zig").Core;
-const Place = @import("Place.zig");
-const Run = @import("Run.zig");
-const Latch = @import("../base/Latch.zig");
-const Registry = @import("../tools/registry.zig").Registry;
-const HookCall = @import("../tools/registry.zig").Call;
-const DirectoryChange = @import("../tools/registry.zig").DirectoryChange;
 
 const assert = std.debug.assert;
 
@@ -1892,7 +1891,7 @@ fn readRenderOutput(arena: std.mem.Allocator, io: std.Io, cwd: []const u8, raw_p
         raw_path
     else
         std.Io.Dir.path.join(arena, &.{ cwd, raw_path }) catch return null;
-    const dir = std.Io.Dir.cwd();
+    const dir: std.Io.Dir = .cwd();
     const stat = dir.statFile(io, resolved, .{}) catch return null;
     if (stat.kind != .file or stat.size == 0 or stat.size > tools.content.max_image_bytes) return null;
     return dir.readFileAlloc(io, resolved, arena, .limited(tools.content.max_image_bytes)) catch null;
@@ -2408,7 +2407,7 @@ fn runCall(
         return .{ .ran = tools.plainResult(arena, "[stopped by user]", true) };
     };
     const found = core.currentRegistry().find(call.name);
-    const started = std.Io.Timestamp.now(core.io, .awake);
+    const started: std.Io.Timestamp = .now(core.io, .awake);
     const result = Registry.execute(ctx, arena, call.name, found, call.args_json);
     outcome.elapsed_ms = @intCast(@max(0, started.untilNow(core.io, .awake).toMilliseconds()));
     if (result.is_error and self.restart_interrupted.load(.acquire)) {
@@ -2557,7 +2556,7 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
         },
     };
 
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const prompt = try self.buildPrompt(
@@ -2571,7 +2570,7 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
 
     core.setCompacting(self.id, true);
     defer core.setCompacting(self.id, false);
-    const started = std.Io.Timestamp.now(core.io, .awake);
+    const started: std.Io.Timestamp = .now(core.io, .awake);
     var summary: Summary = .{ .gpa = gpa };
     defer summary.deinit();
     var total_usage: ?provider.Usage = null;
@@ -2702,7 +2701,7 @@ fn skipRemaining(self: *Session, stream: *const Stream, index: u32) !void {
 
 /// Records a failed result that the core wrote itself.
 fn recordPlain(self: *Session, stream: *const Stream, call_id: []const u8, text: []const u8) !void {
-    var arena_state = std.heap.ArenaAllocator.init(self.core.gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(self.core.gpa);
     defer arena_state.deinit();
     try self.recordResult(stream, call_id, tools.plainResult(arena_state.allocator(), text, true), null, null, false);
 }
@@ -3131,7 +3130,7 @@ pub const Stream = struct {
     }
 
     fn streamingSummaryHash(name: []const u8, summary: Block) u64 {
-        var hasher = std.hash.Wyhash.init(0);
+        var hasher: std.hash.Wyhash = .init(0);
         hasher.update(name);
         hasher.update("\x00");
         hasher.update(summary.text);

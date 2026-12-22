@@ -1,13 +1,15 @@
 const std = @import("std");
-const Session = @import("Session.zig");
-const Episode = @import("ergonomics/Episode.zig");
-const Report = @import("ergonomics/Report.zig");
-const trials = @import("ergonomics/trials.zig");
-const fixture = @import("ergonomics/fixture.zig");
-const analysis = @import("ergonomics/analysis.zig");
-const failures = @import("ergonomics/failures.zig");
-const sequences = @import("ergonomics/sequences.zig");
+
 const activity = @import("ergonomics/activity.zig");
+const analysis = @import("ergonomics/analysis.zig");
+const Episode = @import("ergonomics/Episode.zig");
+const failures = @import("ergonomics/failures.zig");
+const fixture = @import("ergonomics/fixture.zig");
+const Report = @import("ergonomics/Report.zig");
+const sequences = @import("ergonomics/sequences.zig");
+const trials = @import("ergonomics/trials.zig");
+const Session = @import("Session.zig");
+
 const detectors = .{ failures, sequences, activity };
 
 pub const name = "ergonomics";
@@ -48,7 +50,7 @@ test "ergonomics modules" {
 }
 
 test "an edit retry after a read retains missing token coverage" {
-    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     const turn: Session.Turn = .{ .model = "m", .id = 0, .time = 0, .count = 1 };
     const input: Session.Args = .{ .path = "a" };

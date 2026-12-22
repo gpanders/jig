@@ -2,9 +2,9 @@
 //! straight-alpha RGBA images for UI icons.
 
 const std = @import("std");
-const z2d = @import("z2d");
-
 const Allocator = std.mem.Allocator;
+
+const z2d = @import("z2d");
 
 const max_source_bytes: usize = 16 * 1024;
 const max_elements: usize = 64;
@@ -514,7 +514,7 @@ fn renderToSurface(
         if (std.mem.eql(u8, tag.name, "svg")) {
             saw_svg = true;
             const vb = parseSvgViewBox(tag.attrs) orelse return false;
-            tf = Transform.init(vb, hi_w, hi_h, fit);
+            tf = .init(vb, hi_w, hi_h, fit);
             var root: PaintStyle = .{};
             applyStyleAttrs(&root, tag.attrs);
             style_stack[0] = root;

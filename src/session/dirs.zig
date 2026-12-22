@@ -2,13 +2,12 @@
 //! the listing of the sessions in them.
 
 const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
 
-const Journal = @import("Journal.zig");
 const content = @import("../protocol/content.zig");
 const protocol = @import("../protocol/protocol.zig");
-
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
+const Journal = @import("Journal.zig");
 
 /// The directory that holds the session directories of all projects.
 pub fn root(arena: Allocator, env: *const std.process.Environ.Map) error{ OutOfMemory, NoHome }![]const u8 {

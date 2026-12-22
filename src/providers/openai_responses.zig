@@ -1,19 +1,19 @@
 //! A client for the OpenAI Responses API.
 
 const std = @import("std");
-const models = @import("models.zig");
-const protocol = @import("../protocol/protocol.zig");
-const provider = @import("provider.zig");
-const tools = @import("../tools/tools.zig");
-const Image = @import("../protocol/content.zig").Image;
-const http = @import("http.zig");
-const chaining = @import("chain.zig");
-const strict = @import("strict.zig");
-
-const Allocator = std.mem.Allocator;
-const Diagnostics = provider.Diagnostics;
 const Sha256 = std.crypto.hash.sha2.Sha256;
+const Allocator = std.mem.Allocator;
+
+const Image = @import("../protocol/content.zig").Image;
+const protocol = @import("../protocol/protocol.zig");
+const tools = @import("../tools/tools.zig");
+const chaining = @import("chain.zig");
 const Chain = chaining.Chain;
+const http = @import("http.zig");
+const models = @import("models.zig");
+const provider = @import("provider.zig");
+const Diagnostics = provider.Diagnostics;
+const strict = @import("strict.zig");
 
 /// Sent with each request besides the headers of the provider.
 pub const headers: []const std.http.Header = &.{};
@@ -890,7 +890,7 @@ const Recorder = http.Recorder;
 const expectJson = http.expectJson;
 
 test "a prompt's images come before its text for vision models or become a note otherwise" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const images = [_]Image{.{ .media_type = "image/png", .data = "iVBO" }};
@@ -938,7 +938,7 @@ test "a prompt's images come before its text for vision models or become a note 
 }
 
 test "tool result images follow text in output for vision models or become notes" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const images = [_]Image{.{ .media_type = "image/png", .data = "iVBO" }};
@@ -986,7 +986,7 @@ const test_model: models.Entry = .{
 };
 
 test "request body includes model, instructions, input items and tools with store false" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1073,7 +1073,7 @@ test "request body includes model, instructions, input items and tools with stor
 }
 
 test "stored reply still requests encrypted reasoning while omitting empty system/text" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1102,7 +1102,7 @@ test "stored reply still requests encrypted reasoning while omitting empty syste
 }
 
 test "reasoning of another shape or another model, or of a reply with nothing after it, does not go back" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1144,7 +1144,7 @@ test "reasoning of another shape or another model, or of a reply with nothing af
 }
 
 test "reasoning goes back between the text and the calls in the order that the reply gave them" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1178,7 +1178,7 @@ test "reasoning goes back between the text and the calls in the order that the r
 }
 
 test "reasoning goes back only before an item that is written" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1229,7 +1229,7 @@ test "reasoning goes back only before an item that is written" {
 }
 
 test "a reasoning level asks for the effort that the model calls it and for a summary" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1304,7 +1304,7 @@ test "reasoning summaries and calls reach sink while encrypted reasoning saves t
     );
 
     // The state goes back before the calls of its reply.
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var kept = state;
     kept.model = "fake/gpt";
@@ -1467,7 +1467,7 @@ test "reasoning summaries separate cleanly and multiple reasoning items preserve
 
     var state = recorder.state.?;
     state.model = "fake/gpt";
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const messages = [_]provider.Message{
         .{ .user = .{ .text = "a" } },
@@ -1583,7 +1583,7 @@ test "message items keep order, phase and reasoning while edited text flattens" 
     }), state.json);
     state.model = "fake/gpt";
 
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const replayed = [_]provider.Message{
@@ -1679,7 +1679,7 @@ test "a message keeps its own text when messages end late or their text interlea
                 "{\"role\":\"assistant\",\"content\":\"b\",\"phase\":\"final_answer\"}]",
         },
     };
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     for (cases) |case| {
@@ -1716,7 +1716,7 @@ test "a message keeps its own text when messages end late or their text interlea
 }
 
 test "message ranges go back apart only when they are flat pairs inside the text" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const hash = sha256Hex("a");
@@ -1759,7 +1759,7 @@ test "message ranges go back apart only when they are flat pairs inside the text
 }
 
 test "many short stretches of interleaved text keep their messages" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var events: std.Io.Writer.Allocating = .init(arena);
@@ -1831,7 +1831,7 @@ test "the state and the calls keep the order of the reply when its items end in 
         state.json,
     );
     state.model = "fake/gpt";
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const messages = [_]provider.Message{
         .{ .assistant = .{ .text = "", .tool_calls = recorder.calls.items, .state = state } },
@@ -1867,7 +1867,7 @@ test "message keeps order among tool calls and removed call drops its reasoning"
     ));
     var state = recorder.state.?;
     state.model = "fake/gpt";
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const ordered = [_]provider.Message{
@@ -1944,7 +1944,7 @@ const test_url = "https://api.example/v1/responses";
 const test_headers = [_]std.http.Header{.{ .name = "authorization", .value = "Bearer secret" }};
 
 test "stored reply continues by ID while account, model and history match" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var stored = test_model;
@@ -2115,7 +2115,7 @@ test "stored reply continues by ID while account, model and history match" {
 }
 
 test "a reply is kept for continuation only when the server confirms that it stored it" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var stored = test_model;
@@ -2158,7 +2158,7 @@ test "a reply is kept for continuation only when the server confirms that it sto
 }
 
 test "only a 400 or 404 about the previous response ID rejects a continuation" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const cases = [_]struct { std.http.Status, []const u8, bool }{
@@ -2223,7 +2223,7 @@ test "function_call items stream tool_call_start and tool_call_delta before end"
 }
 
 test "strict null stripping preserves store=true chain digests" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 

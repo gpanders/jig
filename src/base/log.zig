@@ -7,10 +7,11 @@
 //! `JIG_LOG=off` is set.
 
 const std = @import("std");
-const Locked = @import("Locked.zig").Locked;
-
-const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+const helpers = @import("../testing.zig");
+const Locked = @import("locked.zig").Locked;
 
 /// Maximum log file size in bytes before startup rotation moves it to `.1`.
 pub const max_file_bytes: u64 = 10 * 1024 * 1024;
@@ -380,7 +381,6 @@ fn levelText(comptime level: std.log.Level) []const u8 {
 }
 
 const testing = std.testing;
-const helpers = @import("../testing.zig");
 
 test "Level.parse accepts level names case-insensitively and rejects unknown values" {
     try testing.expectEqual(Level.off, Level.parse("off").?);
@@ -481,7 +481,7 @@ test "openFile appends across opens and rotates to .1 when over limit" {
         setStderrMode(saved_stderr);
     }
 
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -529,7 +529,7 @@ test "configureProcess opens default log file and honors stderr mode and JIG_LOG
         setStderrMode(saved_stderr);
     }
 
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

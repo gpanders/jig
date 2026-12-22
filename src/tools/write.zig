@@ -1,8 +1,8 @@
 const std = @import("std");
 
-const tools = @import("tools.zig");
 const Registry = @import("registry.zig").Registry;
 const schema = @import("schema.zig");
+const tools = @import("tools.zig");
 
 pub const definition = .{
     .name = "write",
@@ -106,7 +106,7 @@ fn makeParents(env: tools.Env, detail: tools.Detail, arena: std.mem.Allocator, p
 const testing = std.testing;
 
 test "write creates parents, follows parent symlinks, overwrites and rejects dirs" {
-    var dir = try tools.TestDir.init(testing.io);
+    var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
     const path = try dir.path("a/b/c.txt");
 
@@ -133,7 +133,7 @@ test "write creates parents, follows parent symlinks, overwrites and rejects dir
 }
 
 test "write displays written content when open or error on failure" {
-    var dir = try tools.TestDir.init(testing.io);
+    var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
     const arena = dir.arena();
     const path = try dir.path("a.txt");

@@ -1,10 +1,13 @@
 const std = @import("std");
+
+const Journal = @import("../../src/session/Journal.zig");
 const Session = @import("../Session.zig");
 const Episode = @import("Episode.zig");
+
 const Report = @This();
 
 test "overlapping episodes count one affected turn and keep evidence local" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const secret = "CANARY-private";
@@ -27,7 +30,7 @@ test "overlapping episodes count one affected turn and keep evidence local" {
 }
 
 test "histogram JSON ends at the highest nonempty bucket" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var used: Histogram = .{};
@@ -43,7 +46,7 @@ test "histogram JSON ends at the highest nonempty bucket" {
 }
 
 test "a split counts each request on the side of its own time" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const text =
@@ -54,7 +57,7 @@ test "a split counts each request on the side of its own time" {
         \\{"type":"assistant","id":3,"parent":2,"time":3,"model":"m","text":"b"}
         \\
     ;
-    const session = try Session.normalize(a, try Journal.read(a, text));
+    const session: Session = try .normalize(a, try Journal.read(a, text));
     var before: Report = .{};
     try before.include(a, session, &.{}, .{ .until = 2 });
     var after: Report = .{};
@@ -64,8 +67,6 @@ test "a split counts each request on the side of its own time" {
     try std.testing.expectEqual(1, after.requests);
     try std.testing.expectEqual(4, after.recorded_tokens);
 }
-
-const Journal = @import("../../src/session/Journal.zig");
 const Str = Session.Str;
 const eql = std.mem.eql;
 const Allocator = std.mem.Allocator;
@@ -297,7 +298,7 @@ pub fn print(self: *const Report, writer: *std.Io.Writer) !void {
 }
 
 test "report retains zero prices and distinguishes unpriced requests" {
-    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     const a = memory.allocator();
     var report: Report = .{};
@@ -312,7 +313,7 @@ test "report retains zero prices and distinguishes unpriced requests" {
 }
 
 test "human report shows recorded tokens, recovery outcomes and edit batches" {
-    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     const a = memory.allocator();
     const edit: Session.Call = .{

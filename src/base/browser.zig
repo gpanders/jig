@@ -1,8 +1,10 @@
 //! Opens a URL in the user's web browser.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const Io = std.Io;
+const builtin = @import("builtin");
+
+const helpers = @import("../testing.zig");
 
 pub const Error = error{ InvalidUrl, OpenFailed, Canceled };
 
@@ -62,7 +64,6 @@ fn nonEmptyEnv(env: *const std.process.Environ.Map, key: []const u8) ?[]const u8
 }
 
 const testing = std.testing;
-const helpers = @import("../testing.zig");
 
 test "open runs $BROWSER with the URL" {
     const io = testing.io;
@@ -70,7 +71,7 @@ test "open runs $BROWSER with the URL" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try helpers.TempDir.init(io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     const opened = try Io.Dir.path.join(arena, &.{ tmp.path(), "opened" });
     const script = try Io.Dir.path.join(arena, &.{ tmp.path(), "browser" });
@@ -144,7 +145,7 @@ test "canceling open while $BROWSER runs returns Canceled" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try helpers.TempDir.init(io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     const started = try Io.Dir.path.join(arena, &.{ tmp.path(), "started" });
     const script = try Io.Dir.path.join(arena, &.{ tmp.path(), "browser" });

@@ -1,16 +1,19 @@
 //! Generic test support: fault-injecting allocators, simulation harness,
 //! temporary directories, queue watchdog, fuzzing helpers, and test paths.
 
-const builtin = @import("builtin");
 const std = @import("std");
+const builtin = @import("builtin");
 
 const test_options = @import("test_options");
 
+/// Whether the test build includes only the tests that match a filter.
+pub const filtered = test_options.filtered;
 /// Directory of compiled tree-sitter test grammars, or empty when built with `-Dtree-sitter=false`.
 pub const grammars_dir = test_options.grammars_dir;
 
-/// Whether the test build includes only the tests that match a filter.
-pub const filtered = test_options.filtered;
+pub const GuardAllocator = @import("testing/GuardAllocator.zig");
+pub const Sim = @import("testing/Sim.zig");
+pub const TempDir = @import("testing/TempDir.zig");
 
 /// An allocator that fails only the allocation at `fail_index`. Later
 /// allocations succeed, so code that ignores the failure keeps running.
@@ -54,10 +57,6 @@ pub const FailOnce = struct {
         self.child.rawFree(memory, alignment, ret);
     }
 };
-
-pub const Sim = @import("testing/Sim.zig");
-pub const GuardAllocator = @import("testing/GuardAllocator.zig");
-pub const TempDir = @import("testing/TempDir.zig");
 
 /// Closes a queue after a while, so a test that waits for an event fails and
 /// does not hang.

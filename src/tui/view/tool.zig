@@ -2,37 +2,36 @@
 //! Pre-rendered blocks come from the core, keeping the view tool-agnostic.
 
 const std = @import("std");
-const vaxis = @import("vaxis");
+const testing = std.testing;
 
+const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const content = @import("../../protocol/content.zig");
-const ui_status = @import("../../protocol/status.zig");
 const Block = content.Block;
-const Theme = @import("theme.zig").Theme;
-const themes = @import("theme.zig");
-const tui_icons = @import("../icons.zig");
-const ui_spinner = @import("../spinner.zig");
-const CopyButton = @import("CopyButton.zig");
-const keycaps = @import("keycaps.zig");
-const transcripts = @import("../transcript.zig");
-const Look = @import("../options.zig").Look;
-const AnimMark = @import("../options.zig").AnimMark;
-const Memo = @import("Memo.zig");
-const selections = @import("selection.zig");
-const source_map = @import("../text/source.zig");
+const ui_status = @import("../../protocol/status.zig");
 const clipboard = @import("../clipboard.zig");
+const tui_icons = @import("../icons.zig");
+const AnimMark = @import("../options.zig").AnimMark;
+const Look = @import("../options.zig").Look;
+const ui_spinner = @import("../spinner.zig");
+const source_map = @import("../text/source.zig");
 const syntax = @import("../text/syntax.zig");
-const mouse_view = @import("mouse.zig");
-const view_markdown = @import("markdown.zig");
-const view_text = @import("text.zig");
+const transcripts = @import("../transcript.zig");
+const CopyButton = @import("copy_button.zig");
 const gutters = @import("gutter.zig");
-const Column = view_text.Column;
-const text = view_text.text;
-const segmentsOfBase = view_text.segmentsOfBase;
-
-const testing = std.testing;
+const keycaps = @import("keycaps.zig");
+const view_markdown = @import("markdown.zig");
+const Memo = @import("Memo.zig");
+const mouse_view = @import("mouse.zig");
+const selections = @import("selection.zig");
 const cellAt = @import("testing.zig").cellAt;
+const view_text = @import("text.zig");
+const Column = view_text.Column;
+const segmentsOfBase = view_text.segmentsOfBase;
+const text = view_text.text;
+const themes = @import("theme.zig");
+const Theme = @import("theme.zig").Theme;
 
 /// The mark of a tool call's state, for the gutter. It is blank while an animation overlays it.
 pub fn mark(tool: *const transcripts.ToolResult, look: *const Look) gutters.Mark {
@@ -436,7 +435,7 @@ const Button = struct {
 
 /// Copies a part of the call. Markdown also copies as HTML.
 fn copyPart(ctx: *vxfw.EventContext, tool: *const transcripts.ToolResult, part: transcripts.ToolResult.Part) !void {
-    var arena_state = std.heap.ArenaAllocator.init(ctx.alloc);
+    var arena_state: std.heap.ArenaAllocator = .init(ctx.alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const source, const markdown = switch (part) {
@@ -1443,12 +1442,12 @@ fn rowText(arena: std.mem.Allocator, surface: vxfw.Surface, row: u16) ![]const u
 }
 
 test "a collapsed call is one row: the mark of its state, the name, the call and the summary after it" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    const done = try TestTool.init(
+    const done: TestTool = try .init(
         arena,
         .ok,
         "echo hi",
@@ -1467,18 +1466,18 @@ test "a collapsed call is one row: the mark of its state, the name, the call and
     try testing.expect(cellAt(surface, 8, 0).?.style.dim);
     try testing.expectEqual(default_theme.role(.muted), cellAt(surface, 17, 0).?.style);
 
-    const running = try TestTool.init(arena, .running, "sleep 9", &.{}, "", false);
+    const running: TestTool = try .init(arena, .running, "sleep 9", &.{}, "", false);
     const running_surface = try running.draw(arena, 30);
     try testing.expectEqualStrings("  bash sleep 9", try rowText(arena, running_surface, 0));
     try testing.expectEqual(default_theme.tool_running_name, cellAt(running_surface, 2, 0).?.style);
     try testing.expectEqual(default_theme.tool_running, cellAt(running_surface, 8, 0).?.style);
 
-    const failed = try TestTool.init(arena, .failed, "false", &.{}, "boom", false);
+    const failed: TestTool = try .init(arena, .failed, "false", &.{}, "boom", false);
     const failed_surface = try failed.draw(arena, 30);
     try testing.expectEqual(default_theme.tool_failed_name, cellAt(failed_surface, 2, 0).?.style);
     try testing.expectEqual(default_theme.tool_failed, cellAt(failed_surface, 8, 0).?.style);
 
-    var bg = try TestTool.init(arena, .ok, "sleep 9", &.{}, "", false);
+    var bg: TestTool = try .init(arena, .ok, "sleep 9", &.{}, "", false);
     bg.tool.job_running = true;
     bg.tool.elapsed_ms = 250;
     const bg_surface = try bg.draw(arena, 32);
@@ -1488,7 +1487,7 @@ test "a collapsed call is one row: the mark of its state, the name, the call and
     try testing.expectEqual(default_theme.tool_running, cellAt(bg_surface, 8, 0).?.style);
     try testing.expectEqual(default_theme.role(.muted), cellAt(bg_surface, 17, 0).?.style);
 
-    var bg_failed = try TestTool.init(arena, .ok, "false", &.{}, "", false);
+    var bg_failed: TestTool = try .init(arena, .ok, "false", &.{}, "", false);
     bg_failed.tool.job_status = .exited;
     bg_failed.tool.job_code = 1;
     bg_failed.tool.elapsed_ms = 2100;
@@ -1539,7 +1538,7 @@ test "a collapsed call is one row: the mark of its state, the name, the call and
     const icon_fg: vaxis.Color = .{ .rgb = .{ 0x8f, 0xbc, 0xbb } };
     var icon_theme = custom_theme;
     icon_theme.tool_done_icon = .{ .fg = icon_fg };
-    var with_icon = try TestTool.init(arena, .ok, "f", &.{}, "", false);
+    var with_icon: TestTool = try .init(arena, .ok, "f", &.{}, "", false);
     with_icon.tool.icon = "file";
     const img_name = (cellAt(
         try (try widget(arena, &with_icon.tool, &custom_theme, 0, .{ .icons = &icons, .palette = &palette })).draw(
@@ -1559,12 +1558,12 @@ test "a collapsed call is one row: the mark of its state, the name, the call and
 }
 
 test "a running call shows how long it has run, in place of the summary" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var running = try TestTool.init(arena, .running, "sleep 9", &.{}, "", false);
+    var running: TestTool = try .init(arena, .running, "sleep 9", &.{}, "", false);
     // Not started yet: the model is still writing the call, or an earlier one runs.
     try testing.expectEqualStrings("  bash sleep 9", try rowText(arena, try running.draw(arena, 30), 0));
 
@@ -1587,7 +1586,7 @@ test "a running call shows how long it has run, in place of the summary" {
 }
 
 test "a running call renders stop and background icons and records action clicks" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1675,7 +1674,7 @@ fn copyAt(ctx: *const vxfw.EventContext, index: usize) !@FieldType(vxfw.Command,
 }
 
 test "each part of an open call has a copy button inside the box that text wraps before" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1734,7 +1733,7 @@ test "each part of an open call has a copy button inside the box that text wraps
 }
 
 test "the output's copy button stays in view while the call and the output scroll together" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1773,7 +1772,7 @@ test "the output's copy button stays in view while the call and the output scrol
 }
 
 test "the footer of a cut off body shows its line count and toggles its full height" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1829,7 +1828,7 @@ test "the footer of a cut off body shows its line count and toggles its full hei
 }
 
 test "an open call's copy button renders at 2-column icon width and animates when supported" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1922,19 +1921,26 @@ fn releaseAt(arena: std.mem.Allocator, ctx: *vxfw.EventContext, surface: vxfw.Su
 }
 
 test "a call too long for its row ends in an ellipsis and keeps the summary" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    const long = try TestTool.init(arena, .ok, "grep -rn needle src docs build.zig", &.{.{ .text = "2s" }}, "", false);
+    const long: TestTool = try .init(
+        arena,
+        .ok,
+        "grep -rn needle src docs build.zig",
+        &.{.{ .text = "2s" }},
+        "",
+        false,
+    );
     try testing.expectEqualStrings(
         "\u{2713} bash grep -rn need\u{2026}  2s",
         try rowText(arena, try long.draw(arena, 25), 0),
     );
 
     // A call of more lines shows its first line and an ellipsis.
-    const lines = try TestTool.init(arena, .ok, "cd src\nls", &.{}, "", false);
+    const lines: TestTool = try .init(arena, .ok, "cd src\nls", &.{}, "", false);
     try testing.expectEqualStrings(
         "\u{2713} bash cd src\u{2026} \u{25b8}",
         try rowText(arena, try lines.draw(arena, 25), 0),
@@ -1942,12 +1948,12 @@ test "a call too long for its row ends in an ellipsis and keeps the summary" {
 }
 
 test "an agent call row does not duplicate progress when agent_line is set" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var agent_call = try TestTool.init(arena, .ok, "reviewer: Audit", &.{}, "", false);
+    var agent_call: TestTool = try .init(arena, .ok, "reviewer: Audit", &.{}, "", false);
     agent_call.tool.name = "agent.spawn";
     agent_call.tool.job_running = true;
     agent_call.tool.agent_line = "Reading src \u{b7} 3 calls";
@@ -1958,7 +1964,7 @@ test "an agent call row does not duplicate progress when agent_line is set" {
     try testing.expect(std.mem.find(u8, row, "3 calls") != null);
     try testing.expect(std.mem.find(u8, row, "background") != null);
 
-    var plain_bg = try TestTool.init(arena, .ok, "build", &.{}, "", false);
+    var plain_bg: TestTool = try .init(arena, .ok, "build", &.{}, "", false);
     plain_bg.tool.job_running = true;
     plain_bg.tool.progress = "Compiling 4/10";
     const bg_row = try rowText(arena, try plain_bg.draw(arena, 80), 0);
@@ -1967,12 +1973,12 @@ test "an agent call row does not duplicate progress when agent_line is set" {
 }
 
 test "a streaming tool call shows generating placeholder and live progress" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var streaming = try TestTool.init(arena, .running, "", &.{}, "", false);
+    var streaming: TestTool = try .init(arena, .running, "", &.{}, "", false);
     streaming.tool.name = "display";
     streaming.tool.streaming = true;
     const initial = try rowText(arena, try streaming.draw(arena, 60), 0);
@@ -1983,7 +1989,7 @@ test "a streaming tool call shows generating placeholder and live progress" {
     const progressed = try rowText(arena, try streaming.draw(arena, 60), 0);
     try testing.expect(std.mem.find(u8, progressed, "generating\u{2026} 14 KB") != null);
 
-    var with_summary = try TestTool.init(arena, .running, "src/demo.zig", &.{}, "", false);
+    var with_summary: TestTool = try .init(arena, .running, "src/demo.zig", &.{}, "", false);
     with_summary.tool.name = "write";
     with_summary.tool.streaming = true;
     const summary_row = try rowText(arena, try with_summary.draw(arena, 60), 0);
@@ -1992,12 +1998,12 @@ test "a streaming tool call shows generating placeholder and live progress" {
 }
 
 test "an open call shows in a box, with its call in a part above its result, also when it fits" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var short = try TestTool.init(arena, .ok, "seq 2", &.{}, "1\n2", true);
+    var short: TestTool = try .init(arena, .ok, "seq 2", &.{}, "1\n2", true);
     short.rows = 4;
     const surface = try short.draw(arena, 20);
     try testing.expectEqual(@as(u16, 5), surface.size.height);
@@ -2015,7 +2021,7 @@ test "an open call shows in a box, with its call in a part above its result, als
     try testing.expect(cellAt(surface, 2, 1).?.style.dim);
 
     // Without a limit, the box holds all rows.
-    var lines = try TestTool.init(arena, .ok, "cd src\nls", &.{}, "a.zig", true);
+    var lines: TestTool = try .init(arena, .ok, "cd src\nls", &.{}, "a.zig", true);
     const both = try lines.draw(arena, 20);
     try testing.expectEqual(@as(u16, 7), both.size.height);
     try testing.expectEqualStrings(
@@ -2035,7 +2041,7 @@ test "an open call shows in a box, with its call in a part above its result, als
     );
 
     // A call with no result shows in the box.
-    var bare = try TestTool.init(arena, .ok, "cd src\nls", &.{}, "", true);
+    var bare: TestTool = try .init(arena, .ok, "cd src\nls", &.{}, "", true);
     bare.rows = 4;
     const alone = try bare.draw(arena, 20);
     try testing.expectEqualStrings(
@@ -2046,12 +2052,12 @@ test "an open call shows in a box, with its call in a part above its result, als
 }
 
 test "an open call taller than its limit shows the rows from its offset in a box that marks where they are" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var long = try TestTool.init(arena, .ok, "seq 10", &.{}, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10", true);
+    var long: TestTool = try .init(arena, .ok, "seq 10", &.{}, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10", true);
     long.rows = 4;
     const cases = [_]struct { u32, u8, [4]bool }{
         .{ 0, 1, .{ true, true, false, false } },
@@ -2090,12 +2096,12 @@ test "an open call taller than its limit shows the rows from its offset in a box
     );
     try testing.expectEqualStrings("\u{2713} bash seq 10 \u{25be}", try rowText(arena, full, 0));
 
-    var short = try TestTool.init(arena, .ok, "seq 4", &.{}, "1\n2\n3\n4", true);
+    var short: TestTool = try .init(arena, .ok, "seq 4", &.{}, "1\n2\n3\n4", true);
     short.rows = 4;
     try testing.expectEqualStrings("\u{2713} bash seq 4 \u{25be}", try rowText(arena, try short.draw(arena, 20), 0));
 
     // A running call shows the output that it streamed, from its offset.
-    var running = try TestTool.init(arena, .running, "seq 10", &.{}, "", true);
+    var running: TestTool = try .init(arena, .running, "seq 10", &.{}, "", true);
     running.rows = 4;
     running.tool.output = .fromOwnedSlice(try arena.dupe(u8, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n"));
     try testing.expect(expandable(&running.tool));
@@ -2122,12 +2128,12 @@ test "an open call taller than its limit shows the rows from its offset in a box
 }
 
 test "the call of a body in a box keeps its part of the box while the result scrolls" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var long = try TestTool.init(arena, .ok, "seq 10", &.{}, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10", true);
+    var long: TestTool = try .init(arena, .ok, "seq 10", &.{}, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10", true);
     long.tool.call_expanded = try .init(arena, &.{.{ .text = "cd src\nseq 10" }});
     long.rows = 6;
     for ([_]u32{ 0, 6 }) |scroll| {
@@ -2194,12 +2200,12 @@ test "the pictures of a result draw with placeholders when the context asks for 
 }
 
 test "an open call shows the pictures of its result below its text" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var shot = try TestTool.init(arena, .ok, "shot.png", &.{}, "shot.png: image/png", true);
+    var shot: TestTool = try .init(arena, .ok, "shot.png", &.{}, "shot.png: image/png", true);
     shot.tool.pictures = &.{.{ .id = 3, .width = 20, .height = 40 }};
     const surface = try shot.draw(arena, 30);
 
@@ -2218,12 +2224,12 @@ test "an open call shows the pictures of its result below its text" {
 }
 
 test "a failed call hides its error text until expanded" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var failed = try TestTool.init(arena, .failed, "cat x", &.{}, "x: FileNotFound\ntrace", false);
+    var failed: TestTool = try .init(arena, .failed, "cat x", &.{}, "x: FileNotFound\ntrace", false);
     const collapsed = try failed.draw(arena, 30);
     try testing.expectEqual(@as(u16, 1), collapsed.size.height);
     try testing.expectEqualStrings("\u{2717} bash cat x \u{25b8}", try rowText(arena, collapsed, 0));
@@ -2243,12 +2249,12 @@ test "a failed call hides its error text until expanded" {
 }
 
 test "a parent call shows its nested call count and stays expandable even with empty bodies" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var parent = try TestTool.init(arena, .ok, "run()", &.{}, "", false);
+    var parent: TestTool = try .init(arena, .ok, "run()", &.{}, "", false);
     parent.tool.name = "lua";
     const single_w = try gutters.gutter(
         arena,
@@ -2288,12 +2294,12 @@ test "a parent call shows its nested call count and stays expandable even with e
 }
 
 test "completed top-level and nested calls show elapsed time in tenths" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var nested = try TestTool.init(arena, .ok, "a.txt", &.{}, "hi", false);
+    var nested: TestTool = try .init(arena, .ok, "a.txt", &.{}, "hi", false);
     nested.tool.name = "read";
     nested.tool.parent = "call-1";
     nested.tool.elapsed_ms = 340;
@@ -2359,12 +2365,12 @@ test "completed top-level and nested calls show elapsed time in tenths" {
 }
 
 test "a finished call held as running withholds final summary, elapsed time, and result body" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var held = try TestTool.init(
+    var held: TestTool = try .init(
         arena,
         .ok,
         "echo hi",
@@ -2410,7 +2416,7 @@ test "a finished call held as running withholds final summary, elapsed time, and
 }
 
 test "markdown tool result renders formatted markdown inside the box" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2420,7 +2426,7 @@ test "markdown tool result renders formatted markdown inside the box" {
         .call = .{ .text = "check" },
         .state = .ok,
         .open = true,
-        .expanded = try Block.init(arena, &.{.{ .text = "**Answer:** `ok`" }}),
+        .expanded = try .init(arena, &.{.{ .text = "**Answer:** `ok`" }}),
         .markdown = true,
     };
     const w = try widget(arena, &tool, default_theme, 0, .{});
@@ -2435,7 +2441,7 @@ test "markdown tool result renders formatted markdown inside the box" {
 }
 
 test "markdown tool call body renders formatted markdown inside the box" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2445,7 +2451,7 @@ test "markdown tool call body renders formatted markdown inside the box" {
         .call = .{ .text = "researcher: check" },
         .state = .ok,
         .open = true,
-        .call_expanded = try Block.init(arena, &.{.{ .text = "**Task:** read `src`" }}),
+        .call_expanded = try .init(arena, &.{.{ .text = "**Task:** read `src`" }}),
         .call_markdown = true,
     };
     const w = try widget(arena, &tool, default_theme, 0, .{});
@@ -2489,7 +2495,7 @@ test "compact tool headers use the icon when available" {
 }
 
 test "diff lines tint the full box interior and keep an unbroken left border" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -2500,7 +2506,7 @@ test "diff lines tint the full box interior and keep an unbroken left border" {
         .call = .{ .text = "a.zig" },
         .state = .ok,
         .open = true,
-        .expanded = try Block.init(arena, &.{
+        .expanded = try .init(arena, &.{
             .{ .text = "1 ", .style = .{ .role = .muted, .prefix = true } },
             .{ .text = "  ", .style = .{ .role = .normal, .prefix = true } },
             .{ .text = "ctx\n" },
@@ -2560,7 +2566,7 @@ test "diff lines tint the full box interior and keep an unbroken left border" {
         .call = .{ .text = "a.zig" },
         .state = .ok,
         .open = true,
-        .expanded = try Block.init(arena, &.{
+        .expanded = try .init(arena, &.{
             .{ .text = "1 ", .style = .{ .role = .muted, .prefix = true } },
             .{ .text = "+ ", .style = .{ .role = .added, .prefix = true } },
             .{ .text = "    " },

@@ -1,19 +1,20 @@
 //! Tree-sitter syntax highlighting with dynamic grammar loading.
 
 const std = @import("std");
-const Locked = @import("../../base/Locked.zig").Locked;
+const assert = std.debug.assert;
+const Io = std.Io;
+const mem = std.mem;
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
 const builtin = @import("builtin");
+
 const ts = @import("treesitter_c");
-const helpers = @import("../../testing.zig");
+
+const Locked = @import("../../base/locked.zig").Locked;
 const tripwire = @import("../../base/tripwire.zig");
+const helpers = @import("../../testing.zig");
 const markdown = @import("markdown.zig");
 const md_source = @import("source.zig");
-
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
-const assert = std.debug.assert;
-const mem = std.mem;
-const testing = std.testing;
 
 const below_prefix = "share/jig/grammars";
 const lib_filename = if (builtin.os.tag.isDarwin()) "parser.dylib" else "parser.so";
@@ -1374,7 +1375,7 @@ test "syntax: missing grammar gives empty ranges with no notice and broken gramm
         .data = "not a valid shared library",
     });
 
-    var languages = try Languages.init(testing.allocator, testing.io, &.{
+    var languages: Languages = try .init(testing.allocator, testing.io, &.{
         override_root,
         helpers.grammars_dir,
     });
@@ -1559,7 +1560,7 @@ test "syntax: resolve maps aliases, filenames, and MIME types" {
 }
 
 test "markdown source highlighting colors headings, inline code, links, and fenced lua blocks" {
-    var languages = try Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+    var languages: Languages = try .init(testing.allocator, testing.io, &.{helpers.grammars_dir});
     defer languages.deinit();
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1593,7 +1594,7 @@ test "markdown source highlighting colors headings, inline code, links, and fenc
 }
 
 test "bundled grammars highlight tokens" {
-    var languages = try Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+    var languages: Languages = try .init(testing.allocator, testing.io, &.{helpers.grammars_dir});
     defer languages.deinit();
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1648,7 +1649,7 @@ test "bundled grammars highlight tokens" {
 }
 
 test "syntax: async loading returns empty on first call and highlights after drainReady" {
-    var languages = try Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+    var languages: Languages = try .init(testing.allocator, testing.io, &.{helpers.grammars_dir});
     defer languages.deinit();
 
     const Signaler = struct {
@@ -1684,7 +1685,7 @@ test "syntax: async loading returns empty on first call and highlights after dra
 }
 
 test "syntax: deinit joins in-flight async grammar loads without leaking" {
-    var languages = try Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+    var languages: Languages = try .init(testing.allocator, testing.io, &.{helpers.grammars_dir});
     const Noop = struct {
         fn onReady(_: *anyopaque) void {}
     };
@@ -1707,7 +1708,7 @@ test "syntax: getOrLoad frees loaded grammar on cache insertion failure" {
 
     defer Languages.get_or_load_tw.reset();
     for (std.meta.tags(Languages.get_or_load_tw.FailPoint)) |point| {
-        var languages = try Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+        var languages: Languages = try .init(testing.allocator, testing.io, &.{helpers.grammars_dir});
         defer languages.deinit();
 
         Languages.get_or_load_tw.errorAlways(point, error.OutOfMemory);
@@ -1723,14 +1724,14 @@ test "syntax: openGrammarDetached closes DynLib once when failedLoad fails" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "lua");
     const src_lib = try Io.Dir.path.join(arena, &.{ helpers.grammars_dir, "lua", lib_filename });
     const dst_lib = try Io.Dir.path.join(arena, &.{ tmp.path(), "lua", lib_filename });
     try Io.Dir.cwd().copyFile(src_lib, Io.Dir.cwd(), dst_lib, io, .{});
 
-    var languages = try Languages.init(testing.allocator, io, &.{tmp.path()});
+    var languages: Languages = try .init(testing.allocator, io, &.{tmp.path()});
     defer languages.deinit();
 
     defer Languages.open_grammar_tw.reset();

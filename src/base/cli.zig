@@ -4,7 +4,6 @@
 //! without heap allocations.
 
 const std = @import("std");
-
 const Io = std.Io;
 
 pub const max_positionals: usize = 8;

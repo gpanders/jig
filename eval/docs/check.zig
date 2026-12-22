@@ -1,17 +1,18 @@
 //! Runs an agent's work on the fake model and checks its behavior.
 
 const std = @import("std");
-const builtin = @import("builtin");
-const Session = @import("../Session.zig");
-const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Dir = Io.Dir;
+const Allocator = std.mem.Allocator;
+const builtin = @import("builtin");
+
+const Session = @import("../Session.zig");
 const Str = Session.Str;
 
 test "the checks accept the good solution and reject each bad one" {
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const helpers = @import("../../src/testing.zig");
-    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     const a = memory.allocator();
     const io = std.testing.io;
@@ -62,7 +63,7 @@ pub const rounds = 5;
 
 pub fn passes(a: Allocator, io: Io, task: Task, jig: Str, work: Str, count: u32) !bool {
     for (0..count) |_| {
-        const box = try Box.init(a, io, jig, work, task.given());
+        const box: Box = try .init(a, io, jig, work, task.given());
         defer box.remove(io);
         const ok = switch (task) {
             .hook => try hook(a, io, &box),
@@ -164,7 +165,7 @@ const Box = struct {
         }
         const stopped = try self.run(a, io, &.{ self.jig, "session", "stop", id });
         if (!stopped.term.success()) return error.StopFailed;
-        return try Session.find(a, io, try a.print("{s}/state", .{self.root}), id);
+        return try .find(a, io, try a.print("{s}/state", .{self.root}), id);
     }
 };
 

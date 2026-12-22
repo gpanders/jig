@@ -7,11 +7,12 @@
 //! journal kept, and the disk's trace.
 
 const std = @import("std");
+const gpa = std.heap.wasm_allocator;
+
 const mar = @import("marionette");
 
 const Journal = @import("../session/Journal.zig");
 
-const gpa = std.heap.wasm_allocator;
 const id = "20260101T120000-5e55a1d0";
 const prompts = [_][]const u8{ "one", "two", "three", "four" };
 
@@ -56,7 +57,7 @@ fn run(seed: u64, ops: u64, percent: u32) !void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var world = try mar.World.init(gpa, .{ .seed = seed });
+    var world: mar.World = try .init(gpa, .{ .seed = seed });
     defer world.deinit();
     const sim = try world.simulate(.{ .disk = .{ .sector_size = 16 } });
     const io = sim.env.io();

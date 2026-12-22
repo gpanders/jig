@@ -2,11 +2,10 @@
 //! thinking and tool calls, mostly bash, with some Markdown replies.
 
 const std = @import("std");
-
-const Journal = @import("../src/session/Journal.zig");
-const content = @import("../src/protocol/content.zig");
-
 const Allocator = std.mem.Allocator;
+
+const content = @import("../src/protocol/content.zig");
+const Journal = @import("../src/session/Journal.zig");
 
 /// A session id of the shape jig writes.
 pub const id = "20260102T030405-0123abcd";

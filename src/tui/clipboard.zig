@@ -2,14 +2,15 @@
 //! paste, and the items for a copy.
 
 const std = @import("std");
-const vaxis = @import("vaxis");
-const ui_content = @import("../protocol/content.zig");
-const markdown = @import("text/markdown.zig");
-const selections = @import("view/selection.zig");
-const jig_testing = @import("../testing.zig");
-
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+
+const vaxis = @import("vaxis");
+
+const ui_content = @import("../protocol/content.zig");
+const jig_testing = @import("../testing.zig");
+const markdown = @import("text/markdown.zig");
+const selections = @import("view/selection.zig");
 
 /// An image with its bytes in base64. The caller owns both strings.
 pub const Image = ui_content.Image;
@@ -132,7 +133,7 @@ fn freeImage(image: Image) void {
 }
 
 test "a pasted path of an image file gives the image" {
-    var tmp = try jig_testing.TempDir.init(testing.io);
+    var tmp: jig_testing.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "a shot.png", .data = test_png });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "a\\b.png", .data = test_png });
@@ -165,7 +166,7 @@ test "a pasted path of an image file gives the image" {
 }
 
 test "a copy's HTML renders its Markdown parts and escapes other parts as code" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -190,7 +191,7 @@ test "a copy's HTML renders its Markdown parts and escapes other parts as code" 
 }
 
 test "a copy with Markdown offers HTML and Markdown, and plain text otherwise" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 

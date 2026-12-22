@@ -1,13 +1,13 @@
 //! Remote model catalogs fetched from providers and cached locally on disk.
 
 const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+const http_client = @import("../net/http.zig");
+const meter = @import("../protocol/meter.zig");
 const config = @import("config.zig");
 const models = @import("models.zig");
-const meter = @import("../protocol/meter.zig");
-const http_client = @import("../net/http.zig");
-
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
 
 /// The largest body that jig takes.
 pub const max_bytes = 16 * 1024 * 1024;

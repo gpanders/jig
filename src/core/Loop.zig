@@ -2,43 +2,43 @@
 
 const std = @import("std");
 
-const provider = @import("../providers/provider.zig");
+const Borrowed = @import("../base/borrowed.zig").Borrowed;
+const Latch = @import("../base/Latch.zig");
 const deep = @import("../base/owned.zig");
 const trace = @import("../base/trace.zig");
 const tripwire = @import("../base/tripwire.zig");
-const models = @import("../providers/models.zig");
-const protocol = @import("../protocol/protocol.zig");
 const agents = @import("../prompt/agents.zig");
-const content = @import("../protocol/content.zig");
 const actions = @import("../protocol/actions.zig");
-const ui_status = @import("../protocol/status.zig");
+const content = @import("../protocol/content.zig");
 const dialogs = @import("../protocol/dialog.zig");
-const Journal = @import("../session/Journal.zig");
-const session_dirs = @import("../session/dirs.zig");
-const tools = @import("../tools/tools.zig");
-const Latch = @import("../base/Latch.zig");
-const Borrowed = @import("../base/Borrowed.zig").Borrowed;
-const DirectoryChange = @import("../tools/registry.zig").DirectoryChange;
-const wire = @import("../protocol/wire.zig");
-const replay_records = @import("replay.zig");
-const Vars = @import("Vars.zig");
+const meter = @import("../protocol/meter.zig");
+const protocol = @import("../protocol/protocol.zig");
 const Notice = protocol.Notice;
 const Request = protocol.Request;
+const ui_status = @import("../protocol/status.zig");
+const wire = @import("../protocol/wire.zig");
+const models = @import("../providers/models.zig");
+const provider = @import("../providers/provider.zig");
+const session_dirs = @import("../session/dirs.zig");
+const Journal = @import("../session/Journal.zig");
+const DirectoryChange = @import("../tools/registry.zig").DirectoryChange;
+const tools = @import("../tools/tools.zig");
+const Agent = @import("Agent.zig");
+const cache = @import("cache.zig");
+const connection = @import("connection.zig");
+const Core = @import("core.zig").Core;
+const Outbox = @import("Outbox.zig");
+const replay_records = @import("replay.zig");
+const Run = @import("Run.zig");
+const Session = @import("Session.zig");
+const agent_tree = @import("tree.zig");
+const Vars = @import("Vars.zig");
+
 const ClientSink = protocol.Sink(protocol.Message, .blocking);
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
-
-const Core = @import("core.zig").Core;
-const cache = @import("cache.zig");
-const meter = @import("../protocol/meter.zig");
-const Outbox = @import("Outbox.zig");
-const connection = @import("connection.zig");
 const Peer = connection.Peer;
-const Session = @import("Session.zig");
-const Agent = @import("Agent.zig");
-const agent_tree = @import("Tree.zig");
 const Tree = agent_tree.Tree(*Node);
-const Run = @import("Run.zig");
 
 const Loop = @This();
 
@@ -4735,7 +4735,7 @@ fn sendPost(self: *Loop, reply: Reply, sent: @FieldType(Request.Method, "post"))
     if (sent.delivery != null and !receives) return self.fail(reply, .invalid);
     const delivery: protocol.PostDelivery = sent.delivery orelse if (receives) .queue else .@"defer";
 
-    var arena_state = std.heap.ArenaAllocator.init(self.core.gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(self.core.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const to = arena.alloc(u32, sent.agents.len) catch return self.fail(reply, .busy);

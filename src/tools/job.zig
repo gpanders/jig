@@ -3,18 +3,18 @@
 //! starting agent.
 
 const std = @import("std");
-const bash = @import("bash.zig");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+const Latch = @import("../base/Latch.zig");
+const Locked = @import("../base/locked.zig").Locked;
+const owned = @import("../base/owned.zig");
 const content = @import("../protocol/content.zig");
 const protocol = @import("../protocol/protocol.zig");
 const sandbox = @import("../sandbox/sandbox.zig");
-const Latch = @import("../base/Latch.zig");
-const Locked = @import("../base/Locked.zig").Locked;
-const owned = @import("../base/owned.zig");
+const bash = @import("bash.zig");
 const schema = @import("schema.zig");
 const tools = @import("tools.zig");
-
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
 
 const namespace_description = "Manage background jobs started by this agent.";
 
@@ -2935,7 +2935,7 @@ test "an agent keeps at most max_ended_jobs ended jobs and removes read ones fir
 
 test "Jobs.Handle.handoff transfers a running call to a replacement task without a second job" {
     const testing = std.testing;
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -3226,7 +3226,7 @@ test "job progress updates Snapshot, Summary, and display with monotonic seq gua
     const seq1 = watcher.last_seq;
 
     // Matching sequence installs custom display; stale sequence is ignored.
-    const block1 = try tools.content.Block.init(testing.allocator, try tools.content.text(arena, "styled-1"));
+    const block1: tools.content.Block = try .init(testing.allocator, try tools.content.text(arena, "styled-1"));
     defer block1.deinit(testing.allocator);
     jobs.setDisplay(id, seq1, block1);
 
@@ -3240,7 +3240,7 @@ test "job progress updates Snapshot, Summary, and display with monotonic seq gua
     try testing.expect(watcher.last_seq > seq1);
     try testing.expectEqualStrings("step 2", watcher.last_text.items);
 
-    const stale = try tools.content.Block.init(testing.allocator, try tools.content.text(arena, "stale"));
+    const stale: tools.content.Block = try .init(testing.allocator, try tools.content.text(arena, "stale"));
     defer stale.deinit(testing.allocator);
     jobs.setDisplay(id, seq1, stale);
 
@@ -3265,7 +3265,7 @@ test "job progress updates Snapshot, Summary, and display with monotonic seq gua
 
 test "Jobs.setMaxRunning caps concurrent running jobs and frees capacity on completion" {
     const testing = std.testing;
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -3555,7 +3555,7 @@ test "background and detached jobs route display and notify through Runtime with
     const testing = std.testing;
     const gpa = testing.allocator;
     const io = testing.io;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -3740,7 +3740,7 @@ test "snapshotCall preserves an empty tool allowlist instead of granting unrestr
     const testing = std.testing;
     const gpa = testing.allocator;
     const io = testing.io;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -3801,7 +3801,7 @@ test "Jobs.runDetachable revokes Turn capabilities after detach and preserves fo
     const testing = std.testing;
     const gpa = testing.allocator;
     const io = testing.io;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 

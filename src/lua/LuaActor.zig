@@ -4,16 +4,16 @@
 //! waiting on background work so other requests continue running on the VM.
 
 const std = @import("std");
-const lua = @import("lua.zig");
-const Latch = @import("../base/Latch.zig");
-const Locked = @import("../base/Locked.zig").Locked;
-
 const assert = std.debug.assert;
-const mem = std.mem;
-const testing = std.testing;
-const helpers = @import("../testing.zig");
-const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const mem = std.mem;
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
+
+const Latch = @import("../base/Latch.zig");
+const Locked = @import("../base/locked.zig").Locked;
+const helpers = @import("../testing.zig");
+const lua = @import("lua.zig");
 const c = lua.c;
 const State = lua.State;
 

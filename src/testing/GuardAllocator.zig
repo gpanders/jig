@@ -4,11 +4,11 @@
 //! reads and writes trap immediately with `SIGSEGV`.
 
 const std = @import("std");
-const workaround = @import("../base/workaround.zig");
-
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
 const assert = std.debug.assert;
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+const workaround = @import("../base/workaround.zig");
 
 comptime {
     workaround.recheckAfter(

@@ -3,25 +3,25 @@
 //! `<server>__<tool>`.
 
 const std = @import("std");
-const auth = @import("../providers/auth.zig");
-const config = @import("../providers/config.zig");
-const http_client = @import("../net/http.zig");
-const oauth = @import("../net/oauth.zig");
-const owned = @import("../base/owned.zig");
-const sandbox = @import("../sandbox/sandbox.zig");
-const tools = @import("tools.zig");
-const registry = @import("registry.zig");
-const sse = @import("../net/sse.zig");
-const helpers = @import("../testing.zig");
-const tripwire = @import("../base/tripwire.zig");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
 const CountingAllocator = @import("../base/CountingAllocator.zig");
 const Latch = @import("../base/Latch.zig");
-const Locked = @import("../base/Locked.zig").Locked;
-const Signals = @import("../base/Signals.zig");
+const Locked = @import("../base/locked.zig").Locked;
+const owned = @import("../base/owned.zig");
 const Pending = @import("../base/pending.zig").Pending;
-
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
+const Signals = @import("../base/Signals.zig");
+const tripwire = @import("../base/tripwire.zig");
+const http_client = @import("../net/http.zig");
+const oauth = @import("../net/oauth.zig");
+const sse = @import("../net/sse.zig");
+const auth = @import("../providers/auth.zig");
+const config = @import("../providers/config.zig");
+const sandbox = @import("../sandbox/sandbox.zig");
+const helpers = @import("../testing.zig");
+const registry = @import("registry.zig");
+const tools = @import("tools.zig");
 const Tool = tools.Tool;
 
 const cancel_wait: Io.Duration = .fromSeconds(2);
@@ -1274,7 +1274,7 @@ const Connection = struct {
             self.owner.login_timeout,
             diagnostics,
         );
-        const token = try StoredToken.init(self.owner.gpa, stored);
+        const token: StoredToken = try .init(self.owner.gpa, stored);
         {
             const guard = self.auth.lock(self.owner.io);
             defer guard.unlock(self.owner.io);
@@ -2536,7 +2536,7 @@ const Connection = struct {
             }
         }
 
-        const adopted = try StoredToken.init(self.owner.gpa, stored);
+        const adopted: StoredToken = try .init(self.owner.gpa, stored);
         if (state.token) |*old| old.deinit();
         state.token = adopted;
         state.refresh_failed = false;
@@ -2567,7 +2567,7 @@ const Connection = struct {
             const updated = self.refreshWithTimeout(scratch.allocator(), tok.stored, now_ms, &diag) catch |err| {
                 break :locked err;
             };
-            const token = try StoredToken.init(self.owner.gpa, updated);
+            const token: StoredToken = try .init(self.owner.gpa, updated);
             if (state.token) |*old| old.deinit();
             state.token = token;
             state.refresh_failed = false;
@@ -5136,7 +5136,7 @@ test "an MCP event tool returns the next event, or that events may be lost since
     fake.events = described_event;
     const servers = try connected(testing.io, &fake, null, .{});
     defer servers.deinit();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
     const tool = servers.dynamic().lookup.?(servers, "work__wait_work_done", .exact).?;
 
@@ -5165,7 +5165,7 @@ test "an MCP event tool passes each item to the callback until the callback ends
     fake.events = described_event;
     const servers = try connected(testing.io, &fake, null, .{});
     defer servers.deinit();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
     const Recorder = struct {
         const Self = @This();
@@ -5200,7 +5200,7 @@ test "a job that waits for an MCP event saves its position and ends when stopped
     fake.events = "[{\"name\":\"work.quiet\",\"delivery\":[\"push\"]}]";
     const servers = try connected(testing.io, &fake, null, .{});
     defer servers.deinit();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
     dir.registry.dynamic = servers.dynamic();
     dir.metadata.agent_id = "s";
@@ -5228,7 +5228,7 @@ test "a job that has received an MCP event returns it again after a restart" {
     fake.events = described_event;
     const servers = try connected(testing.io, &fake, null, .{});
     defer servers.deinit();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
     dir.registry.dynamic = servers.dynamic();
     dir.metadata.agent_id = "s";
@@ -5279,7 +5279,7 @@ test "a pending restart ends a foreground wait for an MCP event" {
     fake.events = "[{\"name\":\"work.quiet\",\"delivery\":[\"push\"]}]";
     const servers = try connected(testing.io, &fake, null, .{});
     defer servers.deinit();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
     var pending: Latch = .{};
     var restart: tools.Context.RestartPoint = .{ .pending = &pending };
@@ -5840,7 +5840,7 @@ fn extractQueryParam(arena: Allocator, url: []const u8, key: []const u8) ![]cons
 fn hitCallbackUrl(io: Io, url: []const u8) !void {
     var client: http_client.Client = .{ .allocator = testing.allocator, .io = io };
     defer client.deinit();
-    const uri = try std.Uri.parse(url);
+    const uri: std.Uri = try .parse(url);
     var req = try client.request(.GET, uri, .{});
     defer req.deinit();
     try req.sendBodiless();

@@ -1,14 +1,15 @@
 //! Reusable copy-to-clipboard button with a native Kitty confirmation animation.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+
 const vaxis = @import("vaxis");
+const vxfw = vaxis.vxfw;
+
 const ui_icons = @import("../icons.zig");
 const ui_spinner = @import("../spinner.zig");
 const themes = @import("theme.zig");
-
-const Allocator = std.mem.Allocator;
 const Theme = themes.Theme;
-const vxfw = vaxis.vxfw;
 
 pub const icon_cols: u16 = ui_icons.icon_cols;
 

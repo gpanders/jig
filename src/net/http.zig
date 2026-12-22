@@ -10,12 +10,14 @@
 //! 2. The underlying TLS error from `std.http.Client.connect` in place of
 //!    `error.TlsInitializationFailed`.
 
-const builtin = @import("builtin");
 const std = @import("std");
+const builtin = @import("builtin");
+
+const Locked = @import("../base/locked.zig").Locked;
 const logging = @import("../base/log.zig");
-const tls = @import("tls.zig");
-const Locked = @import("../base/Locked.zig").Locked;
 const workaround = @import("../base/workaround.zig");
+const helpers = @import("../testing.zig");
+const tls = @import("tls.zig");
 
 comptime {
     workaround.recheckAfter(
@@ -1007,7 +1009,6 @@ pub const Diagnostics = struct {
 };
 
 const testing = std.testing;
-const helpers = @import("../testing.zig");
 
 fn listenLoopback(io: Io) !Io.net.Server {
     const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
@@ -1085,7 +1086,7 @@ test "http.Client performs GET and POST over plain HTTP with keep-alive reuse" {
             var w_buf: [4096]u8 = undefined;
             var s_reader = conn.reader(io_arg, &r_buf);
             var s_writer = conn.writer(io_arg, &w_buf);
-            var srv = std.http.Server.init(&s_reader.interface, &s_writer.interface);
+            var srv: std.http.Server = .init(&s_reader.interface, &s_writer.interface);
 
             var req1 = try srv.receiveHead();
             try testing.expectEqual(Method.GET, req1.head.method);
@@ -1190,7 +1191,7 @@ test "http.Client pools a connection only after a complete response" {
     var client: Client = .{ .allocator = testing.allocator, .io = io };
     defer client.deinit();
     var url_buf: [64]u8 = undefined;
-    const uri = try Uri.parse(try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{port}));
+    const uri: Uri = try .parse(try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{port}));
 
     {
         var req = try client.request(.GET, uri, .{});
@@ -1288,7 +1289,7 @@ test "http.Client rejects CRLF in URI path/query and invalid or managed headers"
     var client: Client = .{ .allocator = testing.allocator, .io = testing.io };
     defer client.deinit();
 
-    const base_uri = try Uri.parse("http://127.0.0.1:80/ok");
+    const base_uri: Uri = try .parse("http://127.0.0.1:80/ok");
     var bad_path = base_uri;
     bad_path.path = .{ .percent_encoded = "/a\r\nX-Injected: 1" };
     try testing.expectError(error.InvalidUri, client.request(.GET, bad_path, .{}));
@@ -1335,7 +1336,7 @@ test "http.Client detects truncated Content-Length and does not block in Request
                 var w_buf: [1024]u8 = undefined;
                 var sr = conn.reader(io_arg, &r_buf);
                 var sw = conn.writer(io_arg, &w_buf);
-                var srv = std.http.Server.init(&sr.interface, &sw.interface);
+                var srv: std.http.Server = .init(&sr.interface, &sw.interface);
                 _ = try srv.receiveHead();
                 try sw.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nshort");
                 try sw.interface.flush();
@@ -1348,7 +1349,7 @@ test "http.Client detects truncated Content-Length and does not block in Request
                 var w_buf: [1024]u8 = undefined;
                 var sr = conn.reader(io_arg, &r_buf);
                 var sw = conn.writer(io_arg, &w_buf);
-                var srv = std.http.Server.init(&sr.interface, &sw.interface);
+                var srv: std.http.Server = .init(&sr.interface, &sw.interface);
                 _ = try srv.receiveHead();
                 try sw.interface.writeAll(
                     "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n\r\n",
@@ -1408,7 +1409,7 @@ test "http.Client handles HEAD, 204, unsupported encoding, and too many 1xx resp
                 var w_buf: [1024]u8 = undefined;
                 var sr = conn.reader(io_arg, &r_buf);
                 var sw = conn.writer(io_arg, &w_buf);
-                var srv = std.http.Server.init(&sr.interface, &sw.interface);
+                var srv: std.http.Server = .init(&sr.interface, &sw.interface);
                 _ = try srv.receiveHead();
                 try sw.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n");
                 try sw.interface.flush();
@@ -1424,7 +1425,7 @@ test "http.Client handles HEAD, 204, unsupported encoding, and too many 1xx resp
                 var w_buf: [1024]u8 = undefined;
                 var sr = conn.reader(io_arg, &r_buf);
                 var sw = conn.writer(io_arg, &w_buf);
-                var srv = std.http.Server.init(&sr.interface, &sw.interface);
+                var srv: std.http.Server = .init(&sr.interface, &sw.interface);
                 _ = try srv.receiveHead();
                 try sw.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n");
                 try sw.interface.flush();
@@ -1437,7 +1438,7 @@ test "http.Client handles HEAD, 204, unsupported encoding, and too many 1xx resp
                 var w_buf: [1024]u8 = undefined;
                 var sr = conn.reader(io_arg, &r_buf);
                 var sw = conn.writer(io_arg, &w_buf);
-                var srv = std.http.Server.init(&sr.interface, &sw.interface);
+                var srv: std.http.Server = .init(&sr.interface, &sw.interface);
                 _ = try srv.receiveHead();
                 for (0..informational_responses_max) |_| {
                     try sw.interface.writeAll("HTTP/1.1 100 Continue\r\n\r\n");
@@ -1922,7 +1923,7 @@ test "http.Client cancels promptly during stalled TLS handshake" {
 
     var url_buf: [64]u8 = undefined;
     const url = try std.mem.print(&url_buf, "https://127.0.0.1:{d}/", .{port});
-    const uri = try Uri.parse(url);
+    const uri: Uri = try .parse(url);
 
     const Runner = struct {
         fn go(c: *Client, u: Uri) Client.RequestError!void {
@@ -1972,7 +1973,7 @@ fn servePong(listener: *Io.net.Server, io: Io) !void {
     var write_buffer: [4096]u8 = undefined;
     var reader = conn.reader(io, &read_buffer);
     var writer = conn.writer(io, &write_buffer);
-    var server = std.http.Server.init(&reader.interface, &writer.interface);
+    var server: std.http.Server = .init(&reader.interface, &writer.interface);
     var request = try server.receiveHead();
     try request.respond("pong", .{ .status = .ok, .keep_alive = false });
 }

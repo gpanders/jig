@@ -1,16 +1,16 @@
 //! A simulated world for tests: virtual time, a disk, and a network of nodes.
 
-const Sim = @This();
-
 const std = @import("std");
 const net = std.Io.net;
 const testing = std.testing;
 
 const mar = @import("marionette");
+const test_options = @import("test_options");
 
 const Signals = @import("../base/Signals.zig");
 const helpers = @import("../testing.zig");
-const test_options = @import("test_options");
+
+const Sim = @This();
 
 world: mar.World,
 simulation: mar.Sim,
@@ -168,7 +168,7 @@ fn checkClosedPeer(io_: std.Io, dir: []const u8) !void {
 /// Runs `check` in a temporary directory on `real` and in a directory of a
 /// simulated world for each seed of `seeds`.
 pub fn onRealAndSimulated(real: std.Io, check: fn (std.Io, []const u8) anyerror!void) !void {
-    var tmp = try helpers.TempDir.init(real);
+    var tmp: helpers.TempDir = try .init(real);
     defer tmp.cleanup();
     try check(real, tmp.path());
 

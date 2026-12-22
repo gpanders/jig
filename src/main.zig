@@ -1,40 +1,43 @@
-const builtin = @import("builtin");
 const std = @import("std");
+const builtin = @import("builtin");
+
 const vaxis = @import("vaxis");
 
-const Core = @import("core/core.zig").Core;
-const noSigpipe = @import("app/child.zig").noSigpipe;
-const auth = @import("providers/auth.zig");
-const compaction = @import("core/compaction.zig");
-const config = @import("providers/config.zig");
-const paths = @import("base/paths.zig");
-const extension = @import("lua/extension.zig");
-const models = @import("providers/models.zig");
-const protocol = @import("protocol/protocol.zig");
-const Registry = @import("tools/registry.zig").Registry;
-const mcp = @import("tools/mcp.zig");
-const http_provider = @import("providers/http.zig");
-const fake_provider = @import("providers/fake.zig");
-const Journal = @import("session/Journal.zig");
-const session_dirs = @import("session/dirs.zig");
-const sandbox = @import("sandbox/sandbox.zig");
-const context = @import("prompt/context.zig");
-const skills = @import("prompt/skills.zig");
-const resources = @import("prompt/resources.zig");
-const FileCache = @import("prompt/FileCache.zig");
-const agents = @import("prompt/agents.zig");
-const system_prompt = @import("prompt/prompt.zig");
-const docs = @import("prompt/docs.zig");
-const shims = @import("sandbox/shims.zig");
-const runtime = @import("runtime/runtime.zig");
-const logging = @import("base/log.zig");
-const trace = @import("base/trace.zig");
-const web = @import("web/web.zig");
 const attach = @import("app/attach.zig");
+const noSigpipe = @import("app/child.zig").noSigpipe;
 const commands = @import("app/commands.zig");
 const flags = @import("app/flags.zig");
 const serve = @import("app/serve.zig");
 const session_cmd = @import("app/session_cmd.zig");
+const logging = @import("base/log.zig");
+const paths = @import("base/paths.zig");
+const trace = @import("base/trace.zig");
+const compaction = @import("core/compaction.zig");
+const Core = @import("core/core.zig").Core;
+const extension = @import("lua/extension.zig");
+const agents = @import("prompt/agents.zig");
+const context = @import("prompt/context.zig");
+const docs = @import("prompt/docs.zig");
+const FileCache = @import("prompt/FileCache.zig");
+const system_prompt = @import("prompt/prompt.zig");
+const resources = @import("prompt/resources.zig");
+const skills = @import("prompt/skills.zig");
+const protocol = @import("protocol/protocol.zig");
+const auth = @import("providers/auth.zig");
+const config = @import("providers/config.zig");
+const fake_provider = @import("providers/fake.zig");
+const http_provider = @import("providers/http.zig");
+const models = @import("providers/models.zig");
+const runtime = @import("runtime/runtime.zig");
+const sandbox = @import("sandbox/sandbox.zig");
+const shims = @import("sandbox/shims.zig");
+const session_dirs = @import("session/dirs.zig");
+const Journal = @import("session/Journal.zig");
+const test_support = @import("testing.zig");
+const mcp = @import("tools/mcp.zig");
+const Registry = @import("tools/registry.zig").Registry;
+const tools = @import("tools/tools.zig");
+const web = @import("web/web.zig");
 
 pub const std_options: std.Options = .{
     .log_level = .debug,
@@ -212,7 +215,7 @@ pub fn main(init: std.process.Init) !void {
         const ended = try attach.runUi(init, ui_args, parsed, adopted, attach_session);
 
         if (ended.session_id.len > 0) {
-            const stdout = std.Io.File.stdout();
+            const stdout: std.Io.File = .stdout();
             var out_buffer: [256]u8 = undefined;
             var out = stdout.writerStreaming(io, &out_buffer);
             const term: std.Io.Terminal = .{
@@ -585,7 +588,7 @@ pub fn main(init: std.process.Init) !void {
     if (fake_provider.enabled and entries.len > loaded.models.len) {
         try table.append(arena, .{ .name = config.fake_provider, .provider = fake.asProvider() });
     }
-    var auth_commands = try auth.Commands.init(
+    var auth_commands: auth.Commands = try .init(
         gpa,
         io,
         init.environ_map,
@@ -689,10 +692,10 @@ pub fn main(init: std.process.Init) !void {
 }
 
 test {
-    _ = @import("base/Borrowed.zig");
+    _ = @import("base/borrowed.zig");
     _ = @import("base/Latch.zig");
-    _ = @import("base/Locked.zig");
-    _ = @import("base/RefCounted.zig");
+    _ = @import("base/locked.zig");
+    _ = @import("base/ref_counted.zig");
     _ = @import("testing/GuardAllocator.zig");
     _ = @import("base/browser.zig");
     _ = @import("base/cli.zig");
@@ -715,7 +718,7 @@ test {
     _ = @import("core/Outbox.zig");
     _ = @import("core/Loop.zig");
     _ = @import("core/Agent.zig");
-    _ = @import("core/Tree.zig");
+    _ = @import("core/tree.zig");
     _ = @import("core/Run.zig");
     _ = @import("core/replay.zig");
     _ = @import("app/attach.zig");
@@ -843,5 +846,3 @@ test "every test declared in src is in the test build" {
 }
 
 const testing = std.testing;
-const test_support = @import("testing.zig");
-const tools = @import("tools/tools.zig");

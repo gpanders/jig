@@ -3,8 +3,8 @@
 const std = @import("std");
 
 const content = @import("content.zig");
-const protocol = @import("protocol.zig");
 const meter = @import("meter.zig");
+const protocol = @import("protocol.zig");
 
 pub const Hint = struct {
     name: []const u8,

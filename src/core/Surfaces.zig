@@ -2,14 +2,14 @@
 //! creation-order iteration, body artifact reuse, and coalesced loop notifications.
 
 const std = @import("std");
+const assert = std.debug.assert;
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+const Locked = @import("../base/locked.zig").Locked;
 const content = @import("../protocol/content.zig");
 const protocol = @import("../protocol/protocol.zig");
-const Locked = @import("../base/Locked.zig").Locked;
 const Journal = @import("../session/Journal.zig");
-
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
-const assert = std.debug.assert;
 
 const Surfaces = @This();
 

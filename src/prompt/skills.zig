@@ -1,11 +1,11 @@
 //! Skill discovery (`SKILL.md` directories) and YAML front matter parsing.
 
 const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
 const FileCache = @import("FileCache.zig");
 const resources = @import("resources.zig");
-
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
 
 pub const Skill = struct {
     name: []const u8,
@@ -150,7 +150,7 @@ const testing = std.testing;
 test "skills sanitize invalid UTF-8 and do not split --- across chunk boundaries" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
@@ -179,7 +179,7 @@ test "skills sanitize invalid UTF-8 and do not split --- across chunk boundaries
 test "higher-priority skill wins with notice for distinct files and sorts by name" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
@@ -221,7 +221,7 @@ test "higher-priority skill wins with notice for distinct files and sorts by nam
 test "a skill with a long body is listed" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
@@ -246,7 +246,7 @@ test "a skill with a long body is listed" {
 }
 
 test "the section segments project and global skills with names and single-line descriptions" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 

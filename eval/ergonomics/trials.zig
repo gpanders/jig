@@ -1,10 +1,15 @@
 const std = @import("std");
+const Io = std.Io;
+const builtin = @import("builtin");
+
 const Session = @import("../Session.zig");
+const Str = Session.Str;
+const wilson95 = @import("../stats.zig").wilson95;
+const Case = @import("Case.zig");
+const files = @import("cases/files.zig");
+const tools = @import("cases/tools.zig");
 const Episode = @import("Episode.zig");
 const Report = @import("Report.zig");
-const wilson95 = @import("../stats.zig").wilson95;
-const Io = std.Io;
-const Str = Session.Str;
 
 test "trial options validate budget, providers, repetitions, and executables" {
     const plan = try parse(&.{ "--trials=2", "a", "--case=smoke", "--model=fake", "--budget=0", "b" });
@@ -63,11 +68,6 @@ test "trial verifiers reject incorrect answers and track failed time and spend" 
     try std.testing.expect(!budgetReached(1.0, 0.5));
     try std.testing.expect(budgetReached(1.0, 1.0));
 }
-
-const Case = @import("Case.zig");
-const files = @import("cases/files.zig");
-const tools = @import("cases/tools.zig");
-const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Dir = Io.Dir;
 const eql = std.mem.eql;
@@ -236,7 +236,7 @@ pub fn run(init: std.process.Init, args: []const Str, writer: *Io.Writer, compti
                 break :rounds;
             }
             const i = (round + position) % plan.conditions;
-            var memory = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            var memory: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
             defer memory.deinit();
             const started = Io.Clock.awake.now(io);
             var result = trial(
@@ -360,7 +360,7 @@ fn trial(
         .projections = report.projections,
         .errors = report.errors,
         .nested_errors = report.nested_errors,
-        .episodes = EpisodeCounts.from(report),
+        .episodes = .from(report),
         .ms = 0,
         .tokens = if (report.requests > 0) report.recorded_tokens else null,
         .cost_usd = report.cost_usd,
@@ -411,7 +411,7 @@ fn journals(a: Allocator, io: Io, state: Str) ![]const Session {
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file) continue;
         if (!Session.isJournal(entry.path)) continue;
-        const session = try Session.load(a, io, try Dir.path.join(a, &.{ state, entry.path }));
+        const session: Session = try .load(a, io, try Dir.path.join(a, &.{ state, entry.path }));
         if (session.meta.parent == null) has_root = true;
         try list.append(a, session);
     }

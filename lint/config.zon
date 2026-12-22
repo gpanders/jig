@@ -137,7 +137,7 @@
     .locks = .{
         .root = "src",
         .skip = .{
-            "base/Locked.zig",
+            "base/locked.zig",
             "testing.zig",
             "testing/Sim.zig",
             "testing/GuardAllocator.zig",

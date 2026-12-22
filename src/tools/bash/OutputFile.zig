@@ -1,8 +1,9 @@
 //! A file that keeps all of a long output, up to a cap.
 
 const std = @import("std");
-const tools = @import("../tools.zig");
+
 const Journal = @import("../../session/Journal.zig");
+const tools = @import("../tools.zig");
 
 const OutputFile = @This();
 

@@ -2,19 +2,18 @@
 //! layout helpers.
 
 const std = @import("std");
-const vaxis = @import("vaxis");
+const testing = std.testing;
 
+const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const content = @import("../../protocol/content.zig");
 const Block = content.Block;
 const syntax = @import("../text/syntax.zig");
-const Theme = @import("theme.zig").Theme;
-const themes = @import("theme.zig");
 const selections = @import("selection.zig");
-
-const testing = std.testing;
 const cellAt = @import("testing.zig").cellAt;
+const themes = @import("theme.zig");
+const Theme = @import("theme.zig").Theme;
 
 /// Draws a single-line box border around the perimeter of `surface` using
 /// `corners` in top-left, top-right, bottom-left, bottom-right order.
@@ -671,7 +670,7 @@ fn context(arena: std.mem.Allocator) vxfw.DrawContext {
 const default_theme = &themes.default;
 
 test "a block takes the style of each run's role from the theme" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -691,7 +690,7 @@ test "a block takes the style of each run's role from the theme" {
 }
 
 test "an empty block draws nothing" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -699,7 +698,7 @@ test "an empty block draws nothing" {
 }
 
 test "an empty column draws nothing" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -709,7 +708,7 @@ test "an empty column draws nothing" {
 }
 
 test "a gutter over 65535 cells draws" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -728,7 +727,7 @@ test "a gutter over 65535 cells draws" {
 }
 
 test "linkSegments links http and https URLs while trimming trailing punctuation" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -770,7 +769,7 @@ test "layoutStyled colors syntax tokens with theme.syntax while keeping prefixes
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const block = try Block.init(arena, &.{
+    const block: Block = try .init(arena, &.{
         .{ .text = "1  ", .style = .{ .role = .muted, .prefix = true } },
         .{ .text = "local", .style = .{} },
         .{ .text = " ", .style = .{} },
@@ -815,7 +814,7 @@ test "Column.draw clamps child heights that exceed the height limit instead of u
             return vxfw.Surface.init(ctx.arena, .{ .userdata = ptr, .drawFn = draw }, .{ .width = 10, .height = 10 });
         }
     };
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -835,7 +834,7 @@ test "Column.draw clamps child heights that exceed the height limit instead of u
 }
 
 test "centerRowInTwoRows centers text pairs via OSC 66, keeps rules full height, and stays in bounds" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const owner: vxfw.Widget = .{ .userdata = undefined, .drawFn = undefined };

@@ -3,8 +3,9 @@
 
 const std = @import("std");
 const Io = std.Io;
-const Ast = std.zig.Ast;
 const Allocator = std.mem.Allocator;
+const Ast = std.zig.Ast;
+
 const Finding = @import("Finding.zig");
 const Source = @import("Source.zig");
 
@@ -226,7 +227,7 @@ const testing = std.testing;
 const test_config: Config = .{ .root = "src", .data = "lint/unwraps.zon" };
 
 fn findingsOf(arena: Allocator, data: Data, path: []const u8, source: [:0]const u8) ![]const []const u8 {
-    const ast = try Ast.parse(arena, source, .{});
+    const ast: Ast = try .parse(arena, source, .{});
     var findings: std.ArrayList(Finding) = .empty;
     try checkFile(arena, test_config, data, path, ast, &findings);
     const out = try arena.alloc([]const u8, findings.items.len);

@@ -1,29 +1,28 @@
 //! Draws Markdown blocks in the terminal with the styles of a theme.
 
 const std = @import("std");
-const vaxis = @import("vaxis");
-
-const vxfw = vaxis.vxfw;
 const Allocator = std.mem.Allocator;
+const testing = std.testing;
+
+const vaxis = @import("vaxis");
+const vxfw = vaxis.vxfw;
 
 const CountingAllocator = @import("../../base/CountingAllocator.zig");
 const helpers = @import("../../testing.zig");
-const markdown = @import("../text/markdown.zig");
-const source = @import("../text/source.zig");
-const syntax = @import("../text/syntax.zig");
-const Block = markdown.Block;
-const Inline = markdown.Inline;
-const Theme = @import("theme.zig").Theme;
-const themes = @import("theme.zig");
-const view_text = @import("text.zig");
-const merge = @import("theme.zig").merge;
-const selections = @import("selection.zig");
-const Memo = @import("Memo.zig");
 const tui_icons = @import("../icons.zig");
 const ui_spinner = @import("../spinner.zig");
-
-const testing = std.testing;
+const markdown = @import("../text/markdown.zig");
+const Block = markdown.Block;
+const Inline = markdown.Inline;
+const source = @import("../text/source.zig");
+const syntax = @import("../text/syntax.zig");
+const Memo = @import("Memo.zig");
+const selections = @import("selection.zig");
 const cellAt = @import("testing.zig").cellAt;
+const view_text = @import("text.zig");
+const themes = @import("theme.zig");
+const merge = @import("theme.zig").merge;
+const Theme = @import("theme.zig").Theme;
 
 /// Optional vector rendering context for high-res Markdown rules and quote bars.
 pub const Visuals = struct {
@@ -1242,7 +1241,7 @@ fn drawText(arena: Allocator, text: []const u8, width: u16) !vxfw.Surface {
 }
 
 test "markup shows as styles, not as its characters" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1279,7 +1278,7 @@ test "markup shows as styles, not as its characters" {
 }
 
 test "paragraph wraps at width while soft breaks join lines" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1292,7 +1291,7 @@ test "paragraph wraps at width while soft breaks join lines" {
 }
 
 test "measure matches the drawn size of each kind of block" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1329,7 +1328,7 @@ test "measure matches the drawn size of each kind of block" {
 }
 
 test "lists hang wrapped lines under text and nest" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1346,7 +1345,7 @@ test "lists hang wrapped lines under text and nest" {
 }
 
 test "markdown task checkboxes render as vector icons while list bullets stay unicode" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1385,7 +1384,7 @@ test "markdown task checkboxes render as vector icons while list bullets stay un
 }
 
 test "code blocks preserve lines with language while quotes get a gutter" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1405,7 +1404,7 @@ fn rowDisplayWidth(ctx: vxfw.DrawContext, text: []const u8) usize {
 }
 
 test "narrow table fits naturally with box borders and alignment" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1426,7 +1425,7 @@ test "narrow table fits naturally with box borders and alignment" {
 }
 
 test "wide table allocates widths proportionally and wraps cells inside box borders" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1495,7 +1494,7 @@ test "wide table allocates widths proportionally and wraps cells inside box bord
 }
 
 test "table alignment applies to single-line and wrapped lines" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1514,7 +1513,7 @@ test "table alignment applies to single-line and wrapped lines" {
 }
 
 test "table preserves inline styles and wide unicode alignment while wrapping" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1558,7 +1557,7 @@ test "table preserves inline styles and wide unicode alignment while wrapping" {
 }
 
 test "empty cells, header-only tables, and extremely narrow widths render cleanly" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1606,7 +1605,7 @@ test "empty cells, header-only tables, and extremely narrow widths render cleanl
 }
 
 test "a growing reply parses its finished blocks once and its last block each time" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1637,7 +1636,7 @@ test "a growing reply parses its finished blocks once and its last block each ti
 }
 
 test "parsing a reply of 2000 lines holds at most 3 MB" {
-    var counting = CountingAllocator.init(testing.allocator);
+    var counting: CountingAllocator = .init(testing.allocator);
 
     var reply: std.ArrayList(u8) = .empty;
     defer reply.deinit(testing.allocator);
@@ -1663,7 +1662,7 @@ test "parsing a reply of 2000 lines holds at most 3 MB" {
 }
 
 test "a streamed reply parses to the same blocks as all of it" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1718,7 +1717,7 @@ test "a streamed reply parses to the same blocks as all of it" {
     const texts = try arena.alloc([]const u8, examples.len + 1);
     texts[0] = reply;
     for (examples, texts[1..]) |example, *text| text.* = example.markdown;
-    var frame_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var frame_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer frame_state.deinit();
     for (texts) |text| {
         var parse: Parse = .init(testing.allocator);
@@ -1737,7 +1736,7 @@ test "a streamed reply parses to the same blocks as all of it" {
 }
 
 test "a streamed reply finishes each block once the next one starts" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var parse: Parse = .init(testing.allocator);
@@ -1763,10 +1762,10 @@ fn toHtmlOf(arena: Allocator, text: []const u8) ![]const u8 {
 }
 
 test "fenced lua block highlights keywords and unknown info string stays plain" {
-    var languages = try syntax.Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+    var languages: syntax.Languages = try .init(testing.allocator, testing.io, &.{helpers.grammars_dir});
     defer languages.deinit();
 
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
@@ -1790,7 +1789,7 @@ test "fenced lua block highlights keywords and unknown info string stays plain" 
 }
 
 test "blockquote bar and horizontal rule emit vector placements when icons are active" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);

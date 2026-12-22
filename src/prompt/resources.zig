@@ -2,10 +2,10 @@
 //! agents, and parses their YAML front matter.
 
 const std = @import("std");
-const dataDir = @import("../base/paths.zig").dataDir;
-
-const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+const dataDir = @import("../base/paths.zig").dataDir;
 
 /// The default directories for resources of `kind`, highest priority first:
 /// `.agents/<kind>`, the data directory, the configuration directory and
@@ -191,7 +191,7 @@ test "the front matter gives the name and the description, quoted, plain or as a
 }
 
 test "default places follow priority while Lua paths resolve from home or cwd" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var env: std.process.Environ.Map = .init(arena);

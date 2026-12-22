@@ -3,19 +3,23 @@
 //! another.
 
 const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
 
-const protocol = @import("../protocol/protocol.zig");
-const wire = @import("../protocol/wire.zig");
-const Locked = @import("../base/Locked.zig").Locked;
+const Locked = @import("../base/locked.zig").Locked;
 const logging = @import("../base/log.zig");
+const Connection = @import("../core/connection.zig").Connection;
 const Hangup = @import("../core/connection.zig").Hangup;
 const Core = @import("../core/core.zig").Core;
-const runtime = @import("../runtime/runtime.zig");
-const Request = protocol.Request;
+const protocol = @import("../protocol/protocol.zig");
 const Message = protocol.Message;
-
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
+const Request = protocol.Request;
+const protocol_testing = @import("../protocol/testing.zig");
+const wire = @import("../protocol/wire.zig");
+const models = @import("../providers/models.zig");
+const provider_testing = @import("../providers/testing.zig");
+const runtime = @import("../runtime/runtime.zig");
+const helpers = @import("../testing.zig");
 
 pub const ReadError = error{
     ReadFailed,
@@ -606,11 +610,6 @@ fn nextLine(
 }
 
 const testing = std.testing;
-const helpers = @import("../testing.zig");
-const protocol_testing = @import("../protocol/testing.zig");
-const provider_testing = @import("../providers/testing.zig");
-const models = @import("../providers/models.zig");
-const Connection = @import("../core/connection.zig").Connection;
 
 const Requests = protocol_testing.EventLog(Request);
 const Messages = protocol_testing.EventLog(Message);
@@ -1143,7 +1142,7 @@ test "a second client reaches the core through its socket and gets the transcrip
     try messages.waitFor(.response, 1);
     const root = try arena.dupe(u8, messages.events.items[0].response.outcome.result.attach.snapshot.session.id);
 
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     const dir = tmp.path();
     var socket_ui: SocketUi = .{ .core = link.core };

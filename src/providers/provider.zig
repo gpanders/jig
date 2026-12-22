@@ -1,10 +1,11 @@
 const std = @import("std");
-const models = @import("models.zig");
-const meter = @import("../protocol/meter.zig");
-const content = @import("../protocol/content.zig");
+
 const Latch = @import("../base/Latch.zig");
 const http = @import("../net/http.zig");
+const content = @import("../protocol/content.zig");
+const meter = @import("../protocol/meter.zig");
 const protocol = @import("../protocol/protocol.zig");
+const models = @import("models.zig");
 
 /// Where a registered tool is exposed to the model.
 pub const ToolVisibility = enum {

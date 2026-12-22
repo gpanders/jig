@@ -1,14 +1,15 @@
 //! Transcript model owned by the UI thread.
 
 const std = @import("std");
+
 const owned = @import("../base/owned.zig");
 const tripwire = @import("../base/tripwire.zig");
-const protocol = @import("../protocol/protocol.zig");
 const ui_content = @import("../protocol/content.zig");
+const protocol = @import("../protocol/protocol.zig");
+const images = @import("images.zig");
 const syntax = @import("text/syntax.zig");
 const body_view = @import("view/body.zig");
-const CopyButton = @import("view/CopyButton.zig");
-const images = @import("images.zig");
+const CopyButton = @import("view/copy_button.zig");
 
 pub const State = enum { running, ok, failed };
 
@@ -2585,7 +2586,7 @@ test "a result with no call and a repeated result free their strings" {
 
 test "syntax notice during job updates does not invalidate tool pointer" {
     const gpa = testing.allocator;
-    var langs = try syntax.Languages.init(gpa, testing.io, &.{});
+    var langs: syntax.Languages = try .init(gpa, testing.io, &.{});
     defer langs.deinit();
 
     var transcript: Transcript = .init(gpa);
@@ -2737,7 +2738,7 @@ test "active calls roll as soon as a fifth visible call starts and settle on idl
 
 test "running tool calls stay outside coalesced groups and calls with background jobs fold in" {
     const gpa = testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2795,7 +2796,7 @@ test "a call shows nothing until it has run for the show delay" {
 
 test "a fast call appears done and a slow call keeps its running look for the minimum" {
     const gpa = testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2825,7 +2826,7 @@ test "a fast call appears done and a slow call keeps its running look for the mi
 
 test "a pending call splits a coalesced group" {
     const gpa = testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -2860,7 +2861,7 @@ test "a pending call splits a coalesced group" {
 
 test "hidden child calls are not counted on their parent until shown" {
     const gpa = testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 

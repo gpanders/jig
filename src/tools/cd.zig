@@ -1,8 +1,9 @@
 //! Changes the working directory of the agent that calls it.
 
 const std = @import("std");
-const tools = @import("tools.zig");
+
 const schema = @import("schema.zig");
+const tools = @import("tools.zig");
 
 pub const definition = .{
     .name = "cd",

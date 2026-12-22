@@ -1,19 +1,19 @@
 //! Replay of a large synthetic session in a UI.
 
 const std = @import("std");
-const vaxis = @import("vaxis");
+const Allocator = std.mem.Allocator;
+
 const bench_options = @import("bench_options");
+const vaxis = @import("vaxis");
 
-const harness = @import("harness.zig");
-const session = @import("session.zig");
-const Journal = @import("../src/session/Journal.zig");
-const protocol = @import("../src/protocol/protocol.zig");
 const replay = @import("../src/core/replay.zig");
+const protocol = @import("../src/protocol/protocol.zig");
+const Journal = @import("../src/session/Journal.zig");
 const Tui = @import("../src/tui/tui.zig").Tui;
-
+const harness = @import("harness.zig");
 const Harness = harness.Harness;
 const Result = harness.Result;
-const Allocator = std.mem.Allocator;
+const session = @import("session.zig");
 
 const fixture_dir = "zig-out/bench-replay";
 const rows = 50;
@@ -51,7 +51,7 @@ fn run(h: *Harness, bytes: usize, comptime body: fn (*Context) anyerror!void) !R
     var arena_state: std.heap.ArenaAllocator = .init(h.setup);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const cwd = std.Io.Dir.cwd();
+    const cwd: std.Io.Dir = .cwd();
     const dir = try cwd.createDirPathOpen(h.io, fixture_dir, .{});
     defer {
         dir.close(h.io);

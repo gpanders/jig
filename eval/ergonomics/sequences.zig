@@ -1,4 +1,5 @@
 const std = @import("std");
+
 const Session = @import("../Session.zig");
 const Episode = @import("Episode.zig");
 
@@ -24,7 +25,7 @@ test "continuation needs the exact next offset on the next turn" {
 }
 
 test "status batching does not blind recovery, repeated failures, or parallel continuations" {
-    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     const a = memory.allocator();
     const session: Session = .{

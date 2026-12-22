@@ -1,7 +1,8 @@
 const std = @import("std");
+const Writer = std.Io.Writer;
+
 const ir = @import("ir.zig");
 const Node = ir.Node;
-const Writer = std.Io.Writer;
 
 pub const backend: ir.Backend = .{
     .filename = "protocol-reference.md",

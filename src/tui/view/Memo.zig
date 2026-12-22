@@ -2,12 +2,14 @@
 //! inputs did not change is not laid out again.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+
 const vaxis = @import("vaxis");
+const vxfw = vaxis.vxfw;
+
 const transcripts = @import("../transcript.zig");
 const view_markdown = @import("markdown.zig");
 
-const vxfw = vaxis.vxfw;
-const Allocator = std.mem.Allocator;
 const Memo = @This();
 
 gpa: Allocator,

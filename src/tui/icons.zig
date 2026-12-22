@@ -2,14 +2,14 @@
 //! kitty graphics protocol as straight-alpha RGBA images.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+
 const vaxis = @import("vaxis");
+const vxfw = vaxis.vxfw;
 
 const images = @import("images.zig");
 const ui_spinner = @import("spinner.zig");
 const svg = @import("svg.zig");
-
-const Allocator = std.mem.Allocator;
-const vxfw = vaxis.vxfw;
 
 /// Default number of terminal columns occupied by one UI icon.
 pub const icon_cols: u16 = 2;
@@ -1321,7 +1321,7 @@ fn dotDashedSvg(comptime frame: usize) []const u8 {
 
 const dot_dashed_svg: []const u8 = dot_dashed_frames[0];
 
-const builtins = std.StaticStringMap([]const u8).initComptime(.{
+const builtins: std.StaticStringMap([]const u8) = .initComptime(.{
     .{
         "copy",
         svg24(

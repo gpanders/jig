@@ -3,8 +3,9 @@
 //! streamed string values.
 
 const std = @import("std");
-const content = @import("../protocol/content.zig");
 const Allocator = std.mem.Allocator;
+
+const content = @import("../protocol/content.zig");
 
 const max_fields: usize = 32;
 const max_key_bytes: usize = 256;

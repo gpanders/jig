@@ -1,9 +1,9 @@
 //! The models built into jig, as plain data.
 
 const std = @import("std");
-const protocol = @import("../protocol/protocol.zig");
-const meter = @import("../protocol/meter.zig");
 
+const meter = @import("../protocol/meter.zig");
+const protocol = @import("../protocol/protocol.zig");
 const Level = protocol.Level;
 
 /// The API that a model is asked through.

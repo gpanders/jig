@@ -1,13 +1,14 @@
 //! A view of one agent's feed with its own scroll, selection and prompt box.
 
-const Pane = @This();
-
 const std = @import("std");
+
+const ui_content = @import("../protocol/content.zig");
 const editors = @import("editor.zig");
 const Feed = @import("Feed.zig");
 const View = @import("view/root.zig").View;
 const row_view = @import("view/row.zig");
-const ui_content = @import("../protocol/content.zig");
+
+const Pane = @This();
 
 /// The feed that the pane shows. Panes on the same agent share it.
 feed: *Feed,

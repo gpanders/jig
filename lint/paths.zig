@@ -1,6 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+
 const Finding = @import("Finding.zig");
 
 pub const name = "paths";

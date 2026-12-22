@@ -1,8 +1,9 @@
 //! A one-shot signal. Once set, it stays set and wakes every waiter and listener.
 
-const builtin = @import("builtin");
 const std = @import("std");
-const Locked = @import("Locked.zig").Locked;
+const builtin = @import("builtin");
+
+const Locked = @import("locked.zig").Locked;
 const workaround = @import("workaround.zig");
 
 const Latch = @This();

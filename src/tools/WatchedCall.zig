@@ -2,12 +2,13 @@
 //! that the tool passes to its callback.
 
 const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
 const Latch = @import("../base/Latch.zig");
-const Locked = @import("../base/Locked.zig").Locked;
+const Locked = @import("../base/locked.zig").Locked;
 const owned = @import("../base/owned.zig");
 const tools = @import("tools.zig");
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
 
 const WatchedCall = @This();
 

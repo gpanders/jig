@@ -1,29 +1,30 @@
 const std = @import("std");
 
+const vaxis = @import("vaxis");
+
+const Locked = @import("../base/locked.zig").Locked;
+const logging = @import("../base/log.zig");
 const Core = @import("../core/core.zig").Core;
+const extension = @import("../lua/extension.zig");
+const content = @import("../protocol/content.zig");
+const ui_options = @import("../protocol/options.zig");
+const protocol = @import("../protocol/protocol.zig");
+const ui_status = @import("../protocol/status.zig");
+const runtime = @import("../runtime/runtime.zig");
+const session_dirs = @import("../session/dirs.zig");
+const Journal = @import("../session/Journal.zig");
+const session_list = @import("../session/list.zig");
+const helpers = @import("../testing.zig");
+const Registry = @import("../tools/registry.zig").Registry;
+const Ui = @import("../tools/registry.zig").Ui;
+const tui_chrome = @import("../tui/chrome.zig");
+const tui_options = @import("../tui/options.zig");
+const tui = @import("../tui/tui.zig");
+const tui_row = @import("../tui/view/row.zig");
 const Child = @import("child.zig").Child;
 const streamOf = @import("child.zig").streamOf;
-const helpers = @import("../testing.zig");
-const protocol = @import("../protocol/protocol.zig");
-const Registry = @import("../tools/registry.zig").Registry;
-const remote = @import("remote.zig");
-const Journal = @import("../session/Journal.zig");
-const session_dirs = @import("../session/dirs.zig");
-const session_list = @import("../session/list.zig");
-const runtime = @import("../runtime/runtime.zig");
-const logging = @import("../base/log.zig");
-const Locked = @import("../base/Locked.zig").Locked;
-const tui = @import("../tui/tui.zig");
 const flags = @import("flags.zig");
-const extension = @import("../lua/extension.zig");
-const tui_options = @import("../tui/options.zig");
-const tui_chrome = @import("../tui/chrome.zig");
-const tui_row = @import("../tui/view/row.zig");
-const ui_status = @import("../protocol/status.zig");
-const ui_options = @import("../protocol/options.zig");
-const content = @import("../protocol/content.zig");
-const vaxis = @import("vaxis");
-const Ui = @import("../tools/registry.zig").Ui;
+const remote = @import("remote.zig");
 
 const SessionSlot = struct {
     gpa: std.mem.Allocator,
@@ -418,7 +419,7 @@ pub fn runUi(
     var rapid = false;
     var unix_retry_deadline: ?std.Io.Timestamp = null;
     while (true) {
-        const started = std.Io.Timestamp.now(io, .awake);
+        const started: std.Io.Timestamp = .now(io, .awake);
         const outcome = ui.run(active.child.sink()) catch |err| switch (err) {
             error.IncompatibleCore => {
                 if (fallback) |prev| if (prev != active and !prev.isEnded()) {
@@ -637,7 +638,7 @@ fn logPath(
     if (fresh) {
         runtime.removeStale(gpa, io, parent);
     }
-    const cwd = std.Io.Dir.cwd();
+    const cwd: std.Io.Dir = .cwd();
     if (fresh) {
         cwd.deleteTree(io, root) catch return null;
     }
@@ -875,7 +876,7 @@ test "session_list merges saved sessions, live unrecorded cores, and older-core 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var temp = try helpers.TempDir.init(testing.io);
+    var temp: helpers.TempDir = try .init(testing.io);
     defer temp.cleanup();
     try temp.dir.createDirPath(io, "sessions");
     try temp.dir.createDirPath(io, "work");
@@ -962,10 +963,10 @@ test "session_list merges saved sessions, live unrecorded cores, and older-core 
 }
 
 test "logPath wipes the process directory when fresh and keeps it when reused" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     const root = tmp.path();
     var env: std.process.Environ.Map = .init(arena);
@@ -1024,7 +1025,7 @@ test "kept background slots round-trip through JIG_KEEP_SLOTS and are stripped f
 }
 
 test "SessionPool keeps background core alive across adopt and reaps its PID" {
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

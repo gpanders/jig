@@ -2,13 +2,13 @@
 //! with `alt=sse`.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+const Image = @import("../protocol/content.zig").Image;
+const tools = @import("../tools/tools.zig");
+const http = @import("http.zig");
 const models = @import("models.zig");
 const provider = @import("provider.zig");
-const tools = @import("../tools/tools.zig");
-const Image = @import("../protocol/content.zig").Image;
-const http = @import("http.zig");
-
-const Allocator = std.mem.Allocator;
 const Diagnostics = provider.Diagnostics;
 
 /// Sent with each request besides the headers of the provider.
@@ -470,7 +470,7 @@ const test_model: models.Entry = .{
 };
 
 test "the body holds the system prompt, the contents by role, the tools and the thinking level" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -549,7 +549,7 @@ test "the body holds the system prompt, the contents by role, the tools and the 
 }
 
 test "a body without a system prompt, tools, limit or level leaves those fields out" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const plain: models.Entry = .{ .name = "p", .id = "p", .provider = "fake", .shape = .gemini, .max_output = 0 };
     const messages = [_]provider.Message{ .{ .user = .{ .text = "" } }, .{ .user = .{ .text = "hi" } } };
@@ -564,7 +564,7 @@ test "a body without a system prompt, tools, limit or level leaves those fields 
 }
 
 test "calls without a signature get a stand-in on the first, and escaped signatures survive round-trip" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const calls = [_]provider.ToolCall{
@@ -609,7 +609,7 @@ test "calls without a signature get a stand-in on the first, and escaped signatu
 }
 
 test "a prompt's images come before its text for vision models or become a note otherwise" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const images = [_]Image{.{ .media_type = "image/png", .data = "iVBO" }};
@@ -656,7 +656,7 @@ test "a prompt's images come before its text for vision models or become a note 
 }
 
 test "tool result images go in the function response, or become a note without vision" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const images = [_]Image{.{ .media_type = "image/png", .data = "iVBO" }};
@@ -729,7 +729,7 @@ test "recorded parallel calls reach the sink and the signature of the first goes
     try testing.expectEqualStrings("{\"path\":\"b.txt\"}", recorder.calls.items[1].args_json);
     try testing.expectEqual(provider.Usage{ .input = 98, .output = 40 + 46 }, recorder.usage.?);
 
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var state = recorder.state.?;
     state.model = "fake/gemini";

@@ -74,7 +74,7 @@ fn walk(
 const testing = std.testing;
 
 test "the unknown keys of options are the paths that the defaults lack, in objects only" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const defaults =

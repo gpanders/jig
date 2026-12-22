@@ -3,10 +3,10 @@
 //! to the session journal.
 
 const std = @import("std");
-const Locked = @import("../base/Locked.zig").Locked;
-
-const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+const Locked = @import("../base/locked.zig").Locked;
 
 const Vars = @This();
 

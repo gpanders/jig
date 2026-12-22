@@ -1,14 +1,16 @@
 //! Key bindings, mode stack, pending key sequences, and next-key hint lookup.
 
-const Keymap = @This();
-
 const std = @import("std");
 const testing = std.testing;
+
 const vaxis = @import("vaxis");
+
+const protocol = @import("../protocol/protocol.zig");
 const keys = @import("keys.zig");
 const tui_options = @import("options.zig");
 const Screen = @import("view/Screen.zig");
-const protocol = @import("../protocol/protocol.zig");
+
+const Keymap = @This();
 
 /// Active key bindings, oldest first. Binding strings are borrowed from the caller's arena or static defaults.
 bindings: std.ArrayList(Bound) = .empty,

@@ -1,6 +1,7 @@
 const std = @import("std");
-const ergonomics = @import("eval/ergonomics.zig");
+
 const docs = @import("eval/docs.zig");
+const ergonomics = @import("eval/ergonomics.zig");
 
 const suites = .{ ergonomics, docs };
 

@@ -3,10 +3,11 @@
 //! as plain text so no content is dropped.
 
 const std = @import("std");
-const source = @import("source.zig");
-const trace = @import("../../base/trace.zig");
-
 const Allocator = std.mem.Allocator;
+
+const trace = @import("../../base/trace.zig");
+const helpers = @import("../../testing.zig");
+const source = @import("source.zig");
 const Builder = source.Builder;
 const Node = source.Node;
 const Piece = source.Piece;
@@ -1357,7 +1358,7 @@ fn autolink(text: []const u8) ?Autolink {
 
 const Entity = struct { text: []const u8, len: usize };
 
-const named_entities = std.StaticStringMap([]const u8).initComptime(.{
+const named_entities: std.StaticStringMap([]const u8) = .initComptime(.{
     .{ "amp", "&" },          .{ "lt", "<" },           .{ "gt", ">" },            .{ "quot", "\"" },
     .{ "apos", "'" },         .{ "nbsp", "\u{a0}" },    .{ "copy", "\u{a9}" },     .{ "reg", "\u{ae}" },
     .{ "mdash", "\u{2014}" }, .{ "ndash", "\u{2013}" }, .{ "hellip", "\u{2026}" }, .{ "rarr", "\u{2192}" },
@@ -1640,7 +1641,6 @@ fn escape(arena: Allocator, out: *std.ArrayList(u8), text: []const u8) Allocator
 }
 
 const testing = std.testing;
-const helpers = @import("../../testing.zig");
 
 /// Markdown and the HTML that the CommonMark reference renderer, or GFM for
 /// tables and strikethrough, produces for it.
@@ -1692,7 +1692,7 @@ const conformance = [_]Case{
 };
 
 test "the parse matches CommonMark and GFM for each supported construct" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1711,7 +1711,7 @@ test "the parse matches CommonMark and GFM for each supported construct" {
 }
 
 test "text without markup is one paragraph of the same words" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1736,7 +1736,7 @@ test "many adjacent inline pieces fit in bounded memory" {
 }
 
 test "document starts record the input offset of each top-level block" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -1804,7 +1804,7 @@ fn missing(example: u32) ?Missing {
 }
 
 test "the parse matches every example of the CommonMark spec that needs only what it has" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const Example = struct { markdown: []const u8, html: []const u8, example: u32, section: []const u8 };
@@ -1912,7 +1912,7 @@ fn expectMapped(text: []const u8, document: Document) !void {
 }
 
 test "shown text maps to the source it shows in every example" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const Example = struct { markdown: []const u8, example: u32 };
@@ -1933,7 +1933,7 @@ test "shown text maps to the source it shows in every example" {
 }
 
 test "a parse gives each construct the source of its markup and its content" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const text =

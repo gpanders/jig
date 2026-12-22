@@ -1,7 +1,6 @@
 const std = @import("std");
-const builtin = @import("builtin");
-
 const Handle = std.Io.net.Socket.Handle;
+const builtin = @import("builtin");
 
 extern "c" fn getpeereid(fd: Handle, uid: *std.c.uid_t, gid: *std.c.gid_t) c_int;
 

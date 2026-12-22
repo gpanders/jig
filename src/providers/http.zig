@@ -1,23 +1,25 @@
 //! Streams replies over HTTP and server-sent events, in the API shape of each model.
 
 const std = @import("std");
-const auth = @import("auth.zig");
-const http_client = @import("../net/http.zig");
-const logging = @import("../base/log.zig");
-const models = @import("models.zig");
-const provider = @import("provider.zig");
-const Latch = @import("../base/Latch.zig");
-const chat_completions = @import("chat_completions.zig");
-const anthropic_messages = @import("anthropic_messages.zig");
-const openai_responses = @import("openai_responses.zig");
-const gemini = @import("gemini.zig");
-const sse = @import("../net/sse.zig");
-const chaining = @import("chain.zig");
-const strict = @import("strict.zig");
-const trace = @import("../base/trace.zig");
-
 const Allocator = std.mem.Allocator;
+
+const Latch = @import("../base/Latch.zig");
+const logging = @import("../base/log.zig");
+const trace = @import("../base/trace.zig");
+const http_client = @import("../net/http.zig");
+const sse = @import("../net/sse.zig");
+const helpers = @import("../testing.zig");
+const anthropic_messages = @import("anthropic_messages.zig");
+const auth = @import("auth.zig");
+const chaining = @import("chain.zig");
+const chat_completions = @import("chat_completions.zig");
+const gemini = @import("gemini.zig");
+const models = @import("models.zig");
+const openai_responses = @import("openai_responses.zig");
+const provider = @import("provider.zig");
 const Diagnostics = provider.Diagnostics;
+const strict = @import("strict.zig");
+
 const log = logging.Scoped(.http);
 
 /// How much of an error body is kept.
@@ -310,7 +312,7 @@ pub const Http = struct {
         chain: ?*chaining.Chain,
         rejects_previous: ?*const fn (std.http.Status, std.json.Value) bool,
     ) provider.StreamError {
-        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var error_buffer: [max_error_bytes]u8 = undefined;
@@ -1042,7 +1044,6 @@ pub fn errorMessage(arena: Allocator, value: std.json.Value) Allocator.Error![]c
 }
 
 const testing = std.testing;
-const helpers = @import("../testing.zig");
 
 pub const test_model: models.Entry = .{
     .name = "model",
@@ -1401,7 +1402,7 @@ test "a model that sets a url is asked there" {
     var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
-    var chat = try Http.init(testing.allocator, testing.io, .{ .url = "http://127.0.0.1:1/unused", .token = null });
+    var chat: Http = try .init(testing.allocator, testing.io, .{ .url = "http://127.0.0.1:1/unused", .token = null });
     defer chat.deinit();
     var model = test_model;
     model.url = server.url();
@@ -1451,7 +1452,7 @@ test "a model of the Anthropic shape is asked with its API version and the token
     var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
-    var client = try Http.init(testing.allocator, testing.io, .{ .url = server.url(), .token = "secret" });
+    var client: Http = try .init(testing.allocator, testing.io, .{ .url = server.url(), .token = "secret" });
     defer client.deinit();
     var model = test_model;
     model.shape = .anthropic_messages;
@@ -1495,7 +1496,7 @@ test "a provider header replaces the header of the shape with the same name" {
             .{ .name = "X-API-Key", .value = "other" },
         },
     };
-    var client = try Http.init(testing.allocator, testing.io, options);
+    var client: Http = try .init(testing.allocator, testing.io, options);
     defer client.deinit();
     var model = test_model;
     model.shape = .anthropic_messages;
@@ -1604,7 +1605,7 @@ test "credential header uses provider override, shape default or winning extra h
         var diagnostics: Diagnostics = .{};
         var options = case.options;
         options.url = server.url();
-        var client = try Http.init(testing.allocator, testing.io, options);
+        var client: Http = try .init(testing.allocator, testing.io, options);
         defer client.deinit();
         var model = test_model;
         model.shape = case.shape;
@@ -1645,7 +1646,7 @@ test "pending token waits for resolution, fails on error, and aborts on cancel" 
         defer recorder.deinit();
         var abort: Latch = .{};
         var diagnostics: Diagnostics = .{};
-        var client = try Http.init(testing.allocator, testing.io, .{
+        var client: Http = try .init(testing.allocator, testing.io, .{
             .url = server.url(),
             .token = null,
             .pending_token = &pending,
@@ -1688,7 +1689,7 @@ test "pending token waits for resolution, fails on error, and aborts on cancel" 
         defer recorder.deinit();
         var abort: Latch = .{};
         var diagnostics: Diagnostics = .{};
-        var client = try Http.init(testing.allocator, testing.io, .{
+        var client: Http = try .init(testing.allocator, testing.io, .{
             .url = "http://127.0.0.1:1/unused",
             .token = null,
             .pending_token = &pending,
@@ -1721,7 +1722,7 @@ test "pending token waits for resolution, fails on error, and aborts on cancel" 
         defer recorder.deinit();
         var abort: Latch = .{};
         var diagnostics: Diagnostics = .{};
-        var client = try Http.init(testing.allocator, testing.io, .{
+        var client: Http = try .init(testing.allocator, testing.io, .{
             .url = "http://127.0.0.1:1/unused",
             .token = null,
             .pending_token = &pending,
@@ -1754,7 +1755,7 @@ test "pending token waits for resolution, fails on error, and aborts on cancel" 
 test "HTTP 401 refreshes a command-backed token and retries once" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -1766,7 +1767,7 @@ test "HTTP 401 refreshes a command-backed token and retries once" {
     defer env.deinit();
     try env.put("PATH", "/usr/bin:/bin");
 
-    var commands = try auth.Commands.init(testing.allocator, testing.io, &env, &.{
+    var commands: auth.Commands = try .init(testing.allocator, testing.io, &env, &.{
         .{ .provider = "mock", .command = &.{ "/bin/sh", "-c", try arena.print("cat \"{s}\"", .{token_file}) } },
     }, null, .fromSeconds(5));
     defer commands.deinit();
@@ -1840,7 +1841,7 @@ test "HTTP 401 refreshes a command-backed token and retries once" {
     defer recorder.deinit();
     var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
-    var client = try Http.init(testing.allocator, testing.io, .{
+    var client: Http = try .init(testing.allocator, testing.io, .{
         .url = server.url_buf[0..server.url_len],
         .token = null,
         .pending_token = pending,
@@ -1925,7 +1926,7 @@ test "every shape parses SSE framing, skips empty events and rejects truncated s
         defer recorder.deinit();
         var abort: Latch = .{};
         var diagnostics: Diagnostics = .{};
-        var client = try Http.init(testing.allocator, testing.io, .{ .url = server.url(), .token = null });
+        var client: Http = try .init(testing.allocator, testing.io, .{ .url = server.url(), .token = null });
         defer client.deinit();
         var model = test_model;
         model.shape = case.shape;
@@ -2229,7 +2230,7 @@ test "a generation request reuses the connection without resending after a lost 
     var url_buffer: [64]u8 = undefined;
     const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
 
-    var chat = try Http.init(
+    var chat: Http = try .init(
         testing.allocator,
         testing.io,
         .{ .url = url, .token = "secret", .idle_timeout = .fromSeconds(2) },
@@ -2534,7 +2535,7 @@ test "a thread that the server cannot continue is created again, with the beta h
     defer task.cancel(testing.io) catch {};
     var url_buffer: [64]u8 = undefined;
     const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/messages", .{server.socket.address.getPort()});
-    var client = try Http.init(testing.allocator, testing.io, .{ .url = url, .token = "secret" });
+    var client: Http = try .init(testing.allocator, testing.io, .{ .url = url, .token = "secret" });
     defer client.deinit();
     var model = test_model;
     model.shape = .anthropic_messages;
@@ -2660,7 +2661,7 @@ test "rejected continuation retries full history once" {
             "http://127.0.0.1:{d}/responses",
             .{server.socket.address.getPort()},
         );
-        var client = try Http.init(testing.allocator, testing.io, .{ .url = url, .token = "secret" });
+        var client: Http = try .init(testing.allocator, testing.io, .{ .url = url, .token = "secret" });
         defer client.deinit();
         var model = test_model;
         model.shape = .openai_responses;

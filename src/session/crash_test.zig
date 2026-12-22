@@ -1,8 +1,10 @@
 //! Session files after a simulated power loss.
 
 const std = @import("std");
-const mar = @import("marionette");
 const testing = std.testing;
+
+const mar = @import("marionette");
+
 const Journal = @import("Journal.zig");
 
 const id = "20260102T030405-0123abcd";
@@ -21,7 +23,7 @@ const Outcome = struct {
 /// Writes a journal, loses power after `ops` disk operations, and checks
 /// the journal that is left.
 fn crashWhileWriting(start: Start, seed: u64, ops: u64) !Outcome {
-    var world = try mar.World.init(std.heap.smp_allocator, .{ .seed = seed });
+    var world: mar.World = try .init(std.heap.smp_allocator, .{ .seed = seed });
     defer world.deinit();
     const sim = try world.simulate(.{ .disk = .{ .sector_size = 16 } });
     const io = sim.env.io();

@@ -2,14 +2,14 @@
 //! `content.Block` values for the TUI.
 
 const std = @import("std");
-const content = @import("../../protocol/content.zig");
-const syntax = @import("../text/syntax.zig");
-const helpers = @import("../../testing.zig");
-
 const Allocator = std.mem.Allocator;
+
+const content = @import("../../protocol/content.zig");
 const Block = content.Block;
-const Span = content.Span;
 const Role = content.Role;
+const Span = content.Span;
+const helpers = @import("../../testing.zig");
+const syntax = @import("../text/syntax.zig");
 
 /// Styled `Block` plus optional per-run syntax highlight kinds (empty when unhighlighted).
 pub const Rendered = struct {
@@ -85,7 +85,7 @@ pub fn render(gpa: Allocator, languages: ?*syntax.Languages, body: content.Body)
         if (body[0].bundle.markdown()) |md| {
             if (md.len > 0) {
                 return .{
-                    .block = try Block.init(gpa, &.{.{ .text = md }}),
+                    .block = try .init(gpa, &.{.{ .text = md }}),
                     .markdown = true,
                     .typed_len = md.len,
                 };
@@ -94,7 +94,7 @@ pub fn render(gpa: Allocator, languages: ?*syntax.Languages, body: content.Body)
         if (body[0].bundle.entries.len == 1) {
             if (body[0].bundle.plain()) |plain| {
                 if (plain.len == 0) return .{};
-                return .{ .block = try Block.init(gpa, &.{.{ .text = plain }}), .typed_len = plain.len };
+                return .{ .block = try .init(gpa, &.{.{ .text = plain }}), .typed_len = plain.len };
             }
         }
     }
@@ -126,7 +126,7 @@ pub fn render(gpa: Allocator, languages: ?*syntax.Languages, body: content.Body)
         }
     }
     if (out.spans.items.len == 0) return .{};
-    const block = try Block.init(gpa, out.spans.items);
+    const block: Block = try .init(gpa, out.spans.items);
     errdefer block.deinit(gpa);
     var typed_len: usize = 0;
     for (out.spans.items[0..typed_spans]) |span| typed_len += span.text.len;
@@ -761,7 +761,7 @@ test "body.render formats code lines with right-aligned muted prefixes and trail
 }
 
 test "body.render shows an image part as its text" {
-    var languages = try syntax.Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+    var languages: syntax.Languages = try .init(testing.allocator, testing.io, &.{helpers.grammars_dir});
     defer languages.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -772,7 +772,7 @@ test "body.render shows an image part as its text" {
 }
 
 test "body.render highlights lua code parts and keeps line-number prefixes uncolored" {
-    var languages = try syntax.Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+    var languages: syntax.Languages = try .init(testing.allocator, testing.io, &.{helpers.grammars_dir});
     defer languages.deinit();
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -806,7 +806,7 @@ test "body.render highlights lua code parts and keeps line-number prefixes uncol
 }
 
 test "body.render hides a single file's diff headers and highlights lines in the file's language" {
-    var languages = try syntax.Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+    var languages: syntax.Languages = try .init(testing.allocator, testing.io, &.{helpers.grammars_dir});
     defer languages.deinit();
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -851,7 +851,7 @@ test "body.render hides a single file's diff headers and highlights lines in the
 }
 
 test "body.render prefixes unnumbered bash code part with $ and highlights bash tokens" {
-    var languages = try syntax.Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+    var languages: syntax.Languages = try .init(testing.allocator, testing.io, &.{helpers.grammars_dir});
     defer languages.deinit();
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -879,7 +879,7 @@ test "body.render prefixes unnumbered bash code part with $ and highlights bash 
 }
 
 test "body.render highlights markdown read preserving text and coloring headings" {
-    var languages = try syntax.Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+    var languages: syntax.Languages = try .init(testing.allocator, testing.io, &.{helpers.grammars_dir});
     defer languages.deinit();
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

@@ -12,7 +12,7 @@
 const std = @import("std");
 
 const Agent = @import("../core/Agent.zig");
-const agent_tree = @import("../core/Tree.zig");
+const agent_tree = @import("../core/tree.zig");
 
 const Tree = agent_tree.Tree(u32);
 const gpa = std.heap.wasm_allocator;

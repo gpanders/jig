@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const testing = std.testing;
+
 const vaxis = @import("vaxis");
 
 /// A screen to draw into and read back. Do not move it after `init`.

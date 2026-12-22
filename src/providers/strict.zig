@@ -2,10 +2,9 @@
 //! synthesized null arguments produced by OpenAI strict schemas.
 
 const std = @import("std");
-
-const Allocator = std.mem.Allocator;
-const Value = std.json.Value;
 const ObjectMap = std.json.ObjectMap;
+const Value = std.json.Value;
+const Allocator = std.mem.Allocator;
 
 pub const Mode = enum {
     openai,

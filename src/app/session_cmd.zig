@@ -2,17 +2,17 @@
 //! Talks to live jig cores through `client.zig` without importing the TUI.
 
 const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
 
 const cli = @import("../base/cli.zig");
-const client = @import("client.zig");
 const owned = @import("../base/owned.zig");
 const protocol = @import("../protocol/protocol.zig");
 const runtime = @import("../runtime/runtime.zig");
 const session_dirs = @import("../session/dirs.zig");
 const session_list = @import("../session/list.zig");
-
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
+const helpers = @import("../testing.zig");
+const client = @import("client.zig");
 
 pub const exit_ok: u8 = 0;
 pub const exit_err: u8 = 1;
@@ -896,7 +896,7 @@ fn cmdSend(ctx: *Context, args: []const []const u8) !u8 {
 
     var tracker: client.Tracker = undefined;
     if (opts.wait) {
-        tracker = try client.Tracker.init(ctx.arena, opened.attached, opened.agent_id);
+        tracker = try .init(ctx.arena, opened.attached, opened.agent_id);
         const sub = opened.conn.callTracking(
             ctx.gpa,
             .{ .subscribe = .{ .agent = opened.agent_id, .stream = false } },
@@ -1122,7 +1122,7 @@ fn cmdWait(ctx: *Context, args: []const []const u8) !u8 {
     };
     defer opened.deinit(ctx.gpa);
 
-    var tracker = try client.Tracker.init(ctx.arena, opened.attached, opened.agent_id);
+    var tracker: client.Tracker = try .init(ctx.arena, opened.attached, opened.agent_id);
     const sub = opened.conn.callTracking(
         ctx.gpa,
         .{ .subscribe = .{ .agent = opened.agent_id, .stream = false } },
@@ -1487,7 +1487,6 @@ fn cmdRpc(ctx: *Context, args: []const []const u8) !u8 {
 }
 
 const testing = std.testing;
-const helpers = @import("../testing.zig");
 
 const TestRun = struct {
     code: u8,
@@ -1595,7 +1594,7 @@ test "jig session lifecycle end-to-end against a real fake-model core" {
     const arena = arena_state.allocator();
 
     const jig_exe = try helpers.builtJig(arena, io);
-    var tmp = try helpers.TempDir.init(io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
 
     const home = try Io.Dir.path.join(arena, &.{ tmp.path(), "home" });

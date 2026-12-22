@@ -1,49 +1,52 @@
 //! The `jig` table of Lua: what `init.lua` uses to add tools, hooks and
 //! settings to a core.
 
-const builtin = @import("builtin");
 const std = @import("std");
-const auth = @import("../providers/auth.zig");
+const assert = std.debug.assert;
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const builtin = @import("builtin");
+
+const Latch = @import("../base/Latch.zig");
+const Locked = @import("../base/locked.zig").Locked;
+const owned = @import("../base/owned.zig");
+const trace = @import("../base/trace.zig");
+const compaction = @import("../core/compaction.zig");
 const Core = @import("../core/core.zig").Core;
 const Surfaces = @import("../core/core.zig").Surfaces;
-const compaction = @import("../core/compaction.zig");
+const Vars = @import("../core/Vars.zig");
 const agents = @import("../prompt/agents.zig");
-const model_catalog = @import("../providers/catalog.zig");
-const config = @import("../providers/config.zig");
-const lua = @import("lua.zig");
-const LuaActor = @import("LuaActor.zig");
-const WatchedCall = @import("../tools/WatchedCall.zig");
-const Locked = @import("../base/Locked.zig").Locked;
-const trace = @import("../base/trace.zig");
-const owned = @import("../base/owned.zig");
-const mcp = @import("../tools/mcp.zig");
-const models = @import("../providers/models.zig");
+const system_prompt = @import("../prompt/prompt.zig");
+const actions = @import("../protocol/actions.zig");
+const dialogs = @import("../protocol/dialog.zig");
+const Ended = @import("../protocol/Ended.zig");
 const meter = @import("../protocol/meter.zig");
 const protocol = @import("../protocol/protocol.zig");
+const ui_status = @import("../protocol/status.zig");
+const protocol_testing = @import("../protocol/testing.zig");
+const auth = @import("../providers/auth.zig");
+const model_catalog = @import("../providers/catalog.zig");
+const config = @import("../providers/config.zig");
+const models = @import("../providers/models.zig");
 const provider = @import("../providers/provider.zig");
-const registry = @import("../tools/registry.zig");
-const system_prompt = @import("../prompt/prompt.zig");
+const provider_testing = @import("../providers/testing.zig");
+const runtime = @import("../runtime/runtime.zig");
 const sandbox = @import("../sandbox/sandbox.zig");
 const shims = @import("../sandbox/shims.zig");
-const runtime = @import("../runtime/runtime.zig");
-const Store = @import("../session/Store.zig");
-const lua_store = @import("store.zig");
-const lua_ui = @import("ui.zig");
-const tools = @import("../tools/tools.zig");
-const ui_status = @import("../protocol/status.zig");
-const dialogs = @import("../protocol/dialog.zig");
-const actions = @import("../protocol/actions.zig");
-const Vars = @import("../core/Vars.zig");
-const Latch = @import("../base/Latch.zig");
-const Ended = @import("../protocol/Ended.zig");
 const Journal = @import("../session/Journal.zig");
-
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
-const assert = std.debug.assert;
+const Store = @import("../session/Store.zig");
+const helpers = @import("../testing.zig");
+const mcp = @import("../tools/mcp.zig");
+const registry = @import("../tools/registry.zig");
+const tools = @import("../tools/tools.zig");
+const WatchedCall = @import("../tools/WatchedCall.zig");
+const library = @import("library.zig");
+const lua = @import("lua.zig");
 const c = lua.c;
 const State = lua.State;
-const library = @import("library.zig");
+const LuaActor = @import("LuaActor.zig");
+const lua_store = @import("store.zig");
+const lua_ui = @import("ui.zig");
 
 /// The definitions of the `jig` table for the Lua language server.
 pub const types = @embedFile("jig.lua");
@@ -8073,9 +8076,6 @@ fn varsList(state_or_null: ?State) callconv(.c) c_int {
 }
 
 const testing = std.testing;
-const helpers = @import("../testing.zig");
-const protocol_testing = @import("../protocol/testing.zig");
-const provider_testing = @import("../providers/testing.zig");
 
 /// A host with a registry builder. Do not move it after `init`.
 pub const TestHost = struct {
@@ -8092,7 +8092,7 @@ pub const TestHost = struct {
         self.host = try Host.create(testing.allocator, io, &self.builder, options);
         self.host.vm.hook_cost = .fromMicroseconds(10);
         self.host.startTimers();
-        self.dir = try tools.TestDir.init(io);
+        self.dir = try .init(io);
     }
 
     pub fn deinit(self: *TestHost) void {
@@ -9319,7 +9319,7 @@ test "a render task that is canceled stays canceled" {
         const made = t.builder.registry();
         const Rendering = struct {
             fn run(fn_io: Io, from: *const registry.Registry) Io.Cancelable!void {
-                var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+                var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
                 defer arena_state.deinit();
                 // ziglint-ignore: Z026
                 _ = from.renderCall(arena_state.allocator(), .{}, "shown", "{}") catch {};
@@ -9349,7 +9349,7 @@ test "a Lua tool runs while another waits in a call of ctx.tools, from the task 
                 return tools.plainResult(arena, arena.print("{s}, {s}", .{ here.text, there }) catch "", false);
             }
             fn elsewhere(ctx: tools.Context) []const u8 {
-                var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+                var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
                 defer arena_state.deinit();
                 const text = made.call(ctx, arena_state.allocator(), "leaf", "{}").text;
                 return if (std.mem.eql(u8, text, "leaf done")) "leaf done" else "failed";
@@ -9433,7 +9433,7 @@ test "Lua tool hook runs while another Lua tool waits in ctx.tools" {
                 return made.call(ctx, arena, "leaf", "{}");
             }
             fn elsewhere(ctx: tools.Context) void {
-                var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+                var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
                 defer arena_state.deinit();
                 if (std.mem.eql(
                     u8,
@@ -9996,9 +9996,9 @@ test "turn_start does not parse or encode untouched tool schemas" {
         }
         const offered: tools.Set = try .init(arena, names, defs);
 
-        var req_arena = std.heap.ArenaAllocator.init(testing.allocator);
+        var req_arena: std.heap.ArenaAllocator = .init(testing.allocator);
         defer req_arena.deinit();
-        var counting = CountingAllocator.init(req_arena.allocator());
+        var counting: CountingAllocator = .init(req_arena.allocator());
 
         const shown = t.builder.registry().turnStart(
             counting.allocator(),

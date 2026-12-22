@@ -1,11 +1,13 @@
 //! Model requests over a simulated network that drops, delays and holds packets.
 
 const std = @import("std");
-const mar = @import("marionette");
 const testing = std.testing;
+
+const mar = @import("marionette");
+
+const Latch = @import("../base/Latch.zig");
 const http = @import("http.zig");
 const provider = @import("provider.zig");
-const Latch = @import("../base/Latch.zig");
 const Diagnostics = provider.Diagnostics;
 
 const server_node = 0;
@@ -126,7 +128,7 @@ fn streamOver(
     recorder: *http.Recorder,
     diagnostics: *Diagnostics,
 ) !provider.StreamError!provider.Finish {
-    var world = try mar.World.init(std.heap.smp_allocator, .{ .seed = seed, .tick_ns = std.time.ns_per_ms });
+    var world: mar.World = try .init(std.heap.smp_allocator, .{ .seed = seed, .tick_ns = std.time.ns_per_ms });
     defer world.deinit();
     const sim = try world.simulate(.{ .network = .{ .nodes = 2 }, .step_budget = 1_000_000 });
     const server_io = (try sim.envForNode(server_node)).io();
@@ -152,7 +154,7 @@ fn streamOver(
 
     var url_buffer: [64]u8 = undefined;
     const url = try std.mem.print(&url_buffer, "http://{f}/chat", .{address});
-    var chat = try http.Http.init(gpa, client_io, .{
+    var chat: http.Http = try .init(gpa, client_io, .{
         .url = url,
         .token = "secret",
         .idle_timeout = .fromMilliseconds(idle_timeout_ms),
@@ -236,7 +238,7 @@ fn requestKept(
     requests: usize,
     counts: *Counts,
 ) ![]provider.StreamError!provider.Finish {
-    var world = try mar.World.init(std.heap.smp_allocator, .{ .seed = seed, .tick_ns = std.time.ns_per_ms });
+    var world: mar.World = try .init(std.heap.smp_allocator, .{ .seed = seed, .tick_ns = std.time.ns_per_ms });
     defer world.deinit();
     const sim = try world.simulate(.{ .network = .{ .nodes = 2 }, .step_budget = 1_000_000 });
     const server_io = (try sim.envForNode(server_node)).io();
@@ -250,7 +252,7 @@ fn requestKept(
 
     var url_buffer: [64]u8 = undefined;
     const url = try std.mem.print(&url_buffer, "http://{f}/chat", .{address});
-    var chat = try http.Http.init(gpa, client_io, .{ .url = url, .token = "secret" });
+    var chat: http.Http = try .init(gpa, client_io, .{ .url = url, .token = "secret" });
     defer chat.deinit();
     chat.client.tune_socket = null;
     const messages = [_]provider.Message{.{ .user = .{ .text = "hi" } }};

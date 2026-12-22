@@ -1,10 +1,11 @@
-//! Enforces `Locked(T)` (`src/base/Locked.zig`) and scoped `defer guard.unlock(io)`
+//! Enforces `Locked(T)` (`src/base/locked.zig`) and scoped `defer guard.unlock(io)`
 //! discipline outside tests.
 
 const std = @import("std");
 const Io = std.Io;
-const Ast = std.zig.Ast;
 const Allocator = std.mem.Allocator;
+const Ast = std.zig.Ast;
+
 const Finding = @import("Finding.zig");
 const Source = @import("Source.zig");
 
@@ -96,7 +97,7 @@ fn checkBareTypes(
             .code = code,
             .path = path,
             .line = line,
-            .message = "use Locked(T) from base/Locked.zig instead of bare Io.Mutex or Io.Condition, " ++
+            .message = "use Locked(T) from base/locked.zig instead of bare Io.Mutex or Io.Condition, " ++
                 "or justify with '// lint-ignore: J012 -- <reason>'",
         });
     }
@@ -336,7 +337,7 @@ const testing = std.testing;
 const test_config: Config = .{ .root = "src" };
 
 fn findingsOf(arena: Allocator, path: []const u8, source: [:0]const u8) ![]const Finding {
-    const ast = try Ast.parse(arena, source, .{});
+    const ast: Ast = try .parse(arena, source, .{});
     var findings: std.ArrayList(Finding) = .empty;
     try checkFile(arena, test_config, path, ast, &findings);
     std.mem.sort(Finding, findings.items, {}, Finding.lessThan);

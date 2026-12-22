@@ -1,14 +1,15 @@
 //! Memory-bounded Lua VM wrapper and Lua/JSON conversion helpers.
 
 const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
 const Latch = @import("../base/Latch.zig");
 const trace = @import("../base/trace.zig");
 const protocol = @import("../protocol/protocol.zig");
+const helpers = @import("../testing.zig");
 
 pub const c = @import("lua_c");
-
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
 
 pub const State = *c.lua_State;
 
@@ -983,7 +984,6 @@ fn jsonArray(state_or_null: ?State) callconv(.c) c_int {
 }
 
 const testing = std.testing;
-const helpers = @import("../testing.zig");
 
 const megabyte = 1024 * 1024;
 

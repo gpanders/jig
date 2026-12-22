@@ -1,42 +1,46 @@
 const std = @import("std");
+
 const vaxis = @import("vaxis");
 
+const Latch = @import("../base/Latch.zig");
+const paths = @import("../base/paths.zig");
+const RetireQueue = @import("../base/ref_counted.zig").RetireQueue;
+const compaction = @import("../core/compaction.zig");
+const Connection = @import("../core/connection.zig").Connection;
 const Core = @import("../core/core.zig").Core;
 const Place = @import("../core/Place.zig");
-const Connection = @import("../core/connection.zig").Connection;
-const helpers = @import("../testing.zig");
-const protocol_testing = @import("../protocol/testing.zig");
-const provider_testing = @import("../providers/testing.zig");
-const auth = @import("../providers/auth.zig");
-const compaction = @import("../core/compaction.zig");
-const config = @import("../providers/config.zig");
-const paths = @import("../base/paths.zig");
-const RetireQueue = @import("../base/RefCounted.zig").RetireQueue;
-const catalog = @import("../providers/catalog.zig");
 const extension = @import("../lua/extension.zig");
-const models = @import("../providers/models.zig");
+const http_client = @import("../net/http.zig");
+const agents = @import("../prompt/agents.zig");
+const docs = @import("../prompt/docs.zig");
+const FileCache = @import("../prompt/FileCache.zig");
+const system_prompt = @import("../prompt/prompt.zig");
+const resources = @import("../prompt/resources.zig");
+const skills = @import("../prompt/skills.zig");
 const meter = @import("../protocol/meter.zig");
 const protocol = @import("../protocol/protocol.zig");
-const Registry = @import("../tools/registry.zig").Registry;
-const mcp = @import("../tools/mcp.zig");
-const http_client = @import("../net/http.zig");
+const protocol_testing = @import("../protocol/testing.zig");
+const auth = @import("../providers/auth.zig");
+const catalog = @import("../providers/catalog.zig");
+const config = @import("../providers/config.zig");
 const fake_provider = @import("../providers/fake.zig");
-const remote = @import("remote.zig");
-const Journal = @import("../session/Journal.zig");
-const session_dirs = @import("../session/dirs.zig");
-const sandbox = @import("../sandbox/sandbox.zig");
-const skills = @import("../prompt/skills.zig");
-const resources = @import("../prompt/resources.zig");
-const FileCache = @import("../prompt/FileCache.zig");
-const agents = @import("../prompt/agents.zig");
-const system_prompt = @import("../prompt/prompt.zig");
-const docs = @import("../prompt/docs.zig");
-const shims = @import("../sandbox/shims.zig");
+const models = @import("../providers/models.zig");
+const provider_testing = @import("../providers/testing.zig");
 const runtime = @import("../runtime/runtime.zig");
-const Latch = @import("../base/Latch.zig");
 const denials = @import("../sandbox/denials.zig");
+const sandbox = @import("../sandbox/sandbox.zig");
+const shims = @import("../sandbox/shims.zig");
+const session_dirs = @import("../session/dirs.zig");
+const Journal = @import("../session/Journal.zig");
+const helpers = @import("../testing.zig");
+const Watchdog = @import("../testing.zig").Watchdog;
+const mcp = @import("../tools/mcp.zig");
+const Registry = @import("../tools/registry.zig").Registry;
+const tools = @import("../tools/tools.zig");
 const tui = @import("../tui/tui.zig");
+const Fixture = @import("../tui/view/testing.zig").Fixture;
 const flags = @import("flags.zig");
+const remote = @import("remote.zig");
 
 const StartError = error{
     UnknownModel,
@@ -1796,7 +1800,7 @@ fn reportAuthFailure(ctx: *anyopaque, provider: []const u8, reason: []const u8) 
 }
 
 test "a restart that cannot start the program lets the core's end read on" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
@@ -1823,33 +1827,33 @@ test "a restart that cannot start the program lets the core's end read on" {
 
 test "BinaryFingerprint detects unchanged, replaced, modified, and touched files" {
     const io = testing.io;
-    var tmp = try helpers.TempDir.init(io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     try tmp.dir.writeFile(io, .{ .sub_path = "bin", .data = "version-1" });
     const bin_path = try std.Io.Dir.path.join(arena, &.{ tmp.path(), "bin" });
-    const fp = try BinaryFingerprint.capture(io, bin_path);
+    const fp: BinaryFingerprint = try .capture(io, bin_path);
     try testing.expect(fp.matches(io, bin_path));
 
     try tmp.dir.writeFile(io, .{ .sub_path = "bin2", .data = "version-1" });
     try tmp.dir.rename("bin2", tmp.dir, "bin", io);
     try testing.expect(!fp.matches(io, bin_path));
 
-    const fp2 = try BinaryFingerprint.capture(io, bin_path);
+    const fp2: BinaryFingerprint = try .capture(io, bin_path);
     try testing.expect(fp2.matches(io, bin_path));
     try tmp.dir.writeFile(io, .{ .sub_path = "bin", .data = "version-22" });
     try testing.expect(!fp2.matches(io, bin_path));
 
-    const fp3 = try BinaryFingerprint.capture(io, bin_path);
+    const fp3: BinaryFingerprint = try .capture(io, bin_path);
     const touched = try tmp.dir.openFile(io, "bin", .{ .mode = .read_write });
     try touched.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 } } });
     touched.close(io);
     try testing.expect(!fp3.matches(io, bin_path));
 
-    const fp4 = try BinaryFingerprint.capture(io, bin_path);
+    const fp4: BinaryFingerprint = try .capture(io, bin_path);
     try testing.expect(fp4.matches(io, bin_path));
     try tmp.dir.deleteFile(io, "bin");
     try testing.expect(!fp4.matches(io, bin_path));
@@ -2319,7 +2323,7 @@ test "catalog refresh waits for async auth command and clears pending wait on au
         catalogs.loaded = &loaded;
         try catalogs.addPending(arena, &loaded, "mock/m1");
 
-        var commands = try auth.Commands.init(
+        var commands: auth.Commands = try .init(
             testing.allocator,
             testing.io,
             &env,
@@ -2403,7 +2407,7 @@ test "catalog refresh waits for async auth command and clears pending wait on au
         catalogs.loaded = &loaded;
         try catalogs.addPending(arena, &loaded, "mock/m1");
 
-        var commands = try auth.Commands.init(
+        var commands: auth.Commands = try .init(
             testing.allocator,
             testing.io,
             &env,
@@ -2983,10 +2987,10 @@ test "a model with the name fake that the config has is the one that starts" {
 }
 
 test "the tools prompt shows its tool calls as one group and then the answer" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
 
     var fake: fake_provider.Fake = .{ .io = testing.io, .cwd = dir.root };
@@ -3101,10 +3105,10 @@ fn shownRows(arena: std.mem.Allocator, io: std.Io, core: *Core, prompt: ?[]const
 }
 
 test "a TUI that attaches to a core with an earlier session shows the same rows as the TUI that ran it" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init(testing.io);
+    var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
     var state = testing.tmpDir(.{});
     defer state.cleanup();
@@ -3154,14 +3158,14 @@ test "a TUI that attaches to a core with an earlier session shows the same rows 
 test "sandbox seals launcher and checks command rules even without shims" {
     if (!sandbox.supported) return error.SkipZigTest;
     const io = testing.io;
-    var temp = try tools.TestDir.init(io);
+    var temp: tools.TestDir = try .init(io);
     defer temp.deinit();
     const arena = temp.arena();
     const program = try temp.write("program", "launcher");
     var environ: std.process.Environ.Map = .init(arena);
     try environ.put("TMPDIR", temp.root);
     try environ.put("PATH", "");
-    const runtime_dir = try runtime.Runtime.create(testing.allocator, arena, io, &environ, "test-session", .{
+    const runtime_dir: runtime.Runtime = try .create(testing.allocator, arena, io, &environ, "test-session", .{
         .program = program,
         .name = sandbox.launcher_name,
     });
@@ -3197,7 +3201,7 @@ test "sandbox seals launcher and checks command rules even without shims" {
 
 test "sandbox allows reading sessions_root at base rank so user rules can override it" {
     const io = testing.io;
-    var temp = try tools.TestDir.init(io);
+    var temp: tools.TestDir = try .init(io);
     defer temp.deinit();
     const arena = temp.arena();
     try temp.tmp.dir.createDirPath(io, "sessions/proj/active/output");
@@ -3233,7 +3237,7 @@ test "sandbox allows reading sessions_root at base rank so user rules can overri
 
 test "resolveShims collects resolved executable paths for shimmed commands and skips writable ones" {
     const io = testing.io;
-    var temp = try tools.TestDir.init(io);
+    var temp: tools.TestDir = try .init(io);
     defer temp.deinit();
     const arena = temp.arena();
     for ([_][]const u8{ "ro1", "ro2", "rw" }) |dir| try temp.tmp.dir.createDirPath(io, dir);
@@ -3273,7 +3277,7 @@ test "resolveShims collects resolved executable paths for shimmed commands and s
 }
 
 test "loadSettings skips MCP namespaces that conflict with registered tools" {
-    var temp = try tools.TestDir.init(testing.io);
+    var temp: tools.TestDir = try .init(testing.io);
     defer temp.deinit();
     const arena = temp.arena();
     _ = try temp.write("cfg/jig/init.lua",
@@ -3301,7 +3305,7 @@ test "loadSettings skips MCP namespaces that conflict with registered tools" {
 
 test "loadSettings runs init.lua with jig.paths available" {
     const io = testing.io;
-    var temp = try tools.TestDir.init(io);
+    var temp: tools.TestDir = try .init(io);
     defer temp.deinit();
     const arena = temp.arena();
     _ = try temp.write("cfg/jig/init.lua",
@@ -3326,7 +3330,7 @@ test "loadSettings runs init.lua with jig.paths available" {
 }
 
 test "without init.lua the settings hold the built-in providers" {
-    var temp = try tools.TestDir.init(testing.io);
+    var temp: tools.TestDir = try .init(testing.io);
     defer temp.deinit();
     const arena = temp.arena();
     var env: std.process.Environ.Map = .init(arena);
@@ -3340,7 +3344,7 @@ test "without init.lua the settings hold the built-in providers" {
 }
 
 test "loadSettings writes init.lua errors" {
-    var temp = try tools.TestDir.init(testing.io);
+    var temp: tools.TestDir = try .init(testing.io);
     defer temp.deinit();
     const arena = temp.arena();
     _ = try temp.write("cfg/jig/init.lua",
@@ -3358,7 +3362,7 @@ test "loadSettings writes init.lua errors" {
 
 test "each place limits write and bash to its own directory when the rules allow writes in \".\"" {
     const io = testing.io;
-    var temp = try tools.TestDir.init(io);
+    var temp: tools.TestDir = try .init(io);
     defer temp.deinit();
     const arena = temp.arena();
     try temp.tmp.dir.createDirPath(io, "a");
@@ -3435,7 +3439,7 @@ test "each place limits write and bash to its own directory when the rules allow
 
 test "a place has the problems, skills, agents and default model of its directory" {
     const io = testing.io;
-    var temp = try tools.TestDir.init(io);
+    var temp: tools.TestDir = try .init(io);
     defer temp.deinit();
     const dir_a = try std.Io.Dir.path.join(temp.arena(), &.{ temp.root, "proj_a" });
     const dir_b = try std.Io.Dir.path.join(temp.arena(), &.{ temp.root, "proj_b" });
@@ -3507,6 +3511,3 @@ test "a place has the problems, skills, agents and default model of its director
 }
 
 const testing = std.testing;
-const tools = @import("../tools/tools.zig");
-const Watchdog = @import("../testing.zig").Watchdog;
-const Fixture = @import("../tui/view/testing.zig").Fixture;

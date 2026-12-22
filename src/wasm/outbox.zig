@@ -9,12 +9,11 @@
 //! the queue, the messages that went to the client and the outbox's news.
 
 const std = @import("std");
+const gpa = std.heap.wasm_allocator;
 
 const Outbox = @import("../core/Outbox.zig");
 const protocol = @import("../protocol/protocol.zig");
-
 const Message = protocol.Message;
-const gpa = std.heap.wasm_allocator;
 
 /// The messages that `put` can queue.
 const Kind = enum { text, thinking, tool_one, tool_two, activity, response, resync };

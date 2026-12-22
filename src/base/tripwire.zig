@@ -12,9 +12,9 @@
 //! armed point is verified to have fired.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const assert = std.debug.assert;
 const testing = std.testing;
+const builtin = @import("builtin");
 
 /// Builds a fault-injection module for a single function's failure points.
 ///

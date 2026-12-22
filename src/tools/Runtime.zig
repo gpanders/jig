@@ -2,6 +2,8 @@
 //! core-lifetime operations without coupling `tools` to `Core`.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+
 const Latch = @import("../base/Latch.zig");
 const content = @import("../protocol/content.zig");
 const dialogs = @import("../protocol/dialog.zig");
@@ -14,8 +16,6 @@ const Store = @import("../session/Store.zig");
 const agent = @import("agent.zig");
 const lua = @import("lua.zig");
 const tool_mod = @import("tools.zig");
-
-const Allocator = std.mem.Allocator;
 
 const Runtime = @This();
 

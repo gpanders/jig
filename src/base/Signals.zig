@@ -2,11 +2,11 @@
 //! no signal operation, so code that signals a child takes a `Signals`, as it
 //! takes an `Io`.
 
-const Signals = @This();
-
 const std = @import("std");
 
 const workaround = @import("workaround.zig");
+
+const Signals = @This();
 
 ptr: ?*anyopaque,
 send_fn: *const fn (ptr: ?*anyopaque, target: Target, signal: Signal) Error!void,

@@ -2,13 +2,13 @@
 //! used by both extension Lua and the sandboxed `lua` tool.
 
 const std = @import("std");
-const lua = @import("lua.zig");
+const Allocator = std.mem.Allocator;
+
 const content = @import("../protocol/content.zig");
 const dialogs = @import("../protocol/dialog.zig");
 const protocol = @import("../protocol/protocol.zig");
 const tools = @import("../tools/tools.zig");
-
-const Allocator = std.mem.Allocator;
+const lua = @import("lua.zig");
 const c = lua.c;
 const State = lua.State;
 

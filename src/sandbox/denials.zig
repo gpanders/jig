@@ -2,11 +2,11 @@
 //! tag (see `sandbox.tagged`) that `Watch` parses from kernel denial logs.
 
 const std = @import("std");
-const builtin = @import("builtin");
-const Locked = @import("../base/Locked.zig").Locked;
-
-const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const builtin = @import("builtin");
+
+const Locked = @import("../base/locked.zig").Locked;
 
 pub const Denial = struct {
     /// The name of the process that was denied.
@@ -391,7 +391,7 @@ test "denial record deduplicates entries and partitions them by call id" {
     record.add(1, denial);
     record.add(2, .{ .process = "cat", .operation = "file-read-data", .target = "/y" });
 
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const first = try record.take(arena, 1);

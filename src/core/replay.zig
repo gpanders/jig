@@ -1,13 +1,14 @@
 //! The messages that replay a session to a UI.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 
+const CountingAllocator = @import("../base/CountingAllocator.zig");
+const content = @import("../protocol/content.zig");
 const protocol = @import("../protocol/protocol.zig");
 const wire = @import("../protocol/wire.zig");
 const Journal = @import("../session/Journal.zig");
-const content = @import("../protocol/content.zig");
 
-const Allocator = std.mem.Allocator;
 const RecordTag = std.meta.Tag(Journal.Record);
 
 /// Soft byte budget per replay page so bursts of large artifacts stay below the
@@ -504,7 +505,6 @@ fn computeStart(comptime T: type, path: []const T, end: usize, limit: ?u32) usiz
 }
 
 const testing = std.testing;
-const CountingAllocator = @import("../base/CountingAllocator.zig");
 
 test "messages paginates on turn boundaries without orphaning tool results" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -646,7 +646,7 @@ test "fromText paginates large sessions without parsing records outside the page
         }
     };
 
-    var counting = CountingAllocator.init(testing.allocator);
+    var counting: CountingAllocator = .init(testing.allocator);
     var page1: Collector = .{ .gpa = testing.allocator };
     defer page1.deinit();
     const cursor1 = try fromText(counting.allocator(), text.items, null, 2, .{}, &page1);
@@ -811,7 +811,7 @@ test "fromFile paginates a large journal file without reading the whole file int
         }
     };
 
-    var counting = CountingAllocator.init(testing.allocator);
+    var counting: CountingAllocator = .init(testing.allocator);
     var page1: Collector = .{ .gpa = testing.allocator };
     defer page1.deinit();
     const cursor1 = try fromFile(counting.allocator(), testing.io, file, null, 2, .{}, &page1);

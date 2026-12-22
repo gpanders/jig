@@ -1,12 +1,13 @@
 //! Test runner supporting optional process-level sharding via `JIG_TEST_SHARD=<i>/<n>`, test times and a time budget.
 
-const builtin = @import("builtin");
 const std = @import("std");
+const fuzz_abi = std.Build.abi.fuzz;
+const assert = std.debug.assert;
+const panic = std.debug.panic;
 const Io = std.Io;
 const testing = std.testing;
-const panic = std.debug.panic;
-const assert = std.debug.assert;
-const fuzz_abi = std.Build.abi.fuzz;
+const builtin = @import("builtin");
+
 const timing = @import("test_timing.zig");
 
 /// The allocator for `std.debug`'s unwinder: one that frees.

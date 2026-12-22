@@ -7,15 +7,15 @@
 //! Readers ignore unknown fields for forward compatibility.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+
 const owned = @import("../base/owned.zig");
 const trace = @import("../base/trace.zig");
-
+const helpers = @import("../testing.zig");
 const protocol = @import("protocol.zig");
-const Request = protocol.Request;
 const Message = protocol.Message;
+const Request = protocol.Request;
 const Result = protocol.Response.Result;
-
-const Allocator = std.mem.Allocator;
 
 /// A copy of `value` whose slices and maps are owned by `gpa`.
 pub fn own(comptime T: type, gpa: Allocator, value: T) Allocator.Error!T {
@@ -298,7 +298,6 @@ fn fromValue(comptime T: type, arena: Allocator, value: std.json.Value) ReadErro
 }
 
 const testing = std.testing;
-const helpers = @import("../testing.zig");
 
 /// The methods that the requests of the tests have, by their id.
 fn testMethodOf(_: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(Request.Method) {

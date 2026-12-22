@@ -13,7 +13,7 @@
         .{ .path = "core/Outbox.zig", .unwraps = 4 },
         .{ .path = "core/Session.zig", .unwraps = 23 },
         .{ .path = "core/Surfaces.zig", .unwraps = 3 },
-        .{ .path = "core/Tree.zig", .unwraps = 3 },
+        .{ .path = "core/tree.zig", .unwraps = 3 },
         .{ .path = "core/core.zig", .unwraps = 64 },
         .{ .path = "lua/LuaActor.zig", .unwraps = 6 },
         .{ .path = "lua/extension.zig", .unwraps = 199 },

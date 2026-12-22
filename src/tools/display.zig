@@ -1,10 +1,12 @@
 //! Displays visual or rich content inline to the user without adding it to model history.
 
 const std = @import("std");
-const tools = @import("tools.zig");
-const schema = @import("schema.zig");
 
+const Latch = @import("../base/Latch.zig");
+const schema = @import("schema.zig");
+const tools = @import("tools.zig");
 const max_bytes = tools.content.max_image_bytes;
+
 const max_surface_id_bytes = 128;
 
 pub const definition = .{
@@ -216,7 +218,7 @@ fn loadPathPayload(
 }
 
 fn readFileBytes(env: tools.Env, detail: tools.Detail, arena: std.mem.Allocator, path: []const u8) ![]const u8 {
-    const cwd = std.Io.Dir.cwd();
+    const cwd: std.Io.Dir = .cwd();
     const stat = cwd.statFile(env.io, path, .{}) catch |err| return tools.pathError(detail, arena, path, err);
     if (stat.kind != .file) return fail("{s}: not a regular file", detail, arena, .{path});
     if (stat.size > max_bytes) {
@@ -507,7 +509,6 @@ fn fail(
 }
 
 const testing = std.testing;
-const Latch = @import("../base/Latch.zig");
 
 const Recorder = struct {
     gpa: std.mem.Allocator,

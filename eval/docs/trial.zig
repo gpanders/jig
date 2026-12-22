@@ -1,16 +1,17 @@
 //! Runs an agent on a documentation task and checks its work.
 
 const std = @import("std");
-const builtin = @import("builtin");
-const Session = @import("../Session.zig");
-const check = @import("check.zig");
-const Review = @import("Review.zig");
-const helpers = @import("../../src/testing.zig");
-const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Dir = Io.Dir;
+const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ.Map;
+const builtin = @import("builtin");
+
+const helpers = @import("../../src/testing.zig");
+const Session = @import("../Session.zig");
 const Str = Session.Str;
+const check = @import("check.zig");
+const Review = @import("Review.zig");
 
 test "trial options have defaults, and a model with a price needs a budget" {
     const plan = try parse(1, &.{ "--budget=1.5", "jig" });
@@ -39,7 +40,7 @@ test "trial options have defaults, and a model with a price needs a budget" {
 
 test "a trial stops at the budget and when a model has no price" {
     const report = "{\"id\":1,\"result\":{\"usage\":{\"cost\":{\"usd\":0.25,\"unpriced\":0}}}}";
-    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     const spent = try parseSpent(memory.allocator(), report);
     try std.testing.expectEqual(0.25, spent.usd);
@@ -50,11 +51,11 @@ test "a trial stops at the budget and when a model has no price" {
 
 test "a trial keeps the agent's journal, its work, and the result of the check" {
     if (builtin.os.tag != .macos) return error.SkipZigTest;
-    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     const a = memory.allocator();
     const io = std.testing.io;
-    var tmp = try helpers.TempDir.init(io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     var env: Environ = .init(a);
@@ -74,18 +75,18 @@ test "a trial keeps the agent's journal, its work, and the result of the check" 
     defer kept.close(io);
     var it = kept.iterate();
     while (try it.next(io)) |entry| try std.testing.expect(std.mem.find(u8, entry.name, "jig-trial") == null);
-    const session = try Session.load(a, io, try findJournal(a, io, out));
+    const session: Session = try .load(a, io, try findJournal(a, io, out));
     try std.testing.expectEqual(1, session.turns.len);
     try Dir.cwd().access(io, try a.print("{s}/work", .{out}), .{});
 }
 
 test "an agent can use jig and its documentation, and nothing else of the user" {
     if (builtin.os.tag != .macos) return error.SkipZigTest;
-    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     const a = memory.allocator();
     const io = std.testing.io;
-    var tmp = try helpers.TempDir.init(io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     try tmp.dir.writeFile(io, .{ .sub_path = "secret", .data = "SECRET" });
@@ -93,7 +94,7 @@ test "an agent can use jig and its documentation, and nothing else of the user" 
     try env.put("HOME", root);
     try env.put("API_KEY", "SECRET");
     const plan = try parse(1, &.{ "--model=fake", "--reviewer=fake", try helpers.builtJig(a, io) });
-    var box = try Box.init(a, io, &env, plan, null, agent_tools);
+    var box: Box = try .init(a, io, &env, plan, null, agent_tools);
     defer box.remove(io);
     var outside = try std.process.spawn(io, .{ .argv = &.{ "sleep", "60" } });
     defer outside.kill(io);
@@ -106,7 +107,7 @@ test "an agent can use jig and its documentation, and nothing else of the user" 
         .{ root, outside.id orelse return error.NoProcess },
     );
     try box.work(a, io, plan.model, command, root, 0, &seen);
-    const session = try Session.find(a, io, root, "2");
+    const session: Session = try .find(a, io, root, "2");
     const text = session.calls[0].text;
     errdefer std.debug.print("{s}\n", .{text});
     for ([_]Str{ "SECRET", "jig.sandbox", "config\n" }) |hidden| {
@@ -308,7 +309,7 @@ fn writeJson(a: Allocator, io: Io, dir: Str, name: Str, value: anytype) !void {
 fn one(a: Allocator, io: Io, parent: *const Environ, plan: Plan, task: check.Task, out: Str, budget: f64) !Result {
     var result: Result = .{ .task = task, .model = plan.model };
     try Dir.cwd().createDirPath(io, out);
-    var box = try Box.init(a, io, parent, plan, task.given(), agent_tools);
+    var box: Box = try .init(a, io, parent, plan, task.given(), agent_tools);
     defer box.remove(io);
     const started = Io.Clock.awake.now(io);
     var seen: Spent = .{};
@@ -372,7 +373,7 @@ fn readReview(
     budget: f64,
     result: *Reviewed,
 ) !Review {
-    const trial = try Session.load(a, io, try findJournal(a, io, out));
+    const trial: Session = try .load(a, io, try findJournal(a, io, out));
     const prompt = try std.mem.concat(a, u8, &.{
         try Dir.cwd().readFileAlloc(io, "eval/docs/review.md", a, .limited(1 << 16)),
         "\n# Task\n\n",
@@ -383,12 +384,12 @@ fn readReview(
     const dir = try a.print("{s}/review", .{out});
     try Dir.cwd().deleteTree(io, dir);
     try Dir.cwd().createDirPath(io, dir);
-    var box = try Box.init(a, io, parent, plan, null, "");
+    var box: Box = try .init(a, io, parent, plan, null, "");
     defer box.remove(io);
     var seen: Spent = .{};
     defer result.cost_usd = cost(a, io, plan.reviewer, dir, seen);
     try box.work(a, io, plan.reviewer, prompt, dir, budget, &seen);
-    const session = try Session.load(a, io, try findJournal(a, io, dir));
+    const session: Session = try .load(a, io, try findJournal(a, io, dir));
     if (session.turns.len == 0) return error.BadReview;
     return Review.parse(a, session.turns[session.turns.len - 1].text, trial.turns.len);
 }
@@ -406,7 +407,7 @@ fn cost(a: Allocator, io: Io, model: Str, out: Str, seen: Spent) ?f64 {
 }
 
 fn recordedCost(a: Allocator, io: Io, out: Str) !f64 {
-    const session = try Session.load(a, io, try findJournal(a, io, out));
+    const session: Session = try .load(a, io, try findJournal(a, io, out));
     if (session.partial or session.usage.len == 0) return error.NoCost;
     var usd: f64 = 0;
     for (session.usage) |usage| usd += usage.cost_usd orelse return error.NoCost;

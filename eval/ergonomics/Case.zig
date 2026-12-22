@@ -1,3 +1,7 @@
+const std = @import("std");
+
+const Session = @import("../Session.zig");
+
 pub const File = struct {
     path: []const u8,
     data: []const u8,
@@ -15,8 +19,6 @@ settings: []const u8 = "",
 seconds: u32 = 90,
 turns: u32 = 12,
 requirement: enum { none, read, edit, cwd, job, fanout, mcp, mcp_bounds, nested } = .none,
-const std = @import("std");
-const Session = @import("../Session.zig");
 const Case = @This();
 
 pub fn matches(self: Case, sessions: []const Session) bool {

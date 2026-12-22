@@ -3,16 +3,15 @@
 //! variable or command stdout.
 
 const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Environ = std.process.Environ;
 
 const Latch = @import("../base/Latch.zig");
-const Locked = @import("../base/Locked.zig").Locked;
+const Locked = @import("../base/locked.zig").Locked;
 const http = @import("../net/http.zig");
 const oauth = @import("../net/oauth.zig");
 const config = @import("config.zig");
-
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
-const Environ = std.process.Environ;
 
 /// Where the credential of a provider comes from, besides the credential
 /// file. Holds no secret.
@@ -215,7 +214,7 @@ pub fn saveEntry(
     key: []const u8,
     entry: Stored,
 ) !void {
-    var guard = try FileLock.acquire(gpa, io, path);
+    var guard: FileLock = try .acquire(gpa, io, path);
     defer guard.release(io);
     try saveEntryLocked(gpa, io, path, key, entry);
 }
@@ -223,7 +222,7 @@ pub fn saveEntry(
 /// Removes the entry for `key` from the file at `path`. Returns whether an
 /// entry existed.
 pub fn removeEntry(gpa: Allocator, io: Io, path: []const u8, key: []const u8) !bool {
-    var guard = try FileLock.acquire(gpa, io, path);
+    var guard: FileLock = try .acquire(gpa, io, path);
     defer guard.release(io);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -1115,7 +1114,7 @@ fn expectProblem(credentials: []const config.Credential, provider: []const u8, t
 }
 
 test "credential resolution prioritizes command over file over env var" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var env: Environ.Map = .init(testing.allocator);
@@ -1189,7 +1188,7 @@ test "credential resolution prioritizes command over file over env var" {
 }
 
 test "stored vars reach the credential whichever source gives the token" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var env: Environ.Map = .init(testing.allocator);
@@ -1237,7 +1236,7 @@ test "stored vars reach the credential whichever source gives the token" {
 }
 
 test "both Cloudflare providers take CLOUDFLARE_API_TOKEN by default" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var env: Environ.Map = .init(testing.allocator);
     defer env.deinit();
@@ -1248,7 +1247,7 @@ test "both Cloudflare providers take CLOUDFLARE_API_TOKEN by default" {
 }
 
 test "a command that fails, prints nothing or takes too long gives a problem and no token" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var env: Environ.Map = .init(testing.allocator);
@@ -1276,7 +1275,7 @@ test "a command that fails, prints nothing or takes too long gives a problem and
 }
 
 test "deferred credential resolution skips commands while keeping stored vars and non-command sources" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var env: Environ.Map = .init(testing.allocator);
@@ -1337,7 +1336,7 @@ test "async auth commands resolve tokens, validate header values, report failure
     var rec: Recorder = .{ .io = testing.io, .gpa = testing.allocator };
     defer rec.deinit();
 
-    var commands = try Commands.init(testing.allocator, testing.io, &env, &.{
+    var commands: Commands = try .init(testing.allocator, testing.io, &env, &.{
         .{ .provider = "ok", .command = &.{ "printf", "from-cmd\\n" } },
         .{ .provider = "bad_val", .command = &.{ "printf", "a\\nb" } },
         .{ .provider = "fail", .command = &.{ "/bin/sh", "-c", "echo 'boom' >&2; exit 2" } },
@@ -1362,7 +1361,7 @@ test "async auth commands resolve tokens, validate header values, report failure
     var stop_rec: Recorder = .{ .io = testing.io, .gpa = testing.allocator };
     defer stop_rec.deinit();
     for (0..5) |_| {
-        var slow = try Commands.init(testing.allocator, testing.io, &env, &.{
+        var slow: Commands = try .init(testing.allocator, testing.io, &env, &.{
             .{ .provider = "slow", .command = &.{ "/bin/sh", "-c", "sleep 5; echo late" } },
         }, null, .fromSeconds(5));
         defer slow.deinit();
@@ -1381,7 +1380,7 @@ test "async auth commands resolve tokens, validate header values, report failure
 test "async auth commands retry after failure and refresh tokens on demand" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -1392,7 +1391,7 @@ test "async auth commands retry after failure and refresh tokens on demand" {
     defer env.deinit();
     try env.put("PATH", "/usr/bin:/bin");
 
-    var commands = try Commands.init(testing.allocator, testing.io, &env, &.{
+    var commands: Commands = try .init(testing.allocator, testing.io, &env, &.{
         .{ .provider = "gw", .command = &.{ "/bin/sh", "-c", try arena.print("cat \"{s}\"", .{token_file}) } },
     }, null, .fromSeconds(5));
     defer commands.deinit();
@@ -1426,7 +1425,7 @@ test "async auth commands retry after failure and refresh tokens on demand" {
 test "credential file entries are flat objects with a type field" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -1486,7 +1485,7 @@ test "credential file entries are flat objects with a type field" {
 test "credential file is private, round-trips entries and defaults to empty" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -1701,7 +1700,7 @@ test "jig auth login runs configured auth command instead of prompting for a key
 test "saveEntry and removeEntry preserve sibling entries and OAuth metadata" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var buffer: [std.fs.max_path_bytes]u8 = undefined;

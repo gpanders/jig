@@ -1,10 +1,11 @@
 const std = @import("std");
 const Io = std.Io;
+
 const ir = @import("codegen/ir.zig");
-const protocol = @import("codegen/reader.zig");
 const json = @import("codegen/json.zig");
-const typescript = @import("codegen/typescript.zig");
 const markdown = @import("codegen/markdown.zig");
+const protocol = @import("codegen/reader.zig");
+const typescript = @import("codegen/typescript.zig");
 
 const backends = [_]ir.Backend{
     typescript.backend,

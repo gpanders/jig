@@ -1,9 +1,11 @@
 //! Counts of the detours an agent took through the installed documentation.
 
 const std = @import("std");
+
 const Session = @import("../Session.zig");
-const Friction = @This();
 const Str = Session.Str;
+
+const Friction = @This();
 
 test "friction counts repeated pages, searches, errors, and binary inspection" {
     const calls = [_]Session.Call{

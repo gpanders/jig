@@ -2,11 +2,12 @@
 //! `<session_dir>/<session_id>/store.json`.
 
 const std = @import("std");
-const Locked = @import("../base/Locked.zig").Locked;
-const Journal = @import("Journal.zig");
-
-const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+const Locked = @import("../base/locked.zig").Locked;
+const TempDir = @import("../testing.zig").TempDir;
+const Journal = @import("Journal.zig");
 
 const Store = @This();
 
@@ -298,7 +299,6 @@ fn removeFileLocked(self: *Store) !void {
 }
 
 const testing = std.testing;
-const TempDir = @import("../testing.zig").TempDir;
 
 test "Store enforces byte quota, sorts keys, and persists atomically across reload" {
     var tmp: TempDir = try .init(testing.io);

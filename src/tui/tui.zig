@@ -2,45 +2,47 @@ const std = @import("std");
 const testing = std.testing;
 
 const vaxis = @import("vaxis");
+const ProgramStatus = vaxis.Vaxis.ProgramStatus;
 const vxfw = vaxis.vxfw;
 
-const protocol = @import("../protocol/protocol.zig");
-const Locked = @import("../base/Locked.zig").Locked;
+const Locked = @import("../base/locked.zig").Locked;
 const owned = @import("../base/owned.zig");
+const termios = @import("../base/termios.zig");
 const trace = @import("../base/trace.zig");
 const tripwire = @import("../base/tripwire.zig");
-const termios = @import("../base/termios.zig");
 const actions = @import("../protocol/actions.zig");
 const content = @import("../protocol/content.zig");
-const ui_spinner = @import("spinner.zig");
-const keys = @import("keys.zig");
-const ui_status = @import("../protocol/status.zig");
-const meter = @import("../protocol/meter.zig");
-const chrome = @import("chrome.zig");
-const transcripts = @import("transcript.zig");
-const images = @import("images.zig");
-const ui_icons = @import("icons.zig");
-const clipboard = @import("clipboard.zig");
-const transcript_view = @import("view/transcript.zig");
-const syntax = @import("text/syntax.zig");
-const View = @import("view/root.zig").View;
-const Screen = @import("view/Screen.zig");
-const Keymap = @import("Keymap.zig");
-const Workspace = @import("Workspace.zig");
-const Pane = @import("Pane.zig");
-const Feed = @import("Feed.zig");
-const layout = @import("layout.zig");
-const view_theme = @import("view/theme.zig");
-const row_view = @import("view/row.zig");
-const view_tool = @import("view/tool.zig");
-const selections = @import("view/selection.zig");
-const tui_options = @import("options.zig");
-const ProgramStatus = vaxis.Vaxis.ProgramStatus;
-const dialog_view = @import("view/dialog.zig");
-const Info = @import("view/Info.zig");
-const Dialogs = dialog_view.Dialogs;
 const dialogs_ui = @import("../protocol/dialog.zig");
+const meter = @import("../protocol/meter.zig");
+const protocol = @import("../protocol/protocol.zig");
+const ui_status = @import("../protocol/status.zig");
 const session_list = @import("../session/list.zig");
+const helpers = @import("../testing.zig");
+const chrome = @import("chrome.zig");
+const clipboard = @import("clipboard.zig");
+const Feed = @import("Feed.zig");
+const ui_icons = @import("icons.zig");
+const images = @import("images.zig");
+const Keymap = @import("Keymap.zig");
+const keys = @import("keys.zig");
+const layout = @import("layout.zig");
+const tui_options = @import("options.zig");
+const Pane = @import("Pane.zig");
+const ui_spinner = @import("spinner.zig");
+const syntax = @import("text/syntax.zig");
+const transcripts = @import("transcript.zig");
+const dialog_view = @import("view/dialog.zig");
+const Dialogs = dialog_view.Dialogs;
+const Info = @import("view/Info.zig");
+const View = @import("view/root.zig").View;
+const row_view = @import("view/row.zig");
+const Screen = @import("view/Screen.zig");
+const selections = @import("view/selection.zig");
+const Fixture = @import("view/testing.zig").Fixture;
+const view_theme = @import("view/theme.zig");
+const view_tool = @import("view/tool.zig");
+const transcript_view = @import("view/transcript.zig");
+const Workspace = @import("Workspace.zig");
 
 pub const Event = union(enum) {
     key_press: vaxis.Key,
@@ -469,7 +471,7 @@ pub const Tui = struct {
         } else |_| {}
 
         if (self.languages.sameDirs(dirs.items)) return;
-        const next = try syntax.Languages.init(self.gpa, self.io, dirs.items);
+        const next: syntax.Languages = try .init(self.gpa, self.io, dirs.items);
         self.languages.deinit();
         self.languages = next;
         if (self.opened) {
@@ -3627,7 +3629,7 @@ pub const Tui = struct {
     }
 
     fn note(self: *Tui, feed: *Feed, kind: protocol.Notice.Kind, text: []const u8) !void {
-        const notice = try protocol.Notice.initPlain(self.gpa, kind, text);
+        const notice: protocol.Notice = try .initPlain(self.gpa, kind, text);
         errdefer notice.content.deinit(self.gpa);
         try feed.transcript.appendItem(.{ .notice = notice });
     }
@@ -7668,8 +7670,6 @@ fn tickIn(io: std.Io, ms: u32, widget: vxfw.Widget) vxfw.Tick {
     const deadline = std.Io.Timestamp.now(io, .awake).addDuration(.fromMilliseconds(ms));
     return .{ .deadline = deadline, .widget = widget };
 }
-
-const helpers = @import("../testing.zig");
 const Watchdog = helpers.Watchdog(Queue);
 
 /// Started timers that post into their own queue. Do not move it after `init`.
@@ -7763,8 +7763,6 @@ test "two timers of one widget with different handlers both fire" {
     try timers.expectTick(first);
     try timers.expectTick(second);
 }
-
-const Fixture = @import("view/testing.zig").Fixture;
 /// Keeps the requests that a TUI sends.
 const Sent = struct {
     requests: std.ArrayList(protocol.Request) = .empty,
@@ -8021,7 +8019,7 @@ fn ctrl(codepoint: u21) Event {
 }
 
 test "ctrl c interrupts a run, else clears the prompt, else quits" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
     try harness.init(testing.io);
@@ -8044,7 +8042,7 @@ test "ctrl c interrupts a run, else clears the prompt, else quits" {
 }
 
 test "esc interrupts active run and otherwise goes to editor" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
     try harness.init(testing.io);
@@ -8058,7 +8056,7 @@ test "esc interrupts active run and otherwise goes to editor" {
 }
 
 test "esc clears a selection before it interrupts" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
     try harness.init(testing.io);
@@ -8163,7 +8161,7 @@ test "a prompt from another agent names its sender, and a click on the name show
         .from_agent = try dupe("s"),
         .time = 0,
     } });
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var screen: Fixture = undefined;
@@ -8232,7 +8230,7 @@ fn screenHas(screen: *Fixture, arena: std.mem.Allocator, wanted: []const u8) !bo
 }
 
 test "an agent call row shows its agent's state, activity and calls as they change" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
@@ -8342,7 +8340,7 @@ test "a pasted image path becomes a marker and its image goes with the prompt" {
     defer harness.deinit();
     const tui = harness.tui;
     try harness.setSession("s", "/tmp");
-    var tmp = try helpers.TempDir.init(testing.io);
+    var tmp: helpers.TempDir = try .init(testing.io);
     defer tmp.cleanup();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "shot.png", .data = "\x89PNG\r\n\x1a\n" });
 
@@ -8378,7 +8376,7 @@ test "a draft stays in its pane when the focus moves" {
 }
 
 test "alt+enter submits with interrupt when editor has text, and triggers send_now when empty" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
     try harness.init(testing.io);
@@ -8401,7 +8399,7 @@ test "alt+enter submits with interrupt when editor has text, and triggers send_n
 }
 
 test "core bindings replace prior ones and the newest that can run sends its action" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
@@ -8443,7 +8441,7 @@ fn lastMethod(harness: *Harness) protocol.Request.Method {
 }
 
 test "an open dialog takes keys, replies to the core and closes itself" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
     try harness.init(testing.io);
@@ -8520,7 +8518,7 @@ test "docked core dialogs keep transcript mouse active while modal pickers block
         .questions = &.{.{ .header = "Model", .options = &.{.{ .label = "a" }} }},
     }).dupe(testing.allocator), .action_param);
     try tui.draw(screen.win);
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const option = try screenFind(&screen, arena, "\u{203a} a") orelse return error.TestUnexpectedResult;
@@ -9248,7 +9246,7 @@ test "ctrl+s x closes the tab and stops only the agents that no other pane shows
 }
 
 test "the tab bar shows each tab's program status, activity, and unread reply state" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
@@ -9927,7 +9925,7 @@ test "an activity shows and hides at once" {
 }
 
 test "each pane's border shows its own agent's activity" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
@@ -9945,7 +9943,7 @@ test "each pane's border shows its own agent's activity" {
 }
 
 test "opening or switching a pane to a running child agent shows its activity and spinner immediately" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
@@ -10021,7 +10019,7 @@ fn usageOf(model: []const u8, input: u64) !protocol.UsageReport {
 }
 
 fn expectFooter(tui: *const Tui, want: []const []const u8) !void {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var shown: std.ArrayList([]const u8) = .empty;
@@ -10119,7 +10117,7 @@ test "action hints show inline on running tools, queued prompts, and background 
         .started_ms = 1000,
     } });
     try testing.expectEqual(@as(usize, 1), harness.tui.pane.view.job_rows.len);
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const right = try row_view.plain(arena_state.allocator(), harness.tui.pane.view.job_rows[0].segments[1]);
     try testing.expect(std.mem.find(u8, right, "Jobs") == null);
@@ -10129,7 +10127,7 @@ test "action hints show inline on running tools, queued prompts, and background 
 }
 
 test "a footer that shows the time since the run started counts up each second" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var sim: helpers.Sim = undefined;
     try sim.init(.{});
@@ -10500,7 +10498,7 @@ test "a notice shows in the feeds of the agents it lists, or in every feed" {
 
     const about = try testing.allocator.alloc([]const u8, 1);
     about[0] = try dupe("s/1");
-    var careful = try protocol.Notice.initPlain(testing.allocator, .warning, "careful");
+    var careful: protocol.Notice = try .initPlain(testing.allocator, .warning, "careful");
     careful.agents = about;
     try harness.apply(.{ .notice = careful });
     try testing.expectEqual(0, root.transcript.items.items.len);
@@ -11046,7 +11044,7 @@ test "a new selection shows as a notice" {
 }
 
 test "default chrome shows only activity and spinner, and options expand session templates" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
@@ -11234,7 +11232,7 @@ test "set_view sets the thinking and tools display, also while a dialog is open"
 }
 
 test "a prompt submitted during a run waits below the transcript and then runs" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
     try harness.init(testing.io);
@@ -11376,7 +11374,7 @@ test "an interrupt puts the returned prompts before the draft in the editor" {
 }
 
 test "the footer option takes the place of the footer of the TUI, and unknown options are ignored" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
@@ -11400,7 +11398,7 @@ test "the footer option takes the place of the footer of the TUI, and unknown op
 }
 
 test "the footer shows the values that the core published last" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
@@ -12503,7 +12501,7 @@ test "notices with alerts emit OSC 9 or OSC 777 and empty content skips the tran
     try testing.expectEqualStrings("\x1b]9;Needs [31m attention now\x1b\\", out.written());
 
     out.clearRetainingCapacity();
-    var with_content = try protocol.Notice.initPlain(testing.allocator, .warning, "Build done");
+    var with_content: protocol.Notice = try .initPlain(testing.allocator, .warning, "Build done");
     with_content.alert = .{ .title = try dupe("CI;job"), .body = try dupe("Passed") };
     try harness.apply(.{ .notice = with_content });
     try testing.expectEqual(before + 1, tui.pane.feed.transcript.items.items.len);
@@ -12666,7 +12664,7 @@ test "tui.rename_session pre-fills the focused agent's title and sends agent_upd
 }
 
 test "window title pushes, writes deduplicated OSC 2, respects empty option, and pops" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -13111,7 +13109,7 @@ test "clickable transcript items only show pointer and toggle over text or expan
 }
 
 test "a drag of the scrollbar's thumb scrolls the transcript and stops it following" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const tui = try Tui.init(testing.allocator, testing.io);
@@ -13141,7 +13139,7 @@ test "a drag of the scrollbar's thumb scrolls the transcript and stops it follow
 }
 
 test "clicking the scrollbar track pages up from follow and pages down back to follow" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const tui = try Tui.init(testing.allocator, testing.io);
@@ -13287,7 +13285,7 @@ test "reenterTerminalModes restores modes without querying even when the event q
 }
 
 test "the wheel scrolls the transcript" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const tui = try Tui.init(testing.allocator, testing.io);
@@ -13319,7 +13317,7 @@ test "the wheel scrolls the transcript" {
 }
 
 test "a turn of the wheel scrolls what it started on: an open call that can move, or else the transcript" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const tui = try Tui.init(testing.allocator, testing.io);
@@ -13463,7 +13461,7 @@ test "the new output pill shows only after text, visible thinking, or a tool res
 }
 
 test "clicking not-tailing pill and tui.scroll_bottom jump back to live tailing" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
@@ -13587,7 +13585,7 @@ test "core action_run message executes a TUI action with args and replies" {
 }
 
 test "tui.open_editor edits the prompt buffer and opens explicit file paths" {
-    var temp = try helpers.TempDir.init(testing.io);
+    var temp: helpers.TempDir = try .init(testing.io);
     defer temp.cleanup();
     const root = temp.path();
 
@@ -13665,7 +13663,7 @@ test "tui.open_editor edits the prompt buffer and opens explicit file paths" {
 }
 
 test "clicking the footer of an open call toggles its full output and keeps the call in view" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const tui = try Tui.init(testing.allocator, testing.io);
@@ -13737,7 +13735,7 @@ fn startCall(harness: *Harness, id: []const u8, name: []const u8, text: []const 
 }
 
 test "a call action key acts on the only running call that offers it" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
     try harness.init(testing.io);
@@ -13846,7 +13844,7 @@ test "copy_to_prompt quotes the selection at the cursor" {
 }
 
 test "copy_to_prompt passes the key to an older binding without a selection" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
     try harness.init(testing.io);
@@ -14014,7 +14012,7 @@ test "useOptions reports unknown modes and supports blocking entries" {
 }
 
 test "key sequences match, drop unmatched keys, cancel on esc and obey newest-available" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
@@ -14104,7 +14102,7 @@ test "opening a dialog, resync, or session switch cancels a pending key sequence
 }
 
 test "modes shadow outside keys, enforce exclusive, support once and nested stacks, and keep stack over dialogs" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
@@ -14183,7 +14181,7 @@ test "modes shadow outside keys, enforce exclusive, support once and nested stac
 }
 
 test "editor bottom border displays pending $keys and active $mode" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
@@ -14556,7 +14554,7 @@ fn makeAgentJob(
 }
 
 test "each pane's jobs strip lists the jobs that its agent started" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -14619,7 +14617,7 @@ test "a job marks its call row in the transcript of its agent, whichever pane ha
 }
 
 test "background jobs strip debounces reveal, collapses with click-to-expand, and honors max_rows" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -14833,7 +14831,7 @@ test "core_ended clears job_rows so redrawing before reattach does not read free
 }
 
 test "showChrome output survives freeing jobs, available actions, vars, and connection state" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -14894,7 +14892,7 @@ test "showChrome output survives freeing jobs, available actions, vars, and conn
 }
 
 test "jobs mode lists running and ended jobs, stops a job, opens its call row, and streams tool_output" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -14990,7 +14988,7 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
 }
 
 test "job row stop and open buttons work via mouse outside jobs mode" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -15053,7 +15051,7 @@ test "job row stop and open buttons work via mouse outside jobs mode" {
 }
 
 test "tool action icon hover clears when the pointer moves away" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -15527,7 +15525,7 @@ test "prepend replay during an active run preserves running state and active too
     defer harness.deinit();
     const tui = harness.tui;
     const gpa = testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -15689,7 +15687,7 @@ test "Tui.run keeps its event queue open after IncompatibleCore so fallback can 
 
 test "steady-state Tui.draw makes zero heap allocations" {
     const CountingAllocator = @import("../base/CountingAllocator.zig");
-    var counting = CountingAllocator.init(testing.allocator);
+    var counting: CountingAllocator = .init(testing.allocator);
     const gpa = counting.allocator();
     const tui = try Tui.init(gpa, testing.io);
     defer tui.deinit();
@@ -15728,7 +15726,7 @@ test "steady-state Tui.draw makes zero heap allocations" {
 }
 
 test "tui.session_info requests the agent's status and shows its details with copy buttons" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
@@ -15976,7 +15974,7 @@ test "onSyntaxReady re-highlights open surface panes after grammars load" {
     const surf_pane = tui.workspace.firstPaneOnSurface("walkthrough") orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(usize, 0), surf_pane.feed.transcript.items.items[0].display.tokens.len);
 
-    var loaded = try syntax.Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+    var loaded: syntax.Languages = try .init(testing.allocator, testing.io, &.{helpers.grammars_dir});
     defer loaded.deinit();
     tui.workspace.setLanguages(&loaded);
     defer tui.workspace.setLanguages(&tui.languages);

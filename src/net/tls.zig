@@ -9,7 +9,9 @@
 //! 2. `ecdsa_secp521r1_sha512` (`0x0603`) in `std.crypto.tls.Client`.
 
 const std = @import("std");
+
 const c = @import("mbedtls_c");
+
 const workaround = @import("../base/workaround.zig");
 
 comptime {
@@ -885,9 +887,9 @@ test "TrustStore.initSystem handles invalid SSL_CERT_FILE and Stream.init reject
 
     try trust.initPem(test_p521_root_pem);
     defer trust.deinit(testing.allocator);
-    var in = Reader.fixed("");
+    var in: Reader = .fixed("");
     var out_buf: [1]u8 = undefined;
-    var out = Writer.fixed(&out_buf);
+    var out: Writer = .fixed(&out_buf);
     var rb: [1]u8 = undefined;
     var wb: [1]u8 = undefined;
     var stream: Stream = undefined;
