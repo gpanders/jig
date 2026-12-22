@@ -24,7 +24,7 @@
 
 ---@alias jig.ui.TuiMark jig.Span|{ icon?: string|false, text?: string, role?: string, bold?: boolean, italic?: boolean }
 
----@class jig.ui.TuiMarks Gutter marks, each one cell wide. Each mark uses its kind's default color unless `role` is set. `running`, `job`, and `background` animate when `spinner` or `pulse` is set.
+---@class jig.ui.TuiMarks Gutter marks, each one cell wide. Each mark uses its kind's default color unless `role` is set. `running`, `job`, and `background` animate when `spinner`, `pulse`, or `rotate` is set.
 ---@field user jig.ui.TuiMark User prompt.
 ---@field assistant jig.ui.TuiMark Assistant reply.
 ---@field aside jig.ui.TuiMark Posted aside outside the user/assistant conversation.
@@ -151,7 +151,8 @@
 ---@field max_rows integer Running job rows shown directly above the editor before collapsing into one expandable summary row (`0` hides the strip). Defaults to `1`.
 
 ---@class jig.ui.TuiAttrs: jig.Attrs
----@field spinner? number Seconds from `0.05` to `60`. The TUI shows each line of the text as a frame, and a new frame every `spinner` seconds. Mutually exclusive with `pulse`.
----@field pulse? number Seconds from `0.2` to `60`. The TUI modulates the span's color across a breathing cycle of `pulse` seconds. Mutually exclusive with `spinner`.
+---@field spinner? number Seconds from `0.05` to `60`. The TUI shows each line of the text as a frame, and a new frame every `spinner` seconds. Mutually exclusive with `pulse` and `rotate`.
+---@field pulse? number Seconds from `0.2` to `60`. The TUI modulates the span's color across a breathing cycle of `pulse` seconds. Mutually exclusive with `spinner` and `rotate`.
+---@field rotate? number Seconds from `0.5` to `60`. The TUI rotates a supported vector icon (such as `◌`) through one full turn every `rotate` seconds. Mutually exclusive with `spinner` and `pulse`.
 
 ---@alias jig.ui.TuiSpan string|{ [1]: string, [2]: jig.ui.TuiAttrs? }

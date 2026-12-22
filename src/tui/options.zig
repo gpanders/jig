@@ -608,8 +608,8 @@ pub const Marks = struct {
     running: Mark = .{ .span = .{ .text = "\u{25cf}" }, .animation = .{ .pulse = 1400 } },
     /// A running background job in the jobs strip. Defaults to a pulsing dot.
     job: Mark = .{ .span = .{ .text = "\u{25cf}" }, .animation = .{ .pulse = 1400 } },
-    /// A tool call whose background job still runs. Defaults to a pulsing dashed circle.
-    background: Mark = .{ .span = .{ .text = "\u{25cc}" }, .animation = .{ .pulse = 1400 } },
+    /// A tool call whose background job still runs. Defaults to a rotating dashed circle.
+    background: Mark = .{ .span = .{ .text = "\u{25cc}" }, .animation = .{ .rotate = 4800 } },
     done: Mark = .{ .span = .{ .text = "\u{2713}" } },
     failed: Mark = .{ .span = .{ .text = "\u{2717}" } },
     /// Focus indicator shown next to the focused transcript row.
@@ -693,6 +693,10 @@ fn writeTemplateSpan(jws: anytype, item: Span) !void {
         },
         .pulse => |ms| {
             try jws.objectField("pulse");
+            try jws.write(@as(f64, @floatFromInt(ms)) / std.time.ms_per_s);
+        },
+        .rotate => |ms| {
+            try jws.objectField("rotate");
             try jws.write(@as(f64, @floatFromInt(ms)) / std.time.ms_per_s);
         },
     }
@@ -1124,6 +1128,15 @@ fn readSpan(value: std.json.Value, allow_role_template: bool) error{OutOfMemory}
                     };
                     if (!(seconds >= 0.2 and seconds <= 60)) return null;
                     out.animation = .{ .pulse = @intFromFloat(@round(seconds * std.time.ms_per_s)) };
+                } else if (std.mem.eql(u8, key, "rotate")) {
+                    if (out.animation != .none) return null;
+                    const seconds: f64 = switch (inner) {
+                        .float => |number| number,
+                        .integer => |number| @floatFromInt(number),
+                        else => return null,
+                    };
+                    if (!(seconds >= 0.5 and seconds <= 60)) return null;
+                    out.animation = .{ .rotate = @intFromFloat(@round(seconds * std.time.ms_per_s)) };
                 } else return null;
             }
             return out;
@@ -1153,7 +1166,7 @@ pub const AnimMark = struct {
 
     pub fn redrawInterval(self: AnimMark, palette: *const ui_spinner.Palette) ?u16 {
         return switch (self.animation) {
-            .none => null,
+            .none, .rotate => null,
             .frames => |ms| ms,
             .pulse => |ms| ui_spinner.pulseInterval(ms, palette, self.style.fg),
         };
@@ -1161,7 +1174,7 @@ pub const AnimMark = struct {
 
     pub fn resolve(self: AnimMark, now_ms: i64, palette: *const ui_spinner.Palette) gutters.Mark {
         return switch (self.animation) {
-            .none => .{ .glyph = self.text, .style = self.style },
+            .none, .rotate => .{ .glyph = self.text, .style = self.style },
             .frames => |ms| .{
                 .glyph = ui_spinner.frameAt(self.text, ms, now_ms),
                 .style = self.style,
@@ -1395,7 +1408,7 @@ test "mark parses string or span while omitted options keep defaults" {
 
     try testing.expectEqualStrings("\u{25cc}", Look.default.background.text);
     try testing.expect(Look.default.background.animated());
-    try testing.expectEqual(ui_spinner.Animation{ .pulse = 1400 }, Look.default.background.animation);
+    try testing.expectEqual(ui_spinner.Animation{ .rotate = 4800 }, Look.default.background.animation);
     try testing.expectEqual(themes.default.running, Look.default.background.style);
     try testing.expectEqualStrings("\u{25cf}", Look.default.running.text);
     try testing.expectEqual(ui_spinner.Animation{ .pulse = 1400 }, Look.default.running.animation);

@@ -79,6 +79,7 @@ const EntryKind = enum {
     static,
     spinner,
     pulse,
+    rotate,
     transition,
 };
 
@@ -312,7 +313,21 @@ pub const Icons = struct {
         palette: *const ui_spinner.Palette,
         cell_size: vxfw.Size,
     ) Allocator.Error!?Placement {
-        return self.resolveInner(name, icon_cols, rows, color, palette, cell_size, false);
+        return self.resolveGrid(name, icon_cols, rows, color, palette, cell_size);
+    }
+
+    /// Returns a cached or freshly rasterized icon placement sized to `cols`
+    /// by `rows` terminal cells, tinted with `color`.
+    pub fn resolveGrid(
+        self: *Icons,
+        name: []const u8,
+        cols: u16,
+        rows: u16,
+        color: vaxis.Color,
+        palette: *const ui_spinner.Palette,
+        cell_size: vxfw.Size,
+    ) Allocator.Error!?Placement {
+        return self.resolveInner(name, cols, rows, color, palette, cell_size, false);
     }
 
     /// Like `resolveCols`, but renders the SVG edge-to-edge without icon margin
@@ -378,23 +393,39 @@ pub const Icons = struct {
         return .{ .id = id, .cols = cols, .rows = rows };
     }
 
-    fn rasterizeSpinnerFrames(self: *const Icons, rgb: [3]u8, px_w: u16, px_h: u16) Allocator.Error!?svg.PixelSeries {
-        const first_src = self.sourceFor(spinner_frame_names[0]) orelse return null;
-        const first = (try svg.rasterizeRgba(self.gpa, first_src, rgb, px_w, px_h)) orelse return null;
+    fn rasterizeFrameSeries(
+        self: *const Icons,
+        names: []const []const u8,
+        rgb: [3]u8,
+        px_w: u16,
+        px_h: u16,
+        fit: svg.Fit,
+    ) Allocator.Error!?svg.PixelSeries {
+        std.debug.assert(names.len >= 2);
+        const first_src = self.sourceFor(names[0]) orelse return null;
+        const first = (try svg.rasterizeFitRgba(self.gpa, first_src, rgb, px_w, px_h, fit)) orelse return null;
         errdefer self.gpa.free(first.pixels);
-        const extras = try self.gpa.alloc([]u8, spinner_frame_count - 1);
+        const extras = try self.gpa.alloc([]u8, names.len - 1);
         var built: usize = 0;
         errdefer {
             for (extras[0..built]) |frame| self.gpa.free(frame);
             self.gpa.free(extras);
         }
-        for (spinner_frame_names[1..], 0..) |fname, i| {
+        for (names[1..], 0..) |fname, i| {
             const src = self.sourceFor(fname) orelse return null;
-            const raster = (try svg.rasterizeRgba(self.gpa, src, rgb, px_w, px_h)) orelse return null;
+            const raster = (try svg.rasterizeFitRgba(self.gpa, src, rgb, px_w, px_h, fit)) orelse return null;
             extras[i] = raster.pixels;
             built += 1;
         }
         return .{ .first = first.pixels, .extras = extras };
+    }
+
+    fn rasterizeSpinnerFrames(self: *const Icons, rgb: [3]u8, px_w: u16, px_h: u16) Allocator.Error!?svg.PixelSeries {
+        return self.rasterizeFrameSeries(&spinner_frame_names, rgb, px_w, px_h, .padded);
+    }
+
+    fn rasterizeRotateFrames(self: *const Icons, rgb: [3]u8, px_w: u16, px_h: u16) Allocator.Error!?svg.PixelSeries {
+        return self.rasterizeFrameSeries(&dot_dashed_frame_names, rgb, px_w, px_h, .contain);
     }
 
     /// Resolves a 2-column rotating vector spinner tinted with `color`.
@@ -557,6 +588,64 @@ pub const Icons = struct {
         return .{ .id = id, .cols = 1, .rows = rows };
     }
 
+    /// Resolves a 1-column rotating dashed-ring vector icon tinted with `color`.
+    /// Uses one native kitty animated image when `native_animation` is true,
+    /// and cycles cached static frames otherwise.
+    pub fn resolveRotate(
+        self: *Icons,
+        name: []const u8,
+        period_ms: u16,
+        now_ms: i64,
+        color: vaxis.Color,
+        palette: *const ui_spinner.Palette,
+        cell_size: vxfw.Size,
+    ) Allocator.Error!?Placement {
+        if (!self.enabled or !std.mem.eql(u8, name, "dot-dashed")) return null;
+        const gap_ms = rotateGapMs(period_ms);
+        if (!self.native_animation) {
+            return self.resolveCols(rotateFrameName(gap_ms, now_ms), 1, color, palette, cell_size);
+        }
+        const cell = effectiveCell(cell_size);
+        if (self.entries.items.len > 0 and
+            (self.cell_size.width != cell.width or self.cell_size.height != cell.height))
+        {
+            self.clearEntries();
+        }
+        self.cell_size = cell;
+        const px_w = @min(cell.width, max_canvas_px);
+        const px_h = @min(cell.height, max_canvas_px);
+        const rgb = colorToRgb(color, palette);
+        const fit = iconFit(name, false);
+        for (self.entries.items) |entry| {
+            if (entry.kind == .rotate and entry.gap_ms == gap_ms and entry.key.matches(name, rgb, px_w, px_h, fit)) {
+                return .{ .id = entry.id, .cols = 1, .rows = 1 };
+            }
+        }
+        if (self.entries.items.len >= max_entries) {
+            self.clearEntries();
+        }
+        const series = (try self.rasterizeRotateFrames(rgb, px_w, px_h)) orelse return null;
+        errdefer {
+            self.gpa.free(series.first);
+            for (series.extras) |frame| self.gpa.free(frame);
+            self.gpa.free(series.extras);
+        }
+        const name_copy = try self.gpa.dupe(u8, name);
+        errdefer self.gpa.free(name_copy);
+        const id = self.ids.next();
+        try self.appendEntry(.{
+            .id = id,
+            .kind = .rotate,
+            .key = .{ .name = name_copy, .rgb = rgb, .width = px_w, .height = px_h, .fit = fit },
+            .px_w = px_w,
+            .px_h = px_h,
+            .rgba = series.first,
+            .extra_frames = series.extras,
+            .gap_ms = gap_ms,
+        });
+        return .{ .id = id, .cols = 1, .rows = 1 };
+    }
+
     const transition_weights = [_][2]f64{
         .{ 1.0, 0.0 },
         .{ 0.6, 0.4 },
@@ -700,6 +789,16 @@ pub const Icons = struct {
                     entry.key.height,
                     &factors,
                     entry.key.fit,
+                )) orelse return false;
+                entry.rgba = series.first;
+                entry.extra_frames = series.extras;
+                return true;
+            },
+            .rotate => {
+                const series = (try self.rasterizeRotateFrames(
+                    entry.key.rgb,
+                    entry.key.width,
+                    entry.key.height,
                 )) orelse return false;
                 entry.rgba = series.first;
                 entry.extra_frames = series.extras;
@@ -907,6 +1006,31 @@ pub fn styleBackground(style: vaxis.Style, palette: *const ui_spinner.Palette) v
     if (style.bg != .default) return style.bg;
     if (palette.bg) |bg| return .{ .rgb = bg };
     return .{ .rgb = .{ 30, 34, 42 } };
+}
+
+/// Number of dots around `dot-dashed`.
+pub const dot_dashed_dots: usize = 12;
+
+/// Number of sub-step frames spanning one dot pitch of `dot-dashed`.
+pub const dot_dashed_frame_count: usize = 8;
+
+/// Returns the built-in vector icon name for a rotatable glyph, or null.
+pub fn rotateIconName(text: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, text, "\u{25cc}")) return "dot-dashed";
+    return null;
+}
+
+/// Frame delay in milliseconds for one sub-step of a rotating `dot-dashed` ring
+/// whose full 360-degree revolution takes `period_ms`.
+pub fn rotateGapMs(period_ms: u16) u16 {
+    const steps: u32 = dot_dashed_dots * dot_dashed_frame_count;
+    return @intCast(@max(16, @divFloor(@as(u32, period_ms) + steps / 2, steps)));
+}
+
+fn rotateFrameName(gap_ms: u16, now_ms: i64) []const u8 {
+    const step: i64 = @max(gap_ms, 1);
+    const index: usize = @intCast(@mod(@divFloor(now_ms, step), @as(i64, @intCast(dot_dashed_frame_count))));
+    return dot_dashed_frame_names[index];
 }
 
 /// Number of frames in a native kitty pulse animation cycle.
@@ -1152,29 +1276,50 @@ fn iconFit(name: []const u8, bleed: bool) svg.Fit {
     if (bleed) return .stretch;
     if (std.mem.eql(u8, name, "dot-filled") or
         std.mem.eql(u8, name, "dot-hollow") or
-        std.mem.eql(u8, name, "dot-dashed"))
+        std.mem.eql(u8, name, "dot-dashed") or
+        std.mem.startsWith(u8, name, "dot-dashed-"))
     {
         return .contain;
     }
     return .padded;
 }
 
-const dot_dashed_svg: []const u8 = blk: {
-    @setEvalBranchQuota(20_000);
-    const dots: usize = 12;
+const dot_dashed_frame_names = [dot_dashed_frame_count][]const u8{
+    "dot-dashed-0",
+    "dot-dashed-1",
+    "dot-dashed-2",
+    "dot-dashed-3",
+    "dot-dashed-4",
+    "dot-dashed-5",
+    "dot-dashed-6",
+    "dot-dashed-7",
+};
+
+const dot_dashed_frames: [dot_dashed_frame_count][]const u8 = blk: {
+    @setEvalBranchQuota(200_000);
+    var out: [dot_dashed_frame_count][]const u8 = undefined;
+    for (0..dot_dashed_frame_count) |frame| out[frame] = dotDashedSvg(frame);
+    break :blk out;
+};
+
+fn dotDashedSvg(comptime frame: usize) []const u8 {
     const cx: f64 = 6.0;
     const cy: f64 = 6.0;
     const r: f64 = 4.75;
     const dot_r: f64 = 0.75;
+    const pitch = std.math.tau / @as(f64, @floatFromInt(dot_dashed_dots));
+    const offset = pitch * @as(f64, @floatFromInt(frame)) / @as(f64, @floatFromInt(dot_dashed_frame_count));
     var body: []const u8 = "";
-    for (0..dots) |k| {
-        const angle = -std.math.pi / 2.0 + std.math.tau * @as(f64, @floatFromInt(k)) / @as(f64, @floatFromInt(dots));
+    for (0..dot_dashed_dots) |k| {
+        const angle = -std.math.pi / 2.0 + pitch * @as(f64, @floatFromInt(k)) + offset;
         const x = cx + r * @cos(angle);
         const y = cy + r * @sin(angle);
         body = body ++ std.fmt.comptimePrint("<circle cx=\"{d:.3}\" cy=\"{d:.3}\" r=\"{d:.3}\"/>", .{ x, y, dot_r });
     }
-    break :blk "<svg viewBox=\"0 0 12 12\" fill=\"currentColor\">" ++ body ++ "</svg>";
-};
+    return "<svg viewBox=\"0 0 12 12\" fill=\"currentColor\">" ++ body ++ "</svg>";
+}
+
+const dot_dashed_svg: []const u8 = dot_dashed_frames[0];
 
 const builtins = std.StaticStringMap([]const u8).initComptime(.{
     .{
@@ -1299,6 +1444,14 @@ const builtins = std.StaticStringMap([]const u8).initComptime(.{
             "<circle cx=\"6\" cy=\"6\" r=\"4.7\"/></svg>",
     },
     .{ "dot-dashed", dot_dashed_svg },
+    .{ "dot-dashed-0", dot_dashed_frames[0] },
+    .{ "dot-dashed-1", dot_dashed_frames[1] },
+    .{ "dot-dashed-2", dot_dashed_frames[2] },
+    .{ "dot-dashed-3", dot_dashed_frames[3] },
+    .{ "dot-dashed-4", dot_dashed_frames[4] },
+    .{ "dot-dashed-5", dot_dashed_frames[5] },
+    .{ "dot-dashed-6", dot_dashed_frames[6] },
+    .{ "dot-dashed-7", dot_dashed_frames[7] },
     .{
         "chevron-right",
         "<svg viewBox=\"0 0 12 24\" fill=\"none\" stroke=\"currentColor\" " ++
@@ -1574,6 +1727,43 @@ test "resolvePulse caches one native animated dot distinct from static dots" {
 
     try testing.expect(try cache.configure(false, &.{}));
     try testing.expectEqual(@as(?Placement, null), try cache.resolvePulse("dot-filled", 1400, color, &palette, cell));
+}
+
+test "resolveRotate caches a native rotating dashed ring and cycles static frames without native animation" {
+    var cache: Icons = .init(testing.allocator);
+    defer cache.deinit();
+    const palette: ui_spinner.Palette = .{};
+    const cell: vxfw.Size = .{ .width = 10, .height = 20 };
+    const color: vaxis.Color = .{ .rgb = .{ 0x88, 0xc0, 0xd0 } };
+
+    try testing.expectEqualStrings("dot-dashed", rotateIconName("\u{25cc}") orelse "");
+    try testing.expectEqual(@as(?[]const u8, null), rotateIconName("\u{25cf}"));
+    try testing.expectEqual(@as(u16, 50), rotateGapMs(4800));
+
+    const f0 = (try cache.resolveRotate("dot-dashed", 4800, 0, color, &palette, cell)).?;
+    const f1 = (try cache.resolveRotate("dot-dashed", 4800, 50, color, &palette, cell)).?;
+    const f8 = (try cache.resolveRotate("dot-dashed", 4800, 400, color, &palette, cell)).?;
+    try testing.expectEqual(@as(u16, 1), f0.cols);
+    try testing.expect(f0.id != f1.id);
+    try testing.expectEqual(f0.id, f8.id);
+
+    cache.native_animation = true;
+    const static_dot = (try cache.resolveCols("dot-dashed", 1, color, &palette, cell)).?;
+    const anim = (try cache.resolveRotate("dot-dashed", 4800, 0, color, &palette, cell)).?;
+    const again = (try cache.resolveRotate("dot-dashed", 4800, 200, color, &palette, cell)).?;
+    try testing.expectEqual(anim.id, again.id);
+    try testing.expect(anim.id != static_dot.id);
+    try testing.expect(cache.isAnimatedImage(anim.id));
+
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const cells = [_]vaxis.Cell{.{
+        .image = .{ .img_id = anim.id, .options = .{ .size = .{ .rows = 1, .cols = 1 } } },
+    }};
+    try cache.send(null, &out.writer, &cells);
+    try testing.expectEqual(dot_dashed_frame_count - 1, std.mem.count(u8, out.written(), "a=f,"));
+    try testing.expect(std.mem.find(u8, out.written(), "a=a,") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "z=50") != null);
 }
 
 test "resolveTransition uploads a one-shot variable-gap animation and replays on new trigger" {

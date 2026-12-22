@@ -37,7 +37,7 @@ pub const Span = struct {
     pub fn plainText(self: Span) ?[]const u8 {
         return switch (self.animation) {
             .frames => null,
-            .none, .pulse => self.text,
+            .none, .pulse, .rotate => self.text,
         };
     }
 };
@@ -212,11 +212,34 @@ fn pieceOf(
                     }
                 };
             },
+            .rotate => |period_ms| {
+                const whole = span.text;
+                const line = whole[0 .. std.mem.findScalar(u8, whole, '\n') orelse whole.len];
+                if (span.icon == null) if (tui_icons.rotateIconName(line)) |dot_name| if (frame.icons) |cache| {
+                    const fg = tui_icons.styleForeground(style, frame.palette);
+                    if (try cache.resolveRotate(
+                        dot_name,
+                        period_ms,
+                        frame.now_ms,
+                        fg,
+                        frame.palette,
+                        ctx.cell_size,
+                    )) |placed| {
+                        try key_spans.append(ctx.arena, .{
+                            .col = @intCast(@min(width, std.math.maxInt(u16))),
+                            .placed = placed,
+                        });
+                        text.appendAssumeCapacity(.{ .text = " ", .style = style });
+                        width += 1;
+                        continue;
+                    }
+                };
+            },
             .none => {},
         }
         const rendered_style = switch (span.animation) {
             .pulse => |period_ms| ui_spinner.pulseStyle(style, period_ms, frame.now_ms, frame.palette),
-            .none, .frames => style,
+            .none, .frames, .rotate => style,
         };
         const whole = span.text;
         const line = whole[0 .. std.mem.findScalar(u8, whole, '\n') orelse whole.len];

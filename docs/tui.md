@@ -131,9 +131,9 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 | `jobs.max_rows` | `1` | Running background job rows shown directly above a pane's editor before they collapse into one expandable summary row. Each job row shows clickable open (`↗`) and stop (`■`) buttons, and `jobs` mode shows the bound open and stop keys on the selected row. Set to `0` to hide the automatic strip. |
 | `key_hints` | `500` | Milliseconds before a pending key sequence opens a popup listing the next keys. `0` turns the popup off. |
 
-Each mark is a span one cell wide and uses the default color for its kind unless `role` is set. Static marks also accept `{ icon = "check", text = "✓", role? }` to render a named vector icon when the terminal supports the Kitty graphics protocol, falling back to `text` otherwise. `marks.running`, `marks.job`, and `marks.background` animate when `spinner` or `pulse` is set.
+Each mark is a span one cell wide and uses the default color for its kind unless `role` is set. Static marks also accept `{ icon = "check", text = "✓", role? }` to render a named vector icon when the terminal supports the Kitty graphics protocol, falling back to `text` otherwise. `marks.running`, `marks.job`, and `marks.background` animate when `spinner`, `pulse`, or `rotate` is set.
 
-A span in the TUI options can set `spinner` (seconds from `0.05` to `60`, showing each line of text as a frame) or `pulse` (seconds from `0.2` to `60`, modulating the span's color across a breathing cycle). Setting both on the same span is an error.
+A span in the TUI options can set `spinner` (seconds from `0.05` to `60`, showing each line of text as a frame), `pulse` (seconds from `0.2` to `60`, modulating the span's color across a breathing cycle), or `rotate` (seconds from `0.5` to `60`, rotating a supported vector icon such as `◌` through one full turn). Setting more than one animation on the same span is an error.
 
 ## Footer and editor borders
 

@@ -3403,13 +3403,22 @@ pub const Tui = struct {
         for (view.borders) |row| fastest = self.fastestIn(row, fastest);
         for (view.job_rows) |row| fastest = self.fastestIn(row.segments, fastest);
         const running = pane.feed.transcript.runningTools();
-        if (!self.isNativeAnimation(view.look.background.text, view.look.background.animation)) {
-            if (view.look.background.redrawInterval(&self.palette)) |bg_ms| {
-                for (running) |tool| {
-                    if (tool.visualState() != .background) continue;
-                    fastest = @min(bg_ms, fastest orelse bg_ms);
-                    break;
-                }
+        const bg_interval: ?u16 = switch (view.look.background.animation) {
+            .rotate => |period_ms| if (self.icons.enabled and !self.icons.native_animation and
+                ui_icons.rotateIconName(view.look.background.text) != null)
+                ui_icons.rotateGapMs(period_ms)
+            else
+                null,
+            else => if (!self.isNativeAnimation(view.look.background.text, view.look.background.animation))
+                view.look.background.redrawInterval(&self.palette)
+            else
+                null,
+        };
+        if (bg_interval) |bg_ms| {
+            for (running) |tool| {
+                if (tool.visualState() != .background) continue;
+                fastest = @min(bg_ms, fastest orelse bg_ms);
+                break;
             }
         }
         const held = for (pane.feed.transcript.presented_tools.items) |tool| {
@@ -3434,6 +3443,7 @@ pub const Tui = struct {
             .none => false,
             .frames => std.mem.eql(u8, text, ui_spinner.default.frames),
             .pulse => ui_icons.pulseIconName(text) != null,
+            .rotate => ui_icons.rotateIconName(text) != null,
         };
     }
 
@@ -3466,6 +3476,12 @@ pub const Tui = struct {
                     if (span.icon == null and self.isNativeAnimation(line, span.animation)) continue;
                     const fg = if (span.resolved) |style| style.fg else vaxis.Color.default;
                     break :blk ui_spinner.pulseInterval(p, &self.palette, fg);
+                },
+                .rotate => |p| blk: {
+                    const line = span.text[0 .. std.mem.findScalar(u8, span.text, '\n') orelse span.text.len];
+                    if (span.icon != null or !self.icons.enabled or self.icons.native_animation or
+                        ui_icons.rotateIconName(line) == null) continue;
+                    break :blk ui_icons.rotateGapMs(p);
                 },
             };
             fastest = @min(ms, fastest orelse ms);
@@ -10257,10 +10273,12 @@ test "spinners redraw at the fastest active interval and stop when none show" {
     try harness.endRun();
     try harness.apply(.{ .job_started = try makeJob(gpa, "s1/1", "call", "bash", "ls", 0) });
     harness.tui.pane.view.job_rows = &.{};
-    try testing.expectEqual(
-        tui_options.Look.default.background.redrawInterval(&harness.tui.palette),
-        harness.tui.spinInterval(),
-    );
+    try testing.expectEqual(@as(?u16, ui_icons.rotateGapMs(4800)), harness.tui.spinInterval());
+    harness.tui.icons.native_animation = true;
+    try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
+    harness.tui.icons.enabled = false;
+    harness.tui.icons.native_animation = false;
+    try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
     try harness.setOptions("{\"marks\":{\"background\":[\"a\\nb\",{\"spinner\":0.25}]}}");
     harness.tui.pane.view.job_rows = &.{};
     try testing.expectEqual(@as(?u16, 250), harness.tui.spinInterval());

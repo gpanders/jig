@@ -648,12 +648,12 @@ fn drawStatusIndicator(
         return 1;
     }
     const pulsing = state == .blocked;
-    if (opts.icons) |cache| if (col + ui_icons.icon_cols <= limit_col) {
+    if (opts.icons) |cache| if (col + 1 <= limit_col) {
         const fg = ui_icons.styleForeground(base_style, opts.palette);
         const placed = if (pulsing)
             try cache.resolvePulseRows("dot-filled", pulse_period_ms, icon_rows, fg, opts.palette, ctx.cell_size)
         else
-            try cache.resolveRows("dot-filled", icon_rows, fg, opts.palette, ctx.cell_size);
+            try cache.resolveGrid("dot-filled", 1, icon_rows, fg, opts.palette, ctx.cell_size);
         if (placed) |icon| {
             try icon_spans.append(ctx.arena, .{ .col = col, .placed = icon });
             for (0..icon.cols) |dx| {

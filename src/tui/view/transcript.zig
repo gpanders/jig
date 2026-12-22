@@ -987,6 +987,10 @@ const Item = struct {
                     try cache.resolvePulse(dot_name, period_ms, fg, self.palette, ctx.cell_size)
                 else
                     null,
+                .rotate => |period_ms| if (tui_icons.rotateIconName(anim.text)) |dot_name|
+                    try cache.resolveRotate(dot_name, period_ms, self.now_ms, fg, self.palette, ctx.cell_size)
+                else
+                    null,
                 .frames => |interval_ms| if (std.mem.eql(u8, anim.text, ui_spinner.default.frames))
                     try cache.resolveSpinner(interval_ms, self.now_ms, fg, self.palette, ctx.cell_size)
                 else

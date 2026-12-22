@@ -10,6 +10,8 @@ pub const Animation = union(enum) {
     frames: u16,
     /// `text` is literal text whose foreground color pulses over a `u16` ms cycle.
     pulse: u16,
+    /// `text` is a rotatable vector mark completing one full turn every `u16` ms.
+    rotate: u16,
 
     pub fn eql(a: Animation, b: Animation) bool {
         return std.meta.eql(a, b);

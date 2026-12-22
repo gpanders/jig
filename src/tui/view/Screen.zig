@@ -438,8 +438,9 @@ fn drawPaneStatusMark(
                 ctx.cell_size,
             ),
             .waiting => try cache.resolvePulseRows("dot-filled", 1400, bar_rows, color, self.palette, ctx.cell_size),
-            .failed, .done, .jobs, .idle => try cache.resolveRows(
+            .failed, .done, .jobs, .idle => try cache.resolveGrid(
                 "dot-filled",
+                1,
                 bar_rows,
                 color,
                 self.palette,
