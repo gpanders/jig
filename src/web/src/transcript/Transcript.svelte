@@ -16,14 +16,10 @@
   let edge = $state<HTMLElement>();
   let atEnd = $state(true);
   let lastTop = 0;
-  let lastBelow = 0;
   let building = false;
 
-  const below = () => view.scrollHeight - view.scrollTop - view.clientHeight;
-
   function measure() {
-    lastBelow = below();
-    atEnd = lastBelow < 40;
+    atEnd = view.scrollHeight - view.scrollTop - view.clientHeight < 40;
     if (atEnd) pane.unseen = false;
   }
 
@@ -42,10 +38,7 @@
     if (pane.pinned) {
       view.scrollTop = view.scrollHeight;
       lastTop = view.scrollTop;
-    } else if (below() > lastBelow && !pane.expanding) {
-      pane.unseen = true;
     }
-    pane.expanding = false;
     measure();
     if (atEnd) pane.pinned = true;
   }
@@ -53,16 +46,21 @@
   // A transcript that starts again shows its end.
   let lastTranscript = pane.feed.transcript;
   let lastResets = lastTranscript.resets;
+  let lastOutputs = lastTranscript.outputs;
 
   $effect.pre(() => {
     const current = transcript;
     const resets = current.resets;
+    const outputs = current.outputs;
     if (current !== lastTranscript || resets !== lastResets) {
       lastTranscript = current;
       lastResets = resets;
       pane.pinned = true;
       pane.unseen = false;
+    } else if (outputs !== lastOutputs && !pane.pinned) {
+      pane.unseen = true;
     }
+    lastOutputs = outputs;
   });
 
   $effect(() => {

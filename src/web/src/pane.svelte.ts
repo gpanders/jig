@@ -35,10 +35,8 @@ export class Pane {
   attachments = $state<Attachment[]>([]);
   /** Whether the view follows the end of the transcript. */
   pinned = $state(true);
-  /** Whether output arrived below the view since the user scrolled up. */
+  /** Whether the model sent output since the user scrolled up. */
   unseen = $state(false);
-  /** Whether the next growth of the transcript comes from content that the user expanded. */
-  expanding = false;
   /** The pane's element, which holds its transcript or surface body. */
   element: HTMLElement | null = null;
   #submitting = false;
@@ -53,7 +51,6 @@ export class Pane {
   /** Keeps the scroll position while content that the user expands grows. */
   expand() {
     this.pinned = false;
-    this.expanding = true;
   }
 
   /** Shows the agent `agent`, of the session that `connection` connects to, in place of the current view. */

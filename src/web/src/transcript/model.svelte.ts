@@ -538,6 +538,8 @@ export class Transcript {
   items = $state<Item[]>([]);
   /** Whether a replay is in progress. Its messages build when it ends. */
   replaying = $state(false);
+  /** Counts the text, thinking, and tool results that arrive outside a replay. Hidden thinking does not count. */
+  outputs = $state(0);
   /** Older chunks that wait to be built, or -1 when there are none and none to fetch. */
   older = $state(-1);
   /** Increments on each change of the older history, so that the edge observer checks again. */
@@ -596,7 +598,10 @@ export class Transcript {
     if (message.method === "replay_started") return this.#replayStart(message.params.prepend);
     if (message.method === "replay_ended") return this.#replayEnd(message.params.cursor);
     if (this.#buffer) this.#buffer.push(message);
-    else this.#main.handle(message);
+    else {
+      this.#main.handle(message);
+      if (isOutput(message)) this.outputs += 1;
+    }
   }
 
   clear() {
@@ -709,6 +714,14 @@ export class Transcript {
     main.release();
     this.resets += 1;
     this.#countOlder();
+  }
+}
+
+function isOutput(message: Built) {
+  switch (message.method) {
+    case "text_delta": case "tool_result": return true;
+    case "thinking_delta": return app.options.thinking !== "hidden";
+    default: return false;
   }
 }
 

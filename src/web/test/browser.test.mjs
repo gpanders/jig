@@ -501,6 +501,29 @@ test("tall tool output scrolls in a region with a footer that shows all of it", 
   await until(`document.querySelectorAll(".tool").length === 2 && !document.querySelector(".jump")`);
 });
 
+test("opening a call does not show the new output button, and a reply does", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, "$ seq 1 200")`);
+  await until(`paneText(0).includes("done") && document.querySelector(".tool .toggle")`);
+  await evaluate(`document.querySelector(".tool .toggle").click()`);
+  await until(`document.querySelector(".tool .output .footer")`);
+  await evaluate(`send(0, "$ seq 1 300")`);
+  await until(`document.querySelectorAll(".tool .toggle").length === 2 && paneText(0).split("done").length === 3`);
+  const frames = () => evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve))))`);
+  const label = `document.querySelector(".jump")?.textContent.trim()`;
+  await evaluate(`document.querySelector("#transcript").scrollTop = 0`);
+  await until(`${label} === "↓ Jump to bottom"`);
+  await frames();
+  await evaluate(`[...document.querySelectorAll(".tool .toggle")].at(-1).click()`);
+  await until(`document.querySelectorAll(".tool .output").length === 2`);
+  await frames();
+  assert.equal(await evaluate(label), "↓ Jump to bottom");
+
+  await evaluate(`send(0, "$ sleep 0.3; echo hi")`);
+  await evaluate(`document.querySelector("#transcript").scrollTop = 0`);
+  await until(`${label} === "↓ New output"`);
+});
+
 test("short tool output has no footer", { skip }, async () => {
   await load();
   await evaluate(`send(0, "$ echo hi")`);
