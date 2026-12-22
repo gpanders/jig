@@ -197,7 +197,7 @@ jig.models.catalog = {
 jig.models.catalog = nil -- disable
 ```
 
-Jig reads the models.dev form: providers by name, each with models by id, each with `limit.context`, `limit.output`, `cost.input`, `cost.output`, `cost.cache_read`, `cost.cache_write`, `modalities.input`, `modalities.output`, and `reasoning`. A custom `parse(doc)` returns models by name as in a [catalog](#catalogs). A name of the form `provider/id` sets the provider, and a name without a `/` matches any provider.
+Jig reads the models.dev form: providers by name, each with models by id, each with `limit.context`, `limit.output`, `cost.input`, `cost.output`, `cost.cache_read`, `cost.cache_write`, `modalities.input`, `modalities.output`, `reasoning`, and `reasoning_options`. A custom `parse(doc)` returns models by name as in a [catalog](#catalogs). A name of the form `provider/id` sets the provider, and a name without a `/` matches any provider.
 
 The global catalog fills only missing fields: `cost`, `context_window`, `max_output`, `images`, `cache_ttl`, and `levels`. A value from a built-in provider, the provider's own catalog, or `init.lua` always wins. A model that the metadata marks as reasoning takes the default levels of its API shape. Jig leaves out a remote model whose metadata lists no text output, such as an embedding or speech model. A model that the metadata does not list stays available.
 

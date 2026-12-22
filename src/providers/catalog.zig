@@ -349,6 +349,7 @@ pub const ModelMeta = struct {
     cost: ?meter.Cost = null,
     images: bool = false,
     reasoning: bool = false,
+    reasoning_toggle: bool = false,
     levels: config.Levels = .{},
     cache_ttl: ?u32 = null,
     non_text_output: bool = false,
@@ -371,11 +372,13 @@ pub fn parseModelsDev(
     const Limits = struct { context: ?u32 = null, output: ?u32 = null };
     const Costs = struct { input: ?f64 = null, output: ?f64 = null, cache_read: ?f64 = null, cache_write: ?f64 = null };
     const Modalities = struct { input: ?[]const []const u8 = null, output: ?[]const []const u8 = null };
+    const ReasoningOption = struct { type: ?[]const u8 = null, values: ?[]const []const u8 = null };
     const Item = struct {
         limit: ?Limits = null,
         cost: ?Costs = null,
         modalities: ?Modalities = null,
         reasoning: ?bool = null,
+        reasoning_options: ?[]const ReasoningOption = null,
     };
     const Form = std.json.ArrayHashMap(struct { models: ?std.json.ArrayHashMap(Item) = null });
     var scratch_state: std.heap.ArenaAllocator = .init(gpa);
@@ -411,10 +414,36 @@ pub fn parseModelsDev(
                 meta.non_text_output = output.len > 0 and !contains(output, "text");
             }
             meta.reasoning = item.reasoning orelse false;
+            if (item.reasoning_options) |options| applyReasoningOptions(options, &meta);
             try entries.append(arena, meta);
         }
     }
     return .{ .entries = entries.items };
+}
+
+fn applyReasoningOptions(options: anytype, meta: *ModelMeta) void {
+    for (options) |option| {
+        const kind = option.type orelse continue;
+        if (std.mem.eql(u8, kind, "toggle")) {
+            meta.reasoning_toggle = true;
+            continue;
+        }
+        if (!std.mem.eql(u8, kind, "effort")) continue;
+        const values = option.values orelse continue;
+        if (contains(values, "none")) meta.levels.off = "none";
+        if (contains(values, "low")) {
+            meta.levels.low = "low";
+        } else if (contains(values, "minimal")) {
+            meta.levels.low = "minimal";
+        }
+        if (contains(values, "medium")) meta.levels.medium = "medium";
+        if (contains(values, "high")) meta.levels.high = "high";
+        if (contains(values, "max")) {
+            meta.levels.max = "max";
+        } else if (contains(values, "xhigh")) {
+            meta.levels.max = "xhigh";
+        }
+    }
 }
 
 fn devCost(costs: anytype) ?meter.Cost {
@@ -485,12 +514,17 @@ fn mergeMeta(model: config.Model, matched: *const ModelMeta, shape: models.Shape
     if (out.max_output == null) out.max_output = matched.max_output;
     if (!out.images) out.images = matched.images;
     if (out.cache_ttl == null) out.cache_ttl = matched.cache_ttl;
-    if (levelsEmpty(out.levels)) out.levels = if (!levelsEmpty(matched.levels))
-        matched.levels
-    else if (matched.reasoning)
-        defaultLevels(shape)
-    else
-        .{};
+    if (levelsEmpty(out.levels)) {
+        out.levels = if (!levelsEmpty(matched.levels))
+            matched.levels
+        else if (matched.reasoning)
+            defaultLevels(shape)
+        else
+            .{};
+        if (shape == .anthropic_messages and matched.reasoning_toggle and out.levels.off == null) {
+            out.levels.off = "disabled";
+        }
+    }
     return out;
 }
 
@@ -565,11 +599,14 @@ fn metaRank(entry: *const ModelMeta, provider_name: []const u8, model_id: []cons
         if (exactId(entry, model_id, hint.bare)) return 2;
         if (fuzzyId(entry, model_id, hint.bare)) return 3;
     }
-    if (std.mem.eql(u8, entry.id, hint.bare)) {
+    if (std.mem.eql(u8, entry.id, model_id)) {
         return if (preferredIndex(entry.provider)) |idx| 4 + idx else 7;
     }
-    if (idsMatch(entry.id, hint.bare)) {
+    if (std.mem.eql(u8, entry.id, hint.bare)) {
         return if (preferredIndex(entry.provider)) |idx| 8 + idx else 11;
+    }
+    if (fuzzyId(entry, model_id, hint.bare)) {
+        return if (preferredIndex(entry.provider)) |idx| 12 + idx else 15;
     }
     return null;
 }
@@ -1009,6 +1046,85 @@ test "the models.dev catalog parser extracts limits, prices and modalities" {
     try testing.expectEqual(8000, findMeta(meta, "beta", "small").?.context_window);
     try testing.expectError(error.Invalid, parseModelsDev(testing.allocator, arena, "[]", &reason));
     try testing.expectEqualStrings("it is not a list of models in the models.dev form", reason);
+}
+
+test "the models.dev catalog parser extracts reasoning options and toggles" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reason: []const u8 = "";
+    const body =
+        \\{
+        \\  "anthropic": {"models": {
+        \\    "claude-toggle": {
+        \\      "reasoning": true,
+        \\      "reasoning_options": [
+        \\        {"type": "toggle"},
+        \\        {"type": "effort", "values": ["low", "medium", "high", "xhigh", "max"]}
+        \\      ]
+        \\    },
+        \\    "claude-always": {
+        \\      "reasoning": true,
+        \\      "reasoning_options": [
+        \\        {"type": "effort", "values": ["low", "medium", "high", "xhigh", "max"]}
+        \\      ]
+        \\    }
+        \\  }},
+        \\  "openai": {"models": {
+        \\    "gpt-x": {
+        \\      "reasoning": true,
+        \\      "reasoning_options": [
+        \\        {"type": "effort", "values": ["none", "minimal", "medium", "high", "xhigh"]}
+        \\      ]
+        \\    }
+        \\  }},
+        \\  "other": {"models": {
+        \\    "m": {
+        \\      "reasoning": true,
+        \\      "reasoning_options": [
+        \\        {"type": "effort", "values": ["low", "high"]}
+        \\      ]
+        \\    }
+        \\  }},
+        \\  "workers": {"models": {
+        \\    "@ns/org/m": {
+        \\      "reasoning": true,
+        \\      "reasoning_options": [
+        \\        {"type": "toggle"},
+        \\        {"type": "effort", "values": ["low", "high", "max"]}
+        \\      ]
+        \\    }
+        \\  }}
+        \\}
+    ;
+    const meta = try parseModelsDev(testing.allocator, arena, body, &reason);
+    const list = [_]config.Model{
+        .{ .name = "ct", .id = "claude-toggle", .shape = .anthropic_messages },
+        .{ .name = "ca", .id = "claude-always", .shape = .anthropic_messages },
+        .{ .name = "gx", .id = "gpt-x", .shape = .openai_responses },
+        .{ .name = "wm", .id = "@ns/org/m", .shape = .chat_completions },
+    };
+    const out = try enrich(arena, "gateway", .chat_completions, &list, meta);
+
+    try testing.expectEqualStrings("disabled", out[0].levels.off.?);
+    try testing.expectEqualStrings("low", out[0].levels.low.?);
+    try testing.expectEqualStrings("max", out[0].levels.max.?);
+
+    try testing.expectEqual(@as(?[]const u8, null), out[1].levels.off);
+    try testing.expectEqualStrings("low", out[1].levels.low.?);
+    try testing.expectEqualStrings("max", out[1].levels.max.?);
+
+    try testing.expectEqualStrings("none", out[2].levels.off.?);
+    try testing.expectEqualStrings("minimal", out[2].levels.low.?);
+    try testing.expectEqualStrings("medium", out[2].levels.medium.?);
+    try testing.expectEqualStrings("high", out[2].levels.high.?);
+    try testing.expectEqualStrings("xhigh", out[2].levels.max.?);
+
+    try testing.expectEqual(@as(?[]const u8, null), out[3].levels.off);
+    try testing.expectEqualStrings("low", out[3].levels.low.?);
+    try testing.expectEqual(@as(?[]const u8, null), out[3].levels.medium);
+    try testing.expectEqualStrings("high", out[3].levels.high.?);
+    try testing.expectEqualStrings("max", out[3].levels.max.?);
 }
 
 test "enrichment fills only unset fields and never overwrites explicit ones" {
