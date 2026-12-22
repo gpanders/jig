@@ -314,8 +314,6 @@ const DisplayStack = struct {
 const Rule = struct {
     text: []const u8,
     theme: *const Theme = &view_theme.default,
-    icons: ?*tui_icons.Icons = null,
-    palette: *const ui_spinner.Palette = &.{},
 
     fn widget(self: *const Rule) vxfw.Widget {
         return .{ .userdata = @constCast(self), .drawFn = draw };
@@ -325,7 +323,7 @@ const Rule = struct {
         const self: *const Rule = @ptrCast(@alignCast(ptr));
         const width = ctx.max.width orelse 0;
         const label = try ctx.arena.print(" {s} ", .{self.text});
-        return drawRule(ctx, self.widget(), self.theme, width, label, self.icons, self.palette);
+        return drawRule(ctx, self.widget(), self.theme, width, label);
     }
 };
 
@@ -335,35 +333,13 @@ fn drawRule(
     active_theme: *const Theme,
     width: u16,
     label: []const u8,
-    icons: ?*tui_icons.Icons,
-    palette: *const ui_spinner.Palette,
 ) std.mem.Allocator.Error!vxfw.Surface {
     const rule = try vxfw.Surface.init(ctx.arena, widget, .{ .width = width, .height = 1 });
     const style = active_theme.role(.muted);
     const label_chars = std.unicode.utf8CountCodepoints(label) catch label.len;
     const start_col: u16 = @intCast((width -| label_chars) / 2);
-    const fg = tui_icons.styleForeground(style, palette);
-    const wave_up: ?tui_icons.Placement = if (icons) |cache|
-        try cache.resolveBleed("rule-wave-up", 1, fg, palette, ctx.cell_size)
-    else
-        null;
-    const wave_down: ?tui_icons.Placement = if (icons) |cache|
-        try cache.resolveBleed("rule-wave-down", 1, fg, palette, ctx.cell_size)
-    else
-        null;
-    const wave: ?[2]u32 = if (wave_up) |up| if (wave_down) |down| .{ up.id, down.id } else null else null;
-    if (wave) |ids| {
-        @memset(rule.buffer, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
-        for (0..start_col) |c| {
-            rule.buffer[c].image = .{
-                .img_id = ids[c % 2],
-                .options = .{ .size = .{ .rows = 1, .cols = 1 } },
-            };
-        }
-    } else {
-        for (0..width) |col| {
-            rule.writeCell(@intCast(col), 0, .{ .char = .{ .grapheme = "\u{2500}", .width = 1 }, .style = style });
-        }
+    for (0..width) |col| {
+        rule.writeCell(@intCast(col), 0, .{ .char = .{ .grapheme = "\u{2500}", .width = 1 }, .style = style });
     }
     var col: u16 = start_col;
     var offset: usize = 0;
@@ -373,14 +349,6 @@ fn drawRule(
         rule.writeCell(col, 0, .{ .char = .{ .grapheme = label[offset..end], .width = 1 }, .style = style });
         offset = end;
         col += 1;
-    }
-    if (wave) |ids| {
-        for (col..width) |c| {
-            rule.buffer[c].image = .{
-                .img_id = ids[c % 2],
-                .options = .{ .size = .{ .rows = 1, .cols = 1 } },
-            };
-        }
     }
     return rule;
 }
@@ -872,18 +840,16 @@ const Item = struct {
         if (!self.separator or surface.size.height == 0) return surface;
         const width = surface.size.width;
         const children = try arena.alloc(vxfw.SubSurface, if (self.decorations) 2 else 1);
-        // Row 0 is blank above the rule, row 1 is the rule, row 2 is surface's blank separator row.
         children[0] = .{ .origin = .{ .row = 2, .col = 0 }, .surface = surface };
         if (self.decorations) {
             const time = self.zone(divider.time);
-            // The cells point into the label until the frame ends.
             const label = if (divider.new_day)
                 try arena.print(" {d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2} ", .{
                     time.year, time.month, time.day, time.hour, time.minute,
                 })
             else
                 try arena.print(" {d:0>2}:{d:0>2} ", .{ time.hour, time.minute });
-            const rule = try drawRule(ctx, self.widget(), self.theme, width, label, self.icons, self.palette);
+            const rule = try drawRule(ctx, self.widget(), self.theme, width, label);
             children[1] = .{ .origin = .{ .row = 1, .col = 0 }, .surface = rule };
         }
         return .{
@@ -1033,8 +999,6 @@ const Item = struct {
                 rule.* = .{
                     .text = try formatCompaction(arena, done),
                     .theme = self.theme,
-                    .icons = self.icons,
-                    .palette = self.palette,
                 };
                 return rule.widget();
             },

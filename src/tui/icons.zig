@@ -1323,18 +1323,6 @@ const dot_dashed_svg: []const u8 = dot_dashed_frames[0];
 
 const builtins = std.StaticStringMap([]const u8).initComptime(.{
     .{
-        "rule-wave-up",
-        "<svg viewBox=\"0 0 12 24\" fill=\"none\" stroke=\"currentColor\" " ++
-            "stroke-width=\"1.2\" stroke-linecap=\"butt\">" ++
-            "<path d=\"M0 12C3 10.2 9 10.2 12 12\"/></svg>",
-    },
-    .{
-        "rule-wave-down",
-        "<svg viewBox=\"0 0 12 24\" fill=\"none\" stroke=\"currentColor\" " ++
-            "stroke-width=\"1.2\" stroke-linecap=\"butt\">" ++
-            "<path d=\"M0 12C3 13.8 9 13.8 12 12\"/></svg>",
-    },
-    .{
         "copy",
         svg24(
             "<rect x=\"8.5\" y=\"8.5\" width=\"11.5\" height=\"11.5\" rx=\"2.2\"/>" ++
