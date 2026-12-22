@@ -485,6 +485,8 @@ pub const ToolEntry = struct {
     name: []const u8,
     summary: []const u8,
     result_summary: []const u8 = "",
+    /// The text of the result, without part titles.
+    output: []const u8 = "",
     is_error: bool = false,
 };
 
@@ -554,6 +556,7 @@ pub const ReplayCollector = struct {
                     for (self.cur_tools.items) |*tool| {
                         if (std.mem.eql(u8, tool.id, res.call_id)) {
                             tool.result_summary = try blockText(self.arena, res.summary);
+                            tool.output = try bodyText(self.arena, res.body);
                             tool.is_error = res.is_error;
                             break;
                         }
@@ -592,6 +595,17 @@ pub const ReplayCollector = struct {
 
 fn blockText(arena: Allocator, block: protocol.Block) Allocator.Error![]const u8 {
     return arena.dupe(u8, block.text);
+}
+
+fn bodyText(arena: Allocator, body: protocol.Body) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (body) |part| {
+        const text = part.bundle.plainText();
+        if (text.len == 0) continue;
+        if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') try out.append(arena, '\n');
+        try out.appendSlice(arena, text);
+    }
+    return out.items;
 }
 
 /// Subscribes to `agent_id`, replays up to `limit` journal items, and returns
@@ -1109,6 +1123,10 @@ test "ReplayCollector reconstructs turns from replies and optionally collects to
         .call_id = "c1",
         .is_error = false,
         .summary = .{ .text = "ok" },
+        .body = &.{
+            .{ .title = "out", .bundle = try .initPlain(arena, "first\n") },
+            .{ .bundle = try .initPlain(arena, "second") },
+        },
         .time = 25,
     } });
     try col.apply(.{ .post = .{ .name = "watcher.done", .text = "done", .origin = .client, .time = 26 } });
@@ -1122,6 +1140,7 @@ test "ReplayCollector reconstructs turns from replies and optionally collects to
     try testing.expectEqual(@as(usize, 1), turns[1].tools.len);
     try testing.expectEqualStrings("bash", turns[1].tools[0].name);
     try testing.expectEqualStrings("ok", turns[1].tools[0].result_summary);
+    try testing.expectEqualStrings("first\nsecond", turns[1].tools[0].output);
     try testing.expectEqual(Turn.Role.post, turns[2].role);
     try testing.expectEqualStrings("watcher.done", turns[2].name);
     try testing.expectEqual(protocol.PostOrigin.client, turns[2].origin.?);

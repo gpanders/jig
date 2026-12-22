@@ -992,7 +992,7 @@ const TailOpts = struct {
             .agent = .{ .value = "N", .help = "target agent number (default: 0 / root)" },
             .turns = .{ .value = "N", .help = "number of trailing turns to print (default: 4, 0 = all)" },
             .limit = .{ .value = "N", .help = "maximum journal records to replay (default: 60)" },
-            .tools = .{ .help = "include tool calls and result summaries" },
+            .tools = .{ .help = "include tool calls and their output" },
             .timeout = .{ .value = "SEC", .help = "RPC timeout in seconds (default: 10)" },
             .json = .{ .help = "output JSON object" },
         },
@@ -1066,6 +1066,9 @@ fn cmdTail(ctx: *Context, args: []const []const u8) !u8 {
         for (turn.tools) |tool| {
             const mark = if (tool.is_error) "err" else "ok";
             try ctx.stdout.print("  tool {s} ({s}): {s}\n", .{ tool.name, mark, tool.summary });
+            if (tool.output.len == 0) continue;
+            var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, tool.output, "\n"), '\n');
+            while (lines.next()) |line| try ctx.stdout.print("    {s}\n", .{line});
         }
     }
     return exit_ok;
@@ -1650,6 +1653,14 @@ test "jig session lifecycle end-to-end against a real fake-model core" {
     const tail_res = try runInMemory(arena, io, &env, work, jig_exe, "", &.{ "tail", st.id, "--turns=4", "--json" });
     try testing.expectEqual(exit_ok, tail_res.code);
     try testing.expect(std.mem.find(u8, tail_res.stdout, "hello from cli") != null);
+
+    const tool_res = try runInMemory(arena, io, &env, work, jig_exe, "", &.{
+        "send", st.id, "$ printf 'one\\ntwo\\n'", "--wait", "--timeout=10",
+    });
+    try testing.expectEqual(exit_ok, tool_res.code);
+    const tools_res = try runInMemory(arena, io, &env, work, jig_exe, "", &.{ "tail", st.id, "--tools" });
+    try testing.expectEqual(exit_ok, tools_res.code);
+    try testing.expect(std.mem.find(u8, tools_res.stdout, "\n    one\n    two\n") != null);
 
     const wait_res = try runInMemory(arena, io, &env, work, jig_exe, "", &.{
         "wait", st.id, "--until=quiescent", "--timeout", "5", "--json",
