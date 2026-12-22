@@ -394,7 +394,7 @@ const OpenCall = struct {
     }
 };
 
-/// A button of an open call: the height toggle or the copy icon of a part.
+/// An open call's button: the height toggle or a part's copy icon.
 const Button = struct {
     place: Place,
     action: Action,
@@ -454,9 +454,10 @@ fn copyPart(ctx: *vxfw.EventContext, tool: *const transcripts.ToolResult, part: 
 fn typedCall(arena: std.mem.Allocator, tool: *const transcripts.ToolResult) std.mem.Allocator.Error![]const u8 {
     const block = tool.call_expanded;
     if (block.runs.len == 0) return tool.call.text;
+    const limit = if (tool.call_typed_len > 0) tool.call_typed_len else block.text.len;
     var out: std.ArrayList(u8) = .empty;
     for (block.runs) |run| {
-        if (run.start >= tool.call_typed_len) break;
+        if (run.start >= limit) break;
         if (!run.style.prefix) try out.appendSlice(arena, block.slice(run));
     }
     return out.items;
@@ -501,9 +502,9 @@ const ActionButton = struct {
 };
 
 /// Draws an expanded body inside a box. Bodies taller than `rows` scroll from
-/// `scroll` with an inner scrollbar unless expanded to full height. When `call`
-/// fits in half of `rows`, it stays pinned at the top while only the result
-/// scrolls.
+/// `scroll` with a right-border scrollbar unless expanded to full height. When
+/// `call` fits in half of `rows`, it stays pinned at the top while only the
+/// result scrolls.
 const Region = struct {
     body: Body,
     rows: u16,
@@ -674,33 +675,13 @@ const Region = struct {
             .{ .origin = .{ .row = -@as(i17, scroll), .col = 1 }, .surface = body },
         });
         self.start = row;
-        try sides(ctx.arena, &children, width, row, visible, style);
-        var strip = try vxfw.Surface.init(ctx.arena, decoration, .{ .width = strip_columns, .height = visible });
-        var bar = try vxfw.Surface.init(ctx.arena, decoration, .{ .width = 1, .height = visible });
-        @memset(bar.buffer, .{ .char = .{ .grapheme = "\u{2502}", .width = 1 }, .style = style });
-        if (visible > 0 and self.max > 0) {
-            const thumb = thumbOf(visible, height, scroll);
-            const painted = if (self.icons) |cache|
-                try tui_icons.paintScrollbar(
-                    cache,
-                    self.palette,
-                    ctx.cell_size,
-                    &bar,
-                    0,
-                    thumb.top,
-                    thumb.len,
-                    self.theme.scrollbar,
-                    false,
-                )
-            else
-                false;
-            if (!painted) {
-                @memset(bar.buffer[thumb.top..][0..thumb.len], .{
-                    .char = .{ .grapheme = "\u{2503}", .width = 1 },
-                    .style = self.theme.scrollbar,
-                });
-            }
+        if (visible > 0) {
+            const left_side = try vxfw.Surface.init(ctx.arena, decoration, .{ .width = 1, .height = visible });
+            @memset(left_side.buffer, .{ .char = .{ .grapheme = "\u{2502}", .width = 1 }, .style = style });
+            children.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = 0 }, .surface = left_side });
         }
+        var strip = try vxfw.Surface.init(ctx.arena, decoration, .{ .width = strip_columns, .height = visible });
+        const bar = try self.rightBorder(ctx, visible, height, scroll, style);
         try paintDiffMargins(
             ctx.arena,
             &children,
@@ -738,7 +719,43 @@ const Region = struct {
         };
     }
 
-    /// The copy button of `part` in the strip, on the row `row` of the box.
+    fn rightBorder(
+        self: *const Region,
+        ctx: vxfw.DrawContext,
+        visible: u16,
+        height: u16,
+        scroll: u16,
+        style: vaxis.Style,
+    ) std.mem.Allocator.Error!vxfw.Surface {
+        var bar = try vxfw.Surface.init(ctx.arena, decoration, .{ .width = 1, .height = visible });
+        @memset(bar.buffer, .{ .char = .{ .grapheme = "\u{2502}", .width = 1 }, .style = style });
+        if (visible > 0 and self.max > 0) {
+            const thumb = thumbOf(visible, height, scroll);
+            const painted = if (self.icons) |cache|
+                try tui_icons.paintScrollbar(
+                    cache,
+                    self.palette,
+                    ctx.cell_size,
+                    &bar,
+                    0,
+                    thumb.top,
+                    thumb.len,
+                    self.theme.scrollbar,
+                    false,
+                )
+            else
+                false;
+            if (!painted) {
+                @memset(bar.buffer[thumb.top..][0..thumb.len], .{
+                    .char = .{ .grapheme = "\u{2503}", .width = 1 },
+                    .style = self.theme.scrollbar,
+                });
+            }
+        }
+        return bar;
+    }
+
+    /// Copy button for `part` in the strip on row `row` of the box.
     fn copyButton(
         self: *const Region,
         ctx: vxfw.DrawContext,
@@ -805,7 +822,7 @@ const Region = struct {
         }
     }
 
-    /// The lines of the shown output, or null for a diff or no output.
+    /// Shown output line count, or null for a diff or empty output.
     fn lineCount(tool: *const transcripts.ToolResult) ?usize {
         const output = std.mem.trimEnd(u8, tool.shownOutput(), "\n");
         if (output.len == 0) return null;
@@ -965,7 +982,7 @@ const Header = struct {
     place: ?Place = null,
     icons: ?*tui_icons.Icons = null,
     palette: *const ui_spinner.Palette = &.{},
-    /// Expand-all toggle icon for tall open bodies and whether all rows are shown.
+    /// Collapse button shown on the header when a tall body is expanded to full height.
     collapse: ?Place = null,
 
     fn widget(self: *const Header) vxfw.Widget {

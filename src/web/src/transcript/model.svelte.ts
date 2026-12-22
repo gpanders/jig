@@ -719,8 +719,11 @@ export class Transcript {
 
 function isOutput(message: Built) {
   switch (message.method) {
-    case "text_delta": case "tool_result": return true;
+    case "text_delta": case "tool_result": case "display": case "post": return true;
     case "thinking_delta": return app.options.thinking !== "hidden";
+    case "reply":
+      return Boolean(message.params.text.trim()) ||
+        (Boolean(message.params.thinking.trim()) && app.options.thinking !== "hidden");
     default: return false;
   }
 }

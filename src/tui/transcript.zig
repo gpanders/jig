@@ -932,6 +932,7 @@ pub const Transcript = struct {
         tool.call = call.summary;
         tool.call_expanded.deinit(self.gpa);
         tool.call_expanded = .{};
+        tool.call_typed_len = 0;
         if (tool.call_tokens.len > 0) self.gpa.free(tool.call_tokens);
         tool.call_tokens = &.{};
         tool.call_markdown = false;
@@ -1009,11 +1010,11 @@ pub const Transcript = struct {
         }
     }
 
-    /// Whether `event` is output that counts as new: text, thinking, or a
-    /// tool result. Hidden thinking does not count.
+    /// Whether `event` appends new visible content to the transcript.
+    /// Hidden thinking does not count.
     pub fn isOutput(self: *const Transcript, event: protocol.Message) bool {
         return switch (event) {
-            .text_delta, .tool_result => true,
+            .text_delta, .tool_result, .display, .post => true,
             .thinking_delta => self.thinking != .hidden,
             .reply => |reply| reply.text.len > 0 or (reply.thinking.len > 0 and self.thinking != .hidden),
             else => false,
@@ -3056,13 +3057,33 @@ test "tool visualState transitions through pending, running, background, and set
     try testing.expectEqual(ToolResult.VisualState.running, tool.visualState());
     try testing.expect(tool.revision != rev_before);
 
-    transcript.apply(try makeResult(gpa, "c1", "started", "", false));
-    tool.held = .none;
     transcript.startJob("c1", null, null, &.{}, null);
+    try testing.expectEqual(ToolResult.VisualState.background, tool.visualState());
+
+    transcript.apply(try makeResult(gpa, "c1", "started", "", false));
+    tool.held = .running;
+    try testing.expectEqual(ToolResult.VisualState.background, tool.visualState());
+    tool.held = .none;
     try testing.expectEqual(ToolResult.VisualState.background, tool.visualState());
 
     transcript.endJob("c1", .completed, 0, &.{}, 500);
     try testing.expectEqual(ToolResult.VisualState.ok, tool.visualState());
+}
+
+test "isOutput counts display and post as new visible content" {
+    var transcript: Transcript = .init(testing.allocator);
+    defer transcript.deinit();
+    try testing.expect(transcript.isOutput(.{ .display = .{ .parts = &.{}, .time = 1 } }));
+    try testing.expect(transcript.isOutput(.{ .post = .{
+        .text = "hi",
+        .origin = .agent,
+        .name = "",
+        .from_agent = "s/1",
+        .time = 2,
+    } }));
+    try testing.expect(!transcript.isOutput(.{ .thinking_delta = "hidden" }));
+    transcript.setThinking(.collapsed);
+    try testing.expect(transcript.isOutput(.{ .thinking_delta = "shown" }));
 }
 
 test "tool_group_min keeps runs shorter than the threshold uncollapsed in settled and active groups" {

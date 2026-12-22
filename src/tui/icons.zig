@@ -123,6 +123,7 @@ pub const Icons = struct {
 
     pub fn deinit(self: *Icons) void {
         self.clearEntries();
+        for (self.retired_ids.items) |id| self.ids.release(id);
         self.entries.deinit(self.gpa);
         self.by_id.deinit(self.gpa);
         self.retired_ids.deinit(self.gpa);
@@ -837,10 +838,15 @@ pub const Icons = struct {
         timing: images.Timing,
     ) std.Io.Writer.Error!void {
         defer self.retired_ids.clearRetainingCapacity();
+        var failed: ?std.Io.Writer.Error = null;
         for (self.retired_ids.items) |id| {
             defer vx.releaseImageId(id);
-            if (vx.hasImage(id)) try images.freeImage(vx, writer, id, timing);
+            if (!vx.hasImage(id)) continue;
+            images.freeImage(vx, writer, id, timing) catch |err| {
+                if (failed == null) failed = err;
+            };
         }
+        if (failed) |err| return err;
     }
 
     /// Deletes every icon that the terminal has.
@@ -860,7 +866,7 @@ pub const Icons = struct {
 
     fn upload(
         self: *Icons,
-        vx: ?*vaxis.Vaxis,
+        vx: *vaxis.Vaxis,
         writer: *std.Io.Writer,
         entry: *Entry,
     ) (Allocator.Error || std.Io.Writer.Error)!void {
@@ -1617,11 +1623,11 @@ const ansi_fallback = [16][3]u8{
 const testing = std.testing;
 
 test "resolve caches named built-ins, supports overrides, and transmits on send" {
-    var cache: Icons = .init(testing.allocator);
-    defer cache.deinit();
     var fixture: images.TestTerminal = undefined;
     try fixture.init(testing.io);
     defer fixture.deinit();
+    var cache: Icons = .init(testing.allocator);
+    defer cache.deinit();
     cache.ids.vx = &fixture.vx;
 
     const palette: ui_spinner.Palette = .{};
@@ -1709,11 +1715,11 @@ test "all built-in icon definitions rasterize without error" {
 }
 
 test "resolvePulse caches one native animated dot distinct from static dots" {
-    var cache: Icons = .init(testing.allocator);
-    defer cache.deinit();
     var fixture: images.TestTerminal = undefined;
     try fixture.init(testing.io);
     defer fixture.deinit();
+    var cache: Icons = .init(testing.allocator);
+    defer cache.deinit();
     cache.ids.vx = &fixture.vx;
     const palette: ui_spinner.Palette = .{};
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };
@@ -1745,11 +1751,11 @@ test "resolvePulse caches one native animated dot distinct from static dots" {
 }
 
 test "resolveRotate caches a native rotating dashed ring and cycles static frames without native animation" {
-    var cache: Icons = .init(testing.allocator);
-    defer cache.deinit();
     var fixture: images.TestTerminal = undefined;
     try fixture.init(testing.io);
     defer fixture.deinit();
+    var cache: Icons = .init(testing.allocator);
+    defer cache.deinit();
     cache.ids.vx = &fixture.vx;
     const palette: ui_spinner.Palette = .{};
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };
@@ -1786,11 +1792,11 @@ test "resolveRotate caches a native rotating dashed ring and cycles static frame
 }
 
 test "resolveTransition uploads a one-shot variable-gap animation and replays on new trigger" {
-    var cache: Icons = .init(testing.allocator);
-    defer cache.deinit();
     var fixture: images.TestTerminal = undefined;
     try fixture.init(testing.io);
     defer fixture.deinit();
+    var cache: Icons = .init(testing.allocator);
+    defer cache.deinit();
     cache.ids.vx = &fixture.vx;
     const palette: ui_spinner.Palette = .{};
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };
@@ -1833,11 +1839,11 @@ test "resolveTransition uploads a one-shot variable-gap animation and replays on
 }
 
 test "full-bleed uniform tiles collapse to 1D pixel strips on transmit" {
-    var cache: Icons = .init(testing.allocator);
-    defer cache.deinit();
     var fixture: images.TestTerminal = undefined;
     try fixture.init(testing.io);
     defer fixture.deinit();
+    var cache: Icons = .init(testing.allocator);
+    defer cache.deinit();
     cache.ids.vx = &fixture.vx;
     const palette: ui_spinner.Palette = .{};
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };
@@ -1855,12 +1861,12 @@ test "full-bleed uniform tiles collapse to 1D pixel strips on transmit" {
     try testing.expect(std.mem.find(u8, out.written(), "f=32,s=10,v=20,") != null);
 }
 
-test "icons free heap pixel buffers after upload and lazily re-rasterize on markMissing" {
-    var cache: Icons = .init(testing.allocator);
-    defer cache.deinit();
+test "icons free heap pixel buffers after upload and lazily re-rasterize after markImagesMissing" {
     var fixture: images.TestTerminal = undefined;
     try fixture.init(testing.io);
     defer fixture.deinit();
+    var cache: Icons = .init(testing.allocator);
+    defer cache.deinit();
     cache.ids.vx = &fixture.vx;
     cache.native_animation = true;
     const palette: ui_spinner.Palette = .{};
@@ -2001,4 +2007,24 @@ fn alphaBounds(raster: svg.Raster) struct { width: u16, height: u16 } {
         }
     }
     return .{ .width = max_x - min_x + 1, .height = max_y - min_y + 1 };
+}
+
+test "Icons.deinit releases active and retired image ids in vaxis" {
+    var fixture: images.TestTerminal = undefined;
+    try fixture.init(testing.io);
+    defer fixture.deinit();
+
+    var id: u32 = 0;
+    {
+        var cache: Icons = .init(testing.allocator);
+        defer cache.deinit();
+        cache.ids.vx = &fixture.vx;
+        const palette: ui_spinner.Palette = .{};
+        const placed = (try cache.resolve("check", .default, &palette, .{ .width = 10, .height = 20 })).?;
+        id = placed.id;
+        const cells = [_]vaxis.Cell{.{ .image = .{ .img_id = id, .options = .{} } }};
+        try testing.expectEqual(@as(usize, 1), fixture.show(&cells).len);
+    }
+    const cells = [_]vaxis.Cell{.{ .image = .{ .img_id = id, .options = .{} } }};
+    try testing.expectEqual(@as(usize, 0), fixture.show(&cells).len);
 }

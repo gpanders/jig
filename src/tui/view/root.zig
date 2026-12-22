@@ -874,11 +874,8 @@ pub const View = struct {
             return mouse_view.clickable(JobButton, self, .{ .click = click, .hover = hover });
         }
 
-        fn hover(self: *JobButton, ctx: *vxfw.EventContext) !void {
-            const next: JobHover = .{ .row = self.row, .action = self.action };
-            if (self.view.job_hover) |prev| if (prev.eql(next)) return;
-            self.view.job_hover = next;
-            ctx.redraw = true;
+        fn hover(self: *JobButton, _: *vxfw.EventContext) !void {
+            self.view.job_hover = .{ .row = self.row, .action = self.action };
         }
 
         fn click(self: *JobButton, _: *vxfw.EventContext) !void {

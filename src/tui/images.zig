@@ -7,7 +7,6 @@ const vxfw = vaxis.vxfw;
 const png_codec = @import("png.zig");
 
 const Allocator = std.mem.Allocator;
-const base64 = std.base64.standard;
 const kitty = vaxis.graphics.kitty;
 
 pub const mime_png = "image/png";
@@ -152,41 +151,32 @@ pub fn pngSize(png: []const u8) ?struct { width: u16, height: u16 } {
 /// showing it, in the next render's synchronized update. The terminal sends
 /// no reply.
 pub fn transmit(
-    vx: ?*vaxis.Vaxis,
+    vx: *vaxis.Vaxis,
     gpa: Allocator,
     writer: *std.Io.Writer,
     id: u32,
     png: []const u8,
 ) (Allocator.Error || std.Io.Writer.Error)!void {
-    if (vx) |v| {
-        _ = v.transmit(gpa, writer, .{ .base64 = png }, .{
-            .format = .png,
-            .width = 1,
-            .height = 1,
-            .quiet = .all,
-            .id = id,
-            .transient = true,
-            .batch = true,
-        }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.WriteFailed => return error.WriteFailed,
-            else => return,
-        };
-        return;
-    }
-    const cmd: kitty.Command = .{
-        .op = .{ .transmit = .{ .format = .png } },
-        .image_id = id,
+    _ = vx.transmit(gpa, writer, .{ .base64 = png }, .{
+        .format = .png,
+        .width = 1,
+        .height = 1,
         .quiet = .all,
+        .id = id,
+        .transient = true,
+        .batch = true,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.WriteFailed => return error.WriteFailed,
+        else => return,
     };
-    try cmd.writeChunked(writer, png);
 }
 
 /// Sends straight RGBA pixels of `width` by `height` pixels to the terminal
 /// under reserved image `id` without showing it, in the next render's
 /// synchronized update. Uses zlib compression when supported by `vx`.
 pub fn transmitRgba(
-    vx: ?*vaxis.Vaxis,
+    vx: *vaxis.Vaxis,
     gpa: Allocator,
     writer: *std.Io.Writer,
     id: u32,
@@ -197,31 +187,19 @@ pub fn transmitRgba(
     std.debug.assert(width > 0);
     std.debug.assert(height > 0);
     std.debug.assert(rgba.len == @as(usize, width) * height * 4);
-    if (vx) |v| {
-        _ = v.transmit(gpa, writer, .{ .bytes = rgba }, .{
-            .format = .rgba,
-            .width = width,
-            .height = height,
-            .compress = v.caps.kitty_graphics_features.compression,
-            .quiet = .all,
-            .id = id,
-            .batch = true,
-        }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.WriteFailed => return error.WriteFailed,
-            else => return,
-        };
-        return;
-    }
-    const encoded = try gpa.alloc(u8, base64.Encoder.calcSize(rgba.len));
-    defer gpa.free(encoded);
-    _ = base64.Encoder.encode(encoded, rgba);
-    const cmd: kitty.Command = .{
-        .op = .{ .transmit = .{ .format = .rgba, .width = width, .height = height } },
-        .image_id = id,
+    _ = vx.transmit(gpa, writer, .{ .bytes = rgba }, .{
+        .format = .rgba,
+        .width = width,
+        .height = height,
+        .compress = vx.caps.kitty_graphics_features.compression,
         .quiet = .all,
+        .id = id,
+        .batch = true,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.WriteFailed => return error.WriteFailed,
+        else => return,
     };
-    try cmd.writeChunked(writer, encoded);
 }
 
 /// When the terminal applies a delete.
@@ -234,27 +212,15 @@ pub const Timing = enum {
 
 /// Deletes image `id` and its placements from the terminal.
 pub fn freeImage(
-    vx: ?*vaxis.Vaxis,
+    vx: *vaxis.Vaxis,
     writer: *std.Io.Writer,
     id: u32,
     timing: Timing,
 ) std.Io.Writer.Error!void {
-    if (vx) |v| {
-        try v.deleteImages(writer, .{ .image = .{ .id = id } }, .{
-            .free = true,
-            .batch = timing == .next_render,
-        });
-        return;
-    }
-    const cmd: kitty.Command = .{
-        .op = .{ .delete = .{
-            .target = .image,
-            .free = true,
-        } },
-        .image_id = id,
-        .quiet = .all,
-    };
-    try cmd.write(writer, null);
+    try vx.deleteImages(writer, .{ .image = .{ .id = id } }, .{
+        .free = true,
+        .batch = timing == .next_render,
+    });
 }
 
 /// Appends one straight RGBA animation frame of `width` by `height` pixels to
@@ -262,7 +228,7 @@ pub fn freeImage(
 /// compression when supported by `vx`, batched into the next render's
 /// synchronized update.
 pub fn transmitFrame(
-    vx: ?*vaxis.Vaxis,
+    vx: *vaxis.Vaxis,
     gpa: Allocator,
     writer: *std.Io.Writer,
     id: u32,
@@ -275,41 +241,26 @@ pub fn transmitFrame(
     std.debug.assert(height > 0);
     std.debug.assert(rgba.len == @as(usize, width) * height * 4);
     const gap: i32 = @intCast(@max(gap_ms, 1));
-    if (vx) |v| {
-        v.addFrame(gpa, writer, vaxis.Image.init(id, width, height), .{ .bytes = rgba }, .{
-            .format = .rgba,
-            .width = width,
-            .height = height,
-            .gap = gap,
-            .compress = v.caps.kitty_graphics_features.compression,
-            .batch = true,
-        }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.WriteFailed => return error.WriteFailed,
-            else => return,
-        };
-        return;
-    }
-    const encoded = try gpa.alloc(u8, base64.Encoder.calcSize(rgba.len));
-    defer gpa.free(encoded);
-    _ = base64.Encoder.encode(encoded, rgba);
-    const cmd: kitty.Command = .{
-        .op = .{ .frame = .{
-            .transmission = .{ .format = .rgba, .width = width, .height = height },
-            .gap = gap,
-        } },
-        .image_id = id,
-        .quiet = .all,
+    vx.addFrame(gpa, writer, vaxis.Image.init(id, width, height), .{ .bytes = rgba }, .{
+        .format = .rgba,
+        .width = width,
+        .height = height,
+        .gap = gap,
+        .compress = vx.caps.kitty_graphics_features.compression,
+        .batch = true,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.WriteFailed => return error.WriteFailed,
+        else => return,
     };
-    try cmd.writeChunked(writer, encoded);
 }
 
 /// Starts animation playback on image `id`, setting frame 1's gap to `gap_ms`.
 /// `loops` follows Kitty's `v` key (1 loops forever; 2 plays once). When
-/// `restart` is true, resets the active frame to frame 1 (`c=1`). Batches into
-/// the next render's synchronized update when `vx` is set.
+/// `restart` is true, resets the active frame to frame 1 (`c=1`). Batched into
+/// the next render's synchronized update.
 pub fn animate(
-    vx: ?*vaxis.Vaxis,
+    vx: *vaxis.Vaxis,
     writer: *std.Io.Writer,
     id: u32,
     gap_ms: u16,
@@ -323,25 +274,10 @@ pub fn animate(
         .frame = 1,
         .gap = @intCast(@max(gap_ms, 1)),
     };
-    if (vx) |v| {
-        v.animate(writer, vaxis.Image.init(id, 1, 1), anim, .{ .batch = true }) catch |err| switch (err) {
-            error.WriteFailed => return error.WriteFailed,
-            else => return,
-        };
-        return;
-    }
-    const cmd: kitty.Command = .{
-        .op = .{ .animate = anim },
-        .image_id = id,
-        .quiet = .all,
+    vx.animate(writer, vaxis.Image.init(id, 1, 1), anim, .{ .batch = true }) catch |err| switch (err) {
+        error.WriteFailed => return error.WriteFailed,
+        else => return,
     };
-    try cmd.write(writer, null);
-}
-
-/// Starts infinite animation playback on image `id` and sets frame 1's gap to
-/// `gap_ms` (`a=a,s=3,v=1`).
-pub fn animateLoop(vx: ?*vaxis.Vaxis, writer: *std.Io.Writer, id: u32, gap_ms: u16) std.Io.Writer.Error!void {
-    return animate(vx, writer, id, gap_ms, 1, false);
 }
 
 pub const default_defer_bytes: u64 = 512 * 1024;
@@ -367,11 +303,20 @@ pub fn retireAll(
     for (store.cleared.items) |id| if (vx.hasImage(id)) retired.appendAssumeCapacity(id);
 }
 
-/// Deletes the images of `store` from the terminal.
+/// Deletes `store`'s images from the terminal.
 pub fn deleteAll(store: *Images, vx: *vaxis.Vaxis, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    var failed: ?std.Io.Writer.Error = null;
     var it = store.entries.keyIterator();
-    while (it.next()) |id| if (vx.hasImage(id.*)) try freeImage(vx, writer, id.*, .now);
-    try freeCleared(store, vx, writer, .now);
+    while (it.next()) |id| {
+        if (!vx.hasImage(id.*)) continue;
+        freeImage(vx, writer, id.*, .now) catch |err| {
+            if (failed == null) failed = err;
+        };
+    }
+    freeCleared(store, vx, writer, .now) catch |err| {
+        if (failed == null) failed = err;
+    };
+    if (failed) |err| return err;
 }
 
 /// Deletes the images removed from `store`.
@@ -382,10 +327,15 @@ pub fn freeCleared(
     timing: Timing,
 ) std.Io.Writer.Error!void {
     defer store.cleared.clearRetainingCapacity();
+    var failed: ?std.Io.Writer.Error = null;
     for (store.cleared.items) |id| {
         defer vx.releaseImageId(id);
-        if (vx.hasImage(id)) try freeImage(vx, writer, id, timing);
+        if (!vx.hasImage(id)) continue;
+        freeImage(vx, writer, id, timing) catch |err| {
+            if (failed == null) failed = err;
+        };
     }
+    if (failed) |err| return err;
 }
 
 fn clearDeferredCells(cells: []vaxis.Cell, id: u32) void {
@@ -401,7 +351,7 @@ fn clearDeferredCells(cells: []vaxis.Cell, id: u32) void {
     }
 }
 
-/// Sends the images of `store` listed in `missing`. A render must follow.
+/// Sends `store`'s images listed in `missing`. A render must follow.
 /// Returns true when at least one image was deferred by
 /// `opts.defer_above_bytes`.
 pub fn send(
@@ -576,15 +526,22 @@ test "a dropped store releases its ids" {
 }
 
 test "a long image goes to the terminal in chunks" {
+    var term: TestTerminal = undefined;
+    try term.init(testing.io);
+    defer term.deinit();
+    const id = try term.vx.reserveImageId(testing.allocator);
+    defer term.vx.releaseImageId(id);
     const full: [kitty.max_chunk_len]u8 = @splat('A');
     const png = full ++ "AAAA";
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try transmit(null, testing.allocator, &out.writer, 7, png[0..]);
-    try testing.expectEqualStrings(
-        "\x1b_Gf=100,i=7,q=2,m=1;" ++ full ++ "\x1b\\" ++ "\x1b_Gq=2,m=0;AAAA\x1b\\",
-        out.written(),
+    try transmit(&term.vx, testing.allocator, &out.writer, id, png[0..]);
+    const expected = try testing.allocator.print(
+        "{s}\x1b_Gf=100,i={d},q=2,m=1;{s}\x1b\\\x1b_Gq=2,m=0;AAAA\x1b\\",
+        .{ vaxis.ctlseqs.sync_set, id, full },
     );
+    defer testing.allocator.free(expected);
+    try testing.expectEqualStrings(expected, out.written());
 }
 
 test "each placed image goes to the terminal once, and again after the store empties" {
@@ -635,62 +592,76 @@ test "each placed image goes to the terminal once, and again after the store emp
 }
 
 test "transmitRgba emits a kitty graphics f=32 header with pixel dimensions and zlib when supported" {
+    var term: TestTerminal = undefined;
+    try term.init(testing.io);
+    defer term.deinit();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     const pixel = [_]u8{ 0, 0, 0, 0 };
-    try transmitRgba(null, testing.allocator, &out.writer, 0x0100_0101, 1, 1, &pixel);
-    const expected = try testing.allocator.print(
-        "\x1b_Gf=32,s=1,v=1,i={d},q=2;AAAAAA==\x1b\\",
-        .{@as(u32, 0x0100_0101)},
-    );
-    defer testing.allocator.free(expected);
-    try testing.expectEqualStrings(expected, out.written());
+    const id = try term.vx.reserveImageId(testing.allocator);
+    defer term.vx.releaseImageId(id);
+    try transmitRgba(&term.vx, testing.allocator, &out.writer, id, 1, 1, &pixel);
+    try testing.expect(std.mem.find(u8, out.written(), "f=32,s=1,v=1,") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "AAAAAA==") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "o=z") == null);
 
-    var env_map = try std.testing.environ.createMap(testing.allocator);
-    defer env_map.deinit();
-    var vx = try vaxis.init(testing.io, testing.allocator, &env_map, .{});
-    var vx_out: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer vx_out.deinit();
-    defer vx.deinit(testing.allocator, &vx_out.writer);
-    vx.caps.kitty_graphics = true;
-    vx.caps.kitty_graphics_features.compression = true;
-
-    const id = try vx.reserveImageId(testing.allocator);
-    try transmitRgba(&vx, testing.allocator, &vx_out.writer, id, 1, 1, &pixel);
-    try testing.expect(std.mem.find(u8, vx_out.written(), "o=z") != null);
+    out.clearRetainingCapacity();
+    term.vx.caps.kitty_graphics_features.compression = true;
+    const id_z = try term.vx.reserveImageId(testing.allocator);
+    defer term.vx.releaseImageId(id_z);
+    try transmitRgba(&term.vx, testing.allocator, &out.writer, id_z, 1, 1, &pixel);
+    try testing.expect(std.mem.find(u8, out.written(), "o=z") != null);
 }
 
-test "transmitFrame and animateLoop emit kitty animation commands" {
+test "transmitFrame and animate emit kitty animation commands" {
+    var term: TestTerminal = undefined;
+    try term.init(testing.io);
+    defer term.deinit();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     const pixel = [_]u8{ 0, 0, 0, 0 };
-    try transmitFrame(null, testing.allocator, &out.writer, 0x0100_0101, 1, 1, &pixel, 83);
-    try animateLoop(null, &out.writer, 0x0100_0101, 83);
+    const id = try term.vx.reserveImageId(testing.allocator);
+    defer term.vx.releaseImageId(id);
+    try transmitFrame(&term.vx, testing.allocator, &out.writer, id, 1, 1, &pixel, 83);
+    try animate(&term.vx, &out.writer, id, 83, 1, false);
+    try testing.expectStringStartsWith(out.written(), vaxis.ctlseqs.sync_set);
     try testing.expect(std.mem.find(u8, out.written(), "a=f,") != null);
     try testing.expect(std.mem.find(u8, out.written(), "z=83") != null);
     try testing.expect(std.mem.find(u8, out.written(), "a=a,") != null);
     try testing.expect(std.mem.find(u8, out.written(), "s=3,v=1") != null);
+    try testing.expect(std.mem.find(u8, out.written(), vaxis.ctlseqs.sync_reset) == null);
 
     out.clearRetainingCapacity();
-    try animate(null, &out.writer, 0x0100_0101, 40, 2, true);
+    try animate(&term.vx, &out.writer, id, 40, 2, true);
     try testing.expect(std.mem.find(u8, out.written(), "s=3,v=2") != null);
     try testing.expect(std.mem.find(u8, out.written(), "c=1") != null);
     try testing.expect(std.mem.find(u8, out.written(), "z=40") != null);
+}
 
-    var env_map = try std.testing.environ.createMap(testing.allocator);
-    defer env_map.deinit();
-    var vx = try vaxis.init(testing.io, testing.allocator, &env_map, .{});
-    var vx_out: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer vx_out.deinit();
-    defer vx.deinit(testing.allocator, &vx_out.writer);
-    vx.caps.kitty_graphics = true;
-    const id = try vx.reserveImageId(testing.allocator);
-    try transmitFrame(&vx, testing.allocator, &vx_out.writer, id, 1, 1, &pixel, 83);
-    try animate(&vx, &vx_out.writer, id, 83, 1, false);
-    try testing.expectStringStartsWith(vx_out.written(), vaxis.ctlseqs.sync_set);
-    try testing.expect(std.mem.find(u8, vx_out.written(), "a=f,") != null);
-    try testing.expect(std.mem.find(u8, vx_out.written(), "a=a,") != null);
-    try testing.expect(std.mem.find(u8, vx_out.written(), vaxis.ctlseqs.sync_reset) == null);
+test "freeCleared releases every cleared id even when writing fails" {
+    var term: TestTerminal = undefined;
+    try term.init(testing.io);
+    defer term.deinit();
+    var store: Images = .{};
+    defer store.deinit(testing.allocator);
+    store.ids.vx = &term.vx;
+    const first = (try store.add(testing.allocator, test_png)).?;
+    const second = (try store.add(testing.allocator, test_png)).?;
+    var cells = [_]vaxis.Cell{
+        .{ .image = .{ .img_id = first.id, .options = .{} } },
+        .{ .image = .{ .img_id = second.id, .options = .{} } },
+    };
+    var ok_out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer ok_out.deinit();
+    _ = try term.sendStore(&store, &ok_out.writer, &cells, .{});
+    store.clear(testing.allocator);
+
+    var empty: [0]u8 = .{};
+    var failing: std.Io.Writer = .fixed(&empty);
+    try testing.expectError(error.WriteFailed, freeCleared(&store, &term.vx, &failing, .now));
+    try testing.expectEqual(@as(usize, 0), store.cleared.items.len);
+    try testing.expect(!term.vx.hasImage(first.id));
+    try testing.expect(!term.vx.hasImage(second.id));
 }
 
 test "uploads defers large uncached images and clears their cells while keeping cached images" {

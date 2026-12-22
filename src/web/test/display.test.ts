@@ -234,3 +234,29 @@ test("Transcript updates a streaming tool_call in place and removes discarded ca
   if (transcript.items[0].kind === "tool") assert.equal(transcript.items[0].call.id, "c1");
   transcript.dispose();
 });
+
+test("Transcript counts display, post, and non-empty reply as new output", () => {
+  const transcript = new Transcript({ running: () => false });
+  assert.equal(transcript.outputs, 0);
+  transcript.handle({
+    method: "display",
+    params: { parts: [{ title: "Chart", bundle: { "text/plain": "ok" } }], time: 1 },
+  });
+  assert.equal(transcript.outputs, 1);
+  transcript.handle({
+    method: "post",
+    params: { text: "finished", origin: "agent", name: "", from_agent: "s/1", time: 2 },
+  });
+  assert.equal(transcript.outputs, 2);
+  transcript.handle({
+    method: "reply",
+    params: { text: "hello", thinking: "", time: 3 },
+  });
+  assert.equal(transcript.outputs, 3);
+  transcript.handle({
+    method: "reply",
+    params: { text: "   ", thinking: "hidden", time: 4 },
+  });
+  assert.equal(transcript.outputs, 3);
+  transcript.dispose();
+});

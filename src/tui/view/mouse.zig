@@ -5,7 +5,7 @@ const vaxis = @import("vaxis");
 
 const vxfw = vaxis.vxfw;
 
-/// Asks for the mouse `shape` without asking for a frame. The TUI draws a
+/// Requests the mouse `shape` without requesting a frame. The TUI draws a
 /// frame only when the shape changes, so motion over one widget draws none.
 pub fn setShape(ctx: *vxfw.EventContext, shape: vaxis.Mouse.Shape) std.mem.Allocator.Error!void {
     const redraw = ctx.redraw;
@@ -13,7 +13,7 @@ pub fn setShape(ctx: *vxfw.EventContext, shape: vaxis.Mouse.Shape) std.mem.Alloc
     ctx.redraw = redraw;
 }
 
-/// The handlers of a clickable widget with the state `T`.
+/// Clickable widget handlers for state `T`.
 pub fn Handlers(comptime T: type) type {
     return struct {
         /// Runs when the left button is released over the widget.
@@ -23,9 +23,9 @@ pub fn Handlers(comptime T: type) type {
     };
 }
 
-/// A widget with a click action. The mouse has the pointer shape over it. It
-/// consumes only the click and asks for a frame after it. It draws nothing, so
-/// the caller sets the size and cells of its surface.
+/// A widget with a click action. Uses the pointer shape on hover, consumes
+/// only the click, and requests a frame after it. Draws nothing; the caller
+/// provides the surface's size and cells.
 pub fn clickable(comptime T: type, target: *T, comptime on: Handlers(T)) vxfw.Widget {
     const Clickable = struct {
         fn widget(self: *T) vxfw.Widget {

@@ -396,11 +396,11 @@ test "default spinner span renders rotating and native-animated vector frames wh
     const id1 = next.children[0].surface.buffer[0].image orelse return error.TestUnexpectedResult;
     try testing.expect(id0.img_id != id1.img_id);
 
-    var native: tui_icons.Icons = .init(testing.allocator);
-    defer native.deinit();
     var term: images.TestTerminal = undefined;
     try term.init(testing.io);
     defer term.deinit();
+    var native: tui_icons.Icons = .init(testing.allocator);
+    defer native.deinit();
     native.ids.vx = &term.vx;
     native.native_animation = true;
     const n0 = try row(ctx, owner, &themes.default, 20, &.{working}, .{ .now_ms = 0, .icons = &native });
