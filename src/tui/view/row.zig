@@ -7,6 +7,7 @@ const vxfw = vaxis.vxfw;
 
 const content = @import("../../protocol/content.zig");
 const tui_icons = @import("../icons.zig");
+const images = @import("../images.zig");
 const ui_spinner = @import("../spinner.zig");
 const keycaps = @import("keycaps.zig");
 const Theme = @import("theme.zig").Theme;
@@ -399,6 +400,10 @@ test "default spinner span renders rotating and native-animated vector frames wh
 
     var native: tui_icons.Icons = .init(testing.allocator);
     defer native.deinit();
+    var term: images.TestTerminal = undefined;
+    try term.init(testing.io);
+    defer term.deinit();
+    native.ids.vx = &term.vx;
     native.native_animation = true;
     const n0 = try row(ctx, owner, &themes.default, 20, &.{working}, .{ .now_ms = 0, .icons = &native });
     const n1 = try row(ctx, owner, &themes.default, 20, &.{working}, .{ .now_ms = 83, .icons = &native });
@@ -407,7 +412,7 @@ test "default spinner span renders rotating and native-animated vector frames wh
     try testing.expectEqual(nid0.img_id, nid1.img_id);
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try native.send(null, &out.writer, n0.children[0].surface.buffer);
+    try native.send(&term.vx, &out.writer, term.show(n0.children[0].surface.buffer), n0.children[0].surface.buffer);
     try testing.expect(std.mem.find(u8, out.written(), "a=f,") != null);
     try testing.expect(std.mem.find(u8, out.written(), "a=a,") != null);
 }

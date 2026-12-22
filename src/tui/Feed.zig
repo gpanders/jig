@@ -8,7 +8,6 @@ const owned = @import("../base/owned.zig");
 const protocol = @import("../protocol/protocol.zig");
 const actions = @import("../protocol/actions.zig");
 const ui_status = @import("../protocol/status.zig");
-const images = @import("images.zig");
 const transcripts = @import("transcript.zig");
 const syntax = @import("text/syntax.zig");
 
@@ -17,8 +16,6 @@ agent: []const u8 = "",
 /// Non-null when this feed displays a persistent session surface instead of an agent transcript. Owned.
 surface: ?[]const u8 = null,
 transcript: transcripts.Transcript,
-/// The transcript's images that the terminal holds.
-uploads: images.Uploads = .{},
 /// Prompts that wait to run, in queue order.
 queued: std.ArrayList(transcripts.Queued) = .empty,
 /// The activity that shows. A short activity never shows, and one that
@@ -71,7 +68,6 @@ pub fn destroy(self: *Feed, gpa: std.mem.Allocator) void {
     if (self.surface) |sid| gpa.free(sid);
     self.clearPendingOpenCall(gpa);
     self.transcript.deinit();
-    self.uploads.deinit(gpa);
     for (self.queued.items) |prompt| freeQueued(gpa, prompt);
     self.queued.deinit(gpa);
     if (self.failure) |text| gpa.free(text);

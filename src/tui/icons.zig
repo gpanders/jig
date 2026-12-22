@@ -96,7 +96,6 @@ const Entry = struct {
     loops: u32 = 1,
     replay_seq: u32 = 0,
     replay_pending: bool = false,
-    uploaded: bool = false,
 };
 
 const OwnedOverride = struct {
@@ -116,7 +115,6 @@ pub const Icons = struct {
     retired_ids: std.ArrayList(u32) = .empty,
     cell_size: vxfw.Size = .{},
     generation: u32 = 0,
-    pending_uploads: usize = 0,
     pending_replays: usize = 0,
 
     pub fn init(gpa: Allocator) Icons {
@@ -155,12 +153,11 @@ pub const Icons = struct {
     fn clearEntries(self: *Icons) void {
         const dropped = self.entries.items.len;
         for (self.entries.items) |*entry| {
-            if (entry.uploaded) self.retired_ids.appendAssumeCapacity(entry.id);
+            self.retired_ids.appendAssumeCapacity(entry.id);
             self.freeEntry(entry);
         }
         self.entries.clearRetainingCapacity();
         self.by_id.clearRetainingCapacity();
-        self.pending_uploads = 0;
         self.pending_replays = 0;
         if (dropped > 0) self.generation +%= 1;
     }
@@ -182,13 +179,13 @@ pub const Icons = struct {
     }
 
     fn appendEntry(self: *Icons, entry: Entry) Allocator.Error!void {
+        errdefer self.ids.release(entry.id);
         const index = self.entries.items.len;
         try self.entries.ensureUnusedCapacity(self.gpa, 1);
         try self.by_id.ensureUnusedCapacity(self.gpa, 1);
         try self.retired_ids.ensureTotalCapacity(self.gpa, self.retired_ids.items.len + self.entries.items.len + 1);
         self.entries.appendAssumeCapacity(entry);
         self.by_id.putAssumeCapacityNoClobber(entry.id, index);
-        self.pending_uploads += 1;
     }
 
     fn clearOverrides(self: *Icons) void {
@@ -248,34 +245,6 @@ pub const Icons = struct {
             if (std.mem.eql(u8, item.name, name)) return item.source;
         }
         return builtinSource(name);
-    }
-
-    /// Marks every cached icon as absent from the terminal so the next frame
-    /// re-transmits visible icons.
-    pub fn markMissing(self: *Icons) void {
-        for (self.entries.items) |*entry| {
-            entry.uploaded = false;
-            entry.replay_pending = false;
-        }
-        self.pending_uploads = self.entries.items.len;
-        self.pending_replays = 0;
-    }
-
-    /// Records that the terminal evicted icon `id`, so that the next frame
-    /// that places it sends it again. Returns false when the icon was not sent
-    /// or `resends` reached its limit.
-    pub fn markEvicted(self: *Icons, id: u32, resends: *images.Resends) Allocator.Error!bool {
-        const index = self.by_id.get(id) orelse return false;
-        const entry = &self.entries.items[index];
-        if (!entry.uploaded) return false;
-        if (!try resends.allow(self.gpa, id)) return false;
-        entry.uploaded = false;
-        self.pending_uploads += 1;
-        if (entry.replay_pending) {
-            entry.replay_pending = false;
-            self.pending_replays -= 1;
-        }
-        return true;
     }
 
     /// Returns a cached or freshly rasterized icon placement sized to
@@ -381,7 +350,7 @@ pub const Icons = struct {
         const name_copy = try self.gpa.dupe(u8, name);
         errdefer self.gpa.free(name_copy);
 
-        const id = self.ids.next();
+        const id = try self.ids.next(self.gpa);
         try self.appendEntry(.{
             .id = id,
             .kind = .static,
@@ -487,7 +456,7 @@ pub const Icons = struct {
         }
         const name_copy = try self.gpa.dupe(u8, anim_key);
         errdefer self.gpa.free(name_copy);
-        const id = self.ids.next();
+        const id = try self.ids.next(self.gpa);
         try self.appendEntry(.{
             .id = id,
             .kind = .spinner,
@@ -574,7 +543,7 @@ pub const Icons = struct {
         }
         const name_copy = try self.gpa.dupe(u8, name);
         errdefer self.gpa.free(name_copy);
-        const id = self.ids.next();
+        const id = try self.ids.next(self.gpa);
         try self.appendEntry(.{
             .id = id,
             .kind = .pulse,
@@ -632,7 +601,7 @@ pub const Icons = struct {
         }
         const name_copy = try self.gpa.dupe(u8, name);
         errdefer self.gpa.free(name_copy);
-        const id = self.ids.next();
+        const id = try self.ids.next(self.gpa);
         try self.appendEntry(.{
             .id = id,
             .kind = .rotate,
@@ -693,7 +662,7 @@ pub const Icons = struct {
             {
                 if (trigger_seq != 0 and entry.replay_seq != trigger_seq) {
                     entry.replay_seq = trigger_seq;
-                    if (entry.uploaded and !entry.replay_pending) {
+                    if (self.isSent(entry.id) and !entry.replay_pending) {
                         entry.replay_pending = true;
                         self.pending_replays += 1;
                     }
@@ -725,7 +694,7 @@ pub const Icons = struct {
         errdefer self.gpa.free(to_copy);
         const gaps_copy = try self.gpa.dupe(u16, transition_gaps[1..]);
         errdefer self.gpa.free(gaps_copy);
-        const id = self.ids.next();
+        const id = try self.ids.next(self.gpa);
         try self.appendEntry(.{
             .id = id,
             .kind = .transition,
@@ -824,53 +793,64 @@ pub const Icons = struct {
         }
     }
 
-    /// Transmits any cached icons placed in `cells` that the terminal lacks,
+    fn isSent(self: *const Icons, id: u32) bool {
+        const vx = self.ids.vx orelse return false;
+        return vx.hasImage(id);
+    }
+
+    /// Sends the icons listed in `missing` and the pending replays in `cells`,
     /// releases heap pixel buffers once uploaded, and deletes retired uploads.
     /// A render must follow.
     pub fn send(
         self: *Icons,
-        vx: ?*vaxis.Vaxis,
+        vx: *vaxis.Vaxis,
         writer: *std.Io.Writer,
+        missing: []const u32,
         cells: []const vaxis.Cell,
     ) (Allocator.Error || std.Io.Writer.Error)!void {
-        for (self.retired_ids.items) |id| {
-            try images.freeImage(vx, writer, id, .next_render);
+        try self.freeRetired(vx, writer, .next_render);
+        for (missing) |id| {
+            const index = self.by_id.get(id) orelse continue;
+            try self.upload(vx, writer, &self.entries.items[index]);
         }
-        self.retired_ids.clearRetainingCapacity();
-        if (self.pending_uploads == 0 and self.pending_replays == 0) return;
-
-        for (cells) |cell| {
+        if (self.pending_replays > 0) for (cells) |cell| {
             const placement = cell.image orelse continue;
             const index = self.by_id.get(placement.img_id) orelse continue;
             const entry = &self.entries.items[index];
-            if (!entry.uploaded) {
-                try self.upload(vx, writer, entry);
-            } else if (entry.replay_pending) {
-                if (entry.kind != .static) {
-                    try images.animate(vx, writer, entry.id, entry.gap_ms, entry.loops, true);
-                }
-                entry.replay_pending = false;
-                self.pending_replays -= 1;
+            if (!entry.replay_pending) continue;
+            if (entry.kind != .static) {
+                try images.animate(vx, writer, entry.id, entry.gap_ms, entry.loops, true);
             }
-        }
+            entry.replay_pending = false;
+            self.pending_replays -= 1;
+        };
 
         for (self.entries.items) |*entry| {
             if (entry.rgba.len > 0) self.freeEntryPixels(entry);
         }
     }
 
-    /// Deletes every uploaded icon from the terminal.
-    pub fn deleteAll(self: *Icons, vx: ?*vaxis.Vaxis, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    fn freeRetired(
+        self: *Icons,
+        vx: *vaxis.Vaxis,
+        writer: *std.Io.Writer,
+        timing: images.Timing,
+    ) std.Io.Writer.Error!void {
         defer self.retired_ids.clearRetainingCapacity();
-        defer self.markMissing();
-        var failed: ?std.Io.Writer.Error = null;
         for (self.retired_ids.items) |id| {
-            images.freeImage(vx, writer, id, .now) catch |err| {
-                if (failed == null) failed = err;
-            };
+            defer vx.releaseImageId(id);
+            if (vx.hasImage(id)) try images.freeImage(vx, writer, id, timing);
         }
+    }
+
+    /// Deletes every icon that the terminal has.
+    pub fn deleteAll(self: *Icons, vx: *vaxis.Vaxis, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        var failed: ?std.Io.Writer.Error = null;
+        self.freeRetired(vx, writer, .now) catch |err| {
+            failed = err;
+        };
         for (self.entries.items) |entry| {
-            if (!entry.uploaded) continue;
+            if (!vx.hasImage(entry.id)) continue;
             images.freeImage(vx, writer, entry.id, .now) catch |err| {
                 if (failed == null) failed = err;
             };
@@ -884,8 +864,10 @@ pub const Icons = struct {
         writer: *std.Io.Writer,
         entry: *Entry,
     ) (Allocator.Error || std.Io.Writer.Error)!void {
-        std.debug.assert(!entry.uploaded);
-        std.debug.assert(!entry.replay_pending);
+        if (entry.replay_pending) {
+            entry.replay_pending = false;
+            self.pending_replays -= 1;
+        }
         if (!try self.ensureEntryPixels(entry)) return;
         defer self.freeEntryPixels(entry);
 
@@ -906,8 +888,6 @@ pub const Icons = struct {
         if (entry.extra_frames.len > 0) {
             try images.animate(vx, writer, entry.id, entry.gap_ms, entry.loops, false);
         }
-        entry.uploaded = true;
-        self.pending_uploads -= 1;
     }
 };
 
@@ -1631,6 +1611,10 @@ const testing = std.testing;
 test "resolve caches named built-ins, supports overrides, and transmits on send" {
     var cache: Icons = .init(testing.allocator);
     defer cache.deinit();
+    var fixture: images.TestTerminal = undefined;
+    try fixture.init(testing.io);
+    defer fixture.deinit();
+    cache.ids.vx = &fixture.vx;
 
     const palette: ui_spinner.Palette = .{};
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };
@@ -1646,11 +1630,11 @@ test "resolve caches named built-ins, supports overrides, and transmits on send"
     }};
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try cache.send(null, &out.writer, &cells);
+    try cache.send(&fixture.vx, &out.writer, fixture.show(&cells), &cells);
     try testing.expect(std.mem.find(u8, out.written(), "f=32,s=20,v=20") != null);
 
     out.clearRetainingCapacity();
-    try cache.send(null, &out.writer, &cells);
+    try cache.send(&fixture.vx, &out.writer, fixture.show(&cells), &cells);
     try testing.expectEqual(@as(usize, 0), out.written().len);
 
     try testing.expect(try cache.configure(true, &.{
@@ -1678,6 +1662,8 @@ test "clearing the icon cache reserves fresh ids from vaxis and frees retired up
     var cache: Icons = .init(testing.allocator);
     defer cache.deinit();
     cache.ids.vx = &vx;
+    try vx.resize(testing.allocator, &out.writer, .{ .rows = 1, .cols = 1, .x_pixel = 0, .y_pixel = 0 });
+    try vx.render(&out.writer);
     const palette: ui_spinner.Palette = .{};
     const cell1: vxfw.Size = .{ .width = 10, .height = 20 };
     const cell2: vxfw.Size = .{ .width = 12, .height = 24 };
@@ -1687,7 +1673,8 @@ test "clearing the icon cache reserves fresh ids from vaxis and frees retired up
         .char = .{ .grapheme = " ", .width = 1 },
         .image = .{ .img_id = dot.id, .options = .{} },
     }};
-    try cache.send(&vx, &out.writer, &dot_cells);
+    vx.screen.buf[0] = dot_cells[0];
+    try cache.send(&vx, &out.writer, vx.missingImages(), vx.screen.buf);
     try testing.expect(std.mem.find(u8, out.written(), "f=32") != null);
 
     out.clearRetainingCapacity();
@@ -1696,7 +1683,7 @@ test "clearing the icon cache reserves fresh ids from vaxis and frees retired up
     try testing.expect(cache.generation != gen0);
     try testing.expect(pill.id != dot.id);
 
-    try cache.send(&vx, &out.writer, &dot_cells);
+    try cache.send(&vx, &out.writer, vx.missingImages(), vx.screen.buf);
     const want_del = try testing.allocator.print("\x1b_Ga=d,d=I,i={d},q=1\x1b\\", .{dot.id});
     defer testing.allocator.free(want_del);
     try testing.expectEqualStrings(want_del, out.written());
@@ -1716,6 +1703,10 @@ test "all built-in icon definitions rasterize without error" {
 test "resolvePulse caches one native animated dot distinct from static dots" {
     var cache: Icons = .init(testing.allocator);
     defer cache.deinit();
+    var fixture: images.TestTerminal = undefined;
+    try fixture.init(testing.io);
+    defer fixture.deinit();
+    cache.ids.vx = &fixture.vx;
     const palette: ui_spinner.Palette = .{};
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };
     const color: vaxis.Color = .{ .rgb = .{ 0x88, 0xc0, 0xd0 } };
@@ -1737,7 +1728,7 @@ test "resolvePulse caches one native animated dot distinct from static dots" {
     }};
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try cache.send(null, &out.writer, &cells);
+    try cache.send(&fixture.vx, &out.writer, fixture.show(&cells), &cells);
     try testing.expect(std.mem.find(u8, out.written(), "a=f,") != null);
     try testing.expect(std.mem.find(u8, out.written(), "a=a,") != null);
 
@@ -1748,6 +1739,10 @@ test "resolvePulse caches one native animated dot distinct from static dots" {
 test "resolveRotate caches a native rotating dashed ring and cycles static frames without native animation" {
     var cache: Icons = .init(testing.allocator);
     defer cache.deinit();
+    var fixture: images.TestTerminal = undefined;
+    try fixture.init(testing.io);
+    defer fixture.deinit();
+    cache.ids.vx = &fixture.vx;
     const palette: ui_spinner.Palette = .{};
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };
     const color: vaxis.Color = .{ .rgb = .{ 0x88, 0xc0, 0xd0 } };
@@ -1776,7 +1771,7 @@ test "resolveRotate caches a native rotating dashed ring and cycles static frame
     const cells = [_]vaxis.Cell{.{
         .image = .{ .img_id = anim.id, .options = .{ .size = .{ .rows = 1, .cols = 1 } } },
     }};
-    try cache.send(null, &out.writer, &cells);
+    try cache.send(&fixture.vx, &out.writer, fixture.show(&cells), &cells);
     try testing.expectEqual(dot_dashed_frame_count - 1, std.mem.count(u8, out.written(), "a=f,"));
     try testing.expect(std.mem.find(u8, out.written(), "a=a,") != null);
     try testing.expect(std.mem.find(u8, out.written(), "z=33") != null);
@@ -1785,6 +1780,10 @@ test "resolveRotate caches a native rotating dashed ring and cycles static frame
 test "resolveTransition uploads a one-shot variable-gap animation and replays on new trigger" {
     var cache: Icons = .init(testing.allocator);
     defer cache.deinit();
+    var fixture: images.TestTerminal = undefined;
+    try fixture.init(testing.io);
+    defer fixture.deinit();
+    cache.ids.vx = &fixture.vx;
     const palette: ui_spinner.Palette = .{};
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };
     const idle_color: vaxis.Color = .{ .rgb = .{ 0x80, 0x90, 0xa0 } };
@@ -1806,7 +1805,7 @@ test "resolveTransition uploads a one-shot variable-gap animation and replays on
     }};
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try cache.send(null, &out.writer, &cells);
+    try cache.send(&fixture.vx, &out.writer, fixture.show(&cells), &cells);
     try testing.expect(std.mem.find(u8, out.written(), "a=f,") != null);
     try testing.expect(std.mem.find(u8, out.written(), "z=1200") != null);
     try testing.expect(std.mem.find(u8, out.written(), "s=3,v=2") != null);
@@ -1815,12 +1814,12 @@ test "resolveTransition uploads a one-shot variable-gap animation and replays on
     out.clearRetainingCapacity();
     const same = (try cache.resolveTransition("copy", "check", idle_color, check_color, &palette, cell, 1)).?;
     try testing.expectEqual(first.id, same.id);
-    try cache.send(null, &out.writer, &cells);
+    try cache.send(&fixture.vx, &out.writer, fixture.show(&cells), &cells);
     try testing.expectEqualStrings("", out.written());
 
     const replay = (try cache.resolveTransition("copy", "check", idle_color, check_color, &palette, cell, 2)).?;
     try testing.expectEqual(first.id, replay.id);
-    try cache.send(null, &out.writer, &cells);
+    try cache.send(&fixture.vx, &out.writer, fixture.show(&cells), &cells);
     try testing.expect(std.mem.find(u8, out.written(), "a=f,") == null);
     try testing.expect(std.mem.find(u8, out.written(), "s=3,v=2,c=1") != null);
 }
@@ -1828,6 +1827,10 @@ test "resolveTransition uploads a one-shot variable-gap animation and replays on
 test "full-bleed uniform tiles collapse to 1D pixel strips on transmit" {
     var cache: Icons = .init(testing.allocator);
     defer cache.deinit();
+    var fixture: images.TestTerminal = undefined;
+    try fixture.init(testing.io);
+    defer fixture.deinit();
+    cache.ids.vx = &fixture.vx;
     const palette: ui_spinner.Palette = .{};
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };
 
@@ -1839,7 +1842,7 @@ test "full-bleed uniform tiles collapse to 1D pixel strips on transmit" {
     };
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try cache.send(null, &out.writer, &cells);
+    try cache.send(&fixture.vx, &out.writer, fixture.show(&cells), &cells);
     try testing.expect(std.mem.find(u8, out.written(), "f=32,s=10,v=1,") != null);
     try testing.expect(std.mem.find(u8, out.written(), "f=32,s=10,v=20,") != null);
 }
@@ -1847,6 +1850,10 @@ test "full-bleed uniform tiles collapse to 1D pixel strips on transmit" {
 test "icons free heap pixel buffers after upload and lazily re-rasterize on markMissing" {
     var cache: Icons = .init(testing.allocator);
     defer cache.deinit();
+    var fixture: images.TestTerminal = undefined;
+    try fixture.init(testing.io);
+    defer fixture.deinit();
+    cache.ids.vx = &fixture.vx;
     cache.native_animation = true;
     const palette: ui_spinner.Palette = .{};
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };
@@ -1860,14 +1867,14 @@ test "icons free heap pixel buffers after upload and lazily re-rasterize on mark
     }};
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try cache.send(null, &out.writer, &cells);
+    try cache.send(&fixture.vx, &out.writer, fixture.show(&cells), &cells);
     try testing.expect(out.written().len > 0);
     try testing.expectEqual(@as(usize, 0), cache.retainedPixelBytes());
     try testing.expect(cache.isAnimatedImage(spin.id));
 
     out.clearRetainingCapacity();
-    cache.markMissing();
-    try cache.send(null, &out.writer, &cells);
+    fixture.vx.markImagesMissing();
+    try cache.send(&fixture.vx, &out.writer, fixture.show(&cells), &cells);
     try testing.expect(std.mem.find(u8, out.written(), "a=f,") != null);
     try testing.expect(std.mem.find(u8, out.written(), "a=a,") != null);
     try testing.expectEqual(@as(usize, 0), cache.retainedPixelBytes());

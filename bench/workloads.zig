@@ -511,6 +511,7 @@ fn iconRasterizeRun(ctx: *IconRasterBench) !void {
 
 const IconWarmBench = struct {
     icons: *ui_icons.Icons,
+    vx: ?*vaxis.Vaxis = null,
     palette: ui_spinner.Palette = .{},
     cells: []const vaxis.Cell = &.{},
     out: std.Io.Writer.Allocating,
@@ -543,8 +544,17 @@ fn iconResolveCachedRun(ctx: *IconWarmBench) !void {
 }
 
 pub fn iconSendWarm(h: *Harness) !Result {
+    var env_map: std.process.Environ.Map = .init(h.allocator());
+    defer env_map.deinit();
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var vx = try vaxis.init(h.io, h.allocator(), &env_map, .{});
+    defer vx.deinit(h.allocator(), &discard.writer);
+    vx.caps.kitty_graphics = true;
+    try vx.resize(h.allocator(), &discard.writer, .{ .rows = 48, .cols = 160, .x_pixel = 0, .y_pixel = 0 });
+
     var icons: ui_icons.Icons = .init(h.allocator());
     defer icons.deinit();
+    icons.ids.vx = &vx;
     const palette: ui_spinner.Palette = .{};
     const placed = (try icons.resolve(
         "copy",
@@ -552,26 +562,26 @@ pub fn iconSendWarm(h: *Harness) !Result {
         &palette,
         .{ .width = 18, .height = 40 },
     )) orelse unreachable;
-    const cells = try h.allocator().alloc(vaxis.Cell, 160 * 48);
-    defer h.allocator().free(cells);
-    @memset(cells, .{});
+    const cells = vx.screen.buf;
     cells[10].image = .{ .img_id = placed.id, .options = .{} };
     cells[500].image = .{ .img_id = placed.id, .options = .{} };
 
     var ctx: IconWarmBench = .{
         .icons = &icons,
+        .vx = &vx,
         .cells = cells,
         .out = .init(h.allocator()),
     };
     defer ctx.out.deinit();
-    try icons.send(null, &ctx.out.writer, cells);
+    try icons.send(&vx, &ctx.out.writer, vx.missingImages(), cells);
     ctx.out.clearRetainingCapacity();
     return h.measure(&ctx, iconSendWarmRun);
 }
 
 fn iconSendWarmRun(ctx: *IconWarmBench) !void {
     ctx.out.clearRetainingCapacity();
-    try ctx.icons.send(null, &ctx.out.writer, ctx.cells);
+    const vx = ctx.vx orelse unreachable;
+    try ctx.icons.send(vx, &ctx.out.writer, vx.missingImages(), ctx.cells);
     std.mem.doNotOptimizeAway(ctx.out.written().len);
 }
 

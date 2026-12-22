@@ -300,7 +300,6 @@ pub const Tui = struct {
     toast: ?[]const u8 = null,
     toast_buffer: [toast_buffer_len]u8 = undefined,
     icons: ui_icons.Icons,
-    resends: images.Resends = .{},
     retired_images: std.ArrayList(u32) = .empty,
     /// Where the TUI sends its requests. `attach` sets it.
     core: protocol.Sink(protocol.Request, .blocking) = undefined,
@@ -594,7 +593,6 @@ pub const Tui = struct {
         self.dialogs.deinit();
         self.info.deinit();
         self.icons.deinit();
-        self.resends.deinit(self.gpa);
         self.retired_images.deinit(self.gpa);
         self.clearPaletteEntries();
         self.palette_entries.deinit(self.gpa);
@@ -722,9 +720,7 @@ pub const Tui = struct {
         if (self.signal_resize) {
             try self.loop.installResizeHandler();
         }
-        for (self.workspace.feeds.items) |feed| feed.uploads.markMissing();
-        self.icons.markMissing();
-        self.resends.clear();
+        self.vx.markImagesMissing();
         self.retired_images.clearRetainingCapacity();
         try self.resize(try self.tty.getWinsize());
         try self.showChrome();
@@ -751,9 +747,7 @@ pub const Tui = struct {
         self.tty.termios = try vaxis.Tty.makeRaw(self.tty.fd.handle);
         try self.reenterTerminalModes(writer);
         try self.loop.start();
-        for (self.workspace.feeds.items) |feed| feed.uploads.markMissing();
-        self.icons.markMissing();
-        self.resends.clear();
+        self.vx.markImagesMissing();
         self.retired_images.clearRetainingCapacity();
         try self.resize(try self.tty.getWinsize());
         try self.showChrome();
@@ -1115,14 +1109,14 @@ pub const Tui = struct {
     /// then renders the frame.
     fn renderFrame(self: *Tui, writer: *std.Io.Writer, now_ns: i96) !void {
         if (self.vx.caps.kitty_graphics) {
-            self.resends.retainShown(self.vx.screen.buf);
             try self.freeRetiredImages(writer, .next_render);
+            const missing = self.vx.missingImages();
             const defer_ms = self.imageSettleDelayMs(now_ns);
-            const deferred = try self.syncFeedUploads(writer, defer_ms != null);
+            const deferred = try self.syncFeedUploads(writer, missing, defer_ms != null);
             if (deferred) if (defer_ms) |delay_ms| {
                 try self.timers.arm(vxfw.Tick.in(self.io, delay_ms, self.imageSettleWidget()).tick);
             };
-            try self.icons.send(&self.vx, writer, self.vx.screen.buf);
+            try self.icons.send(&self.vx, writer, missing, self.vx.screen.buf);
         }
 
         const span = trace.begin("tui.render");
@@ -1596,7 +1590,7 @@ pub const Tui = struct {
                 self.syncGraphicsCaps();
                 try self.animate();
             },
-            .graphics_reply => |reply| if (reply.err == .not_found and try self.markEvicted(reply.image_id)) {
+            .graphics_reply => |reply| if (self.vx.handleGraphicsReply(reply)) {
                 self.dirty = true;
                 self.urgent_frame = true;
             },
@@ -2659,26 +2653,15 @@ pub const Tui = struct {
     const Tab = Workspace.Tab;
     pub const Split = Workspace.Split;
 
-    fn syncFeedUploads(self: *Tui, writer: *std.Io.Writer, defer_large: bool) !bool {
-        const opts: images.Uploads.SendOptions = .{
-            .defer_above_bytes = if (defer_large) images.Uploads.default_defer_bytes else null,
+    fn syncFeedUploads(self: *Tui, writer: *std.Io.Writer, missing: []const u32, defer_large: bool) !bool {
+        const opts: images.SendOptions = .{
+            .defer_above_bytes = if (defer_large) images.default_defer_bytes else null,
         };
         var deferred = false;
         for (self.workspace.feeds.items) |feed| {
-            if (self.showsFeed(feed)) {
-                if (try feed.uploads.send(
-                    self.gpa,
-                    &self.vx,
-                    writer,
-                    &feed.transcript.images,
-                    self.vx.screen.buf,
-                    opts,
-                )) {
-                    deferred = true;
-                }
-            } else {
-                try feed.uploads.freeCleared(&self.vx, writer, &feed.transcript.images);
-            }
+            const store = &feed.transcript.images;
+            try images.freeCleared(store, &self.vx, writer, .next_render);
+            if (try images.send(store, self.gpa, &self.vx, writer, missing, self.vx.screen.buf, opts)) deferred = true;
         }
         return deferred;
     }
@@ -2701,7 +2684,7 @@ pub const Tui = struct {
             failed = err;
         };
         for (self.workspace.feeds.items) |feed| {
-            feed.uploads.deleteAll(&self.vx, writer, .now) catch |err| {
+            images.deleteAll(&feed.transcript.images, &self.vx, writer) catch |err| {
                 if (failed == null) failed = err;
             };
         }
@@ -2709,23 +2692,6 @@ pub const Tui = struct {
             if (failed == null) failed = err;
         };
         if (failed) |err| return err;
-    }
-
-    /// Records that the terminal evicted image `id`. Returns whether a frame
-    /// must send it again.
-    fn markEvicted(self: *Tui, id: u32) !bool {
-        if (try self.icons.markEvicted(id, &self.resends)) return true;
-        for (self.workspace.feeds.items) |feed| {
-            if (try feed.uploads.markEvicted(self.gpa, id, &self.resends)) return true;
-        }
-        return false;
-    }
-
-    fn showsFeed(self: *const Tui, feed: *const Feed) bool {
-        for (self.workspace.panes.items) |pane| {
-            if (pane.feed == feed and self.shows(pane)) return true;
-        }
-        return false;
     }
 
     /// Keeps the tabs of the session `previous` and shows the tabs that the
@@ -2740,7 +2706,9 @@ pub const Tui = struct {
         ) orelse return;
         if (self.vx.caps.kitty_graphics and self.workspace.saved.items.len > 0) {
             const stashed = &self.workspace.saved.items[self.workspace.saved.items.len - 1];
-            for (stashed.feeds.items) |feed| feed.uploads.retireAll(self.gpa, &self.retired_images);
+            for (stashed.feeds.items) |feed| {
+                images.retireAll(&feed.transcript.images, self.gpa, &self.vx, &self.retired_images);
+            }
         }
         self.clearDividerState();
         try self.showTab(tab_index);
@@ -2753,7 +2721,7 @@ pub const Tui = struct {
             }
         }
         if (self.vx.caps.kitty_graphics) {
-            feed.uploads.retireAll(self.gpa, &self.retired_images);
+            images.retireAll(&feed.transcript.images, self.gpa, &self.vx, &self.retired_images);
         }
         self.workspace.dropFeed(self.gpa, feed);
     }
@@ -10579,6 +10547,8 @@ const GraphicsHarness = struct {
 
     fn deinit(self: *GraphicsHarness) void {
         const tui = self.harness.tui;
+        tui.icons.ids.vx = null;
+        tui.workspace.setVaxis(null);
         tui.vx.deinit(testing.allocator, &self.out.writer);
         self.out.deinit();
         self.env_map.deinit();
@@ -10659,7 +10629,6 @@ test "a transcript image that the terminal evicted is sent and placed again" {
 
         try graphics.evicted(id);
         try graphics.evicted(id);
-        try testing.expectEqual(@as(u8, 1), tui.resends.counts.get(id).?.sends);
         try testing.expect(tui.needsFrame());
         try graphics.frame(&.{id});
         try testing.expectEqual(1, try graphics.commands("f=100", id));
@@ -10724,7 +10693,7 @@ test "an image that the terminal rejects is not sent forever" {
             try graphics.frame(&.{id});
             resent += try graphics.commands("f=", id);
         }
-        try testing.expectEqual(images.Resends.max, resent);
+        try testing.expectEqual(3, resent);
         try testing.expect(!tui.needsFrame());
 
         try graphics.frame(&.{});
