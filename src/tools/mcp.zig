@@ -112,6 +112,8 @@ pub const Server = struct {
     transport: Transport,
     /// Raw server tool names to expose. Null keeps all tools.
     tools: ?[]const []const u8 = null,
+    /// Raw server event names to expose. Null keeps all events.
+    events: ?[]const []const u8 = null,
     /// Where this server's tools are offered to the model.
     visibility: tools.Visibility = .lua,
     collapse: bool = true,
@@ -871,6 +873,7 @@ const Connection = struct {
     oauth_cfg: OAuthConfig = .{},
     stdio: ?StdioClient = null,
     keep: ?[]const []const u8 = null,
+    keep_events: ?[]const []const u8 = null,
     visibility: tools.Visibility = .lua,
     collapse: bool = true,
     description: ?[]const u8 = null,
@@ -964,6 +967,7 @@ const Connection = struct {
             if (trimmed.len > 0) self.icon = try arena.dupe(u8, trimmed);
         }
         if (server.tools) |names| self.keep = try owned.dupe(arena, names);
+        if (server.events) |names| self.keep_events = try owned.dupe(arena, names);
         switch (server.transport) {
             .http => |http| try self.initHttp(arena, http, env),
             .stdio => |stdio_cfg| try self.initStdio(arena, stdio_cfg, env),
@@ -1446,7 +1450,8 @@ const Connection = struct {
             try found.append(arena, tool.tool);
             try remotes.append(arena, tool.remote);
         }
-        if (self.protocol == .stateless and supportsEvents(started)) {
+        const want_events = if (self.keep_events) |kept| kept.len > 0 else true;
+        if (self.protocol == .stateless and supportsEvents(started) and want_events) {
             if (self.listEvents(scratch, .{}, diagnostics, challenge_arena, challenge_out)) |listed| {
                 try self.addEventTools(arena, scratch, listed, &found, &remotes);
             } else |err| switch (err) {
@@ -1570,8 +1575,8 @@ const Connection = struct {
             const event = Subscription.string(item, "name") orelse continue;
             const source: EventSource = .{ .connection = self, .name = event, .arguments = .null };
             if (source.mode() == null) continue;
+            if (!self.isEventKept(event)) continue;
             const remote_name = try scratch.print("wait_{s}", .{event});
-            if (!self.isKept(remote_name)) continue;
             const tool = try self.eventTool(arena, item, try toolName(arena, self.name, remote_name));
             if ((try names.getOrPut(scratch, tool.name)).found_existing) {
                 self.notify(
@@ -1652,6 +1657,13 @@ const Connection = struct {
     /// Whether the `tools` setting of the server allows the tool `name`.
     fn isKept(self: *const Connection, name: []const u8) bool {
         const names = self.keep orelse return true;
+        for (names) |kept| if (std.mem.eql(u8, kept, name)) return true;
+        return false;
+    }
+
+    /// Whether the `events` setting of the server allows the event `name`.
+    fn isEventKept(self: *const Connection, name: []const u8) bool {
+        const names = self.keep_events orelse return true;
         for (names) |kept| if (std.mem.eql(u8, kept, name)) return true;
         return false;
     }
@@ -5029,7 +5041,7 @@ test "a pending restart ends a foreground wait for an MCP event" {
     try testing.expect(!restart.inSafeWait());
 }
 
-test "MCP event tools obey the tool list of the server and never take the name of another tool" {
+test "MCP event tools obey the server events list independently of tools and avoid collisions" {
     var fake: FakeServer = undefined;
     try fake.start(testing.io);
     defer fake.deinit();
@@ -5044,7 +5056,8 @@ test "MCP event tools obey the tool list of the server and never take the name o
     const servers = try Servers.init(testing.allocator, testing.io, &.{.{
         .name = "work",
         .transport = .{ .http = .{ .url = fake.url() } },
-        .tools = &.{ "search", "wait_a.b", "wait_a_b" },
+        .tools = &.{"search"},
+        .events = &.{ "a.b", "a_b" },
     }}, &env, .{});
     defer servers.deinit();
     servers.start(notices.notify());
@@ -5055,6 +5068,27 @@ test "MCP event tools obey the tool list of the server and never take the name o
         "MCP server work: the event a_b is not available because another tool has the name work__wait_a_b",
         notices.texts.inner.items[0],
     );
+
+    const no_events = try Servers.init(testing.allocator, testing.io, &.{.{
+        .name = "work",
+        .transport = .{ .http = .{ .url = fake.url() } },
+        .tools = &.{"search"},
+        .events = &.{},
+    }}, &env, .{});
+    defer no_events.deinit();
+    no_events.start(null);
+    settled(no_events);
+    try expectToolNames(no_events, "work__search\n");
+
+    const default_events = try Servers.init(testing.allocator, testing.io, &.{.{
+        .name = "work",
+        .transport = .{ .http = .{ .url = fake.url() } },
+        .tools = &.{"search"},
+    }}, &env, .{});
+    defer default_events.deinit();
+    default_events.start(null);
+    settled(default_events);
+    try expectToolNames(default_events, "work__search\nwork__wait_a_b\nwork__wait_c\n");
 }
 
 test "an MCP event type that jig cannot follow is left out with a notice" {

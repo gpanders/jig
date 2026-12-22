@@ -255,6 +255,7 @@ jig.mcp["work"] = {
 - `headers` is optional and supports environment expansion. An explicit `Authorization` header disables OAuth for that server.
 - `oauth` is optional: `{ client_id?, client_secret?, scopes? }`. Without it, Jig uses Dynamic Client Registration and server-advertised scopes. `client_secret` supports `${NAME}` expansion.
 - `tools` is an optional list of raw server tool names to expose. Omit it to expose all tools, or set `tools = jig.json.array()` to expose none.
+- `events` is an optional list of raw server event names to expose, independent of `tools`. Omit it to expose all events, or set `events = jig.json.array()` to expose none.
 - `visibility` sets where the server's tools are offered: `"lua"` (default), `"both"`, `"direct"`, or `"deferred"`.
 - `description` is an optional summary of what the server provides. When omitted, Jig falls back to the `instructions` that the server returns when Jig connects. When the server's tools are offered, Jig includes this text (capped at 4 KiB) under `# tools` in the system prompt.
 - `icon` is an optional opaque UI icon name inherited by every tool registered from this server.
@@ -275,13 +276,13 @@ jig.mcp["github"] = {
 - `env` is optional and supports `${NAME}` expansion. When `jig.sandbox` is set, the sandbox policy filters inherited variables. Jig always passes the variables in `env`. Without a sandbox, the full parent environment is inherited.
 - `cwd` sets the server's working directory. Relative paths resolve from the session working directory. Omit it to use the session working directory.
 - `sandbox` configures sandboxing when `jig.sandbox` is enabled. Omit it or set `true` to inherit the agent's sandbox policy. Pass a sandbox rules table to add server-specific rules. Set `sandbox = false` to disable sandboxing for the server. When `jig.sandbox` is `nil`, stdio servers run unsandboxed. On platforms without kernel sandbox support, stdio servers run without a kernel sandbox, while `env` filtering still applies when `jig.sandbox` is set.
-- `tools`, `visibility`, and `description` work the same way as for HTTP servers.
+- `tools`, `events`, `visibility`, and `description` work the same way as for HTTP servers.
 
 If a stdio server exits during a session, Jig shows any buffered standard error to the user as a notice (without sending it to the model) and restarts the server on the next request, such as a tool call (stopping after 3 consecutive startup failures). On shutdown, Jig closes standard input, sends `SIGTERM`, and then sends `SIGKILL` if the process stays alive.
 
 ### Events
 
-An MCP server can offer events, such as "a pipeline finished". Jig adds one tool for each event type that a server lists. The tool's name is `wait_` followed by the event's name, so server `ci`'s `pipeline.finished` event becomes the tool `ci.wait_pipeline_finished`. The event's input schema defines the tool's parameters. The server setting `tools` also applies to these tools: add `"wait_pipeline.finished"` to the list to keep this one.
+An MCP server can offer events, such as "a pipeline finished". Jig adds one tool for each event type that a server lists. The tool's name is `wait_` followed by the event's name, so server `ci`'s `pipeline.finished` event becomes the tool `ci.wait_pipeline_finished`. The event's input schema defines the tool's parameters. Use the server setting `events` to filter exposed event types by raw event name, such as `events = { "pipeline.finished" }`.
 
 A call waits for the next event and returns it. It runs as a [background job](tools-and-hooks.md#background-calls) unless `background` is false. The agent receives the result when the event arrives, and you can stop the job like any other. An agent with a job that still waits has not finished, so a parent agent waits for it too.
 

@@ -1538,6 +1538,7 @@ pub const Host = struct {
             cwd: ?[]const u8 = null,
             sandbox: ?std.json.Value = null,
             tools: ?[]const []const u8 = null,
+            events: ?[]const []const u8 = null,
             visibility: ?[]const u8 = null,
             collapse: bool = true,
             description: ?[]const u8 = null,
@@ -1579,6 +1580,7 @@ pub const Host = struct {
                         .sandbox = sb_mode,
                     } },
                     .tools = fields.tools,
+                    .events = fields.events,
                     .visibility = visibility,
                     .collapse = fields.collapse,
                     .description = fields.description,
@@ -1601,6 +1603,7 @@ pub const Host = struct {
                         .oauth = oauth_cfg,
                     } },
                     .tools = fields.tools,
+                    .events = fields.events,
                     .visibility = visibility,
                     .collapse = fields.collapse,
                     .description = fields.description,
@@ -10660,12 +10663,12 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
         try t.loadClean(
             \\assert(next(jig.mcp) == nil)
             \\jig.mcp.work = { url = "http://localhost:8800/mcp", headers = { authorization = "Bearer ${WORK_TOKEN}" },
-            \\  tools = { "search" }, visibility = "both", collapse = false,
+            \\  tools = { "search" }, events = { "pipeline.finished" }, visibility = "both", collapse = false,
             \\  description = "Work tools", icon = "cloud" }
             \\jig.mcp.docs = { url = "https://example.com/mcp", oauth = { client_id = "cid", client_secret = "${SEC}",
             \\  scopes = { "read", "write" } } }
             \\jig.mcp.gh = { command = { "github-mcp-server", "stdio" }, env = { GITHUB_TOKEN = "${GH}" },
-            \\  sandbox = false, description = "GitHub tools", icon = "git" }
+            \\  events = jig.json.array(), sandbox = false, description = "GitHub tools", icon = "git" }
         );
         const read = try t.host.readSettings(arena, .{});
         try testing.expectEqual(3, read.mcp.len);
@@ -10673,6 +10676,7 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
         try testing.expect(!read.mcp[2].collapse);
         try testing.expectEqualStrings("docs", read.mcp[0].name);
         try testing.expectEqual(null, read.mcp[0].tools);
+        try testing.expectEqual(null, read.mcp[0].events);
         try testing.expectEqual(null, read.mcp[0].description);
         try testing.expectEqual(tools.Visibility.lua, read.mcp[0].visibility);
         try testing.expectEqualStrings("cid", read.mcp[0].transport.http.oauth.client_id.?);
@@ -10683,6 +10687,7 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
         try testing.expectEqualStrings("github-mcp-server", read.mcp[1].transport.stdio.command[0]);
         try testing.expectEqualStrings("GITHUB_TOKEN", read.mcp[1].transport.stdio.env[0].name);
         try testing.expectEqual(mcp.SandboxMode.disabled, read.mcp[1].transport.stdio.sandbox);
+        try testing.expectEqual(@as(usize, 0), read.mcp[1].events.?.len);
         try testing.expectEqualStrings("GitHub tools", read.mcp[1].description.?);
         try testing.expectEqualStrings("git", read.mcp[1].icon.?);
         try testing.expectEqual(tools.Visibility.lua, read.mcp[1].visibility);
@@ -10691,6 +10696,7 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
         try testing.expectEqualStrings("authorization", read.mcp[2].transport.http.headers[0].name);
         try testing.expectEqualStrings("Bearer ${WORK_TOKEN}", read.mcp[2].transport.http.headers[0].value);
         try testing.expectEqualStrings("search", read.mcp[2].tools.?[0]);
+        try testing.expectEqualStrings("pipeline.finished", read.mcp[2].events.?[0]);
         try testing.expectEqualStrings("Work tools", read.mcp[2].description.?);
         try testing.expectEqualStrings("cloud", read.mcp[2].icon.?);
         try testing.expectEqual(tools.Visibility.both, read.mcp[2].visibility);

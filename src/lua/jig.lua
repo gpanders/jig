@@ -562,7 +562,8 @@ jig.compaction = { auto = true, reserve = 16384, keep_recent = 20000 }
 ---@field env? table<string, string> Extra environment variables for stdio servers. Values expand `${NAME}`. Always passed even when sandboxed.
 ---@field cwd? string Working directory for a stdio server. Relative paths resolve from the session working directory. Defaults to the session working directory.
 ---@field sandbox? boolean|jig.SandboxRules Sandbox override for a stdio server when `jig.sandbox` is active. Defaults to the agent sandbox. `false` disables sandboxing.
----@field tools? string[] Raw server tool names to expose, and `wait_<event>` for each event type to expose. Default exposes all tools.
+---@field tools? string[] Raw server tool names to expose. Default exposes all tools.
+---@field events? string[] Raw server event names to expose, independent of `tools`. Default exposes all events.
 ---@field collapse? boolean Summarize the namespace in the Lua tool description. Defaults to true.
 ---@field visibility? "both"|"direct"|"lua"|"deferred" Where this server's tools are offered. Defaults to `"lua"`.
 ---@field description? string Short summary of what this server provides. Overrides the server's own `instructions`.
