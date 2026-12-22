@@ -1323,36 +1323,275 @@ const Connection = struct {
         challenge_arena: Allocator,
         challenge_out: *?oauth.Challenge,
     ) !std.json.Value {
-        const stdio: ?*StdioClient = if (self.stdio) |*st| st else null;
-        defer if (stdio) |client| client.endProbe();
+        if (self.stdio) |*client| {
+            defer client.endProbe();
+            return self.negotiateStdio(arena, scratch, client, diagnostics, challenge_arena, challenge_out);
+        }
         self.protocol = .stateless;
         if (try self.discover(scratch, diagnostics, challenge_arena, challenge_out)) |found| return found;
         self.protocol = .{ .session = session_version };
         diagnostics.* = .{};
-        const started = self.initializeSession(
-            scratch,
-            null,
-            diagnostics,
-            challenge_arena,
-            challenge_out,
-        ) catch |err| started: {
-            const client = stdio orelse return err;
-            if (err != error.Http) return err;
-            if (client.isRunning()) {
-                self.protocol = .stateless;
-                var again: Diagnostics = .{};
-                return try self.discover(scratch, &again, challenge_arena, challenge_out) orelse err;
-            }
-            client.terminateCurrent();
-            client.endProbe();
-            diagnostics.* = .{};
-            try client.spawn(diagnostics);
-            break :started try self.initializeSession(scratch, null, diagnostics, challenge_arena, challenge_out);
-        };
+        const started = try self.initializeSession(scratch, null, diagnostics, challenge_arena, challenge_out);
         if (started.object.get("protocolVersion")) |version| if (version == .string) {
             self.protocol = .{ .session = try arena.dupe(u8, version.string) };
         };
         return started;
+    }
+
+    const StdioPendingWait = struct {
+        client: *StdioClient,
+        id: u64,
+        waiter: Pending(u64, ?[]u8).Waiter = .{},
+
+        fn start(self: *StdioPendingWait, body: []const u8) !void {
+            const io = self.client.owner.io;
+            {
+                const guard = self.client.state.lock(io);
+                defer guard.unlock(io);
+                if (!guard.value.running or guard.value.closed) return error.Http;
+                try self.client.pending.put(self.client.owner.gpa, io, self.id, &self.waiter);
+            }
+            self.client.writeLine(body) catch |err| {
+                self.cleanup();
+                return if (err == error.Canceled) error.Canceled else error.Http;
+            };
+        }
+
+        fn wait(self: *StdioPendingWait) ?[]u8 {
+            const io = self.client.owner.io;
+            const result = self.client.pending.wait(io, self.id, &self.waiter, &.{});
+            if (result.canceled) {
+                if (result.value) |maybe_raw| if (maybe_raw) |buf| self.client.owner.gpa.free(buf);
+                return null;
+            }
+            return result.value orelse null;
+        }
+
+        fn cleanup(self: *StdioPendingWait) void {
+            if (self.client.pending.remove(self.client.owner.io, self.id, &self.waiter)) |maybe_raw| {
+                if (maybe_raw) |buf| self.client.owner.gpa.free(buf);
+            }
+        }
+    };
+
+    fn sleepProbe(io: Io, limit: Io.Duration) void {
+        io.sleep(limit, .awake) catch {}; // ziglint-ignore: Z026 -- probe timer is canceled when negotiation finishes
+    }
+
+    fn respawnAndInit(
+        self: *Connection,
+        arena: Allocator,
+        scratch: Allocator,
+        client: *StdioClient,
+        diagnostics: *Diagnostics,
+        challenge_arena: Allocator,
+        challenge_out: *?oauth.Challenge,
+    ) !std.json.Value {
+        client.terminateCurrent();
+        client.endProbe();
+        self.protocol = .{ .session = session_version };
+        diagnostics.* = .{};
+        try client.spawn(diagnostics);
+        const started = try self.initializeSession(scratch, null, diagnostics, challenge_arena, challenge_out);
+        if (started.object.get("protocolVersion")) |version| if (version == .string) {
+            self.protocol = .{ .session = try arena.dupe(u8, version.string) };
+        };
+        return started;
+    }
+
+    fn finishStdioInit(
+        self: *Connection,
+        arena: Allocator,
+        scratch: Allocator,
+        started: std.json.Value,
+        diagnostics: *Diagnostics,
+        challenge_arena: Allocator,
+        challenge_out: *?oauth.Challenge,
+    ) !std.json.Value {
+        self.protocol = .{ .session = session_version };
+        if (started.object.get("protocolVersion")) |version| if (version == .string) {
+            self.protocol = .{ .session = try arena.dupe(u8, version.string) };
+        };
+        try self.notifyServer(scratch, "notifications/initialized", diagnostics, challenge_arena, challenge_out);
+        return started;
+    }
+
+    const NegotiateEvent = union(enum) {
+        discover: ?[]u8,
+        probe: void,
+        init: ?[]u8,
+    };
+
+    fn drainSelect(gpa: Allocator, select: *Io.Select(NegotiateEvent)) void {
+        while (select.cancel()) |event| switch (event) {
+            .discover, .init => |maybe_raw| if (maybe_raw) |buf| gpa.free(buf),
+            .probe => {},
+        };
+    }
+
+    fn negotiateStdio(
+        self: *Connection,
+        arena: Allocator,
+        scratch: Allocator,
+        client: *StdioClient,
+        diagnostics: *Diagnostics,
+        challenge_arena: Allocator,
+        challenge_out: *?oauth.Challenge,
+    ) !std.json.Value {
+        const io = self.owner.io;
+        const gpa = self.owner.gpa;
+        const d_id = self.next_id.fetchAdd(1, .monotonic);
+        const discover_body = try encodeRequest(scratch, d_id, "server/discover", Empty{}, .stateless);
+        const i_id = self.next_id.fetchAdd(1, .monotonic);
+        const init_body = try encodeRequest(scratch, i_id, "initialize", .{
+            .protocolVersion = session_version,
+            .capabilities = Empty{},
+            .clientInfo = client_info,
+        }, .{ .session = session_version });
+
+        var discover_wait: StdioPendingWait = .{ .client = client, .id = d_id };
+        defer discover_wait.cleanup();
+        var init_wait: StdioPendingWait = .{ .client = client, .id = i_id };
+        defer init_wait.cleanup();
+
+        var buffer: [3]NegotiateEvent = undefined;
+        var select: Io.Select(NegotiateEvent) = .init(io, &buffer);
+        defer drainSelect(gpa, &select);
+
+        const probe_limit: Io.Duration = .fromNanoseconds(
+            @min(self.owner.discover_timeout.nanoseconds, 2 * std.time.ns_per_s),
+        );
+        var discover_active = false;
+        var init_active = false;
+        var init_err: ?anyerror = null;
+        var init_diag: Diagnostics = .{};
+
+        if (discover_wait.start(discover_body)) |_| {
+            try select.concurrent(.discover, StdioPendingWait.wait, .{&discover_wait});
+            discover_active = true;
+            try select.concurrent(.probe, sleepProbe, .{ io, probe_limit });
+        } else |err| switch (err) {
+            error.Http => return self.respawnAndInit(
+                arena,
+                scratch,
+                client,
+                diagnostics,
+                challenge_arena,
+                challenge_out,
+            ),
+            else => return err,
+        }
+
+        while (discover_active or init_active) {
+            switch (try select.await()) {
+                .probe => if (!init_active) {
+                    if (init_wait.start(init_body)) |_| {
+                        try select.concurrent(.init, StdioPendingWait.wait, .{&init_wait});
+                        init_active = true;
+                    } else |err| switch (err) {
+                        error.Http => {},
+                        else => return err,
+                    }
+                },
+                .discover => |maybe_raw| {
+                    discover_active = false;
+                    const raw = maybe_raw orelse {
+                        if (!client.isRunning()) {
+                            drainSelect(gpa, &select);
+                            return self.respawnAndInit(
+                                arena,
+                                scratch,
+                                client,
+                                diagnostics,
+                                challenge_arena,
+                                challenge_out,
+                            );
+                        }
+                        if (init_err) |saved| {
+                            diagnostics.* = init_diag;
+                            return saved;
+                        }
+                        continue;
+                    };
+                    defer gpa.free(raw);
+                    if (try parseMessage(scratch, raw)) |parsed| {
+                        self.protocol = .stateless;
+                        if (try self.evaluateDiscover(parsed, diagnostics)) |found| {
+                            drainSelect(gpa, &select);
+                            return found;
+                        }
+                    }
+                    if (init_err) |saved| {
+                        diagnostics.* = init_diag;
+                        return saved;
+                    }
+                    if (!init_active) {
+                        init_wait.start(init_body) catch |err| switch (err) {
+                            error.Http => {
+                                drainSelect(gpa, &select);
+                                return self.respawnAndInit(
+                                    arena,
+                                    scratch,
+                                    client,
+                                    diagnostics,
+                                    challenge_arena,
+                                    challenge_out,
+                                );
+                            },
+                            else => return err,
+                        };
+                        try select.concurrent(.init, StdioPendingWait.wait, .{&init_wait});
+                        init_active = true;
+                    }
+                },
+                .init => |maybe_raw| {
+                    init_active = false;
+                    const raw = maybe_raw orelse {
+                        if (!client.isRunning()) {
+                            drainSelect(gpa, &select);
+                            return self.respawnAndInit(
+                                arena,
+                                scratch,
+                                client,
+                                diagnostics,
+                                challenge_arena,
+                                challenge_out,
+                            );
+                        }
+                        if (!discover_active) return failHttp(diagnostics, "stdio server disconnected", .{});
+                        init_err = failHttp(&init_diag, "stdio server disconnected", .{});
+                        continue;
+                    };
+                    defer gpa.free(raw);
+                    const parsed = try parseMessage(scratch, raw) orelse {
+                        if (!discover_active) return failHttp(diagnostics, "stdio server sent invalid JSON", .{});
+                        init_err = failHttp(&init_diag, "stdio server sent invalid JSON", .{});
+                        continue;
+                    };
+                    var diag: Diagnostics = .{};
+                    if (self.resultOf(parsed, "initialize", &diag)) |started| {
+                        drainSelect(gpa, &select);
+                        return self.finishStdioInit(
+                            arena,
+                            scratch,
+                            started,
+                            diagnostics,
+                            challenge_arena,
+                            challenge_out,
+                        );
+                    } else |err| {
+                        if (!discover_active) {
+                            diagnostics.* = diag;
+                            return err;
+                        }
+                        init_err = err;
+                        init_diag = diag;
+                    }
+                },
+            }
+        }
+        diagnostics.* = init_diag;
+        return init_err orelse failHttp(diagnostics, "stdio server disconnected", .{});
     }
 
     /// The result of `server/discover`, or null when the server requires `initialize`.
@@ -1363,14 +1602,22 @@ const Connection = struct {
         challenge_arena: Allocator,
         challenge_out: *?oauth.Challenge,
     ) !?std.json.Value {
-        const method = "server/discover";
-        const reply = self.request(scratch, method, Empty{}, .{
+        const reply = self.request(scratch, "server/discover", Empty{}, .{
             .timeout = self.owner.discover_timeout,
             .on_timeout = .ignore,
         }, diagnostics, challenge_arena, challenge_out) catch |err| switch (err) {
             error.Http => return null,
             else => return err,
         };
+        return self.evaluateDiscover(reply, diagnostics);
+    }
+
+    fn evaluateDiscover(
+        self: *Connection,
+        reply: std.json.Value,
+        diagnostics: *Diagnostics,
+    ) !?std.json.Value {
+        const method = "server/discover";
         const versions = if (reply.object.get("error")) |failure| versions: {
             switch (errorCode(failure) orelse return null) {
                 .unsupported_protocol_version => {},
@@ -6014,10 +6261,14 @@ const StdioPlay = struct {
         broken,
         /// Like `modern`, but reads its first message after 11 seconds.
         slow,
+        /// Supports both `server/discover` and `initialize`, booting after 5 seconds.
+        slow_dual,
         /// Requires `initialize` and exits when it receives another request first.
         strict,
         /// Requires `initialize` and does not reply to other methods.
         silent,
+        /// Refuses both `server/discover` and `initialize` with Method not found.
+        reject_both,
     };
 
     var kind: Kind = .modern;
@@ -6053,6 +6304,7 @@ const StdioPlay = struct {
         var writer = context.stdout.writer(context.io, &out_buffer);
         const out = &writer.interface;
         if (kind == .slow) try context.io.sleep(.fromSeconds(11), .awake);
+        if (kind == .slow_dual) try context.io.sleep(.fromSeconds(5), .awake);
         var streams: std.ArrayList(Request) = .empty;
         while (true) {
             const line = reader.interface.takeDelimiterInclusive('\n') catch |err| switch (err) {
@@ -6094,13 +6346,17 @@ const StdioPlay = struct {
     }
 
     fn answer(arena: Allocator, method: []const u8) !?[]const u8 {
+        if (kind == .reject_both) {
+            try log.print(gpa, "{s}\n", .{method});
+            return "\"error\":{\"code\":-32601,\"message\":\"Method not found\"}";
+        }
         const legacy = kind == .strict or kind == .silent;
         if (std.mem.eql(u8, method, "tools/list")) {
             return "\"result\":{\"tools\":[{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"," ++
                 "\"properties\":{\"q\":{\"type\":\"string\",\"x-mcp-header\":\"\"}}}}]}";
         }
         if (std.mem.eql(u8, method, "initialize")) {
-            if (!legacy) return "\"error\":{\"code\":-32601,\"message\":\"Method not found\"}";
+            if (!legacy and kind != .slow_dual) return "\"error\":{\"code\":-32601,\"message\":\"Method not found\"}";
             return "\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}}}";
         }
         if (legacy) return null;
@@ -6221,8 +6477,9 @@ test "a call that waits for an MCP event fails when the stdio server exits befor
 test "jig sends initialize to a stdio MCP server that refuses or ignores server/discover" {
     const cases = [_]struct { kind: StdioPlay.Kind, tools: []const u8, starts: u32, seconds: i64 }{
         .{ .kind = .strict, .tools = "work__echo\n", .starts = 2, .seconds = 0 },
-        .{ .kind = .silent, .tools = "work__echo\n", .starts = 1, .seconds = 10 },
+        .{ .kind = .silent, .tools = "work__echo\n", .starts = 1, .seconds = 2 },
         .{ .kind = .slow, .tools = "work__echo\nwork__wait_work_done\n", .starts = 1, .seconds = 11 },
+        .{ .kind = .slow_dual, .tools = "work__echo\nwork__wait_work_done\n", .starts = 1, .seconds = 5 },
     };
     for (cases) |case| {
         var seeds = helpers.Sim.seeds();
@@ -6241,6 +6498,26 @@ test "jig sends initialize to a stdio MCP server that refuses or ignores server/
             try testing.expectEqual(case.starts, StdioPlay.starts);
             try testing.expectEqual(0, notices.count());
         }
+    }
+}
+
+test "a stdio MCP server that refuses both server/discover and initialize fails without retrying discover" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var env: std.process.Environ.Map = .init(testing.allocator);
+        defer env.deinit();
+        var notices: Notices = .{ .io = io };
+        defer notices.deinit();
+        const began = Io.Clock.awake.now(io);
+        const servers = try StdioPlay.connect(&sim.sim, io, .reject_both, &env, &notices);
+        defer servers.deinit();
+        try testing.expectEqual(@as(i64, 0), began.untilNow(io, .awake).toSeconds());
+        try expectToolNames(servers, "");
+        try testing.expectEqualStrings("server/discover\ninitialize\n", StdioPlay.log.items);
+        try testing.expectEqual(@as(u32, 1), StdioPlay.starts);
+        try testing.expectEqual(@as(usize, 1), notices.count());
     }
 }
 
