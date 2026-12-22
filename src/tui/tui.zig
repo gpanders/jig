@@ -60,6 +60,8 @@ pub const Event = union(enum) {
     color_report: vaxis.Color.Report,
     /// Kitty graphics features confirmed after startup queries completed.
     cap_kitty_graphics_features: vaxis.graphics.kitty.Features,
+    /// The terminal's reply to a kitty graphics command.
+    graphics_reply: vaxis.graphics.kitty.Status,
     /// A message from the core. The TUI frees it.
     core: protocol.Delivery,
     /// The core is gone. The text is the last that it wrote about its
@@ -298,6 +300,7 @@ pub const Tui = struct {
     toast: ?[]const u8 = null,
     toast_buffer: [toast_buffer_len]u8 = undefined,
     icons: ui_icons.Icons,
+    resends: images.Resends = .{},
     /// Where the TUI sends its requests. `attach` sets it.
     core: protocol.Sink(protocol.Request, .blocking) = undefined,
     attached: bool = false,
@@ -590,6 +593,7 @@ pub const Tui = struct {
         self.dialogs.deinit();
         self.info.deinit();
         self.icons.deinit();
+        self.resends.deinit(self.gpa);
         self.clearPaletteEntries();
         self.palette_entries.deinit(self.gpa);
         self.clearSessionChoices();
@@ -711,6 +715,7 @@ pub const Tui = struct {
         }
         for (self.workspace.feeds.items) |feed| feed.uploads.markMissing();
         self.icons.markMissing();
+        self.resends.clear();
         try self.resize(try self.tty.getWinsize());
         try self.showChrome();
         self.vx.queueRefresh();
@@ -738,6 +743,7 @@ pub const Tui = struct {
         try self.loop.start();
         for (self.workspace.feeds.items) |feed| feed.uploads.markMissing();
         self.icons.markMissing();
+        self.resends.clear();
         try self.resize(try self.tty.getWinsize());
         try self.showChrome();
         self.vx.queueRefresh();
@@ -1090,18 +1096,26 @@ pub const Tui = struct {
                 try self.draw(self.vx.window());
             }
             self.vx.setMouseShape(self.mouse_shape);
-            if (self.vx.caps.kitty_graphics) {
-                const defer_ms = self.imageSettleDelayMs(now_ns);
-                const deferred = try self.syncFeedUploads(self.tty.writer(), defer_ms != null);
-                if (deferred) if (defer_ms) |delay_ms| {
-                    try self.timers.arm(vxfw.Tick.in(self.io, delay_ms, self.imageSettleWidget()).tick);
-                };
-                try self.icons.send(&self.vx, self.tty.writer(), self.vx.screen.buf);
-            }
-            const span = trace.begin("tui.render");
-            defer span.end();
-            try self.vx.render(self.tty.writer());
+            try self.renderFrame(self.tty.writer(), now_ns);
         }
+    }
+
+    /// Sends the images that the drawn frame shows and the terminal lacks,
+    /// then renders the frame.
+    fn renderFrame(self: *Tui, writer: *std.Io.Writer, now_ns: i96) !void {
+        if (self.vx.caps.kitty_graphics) {
+            self.resends.retainShown(self.vx.screen.buf);
+            const defer_ms = self.imageSettleDelayMs(now_ns);
+            const deferred = try self.syncFeedUploads(writer, defer_ms != null);
+            if (deferred) if (defer_ms) |delay_ms| {
+                try self.timers.arm(vxfw.Tick.in(self.io, delay_ms, self.imageSettleWidget()).tick);
+            };
+            try self.icons.send(&self.vx, writer, self.vx.screen.buf);
+        }
+
+        const span = trace.begin("tui.render");
+        defer span.end();
+        try self.vx.render(writer);
     }
 
     /// What jig does now, for the terminal.
@@ -1381,9 +1395,12 @@ pub const Tui = struct {
     }
 
     pub fn handle(self: *Tui, event: Event) !bool {
-        if (event != .mouse and event != .focus_in and event != .focus_out) {
-            self.dirty = true;
-            if (!self.isPacedEvent(event)) self.urgent_frame = true;
+        switch (event) {
+            .mouse, .focus_in, .focus_out, .graphics_reply => {},
+            else => {
+                self.dirty = true;
+                if (!self.isPacedEvent(event)) self.urgent_frame = true;
+            },
         }
         switch (event) {
             .focus_in => {
@@ -1566,6 +1583,10 @@ pub const Tui = struct {
             .cap_kitty_graphics_features => {
                 self.syncGraphicsCaps();
                 try self.animate();
+            },
+            .graphics_reply => |reply| if (reply.err == .not_found and try self.markEvicted(reply.image_id)) {
+                self.dirty = true;
+                self.urgent_frame = true;
             },
             .core => |delivery| {
                 defer if (delivery.agent) |agent| self.gpa.free(agent);
@@ -2643,6 +2664,16 @@ pub const Tui = struct {
             }
         }
         return deferred;
+    }
+
+    /// Records that the terminal evicted image `id`. Returns whether a frame
+    /// must send it again.
+    fn markEvicted(self: *Tui, id: u32) !bool {
+        if (try self.icons.markEvicted(id, &self.resends)) return true;
+        for (self.workspace.feeds.items) |feed| {
+            if (try feed.uploads.markEvicted(self.gpa, id, &self.resends)) return true;
+        }
+        return false;
     }
 
     fn showsFeed(self: *const Tui, feed: *const Feed) bool {
@@ -10456,6 +10487,189 @@ test "panes on two agents number their images apart" {
     const first = (try root.feed.transcript.images.add(testing.allocator, images.test_png)).?;
     const second = (try tui.pane.feed.transcript.images.add(testing.allocator, images.test_png)).?;
     try testing.expect(first.id != second.id);
+}
+
+/// A TUI on a vaxis screen with kitty graphics, whose output goes to `out`.
+const GraphicsHarness = struct {
+    harness: Harness,
+    env_map: std.process.Environ.Map,
+    out: std.Io.Writer.Allocating,
+
+    fn init(self: *GraphicsHarness, io: std.Io) !void {
+        try splitHarness(io, &self.harness);
+        errdefer self.harness.deinit();
+        self.env_map = try testing.environ.createMap(testing.allocator);
+        errdefer self.env_map.deinit();
+        self.out = .init(testing.allocator);
+        errdefer self.out.deinit();
+        const tui = self.harness.tui;
+        tui.vx = try vaxis.init(io, testing.allocator, &self.env_map, .{});
+        errdefer tui.vx.deinit(testing.allocator, &self.out.writer);
+        try tui.vx.resize(testing.allocator, &self.out.writer, .{ .rows = 4, .cols = 10, .x_pixel = 0, .y_pixel = 0 });
+        try tui.vx.enterAltScreen(&self.out.writer);
+        tui.vx.caps.kitty_graphics = true;
+        tui.vx.caps.kitty_graphics_features = .{ .placeholders = true, .animation = true, .compose = true };
+        tui.icons.ids.vx = &tui.vx;
+        tui.workspace.setVaxis(&tui.vx);
+        tui.icons.native_animation = true;
+        tui.opened = true;
+        try self.frame(&.{});
+    }
+
+    fn deinit(self: *GraphicsHarness) void {
+        const tui = self.harness.tui;
+        tui.opened = false;
+        tui.vx.deinit(testing.allocator, &self.out.writer);
+        self.out.deinit();
+        self.env_map.deinit();
+        self.harness.deinit();
+        self.* = undefined;
+    }
+
+    /// Renders a frame that shows the images `ids`, and keeps only its output.
+    fn frame(self: *GraphicsHarness, ids: []const u32) !void {
+        self.out.clearRetainingCapacity();
+        const tui = self.harness.tui;
+        tui.dirty = false;
+        tui.urgent_frame = false;
+        @memset(tui.vx.screen.buf, .{});
+        for (ids, 0..) |id, i| {
+            tui.vx.screen.buf[i].image = .{ .img_id = id, .options = .{ .size = .{ .rows = 1, .cols = 1 } } };
+        }
+        try tui.renderFrame(&self.out.writer, 0);
+    }
+
+    fn evicted(self: *GraphicsHarness, id: u32) !void {
+        try testing.expect(try self.harness.tui.handle(.{ .graphics_reply = .{ .image_id = id, .err = .not_found } }));
+    }
+
+    /// How many commands of the last frame start with `prefix` and are for image `id`.
+    fn commands(self: *GraphicsHarness, prefix: []const u8, id: u32) !usize {
+        const wanted = try testing.allocator.print("i={d}", .{id});
+        defer testing.allocator.free(wanted);
+        var count: usize = 0;
+        var parts = std.mem.splitSequence(u8, self.out.written(), "\x1b_G");
+        _ = parts.next();
+        while (parts.next()) |part| {
+            const end = std.mem.findAny(u8, part, ";\x1b") orelse part.len;
+            if (!std.mem.startsWith(u8, part, prefix)) continue;
+            var fields = std.mem.splitScalar(u8, part[0..end], ',');
+            while (fields.next()) |field| {
+                if (std.mem.eql(u8, field, wanted)) count += 1;
+            }
+        }
+        return count;
+    }
+
+    fn addPicture(self: *GraphicsHarness) !u32 {
+        const tui = self.harness.tui;
+        const picture = try tui.pane.feed.transcript.images.add(testing.allocator, images.test_png);
+        return (picture orelse return error.TestUnexpectedResult).id;
+    }
+};
+
+test "a transcript image that the terminal evicted is sent and placed again" {
+    var graphics: GraphicsHarness = undefined;
+    try graphics.init(testing.io);
+    defer graphics.deinit();
+    const tui = graphics.harness.tui;
+    const id = try graphics.addPicture();
+
+    try graphics.frame(&.{id});
+    try testing.expectEqual(1, try graphics.commands("f=100", id));
+    try testing.expectEqual(1, try graphics.commands("a=p", id));
+    try graphics.frame(&.{id});
+    try testing.expectEqual(0, try graphics.commands("", id));
+
+    try graphics.evicted(id);
+    try testing.expect(tui.needsFrame());
+    try graphics.frame(&.{id});
+    try testing.expectEqual(1, try graphics.commands("f=100", id));
+    try testing.expectEqual(1, try graphics.commands("a=p", id));
+    try graphics.frame(&.{id});
+    try testing.expectEqual(0, try graphics.commands("", id));
+}
+
+test "an icon that the terminal evicted is sent and placed again" {
+    var graphics: GraphicsHarness = undefined;
+    try graphics.init(testing.io);
+    defer graphics.deinit();
+    const tui = graphics.harness.tui;
+    const id = (try tui.icons.resolve("copy", .default, &tui.palette, .{ .width = 10, .height = 20 })).?.id;
+
+    try graphics.frame(&.{ id, id });
+    try testing.expectEqual(1, try graphics.commands("f=32", id));
+    try testing.expectEqual(2, try graphics.commands("a=p", id));
+
+    try graphics.evicted(id);
+    try testing.expect(tui.needsFrame());
+    try graphics.frame(&.{ id, id });
+    try testing.expectEqual(1, try graphics.commands("f=32", id));
+    try testing.expectEqual(2, try graphics.commands("a=p", id));
+}
+
+test "an animated icon that the terminal evicted gets its frames again" {
+    var graphics: GraphicsHarness = undefined;
+    try graphics.init(testing.io);
+    defer graphics.deinit();
+    const tui = graphics.harness.tui;
+    const cell: vxfw.Size = .{ .width = 10, .height = 20 };
+    const id = (try tui.icons.resolveSpinner(80, 0, .default, &tui.palette, cell)).?.id;
+
+    try graphics.frame(&.{id});
+    const frames = try graphics.commands("a=f", id);
+    try testing.expectEqual(ui_icons.spinner_frame_count - 1, frames);
+
+    try graphics.evicted(id);
+    try graphics.frame(&.{id});
+    try testing.expectEqual(1, try graphics.commands("f=32", id));
+    try testing.expectEqual(frames, try graphics.commands("a=f", id));
+    try testing.expectEqual(1, try graphics.commands("a=a", id));
+    try testing.expectEqual(1, try graphics.commands("a=p", id));
+}
+
+test "an image that the terminal rejects is not sent forever" {
+    var graphics: GraphicsHarness = undefined;
+    try graphics.init(testing.io);
+    defer graphics.deinit();
+    const tui = graphics.harness.tui;
+    const picture = try graphics.addPicture();
+    const icon = (try tui.icons.resolve("copy", .default, &tui.palette, .{ .width = 10, .height = 20 })).?.id;
+
+    for ([_]u32{ picture, icon }) |id| {
+        try graphics.frame(&.{id});
+        var resent: usize = 0;
+        for (0..20) |_| {
+            try graphics.evicted(id);
+            if (!tui.needsFrame()) break;
+            try graphics.frame(&.{id});
+            resent += try graphics.commands("f=", id);
+        }
+        try testing.expectEqual(images.Resends.max, resent);
+        try testing.expect(!tui.needsFrame());
+
+        try graphics.frame(&.{});
+        try graphics.frame(&.{id});
+        try graphics.evicted(id);
+        try graphics.frame(&.{id});
+        try testing.expectEqual(1, try graphics.commands("f=", id));
+    }
+}
+
+test "a graphics reply for an unknown image or another error requests no frame" {
+    var graphics: GraphicsHarness = undefined;
+    try graphics.init(testing.io);
+    defer graphics.deinit();
+    const tui = graphics.harness.tui;
+    const id = try graphics.addPicture();
+    try graphics.frame(&.{id});
+
+    try graphics.evicted(id + 1);
+    try testing.expect(!tui.needsFrame());
+    try testing.expect(try tui.handle(.{ .graphics_reply = .{ .image_id = id, .err = .invalid } }));
+    try testing.expect(!tui.needsFrame());
+    try testing.expect(try tui.handle(.{ .graphics_reply = .{ .image_id = id } }));
+    try testing.expect(!tui.needsFrame());
 }
 
 test "syncFeedUploads frees uploaded images of hidden tabs" {

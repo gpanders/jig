@@ -297,6 +297,53 @@ pub fn animateLoop(vx: ?*vaxis.Vaxis, writer: *std.Io.Writer, id: u32, gap_ms: u
     return animate(vx, writer, id, gap_ms, 1, false);
 }
 
+/// Limits how often an image is sent again while it stays on screen. The
+/// terminal can reject an image or lack the storage for every visible one.
+pub const Resends = struct {
+    pub const max: u8 = 3;
+
+    const Count = struct {
+        sends: u8 = 0,
+        shown: bool = true,
+    };
+
+    counts: std.array_hash_map.Auto(u32, Count) = .empty,
+
+    pub fn deinit(self: *Resends, gpa: Allocator) void {
+        self.counts.deinit(gpa);
+        self.* = undefined;
+    }
+
+    /// Counts one more send of image `id`. Returns false when the image
+    /// reached the limit.
+    pub fn allow(self: *Resends, gpa: Allocator, id: u32) Allocator.Error!bool {
+        const entry = try self.counts.getOrPutValue(gpa, id, .{});
+        if (entry.value_ptr.sends == max) return false;
+        entry.value_ptr.sends += 1;
+        return true;
+    }
+
+    /// Resets the count of each image that `cells` do not place.
+    pub fn retainShown(self: *Resends, cells: []const vaxis.Cell) void {
+        if (self.counts.count() == 0) return;
+        for (self.counts.values()) |*count| count.shown = false;
+        for (cells) |cell| {
+            const placement = cell.image orelse continue;
+            if (self.counts.getPtr(placement.img_id)) |count| count.shown = true;
+        }
+
+        var i = self.counts.count();
+        while (i > 0) {
+            i -= 1;
+            if (!self.counts.values()[i].shown) self.counts.swapRemoveAt(i);
+        }
+    }
+
+    pub fn clear(self: *Resends) void {
+        self.counts.clearRetainingCapacity();
+    }
+};
+
 /// Which images of one store the terminal holds, bounded by an uncompressed
 /// RGBA byte budget for off-screen images so large transcript screenshots do
 /// not exhaust the terminal's image storage quota and evict UI icons.
@@ -330,6 +377,17 @@ pub const Uploads = struct {
     pub fn markMissing(self: *Uploads) void {
         self.sent.clearRetainingCapacity();
         self.total_bytes = 0;
+    }
+
+    /// Records that the terminal evicted image `id`, so that the next frame
+    /// that places it sends it again. Returns false when this store did not
+    /// send the image or `resends` reached its limit.
+    pub fn markEvicted(self: *Uploads, gpa: Allocator, id: u32, resends: *Resends) Allocator.Error!bool {
+        const entry = self.sent.get(id) orelse return false;
+        if (!try resends.allow(gpa, id)) return false;
+        _ = self.sent.remove(id);
+        self.total_bytes -= entry.bytes;
+        return true;
     }
 
     /// Deletes every uploaded image tracked for this store from the terminal.

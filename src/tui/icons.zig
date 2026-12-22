@@ -269,6 +269,24 @@ pub const Icons = struct {
         self.pending_replays = 0;
     }
 
+    /// Records that the terminal evicted icon `id`, so that the next frame
+    /// that places it sends it again. Returns false when the icon was not sent
+    /// or `resends` reached its limit.
+    pub fn markEvicted(self: *Icons, id: u32, resends: *images.Resends) Allocator.Error!bool {
+        const index = self.by_id.get(id) orelse return false;
+        const entry = &self.entries.items[index];
+        if (!entry.uploaded) return false;
+        if (!try resends.allow(self.gpa, id)) return false;
+        entry.uploaded = false;
+        self.uploaded_bytes -= entry.terminal_bytes;
+        self.pending_uploads += 1;
+        if (entry.replay_pending) {
+            entry.replay_pending = false;
+            self.pending_replays -= 1;
+        }
+        return true;
+    }
+
     /// Returns a cached or freshly rasterized icon placement sized to
     /// `defaultCols(name)` columns, tinted with `color`.
     pub fn resolve(
