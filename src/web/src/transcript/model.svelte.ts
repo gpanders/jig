@@ -57,6 +57,7 @@ export class Notice {
 
 export class Post {
   readonly kind = "post";
+  open = $state(false);
   constructor(readonly label: string, readonly text: string) {}
 }
 

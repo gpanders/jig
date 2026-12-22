@@ -108,5 +108,6 @@
     padding: 1px 6px;
     color: var(--fg);
   }
+  .footer :global(.icon) { width: 11px; height: 11px; }
   .footer :global(.flipped) { transform: rotate(180deg); }
 </style>

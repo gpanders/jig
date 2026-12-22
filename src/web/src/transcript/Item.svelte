@@ -1,5 +1,6 @@
 <script lang="ts">
   import Block from "../Block.svelte";
+  import Icon from "../Icon.svelte";
   import { linkifyParts } from "../links.ts";
   import type { Block as ProtocolBlock } from "$protocol";
   import { app } from "../state.svelte.ts";
@@ -22,7 +23,10 @@
 {:else if item.kind === "thinking"}
   {#if app.options.thinking !== "hidden" && item.text.trim().length > 0}
     <details class="thinking" bind:open={item.open}>
-      <summary>Thinking...</summary>
+      <summary>
+        <span>Thinking...</span>
+        <Icon name={item.open ? "chevron-down" : "chevron-right"} class="chevron" />
+      </summary>
       <div class="thinking-body"><Markdown text={item.text} /></div>
     </details>
   {/if}
@@ -64,8 +68,11 @@
   {@const newline = item.text.indexOf("\n")}
   {@const rest = newline >= 0 ? item.text.slice(newline + 1).replace(/^[\r\n]+/, "") : ""}
   {#if rest}
-    <details class="post">
-      <summary>{item.label}: {item.text.slice(0, newline).replace(/\r$/, "")}</summary>
+    <details class="post" bind:open={item.open}>
+      <summary>
+        <span>{item.label}: {item.text.slice(0, newline).replace(/\r$/, "")}</span>
+        <Icon name={item.open ? "chevron-down" : "chevron-right"} class="chevron" />
+      </summary>
       <div class="rest">{rest}</div>
     </details>
   {:else}
@@ -75,7 +82,17 @@
 
 <style>
   .thinking { color: var(--muted); font-style: italic; overflow-wrap: anywhere; }
-  .thinking > summary { width: fit-content; cursor: pointer; font-style: normal; font-size: var(--small); }
+  .thinking > summary {
+    width: fit-content;
+    cursor: pointer;
+    font-style: normal;
+    font-size: var(--small);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    list-style: none;
+  }
+  .thinking > summary::-webkit-details-marker { display: none; }
   .thinking-body { margin-top: 4px; }
   .thinking-body :global(code), .thinking-body :global(pre) { font-style: normal; }
   .notice { color: var(--muted); font-size: var(--small); white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -91,7 +108,16 @@
   .notice.err { color: var(--error); }
   .notice.warning { color: var(--warning); }
   .post { color: var(--hint); font-size: var(--small); overflow-wrap: anywhere; }
-  .post > summary { width: fit-content; cursor: pointer; }
+  .post > summary {
+    width: fit-content;
+    max-width: 100%;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    list-style: none;
+  }
+  .post > summary::-webkit-details-marker { display: none; }
   .display {
     border: 1px solid var(--line);
     border-radius: 10px;

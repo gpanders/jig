@@ -92,7 +92,7 @@
     <summary class="jobs-summary">
       <StatusMark state="background" />
       <span>{running.length} background jobs running</span>
-      <span class="expander">{expanded ? "▾" : "▸"}</span>
+      <Icon name={expanded ? "chevron-down" : "chevron-right"} class="chevron" />
     </summary>
     {#if expanded}
       <div class="job-list">
@@ -110,7 +110,6 @@
     display: flex; align-items: center; gap: 8px; font-size: var(--small); cursor: pointer; list-style: none;
   }
   .jobs-summary::-webkit-details-marker { display: none; }
-  .expander { color: var(--muted); }
   .job-list { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; padding-left: calc(1em + 8px); }
   .job { display: flex; align-items: center; gap: 8px; font-size: var(--small); }
   .job-id { font-variant-numeric: tabular-nums; flex-shrink: 0; }

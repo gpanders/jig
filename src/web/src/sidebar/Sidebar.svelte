@@ -1,5 +1,6 @@
 <script lang="ts">
   import { SvelteSet } from "svelte/reactivity";
+  import Icon from "../Icon.svelte";
   import { rootId } from "../ids.ts";
   import { agentState, liveOf, programStatusOf, programTitles, stateLabel, type ProgramState } from "../live.ts";
   import type { SessionEntry } from "$proxy";
@@ -415,7 +416,7 @@
             title={group.project || "Other"}
             onclick={() => toggleProject(group.project)}
           >
-            <span class="twisty" class:open={!collapsed}>›</span>
+            <span class="twisty"><Icon name={!collapsed ? "chevron-down" : "chevron-right"} class="chevron" /></span>
             {#if collapsed && group.programState}
               <span class="live {group.programState}" title={titles[group.programState]}></span>
             {/if}
@@ -527,13 +528,12 @@
                   {#if hasChildren}
                     <span
                       class="twisty"
-                      class:open={agentsOpen}
                       role="button"
                       tabindex="0"
                       title={agentsOpen ? "Hide child agents" : "Show child agents"}
                       onclick={(event) => toggleAgents(event, entry.id)}
-                      onkeydown={(event) => (event.key === "Enter" || event.key === " ") && toggleAgents(event, entry.id)}>›</span
-                    >
+                      onkeydown={(event) => (event.key === "Enter" || event.key === " ") && toggleAgents(event, entry.id)}
+                    ><Icon name={agentsOpen ? "chevron-down" : "chevron-right"} class="chevron" /></span>
                   {/if}
                   {#if pinnedSession}
                     <svg class="pin-mark" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -658,7 +658,7 @@
                   aria-expanded={isFinishedOpen}
                   onclick={() => toggleFinishedOpen(entry.id)}
                 >
-                  <span class="twisty" class:open={isFinishedOpen}>›</span>
+                  <span class="twisty"><Icon name={isFinishedOpen ? "chevron-down" : "chevron-right"} class="chevron" /></span>
                   <span>{agentGroups.finished.length} finished</span>
                 </button>
                 {#if isFinishedOpen}
@@ -848,8 +848,7 @@
   .snippet { color: var(--muted); font-size: var(--tiny); }
   .where { color: var(--faint); font: var(--tiny)/1.3 var(--mono); }
   .when { color: var(--muted); font-size: var(--tiny); flex-shrink: 0; }
-  .twisty { width: 14px; flex-shrink: 0; color: var(--muted); text-align: center; transition: transform .1s; }
-  .twisty.open { transform: rotate(90deg); }
+  .twisty { display: inline-flex; align-items: center; justify-content: center; width: 14px; flex-shrink: 0; color: var(--muted); }
   .session.agent { color: var(--muted); }
   .session.agent.current { color: var(--fg); }
   .session.agent .live:not(.working, .blocked, .error, .done, .jobs) { background: var(--faint); }
