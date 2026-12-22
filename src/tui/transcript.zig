@@ -997,6 +997,17 @@ pub const Transcript = struct {
         }
     }
 
+    /// Whether `event` is output that counts as new: text, thinking, or a
+    /// tool result. Hidden thinking does not count.
+    pub fn isOutput(self: *const Transcript, event: protocol.Message) bool {
+        return switch (event) {
+            .text_delta, .tool_result => true,
+            .thinking_delta => self.thinking != .hidden,
+            .reply => |reply| reply.text.len > 0 or (reply.thinking.len > 0 and self.thinking != .hidden),
+            else => false,
+        };
+    }
+
     /// Steps the thinking display from hidden to collapsed to expanded, and
     /// back to hidden.
     pub fn cycleThinking(self: *Transcript) void {

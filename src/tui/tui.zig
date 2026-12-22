@@ -1800,7 +1800,6 @@ pub const Tui = struct {
                                 }
                             }
                         }
-                        if (!feed.replaying) self.noteOutput(feed);
                     },
                     .tool_progress => |prog| {
                         self.screen.last = null;
@@ -1823,10 +1822,9 @@ pub const Tui = struct {
                     => {
                         self.screen.last = null;
                         self.dropFrames(feed);
+                        const output = !feed.replaying and feed.transcript.isOutput(update);
                         feed.transcript.apply(update);
-                        if (!feed.replaying and tag != .stream_discarded and tag != .tool_started) {
-                            self.noteOutput(feed);
-                        }
+                        if (output) self.noteOutput(feed);
                     },
                 }
                 switch (tag) {
@@ -3576,7 +3574,6 @@ pub const Tui = struct {
             if (!wanted) continue;
             const copy = try notice.content.dupe(self.gpa);
             feed.transcript.apply(.{ .notice = .{ .kind = notice.kind, .content = copy } });
-            if (!feed.replaying) self.noteOutput(feed);
         }
     }
 
@@ -13401,6 +13398,56 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
         try testing.expectStringStartsWith(try screen.row(4, arena), step[1]);
         try testing.expectEqual(step[2], tool.scroll);
     }
+}
+
+test "the new output pill shows only after text, visible thinking, or a tool result arrives" {
+    const gpa = testing.allocator;
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    const view = &tui.pane.view;
+    const transcript = &tui.pane.feed.transcript;
+
+    for (&[_][]const u8{ "one", "two", "three", "four", "five", "six" }) |msg| {
+        try harness.apply(.{ .user_message = .{ .text = try gpa.dupe(u8, msg), .time = 1 } });
+        try harness.apply(.{ .reply_started = .{ .time = 1 } });
+        try harness.apply(.{ .text_delta = try gpa.dupe(u8, msg) });
+    }
+    var screen: Fixture = undefined;
+    try screen.init(10, 40);
+    defer screen.deinit();
+    try tui.draw(screen.win);
+    view.scrollUp(3);
+    try tui.draw(screen.win);
+    try testing.expect(!view.follow);
+
+    try harness.apply(.{ .thinking_delta = try gpa.dupe(u8, "hidden") });
+    try harness.apply(.{ .tool_call = .{
+        .id = try gpa.dupe(u8, "c1"),
+        .name = try gpa.dupe(u8, "bash"),
+        .summary = try .init(gpa, &.{.{ .text = "make" }}),
+    } });
+    transcript.tools_by_id.get("c1").?.open = true;
+    try tui.draw(screen.win);
+    try testing.expect(!view.unseen_below);
+
+    try harness.apply(.{ .tool_result = .{
+        .call_id = try gpa.dupe(u8, "c1"),
+        .summary = try .init(gpa, &.{.{ .text = "done" }}),
+        .is_error = false,
+        .time = 1,
+    } });
+    try testing.expect(view.unseen_below);
+
+    view.unseen_below = false;
+    transcript.setThinking(.expanded);
+    try harness.apply(.{ .thinking_delta = try gpa.dupe(u8, "shown") });
+    try testing.expect(view.unseen_below);
+
+    view.unseen_below = false;
+    try harness.apply(.{ .text_delta = try gpa.dupe(u8, "reply") });
+    try testing.expect(view.unseen_below);
 }
 
 test "clicking not-tailing pill and tui.scroll_bottom jump back to live tailing" {
