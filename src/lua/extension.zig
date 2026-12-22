@@ -4086,23 +4086,30 @@ fn ctxHistory(state_or_null: ?State) callconv(.c) c_int {
     else
         null;
 
-    const arena = host.jobArena();
-    const branch = (read_history(host.core.ctx, arena, agent, at_id, opts.context) catch |err| switch (err) {
+    const outcome: ?Host.CoreHooks.HistoryError = blk: {
+        var scratch: std.heap.ArenaAllocator = .init(host.gpa);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        const branch = (read_history(host.core.ctx, arena, agent, at_id, opts.context) catch |err| {
+            break :blk err;
+        }) orelse {
+            c.lua_pushnil(state);
+            return 1;
+        };
+        const kept = library.filterHistory(arena, branch, opts) catch |err| break :blk err;
+        const shown = library.sliceHistory(branch, kept, opts.from, opts.to);
+        lua.createArray(state, shown.len);
+        for (shown, 1..) |item, index| {
+            library.pushHistoryEntry(state, arena, item.entry);
+            c.lua_rawseti(state, -2, @intCast(index));
+        }
+        c.lua_pushinteger(state, @intCast(kept.len));
+        break :blk null;
+    };
+    if (outcome) |err| switch (err) {
         error.OutOfMemory => outOfMemory(state),
         error.ReadFailed => lua.raise(state, "ctx.history: cannot read session history", .{}),
-    }) orelse {
-        c.lua_pushnil(state);
-        return 1;
     };
-
-    const kept = library.filterHistory(arena, branch, opts) catch outOfMemory(state);
-    const shown = library.sliceHistory(branch, kept, opts.from, opts.to);
-    lua.createArray(state, shown.len);
-    for (shown, 1..) |item, index| {
-        library.pushHistoryEntry(state, arena, item.entry);
-        c.lua_rawseti(state, -2, @intCast(index));
-    }
-    c.lua_pushinteger(state, @intCast(kept.len));
     return 2;
 }
 
@@ -4507,7 +4514,7 @@ const Watching = struct {
     /// Runs on another task while Lua waits.
     fn next(ctx: *anyopaque, _: Io) void {
         const self: *Watching = @ptrCast(@alignCast(ctx));
-        _ = self.watched.caller_arena.reset(.retain_capacity);
+        _ = self.watched.caller_arena.reset(.{ .retain_with_limit = 64 * 1024 });
         self.step = self.watched.next(
             self.watched.caller_arena.allocator(),
             self.running.ctx.call.restart,
@@ -15949,6 +15956,55 @@ test "ctx.history exposes posted entries with name, text and decoded data" {
         try testing.expect(!result.is_error);
         try testing.expectEqualStrings("ok", result.text);
     }
+}
+
+test "ctx.history frees snapshot scratch before returning" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+
+    const Source = struct {
+        const Self = @This();
+        host: *Host,
+        peak_job_scratch: usize = 0,
+
+        fn read(
+            ctx: *anyopaque,
+            arena: Allocator,
+            _: []const u8,
+            _: ?u32,
+            _: bool,
+        ) Host.CoreHooks.HistoryError!?[]const Journal.Snapshot {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            const payload = try arena.alloc(u8, 64 * 1024);
+            @memset(payload, 'x');
+            const out = try arena.alloc(Journal.Snapshot, 1);
+            out[0] = .{ .id = 1, .body = .{ .user = .{ .text = payload } } };
+            if (self.host.job()) |work| {
+                self.peak_job_scratch = @max(self.peak_job_scratch, work.scratch.queryCapacity());
+            }
+            return out;
+        }
+    };
+    var source: Source = .{ .host = t.host };
+    t.host.core = .{ .ctx = &source, .read_history = Source.read };
+
+    try t.loadClean(
+        \\jig.tool { name = "repeat", execute = function(ctx)
+        \\  for _ = 1, 8 do
+        \\    local items, n = ctx.history()
+        \\    assert(n == 1 and #items == 1 and #items[1].text == 65536)
+        \\  end
+        \\  return "ok"
+        \\end }
+    );
+
+    t.made = t.builder.registry();
+    t.dir.metadata = .{ .session = "s1", .agent = &agents.default, .agent_id = "s1", .cwd = "/work" };
+    const result = t.call("repeat", "{}");
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("ok", result.text);
+    try testing.expect(source.peak_job_scratch < 64 * 1024);
 }
 
 test "ctx.history sees the prompt or task in run_start, pre-compaction entries, and child agent's own history" {

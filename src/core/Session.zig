@@ -1229,7 +1229,7 @@ fn prepare(self: *Session, ctx: *RunContext) !void {
     const now = ctx.now;
     ctx.request_usage = null;
     ctx.prompt = .{};
-    _ = ctx.prompt_arena.reset(.retain_capacity);
+    _ = ctx.prompt_arena.reset(.{ .retain_with_limit = 64 * 1024 });
     const hooks = trace.begin("agent.turn_start");
     defer hooks.end();
     const run = self.metadataWith(.{ .entry = now.entry, .name = now.name, .level = now.selection.level });

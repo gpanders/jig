@@ -643,6 +643,7 @@ pub fn main(init: std.process.Init) !void {
     };
     defer reloader.deinit();
 
+    if (!catalogs.hasWork()) catalogs.releaseTransient();
     file_kept = false;
     try serve.runCore(init, .{
         .replacer = &replacer,

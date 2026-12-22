@@ -1454,7 +1454,7 @@ const Runner = struct {
             return lua.raise(state, "jig.models.text cannot run inside a C callback such as table.sort", .{});
         }
         const self = fromUpvalue(state);
-        _ = self.scratch.reset(.retain_capacity);
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         _ = library.parseModelTextRequest(state, 1, self.scratch.allocator());
         lua.c.lua_settop(state, 1);
         lua.c.lua_pushlightuserdata(state, &model_call_tag);
@@ -1473,7 +1473,7 @@ const Runner = struct {
             lua.createArray(state, 0);
             return 1;
         };
-        _ = self.scratch.reset(.retain_capacity);
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         const items = rt.modelList(self.scratch.allocator()) catch return lua.outOfMemory(state);
         library.pushModelList(state, items);
         return 1;
@@ -1488,7 +1488,7 @@ const Runner = struct {
             lua.c.lua_pushnil(state);
             return 1;
         };
-        _ = self.scratch.reset(.retain_capacity);
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         const arena = self.scratch.allocator();
         const text = (rt.varsGet(arena, name) catch return lua.outOfMemory(state)) orelse {
             lua.c.lua_pushnil(state);
@@ -1503,7 +1503,7 @@ const Runner = struct {
         const self = fromUpvalue(state);
         if (lua.c.lua_type(state, 1) != lua.c.LUA_TSTRING) lua.raise(state, "jig.vars.set: name must be a string", .{});
         const name = lua.string(state, 1).?;
-        _ = self.scratch.reset(.retain_capacity);
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         const arena = self.scratch.allocator();
         const val_kind = lua.c.lua_type(state, 2);
         const json: ?[]const u8 = if (val_kind == lua.c.LUA_TNIL or val_kind == lua.c.LUA_TNONE)
@@ -1528,7 +1528,7 @@ const Runner = struct {
             lua.c.lua_createtable(state, 0, 0);
             return 1;
         };
-        _ = self.scratch.reset(.retain_capacity);
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         const arena = self.scratch.allocator();
         const text = rt.varsList(arena) catch return lua.outOfMemory(state);
         if (text.len == 0) {
@@ -1595,7 +1595,7 @@ const Runner = struct {
         const self = fromUpvalue(state);
         const id = lua_ui.checkSurfaceId(state, 1, "jig.ui.surfaces.set");
         const persist = lua.parseVarOptions(state, 3, "jig.ui.surfaces.set");
-        _ = self.scratch.reset(.retain_capacity);
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         const arena = self.scratch.allocator();
         const spec: ?tools.Runtime.SurfaceSpec = if (lua.c.lua_isnoneornil(state, 2))
             null
@@ -1620,7 +1620,7 @@ const Runner = struct {
             lua.c.lua_pushnil(state);
             return 1;
         };
-        _ = self.scratch.reset(.retain_capacity);
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         const arena = self.scratch.allocator();
         const surf = (rt.surfacesGet(arena, id) catch lua.outOfMemory(state)) orelse {
             lua.c.lua_pushnil(state);
@@ -1637,7 +1637,7 @@ const Runner = struct {
             lua.c.lua_createtable(state, 0, 0);
             return 1;
         };
-        _ = self.scratch.reset(.retain_capacity);
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         const arena = self.scratch.allocator();
         const items = rt.surfacesList(arena) catch lua.outOfMemory(state);
         lua_ui.pushSurfaceList(state, arena, items);
@@ -1647,7 +1647,7 @@ const Runner = struct {
     fn luaUiDialog(raw: ?lua.State) callconv(.c) c_int {
         const state = raw.?;
         const self = fromUpvalue(state);
-        _ = self.scratch.reset(.retain_capacity);
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         const arena = self.scratch.allocator();
         const spec = lua_ui.readDialogSpec(state, arena);
         const dialog: dialogs.Dialog = .{
@@ -1760,7 +1760,7 @@ const Runner = struct {
             lua.createArray(state, 0);
             return 1;
         };
-        _ = self.scratch.reset(.retain_capacity);
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         const items = rt.agentsList(self.scratch.allocator()) catch return lua.outOfMemory(state);
         lua.createArray(state, items.len);
         for (items, 1..) |agent, idx| {
@@ -1788,7 +1788,7 @@ const Runner = struct {
             lua.createArray(state, 0);
             return 1;
         };
-        _ = self.scratch.reset(.retain_capacity);
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         const items = rt.agentsDefs(self.scratch.allocator()) catch
             return lua.outOfMemory(state);
         lua.createArray(state, items.len);
@@ -1820,7 +1820,7 @@ const Runner = struct {
             lua.createArray(state, 0);
             return 1;
         };
-        _ = self.scratch.reset(.retain_capacity);
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         const listed_res = lease.jobs.list(self.scratch.allocator(), agent_id);
         lease.release();
         const listed = listed_res catch return lua.outOfMemory(state);
@@ -1853,7 +1853,7 @@ const Runner = struct {
         else
             null;
 
-        _ = self.scratch.reset(.retain_capacity);
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         const scratch_alloc = self.scratch.allocator();
         const branch = (rt.readHistory(scratch_alloc, at_id, opts.context) catch |err| switch (err) {
             error.OutOfMemory => return lua.outOfMemory(state),
@@ -1885,7 +1885,7 @@ const Runner = struct {
             lua.c.lua_pushnil(state);
             return 1;
         };
-        _ = self.scratch.reset(.retain_capacity);
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         var status: ui_status.Status = .{ .model = "", .cwd = "" };
         const found = rt.fillUsage(self.scratch.allocator(), &status, only) catch
             return lua.outOfMemory(state);
@@ -1950,7 +1950,7 @@ const Runner = struct {
     fn luaPost(raw: ?lua.State) callconv(.c) c_int {
         const state = raw.?;
         const self = fromUpvalue(state);
-        _ = self.scratch.reset(.retain_capacity);
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         const call_arena = self.scratch.allocator();
         const agent_id = self.ctx.env.metadata.agent_id orelse "";
         const own = std.fmt.parseInt(u32, protocol.agentNumber(agent_id), 10) catch 0;
@@ -2116,7 +2116,7 @@ const Runner = struct {
         }
         const self = fromUpvalue(state);
         const name = lua.string(state, lua.c.lua_upvalueindex(2)) orelse "";
-        _ = self.scratch.reset(.retain_capacity);
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         const args_json = encodeArgs(state, self.scratch.allocator());
         lua.c.lua_settop(state, 0);
         lua.c.lua_pushlightuserdata(state, &tool_call_tag);
@@ -2169,7 +2169,7 @@ const Runner = struct {
         const state = raw orelse return 0;
         const self = fromUpvalue(state);
         const name = lua.string(state, 2) orelse "";
-        _ = self.scratch.reset(.retain_capacity);
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         const scratch = self.scratch.allocator();
         const args_json = encodeArgs(state, scratch);
         const problem = self.watchProblem(scratch, name) catch return lua.raise(state, "out of memory", .{});
@@ -2227,7 +2227,7 @@ const Runner = struct {
     fn luaWatchFinish(raw: ?lua.State) callconv(.c) c_int {
         const state = raw orelse return 0;
         const self = fromUpvalue(state);
-        _ = self.scratch.reset(.retain_capacity);
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         const json = encodeArgs(state, self.scratch.allocator());
         const watched = self.watchedAt(state, 2) orelse return lua.raise(state, "the call has ended", .{});
         watched.finish(json) catch return lua.raise(state, "out of memory", .{});
@@ -2378,7 +2378,7 @@ const Runner = struct {
             break :blk lua.string(state, 1).?;
         } else "";
 
-        _ = self.scratch.reset(.retain_capacity);
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         lua.createArray(state, 0);
         var out_idx: lua.c.lua_Integer = 0;
         var summary_buf: [max_doc_summary_bytes + 3]u8 = undefined;
@@ -2416,7 +2416,7 @@ const Runner = struct {
             return 1;
         };
 
-        _ = self.scratch.reset(.retain_capacity);
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         const scratch_alloc = self.scratch.allocator();
 
         const def = tool.target.definition(scratch_alloc) catch return lua.outOfMemory(state);
@@ -2515,7 +2515,7 @@ const Runner = struct {
             }
         }
 
-        _ = self.scratch.reset(.retain_capacity);
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         const scratch_alloc = self.scratch.allocator();
         var summary_buf: [max_doc_summary_bytes + 3]u8 = undefined;
         for (hits[0..hit_len], 1..) |hit, idx| {

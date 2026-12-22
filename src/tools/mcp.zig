@@ -3809,7 +3809,7 @@ const EventWait = struct {
         var item_arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer item_arena.deinit();
         while (true) {
-            _ = item_arena.reset(.retain_capacity);
+            _ = item_arena.reset(.{ .retain_with_limit = 64 * 1024 });
             const item = subscription.next(item_arena.allocator(), self.call.abort, pending) catch |err| switch (err) {
                 error.Aborted, error.Canceled => return tools.plainResult(arena, "aborted by user", true),
                 error.OutOfMemory => return tools.fail(arena, "out of memory", .{}),

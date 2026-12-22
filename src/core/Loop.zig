@@ -3998,7 +3998,7 @@ fn recordRestartJournals(self: *Loop) void {
     defer self.tree.unlockPointers();
     var all = self.tree.iterate();
     while (all.next()) |agent| {
-        _ = arena_state.reset(.retain_capacity);
+        _ = arena_state.reset(.{ .retain_with_limit = 64 * 1024 });
         const jobs = self.continuingJobs(arena_state.allocator(), agent) catch &.{};
         if (agent.parent() != null and !agent.resume_on_restart and jobs.len == 0) continue;
         if (!self.load(agent)) continue;

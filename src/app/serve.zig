@@ -1083,6 +1083,8 @@ pub const Catalogs = struct {
     pending: std.ArrayList(models.Entry) = .empty,
     fake: bool = false,
     kept: std.heap.ArenaAllocator,
+    global_kept: std.heap.ArenaAllocator,
+    bodies_kept: std.heap.ArenaAllocator,
     global_source: ?config.Catalog = null,
     global_path: ?[]const u8 = null,
     global_etag: ?[]const u8 = null,
@@ -1116,12 +1118,16 @@ pub const Catalogs = struct {
             .env = env,
             .host = host,
             .given = settings.providers,
-            .merged = try arena.dupe(config.ProviderEntry, settings.providers),
+            .merged = &.{},
             .credentials = credentials,
             .states = &.{},
             .kept = .init(gpa),
+            .global_kept = .init(gpa),
+            .bodies_kept = .init(gpa),
             .global_source = settings.models.catalog,
         };
+        errdefer self.deinit();
+        self.merged = try arena.dupe(config.ProviderEntry, settings.providers);
         if (self.global_source) |source| self.loadGlobal(gpa, arena, io, env, source) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
         };
@@ -1175,33 +1181,38 @@ pub const Catalogs = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.NoHome => null,
         } };
-        if (state.path) |path| if (try catalog.load(arena, io, path)) |cached| {
-            var reason: []const u8 = "";
-            if (self.parse(arena, source.parse, entry.shape, cached.body, &reason)) |parsed| {
-                if (parsed.cut) try notices.append(
-                    arena,
-                    try protocol.Notice.initPlain(arena, .err, try cutText(arena, entry.name)),
-                );
-                state.remote = parsed.list;
-                state.etag = cached.etag;
-                if (source.parse != null) state.body = cached.body;
-                state.copied = true;
-                merged.models = try catalog.merge(arena, entry.models, parsed.list);
-            } else |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Invalid => try notices.append(
-                    arena,
-                    try protocol.Notice.initPlain(
+        if (state.path) |path| {
+            var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
+            defer scratch_state.deinit();
+            const scratch = scratch_state.allocator();
+            if (try catalog.load(scratch, io, path)) |cached| {
+                var reason: []const u8 = "";
+                if (self.parse(arena, source.parse, entry.shape, cached.body, &reason)) |parsed| {
+                    if (parsed.cut) try notices.append(
                         arena,
-                        .err,
-                        try arena.print(
-                            "the copy of the catalog of {s} cannot be read: {s}",
-                            .{ entry.name, reason },
+                        try protocol.Notice.initPlain(arena, .err, try cutText(arena, entry.name)),
+                    );
+                    state.remote = parsed.list;
+                    state.etag = if (cached.etag) |tag| try arena.dupe(u8, tag) else null;
+                    if (source.parse != null) state.body = try self.bodies_kept.allocator().dupe(u8, cached.body);
+                    state.copied = true;
+                    merged.models = try catalog.merge(arena, entry.models, parsed.list);
+                } else |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Invalid => try notices.append(
+                        arena,
+                        try protocol.Notice.initPlain(
+                            arena,
+                            .err,
+                            try arena.print(
+                                "the copy of the catalog of {s} cannot be read: {s}",
+                                .{ entry.name, reason },
+                            ),
                         ),
                     ),
-                ),
+                }
             }
-        };
+        }
         return state;
     }
 
@@ -1225,11 +1236,13 @@ pub const Catalogs = struct {
             error.NoHome => null,
         };
         const path = self.global_path orelse return;
-        const cached = (try catalog.load(arena, io, path)) orelse return;
+        var scratch_state: std.heap.ArenaAllocator = .init(gpa);
+        defer scratch_state.deinit();
+        const cached = (try catalog.load(scratch_state.allocator(), io, path)) orelse return;
         var reason: []const u8 = "";
-        if (self.parseGlobal(gpa, arena, source, cached.body, &reason)) |meta| {
+        if (self.parseGlobal(gpa, self.global_kept.allocator(), source, cached.body, &reason)) |meta| {
             self.global_meta = meta;
-            self.global_etag = cached.etag;
+            self.global_etag = if (cached.etag) |tag| try self.kept.allocator().dupe(u8, tag) else null;
         } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Invalid => {},
@@ -1249,7 +1262,17 @@ pub const Catalogs = struct {
         return catalog.metadataFromModels(arena, try host.parseCatalog(arena, function, body, null, reason));
     }
 
+    /// Frees global catalog metadata and cached response bodies that are only needed during refresh.
+    pub fn releaseTransient(self: *Catalogs) void {
+        self.global_meta = .{};
+        for (self.states) |*state| state.body = null;
+        _ = self.global_kept.reset(.free_all);
+        _ = self.bodies_kept.reset(.free_all);
+    }
+
     pub fn deinit(self: *Catalogs) void {
+        self.bodies_kept.deinit();
+        self.global_kept.deinit();
         self.kept.deinit();
         self.* = undefined;
     }
@@ -1297,6 +1320,7 @@ pub const Catalogs = struct {
     }
 
     fn run(self: *Catalogs, core: *Core) void {
+        defer self.releaseTransient();
         var client: http_client.Client = .{
             .allocator = self.gpa,
             .io = self.io,
@@ -1351,15 +1375,18 @@ pub const Catalogs = struct {
             .not_modified => return,
             .new => |got| got,
         };
+        var next_global: std.heap.ArenaAllocator = .init(self.gpa);
+        errdefer next_global.deinit();
         const meta = self.parseGlobal(
             self.gpa,
-            self.kept.allocator(),
+            next_global.allocator(),
             source,
             got.body,
             &reason,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Invalid => {
+                next_global.deinit();
                 if (source.parse == null) return;
                 const notify = core.notifier();
                 notify.send(
@@ -1374,7 +1401,10 @@ pub const Catalogs = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => {},
         };
+        var old_global = self.global_kept;
+        self.global_kept = next_global;
         self.global_meta = meta;
+        old_global.deinit();
         self.global_etag = if (got.etag) |tag| try self.kept.allocator().dupe(u8, tag) else null;
         try self.reparseProviders(core, scratch);
         try self.publish(core, .none);
@@ -1513,7 +1543,7 @@ pub const Catalogs = struct {
         };
         if (parsed.cut) notify.send(notify.ctx, .err, try cutText(scratch, name));
         state.remote = parsed.list;
-        if (request.parse != null) state.body = try self.kept.allocator().dupe(u8, got.body);
+        if (request.parse != null) state.body = try self.bodies_kept.allocator().dupe(u8, got.body);
         if (state.path) |path| catalog.save(scratch, self.io, path, got) catch |err| {
             notify.send(
                 notify.ctx,
@@ -2687,6 +2717,7 @@ test "a global catalog refreshes static-only providers and reports hasWork" {
     const entry = (core.chosen(session) orelse unreachable).entry;
     try testing.expectEqual(1000, entry.context_window);
     try testing.expectEqualStrings("\"v2\"", catalogs.global_etag.?);
+    try testing.expectEqual(0, catalogs.global_meta.entries.len);
 }
 
 test "a corrupt global cache drops its etag and a failing custom parse emits a notice" {

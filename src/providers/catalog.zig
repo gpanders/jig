@@ -502,12 +502,17 @@ pub fn enrich(
             continue;
         };
         if (model.remote and matched.non_text_output) continue;
-        try out.append(arena, mergeMeta(model, matched, model.shape orelse provider_shape));
+        try out.append(arena, try mergeMeta(arena, model, matched, model.shape orelse provider_shape));
     }
     return out.items;
 }
 
-fn mergeMeta(model: config.Model, matched: *const ModelMeta, shape: models.Shape) config.Model {
+fn mergeMeta(
+    arena: Allocator,
+    model: config.Model,
+    matched: *const ModelMeta,
+    shape: models.Shape,
+) error{OutOfMemory}!config.Model {
     var out = model;
     if (out.cost == null) out.cost = matched.cost;
     if (out.context_window == 0) out.context_window = matched.context_window;
@@ -516,13 +521,23 @@ fn mergeMeta(model: config.Model, matched: *const ModelMeta, shape: models.Shape
     if (out.cache_ttl == null) out.cache_ttl = matched.cache_ttl;
     if (levelsEmpty(out.levels)) {
         out.levels = if (!levelsEmpty(matched.levels))
-            matched.levels
+            try dupeLevels(arena, matched.levels)
         else if (matched.reasoning)
             defaultLevels(shape)
         else
             .{};
         if (shape == .anthropic_messages and matched.reasoning_toggle and out.levels.off == null) {
             out.levels.off = "disabled";
+        }
+    }
+    return out;
+}
+
+fn dupeLevels(arena: Allocator, levels: config.Levels) error{OutOfMemory}!config.Levels {
+    var out: config.Levels = .{};
+    inline for (comptime @typeInfo(config.Levels).@"struct".field_names) |name| {
+        if (@field(levels, name)) |value| {
+            @field(out, name) = try arena.dupe(u8, value);
         }
     }
     return out;
@@ -1236,4 +1251,29 @@ test "enrichment uses a model's own shape and fuzzy-matches prefixed ids" {
     try testing.expectEqualStrings("xhigh", out[0].levels.max.?);
     try testing.expectEqual(100_000, out[1].context_window);
     try testing.expectEqualStrings("max", out[1].levels.max.?);
+}
+
+test "catalog enrich copies matched level strings so metadata arena can be freed" {
+    var out_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer out_arena.deinit();
+    var meta_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    const meta_alloc = meta_arena.allocator();
+    const entries = try meta_alloc.dupe(ModelMeta, &.{
+        .{
+            .provider = "alpha",
+            .id = "reasoner",
+            .context_window = 100_000,
+            .levels = .{
+                .low = try meta_alloc.dupe(u8, "custom-low"),
+                .high = try meta_alloc.dupe(u8, "custom-high"),
+            },
+        },
+    });
+    const list = [_]config.Model{
+        .{ .name = "reasoner", .id = "reasoner" },
+    };
+    const out = try enrich(out_arena.allocator(), "alpha", .chat_completions, &list, .{ .entries = entries });
+    meta_arena.deinit();
+    try testing.expectEqualStrings("custom-low", out[0].levels.low.?);
+    try testing.expectEqualStrings("custom-high", out[0].levels.high.?);
 }

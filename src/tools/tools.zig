@@ -793,7 +793,7 @@ pub const Tool = struct {
                 error.OutOfMemory => fail(arena, "out of memory", .{}),
             };
 
-            _ = step_arena.reset(.retain_capacity);
+            _ = step_arena.reset(.{ .retain_with_limit = 64 * 1024 });
             const current = step(self, step_ctx, step_arena.allocator(), next_state);
 
             if (current.next) |following| {

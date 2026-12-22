@@ -969,7 +969,7 @@ pub fn parseEvent(
     payload: []const u8,
     diagnostics: *Diagnostics,
 ) provider.StreamError!T {
-    _ = arena.reset(.retain_capacity);
+    _ = arena.reset(.{ .retain_with_limit = 64 * 1024 });
     return std.json.parseFromSliceLeaky(
         T,
         arena.allocator(),
