@@ -30,7 +30,7 @@ Compaction runs in three cases: before a request when the conversation is too cl
 
 An MCP server provides tools over HTTP or standard input and output. jig connects to all configured servers in parallel when the core starts. A run waits until the first connections have settled, so the model receives the same tool list in every request.
 
-MCP has two generations of its protocol. Older servers keep a session, which begins with a handshake. Since version 2026-07-28, there is no session, and each request carries everything the server needs. jig asks each HTTP server which versions it supports and uses the newer protocol when it can. It uses sessions with stdio servers.
+MCP has two generations of its protocol. Older servers keep a session, which begins with a handshake. Since version 2026-07-28, there is no session, and each request carries everything the server needs. jig asks each server which versions it supports and uses the newer protocol when it can.
 
 A server that needs a login does not block prompts. jig shows a notice with the login link and continues. Calls to that server fail until the login is complete.
 

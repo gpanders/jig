@@ -277,11 +277,11 @@ jig.mcp["github"] = {
 - `sandbox` configures sandboxing when `jig.sandbox` is enabled. Omit it or set `true` to inherit the agent's sandbox policy. Pass a sandbox rules table to add server-specific rules. Set `sandbox = false` to disable sandboxing for the server. When `jig.sandbox` is `nil`, stdio servers run unsandboxed. On platforms without kernel sandbox support, stdio servers run without a kernel sandbox, while `env` filtering still applies when `jig.sandbox` is set.
 - `tools`, `visibility`, and `description` work the same way as for HTTP servers.
 
-If a stdio server exits during a session, Jig shows any buffered standard error to the user as a notice (without sending it to the model) and restarts the server on the next tool call (stopping after 3 consecutive startup failures). On shutdown, Jig closes standard input, sends `SIGTERM`, and then sends `SIGKILL` if the process stays alive.
+If a stdio server exits during a session, Jig shows any buffered standard error to the user as a notice (without sending it to the model) and restarts the server on the next request, such as a tool call (stopping after 3 consecutive startup failures). On shutdown, Jig closes standard input, sends `SIGTERM`, and then sends `SIGKILL` if the process stays alive.
 
 ### Startup and hooks
 
-Jig connects to MCP servers in the background at startup. The first prompt waits up to 30 seconds for pending connections. Servers waiting on interactive OAuth login do not block prompts. If a server fails to connect, Jig reports a notice and continues with available tools. Jig uses MCP version 2026-07-28 with HTTP servers that support it. It starts a session with `initialize` for older HTTP servers and for all stdio servers. If an HTTP server answers HTTP 404 to a request with a session ID, Jig starts a new session and sends the request once more. MCP tool calls run through the same [hooks](tools-and-hooks.md#hooks) as built-in and Lua tools.
+Jig connects to MCP servers in the background at startup. The first prompt waits up to 30 seconds for pending connections. Servers waiting on interactive OAuth login do not block prompts. If a server fails to connect, Jig reports a notice and continues with available tools. Jig uses MCP version 2026-07-28 with servers that support it and starts a session with `initialize` for older servers. To find out which version a server supports, Jig sends `server/discover` first. A server that does not reply within 10 seconds is treated as an older server. If an HTTP server answers HTTP 404 to a request with a session ID, Jig starts a new session and sends the request once more. MCP tool calls run through the same [hooks](tools-and-hooks.md#hooks) as built-in and Lua tools.
 
 ## Compaction
 

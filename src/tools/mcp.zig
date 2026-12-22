@@ -26,6 +26,7 @@ const Tool = tools.Tool;
 
 const cancel_wait: Io.Duration = .fromSeconds(2);
 const refresh_timeout: Io.Duration = .fromSeconds(30);
+const restart_timeout: Io.Duration = .fromSeconds(60);
 const max_list_pages: u32 = 100;
 const refresh_skew_ms: i64 = 60_000;
 const max_stdio_line: usize = 64 * 1024 * 1024;
@@ -131,7 +132,7 @@ pub const Servers = struct {
         auth_path: ?[]const u8 = null,
         login_timeout: Io.Duration = .fromSeconds(300),
         shutdown_wait: Io.Duration = .fromSeconds(2),
-        /// Time an HTTP server has to reply to `server/discover` before jig sends `initialize`.
+        /// Time a server has to reply to `server/discover` before jig sends `initialize`.
         discover_timeout: Io.Duration = .fromSeconds(10),
         cwd: []const u8 = "",
         sandbox: ?*const sandbox.Sandbox = null,
@@ -302,6 +303,11 @@ const StoredToken = struct {
     }
 };
 
+fn setAfter(io: Io, latch: *Latch, delay: Io.Duration) void {
+    Io.sleep(io, delay, .awake) catch return;
+    latch.set(io);
+}
+
 const StdioClient = struct {
     owner: *Servers,
     name: []const u8,
@@ -315,10 +321,22 @@ const StdioClient = struct {
     state: Locked(State) = .init(.{}),
     consecutive_failures: u32 = 0,
     pending: Pending(u64, ?[]u8) = .{},
+    streams: Locked(std.AutoHashMapUnmanaged(u64, *Stream)) = .init(.empty),
     tasks: Io.Group = .init,
+
+    /// A request whose notifications go to a receiver until its response.
+    const Stream = struct {
+        receiver: Subscription.Receiver,
+        /// Set when the receiver takes no more messages.
+        stopped: Latch = .{},
+        out_of_memory: bool = false,
+    };
 
     const State = struct {
         running: bool = false,
+        /// Whether the protocol of the server is not determined yet. A server
+        /// may exit when it receives `server/discover`.
+        probing: bool = true,
         closed: bool = false,
         child: ?std.process.Child = null,
         stdin: ?Io.File = null,
@@ -329,6 +347,7 @@ const StdioClient = struct {
     fn deinit(self: *StdioClient) void {
         self.stop();
         self.pending.deinit(self.owner.gpa);
+        self.streams.inner.deinit(self.owner.gpa);
         self.* = undefined;
     }
 
@@ -341,6 +360,7 @@ const StdioClient = struct {
         var child = self.spawnChild(scratch, diagnostics) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Http => return error.Http,
+            error.Canceled => return error.Canceled,
             else => return failHttp(diagnostics, "cannot start stdio MCP server: {t}", .{err}),
         };
         const stdin = child.stdin.?;
@@ -463,10 +483,13 @@ const StdioClient = struct {
         arena: Allocator,
         id: u64,
         body: []const u8,
-        abort: ?*Latch,
+        options: Connection.RequestOptions,
         diagnostics: *Diagnostics,
-    ) !std.json.Value {
+    ) !?std.json.Value {
         const io = self.owner.io;
+        var stream: ?Stream = if (options.receiver) |receiver| .{ .receiver = receiver } else null;
+        if (stream) |*open| try self.addStream(id, open);
+        defer if (stream != null) self.removeStream(id);
         var waiter: Pending(u64, ?[]u8).Waiter = .{};
         {
             const guard = self.state.lock(io);
@@ -479,13 +502,39 @@ const StdioClient = struct {
         defer if (self.pending.remove(io, id, &waiter)) |maybe_raw| {
             if (maybe_raw) |buf| self.owner.gpa.free(buf);
         };
-        self.writeLine(body) catch return failHttp(diagnostics, "stdio server disconnected", .{});
+        self.writeLine(body) catch |err| return switch (err) {
+            error.Canceled => error.Canceled,
+            else => failHttp(diagnostics, "stdio server disconnected", .{}),
+        };
 
-        const ends: []const *const Latch = if (abort) |latch| &.{latch} else &.{};
-        const result = self.pending.wait(io, id, &waiter, ends);
+        var late: Latch = .{};
+        var timer = if (options.timeout) |limit| try io.concurrent(setAfter, .{ io, &late, limit }) else null;
+        defer if (timer) |*task| task.cancel(io);
+        var ends: [3]*const Latch = undefined;
+        var count: usize = 0;
+        for ([_]?*const Latch{
+            options.abort,
+            if (stream) |*open| &open.stopped else null,
+            if (timer != null) &late else null,
+        }) |end| if (end) |latch| {
+            ends[count] = latch;
+            count += 1;
+        };
+        const result = self.pending.wait(io, id, &waiter, ends[0..count]);
+        if (result.canceled) {
+            if (result.value) |maybe_raw| {
+                if (maybe_raw) |buf| self.owner.gpa.free(buf);
+            } else self.sendCancel(arena, id);
+            return error.Canceled;
+        }
         const maybe_raw = result.value orelse {
-            self.sendCancel(arena, id);
-            return error.Aborted;
+            if (options.on_timeout == .cancel or !late.isSet()) self.sendCancel(arena, id);
+            if (options.abort) |abort| if (abort.isSet()) return error.Aborted;
+            if (stream) |*open| if (open.stopped.isSet()) {
+                self.removeStream(id);
+                return if (open.out_of_memory) error.OutOfMemory else null;
+            };
+            return failHttp(diagnostics, "the server did not answer in time", .{});
         };
         const raw = maybe_raw orelse return failHttp(diagnostics, "stdio server disconnected", .{});
         defer self.owner.gpa.free(raw);
@@ -493,6 +542,61 @@ const StdioClient = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return failHttp(diagnostics, "stdio server sent invalid JSON", .{}),
         };
+    }
+
+    fn addStream(self: *StdioClient, id: u64, stream: *Stream) Allocator.Error!void {
+        const guard = self.streams.lock(self.owner.io);
+        defer guard.unlock(self.owner.io);
+        try guard.value.put(self.owner.gpa, id, stream);
+    }
+
+    /// The receiver of the stream is not called after this returns.
+    fn removeStream(self: *StdioClient, id: u64) void {
+        const guard = self.streams.lock(self.owner.io);
+        defer guard.unlock(self.owner.io);
+        _ = guard.value.remove(id);
+    }
+
+    /// Passes a notification to the stream that its subscription ID identifies.
+    fn passNotification(self: *StdioClient, message: std.json.Value) void {
+        var value = message;
+        for ([_][]const u8{ "params", "_meta", "io.modelcontextprotocol/subscriptionId" }) |key| {
+            if (value != .object) return;
+            value = value.object.get(key) orelse return;
+        }
+        const id = requestId(value) orelse return;
+        const io = self.owner.io;
+        const guard = self.streams.lock(io);
+        defer guard.unlock(io);
+        const stream = guard.value.get(id) orelse return;
+        if (stream.stopped.isSet()) return;
+        const flow = stream.receiver.receive(stream.receiver.ctx, message) catch |err| switch (err) {
+            error.OutOfMemory => flow: {
+                stream.out_of_memory = true;
+                break :flow .stop;
+            },
+        };
+        if (flow == .stop) stream.stopped.set(io);
+    }
+
+    fn requestId(value: std.json.Value) ?u64 {
+        return switch (value) {
+            .integer => |number| std.math.cast(u64, number),
+            .string => |text| std.fmt.parseInt(u64, text, 10) catch null,
+            else => null,
+        };
+    }
+
+    fn isRunning(self: *StdioClient) bool {
+        const guard = self.state.lock(self.owner.io);
+        defer guard.unlock(self.owner.io);
+        return guard.value.running;
+    }
+
+    fn endProbe(self: *StdioClient) void {
+        const guard = self.state.lock(self.owner.io);
+        defer guard.unlock(self.owner.io);
+        guard.value.probing = false;
     }
 
     fn sendCancel(self: *StdioClient, arena: Allocator, id: u64) void {
@@ -560,12 +664,8 @@ const StdioClient = struct {
             return;
         };
 
-        const id_val = doc.object.get("id") orelse return;
-        const id: u64 = switch (id_val) {
-            .integer => |n| if (n >= 0) @intCast(n) else return,
-            .string => |s| std.fmt.parseInt(u64, s, 10) catch return,
-            else => return,
-        };
+        const id_val = doc.object.get("id") orelse return self.passNotification(doc);
+        const id = requestId(id_val) orelse return;
         const io = self.owner.io;
         const copy: ?[]u8 = self.owner.gpa.dupe(u8, trimmed) catch null;
         if (!self.pending.complete(io, id, copy)) {
@@ -611,7 +711,7 @@ const StdioClient = struct {
             const guard = self.state.lock(io);
             defer guard.unlock(io);
             const state = guard.value;
-            if (state.closed) return;
+            if (state.closed or state.probing) return;
             const trimmed = std.mem.trim(u8, state.stderr_tail[0..state.stderr_len], &std.ascii.whitespace);
             state.stderr_len = 0;
             if (trimmed.len == 0) return;
@@ -806,9 +906,10 @@ const Connection = struct {
         headers: []const std.http.Header = &.{},
         /// Whether to renew a lost session or start a new login when the server requires it.
         mid_session: bool = false,
-        /// Applies only to HTTP.
         timeout: ?Io.Duration = null,
-        /// Receives the messages before the response. Applies only to HTTP.
+        /// Whether to cancel a request that timed out on a stdio server.
+        on_timeout: enum { cancel, ignore } = .cancel,
+        /// Receives the messages before the response.
         receiver: ?Subscription.Receiver = null,
     };
 
@@ -1007,8 +1108,9 @@ const Connection = struct {
         if (self.problem) |why| return self.fail(why);
         var diagnostics: Diagnostics = .{};
         if (self.stdio) |*st| {
-            st.spawn(&diagnostics) catch |err| {
-                return self.fail(if (diagnostics.len > 0) diagnostics.message() else @errorName(err));
+            st.spawn(&diagnostics) catch |err| switch (err) {
+                error.Canceled => return,
+                else => return self.fail(if (diagnostics.len > 0) diagnostics.message() else @errorName(err)),
             };
             var scratch: std.heap.ArenaAllocator = .init(self.owner.gpa);
             defer scratch.deinit();
@@ -1198,13 +1300,31 @@ const Connection = struct {
         challenge_out: *?oauth.Challenge,
     ) !std.json.Value {
         const stdio: ?*StdioClient = if (self.stdio) |*st| st else null;
-        if (stdio == null) {
-            self.protocol = .stateless;
-            if (try self.discover(scratch, diagnostics, challenge_arena, challenge_out)) |found| return found;
-            self.protocol = .{ .session = session_version };
+        defer if (stdio) |client| client.endProbe();
+        self.protocol = .stateless;
+        if (try self.discover(scratch, diagnostics, challenge_arena, challenge_out)) |found| return found;
+        self.protocol = .{ .session = session_version };
+        diagnostics.* = .{};
+        const started = self.initializeSession(
+            scratch,
+            null,
+            diagnostics,
+            challenge_arena,
+            challenge_out,
+        ) catch |err| started: {
+            const client = stdio orelse return err;
+            if (err != error.Http) return err;
+            if (client.isRunning()) {
+                self.protocol = .stateless;
+                var again: Diagnostics = .{};
+                return try self.discover(scratch, &again, challenge_arena, challenge_out) orelse err;
+            }
+            client.terminateCurrent();
+            client.endProbe();
             diagnostics.* = .{};
-        }
-        const started = try self.initializeSession(scratch, null, diagnostics, challenge_arena, challenge_out);
+            try client.spawn(diagnostics);
+            break :started try self.initializeSession(scratch, null, diagnostics, challenge_arena, challenge_out);
+        };
         if (started.object.get("protocolVersion")) |version| if (version == .string) {
             self.protocol = .{ .session = try arena.dupe(u8, version.string) };
         };
@@ -1222,6 +1342,7 @@ const Connection = struct {
         const method = "server/discover";
         const reply = self.request(scratch, method, Empty{}, .{
             .timeout = self.owner.discover_timeout,
+            .on_timeout = .ignore,
         }, diagnostics, challenge_arena, challenge_out) catch |err| switch (err) {
             error.Http => return null,
             else => return err,
@@ -1371,6 +1492,15 @@ const Connection = struct {
     }
 
     /// Whether the result of `server/discover` lists the events extension.
+    /// The parameters that a request repeats in headers. None for a stdio server.
+    fn headerParams(
+        self: *const Connection,
+        arena: Allocator,
+        schema: std.json.Value,
+    ) HeaderParam.Error![]const HeaderParam {
+        return if (self.stdio) |_| &.{} else HeaderParam.collect(arena, schema);
+    }
+
     fn supportsEvents(discovered: std.json.Value) bool {
         var value = discovered;
         for ([_][]const u8{ "capabilities", "extensions", "io.modelcontextprotocol/events" }) |key| {
@@ -1517,7 +1647,7 @@ const Connection = struct {
             return null;
         };
         const schema = item.object.get("inputSchema") orelse .null;
-        const header_params = HeaderParam.collect(arena, schema) catch |err| switch (err) {
+        const header_params = self.headerParams(arena, schema) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidAnnotation => {
                 self.notify(
@@ -1559,7 +1689,7 @@ const Connection = struct {
         const schema: std.json.Value = item.object.get("inputSchema") orelse .{ .object = .empty };
         const header_params = switch (self.protocol) {
             .session => &.{},
-            .stateless => HeaderParam.collect(arena, schema) catch |err| switch (err) {
+            .stateless => self.headerParams(arena, schema) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.InvalidAnnotation => {
                     self.notify(
@@ -1628,13 +1758,15 @@ const Connection = struct {
         abort: ?*Latch,
         diagnostics: *Diagnostics,
     ) !std.json.Value {
-        if (self.stdio) |*st| try self.ensureStdioRunning(st, abort, diagnostics);
+        try self.ensureRunning(abort, diagnostics);
         var challenge: ?oauth.Challenge = null;
         const options: RequestOptions = .{ .abort = abort, .headers = headers, .mid_session = true };
         return self.rpcInner(arena, method, params, options, diagnostics, arena, &challenge);
     }
 
-    fn ensureStdioRunning(self: *Connection, st: *StdioClient, abort: ?*Latch, diagnostics: *Diagnostics) !void {
+    /// Starts the process of a stdio server again when it has exited.
+    fn ensureRunning(self: *Connection, abort: ?*Latch, diagnostics: *Diagnostics) !void {
+        const st: *StdioClient = if (self.stdio) |*client| client else return;
         const io = self.owner.io;
         {
             const guard = st.state.lock(io);
@@ -1651,19 +1783,39 @@ const Connection = struct {
             if (guard.value.closed) return failHttp(diagnostics, "stdio server closed", .{});
         }
         if (st.consecutive_failures >= max_restart_failures) {
-            return failHttp(diagnostics, "stdio server repeatedly crashed; restart jig to retry", .{});
+            return diagnostics.failWith(
+                error.Unavailable,
+                "stdio server repeatedly crashed; restart jig to retry",
+                .{},
+            );
         }
         st.terminateCurrent();
         st.spawn(diagnostics) catch |err| {
-            st.consecutive_failures += 1;
+            if (err != error.Canceled) st.consecutive_failures += 1;
             return err;
         };
         var scratch_state: std.heap.ArenaAllocator = .init(self.owner.gpa);
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
         var ignored: ?oauth.Challenge = null;
-        _ = self.initializeSession(scratch, abort, diagnostics, scratch, &ignored) catch |err| {
-            st.consecutive_failures += 1;
+        const started = switch (self.protocol) {
+            .session => self.initializeSession(scratch, abort, diagnostics, scratch, &ignored),
+            .stateless => self.rpcInner(
+                scratch,
+                "server/discover",
+                Empty{},
+                .{ .abort = abort, .timeout = restart_timeout },
+                diagnostics,
+                scratch,
+                &ignored,
+            ),
+        };
+        _ = started catch |err| {
+            switch (err) {
+                error.Aborted, error.Canceled => {},
+                else => st.consecutive_failures += 1,
+            }
+            st.terminateCurrent();
             return err;
         };
         st.consecutive_failures = 0;
@@ -1698,7 +1850,7 @@ const Connection = struct {
         const id = self.next_id.fetchAdd(1, .monotonic);
         const body = try encodeRequest(arena, id, method, params, self.protocol);
         const reply: ?std.json.Value = if (self.stdio) |*st|
-            try st.request(arena, id, body, options.abort, diagnostics)
+            try st.request(arena, id, body, options, diagnostics)
         else
             self.sendHttp(arena, .{
                 .body = body,
@@ -3211,6 +3363,9 @@ const EventSource = struct {
         var diagnostics: Diagnostics = .{};
         var challenge: ?oauth.Challenge = null;
         const options: Connection.RequestOptions = .{ .mid_session = true, .timeout = poll_timeout };
+        self.connection.ensureRunning(null, &diagnostics) catch |err| {
+            return self.failure(Subscription.Refreshed, arena, &diagnostics, err);
+        };
         _ = self.connection.listEvents(arena, options, &diagnostics, arena, &challenge) catch |err| {
             return self.failure(Subscription.Refreshed, arena, &diagnostics, err);
         };
@@ -3229,6 +3384,9 @@ const EventSource = struct {
         with_headers.headers = try self.paramHeaders(arena);
         var diagnostics: Diagnostics = .{};
         var challenge: ?oauth.Challenge = null;
+        connection.ensureRunning(null, &diagnostics) catch |err| {
+            return self.failure(Reply, arena, &diagnostics, err);
+        };
         const reply = connection.request(arena, method, .{
             .name = self.name,
             .arguments = self.arguments,
@@ -4254,7 +4412,7 @@ const Notices = struct {
 
 fn settled(servers: *Servers) void {
     var abort: Latch = .{};
-    servers.dynamic().settle(servers, &abort, .fromSeconds(10));
+    servers.dynamic().settle(servers, &abort, .fromSeconds(30));
 }
 
 test "MCP handshake discovers prefixed tools and executes tool calls" {
@@ -4558,11 +4716,21 @@ fn catsEvent(comptime name: []const u8, comptime id: []const u8, comptime cursor
 
 /// Follows `name` and compares the first `expected.len` items, written as JSON.
 fn expectEvents(io: Io, servers: *Servers, name: []const u8, expected: []const []const u8) !void {
+    return expectFollowed(io, servers, name, "cats", expected);
+}
+
+fn expectFollowed(
+    io: Io,
+    servers: *Servers,
+    name: []const u8,
+    q: []const u8,
+    expected: []const []const u8,
+) !void {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var arguments: std.json.ObjectMap = .empty;
-    try arguments.put(arena, "q", .{ .string = "cats" });
+    try arguments.put(arena, "q", .{ .string = q });
     var source: EventSource = .{
         .connection = &servers.connections[0],
         .name = name,
@@ -5626,7 +5794,7 @@ test "MCP stdio server handles handshake, ping, calls, abort, crash auto-restart
             .env = &.{.{ .name = "MY_TOKEN", .value = "${SRC_TOK}" }},
             .sandbox = .disabled,
         } },
-    }}, &env, .{ .shutdown_wait = .fromMilliseconds(200) });
+    }}, &env, .{ .shutdown_wait = .fromMilliseconds(200), .discover_timeout = .fromMilliseconds(100) });
     defer servers.deinit();
     var notices: Notices = .{ .io = testing.io };
     defer notices.deinit();
@@ -5697,7 +5865,7 @@ test "MCP stdio shutdown escalates to SIGKILL when server ignores stdin EOF and 
             .command = &.{ "/bin/sh", "-c", stubborn },
             .sandbox = .disabled,
         } },
-    }}, &env, .{ .shutdown_wait = .fromMilliseconds(50) });
+    }}, &env, .{ .shutdown_wait = .fromMilliseconds(50), .discover_timeout = .fromMilliseconds(100) });
     servers.start(null);
     settled(servers);
     const pid = servers.connections[0].stdio.?.state.inner.child.?.id.?;
@@ -5765,6 +5933,247 @@ test "MCP stdio shutdown waits, sends SIGTERM to the server's group, then SIGKIL
     }
 }
 
+/// A stdio server that runs in the simulator.
+const StdioPlay = struct {
+    const Kind = enum {
+        /// Supports only `stateless_version`.
+        modern,
+        /// Like `modern`, but the first process exits after one event.
+        crashing,
+        /// Like `modern`, but each process exits when it receives `events/stream`.
+        broken,
+        /// Like `modern`, but reads its first message after 11 seconds.
+        slow,
+        /// Requires `initialize` and exits when it receives another request first.
+        strict,
+        /// Requires `initialize` and does not reply to other methods.
+        silent,
+    };
+
+    var kind: Kind = .modern;
+    var starts: u32 = 0;
+    var log: std.ArrayList(u8) = .empty;
+
+    const program: helpers.Sim.Program = .{ .name = "play", .main = main };
+    const gpa = std.heap.smp_allocator;
+
+    const Request = struct {
+        id: ?u64 = null,
+        method: []const u8,
+        params: struct {
+            cursor: ?[]const u8 = null,
+            requestId: ?u64 = null,
+            arguments: struct { q: []const u8 = "" } = .{},
+        } = .{},
+    };
+
+    fn main(context: *helpers.Sim.Program.Context) u8 {
+        starts += 1;
+        serve(context) catch return 1;
+        return 0;
+    }
+
+    fn serve(context: *helpers.Sim.Program.Context) !void {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var in_buffer: [8192]u8 = undefined;
+        var reader = context.stdin.reader(context.io, &in_buffer);
+        var out_buffer: [2048]u8 = undefined;
+        var writer = context.stdout.writer(context.io, &out_buffer);
+        const out = &writer.interface;
+        if (kind == .slow) try context.io.sleep(.fromSeconds(11), .awake);
+        var streams: std.ArrayList(Request) = .empty;
+        while (true) {
+            const line = reader.interface.takeDelimiterInclusive('\n') catch |err| switch (err) {
+                error.EndOfStream => return,
+                else => return err,
+            };
+            const request = try std.json.parseFromSliceLeaky(Request, arena, line, .{
+                .ignore_unknown_fields = true,
+                .allocate = .alloc_always,
+            });
+            const method = request.method;
+            if (std.mem.eql(u8, method, "notifications/cancelled")) {
+                try log.print(gpa, "cancel {d}\n", .{request.params.requestId orelse 0});
+            }
+            const id = request.id orelse continue;
+            if (std.mem.eql(u8, method, "events/stream")) {
+                try log.print(gpa, "stream {s}\n", .{request.params.cursor orelse "-"});
+                if (kind == .broken) return error.Crashed;
+                try streams.append(arena, request);
+                try open(out, id, request.params.cursor);
+                if (kind == .crashing) {
+                    try event(out, request, starts);
+                    if (starts == 1) return error.Crashed;
+                } else if (streams.items.len == 2) {
+                    try event(out, streams.items[1], 1);
+                    try event(out, streams.items[0], 1);
+                }
+                continue;
+            }
+            const known = try answer(arena, method);
+            if (known) |text| {
+                try out.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},{s}}}\n", .{ id, text });
+                try out.flush();
+            } else if (kind == .strict) {
+                try context.stderr.writeStreamingAll(context.io, "expected initialize\n");
+                return error.Crashed;
+            }
+        }
+    }
+
+    fn answer(arena: Allocator, method: []const u8) !?[]const u8 {
+        const legacy = kind == .strict or kind == .silent;
+        if (std.mem.eql(u8, method, "tools/list")) {
+            return "\"result\":{\"tools\":[{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"," ++
+                "\"properties\":{\"q\":{\"type\":\"string\",\"x-mcp-header\":\"\"}}}}]}";
+        }
+        if (std.mem.eql(u8, method, "initialize")) {
+            if (!legacy) return "\"error\":{\"code\":-32601,\"message\":\"Method not found\"}";
+            return "\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}}}";
+        }
+        if (legacy) return null;
+        if (std.mem.eql(u8, method, "server/discover")) {
+            return "\"result\":{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{" ++
+                "\"extensions\":{\"io.modelcontextprotocol/events\":{}}}}";
+        }
+        if (std.mem.eql(u8, method, "events/list")) {
+            return "\"result\":{\"events\":[{\"name\":\"work.done\",\"delivery\":[\"push\"]}]}";
+        }
+        return try arena.print("\"error\":{{\"code\":-32601,\"message\":\"no {s}\"}}", .{method});
+    }
+
+    const subscription_meta = "\"_meta\":{{\"io.modelcontextprotocol/subscriptionId\":{d}}}";
+
+    fn open(out: *Io.Writer, id: u64, cursor: ?[]const u8) !void {
+        try out.print("{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/active\",\"params\":{{" ++
+            subscription_meta ++ ",\"cursor\":\"{s}\"}}}}\n", .{ id, cursor orelse "c-0" });
+        try out.flush();
+    }
+
+    fn event(out: *Io.Writer, request: Request, number: u32) !void {
+        try out.print("{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/event\",\"params\":{{" ++
+            subscription_meta ++ ",\"eventId\":\"{d}\",\"name\":\"work.done\",\"timestamp\":\"t\"," ++
+            "\"cursor\":\"c-{d}\",\"data\":{{\"q\":\"{s}\"}}}}}}\n", .{
+            request.id orelse 0,
+            number,
+            number,
+            request.params.arguments.q,
+        });
+        try out.flush();
+    }
+
+    /// Connects to a server of `wanted` kind.
+    fn connect(sim: anytype, io: Io, wanted: Kind, env: *std.process.Environ.Map, notices: *Notices) !*Servers {
+        kind = wanted;
+        starts = 0;
+        log.clearRetainingCapacity();
+        sim.installPrograms(&.{program});
+        const servers = try Servers.init(testing.allocator, io, &.{.{
+            .name = "work",
+            .transport = .{ .stdio = .{ .command = &.{"play"}, .sandbox = .disabled } },
+        }}, env, .{ .signals = helpers.Sim.signals(sim) });
+        servers.start(notices.notify());
+        settled(servers);
+        return servers;
+    }
+};
+
+fn doneEvent(comptime id: []const u8, comptime q: []const u8) []const u8 {
+    return comptime ("{\"type\":\"event\",\"eventId\":\"" ++ id ++
+        "\",\"name\":\"work.done\",\"timestamp\":\"t\",\"data\":{\"q\":\"" ++ q ++ "\"}}");
+}
+
+test "a stdio MCP server delivers each event to the stream that requested it" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var env: std.process.Environ.Map = .init(testing.allocator);
+        defer env.deinit();
+        var notices: Notices = .{ .io = io };
+        defer notices.deinit();
+        const servers = try StdioPlay.connect(&sim.sim, io, .modern, &env, &notices);
+        defer servers.deinit();
+        try testing.expectEqual(0, notices.count());
+        try expectToolNames(servers, "work__echo\nwork__wait_work_done\n");
+
+        const expected: []const []const u8 = &.{ "active", doneEvent("1", "cats") };
+        var cats = try io.concurrent(expectStdioEvents, .{ io, servers, "cats", expected });
+        errdefer cats.cancel(io) catch {}; // ziglint-ignore: Z026 -- the first failure is reported
+        try expectStdioEvents(io, servers, "dogs", &.{ "active", doneEvent("1", "dogs") });
+        try cats.await(io);
+        try Io.sleep(io, .fromMilliseconds(100), .awake);
+        try testing.expectEqual(2, std.mem.count(u8, StdioPlay.log.items, "stream -\n"));
+        try testing.expectEqual(2, std.mem.count(u8, StdioPlay.log.items, "cancel "));
+        try testing.expect(std.mem.find(u8, StdioPlay.log.items, "cancel 0") == null);
+        try testing.expectEqual(1, StdioPlay.starts);
+    }
+}
+
+fn expectStdioEvents(io: Io, servers: *Servers, q: []const u8, expected: []const []const u8) !void {
+    return expectFollowed(io, servers, "work.done", q, expected);
+}
+
+test "an MCP subscription continues from its cursor when a stdio server restarts" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var env: std.process.Environ.Map = .init(testing.allocator);
+        defer env.deinit();
+        var notices: Notices = .{ .io = io };
+        defer notices.deinit();
+        const servers = try StdioPlay.connect(&sim.sim, io, .crashing, &env, &notices);
+        defer servers.deinit();
+        try expectStdioEvents(io, servers, "cats", &.{ "active", doneEvent("1", "cats"), doneEvent("2", "cats") });
+        try testing.expectStringStartsWith(StdioPlay.log.items, "stream -\nstream c-1\n");
+        try testing.expectEqual(2, StdioPlay.starts);
+    }
+}
+
+test "a call that waits for an MCP event fails when the stdio server exits before the stream opens" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var env: std.process.Environ.Map = .init(testing.allocator);
+        defer env.deinit();
+        var notices: Notices = .{ .io = io };
+        defer notices.deinit();
+        const servers = try StdioPlay.connect(&sim.sim, io, .broken, &env, &notices);
+        defer servers.deinit();
+        try expectStdioEvents(io, servers, "cats", &.{"stdio server disconnected"});
+    }
+}
+
+test "jig sends initialize to a stdio MCP server that refuses or ignores server/discover" {
+    const cases = [_]struct { kind: StdioPlay.Kind, tools: []const u8, starts: u32, seconds: i64 }{
+        .{ .kind = .strict, .tools = "work__echo\n", .starts = 2, .seconds = 0 },
+        .{ .kind = .silent, .tools = "work__echo\n", .starts = 1, .seconds = 10 },
+        .{ .kind = .slow, .tools = "work__echo\nwork__wait_work_done\n", .starts = 1, .seconds = 11 },
+    };
+    for (cases) |case| {
+        var seeds = helpers.Sim.seeds();
+        defer seeds.deinit();
+        while (try seeds.next()) |sim| {
+            const io = try sim.io(0);
+            var env: std.process.Environ.Map = .init(testing.allocator);
+            defer env.deinit();
+            var notices: Notices = .{ .io = io };
+            defer notices.deinit();
+            const began = Io.Clock.awake.now(io);
+            const servers = try StdioPlay.connect(&sim.sim, io, case.kind, &env, &notices);
+            defer servers.deinit();
+            try testing.expectEqual(case.seconds, began.untilNow(io, .awake).toSeconds());
+            try expectToolNames(servers, case.tools);
+            try testing.expectEqual(case.starts, StdioPlay.starts);
+            try testing.expectEqual(0, notices.count());
+        }
+    }
+}
+
 test "MCP toolName sanitizes unsupported characters and caps length at 64" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -5818,7 +6227,7 @@ test "MCP stdio server with inherited sandbox runs even when its executable is i
             .command = &.{ "/bin/sh", "-c", script },
             .sandbox = .inherit,
         } },
-    }}, &env, .{ .sandbox = &sb, .shutdown_wait = .fromMilliseconds(200) });
+    }}, &env, .{ .sandbox = &sb, .shutdown_wait = .fromMilliseconds(200), .discover_timeout = .fromMilliseconds(100) });
     defer servers.deinit();
     var notices: Notices = .{ .io = testing.io };
     defer notices.deinit();
@@ -5881,7 +6290,12 @@ test "MCP stdio server filters inherited env under sandbox, passes explicit env,
             .cwd = "sub",
             .sandbox = .inherit,
         } },
-    }}, &env, .{ .cwd = root, .sandbox = &sb, .shutdown_wait = .fromMilliseconds(200) });
+    }}, &env, .{
+        .cwd = root,
+        .sandbox = &sb,
+        .shutdown_wait = .fromMilliseconds(200),
+        .discover_timeout = .fromMilliseconds(100),
+    });
     defer servers.deinit();
     servers.start(null);
     settled(servers);
@@ -6477,11 +6891,6 @@ test "an abort ends the wait for an MCP event" {
     var setter = try io.concurrent(setAfter, .{ io, &abort, .fromSeconds(1) });
     defer setter.cancel(io);
     try testing.expectError(error.Aborted, subscription.next(testing.allocator, &abort, null));
-}
-
-fn setAfter(io: Io, latch: *Latch, delay: Io.Duration) void {
-    Io.sleep(io, delay, .awake) catch return;
-    latch.set(io);
 }
 
 test "an MCP subscription ends when its event types cannot be read again" {
