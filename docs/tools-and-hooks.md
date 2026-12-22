@@ -415,6 +415,8 @@ Runs before a tool executes. `event` contains `origin`, optional `id`, `name` an
 - Return a dialog handle (from `jig.ui.dialog`) to pause the call until the user responds. The return value of the dialog's `execute` function becomes the hook's result. Without `execute`, any answer lets the call run. Cancelling the dialog blocks the call.
 - Return `nil` to allow the call.
 
+A reply can contain several calls. Their `tool_call` hooks run concurrently, and the hooks for a later call can run first. After all the hooks finish, the allowed calls run concurrently. To find the order of the calls in the reply, read `calls` in the last assistant entry of `ctx.history`.
+
 ```lua
 jig.on("tool_call", function(_, event)
   if event.name ~= "bash" or type(event.args) ~= "table" then return end

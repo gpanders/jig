@@ -2,6 +2,8 @@
 
 A Jig core runs a session. A client can display the conversation, send prompts and respond to dialogs. Several clients can use the same core.
 
+This page explains the order of requests and messages. `protocol-reference.md` in the installed documentation directory lists every request, result, message, and field.
+
 ## Connect to a core
 
 Start a standalone core with `jig serve` or connect to a running session. Use a Unix stream socket at `<runtime>/<session id>/sock`. The adjacent `pid` file contains the core's decimal process ID. A directory can remain after a crash. Check that the socket accepts a connection.
@@ -65,7 +67,7 @@ For messages with `agent` equal to the root ID, start a new reply at `reply_star
 {"method":"text_delta","agent":"SESSION","params":"pong"}
 ```
 
-On `stream_discarded`, remove the specified trailing byte counts from the UTF-8 buffers and discard the listed calls. A tool call can follow the text. Match tool updates and results by call ID. A single run can include several replies. Each new `reply_started` begins a separate reply. With `stream:false`, use the complete `reply` messages instead.
+On `stream_discarded`, remove the last `params.text` bytes from the UTF-8 reply buffer and the last `params.thinking` bytes from the reasoning buffer. Discard the calls whose IDs are in `params.calls`. A tool call can follow the text. Match tool updates and results by call ID. A single run can include several replies. Each new `reply_started` begins a separate reply. With `stream:false`, use the complete `reply` messages instead.
 
 Show `user_message` as a prompt from the user. Show `post` as text from another sender: an agent, an extension, a client, or jig, as `origin` specifies. A post from an agent has the agent's ID in `from_agent`. Jig's own posts have names without a dot, such as `job_end`. The model receives a post in `<message>` tags, not as a prompt from the user.
 

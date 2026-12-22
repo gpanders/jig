@@ -4,10 +4,12 @@ const ir = @import("codegen/ir.zig");
 const protocol = @import("codegen/reader.zig");
 const json = @import("codegen/json.zig");
 const typescript = @import("codegen/typescript.zig");
+const markdown = @import("codegen/markdown.zig");
 
 const backends = [_]ir.Backend{
     typescript.backend,
     json.backend,
+    markdown.backend,
 };
 
 pub fn main(init: std.process.Init) !void {

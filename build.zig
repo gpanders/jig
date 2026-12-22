@@ -121,6 +121,9 @@ pub fn build(b: *std.Build) void {
     b.installDirectory(
         .{ .source_dir = b.path("examples"), .install_dir = .prefix, .install_subdir = "share/jig/doc/examples" },
     );
+    b.getInstallStep().dependOn(
+        &b.addInstallFile(protocol.reference_md, "share/jig/doc/protocol-reference.md").step,
+    );
     const test_grammars = installTreeSitterGrammars(b, target, optimize);
 
     const jig: std.Build.LazyPath = .{ .relative = .{ .base = .install_bin, .sub_path = "jig" } };
@@ -414,6 +417,7 @@ fn configureTestRun(
 const ProtocolBuild = struct {
     step: *std.Build.Step,
     protocol_ts: std.Build.LazyPath,
+    reference_md: std.Build.LazyPath,
     proxy_ts: std.Build.LazyPath,
 };
 
@@ -451,7 +455,12 @@ fn addProtocol(b: *std.Build) ProtocolBuild {
     const step = b.step("protocol", "Generate protocol declarations and documentation");
     step.dependOn(bindings);
     step.dependOn(proxy_types);
-    return .{ .step = step, .protocol_ts = protocol_ts, .proxy_ts = proxy };
+    return .{
+        .step = step,
+        .protocol_ts = protocol_ts,
+        .reference_md = output.path(b, "protocol-reference.md"),
+        .proxy_ts = proxy,
+    };
 }
 
 /// Builds the web UI with Vite and returns its manifest. Node.js must be on PATH.
