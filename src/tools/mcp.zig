@@ -797,6 +797,8 @@ const Connection = struct {
 
     const RequestOptions = struct {
         abort: ?*Latch = null,
+        /// Sent only with `stateless_version`.
+        headers: []const std.http.Header = &.{},
         /// Whether to renew a lost session or start a new login when the server requires it.
         mid_session: bool = false,
         /// Applies only to HTTP.
@@ -1353,6 +1355,21 @@ const Connection = struct {
         else
             "";
         const schema: std.json.Value = item.object.get("inputSchema") orelse .{ .object = .empty };
+        const header_params = switch (self.protocol) {
+            .session => &.{},
+            .stateless => HeaderParam.collect(arena, schema) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidAnnotation => {
+                    self.notify(
+                        .err,
+                        "MCP server {s}: the tool {s} is not available because " ++
+                            "its x-mcp-header annotations are not valid",
+                        .{ self.name, name.string },
+                    );
+                    return null;
+                },
+            },
+        };
         const parameters_json = try std.json.Stringify.valueAlloc(arena, schema, .{});
         return .{
             .tool = .{
@@ -1371,7 +1388,11 @@ const Connection = struct {
                 .icon = self.icon,
                 .execute = call,
             },
-            .remote = .{ .connection = self, .name = try arena.dupe(u8, name.string) },
+            .remote = .{
+                .connection = self,
+                .name = try arena.dupe(u8, name.string),
+                .header_params = header_params,
+            },
         };
     }
 
@@ -1401,12 +1422,13 @@ const Connection = struct {
         arena: Allocator,
         method: []const u8,
         params: anytype,
+        headers: []const std.http.Header,
         abort: ?*Latch,
         diagnostics: *Diagnostics,
     ) !std.json.Value {
         if (self.stdio) |*st| try self.ensureStdioRunning(st, abort, diagnostics);
         var challenge: ?oauth.Challenge = null;
-        const options: RequestOptions = .{ .abort = abort, .mid_session = true };
+        const options: RequestOptions = .{ .abort = abort, .headers = headers, .mid_session = true };
         return self.rpcInner(arena, method, params, options, diagnostics, arena, &challenge);
     }
 
@@ -1481,7 +1503,7 @@ const Connection = struct {
                 .id = id,
                 .headers = switch (self.protocol) {
                     .session => &.{},
-                    .stateless => try routingHeaders(arena, method, params),
+                    .stateless => try routingHeaders(arena, method, params, options.headers),
                 },
                 .timeout = options.timeout,
             }, options.abort, diagnostics, options.mid_session, challenge_arena, challenge_out) catch |err| {
@@ -1533,12 +1555,18 @@ const Connection = struct {
     }
 
     /// The headers that repeat the method and the name in a request's body.
-    fn routingHeaders(arena: Allocator, method: []const u8, params: anytype) Allocator.Error![]const std.http.Header {
+    fn routingHeaders(
+        arena: Allocator,
+        method: []const u8,
+        params: anytype,
+        extra: []const std.http.Header,
+    ) Allocator.Error![]const std.http.Header {
         var headers: std.ArrayList(std.http.Header) = .empty;
         try headers.append(arena, .{ .name = "mcp-method", .value = method });
         if (@hasField(@TypeOf(params), "name")) {
             try headers.append(arena, .{ .name = "mcp-name", .value = try headerValue(arena, params.name) });
         }
+        try headers.appendSlice(arena, extra);
         return headers.items;
     }
 
@@ -2256,6 +2284,112 @@ const Connection = struct {
 const Remote = struct {
     connection: *Connection,
     name: []const u8,
+    header_params: []const HeaderParam,
+};
+
+/// A tool parameter that a call repeats in an HTTP header.
+const HeaderParam = struct {
+    header: []const u8,
+    /// The property names from the arguments to the parameter.
+    path: []const []const u8,
+
+    const annotation = "x-mcp-header";
+    const max_depth = 32;
+    const Error = error{ OutOfMemory, InvalidAnnotation };
+
+    /// The parameters that `schema` marks with `x-mcp-header`.
+    fn collect(arena: Allocator, schema: std.json.Value) Error![]const HeaderParam {
+        var found: std.ArrayList(HeaderParam) = .empty;
+        try visit(arena, schema, &.{}, &found);
+        return found.items;
+    }
+
+    fn visit(
+        arena: Allocator,
+        schema: std.json.Value,
+        path: []const []const u8,
+        found: *std.ArrayList(HeaderParam),
+    ) Error!void {
+        if (schema != .object) return;
+        if (path.len > max_depth) return error.InvalidAnnotation;
+        for (schema.object.keys(), schema.object.values()) |key, value| {
+            if (std.mem.eql(u8, key, annotation)) {
+                if (path.len == 0 or !isPrimitive(schema)) return error.InvalidAnnotation;
+                try add(arena, value, path, found);
+            } else if (std.mem.eql(u8, key, "properties") and value == .object) {
+                for (value.object.keys(), value.object.values()) |name, property| {
+                    const inner = try std.mem.concat(arena, []const u8, &.{ path, &.{try arena.dupe(u8, name)} });
+                    try visit(arena, property, inner, found);
+                }
+            } else if (isAnnotated(value, max_depth)) return error.InvalidAnnotation;
+        }
+    }
+
+    fn add(
+        arena: Allocator,
+        name: std.json.Value,
+        path: []const []const u8,
+        found: *std.ArrayList(HeaderParam),
+    ) Error!void {
+        if (name != .string or !http_client.isToken(name.string)) return error.InvalidAnnotation;
+        const header = try arena.print("Mcp-Param-{s}", .{name.string});
+        for (found.items) |other| {
+            if (std.ascii.eqlIgnoreCase(other.header, header)) return error.InvalidAnnotation;
+        }
+        try found.append(arena, .{ .header = header, .path = path });
+    }
+
+    fn isPrimitive(schema: std.json.Value) bool {
+        const kind = schema.object.get("type") orelse return false;
+        if (kind != .string) return false;
+        for ([_][]const u8{ "string", "integer", "boolean" }) |name| {
+            if (std.mem.eql(u8, kind.string, name)) return true;
+        }
+        return false;
+    }
+
+    /// Whether `value` contains the annotation or is nested too deeply to check.
+    fn isAnnotated(value: std.json.Value, depth: u32) bool {
+        if (depth == 0) return true;
+        switch (value) {
+            .object => |object| for (object.keys(), object.values()) |key, inner| {
+                if (std.mem.eql(u8, key, annotation) or isAnnotated(inner, depth - 1)) return true;
+            },
+            .array => |array| for (array.items) |inner| if (isAnnotated(inner, depth - 1)) return true,
+            else => {},
+        }
+        return false;
+    }
+
+    /// The headers for the parameters that have a value in `arguments`.
+    fn headers(
+        arena: Allocator,
+        params: []const HeaderParam,
+        arguments: std.json.Value,
+    ) Allocator.Error![]const std.http.Header {
+        var out: std.ArrayList(std.http.Header) = .empty;
+        for (params) |param| {
+            const value = param.find(arguments) orelse continue;
+            const text = switch (value) {
+                .string => |string| try headerValue(arena, string),
+                .integer => |number| try arena.print("{d}", .{number}),
+                .float => |number| try arena.print("{d}", .{number}),
+                .bool => |flag| if (flag) "true" else "false",
+                else => continue,
+            };
+            try out.append(arena, .{ .name = param.header, .value = text });
+        }
+        return out.items;
+    }
+
+    fn find(self: HeaderParam, arguments: std.json.Value) ?std.json.Value {
+        var value = arguments;
+        for (self.path) |name| {
+            if (value != .object) return null;
+            value = value.object.get(name) orelse return null;
+        }
+        return value;
+    }
 };
 
 /// `text` as the value of an `Mcp-Name` or `Mcp-Param` header. Text that a
@@ -2301,10 +2435,13 @@ fn call(tool: *const Tool, ctx: tools.Context, arena: Allocator, args_json: []co
     const arguments = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch
         return tools.fail(arena, "the arguments are not JSON", .{});
     var diagnostics: Diagnostics = .{};
+    const headers = HeaderParam.headers(arena, remote.header_params, arguments) catch
+        return tools.fail(arena, "out of memory", .{});
     const result = remote.connection.rpc(
         arena,
         "tools/call",
         .{ .name = remote.name, .arguments = arguments },
+        headers,
         ctx.call.abort,
         &diagnostics,
     ) catch |err| switch (err) {
@@ -2393,6 +2530,8 @@ const FakeServer = struct {
     refresh_delay_ms: u32 = 0,
     instructions: ?[]const u8 = null,
     versions: Versions = .{ .session = .unknown_method },
+    /// Whether the tools of a stateless server have `x-mcp-header` annotations.
+    annotated: bool = false,
     base_buf: [64]u8 = undefined,
     base_len: usize = 0,
 
@@ -2747,6 +2886,11 @@ const FakeServer = struct {
         const result = if (std.mem.eql(u8, method, "server/discover"))
             "{\"resultType\":\"complete\",\"supportedVersions\":[\"2026-07-28\"]," ++
                 "\"capabilities\":{\"tools\":{}},\"instructions\":\"Stateless instructions.\"}"
+        else if (std.mem.eql(u8, method, "tools/list") and self.annotated)
+            "{\"tools\":[{\"name\":\"search\",\"inputSchema\":{\"type\":\"object\",\"properties\":" ++
+                "{\"q\":{\"type\":\"string\",\"x-mcp-header\":\"Query\"}}}}," ++
+                "{\"name\":\"broken\",\"inputSchema\":{\"type\":\"object\",\"properties\":" ++
+                "{\"q\":{\"type\":\"string\",\"x-mcp-header\":\"\"}}}}]}"
         else if (std.mem.eql(u8, method, "tools/list"))
             "{\"resultType\":\"complete\",\"tools\":[" ++
                 "{\"name\":\"search\",\"inputSchema\":{\"type\":\"object\"}}," ++
@@ -2756,8 +2900,8 @@ const FakeServer = struct {
             if (std.mem.eql(u8, q, "wait")) try Io.sleep(self.io, .fromSeconds(10), .awake);
             if (std.mem.eql(u8, q, "ask")) break :called "{\"resultType\":\"input_required\",\"inputRequests\":[]}";
             break :called try arena.print(
-                "{{\"resultType\":\"complete\",\"content\":[{{\"type\":\"text\",\"text\":\"{s} found {s}\"}}]}}",
-                .{ given.params.name orelse "", q },
+                "{{\"resultType\":\"complete\",\"content\":[{{\"type\":\"text\",\"text\":\"{s} found {s}{s}\"}}]}}",
+                .{ given.params.name orelse "", q, headerOf(headers, "mcp-param-query") orelse "" },
             );
         } else {
             const failure = "{\"code\":-32601,\"message\":\"Method not found\"}";
@@ -3123,6 +3267,84 @@ test "MCP tools of a 2026-07-28 server are listed and called without a session" 
         \\tools/call - -
         \\
     , fake.requests());
+}
+
+test "an MCP tool call repeats the arguments that x-mcp-header marks in headers" {
+    var fake: FakeServer = undefined;
+    try fake.start(testing.io);
+    defer fake.deinit();
+    fake.versions = .stateless;
+    fake.annotated = true;
+    var notices: Notices = .{ .io = testing.io };
+    defer notices.deinit();
+    const servers = try connected(testing.io, &fake, notices.notify(), .{});
+    defer servers.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const listed = try servers.dynamic().list(servers, arena);
+    try testing.expectEqual(1, listed.len);
+    try testing.expectEqual(1, notices.count());
+    try testing.expectEqualStrings(
+        "MCP server work: the tool broken is not available because its x-mcp-header annotations are not valid",
+        notices.texts.inner.items[0],
+    );
+    var abort: Latch = .{};
+    const context: tools.Context = .{
+        .env = .{ .io = testing.io, .environ = .empty },
+        .call = .{ .abort = &abort },
+    };
+    const found = listed[0].execute(listed[0], context, arena, "{\"q\":\"cats\"}");
+    try testing.expectEqualStrings("search found catscats", found.text);
+}
+
+test "MCP x-mcp-header annotations are valid only on primitive properties that no other keyword contains" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const invalid = [_][]const u8{
+        \\{"x-mcp-header":"A","type":"string"}
+        ,
+        \\{"properties":{"a":{"type":"string","x-mcp-header":""}}}
+        ,
+        \\{"properties":{"a":{"type":"string","x-mcp-header":"A B"}}}
+        ,
+        \\{"properties":{"a":{"type":"string","x-mcp-header":7}}}
+        ,
+        \\{"properties":{"a":{"type":"number","x-mcp-header":"A"}}}
+        ,
+        \\{"properties":{"a":{"x-mcp-header":"A"}}}
+        ,
+        \\{"properties":{"a":{"type":"string","x-mcp-header":"A"},"b":{"type":"string","x-mcp-header":"a"}}}
+        ,
+        \\{"properties":{"a":{"type":"array","items":{"type":"string","x-mcp-header":"A"}}}}
+        ,
+        \\{"anyOf":[{"properties":{"a":{"type":"string","x-mcp-header":"A"}}}]}
+        ,
+    };
+    for (invalid) |text| {
+        const schema = try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
+        try testing.expectError(error.InvalidAnnotation, HeaderParam.collect(arena, schema));
+    }
+
+    const schema = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"properties":{"region":{"type":"string","x-mcp-header":"Region"},"plain":{"type":"string"},
+        \\"options":{"type":"object","properties":{"limit":{"type":"integer","x-mcp-header":"Limit"},
+        \\"dry":{"type":"boolean","x-mcp-header":"Dry"},"tag":{"type":"string","x-mcp-header":"Tag"}}}}}
+    , .{});
+    const arguments = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"region":" us ","plain":"x","options":{"limit":-7,"dry":false,"tag":null}}
+    , .{});
+    const headers = try HeaderParam.headers(arena, try HeaderParam.collect(arena, schema), arguments);
+    var text: std.ArrayList(u8) = .empty;
+    for (headers) |header| try text.print(arena, "{s}: {s}\n", .{ header.name, header.value });
+    try testing.expectEqualStrings(
+        \\Mcp-Param-Region: =?base64?IHVzIA==?=
+        \\Mcp-Param-Limit: -7
+        \\Mcp-Param-Dry: false
+        \\
+    , text.items);
 }
 
 test "an interrupted call to a 2026-07-28 MCP server closes its request without a cancel notification" {
