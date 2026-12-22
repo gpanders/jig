@@ -72,6 +72,8 @@ pub const Turn = struct {
     tokens: ?u64 = null,
     cost_usd: ?f64 = null,
     count: u32 = 0,
+    text: Str = "",
+    thinking: Str = "",
 };
 
 pub const Facts = struct {
@@ -173,6 +175,8 @@ pub fn normalize(arena: Allocator, file: Journal.File) !Session {
                 .cost_usd = if (request) |u| u.cost_usd else null,
                 .tokens = if (request) |u| Journal.tokens(u).total() else null,
                 .count = @intCast(reply.calls.len),
+                .text = reply.text,
+                .thinking = reply.thinking,
             });
             request = null;
             for (reply.calls) |call| {

@@ -7,6 +7,7 @@ and no source code. Run from the repository root.
 mise exec -- zig build -Dfake-model --release=safe --prefix zig-out/release
 mise run eval docs trial --budget=1.00 zig-out/release/bin/jig
 mise run eval docs trial --budget=0.50 --task=hook --trials=5 zig-out/release/bin/jig
+mise run eval docs review --budget=0.20 zig-out/docs-trials/1797909773421 zig-out/release/bin/jig
 mise run eval docs report zig-out/docs-trials/1797909773421
 ```
 
@@ -40,7 +41,8 @@ custom providers first.
 cost of a running trial every two seconds and stops the trial at the limit. The
 cost is known only when a request ends, so the last request can exceed the limit.
 The pass rate leaves out trials that the runner stopped. The runner also stops when a model has no
-known price. The `fake` model is free and tests only the runner.
+known price. The `fake` model is free and tests only the runner. A command needs
+no budget when `--model` and `--reviewer` are both `fake`.
 
 The agent can run `jig` and `jig session`. The sandbox blocks your home
 directory, credentials, the files of the agent's own core, and signals to other
@@ -51,19 +53,41 @@ A trial's core uses your state directory for credentials. The runner then moves
 the session's files to `zig-out/docs-trials`, with the agent's files and
 `result.json`.
 
+## Review
+
+After each trial, a second model reads the transcript. `--reviewer` selects it.
+Its cost counts toward `--budget`. The review never changes whether a trial
+passed. `review.md` holds its instructions. It answers these questions:
+
+- `found`: did the agent find the documentation without detours?
+- `one_reading`: was one reading of each page enough?
+- `first_version`: did the first complete version behave correctly?
+- `tested`: did the agent test its work?
+- `tests_passed`: did the first test pass?
+
+It also lists the agent's wrong guesses about Jig and what cost the most time.
+Each answer cites turns. The runner rejects a review that cites no turn or a turn
+that does not exist, and records the reason in `failure` of `review.json`. The
+runner cannot check whether a cited turn supports the answer, so read the turn
+before you act on a review.
+
+`review` replaces the reviews of saved trials, for example to compare reviewers.
+
 ## Report
 
-The report has one line per trial and one line per task. Read `friction` first:
+The report has one line per trial and one line per task. Read `review` first. In
+a task's line, `problems` counts the reviews that answered no to each question,
+and the wrong guesses. `friction` counts events in the agent's commands:
 
-- `repeated_reads`: documentation pages that the agent read again
+- `repeated_reads`: documentation pages that the agent opened again, also to read
+  another part
 - `searches` and `empty_searches`: searches in the documentation, and those
   without a match
 - `errors`: failed calls and commands with a nonzero exit code
 - `inspections`: attempts to read the `jig` binary, which suggest that the
   documentation lacks a detail
 
-The counts come from command text and are estimates. Read the journals to find
-the cause. Success shows only that a task is possible. A wrong guess about a name
+These counts come from command text and are estimates. Success shows only that a task is possible. A wrong guess about a name
 shows where the API or the documentation differs from what a model expects.
 
 A check runs five times, because the order of concurrent hooks varies. Compare

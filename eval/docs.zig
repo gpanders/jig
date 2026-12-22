@@ -2,6 +2,7 @@ const std = @import("std");
 const Session = @import("Session.zig");
 const Friction = @import("docs/Friction.zig");
 const check = @import("docs/check.zig");
+const Review = @import("docs/Review.zig");
 const trial = @import("docs/trial.zig");
 const wilson95 = @import("stats.zig").wilson95;
 const Io = std.Io;
@@ -10,7 +11,9 @@ pub const name = "docs";
 pub const summary = "Measure how well agents build on jig from its documentation";
 
 const usage =
-    \\Usage: eval docs trial --budget=USD [--task=NAME] [--model=NAME] [--trials=N] [--providers=FILE] JIG
+    \\Usage: eval docs trial --budget=USD [--task=NAME] [--model=NAME] [--reviewer=NAME] [--trials=N]
+    \\                       [--providers=FILE] JIG
+    \\       eval docs review --budget=USD [--task=NAME] [--reviewer=NAME] [--providers=FILE] DIRECTORY JIG
     \\       eval docs report DIRECTORY
     \\
 ;
@@ -25,8 +28,9 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
         try report(arena, init.io, args[1], out);
         return out.flush();
     }
-    if (std.mem.eql(u8, command, "trial") and args.len > 1) {
-        const dir = try trial.run(init, args[1..], out);
+    const is_review = std.mem.eql(u8, command, "review");
+    if ((is_review or std.mem.eql(u8, command, "trial")) and args.len > 1) {
+        const dir = try if (is_review) trial.runReviews(init, args[1..], out) else trial.run(init, args[1..], out);
         try report(arena, init.io, dir, out);
         try out.print("{s}\n", .{dir});
         return out.flush();
@@ -36,8 +40,28 @@ pub fn run(init: std.process.Init, args: []const []const u8) !void {
     if (command.len > 0) return error.UnknownCommand;
 }
 
+/// How many reviewed trials had each problem.
+const Problems = struct {
+    reviews: u32 = 0,
+    found: u32 = 0,
+    one_reading: u32 = 0,
+    first_version: u32 = 0,
+    tested: u32 = 0,
+    tests_passed: u32 = 0,
+    wrong_guesses: u32 = 0,
+
+    fn add(self: *Problems, review: Review) void {
+        self.reviews += 1;
+        inline for (.{ "found", "one_reading", "first_version", "tested", "tests_passed" }) |question| {
+            if (!@field(review, question).yes) @field(self, question) += 1;
+        }
+        self.wrong_guesses += @intCast(review.wrong_guesses.len);
+    }
+};
+
 /// The totals of the trials of one task.
 const Totals = struct {
+    problems: Problems = .{},
     friction: Friction = .{},
     trials: u32 = 0,
     /// Trials that the runner stopped, such as at the budget. `trials` leaves them out.
@@ -47,7 +71,8 @@ const Totals = struct {
     ms: u64 = 0,
     cost_usd: ?f64 = 0,
 
-    fn add(self: *Totals, friction: Friction, turns: usize, result: trial.Result) void {
+    fn add(self: *Totals, review: ?Review, friction: Friction, turns: usize, result: trial.Result) void {
+        if (review) |found| self.problems.add(found);
         inline for (@typeInfo(Friction).@"struct".field_names) |field| {
             @field(self.friction, field) += @field(friction, field);
         }
@@ -62,16 +87,27 @@ const Totals = struct {
 test "task totals add friction and lose the cost when one trial has none" {
     var totals: Totals = .{};
     const result: trial.Result = .{ .task = .hook, .model = "m", .success = true, .ms = 5, .cost_usd = 0.5 };
-    totals.add(.{ .searches = 2 }, 3, result);
-    totals.add(.{ .searches = 1, .errors = 1 }, 4, .{ .task = .hook, .model = "m", .cost_usd = 0.25 });
+    const yes: Review.Answer = .{ .yes = true, .why = "", .turns = &.{1} };
+    const no: Review.Answer = .{ .yes = false, .why = "", .turns = &.{1} };
+    totals.add(.{
+        .found = yes,
+        .one_reading = no,
+        .first_version = yes,
+        .tested = yes,
+        .tests_passed = yes,
+        .wrong_guesses = &.{.{ .guess = "", .actual = "", .turns = &.{1} }},
+        .summary = "",
+    }, .{ .searches = 2 }, 3, result);
+    try std.testing.expectEqual(Problems{ .reviews = 1, .one_reading = 1, .wrong_guesses = 1 }, totals.problems);
+    totals.add(null, .{ .searches = 1, .errors = 1 }, 4, .{ .task = .hook, .model = "m", .cost_usd = 0.25 });
     try std.testing.expectEqual(3, totals.friction.searches);
     try std.testing.expectEqual(1, totals.friction.errors);
     try std.testing.expectEqual(1, totals.successes);
     try std.testing.expectEqual(7, totals.turns);
     try std.testing.expectEqual(0.75, totals.cost_usd.?);
-    totals.add(.{}, 1, .{ .task = .hook, .model = "m" });
+    totals.add(null, .{}, 1, .{ .task = .hook, .model = "m" });
     try std.testing.expectEqual(null, totals.cost_usd);
-    totals.add(.{}, 1, .{ .task = .hook, .model = "m", .failure = "BudgetReached" });
+    totals.add(null, .{}, 1, .{ .task = .hook, .model = "m", .failure = "BudgetReached" });
     try std.testing.expectEqual(3, totals.trials);
     try std.testing.expectEqual(1, totals.stopped);
 }
@@ -95,34 +131,13 @@ test "a report covers each trial and ignores sessions in the agent's files" {
     try std.testing.expect(std.mem.find(u8, out.written(), "CoreDidNotStart") != null);
 }
 
-fn readResult(arena: std.mem.Allocator, io: Io, dir: []const u8) !?trial.Result {
-    const path = try Io.Dir.path.join(arena, &.{ dir, trial.result_name });
-    const text = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 16)) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        else => return err,
-    };
-    return try std.json.parseFromSliceLeaky(trial.Result, arena, text, .{});
-}
-
 /// Prints one line for each trial in `path` and one for each task.
 fn report(arena: std.mem.Allocator, io: Io, path: []const u8, out: *Io.Writer) !void {
-    var dir = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
-    defer dir.close(io);
-    var names: std.ArrayList([]const u8) = .empty;
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        if (entry.kind == .directory) try names.append(arena, try arena.dupe(u8, entry.name));
-    }
-    std.mem.sort([]const u8, names.items, {}, struct {
-        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.lessThan);
     var totals: std.EnumArray(check.Task, Totals) = .initFill(.{});
     var trials: usize = 0;
-    for (names.items) |entry| {
+    for (try trial.trialNames(arena, io, path)) |entry| {
         const full = try Io.Dir.path.join(arena, &.{ path, entry });
-        const result = try readResult(arena, io, full) orelse continue;
+        const result = try trial.readJson(trial.Result, arena, io, full, trial.result_name) orelse continue;
         trials += 1;
         const session: ?Session = if (trial.findJournal(arena, io, full)) |journal|
             try Session.load(arena, io, journal)
@@ -130,15 +145,17 @@ fn report(arena: std.mem.Allocator, io: Io, path: []const u8, out: *Io.Writer) !
             error.FileNotFound, error.NoJournal => null,
             else => return err,
         };
+        const reviewed = try trial.readJson(trial.Reviewed, arena, io, full, trial.review_name);
         const friction: Friction = if (session) |*found| Friction.count(found) else .{};
         const turns = if (session) |found| found.turns.len else 0;
         try out.print("{f}\n", .{std.json.fmt(.{
             .trial = entry,
+            .review = reviewed,
             .friction = friction,
             .turns = turns,
             .result = result,
         }, .{})});
-        totals.getPtr(result.task).add(friction, turns, result);
+        totals.getPtr(result.task).add(if (reviewed) |found| found.review else null, friction, turns, result);
     }
     if (trials == 0) return error.NoTrials;
     for (std.enums.values(check.Task)) |task| {
@@ -155,5 +172,6 @@ fn report(arena: std.mem.Allocator, io: Io, path: []const u8, out: *Io.Writer) !
 test {
     _ = Friction;
     _ = check;
+    _ = Review;
     _ = trial;
 }
