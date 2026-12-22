@@ -1,7 +1,6 @@
 <script lang="ts">
   import type { AgentDetails, CacheWarmingInfo, CacheWarmingInfoReason, Usage, UsageReport } from "$protocol";
-  import Icon from "../Icon.svelte";
-  import { resolveIcon } from "../icons.ts";
+  import CopyButton from "../CopyButton.svelte";
   import { app } from "../state.svelte.ts";
   import { workspace } from "../stream.ts";
   import { cacheHit, sumUsage } from "../usage.ts";
@@ -11,7 +10,6 @@
   let error = $state("");
   let details = $state<AgentDetails | null>(null);
   let report = $state<UsageReport | null>(null);
-  let copied = $state("");
   let seq = 0;
 
   function fetchInfo() {
@@ -46,7 +44,6 @@
     app.settingsOpen = false;
     app.paletteOpen = false;
     app.dirPickerOpen = false;
-    copied = "";
     if (!dialog.open) dialog.showModal();
     fetchInfo();
   });
@@ -122,16 +119,6 @@
     return text;
   }
 
-  async function copy(label: string, value: string) {
-    try {
-      await navigator.clipboard.writeText(value);
-      copied = label;
-      setTimeout(() => {
-        if (copied === label) copied = "";
-      }, 1500);
-    } catch {}
-  }
-
   const totalUsage = $derived(report ? sumUsage(report.session) : null);
   const totalHit = $derived(totalUsage ? formatHit(totalUsage) : null);
   const modelRows = $derived(
@@ -151,27 +138,6 @@
   );
   const cacheWarmingText = $derived(details?.cache ? formatCacheWarming(details.cache.warming) : null);
 </script>
-
-{#snippet copyButton(key: string, label: string, value: string)}
-  {@const isCopied = copied === key}
-  {@const iconName = isCopied ? "check" : "copy"}
-  {@const hasIcon = resolveIcon(iconName, app.options.icons) != null}
-  <button
-    type="button"
-    class="copy"
-    class:copied={isCopied}
-    class:icon-only={hasIcon}
-    title={isCopied ? "Copied" : `Copy ${label}`}
-    aria-label={isCopied ? `Copied ${label}` : `Copy ${label}`}
-    onclick={() => copy(key, value)}
-  >
-    {#if hasIcon}
-      <Icon name={iconName} />
-    {:else}
-      {isCopied ? "Copied" : "Copy"}
-    {/if}
-  </button>
-{/snippet}
 
 <dialog
   class="session-info"
@@ -207,7 +173,7 @@
         <dt>Session</dt>
         <dd class="copyable">
           <code class="mono">{details.session_id}</code>
-          {@render copyButton("id", "session ID", details.session_id)}
+          <CopyButton label="session ID" value={details.session_id} />
         </dd>
 
         {#if details.agent_id && details.agent_id !== details.session_id}
@@ -224,7 +190,7 @@
           <dt>Directory</dt>
           <dd class="copyable">
             <code class="mono path">{details.cwd}</code>
-            {@render copyButton("cwd", "directory", details.cwd)}
+            <CopyButton label="directory" value={details.cwd} />
           </dd>
         {/if}
 
@@ -233,7 +199,7 @@
           {#if details.journal_path}
             <code class="mono path">{details.journal_path}</code>
             {#if details.journal_bytes != null}<span class="muted">{formatBytes(details.journal_bytes)}</span>{/if}
-            {@render copyButton("journal", "journal path", details.journal_path)}
+            <CopyButton label="journal path" value={details.journal_path} />
           {:else}
             <span class="muted">unrecorded</span>
           {/if}
@@ -243,7 +209,7 @@
           <dt>Socket</dt>
           <dd class="copyable">
             <code class="mono path">{details.socket_path}</code>
-            {@render copyButton("socket", "socket path", details.socket_path)}
+            <CopyButton label="socket path" value={details.socket_path} />
           </dd>
         {/if}
 
@@ -416,32 +382,6 @@
   .muted {
     color: var(--muted);
     font-size: var(--smaller);
-  }
-  .copy {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    font-size: var(--tiny);
-    padding: 1px 7px;
-    border: 1px solid var(--line);
-    border-radius: 5px;
-    color: var(--muted);
-    background: transparent;
-    flex-shrink: 0;
-  }
-  .copy.icon-only {
-    font-size: 13px;
-    width: 22px;
-    height: 22px;
-    padding: 0;
-    border-color: transparent;
-  }
-  .copy:hover {
-    color: var(--fg);
-    background: var(--hover);
-  }
-  .copy.copied {
-    color: var(--added);
   }
   .models h3 {
     margin: 0 0 6px;
