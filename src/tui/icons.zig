@@ -1653,7 +1653,7 @@ test "resolve caches named built-ins, supports overrides, and transmits on send"
 }
 
 test "clearing the icon cache reserves fresh ids from vaxis and frees retired uploads" {
-    var env_map = try std.testing.environ.createMap(testing.allocator);
+    var env_map = try testing.environ.createMap(testing.allocator);
     defer env_map.deinit();
     var vx = try vaxis.init(testing.io, testing.allocator, &env_map, .{});
     var out: std.Io.Writer.Allocating = .init(testing.allocator);

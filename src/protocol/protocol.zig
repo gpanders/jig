@@ -1355,7 +1355,7 @@ pub fn internalToolName(arena: std.mem.Allocator, name: []const u8) std.mem.Allo
 }
 
 test "tool names round trip across the Lua boundary" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     for ([_][2][]const u8{
         .{ "read", "read" },
@@ -1363,8 +1363,8 @@ test "tool names round trip across the Lua boundary" {
         .{ "docs___list", "docs._list" },
         .{ "docs__find__all", "docs.find__all" },
     }) |pair| {
-        try std.testing.expectEqualStrings(pair[1], try dottedToolName(arena.allocator(), pair[0]));
-        try std.testing.expectEqualStrings(pair[0], try internalToolName(arena.allocator(), pair[1]));
+        try testing.expectEqualStrings(pair[1], try dottedToolName(arena.allocator(), pair[0]));
+        try testing.expectEqualStrings(pair[0], try internalToolName(arena.allocator(), pair[1]));
     }
 }
 

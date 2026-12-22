@@ -3152,7 +3152,7 @@ const ActionCaller = union(enum) {
     },
 };
 
-fn parseActionOptions(gpa: std.mem.Allocator, json: []const u8) !actions.OptionsResult {
+fn parseActionOptions(gpa: Allocator, json: []const u8) !actions.OptionsResult {
     if (json.len == 0) return .{};
     var parsed = try std.json.parseFromSlice(actions.OptionsResult, gpa, json, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
@@ -4946,7 +4946,7 @@ fn sendOne(self: *Loop, sender: ?*Node, number: u32, sending: *const Core.Sendin
 /// Copies `payload` into a post from `sender` and reserves room for it in
 /// `target`'s events, so that delivering it cannot fail.
 fn preparePost(self: *Loop, sender: ?*Node, target: *Node, payload: Core.Sending.Payload) Allocator.Error!Core.Post {
-    std.debug.assert(payload.origin != .agent or sender != null);
+    assert(payload.origin != .agent or sender != null);
     const gpa = self.core.gpa;
     try deliver_tw.check(.post);
     const template: Core.Post = .{
@@ -4991,7 +4991,7 @@ fn deliverTo(
 
 /// Delivers `post`, which `target` now owns.
 fn deliverPost(self: *Loop, target: *Node, post: Core.Post, wake: bool, interrupt_now: bool) void {
-    std.debug.assert(!(wake or interrupt_now) or (post.visibility != .user and post.text.len > 0));
+    assert(!(wake or interrupt_now) or (post.visibility != .user and post.text.len > 0));
     const time = self.clock();
     target.events.appendAssumeCapacity(.{
         .post = post,

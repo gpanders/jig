@@ -5169,7 +5169,7 @@ test "an MCP event tool passes each item to the callback until the callback ends
     defer dir.deinit();
     const Recorder = struct {
         const Self = @This();
-        items: std.Io.Writer.Allocating,
+        items: Io.Writer.Allocating,
 
         fn call(ctx: *anyopaque, json: []const u8) tools.Callback.Answer {
             const self: *Self = @ptrCast(@alignCast(ctx));

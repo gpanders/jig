@@ -1134,7 +1134,7 @@ test "a second client reaches the core through its socket and gets the transcrip
     var watcher: Messages = .{ .io = testing.io };
     defer watcher.deinit();
     var link: TestLink = undefined;
-    try link.init(testing.io, &.{.{ .text = &.{"pong"} }});
+    try link.init(io, &.{.{ .text = &.{"pong"} }});
     defer link.deinit();
     try link.pump(messages.deliveries());
     const core = link.client_end.sink();
@@ -1142,7 +1142,7 @@ test "a second client reaches the core through its socket and gets the transcrip
     try messages.waitFor(.response, 1);
     const root = try arena.dupe(u8, messages.events.items[0].response.outcome.result.attach.snapshot.session.id);
 
-    var tmp: helpers.TempDir = try .init(testing.io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     const dir = tmp.path();
     var socket_ui: SocketUi = .{ .core = link.core };
@@ -1219,7 +1219,7 @@ test "after a restart, the core's end reads nothing more until it reads on" {
     var buffer: [64]u8 = undefined;
     var in = pipe.read.readerStreaming(io, &buffer);
     var fixture: CoreFixture = undefined;
-    fixture.init(testing.io);
+    fixture.init(io);
     defer fixture.deinit();
     var requests: Requests = .{ .io = testing.io };
     defer requests.deinit();
@@ -1393,7 +1393,7 @@ test "an accepted stop closes the core remote" {
     var messages: Messages = .{ .io = testing.io };
     defer messages.deinit();
     var link: TestLink = undefined;
-    try link.init(testing.io, &.{});
+    try link.init(io, &.{});
     defer link.deinit();
     try link.pump(messages.deliveries());
 
@@ -1450,7 +1450,7 @@ test "a TUI behind pipes shows the prompt and the reply of the core" {
     const tui = try tuis.Tui.init(testing.allocator, io);
     defer tui.deinit();
     var link: TestLink = undefined;
-    try link.init(testing.io, &.{.{ .text = &.{ "po", "ng" } }});
+    try link.init(io, &.{.{ .text = &.{ "po", "ng" } }});
     defer link.deinit();
     try link.pump(tui.deliveries());
 
@@ -1459,7 +1459,7 @@ test "a TUI behind pipes shows the prompt and the reply of the core" {
     try tui.pane.editor.insert("ping");
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
     {
-        var watchdog: helpers.Watchdog(tuis.Queue) = try .start(testing.io, &tui.loop.queue);
+        var watchdog: helpers.Watchdog(tuis.Queue) = try .start(io, &tui.loop.queue);
         defer watchdog.stop();
         var running = false;
         var ended = false;

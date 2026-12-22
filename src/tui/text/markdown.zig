@@ -933,7 +933,7 @@ test "nextSpecial finds the first special byte at any offset" {
     for (0..text.len + 1) |from| {
         var expected = from;
         while (expected < text.len and std.mem.findScalar(u8, "\\`*_~[]<&\n", text[expected]) == null) expected += 1;
-        try std.testing.expectEqual(expected, nextSpecial(text, from));
+        try testing.expectEqual(expected, nextSpecial(text, from));
     }
 }
 

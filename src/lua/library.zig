@@ -1550,7 +1550,7 @@ pub fn historyQueryFromOptions(opts: HistoryOptions, at_id: ?u32) HistoryPlan {
             .pre_sliced = true,
         };
     }
-    var kinds = if (has_id_bound) Journal.SnapshotKindSet.full else opts.kinds;
+    var kinds = if (has_id_bound) HistoryKinds.full else opts.kinds;
     if (opts.tool != null and kinds.contains(.tool_result)) kinds.insert(.assistant);
     return .{
         .query = .{
@@ -2024,13 +2024,13 @@ pub fn parsePost(
             var problem: []const u8 = "";
             data = if (limits.max_data_bytes) |max_bytes|
                 lua.toJsonLimited(arena, state, -1, max_bytes, &problem) catch |err| switch (err) {
-                    error.OutOfMemory => lua.outOfMemory(state),
+                    error.OutOfMemory => outOfMemory(state),
                     error.LimitExceeded => lua.raise(state, who ++ ": data exceeds size limit", .{}),
                     error.Unsupported => lua.raise(state, who ++ ": {s}", .{problem}),
                 }
             else
                 lua.toJson(arena, state, -1, &problem) catch |err| switch (err) {
-                    error.OutOfMemory => lua.outOfMemory(state),
+                    error.OutOfMemory => outOfMemory(state),
                     error.Unsupported => lua.raise(state, who ++ ": {s}", .{problem}),
                 };
         },
@@ -2140,8 +2140,8 @@ fn postString(
     if (max_bytes) |limit| if (bytes.len > limit) {
         lua.raise(state, who ++ ": " ++ key ++ " exceeds size limit", .{});
     };
-    if (std.unicode.utf8ValidateSlice(bytes)) return arena.dupe(u8, bytes) catch lua.outOfMemory(state);
-    return arena.print("{f}", .{std.unicode.fmtUtf8(bytes)}) catch lua.outOfMemory(state);
+    if (std.unicode.utf8ValidateSlice(bytes)) return arena.dupe(u8, bytes) catch outOfMemory(state);
+    return arena.print("{f}", .{std.unicode.fmtUtf8(bytes)}) catch outOfMemory(state);
 }
 
 fn postRecipients(state: State, comptime who: []const u8, arena: std.mem.Allocator, own: ?u32) []const u32 {
@@ -2150,16 +2150,16 @@ fn postRecipients(state: State, comptime who: []const u8, arena: std.mem.Allocat
     switch (c.lua_getfield(state, 1, "to")) {
         c.LUA_TNIL => {
             const number = own orelse lua.raise(state, who ++ ": cannot resolve this context's agent; set to", .{});
-            return arena.dupe(u32, &.{number}) catch lua.outOfMemory(state);
+            return arena.dupe(u32, &.{number}) catch outOfMemory(state);
         },
-        c.LUA_TNUMBER => return arena.dupe(u32, &.{agentNumberAt(state, -1, invalid)}) catch lua.outOfMemory(state),
+        c.LUA_TNUMBER => return arena.dupe(u32, &.{agentNumberAt(state, -1, invalid)}) catch outOfMemory(state),
         c.LUA_TTABLE => {
             const count: usize = @intCast(c.lua_rawlen(state, -1));
             if (count == 0) lua.raise(state, invalid, .{});
             if (count > tools.agent.max_recipients) {
                 lua.raise(state, who ++ ": at most {d} recipients per post", .{tools.agent.max_recipients});
             }
-            const numbers = arena.alloc(u32, count) catch lua.outOfMemory(state);
+            const numbers = arena.alloc(u32, count) catch outOfMemory(state);
             for (numbers, 1..) |*number, index| {
                 if (c.lua_rawgeti(state, -1, @intCast(index)) != c.LUA_TNUMBER) lua.raise(state, invalid, .{});
                 number.* = agentNumberAt(state, -1, invalid);

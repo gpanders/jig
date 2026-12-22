@@ -6087,7 +6087,7 @@ test "a prompt keeps its images through the session file" {
     _ = try journal.user(.{ .text = "plain" }, 2);
     journal.close();
 
-    const text = try readSession(testing.allocator, testing.io, tmp.dir);
+    const text = try readSession(testing.allocator, io, tmp.dir);
     defer testing.allocator.free(text);
     try testing.expect(std.mem.find(u8, text, "\"text\":\"plain\"}\n") != null);
     const loaded = try journal.open(testing.allocator, io, tmp.dir, test_id, null);

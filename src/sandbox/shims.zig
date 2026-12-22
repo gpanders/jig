@@ -823,7 +823,7 @@ test "a shim reports a missing answer" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
-    var tmp: helpers.TempDir = try .init(testing.io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     const socket = try Io.Dir.path.join(arena, &.{ tmp.path(), runtime.socket_name });
     var server = try (try runtime.unixAddress(socket)).listen(io, .{});

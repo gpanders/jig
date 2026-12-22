@@ -1724,7 +1724,7 @@ test "syntax: openGrammarDetached closes DynLib once when failedLoad fails" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var tmp: helpers.TempDir = try .init(testing.io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "lua");
     const src_lib = try Io.Dir.path.join(arena, &.{ helpers.grammars_dir, "lua", lib_filename });

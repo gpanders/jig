@@ -2205,7 +2205,7 @@ test "an abort ends a request during a stalled TLS handshake" {
     var diagnostics: Diagnostics = .{};
 
     const started = std.Io.Clock.awake.now(io);
-    try testing.expectError(error.Aborted, streamPrompt(testing.io, &recorder, url, &abort, &diagnostics));
+    try testing.expectError(error.Aborted, streamPrompt(io, &recorder, url, &abort, &diagnostics));
     const elapsed_ms = @divTrunc(started.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms);
     try testing.expect(elapsed_ms < 1000);
 }

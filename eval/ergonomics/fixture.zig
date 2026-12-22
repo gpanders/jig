@@ -5,10 +5,10 @@ test "parcel lookup requires an explicit nested null tag" {
     var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
-    const good = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+    const good = try std.json.parseFromSliceLeaky(Value, arena,
         \\{"name":"lookup","arguments":{"parcel":{"id":14,"tag":null}}}
     , .{});
-    const bad = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+    const bad = try std.json.parseFromSliceLeaky(Value, arena,
         \\{"name":"lookup","arguments":{"parcel":{"id":14}}}
     , .{});
     try std.testing.expect(validLookup(good));
@@ -19,16 +19,16 @@ test "parcel search enforces const scope and numeric max_results bounds" {
     var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
-    const good = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+    const good = try std.json.parseFromSliceLeaky(Value, arena,
         \\{"name":"search","arguments":{"query":{"scope":"blobs","term":"cobalt","max_results":10}}}
     , .{});
-    const wrong_scope = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+    const wrong_scope = try std.json.parseFromSliceLeaky(Value, arena,
         \\{"name":"search","arguments":{"query":{"scope":"parcels","term":"cobalt","max_results":10}}}
     , .{});
-    const too_small = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+    const too_small = try std.json.parseFromSliceLeaky(Value, arena,
         \\{"name":"search","arguments":{"query":{"scope":"blobs","term":"cobalt","max_results":5}}}
     , .{});
-    const too_large = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+    const too_large = try std.json.parseFromSliceLeaky(Value, arena,
         \\{"name":"search","arguments":{"query":{"scope":"blobs","term":"cobalt","max_results":250}}}
     , .{});
     try std.testing.expect(searchError(good) == null);

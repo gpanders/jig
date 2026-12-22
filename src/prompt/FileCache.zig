@@ -159,11 +159,11 @@ test "a file is read again only when its inode, its size or its modification tim
     try testing.expectEqualStrings(path, first.real);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "notes", .data = "two" });
-    try setTime(testing.io, tmp.dir, "notes", first.stat.mtime);
+    try setTime(io, tmp.dir, "notes", first.stat.mtime);
     try testing.expectEqualStrings("one", (try cache.get(arena, io, path, readAll)).?.bytes);
 
     const second = std.time.ns_per_s;
-    try setTime(testing.io, tmp.dir, "notes", .{ .nanoseconds = first.stat.mtime.nanoseconds + second });
+    try setTime(io, tmp.dir, "notes", .{ .nanoseconds = first.stat.mtime.nanoseconds + second });
     try testing.expectEqualStrings("two", (try cache.get(arena, io, path, readAll)).?.bytes);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "notes", .data = "three" });
@@ -171,7 +171,7 @@ test "a file is read again only when its inode, its size or its modification tim
 
     const time = (try tmp.dir.statFile(io, "notes", .{})).mtime;
     try tmp.dir.writeFile(io, .{ .sub_path = "other", .data = "seven" });
-    try setTime(testing.io, tmp.dir, "other", time);
+    try setTime(io, tmp.dir, "other", time);
     try Io.Dir.rename(tmp.dir, "other", tmp.dir, "notes", io);
     try testing.expectEqualStrings("seven", (try cache.get(arena, io, path, readAll)).?.bytes);
 

@@ -395,11 +395,6 @@ const HeaderHit = struct {
 
 /// One item, with the blank row that separates it from the item above. It holds
 /// its place in the transcript, not a copy, so a click can change the item.
-/// Renders a user prompt's Markdown text and expands `[image #N ...]` markers
-/// inline when decoded `pictures` are present.
-pub const PromptContent = Item.PromptContent;
-pub const promptContentWidget = Item.promptContentWidget;
-
 const Item = struct {
     transcript: *transcripts.Transcript,
     index: usize,
@@ -1157,7 +1152,7 @@ const Item = struct {
         arena: std.mem.Allocator,
         user: transcripts.User,
     ) std.mem.Allocator.Error!vxfw.Widget {
-        return Item.promptContentWidget(arena, .{
+        return promptContentWidget(arena, .{
             .text = user.prompt.text,
             .image_count = user.image_count,
             .pictures = user.pictures,
@@ -1169,188 +1164,188 @@ const Item = struct {
             .palette = self.palette,
         });
     }
+};
 
-    pub const PromptContent = struct {
-        text: []const u8,
-        image_count: usize = 0,
-        pictures: @FieldType(transcripts.User, "pictures") = &.{},
-        theme: *const Theme,
-        languages: ?*syntax.Languages = null,
-        base: vaxis.Style = .{},
-        sources: bool = false,
-        icons: ?*tui_icons.Icons = null,
-        palette: *const ui_spinner.Palette = &.{},
-    };
+pub const PromptContent = struct {
+    text: []const u8,
+    image_count: usize = 0,
+    pictures: @FieldType(transcripts.User, "pictures") = &.{},
+    theme: *const Theme,
+    languages: ?*syntax.Languages = null,
+    base: vaxis.Style = .{},
+    sources: bool = false,
+    icons: ?*tui_icons.Icons = null,
+    palette: *const ui_spinner.Palette = &.{},
+};
 
-    /// Renders a user prompt's Markdown text and expands `[image #N ...]` markers
-    /// inline when decoded `pictures` are present.
-    pub fn promptContentWidget(
-        arena: std.mem.Allocator,
-        opts: Item.PromptContent,
-    ) std.mem.Allocator.Error!vxfw.Widget {
-        if (opts.pictures.len == 0) {
-            const empty_with_images = opts.text.len == 0 and opts.image_count > 0;
-            const display_text = if (empty_with_images)
-                if (opts.image_count == 1)
-                    "[image]"
-                else
-                    try arena.print("[{d} images]", .{opts.image_count})
+/// Renders a user prompt's Markdown text and expands `[image #N ...]` markers
+/// inline when decoded `pictures` are present.
+pub fn promptContentWidget(
+    arena: std.mem.Allocator,
+    opts: PromptContent,
+) std.mem.Allocator.Error!vxfw.Widget {
+    if (opts.pictures.len == 0) {
+        const empty_with_images = opts.text.len == 0 and opts.image_count > 0;
+        const display_text = if (empty_with_images)
+            if (opts.image_count == 1)
+                "[image]"
             else
-                opts.text;
-            const style = if (empty_with_images)
-                view_theme.merge(opts.base, opts.theme.roles.get(.muted))
-            else
-                opts.base;
-            return markdownWidget(
-                arena,
-                display_text,
-                null,
-                opts.theme,
-                opts.languages,
-                style,
-                .keep,
-                opts.sources,
-                .{ .icons = opts.icons, .palette = opts.palette },
-            );
-        }
+                try arena.print("[{d} images]", .{opts.image_count})
+        else
+            opts.text;
+        const style = if (empty_with_images)
+            view_theme.merge(opts.base, opts.theme.roles.get(.muted))
+        else
+            opts.base;
+        return markdownWidget(
+            arena,
+            display_text,
+            null,
+            opts.theme,
+            opts.languages,
+            style,
+            .keep,
+            opts.sources,
+            .{ .icons = opts.icons, .palette = opts.palette },
+        );
+    }
 
-        var children: std.ArrayList(vxfw.Widget) = .empty;
-        const prompt_text = opts.text;
-        var chunk_start: usize = 0;
-        var scan_pos: usize = 0;
-        var img_index: usize = 0;
-        while (img_index < opts.pictures.len) {
-            const marker = findImageMarker(prompt_text, scan_pos) orelse break;
-            const picture = opts.pictures[img_index];
-            img_index += 1;
-            scan_pos = marker.end;
-            if (picture) |pic| {
-                const raw_before = prompt_text[chunk_start..marker.start];
-                const before = trimAroundMarker(raw_before, chunk_start > 0, true);
-                if (before.len > 0) {
-                    if (chunk_start > 0 and hasLeadingBlankLine(raw_before)) {
-                        try children.append(arena, try textWidget(arena, " ", opts.base, false));
-                    }
-                    try children.append(arena, try markdownWidget(
-                        arena,
-                        before,
-                        null,
-                        opts.theme,
-                        opts.languages,
-                        opts.base,
-                        .keep,
-                        opts.sources,
-                        .{ .icons = opts.icons, .palette = opts.palette },
-                    ));
-                    if (hasTrailingBlankLine(raw_before)) {
-                        try children.append(arena, try textWidget(arena, " ", opts.base, false));
-                    }
-                } else if (children.items.len > 0 and hasBlankLine(raw_before)) {
+    var children: std.ArrayList(vxfw.Widget) = .empty;
+    const prompt_text = opts.text;
+    var chunk_start: usize = 0;
+    var scan_pos: usize = 0;
+    var img_index: usize = 0;
+    while (img_index < opts.pictures.len) {
+        const marker = findImageMarker(prompt_text, scan_pos) orelse break;
+        const picture = opts.pictures[img_index];
+        img_index += 1;
+        scan_pos = marker.end;
+        if (picture) |pic| {
+            const raw_before = prompt_text[chunk_start..marker.start];
+            const before = trimAroundMarker(raw_before, chunk_start > 0, true);
+            if (before.len > 0) {
+                if (chunk_start > 0 and hasLeadingBlankLine(raw_before)) {
                     try children.append(arena, try textWidget(arena, " ", opts.base, false));
                 }
-                try children.append(arena, try pic.widget(arena));
-                chunk_start = marker.end;
-            }
-        }
-        const raw_tail = prompt_text[chunk_start..];
-        const tail = trimAroundMarker(raw_tail, chunk_start > 0, false);
-        if (tail.len > 0) {
-            if (chunk_start > 0 and hasLeadingBlankLine(raw_tail)) {
+                try children.append(arena, try markdownWidget(
+                    arena,
+                    before,
+                    null,
+                    opts.theme,
+                    opts.languages,
+                    opts.base,
+                    .keep,
+                    opts.sources,
+                    .{ .icons = opts.icons, .palette = opts.palette },
+                ));
+                if (hasTrailingBlankLine(raw_before)) {
+                    try children.append(arena, try textWidget(arena, " ", opts.base, false));
+                }
+            } else if (children.items.len > 0 and hasBlankLine(raw_before)) {
                 try children.append(arena, try textWidget(arena, " ", opts.base, false));
             }
-            try children.append(arena, try markdownWidget(
-                arena,
-                tail,
-                null,
-                opts.theme,
-                opts.languages,
-                opts.base,
-                .keep,
-                opts.sources,
-                .{ .icons = opts.icons, .palette = opts.palette },
-            ));
-        }
-        for (opts.pictures[img_index..]) |maybe_pic| {
-            const pic = maybe_pic orelse continue;
             try children.append(arena, try pic.widget(arena));
+            chunk_start = marker.end;
         }
-        if (children.items.len == 1) return children.items[0];
-        const column = try arena.create(view_text.Column);
-        column.* = .{ .children = children.items };
-        return column.widget();
     }
+    const raw_tail = prompt_text[chunk_start..];
+    const tail = trimAroundMarker(raw_tail, chunk_start > 0, false);
+    if (tail.len > 0) {
+        if (chunk_start > 0 and hasLeadingBlankLine(raw_tail)) {
+            try children.append(arena, try textWidget(arena, " ", opts.base, false));
+        }
+        try children.append(arena, try markdownWidget(
+            arena,
+            tail,
+            null,
+            opts.theme,
+            opts.languages,
+            opts.base,
+            .keep,
+            opts.sources,
+            .{ .icons = opts.icons, .palette = opts.palette },
+        ));
+    }
+    for (opts.pictures[img_index..]) |maybe_pic| {
+        const pic = maybe_pic orelse continue;
+        try children.append(arena, try pic.widget(arena));
+    }
+    if (children.items.len == 1) return children.items[0];
+    const column = try arena.create(view_text.Column);
+    column.* = .{ .children = children.items };
+    return column.widget();
+}
 
-    const ImageMarker = struct {
-        start: usize,
-        end: usize,
-    };
+const ImageMarker = struct {
+    start: usize,
+    end: usize,
+};
 
-    fn findImageMarker(text: []const u8, from: usize) ?ImageMarker {
-        const prefix = "[image #";
-        var pos = from;
-        while (std.mem.findPos(u8, text, pos, prefix)) |start| {
-            var idx = start + prefix.len;
-            const digits_start = idx;
-            while (idx < text.len and std.ascii.isDigit(text[idx])) : (idx += 1) {}
-            if (idx > digits_start and idx < text.len and text[idx] == ' ') {
-                const close = std.mem.findScalarPos(u8, text, idx + 1, ']') orelse return null;
-                if (std.mem.findScalar(u8, text[idx..close], '\n') == null and close > idx + 1) {
-                    return .{ .start = start, .end = close + 1 };
-                }
+fn findImageMarker(text: []const u8, from: usize) ?ImageMarker {
+    const prefix = "[image #";
+    var pos = from;
+    while (std.mem.findPos(u8, text, pos, prefix)) |start| {
+        var idx = start + prefix.len;
+        const digits_start = idx;
+        while (idx < text.len and std.ascii.isDigit(text[idx])) : (idx += 1) {}
+        if (idx > digits_start and idx < text.len and text[idx] == ' ') {
+            const close = std.mem.findScalarPos(u8, text, idx + 1, ']') orelse return null;
+            if (std.mem.findScalar(u8, text[idx..close], '\n') == null and close > idx + 1) {
+                return .{ .start = start, .end = close + 1 };
             }
-            pos = start + prefix.len;
         }
-        return null;
+        pos = start + prefix.len;
     }
+    return null;
+}
 
-    fn trimAroundMarker(chunk: []const u8, after_marker: bool, before_marker: bool) []const u8 {
-        var out = chunk;
-        if (after_marker) out = std.mem.trimStart(u8, out, " \t\r\n");
-        if (before_marker) out = std.mem.trimEnd(u8, out, " \t\r\n");
-        return out;
-    }
+fn trimAroundMarker(chunk: []const u8, after_marker: bool, before_marker: bool) []const u8 {
+    var out = chunk;
+    if (after_marker) out = std.mem.trimStart(u8, out, " \t\r\n");
+    if (before_marker) out = std.mem.trimEnd(u8, out, " \t\r\n");
+    return out;
+}
 
-    fn hasLeadingBlankLine(chunk: []const u8) bool {
-        var newlines: usize = 0;
-        for (chunk) |ch| switch (ch) {
+fn hasLeadingBlankLine(chunk: []const u8) bool {
+    var newlines: usize = 0;
+    for (chunk) |ch| switch (ch) {
+        ' ', '\t', '\r' => {},
+        '\n' => {
+            newlines += 1;
+            if (newlines >= 2) return true;
+        },
+        else => return false,
+    };
+    return false;
+}
+
+fn hasTrailingBlankLine(chunk: []const u8) bool {
+    var newlines: usize = 0;
+    var idx = chunk.len;
+    while (idx > 0) {
+        idx -= 1;
+        switch (chunk[idx]) {
             ' ', '\t', '\r' => {},
             '\n' => {
                 newlines += 1;
                 if (newlines >= 2) return true;
             },
             else => return false,
-        };
-        return false;
-    }
-
-    fn hasTrailingBlankLine(chunk: []const u8) bool {
-        var newlines: usize = 0;
-        var idx = chunk.len;
-        while (idx > 0) {
-            idx -= 1;
-            switch (chunk[idx]) {
-                ' ', '\t', '\r' => {},
-                '\n' => {
-                    newlines += 1;
-                    if (newlines >= 2) return true;
-                },
-                else => return false,
-            }
         }
-        return false;
     }
+    return false;
+}
 
-    fn hasBlankLine(chunk: []const u8) bool {
-        var newlines: usize = 0;
-        for (chunk) |ch| {
-            if (ch == '\n') {
-                newlines += 1;
-                if (newlines >= 2) return true;
-            }
+fn hasBlankLine(chunk: []const u8) bool {
+    var newlines: usize = 0;
+    for (chunk) |ch| {
+        if (ch == '\n') {
+            newlines += 1;
+            if (newlines >= 2) return true;
         }
-        return false;
     }
-};
+    return false;
+}
 
 fn rowEndCol(surface: vxfw.Surface, row: u16) u16 {
     if (row >= surface.size.height) return 0;

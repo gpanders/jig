@@ -876,7 +876,7 @@ test "session_list merges saved sessions, live unrecorded cores, and older-core 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var temp: helpers.TempDir = try .init(testing.io);
+    var temp: helpers.TempDir = try .init(io);
     defer temp.cleanup();
     try temp.dir.createDirPath(io, "sessions");
     try temp.dir.createDirPath(io, "work");

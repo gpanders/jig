@@ -619,7 +619,7 @@ test "a live core's socket is found directly by its session id and requires a li
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
-    var tmp: helpers.TempDir = try .init(testing.io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     const parent = tmp.path();
 
@@ -665,7 +665,7 @@ test "runtimeParent uses jig under per-user dirs and jig-<uid> under /tmp" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
-    var tmp: helpers.TempDir = try .init(testing.io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
 
     var env: std.process.Environ.Map = .init(arena);
@@ -699,7 +699,7 @@ test "removeOwned removes session dirs owned by this PID and keeps ui dirs" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
-    var tmp: helpers.TempDir = try .init(testing.io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     const parent = tmp.path();
 
@@ -722,7 +722,7 @@ test "Runtime.create refuses to clobber a session directory with a listening soc
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
-    var tmp: helpers.TempDir = try .init(testing.io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     const env = try tmp.env(arena);
 
@@ -813,7 +813,7 @@ test "stop ends the checks that wait" {
         }
     };
     var waiter: Waiter = .{ .io = io };
-    var tmp: helpers.TempDir = try .init(testing.io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     const decider: Decider = .{ .ctx = &waiter, .decide = Waiter.decide };
     const set = try Socket.listen(testing.allocator, io, tmp.path(), .{ .decider = decider });

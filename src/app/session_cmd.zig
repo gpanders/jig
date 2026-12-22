@@ -1763,7 +1763,7 @@ test "jig session lifecycle end-to-end against a real fake-model core" {
     try testing.expectEqual(exit_ok, stop_res.code);
     try testing.expect(std.mem.find(u8, stop_res.stdout, "\"stopped\":true") != null);
     try testing.expect(std.mem.find(u8, stop_res.stdout, st.socket) != null);
-    try testing.expectEqual(null, runtime.readPid(io, std.Io.Dir.path.dirname(st.socket).?));
+    try testing.expectEqual(null, runtime.readPid(io, Io.Dir.path.dirname(st.socket).?));
 
     const all_res = try runInMemory(arena, io, &env, work, jig_exe, "", &.{
         "ls", "--all", "--limit", "1", "--json",

@@ -380,7 +380,7 @@ test "normalize matches child script projections with scoped IDs" {
 }
 
 test "normalize matches scoped projections in a child journal with a numeric header id" {
-    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const a = memory.allocator();
     var calls = [_]Call{.{ .name = "read", .id = "c/1", .parent = "c", .turn = 0 }};

@@ -491,17 +491,17 @@ fn drawPaneBar(
 ) std.mem.Allocator.Error!vxfw.Surface {
     const colors = self.paneBarColors(pane.focused);
     const style: vaxis.Style = .{ .bg = colors.bg, .fg = colors.fg, .dim = colors.dim };
-    const btn_w: u16 = ui_icons.icon_cols;
+    const icon_w: u16 = ui_icons.icon_cols;
     const base_count: u16 = @as(u16, @intFromBool(pane.can_info)) +
         @as(u16, @intFromBool(pane.can_zoom)) +
         @as(u16, @intFromBool(pane.can_close));
     const show_mark = pane.bar_state != .surface and rect.width >= 10;
-    const prefix_w: u16 = if (show_mark) 1 + ui_icons.icon_cols + 1 else if (rect.width >= 4) 2 else 0;
+    const prefix_w: u16 = if (show_mark) 1 + icon_w + 1 else if (rect.width >= 4) 2 else 0;
     const full_count: u16 = base_count + @as(u16, if (pane.can_split) 2 else 0);
-    const full_controls_w: u16 = if (full_count > 0) full_count * btn_w + (full_count - 1) + 2 else 0;
+    const full_controls_w: u16 = if (full_count > 0) full_count * icon_w + (full_count - 1) + 2 else 0;
     const show_splits = pane.can_split and rect.width >= prefix_w + full_controls_w + 12;
     const count: u16 = base_count + @as(u16, if (show_splits) 2 else 0);
-    const controls_w: u16 = if (count > 0) count * btn_w + (count - 1) + 2 else 0;
+    const controls_w: u16 = if (count > 0) count * icon_w + (count - 1) + 2 else 0;
     const show_controls = controls_w > 0 and rect.width >= prefix_w + controls_w + 6;
     const show_sep = show_controls and rect.width >= prefix_w + controls_w + 10;
     const right_reserve: u16 = if (show_controls) controls_w + @as(u16, if (show_sep) 2 else 0) else 0;

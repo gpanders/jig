@@ -1539,10 +1539,10 @@ test "a core compresses its session file when it ends and a new core goes on wit
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
-    const exe = try builtJig(testing.io);
+    const exe = try builtJig(io);
     defer testing.allocator.free(exe);
 
-    var tmp: helpers.TempDir = try .init(testing.io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     const state = tmp.path();
     const environ = try tmp.env(arena);
@@ -1670,10 +1670,10 @@ test "a core that restarts before the first prompt keeps the model that it start
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
-    const exe = try builtJig(testing.io);
+    const exe = try builtJig(io);
     defer testing.allocator.free(exe);
 
-    var tmp: helpers.TempDir = try .init(testing.io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     const environ = try tmp.env(arena);
     const state = environ.get("XDG_STATE_HOME").?;
@@ -1838,10 +1838,10 @@ test "built jig runs the ui_attach hooks on the options of a UI" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
-    const exe = try builtJig(testing.io);
+    const exe = try builtJig(io);
     defer testing.allocator.free(exe);
 
-    var tmp: helpers.TempDir = try .init(testing.io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "jig");
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
@@ -2039,7 +2039,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     defer temp.deinit();
     const arena = temp.arena();
     const dir = temp.tmp.dir;
-    const built = try builtJig(testing.io);
+    const built = try builtJig(io);
     defer testing.allocator.free(built);
     const exe = try temp.path("program");
     try Io.Dir.cwd().copyFile(built, dir, "program", io, .{});
@@ -2081,7 +2081,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     try testing.expectEqual(@as(?u32, @intCast(child.process.inner.child.id.?)), runtime.readPid(io, root));
 
     try dir.rename("program", dir, "old-program", io);
-    try expectSigned(arena, testing.io, launcher);
+    try expectSigned(arena, io, launcher);
     try Io.Dir.cwd().copyFile(built, dir, "program", io, .{});
     try dir.writeFile(io, .{ .sub_path = marker, .data = "old runtime" });
     const old_launcher = try dir.openFile(io, launcher, .{});
@@ -2104,7 +2104,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     const launcher2 = try Io.Dir.path.join(arena, &.{ root2, sandbox.launcher_name });
     try testing.expectError(error.FileNotFound, dir.access(io, marker, .{}));
     try testing.expect((try dir.statFile(io, launcher2, .{})).inode != signed.inode);
-    try expectSigned(arena, testing.io, launcher2);
+    try expectSigned(arena, io, launcher2);
 
     _ = try temp.write("jig/init.lua", "jig.sandbox = nil\n");
     try testing.expect(core.send(.{ .id = 3, .method = .{ .restart = .{} } }));
@@ -2135,7 +2135,7 @@ test "the built jig refuses to start a sandbox without a pinned launcher" {
     defer temp.deinit();
     const arena = temp.arena();
     const dir = temp.tmp.dir;
-    const exe = try builtJig(testing.io);
+    const exe = try builtJig(io);
     defer testing.allocator.free(exe);
     _ = try temp.write("jig/init.lua", "jig.sandbox = {}\n");
     const blocked = "rt/jig";
@@ -2156,10 +2156,10 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
-    const exe = try builtJig(testing.io);
+    const exe = try builtJig(io);
     defer testing.allocator.free(exe);
 
-    var tmp: helpers.TempDir = try .init(testing.io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "jig");
     try tmp.dir.createDirPath(io, "work/guarded");
@@ -2235,8 +2235,8 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
     try testing.expect(std.mem.find(u8, output, "nc=1") != null);
     const sid = try arena.dupe(u8, try rootId(&messages));
     const runtime_dir = try arena.print("{s}/jig/{s}", .{ environ.get("TMPDIR").?, sid });
-    try expectSigned(arena, testing.io, try Io.Dir.path.join(arena, &.{ runtime_dir, sandbox.launcher_name }));
-    try expectSigned(arena, testing.io, try Io.Dir.path.join(arena, &.{ runtime_dir, "bin/touch" }));
+    try expectSigned(arena, io, try Io.Dir.path.join(arena, &.{ runtime_dir, sandbox.launcher_name }));
+    try expectSigned(arena, io, try Io.Dir.path.join(arena, &.{ runtime_dir, "bin/touch" }));
 }
 
 test "the built jig holds the tools to the sandbox policy of init.lua and tells the model about it" {
@@ -2288,9 +2288,9 @@ test "jig named jig-sandbox runs a program in the sandbox of the profile on the 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const exe = try builtJig(testing.io);
+    const exe = try builtJig(io);
     defer testing.allocator.free(exe);
-    var tmp: helpers.TempDir = try .init(testing.io);
+    var tmp: helpers.TempDir = try .init(io);
     defer tmp.cleanup();
     const blocked = try Io.Dir.path.join(arena, &.{ tmp.path(), "blocked" });
     const jig = try Io.Dir.cwd().realPathFileAlloc(io, exe, arena);
@@ -2328,7 +2328,7 @@ test "zig build installs the Lua type definitions below the prefix of jig" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const exe = try builtJig(testing.io);
+    const exe = try builtJig(io);
     defer testing.allocator.free(exe);
     const prefix = Io.Dir.path.dirname(Io.Dir.path.dirname(exe).?).?;
     const path = try Io.Dir.path.join(arena, &.{ prefix, "share", "jig", "types", "jig.lua" });

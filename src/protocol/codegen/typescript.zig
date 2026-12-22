@@ -92,7 +92,7 @@ fn expression(w: *Writer, item: *const Node, indent: u32) Writer.Error!void {
 }
 
 test "a doc comment that holds the comment terminator stays one comment" {
-    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    var out: Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     try doc(&out.writer, "a */ b", 0);
     try std.testing.expectEqualStrings("/** a *\\/ b */\n", out.written());

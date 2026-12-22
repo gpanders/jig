@@ -474,7 +474,7 @@ pub const Core = struct {
         level: protocol.Level,
         system: []const u8,
         tools: provider.ToolSet,
-        messages: []const provider.Message,
+        messages: []const Message,
         session_id: []const u8,
         cancel: *WarmCancel,
 
@@ -484,7 +484,7 @@ pub const Core = struct {
             ready: ReadyModel,
             system: []const u8,
             tool_set: provider.ToolSet,
-            history: []const provider.Message,
+            history: []const Message,
             sid: []const u8,
             cancel: *WarmCancel,
         ) std.mem.Allocator.Error!*WarmTask {
@@ -3552,15 +3552,15 @@ pub const Core = struct {
 
     fn dupeWarmMessages(
         arena: std.mem.Allocator,
-        history: []const provider.Message,
-    ) std.mem.Allocator.Error![]const provider.Message {
-        const out = try arena.alloc(provider.Message, history.len + 1);
+        history: []const Message,
+    ) std.mem.Allocator.Error![]const Message {
+        const out = try arena.alloc(Message, history.len + 1);
         for (history, out[0..history.len]) |msg, *dst| dst.* = try dupeMessage(arena, msg);
         out[history.len] = .{ .user = .{ .text = "." } };
         return out;
     }
 
-    fn dupeMessage(arena: std.mem.Allocator, msg: provider.Message) std.mem.Allocator.Error!provider.Message {
+    fn dupeMessage(arena: std.mem.Allocator, msg: Message) std.mem.Allocator.Error!Message {
         return switch (msg) {
             .user => |prompt| .{ .user = try prompt.dupe(arena) },
             .summary => |text| .{ .summary = try arena.dupe(u8, text) },
@@ -3571,7 +3571,7 @@ pub const Core = struct {
                 .images = try provider.dupeImages(arena, res.images),
             } },
             .assistant => |said| blk: {
-                const calls = try arena.alloc(provider.ToolCall, said.tool_calls.len);
+                const calls = try arena.alloc(ToolCall, said.tool_calls.len);
                 for (said.tool_calls, calls) |call, *dst| dst.* = try call.dupe(arena);
                 break :blk .{ .assistant = .{
                     .text = try arena.dupe(u8, said.text),
@@ -27922,7 +27922,7 @@ test "idle cache warming pings at interval until break-even or max_idle_s withou
         options.models = &warm_model;
         options.model = 0;
         options.cache_warm = .{ .enabled = true, .max_idle_s = 600, .min_tokens = 4096 };
-        const steps = [_]provider_testing.Scripted.Step{
+        const steps = [_]Scripted.Step{
             .{ .text = &.{"hello"}, .usage = .{ .input = 10, .output = 5, .cache_write = 50_000 } },
             .{ .text = &.{"."}, .usage = .{ .input = 1, .output = 1, .cache_read = 50_000 } },
             .{ .text = &.{"."}, .usage = .{ .input = 1, .output = 1, .cache_read = 50_000 } },
@@ -27996,7 +27996,7 @@ test "idle cache warming stops on cache miss and cancels immediately on new prom
         options.models = &warm_model;
         options.model = 0;
         options.cache_warm = .{ .enabled = true, .max_idle_s = 1800, .min_tokens = 4096 };
-        const steps = [_]provider_testing.Scripted.Step{
+        const steps = [_]Scripted.Step{
             .{ .text = &.{"first"}, .usage = .{ .input = 50_000, .output = 10 } },
             .{ .text = &.{"."}, .usage = .{ .input = 50_000, .output = 1, .cache_read = 0 } },
             .{ .text = &.{"second"}, .usage = .{ .input = 50_000, .output = 10 } },
@@ -28255,7 +28255,7 @@ fn waitForFile(io: std.Io, dir: std.Io.Dir, path: []const u8) !void {
     return error.TestUnexpectedResult;
 }
 
-fn waitForStep(io: std.Io, script: *provider_testing.Scripted, step: usize) !provider_testing.Scripted.Request {
+fn waitForStep(io: std.Io, script: *Scripted, step: usize) !Scripted.Request {
     for (0..200) |_| {
         if (script.answered(step)) |req| return req;
         try std.Io.sleep(io, .fromMilliseconds(50), .awake);
@@ -28458,7 +28458,7 @@ test "idle compression pauses while root cache warming is active and arms once w
         options.idle_compress_s = 300;
         options.cache_warm = .{ .enabled = true, .max_idle_s = 600, .min_tokens = 4096 };
 
-        const steps = [_]provider_testing.Scripted.Step{
+        const steps = [_]Scripted.Step{
             .{ .text = &.{"hello"}, .usage = .{ .input = 10, .output = 5, .cache_write = 50_000 } },
             .{ .text = &.{"."}, .usage = .{ .input = 1, .output = 1, .cache_read = 50_000 } },
             .{ .text = &.{"."}, .usage = .{ .input = 1, .output = 1, .cache_read = 50_000 } },

@@ -637,7 +637,7 @@ fn recordEntry(self: *Session, written: ?Journal.Error!u32) u32 {
 pub fn addPost(self: *Session, post: Core.Post, time: i64) !void {
     const gpa = self.core.gpa;
     const model_visible = post.visibility != .user and post.text.len > 0;
-    var message: ?provider.Message = null;
+    var message: ?Message = null;
     errdefer if (message) |made| made.deinit(gpa);
     if (model_visible) {
         const posted: provider.Posted = .{ .name = post.name, .from = post.from, .text = post.text };
@@ -725,7 +725,7 @@ fn mergeHistoryAndPosts(
     arena: std.mem.Allocator,
     out: *std.ArrayList(Journal.Snapshot),
     ids: []const u32,
-    messages: []const provider.Message,
+    messages: []const Message,
     posts: []const Journal.Post,
     at: ?u32,
     context: bool,
@@ -754,7 +754,7 @@ fn mergeHistoryAndPosts(
 fn snapshotCompacted(
     arena: std.mem.Allocator,
     ids: []const u32,
-    messages: []const provider.Message,
+    messages: []const Message,
     posts: []const Journal.Post,
     by_id: *const std.AutoHashMapUnmanaged(u32, usize),
     at: ?u32,

@@ -23,8 +23,8 @@ pub fn rowCount(scaled_text: bool) u16 {
 
 const min_tab_width: u16 = 16;
 const preferred_tab_width: u16 = 48;
-const close_icon_width: u16 = ui_icons.icon_cols;
-const new_btn_width: u16 = ui_icons.icon_cols + 2;
+const icon_width: u16 = ui_icons.icon_cols;
+const new_btn_width: u16 = icon_width + 2;
 const scroll_btn_width: u16 = 2;
 const pulse_period_ms: u16 = 1400;
 
@@ -398,13 +398,13 @@ fn computeMinimalLayout(
 }
 
 fn makeRect(index: u16, col: u16, width: u16) Rect {
-    const has_close = width >= close_icon_width + 6;
+    const has_close = width >= icon_width + 6;
     return .{
         .index = index,
         .col = col,
         .width = width,
-        .close_col = if (has_close) col + width - close_icon_width - 1 else col + width,
-        .close_width = if (has_close) close_icon_width else 0,
+        .close_col = if (has_close) col + width - icon_width - 1 else col + width,
+        .close_width = if (has_close) icon_width else 0,
     };
 }
 
@@ -623,7 +623,7 @@ fn drawStatusIndicator(
         .ul = ul_color,
     };
     if (state == .working) {
-        if (opts.icons) |cache| if (col + ui_icons.icon_cols <= limit_col) {
+        if (opts.icons) |cache| if (col + icon_width <= limit_col) {
             const fg = ui_icons.styleForeground(base_style, opts.palette);
             const spinner_icon = try cache.resolveSpinnerRows(
                 ui_spinner.default.interval_ms,

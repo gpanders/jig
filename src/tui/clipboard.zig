@@ -166,45 +166,45 @@ test "a pasted path of an image file gives the image" {
 }
 
 test "a copy's HTML renders its Markdown parts and escapes other parts as code" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    try std.testing.expectEqualStrings(
+    try testing.expectEqualStrings(
         "<p><strong>a</strong></p>\n<pre><code>&lt;plain&gt; &amp; more\n</code></pre>\n<p><em>b</em></p>\n",
         try html(arena, .{
             .text = "**a**\n\n<plain> & more\n\n*b*",
             .markdown = &.{ .{ .start = 0, .end = 5 }, .{ .start = 23, .end = 26 } },
         }),
     );
-    try std.testing.expectEqualStrings(
+    try testing.expectEqualStrings(
         "<p><em>b</em></p>\n<p><code>c</code></p>\n",
         try html(arena, .{
             .text = "*b*\n\n`c`",
             .markdown = &.{ .{ .start = 0, .end = 3 }, .{ .start = 5, .end = 8 } },
         }),
     );
-    try std.testing.expectEqualStrings(
+    try testing.expectEqualStrings(
         "<p><em>b</em></p>\n<pre><code>out\n</code></pre>\n",
         try html(arena, .{ .text = "*b*\n\nout", .markdown = &.{.{ .start = 0, .end = 3 }} }),
     );
 }
 
 test "a copy with Markdown offers HTML and Markdown, and plain text otherwise" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     const rich = try items(arena, .{ .text = "**hi**", .markdown = &.{.{ .start = 0, .end = 6 }} });
-    try std.testing.expectEqual(2, rich.len);
-    try std.testing.expectEqualStrings("text/html", rich[0].mime);
-    try std.testing.expectEqualStrings("<p><strong>hi</strong></p>\n", rich[0].data);
-    try std.testing.expectEqualStrings("text/markdown", rich[1].mime);
-    try std.testing.expectEqualStrings("**hi**", rich[1].data);
-    try std.testing.expectEqualStrings("text/plain", rich[1].aliases[0]);
+    try testing.expectEqual(2, rich.len);
+    try testing.expectEqualStrings("text/html", rich[0].mime);
+    try testing.expectEqualStrings("<p><strong>hi</strong></p>\n", rich[0].data);
+    try testing.expectEqualStrings("text/markdown", rich[1].mime);
+    try testing.expectEqualStrings("**hi**", rich[1].data);
+    try testing.expectEqualStrings("text/plain", rich[1].aliases[0]);
 
     const plain = try items(arena, .{ .text = "out" });
-    try std.testing.expectEqual(1, plain.len);
-    try std.testing.expectEqualStrings("text/plain", plain[0].mime);
-    try std.testing.expectEqualStrings("out", plain[0].data);
+    try testing.expectEqual(1, plain.len);
+    try testing.expectEqualStrings("text/plain", plain[0].mime);
+    try testing.expectEqualStrings("out", plain[0].data);
 }

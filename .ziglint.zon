@@ -1,6 +1,5 @@
 .{
     .rules = .{
         .Z017 = .{ .enabled = false },
-        .Z035 = .{ .enabled = false },
     },
 }

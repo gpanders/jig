@@ -1699,7 +1699,7 @@ test "bash runs its command inside the sandbox" {
     var dir: tools.TestDir = try .init(io);
     defer dir.deinit();
     const arena = dir.arena();
-    const exe = try helpers.builtJig(arena, testing.io);
+    const exe = try helpers.builtJig(arena, io);
     _ = try dir.write("open/fixed/keep.txt", "kept");
     _ = try dir.write("closed/keep.txt", "kept");
     _ = try dir.write("secret/s.txt", "TOPSECRET");
@@ -1784,7 +1784,7 @@ test "bash result reports sandbox denials and which command is allowed" {
     var dir: tools.TestDir = try .init(io);
     defer dir.deinit();
     const arena = dir.arena();
-    const exe = try helpers.builtJig(arena, testing.io);
+    const exe = try helpers.builtJig(arena, io);
     _ = try dir.write("secret/s.txt", "x");
 
     var problems: std.ArrayList([]const u8) = .empty;
