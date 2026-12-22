@@ -14,9 +14,9 @@
 
 <style>
   .md { overflow-wrap: anywhere; }
+  .md :global(:is(p, ul, ol, blockquote, table)) { margin: 0 0 var(--md-block-gap, .7em); }
   .md > :global(:first-child) { margin-top: 0; }
   .md > :global(:last-child) { margin-bottom: 0; }
-  .md :global(:is(p, ul, ol, blockquote, table)) { margin: 0 0 .7em; }
   .md :global(:is(ul, ol)) { padding-left: 1.4em; }
   .md :global(li + li) { margin-top: .2em; }
   .md :global(:is(h1, h2, h3, h4)) { font-family: var(--sans); line-height: 1.3; margin: 1em 0 .5em; }

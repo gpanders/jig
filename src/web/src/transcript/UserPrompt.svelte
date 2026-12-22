@@ -82,8 +82,8 @@
   }
   .user-text {
     overflow-wrap: anywhere;
+    --md-block-gap: .45em;
   }
-  .user-text :global(.md :is(p, ul, ol, blockquote, table)) { margin-bottom: .45em; }
   .prompt-image {
     max-width: 100%;
     max-height: 40vh;
