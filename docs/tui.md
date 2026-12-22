@@ -83,8 +83,8 @@ In terminals that support the [program status protocol](https://www.superlogical
 
 - Working, with the current activity and progress when known
 - Blocked, when a dialog waits for input during a run
-- Error, when an error notice occurs during a run
-- Done, when a run finishes while the terminal is unfocused
+- Error, when a run fails
+- Done, when a run finishes cleanly, until user input or the next run
 
 ## Options
 

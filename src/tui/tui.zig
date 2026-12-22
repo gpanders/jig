@@ -240,8 +240,8 @@ pub const Tui = struct {
     /// Whether the terminal has the focus. One that does not report focus
     /// counts as having it.
     focused: bool = true,
-    /// True if a run finished while the terminal was unfocused.
-    unseen: bool = false,
+    /// True after a run finishes cleanly until user input or the next run.
+    done: bool = false,
     /// Last reported terminal status and its message buffer.
     reported: ?ProgramStatus = null,
     reported_msg: [256]u8 = undefined,
@@ -1069,7 +1069,7 @@ pub const Tui = struct {
         if (self.waitingOn(agent)) |text| return .{ .state = .blocked, .msg = text, .app = app_name };
         if (self.runOf(agent).started_ms != null) return self.working();
         if (self.pane.feed.failure) |text| return .{ .state = .@"error", .msg = text, .app = app_name };
-        if (self.unseen) return .{ .state = .done, .app = app_name };
+        if (self.done) return .{ .state = .done, .app = app_name };
         if (self.pane.feed.activity.current() != null) return self.working();
         return .{ .state = .idle, .app = app_name };
     }
@@ -1350,13 +1350,13 @@ pub const Tui = struct {
         switch (event) {
             .focus_in => {
                 self.focused = true;
-                self.unseen = false;
+                self.done = false;
                 self.clearCurrentTabUnseen();
             },
             .focus_out => self.focused = false,
             .key_press => |key| {
                 if (isModifierOrLockKey(key)) return true;
-                self.unseen = false;
+                self.done = false;
                 const prev_keymap = self.keymap.snapshot();
                 const prev_jobs_selected = self.jobs_selected;
                 const key_result = try self.pressKey(key);
@@ -2074,6 +2074,7 @@ pub const Tui = struct {
             rest.usage = null;
         };
         self.clearAgents();
+        self.done = false;
         const snapshots = rest.agents;
         rest.agents = &.{};
         defer gpa.free(snapshots);
@@ -2749,19 +2750,11 @@ pub const Tui = struct {
         }
     }
 
-    fn feedVisibleInCurrentTab(self: *const Tui, feed: *const Feed) bool {
-        if (self.workspace.tabs.items.len == 0) return false;
-        const tab = self.workspace.currentTab();
-        for (self.workspace.panes.items) |pane| {
-            if (pane.feed == feed and tab.layout.contains(pane)) return true;
-        }
-        return false;
-    }
-
     pub fn focusPane(self: *Tui, pane: *Pane) !void {
         self.workspace.focusPane(pane);
         self.pane = pane;
         pane.feed.unseen = false;
+        self.done = false;
         if (self.hasActiveMode("jobs")) {
             const count = self.feedJobsCount(pane.feed);
             if (count == 0) {
@@ -5131,22 +5124,21 @@ pub const Tui = struct {
             if (!std.mem.eql(u8, self.agentOf(feed), id)) continue;
             feed.transcript.setRunning(true);
             feed.unseen = false;
-            if (self.feedVisibleInCurrentTab(feed)) self.unseen = false;
+            self.done = false;
             if (feed.failure) |text| self.gpa.free(text);
             feed.failure = null;
             _ = try self.showActivity(feed);
         }
     }
 
-    fn onIdle(self: *Tui, id: []const u8, failure: ?[]const u8) !void {
+    fn onIdle(self: *Tui, id: []const u8, failure: ?[]const u8, completed: bool) !void {
         for (self.workspace.feeds.items) |feed| {
             if (!std.mem.eql(u8, self.agentOf(feed), id)) continue;
             feed.transcript.setRunning(false);
             if (feed.failure) |text| self.gpa.free(text);
             feed.failure = if (failure) |text| try self.gpa.dupe(u8, text) else null;
-            const visible = self.feedVisibleInCurrentTab(feed);
-            feed.unseen = feed.failure == null and (!self.focused or feed != self.pane.feed);
-            if (visible) self.unseen = !self.focused and feed.failure == null;
+            feed.unseen = completed and (!self.focused or feed != self.pane.feed);
+            if (completed) self.done = true;
             _ = try self.showActivity(feed);
         }
     }
@@ -5178,9 +5170,10 @@ pub const Tui = struct {
         agent_run.* = next;
         if (state.started_ms != null) {
             if (!was_running) try self.onRunning(id);
-        } else if (state.ended != null and (was_running or !known)) {
-            try self.onIdle(id, next.failure);
-        }
+        } else if (state.ended) |ended| if (was_running or !known) {
+            const completed = was_running and ended.reason == .completed and next.failure == null;
+            try self.onIdle(id, next.failure, completed);
+        };
         for (self.workspace.feeds.items) |feed| {
             if (std.mem.eql(u8, self.agentOf(feed), id)) _ = try self.showActivity(feed);
         }
@@ -7144,7 +7137,7 @@ pub const Tui = struct {
     }
 
     fn applyPaste(self: *Tui, text: []const u8) !void {
-        self.unseen = false;
+        self.done = false;
         if (!self.dialogs.hasModal() and self.info.isOpen()) return;
         if (!self.dialogs.isEmpty()) return self.dialogs.paste(text);
         if (self.pane.feed.surface != null) return;
@@ -7238,7 +7231,7 @@ pub const Tui = struct {
             defer self.gpa.free(image.media_type);
             defer self.gpa.free(image.data);
             try self.pane.editor.insertImage(image.media_type, image.data);
-            self.unseen = false;
+            self.done = false;
             self.dirty = true;
             return;
         }
@@ -9278,18 +9271,21 @@ test "the tab bar shows each tab's program status, activity, and unread reply st
     try testing.expect(tabs[1].current);
 
     try harness.idleAgent("s/1");
+    try testing.expectEqual(ProgramStatus.State.done, tui.programStatus().state);
     try harness.runAgent("s", test_started_ms, "Checking diff");
     const bubbled = try tui.tabBar(arena);
     try testing.expect(bubbled[0].states.working);
     try testing.expect(bubbled[0].states.done);
 
     try harness.idleAgent("s");
+    try testing.expectEqual(ProgramStatus.State.done, tui.programStatus().state);
     try harness.apply(.{ .job_started = try makeAgentJob(testing.allocator, "s", "s/9", "c9", "bash", "build", 10) });
     const with_job = try tui.tabBar(arena);
     try testing.expect(with_job[0].states.done);
     try testing.expect(with_job[0].states.jobs);
 
     try tui.showTab(0);
+    try testing.expectEqual(ProgramStatus.State.idle, tui.programStatus().state);
     const after_focus = try tui.tabBar(arena);
     try testing.expect(!after_focus[0].states.done);
     try testing.expect(after_focus[0].states.jobs);
@@ -12405,11 +12401,17 @@ fn appendTool(tui: *Tui) !void {
     });
 }
 
-test "the TUI tells the terminal whether it works, waits for an answer, failed or finished unseen" {
+test "the TUI reports program status for working, blocked, error, done, and interrupted runs" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
+    try testing.expectEqual(ProgramStatus.State.idle, tui.programStatus().state);
+
+    try harness.updateAgent(tui.rootId(), .{ .ended = .{
+        .reason = .completed,
+        .time = test_started_ms,
+    } });
     try testing.expectEqual(ProgramStatus.State.idle, tui.programStatus().state);
 
     try harness.startRun();
@@ -12422,7 +12424,6 @@ test "the TUI tells the terminal whether it works, waits for an answer, failed o
         tui.programStatus(),
         .{ .state = .working, .msg = "Reading tests", .progress = 40 },
     ));
-    // A local model picker during a run does not mark the core blocked.
     const choices = try testing.allocator.alloc(protocol.Session.Choice, 1);
     choices[0] = .{ .name = try dupe("fake/a") };
     tui.session.?.models = choices;
@@ -12448,11 +12449,34 @@ test "the TUI tells the terminal whether it works, waits for an answer, failed o
     try testing.expect(Tui.sameStatus(tui.programStatus(), .{ .state = .@"error", .msg = "rate limited" }));
 
     try harness.startRun();
-    try harness.apply(.{ .notice = try protocol.Notice.initPlain(testing.allocator, .warning, "interrupted") });
     try harness.endRun();
+    try testing.expectEqual(ProgramStatus.State.done, tui.programStatus().state);
+    try harness.key('a');
     try testing.expectEqual(ProgramStatus.State.idle, tui.programStatus().state);
 
+    try harness.startRun();
+    try harness.endRun();
+    try testing.expectEqual(ProgramStatus.State.done, tui.programStatus().state);
+    try testing.expect(try tui.handle(.{ .paste = try dupe("hello") }));
+    try testing.expectEqual(ProgramStatus.State.idle, tui.programStatus().state);
+
+    try harness.startRun();
+    try harness.updateAgent(tui.rootId(), .{ .ended = .{
+        .reason = .interrupted,
+        .time = test_started_ms + 2,
+    } });
+    try testing.expectEqual(ProgramStatus.State.idle, tui.programStatus().state);
+    try testing.expect(!tui.pane.feed.unseen);
+
     try testing.expect(try tui.handle(.focus_out));
+    try harness.startRun();
+    try harness.updateAgent(tui.rootId(), .{ .ended = .{
+        .reason = .interrupted,
+        .time = test_started_ms + 3,
+    } });
+    try testing.expectEqual(ProgramStatus.State.idle, tui.programStatus().state);
+    try testing.expect(!tui.pane.feed.unseen);
+
     try harness.startRun();
     try harness.endRun();
     try testing.expectEqual(ProgramStatus.State.done, tui.programStatus().state);
