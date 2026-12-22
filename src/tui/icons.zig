@@ -1008,11 +1008,11 @@ pub fn styleBackground(style: vaxis.Style, palette: *const ui_spinner.Palette) v
     return .{ .rgb = .{ 30, 34, 42 } };
 }
 
-/// Number of dots around `dot-dashed`.
-pub const dot_dashed_dots: usize = 12;
+/// Number of dashes around `dot-dashed`.
+pub const dot_dashed_dashes: usize = 6;
 
-/// Number of sub-step frames spanning one dot pitch of `dot-dashed`.
-pub const dot_dashed_frame_count: usize = 8;
+/// Number of sub-step frames spanning one dash pitch of `dot-dashed`.
+pub const dot_dashed_frame_count: usize = 12;
 
 /// Returns the built-in vector icon name for a rotatable glyph, or null.
 pub fn rotateIconName(text: []const u8) ?[]const u8 {
@@ -1023,7 +1023,7 @@ pub fn rotateIconName(text: []const u8) ?[]const u8 {
 /// Frame delay in milliseconds for one sub-step of a rotating `dot-dashed` ring
 /// whose full 360-degree revolution takes `period_ms`.
 pub fn rotateGapMs(period_ms: u16) u16 {
-    const steps: u32 = dot_dashed_dots * dot_dashed_frame_count;
+    const steps: u32 = dot_dashed_dashes * dot_dashed_frame_count;
     return @intCast(@max(16, @divFloor(@as(u32, period_ms) + steps / 2, steps)));
 }
 
@@ -1293,10 +1293,14 @@ const dot_dashed_frame_names = [dot_dashed_frame_count][]const u8{
     "dot-dashed-5",
     "dot-dashed-6",
     "dot-dashed-7",
+    "dot-dashed-8",
+    "dot-dashed-9",
+    "dot-dashed-10",
+    "dot-dashed-11",
 };
 
 const dot_dashed_frames: [dot_dashed_frame_count][]const u8 = blk: {
-    @setEvalBranchQuota(200_000);
+    @setEvalBranchQuota(500_000);
     var out: [dot_dashed_frame_count][]const u8 = undefined;
     for (0..dot_dashed_frame_count) |frame| out[frame] = dotDashedSvg(frame);
     break :blk out;
@@ -1305,18 +1309,26 @@ const dot_dashed_frames: [dot_dashed_frame_count][]const u8 = blk: {
 fn dotDashedSvg(comptime frame: usize) []const u8 {
     const cx: f64 = 6.0;
     const cy: f64 = 6.0;
-    const r: f64 = 4.75;
-    const dot_r: f64 = 0.75;
-    const pitch = std.math.tau / @as(f64, @floatFromInt(dot_dashed_dots));
+    const r: f64 = 4.8;
+    const pitch = std.math.tau / @as(f64, @floatFromInt(dot_dashed_dashes));
+    const half_sweep = 7.5 * std.math.pi / 180.0;
     const offset = pitch * @as(f64, @floatFromInt(frame)) / @as(f64, @floatFromInt(dot_dashed_frame_count));
     var body: []const u8 = "";
-    for (0..dot_dashed_dots) |k| {
-        const angle = -std.math.pi / 2.0 + pitch * @as(f64, @floatFromInt(k)) + offset;
-        const x = cx + r * @cos(angle);
-        const y = cy + r * @sin(angle);
-        body = body ++ std.fmt.comptimePrint("<circle cx=\"{d:.3}\" cy=\"{d:.3}\" r=\"{d:.3}\"/>", .{ x, y, dot_r });
+    for (0..dot_dashed_dashes) |k| {
+        const center = std.math.pi / 12.0 + pitch * @as(f64, @floatFromInt(k)) + offset;
+        const start = center - half_sweep;
+        const end = center + half_sweep;
+        const x1 = cx + r * @cos(start);
+        const y1 = cy + r * @sin(start);
+        const x2 = cx + r * @cos(end);
+        const y2 = cy + r * @sin(end);
+        body = body ++ std.fmt.comptimePrint(
+            "<path d=\"M{d:.3} {d:.3}A{d:.2} {d:.2} 0 0 1 {d:.3} {d:.3}\"/>",
+            .{ x1, y1, r, r, x2, y2 },
+        );
     }
-    return "<svg viewBox=\"0 0 12 12\" fill=\"currentColor\">" ++ body ++ "</svg>";
+    return "<svg viewBox=\"0 0 12 12\" fill=\"none\" stroke=\"currentColor\" " ++
+        "stroke-width=\"1.6\" stroke-linecap=\"round\">" ++ body ++ "</svg>";
 }
 
 const dot_dashed_svg: []const u8 = dot_dashed_frames[0];
@@ -1452,6 +1464,10 @@ const builtins = std.StaticStringMap([]const u8).initComptime(.{
     .{ "dot-dashed-5", dot_dashed_frames[5] },
     .{ "dot-dashed-6", dot_dashed_frames[6] },
     .{ "dot-dashed-7", dot_dashed_frames[7] },
+    .{ "dot-dashed-8", dot_dashed_frames[8] },
+    .{ "dot-dashed-9", dot_dashed_frames[9] },
+    .{ "dot-dashed-10", dot_dashed_frames[10] },
+    .{ "dot-dashed-11", dot_dashed_frames[11] },
     .{
         "chevron-right",
         "<svg viewBox=\"0 0 12 24\" fill=\"none\" stroke=\"currentColor\" " ++
@@ -1738,19 +1754,19 @@ test "resolveRotate caches a native rotating dashed ring and cycles static frame
 
     try testing.expectEqualStrings("dot-dashed", rotateIconName("\u{25cc}") orelse "");
     try testing.expectEqual(@as(?[]const u8, null), rotateIconName("\u{25cf}"));
-    try testing.expectEqual(@as(u16, 50), rotateGapMs(4800));
+    try testing.expectEqual(@as(u16, 33), rotateGapMs(2400));
 
-    const f0 = (try cache.resolveRotate("dot-dashed", 4800, 0, color, &palette, cell)).?;
-    const f1 = (try cache.resolveRotate("dot-dashed", 4800, 50, color, &palette, cell)).?;
-    const f8 = (try cache.resolveRotate("dot-dashed", 4800, 400, color, &palette, cell)).?;
+    const f0 = (try cache.resolveRotate("dot-dashed", 2400, 0, color, &palette, cell)).?;
+    const f1 = (try cache.resolveRotate("dot-dashed", 2400, 33, color, &palette, cell)).?;
+    const f12 = (try cache.resolveRotate("dot-dashed", 2400, 33 * 12, color, &palette, cell)).?;
     try testing.expectEqual(@as(u16, 1), f0.cols);
     try testing.expect(f0.id != f1.id);
-    try testing.expectEqual(f0.id, f8.id);
+    try testing.expectEqual(f0.id, f12.id);
 
     cache.native_animation = true;
     const static_dot = (try cache.resolveCols("dot-dashed", 1, color, &palette, cell)).?;
-    const anim = (try cache.resolveRotate("dot-dashed", 4800, 0, color, &palette, cell)).?;
-    const again = (try cache.resolveRotate("dot-dashed", 4800, 200, color, &palette, cell)).?;
+    const anim = (try cache.resolveRotate("dot-dashed", 2400, 0, color, &palette, cell)).?;
+    const again = (try cache.resolveRotate("dot-dashed", 2400, 200, color, &palette, cell)).?;
     try testing.expectEqual(anim.id, again.id);
     try testing.expect(anim.id != static_dot.id);
     try testing.expect(cache.isAnimatedImage(anim.id));
@@ -1763,7 +1779,7 @@ test "resolveRotate caches a native rotating dashed ring and cycles static frame
     try cache.send(null, &out.writer, &cells);
     try testing.expectEqual(dot_dashed_frame_count - 1, std.mem.count(u8, out.written(), "a=f,"));
     try testing.expect(std.mem.find(u8, out.written(), "a=a,") != null);
-    try testing.expect(std.mem.find(u8, out.written(), "z=50") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "z=33") != null);
 }
 
 test "resolveTransition uploads a one-shot variable-gap animation and replays on new trigger" {

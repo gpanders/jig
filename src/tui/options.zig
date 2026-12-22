@@ -609,7 +609,7 @@ pub const Marks = struct {
     /// A running background job in the jobs strip. Defaults to a pulsing dot.
     job: Mark = .{ .span = .{ .text = "\u{25cf}" }, .animation = .{ .pulse = 1400 } },
     /// A tool call whose background job still runs. Defaults to a rotating dashed circle.
-    background: Mark = .{ .span = .{ .text = "\u{25cc}" }, .animation = .{ .rotate = 4800 } },
+    background: Mark = .{ .span = .{ .text = "\u{25cc}" }, .animation = .{ .rotate = 2400 } },
     done: Mark = .{ .span = .{ .text = "\u{2713}" } },
     failed: Mark = .{ .span = .{ .text = "\u{2717}" } },
     /// Focus indicator shown next to the focused transcript row.
@@ -1408,7 +1408,7 @@ test "mark parses string or span while omitted options keep defaults" {
 
     try testing.expectEqualStrings("\u{25cc}", Look.default.background.text);
     try testing.expect(Look.default.background.animated());
-    try testing.expectEqual(ui_spinner.Animation{ .rotate = 4800 }, Look.default.background.animation);
+    try testing.expectEqual(ui_spinner.Animation{ .rotate = 2400 }, Look.default.background.animation);
     try testing.expectEqual(themes.default.running, Look.default.background.style);
     try testing.expectEqualStrings("\u{25cf}", Look.default.running.text);
     try testing.expectEqual(ui_spinner.Animation{ .pulse = 1400 }, Look.default.running.animation);

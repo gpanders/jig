@@ -10273,7 +10273,7 @@ test "spinners redraw at the fastest active interval and stop when none show" {
     try harness.endRun();
     try harness.apply(.{ .job_started = try makeJob(gpa, "s1/1", "call", "bash", "ls", 0) });
     harness.tui.pane.view.job_rows = &.{};
-    try testing.expectEqual(@as(?u16, ui_icons.rotateGapMs(4800)), harness.tui.spinInterval());
+    try testing.expectEqual(@as(?u16, ui_icons.rotateGapMs(2400)), harness.tui.spinInterval());
     harness.tui.icons.native_animation = true;
     try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
     harness.tui.icons.enabled = false;
