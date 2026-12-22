@@ -21,8 +21,8 @@
   const icon = $derived((mode === "compact" || mode === "both") && !!resolveIcon(tool.call.icon, app.options.icons));
   const name = $derived(toolLabel(mode, tool.call.name, icon));
   const job = $derived(jobOf(pane.connection.jobs, tool.call.id));
-  const state = $derived(shownState(pane.connection.jobs, tool));
-  const clock = ticker(() => tool.held !== "hidden" && state === "running" && (tool.startedMs != null || job != null));
+  const status = $derived(shownState(pane.connection.jobs, tool));
+  const clock = ticker(() => tool.held !== "hidden" && status === "running" && (tool.startedMs != null || job != null));
   const marks = { pending: "○", running: "●", done: "✓", failed: "✗" };
 
   const label = $derived.by(() => {
@@ -34,8 +34,8 @@
   });
 
   const elapsed = $derived.by(() => {
-    const ms = toolElapsedMs(tool, job, state, clock.now);
-    return ms != null ? formatToolElapsed(ms, state === "running") : "";
+    const ms = toolElapsedMs(tool, job, status, clock.now);
+    return ms != null ? formatToolElapsed(ms, status === "running") : "";
   });
 
   const summary = $derived(tool.held === "running" ? null : tool.summary);
@@ -56,8 +56,6 @@
   });
 
   function openSpawned(event: MouseEvent) {
-    event.preventDefault();
-    event.stopPropagation();
     if (!spawned) return;
     if (event.metaKey || event.ctrlKey) {
       workspace.newTab(spawned.id);
@@ -77,26 +75,35 @@
 </script>
 
 {#if tool.held !== "hidden"}
-<details class="tool" bind:open={tool.open} data-call={tool.call.id}>
-  <summary class:running={state === "running"} title={tool.call.name}>
-    <span class="mark {state}">{marks[state]}</span>
-    {#if icon}<Icon name={tool.call.icon} class="tool-icon" />{/if}
-    {#if name}<span class="name">{name}</span>{/if}
-    {#if tool.call.summary.text}<span class="call"><Block block={tool.call.summary} /></span>{/if}
-    {#if (state === "running" || tool.streaming) && (tool.progressDisplay || tool.progress)}
-      <span class="muted detail">{#if tool.progressDisplay}<Block block={tool.progressDisplay} />{:else}{tool.progress}{/if}</span>
-    {:else if tool.streaming}
-      <span class="muted detail">generating…</span>
-    {:else if job && !job.status && (job.display.text || job.progress)}
-      <span class="muted detail">{#if job.display.text}<Block block={job.display} />{:else}{job.progress}{/if} · {label}</span>
-    {:else if label}
-      <span class="muted detail">{label}</span>
-    {:else if summary?.text && !job}
-      <span class="muted detail"><Block block={summary} /></span>
-    {/if}
-    {#if elapsed}<span class="muted elapsed">{label || summary?.text ? `· ${elapsed}` : elapsed}</span>{/if}
-    {#if calls > 0}<span class="muted">{calls} {calls === 1 ? "call" : "calls"}</span>{/if}
-    <Icon name={tool.open ? "chevron-down" : "chevron-right"} class="chevron" />
+<div class="tool" data-call={tool.call.id}>
+  <div class="row">
+    <button
+      type="button"
+      class="toggle"
+      class:running={status === "running"}
+      title={tool.call.name}
+      aria-expanded={tool.open}
+      onclick={() => (tool.open = !tool.open)}
+    >
+      <span class="mark {status}">{marks[status]}</span>
+      {#if icon}<Icon name={tool.call.icon} class="tool-icon" />{/if}
+      {#if name}<span class="name">{name}</span>{/if}
+      {#if tool.call.summary.text}<span class="call"><Block block={tool.call.summary} /></span>{/if}
+      {#if (status === "running" || tool.streaming) && (tool.progressDisplay || tool.progress)}
+        <span class="muted detail">{#if tool.progressDisplay}<Block block={tool.progressDisplay} />{:else}{tool.progress}{/if}</span>
+      {:else if tool.streaming}
+        <span class="muted detail">generating…</span>
+      {:else if job && !job.status && (job.display.text || job.progress)}
+        <span class="muted detail">{#if job.display.text}<Block block={job.display} />{:else}{job.progress}{/if} · {label}</span>
+      {:else if label}
+        <span class="muted detail">{label}</span>
+      {:else if summary?.text && !job}
+        <span class="muted detail"><Block block={summary} /></span>
+      {/if}
+      {#if elapsed}<span class="muted elapsed">{label || summary?.text ? `· ${elapsed}` : elapsed}</span>{/if}
+      {#if calls > 0}<span class="muted">{calls} {calls === 1 ? "call" : "calls"}</span>{/if}
+      <Icon name={tool.open ? "chevron-down" : "chevron-right"} class="chevron" />
+    </button>
     <span class="actions">
       {#if spawned}
         <button
@@ -122,11 +129,7 @@
           class:stop={icon === "stop"}
           title={action.description || action.label || action.name}
           aria-label={action.label || action.name}
-          onclick={(event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            pane.runOnCall(action.name, tool.call.id);
-          }}
+          onclick={() => pane.runOnCall(action.name, tool.call.id)}
         >
           {#if icon === "stop"}
             <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -144,7 +147,7 @@
       {/each}
       <Stamp time={tool.time} />
     </span>
-  </summary>
+  </div>
   {#if tool.open}
     <div class="body">
       {#if name !== tool.call.name}<span class="muted">{tool.call.name}</span>{/if}
@@ -161,23 +164,26 @@
       {/if}
     </div>
   {/if}
-</details>
+</div>
 {/if}
 
 <style>
   .tool { font-size: var(--small); min-width: 0; }
-  summary.running { color: var(--fg); }
-  summary :global(.tool-icon) { width: 15px; height: 15px; flex-shrink: 0; }
-  summary {
-    color: var(--muted);
+  .row { display: flex; gap: 8px; align-items: center; }
+  .toggle {
+    border: 0;
+    border-radius: 0;
     padding: 4px 0;
-    cursor: pointer;
+    color: var(--muted);
+    text-align: left;
     display: flex;
     gap: 8px;
     align-items: center;
-    list-style: none;
+    min-width: 0;
   }
-  summary::-webkit-details-marker { display: none; }
+  .toggle:hover { background: none; }
+  .toggle.running { color: var(--fg); }
+  .toggle :global(.tool-icon) { width: 15px; height: 15px; flex-shrink: 0; }
   .name { font-weight: 600; flex-shrink: 0; }
   .call {
     overflow: hidden;
@@ -196,7 +202,7 @@
     flex-shrink: 0;
   }
   .actions :global(time) { margin-left: 4px; padding-left: 0; }
-  summary button:not(.icon-button) { font-size: var(--smaller); padding: 0 7px; }
+  .actions > button:not(.icon-button) { font-size: var(--smaller); padding: 0 7px; }
   .row-action { padding: 3px; }
   .row-action svg { width: 14px; height: 14px; }
   .row-action.stop:hover { color: var(--error); }

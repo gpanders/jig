@@ -75,7 +75,7 @@
 
 <style>
   .thinking { color: var(--muted); font-style: italic; overflow-wrap: anywhere; }
-  .thinking > summary { cursor: pointer; font-style: normal; font-size: var(--small); }
+  .thinking > summary { width: fit-content; cursor: pointer; font-style: normal; font-size: var(--small); }
   .thinking-body { margin-top: 4px; }
   .thinking-body :global(code), .thinking-body :global(pre) { font-style: normal; }
   .notice { color: var(--muted); font-size: var(--small); white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -91,7 +91,7 @@
   .notice.err { color: var(--error); }
   .notice.warning { color: var(--warning); }
   .post { color: var(--hint); font-size: var(--small); overflow-wrap: anywhere; }
-  .post > summary { cursor: pointer; }
+  .post > summary { width: fit-content; cursor: pointer; }
   .display {
     border: 1px solid var(--line);
     border-radius: 10px;

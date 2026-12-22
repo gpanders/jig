@@ -398,22 +398,22 @@ test("quiescent child agents collapse behind a toggle and open from their spawn 
 test("grouped calls retain order, nesting and presentation across replay", { skip }, async () => {
   await load();
   await evaluate(`send(0, "tools")`);
-  const summary = 'document.querySelector(".group > summary")';
+  const summary = 'document.querySelector(".group .toggle")';
   for (const replay of [false, true]) {
     if (replay) await devtools.send("Page.reload", {}, session);
     await until(`${summary}?.textContent.trim() === "4 tool calls"`);
     assert.equal(await evaluate(`${summary}.querySelector(".mark, .tool-icon")`), null);
     await evaluate(`${summary}.click()`);
     await until(`document.querySelectorAll(".group .tool").length === 4`);
-    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll(".tool > summary"), s => s.title)`),
+    assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll(".tool .toggle"), s => s.title)`),
       ["write", "write", "bash", "bash"]);
     assert.equal(await evaluate(`document.querySelectorAll(".tool .tool-icon").length`), 4);
     assert.deepEqual(
-      await evaluate(`Array.from(document.querySelectorAll(".tool > summary > span.muted"), e => e.textContent).filter(t => t === "")`),
+      await evaluate(`Array.from(document.querySelectorAll(".tool .toggle > span.muted"), e => e.textContent).filter(t => t === "")`),
       [],
     );
     assert.deepEqual(
-      await evaluate(`Array.from(document.querySelectorAll(".group .tool > summary .elapsed"), e => e.textContent.trim()).filter(t => /^0(\\.0)?s$/.test(t))`),
+      await evaluate(`Array.from(document.querySelectorAll(".group .tool .toggle .elapsed"), e => e.textContent.trim()).filter(t => /^0(\\.0)?s$/.test(t))`),
       [],
     );
     assert.equal(await evaluate(`document.querySelectorAll(".tool .name").length`), 0);
@@ -421,9 +421,46 @@ test("grouped calls retain order, nesting and presentation across replay", { ski
     assert.equal(await evaluate(`getComputedStyle(document.querySelector(".group")).marginLeft`), "0px");
     assert.equal(await evaluate(`getComputedStyle(document.querySelector(".group .calls")).marginLeft`), "16px");
     assert.equal(await evaluate(`getComputedStyle(document.querySelector(".tool")).marginLeft`), "0px");
-    await evaluate(`document.querySelector('.tool summary[title="bash"]').click()`);
+    await evaluate(`document.querySelector('.tool .toggle[title="bash"]').click()`);
     await until(`document.querySelector(".tool .output")?.textContent.includes("hi")`);
     assert.equal(await evaluate(`getComputedStyle(document.querySelector(".tool .body")).marginLeft`), "16px");
+  }
+});
+
+async function clickAt(x, y) {
+  for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
+    const button = type === "mouseMoved" ? "none" : "left";
+    await devtools.send("Input.dispatchMouseEvent", { type, x, y, button, clickCount: button === "left" ? 1 : 0 }, session);
+  }
+}
+
+test("only the text and chevron of a tool row or group row toggle it", { skip }, async () => {
+  const point = (row, side) => evaluate(`(() => {
+    const row = document.querySelector(${JSON.stringify(row)}).getBoundingClientRect();
+    const chevron = document.querySelector(${JSON.stringify(`${row} .chevron`)}).getBoundingClientRect();
+    const y = row.top + row.height / 2;
+    const x = ${side === "blank" ? "(chevron.right + row.right) / 2" : "chevron.left + chevron.width / 2"};
+    const hit = document.elementFromPoint(x, y);
+    return { x, y, cursor: getComputedStyle(hit).cursor, title: hit.closest("[title]")?.title ?? "" };
+  })()`);
+  for (const [prompt, row, title, opened] of [
+    ["$ echo hi", ".tool .row", "bash", ".tool .body"],
+    ["tools", ".group .row", "", ".group .calls"],
+  ]) {
+    await load();
+    await evaluate(`send(0, ${JSON.stringify(prompt)})`);
+    await until(`paneText(0).includes("done") && document.querySelector(${JSON.stringify(row)})`);
+    const blank = await point(row, "blank");
+    assert.notEqual(blank.cursor, "pointer");
+    assert.equal(blank.title, "");
+    await clickAt(blank.x, blank.y);
+    assert.equal(await evaluate(`document.querySelector(${JSON.stringify(opened)})`), null);
+
+    const chevron = await point(row, "chevron");
+    assert.equal(chevron.cursor, "pointer");
+    assert.equal(chevron.title, title);
+    await clickAt(chevron.x, chevron.y);
+    await until(`document.querySelector(${JSON.stringify(opened)})`);
   }
 });
 
