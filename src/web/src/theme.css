@@ -68,7 +68,7 @@ input, select {
 }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .icon-button { border: 0; padding: 4px; line-height: 0; color: var(--muted); border-radius: 6px; }
-.icon-button svg { width: 18px; height: 18px; }
+.icon-button svg { width: 14px; height: 14px; }
 @media (pointer: coarse) {
   .icon-button { padding: 8px; }
   /* iOS zooms into a field whose text is smaller than 16px. */
@@ -110,9 +110,11 @@ pre { font: var(--code-size)/1.5 var(--mono); margin: 0; white-space: pre-wrap; 
 .hljs-type, .hljs-class .hljs-title, .hljs-built_in, .hljs-title.class_ { color: var(--syn-type); }
 .hljs-title, .hljs-title.function_, .hljs-function, .hljs-section { color: var(--syn-function); }
 
-.chevron { width: 14px; height: 14px; flex-shrink: 0; color: var(--muted); }
-.mark { width: 1em; text-align: center; flex-shrink: 0; }
-.mark.running { color: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
+.chevron { width: 11px; height: 11px; flex-shrink: 0; color: var(--muted); }
+.mark { display: inline-flex; align-items: center; justify-content: center; width: 1em; text-align: center; flex-shrink: 0; }
+.mark svg { width: 8px; height: 8px; display: block; }
+.mark.pending { color: var(--muted); animation: pulse 1.4s ease-in-out infinite; }
+.mark.running, .mark.background { color: var(--accent); animation: pulse 1.4s ease-in-out infinite; }
 .mark.done { color: var(--added); }
 .mark.failed { color: var(--error); }
 @keyframes pulse { 50% { opacity: .35; } }

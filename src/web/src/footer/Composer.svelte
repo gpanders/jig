@@ -268,5 +268,5 @@
   }
   .context.warning .context-fill { background: var(--warning); }
   .context.error .context-fill { background: var(--error); }
-  .meta :global(svg) { width: 15px; height: 15px; }
+  .meta :global(svg) { width: 12px; height: 12px; }
 </style>

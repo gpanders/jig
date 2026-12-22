@@ -604,12 +604,14 @@ pub const Marks = struct {
     assistant: Mark = .{ .span = .{ .text = " " } },
     /// A posted aside outside the user/assistant conversation.
     aside: Mark = .{ .span = .{ .text = "\u{25c6}" } },
+    /// A tool call waiting to start or streaming arguments. Defaults to a pulsing hollow ring.
+    pending: Mark = .{ .span = .{ .text = "\u{25cb}" }, .animation = .{ .pulse = 1400 } },
     /// A tool call that runs. Defaults to a pulsing dot.
     running: Mark = .{ .span = .{ .text = "\u{25cf}" }, .animation = .{ .pulse = 1400 } },
     /// A running background job in the jobs strip. Defaults to a pulsing dot.
     job: Mark = .{ .span = .{ .text = "\u{25cf}" }, .animation = .{ .pulse = 1400 } },
-    /// A tool call whose background job still runs. Defaults to a rotating dashed circle.
-    background: Mark = .{ .span = .{ .text = "\u{25cc}" }, .animation = .{ .rotate = 2400 } },
+    /// A tool call whose background job still runs. Defaults to a pulsing dot-in-ring.
+    background: Mark = .{ .span = .{ .text = "\u{25c9}" }, .animation = .{ .pulse = 1400 } },
     done: Mark = .{ .span = .{ .text = "\u{2713}" } },
     failed: Mark = .{ .span = .{ .text = "\u{2717}" } },
     /// Focus indicator shown next to the focused transcript row.
@@ -1213,6 +1215,8 @@ pub const Look = struct {
     done: gutters.Mark,
     failed: gutters.Mark,
     focus: gutters.Mark,
+    /// Mark for a tool call waiting to start or streaming arguments.
+    pending: AnimMark,
     /// Mark for a running tool call.
     running: AnimMark,
     /// Mark for a running background job in the jobs strip.
@@ -1249,6 +1253,7 @@ pub const Look = struct {
             .done = mark(marks.done, resolved.done, &resolved),
             .failed = mark(marks.failed, resolved.failed, &resolved),
             .focus = mark(marks.focus, resolved.focus, &resolved),
+            .pending = animMark(marks.pending, resolved.roles.get(.muted), &resolved),
             .running = animMark(marks.running, resolved.running, &resolved),
             .job = animMark(marks.job, resolved.running, &resolved),
             .background = animMark(marks.background, resolved.running, &resolved),
@@ -1267,6 +1272,7 @@ pub const Look = struct {
             markEql(a.done, b.done) and
             markEql(a.failed, b.failed) and
             markEql(a.focus, b.focus) and
+            a.pending.eql(b.pending) and
             a.running.eql(b.running) and
             a.job.eql(b.job) and
             a.background.eql(b.background) and
@@ -1285,6 +1291,7 @@ pub const Look = struct {
             .done = try cloneMark(arena, self.done),
             .failed = try cloneMark(arena, self.failed),
             .focus = try cloneMark(arena, self.focus),
+            .pending = try self.pending.clone(arena),
             .running = try self.running.clone(arena),
             .job = try self.job.clone(arena),
             .background = try self.background.clone(arena),
@@ -1406,9 +1413,13 @@ test "mark parses string or span while omitted options keep defaults" {
     try testing.expect(std.mem.find(u8, written, "\"role\":\"error\"") != null);
     try testing.expectEqualDeep(options, try read(arena, written, &problem));
 
-    try testing.expectEqualStrings("\u{25cc}", Look.default.background.text);
+    try testing.expectEqualStrings("\u{25cb}", Look.default.pending.text);
+    try testing.expect(Look.default.pending.animated());
+    try testing.expectEqual(ui_spinner.Animation{ .pulse = 1400 }, Look.default.pending.animation);
+    try testing.expectEqual(themes.default.roles.get(.muted), Look.default.pending.style);
+    try testing.expectEqualStrings("\u{25c9}", Look.default.background.text);
     try testing.expect(Look.default.background.animated());
-    try testing.expectEqual(ui_spinner.Animation{ .rotate = 2400 }, Look.default.background.animation);
+    try testing.expectEqual(ui_spinner.Animation{ .pulse = 1400 }, Look.default.background.animation);
     try testing.expectEqual(themes.default.running, Look.default.background.style);
     try testing.expectEqualStrings("\u{25cf}", Look.default.running.text);
     try testing.expectEqual(ui_spinner.Animation{ .pulse = 1400 }, Look.default.running.animation);

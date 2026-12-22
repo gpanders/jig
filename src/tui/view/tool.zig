@@ -17,6 +17,7 @@ const CopyButton = @import("CopyButton.zig");
 const keycaps = @import("keycaps.zig");
 const transcripts = @import("../transcript.zig");
 const Look = @import("../options.zig").Look;
+const AnimMark = @import("../options.zig").AnimMark;
 const Memo = @import("Memo.zig");
 const selections = @import("selection.zig");
 const source_map = @import("../text/source.zig");
@@ -36,26 +37,21 @@ const cellAt = @import("testing.zig").cellAt;
 /// The mark of a tool call's state, for the gutter. It is blank while an animation overlays it.
 pub fn mark(tool: *const transcripts.ToolResult, look: *const Look) gutters.Mark {
     return switch (tool.visualState()) {
-        .running => if (look.running.animated())
-            .{ .glyph = " ", .style = look.running.style }
-        else
-            .{
-                .glyph = look.running.text,
-                .style = look.running.style,
-                .icon = tui_icons.pulseIconName(look.running.text),
-                .icon_cols = 1,
-            },
-        .background => if (look.background.animated())
-            .{ .glyph = " ", .style = look.background.style }
-        else
-            .{
-                .glyph = look.background.text,
-                .style = look.background.style,
-                .icon = tui_icons.pulseIconName(look.background.text),
-                .icon_cols = 1,
-            },
+        .pending => animOrStatic(look.pending),
+        .running => animOrStatic(look.running),
+        .background => animOrStatic(look.background),
         .ok => look.done,
         .failed => look.failed,
+    };
+}
+
+fn animOrStatic(anim: AnimMark) gutters.Mark {
+    if (anim.animated()) return .{ .glyph = " ", .style = anim.style };
+    return .{
+        .glyph = anim.text,
+        .style = anim.style,
+        .icon = tui_icons.pulseIconName(anim.text),
+        .icon_cols = 1,
     };
 }
 
@@ -993,7 +989,11 @@ const Header = struct {
         const tool = self.tool;
         const theme = self.theme;
         const row_style, const name_style, const icon_style = switch (tool.visualState()) {
-            .running, .background => .{ theme.tool_running, theme.tool_running_name, theme.tool_running_icon },
+            .pending, .running, .background => .{
+                theme.tool_running,
+                theme.tool_running_name,
+                theme.tool_running_icon,
+            },
             .failed => .{ theme.tool_failed, theme.tool_failed_name, theme.tool_failed_icon },
             .ok => .{ theme.tool_done, theme.tool_done_name, theme.tool_done_icon },
         };

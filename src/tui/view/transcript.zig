@@ -928,6 +928,7 @@ const Item = struct {
         };
         if (surface.size.height == 0) return surface;
         const anim = switch (tool.visualState()) {
+            .pending => self.look.pending,
             .running => self.look.running,
             .background => self.look.background,
             .ok, .failed => return surface,
@@ -1825,6 +1826,7 @@ fn namedCall(
         .id = try gpa.dupe(u8, id),
         .name = try gpa.dupe(u8, name),
         .state = state,
+        .started_ms = if (state == .running) 0 else null,
         .call = try .init(gpa, &.{.{ .text = id }}),
         .expanded = try .init(gpa, &.{.{ .text = "out" }}),
     });
@@ -1926,7 +1928,7 @@ test "active and settled groups coalesce failed calls past the tail and count fa
     const ok_row = try surfaceOf(arena, &done, 0);
     try testing.expect(std.mem.find(u8, try rowOf(arena, ok_row, 0), "\u{2713} read") != null);
     const bg_row = try surfaceOf(arena, &done, 1);
-    try testing.expect(std.mem.find(u8, try rowOf(arena, bg_row, 0), "\u{25cc} read") != null);
+    try testing.expect(std.mem.find(u8, try rowOf(arena, bg_row, 0), "\u{25c9} read") != null);
     try testing.expectEqual(Look.default.background.resolve(0, &.{}).style, cellAt(bg_row, 2, 0).?.style);
 
     done.setTools(.coalesced);
@@ -2488,6 +2490,7 @@ test "running call updates animated mark without re-laying out its body" {
         .id = try testing.allocator.dupe(u8, "call"),
         .name = try testing.allocator.dupe(u8, "bash"),
         .state = .running,
+        .started_ms = 0,
         .call = try .init(testing.allocator, &.{.{ .text = "sleep 9" }}),
     });
     var memo: Memo = .init(testing.allocator);
@@ -2521,6 +2524,7 @@ test "running tool pulse mark shares the native kitty animation with job rows an
         .id = try testing.allocator.dupe(u8, "call"),
         .name = try testing.allocator.dupe(u8, "bash"),
         .state = .running,
+        .started_ms = 0,
         .call = try .init(testing.allocator, &.{.{ .text = "sleep 9" }}),
     });
     var memo: Memo = .init(testing.allocator);

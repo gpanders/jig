@@ -5,6 +5,7 @@
   import type { Part } from "$protocol";
   import Block from "../Block.svelte";
   import Icon from "../Icon.svelte";
+  import StatusMark, { type MarkState } from "../StatusMark.svelte";
   import { usePane } from "../context.ts";
   import { narrow } from "../sidebar/store.svelte.ts";
   import { workspace } from "../stream.ts";
@@ -24,8 +25,10 @@
   const name = $derived(toolLabel(mode, tool.call.name, icon));
   const job = $derived(jobOf(pane.connection.jobs, tool.call.id));
   const status = $derived(shownState(pane.connection.jobs, tool));
+  const markState = $derived<MarkState>(
+    status === "running" && job != null && !job.status ? "background" : status,
+  );
   const clock = ticker(() => tool.held !== "hidden" && status === "running" && (tool.startedMs != null || job != null));
-  const marks = { pending: "○", running: "●", done: "✓", failed: "✗" };
 
   const label = $derived.by(() => {
     if (!job) return "";
@@ -94,7 +97,7 @@
       aria-expanded={tool.open}
       onclick={() => (tool.open = !tool.open)}
     >
-      <span class="mark {status}">{marks[status]}</span>
+      <StatusMark state={markState} />
       {#if icon}<Icon name={tool.call.icon} class="tool-icon" />{/if}
       {#if name}<span class="name">{name}</span>{/if}
       {#if tool.call.summary.text}<span class="call"><Block block={tool.call.summary} /></span>{/if}
@@ -193,7 +196,7 @@
   }
   .toggle:hover { background: none; }
   .toggle.running { color: var(--fg); }
-  .toggle :global(.tool-icon) { width: 15px; height: 15px; flex-shrink: 0; }
+  .toggle :global(.tool-icon) { width: 12px; height: 12px; flex-shrink: 0; }
   .name { font-weight: 600; flex-shrink: 0; }
   .call {
     overflow: hidden;
@@ -214,7 +217,7 @@
   .actions :global(time) { margin-left: 4px; padding-left: 0; }
   .actions > button:not(.icon-button) { font-size: var(--smaller); padding: 0 7px; }
   .row-action { padding: 3px; }
-  .row-action svg { width: 14px; height: 14px; }
+  .row-action svg { width: 11px; height: 11px; }
   .row-action.stop:hover { color: var(--error); }
   .toggle[aria-expanded="true"] .call { white-space: normal; overflow-wrap: anywhere; }
   .body {

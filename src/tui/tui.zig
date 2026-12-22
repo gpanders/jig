@@ -3397,8 +3397,9 @@ pub const Tui = struct {
         if (!pane.feed.transcript.running) return fastest;
         for (running) |tool| {
             if (tool.state != .running or tool.held == .hidden) continue;
-            const ms = self.runningSpinnerMs(view.look.running);
-            return @min(ms, fastest orelse ms);
+            const mark = if (tool.visualState() == .pending) view.look.pending else view.look.running;
+            const ms = self.runningSpinnerMs(mark);
+            fastest = @min(ms, fastest orelse ms);
         }
         return fastest;
     }
@@ -10242,6 +10243,15 @@ test "spinners redraw at the fastest active interval and stop when none show" {
     try harness.endRun();
     try harness.apply(.{ .job_started = try makeJob(gpa, "s1/1", "call", "bash", "ls", 0) });
     harness.tui.pane.view.job_rows = &.{};
+    try testing.expectEqual(@as(?u16, 350), harness.tui.spinInterval());
+    harness.tui.icons.native_animation = true;
+    try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
+    harness.tui.icons.enabled = false;
+    harness.tui.icons.native_animation = false;
+    try testing.expectEqual(@as(?u16, 350), harness.tui.spinInterval());
+    harness.tui.icons.enabled = true;
+    try harness.setOptions("{\"marks\":{\"background\":[\"\\u25cc\",{\"rotate\":2.4}]}}");
+    harness.tui.pane.view.job_rows = &.{};
     try testing.expectEqual(@as(?u16, ui_icons.rotateGapMs(2400)), harness.tui.spinInterval());
     harness.tui.icons.native_animation = true;
     try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
@@ -10376,6 +10386,7 @@ test "color reports enable smooth RGB pulsing and update spinInterval" {
             .summary = try .init(gpa, &.{.{ .text = "sleep 1" }}),
         },
     });
+    try harness.apply(.{ .tool_started = .{ .call_id = try dupe("c1"), .started_ms = now, .actions = &.{} } });
     try harness.showTools();
     try testing.expectEqual(@as(?u16, 350), harness.tui.spinInterval());
 

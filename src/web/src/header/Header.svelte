@@ -407,7 +407,7 @@
     background: color-mix(in srgb, var(--accent) 10%, transparent);
     font-variant-numeric: tabular-nums;
   }
-  .surface-pill svg { width: 15px; height: 15px; flex-shrink: 0; }
+  .surface-pill svg { width: 12px; height: 12px; flex-shrink: 0; }
   .surface-pill:hover, .surface-pill.open { background: color-mix(in srgb, var(--accent) 18%, transparent); }
   .surface-menu, .more-menu {
     position: absolute;

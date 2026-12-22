@@ -266,5 +266,5 @@
   .tab-dot.done { background: var(--added); }
   .close { padding: 2px 6px; color: var(--muted); }
   .new-tab { padding: 3px; flex-shrink: 0; }
-  .new-tab svg { width: 15px; height: 15px; }
+  .new-tab svg { width: 12px; height: 12px; }
 </style>

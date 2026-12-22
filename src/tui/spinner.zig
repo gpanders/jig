@@ -89,12 +89,13 @@ pub fn pulseStyle(base: vaxis.Style, period_ms: u16, now_ms: i64, palette: *cons
     if (palette.rgb) {
         if (palette.resolve(base.fg)) |fg| {
             const bg = palette.bg orelse palette.ansi[0] orelse [3]u8{ 0, 0, 0 };
+            const target = if (base.dim) blend(bg, fg, 0.5) else fg;
             const pos: f64 = @floatFromInt(@mod(now_ms, period));
             const phase = pos / @as(f64, @floatFromInt(period));
             const wave = 0.5 - 0.5 * @cos(2.0 * std.math.pi * phase);
             const t = 0.25 + 0.75 * wave;
             var out = base;
-            out.fg = .{ .rgb = blend(bg, fg, t) };
+            out.fg = .{ .rgb = blend(bg, target, t) };
             out.dim = false;
             return out;
         }

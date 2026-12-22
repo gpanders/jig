@@ -137,6 +137,7 @@ pub const ToolResult = struct {
 
     /// Effective display state combining tool call state and background job lifecycle.
     pub const VisualState = enum {
+        pending,
         running,
         background,
         ok,
@@ -150,6 +151,7 @@ pub const ToolResult = struct {
 
     /// Returns the effective display state of this call.
     pub fn visualState(self: *const ToolResult) VisualState {
+        if (self.state == .running and (self.streaming or self.started_ms == null)) return .pending;
         if (self.showsRunning()) return .running;
         if (self.job_running) return .background;
         if (self.state == .failed) return .failed;
@@ -557,6 +559,7 @@ pub const Transcript = struct {
                 freeActions(self.gpa, tool.actions);
                 tool.started_ms = start.started_ms;
                 tool.actions = start.actions;
+                tool.revision +%= 1;
                 self.moveRunningToBack(tool);
             },
             .tool_output => |output| {
@@ -2999,4 +3002,39 @@ test "a failed background job stays coalesced inside an active group" {
     const settled = try transcript.places(arena.allocator());
     try testing.expectEqual(5, settled[0].group.?.last);
     try testing.expect(settled[2].hidden);
+}
+
+test "tool visualState transitions through pending, running, background, and settled states" {
+    const gpa = testing.allocator;
+    var transcript: Transcript = .init(gpa);
+    defer transcript.deinit();
+
+    transcript.apply(.{ .tool_call = .{
+        .id = try gpa.dupe(u8, "c1"),
+        .name = try gpa.dupe(u8, "bash"),
+        .summary = .{},
+        .streaming = true,
+    } });
+    const tool = transcript.items.items[0].tool;
+    try testing.expectEqual(ToolResult.VisualState.pending, tool.visualState());
+
+    transcript.apply(try makeCall(gpa, "c1"));
+    try testing.expectEqual(ToolResult.VisualState.pending, tool.visualState());
+
+    const rev_before = tool.revision;
+    transcript.apply(.{ .tool_started = .{
+        .call_id = try gpa.dupe(u8, "c1"),
+        .started_ms = 100,
+        .actions = &.{},
+    } });
+    try testing.expectEqual(ToolResult.VisualState.running, tool.visualState());
+    try testing.expect(tool.revision != rev_before);
+
+    transcript.apply(try makeResult(gpa, "c1", "started", "", false));
+    tool.held = .none;
+    transcript.startJob("c1", null, null, &.{}, null);
+    try testing.expectEqual(ToolResult.VisualState.background, tool.visualState());
+
+    transcript.endJob("c1", .completed, 0, &.{}, 500);
+    try testing.expectEqual(ToolResult.VisualState.ok, tool.visualState());
 }

@@ -1020,6 +1020,7 @@ pub const pulse_frame_count: usize = 24;
 pub fn pulseIconName(text: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, text, "\u{25cf}")) return "dot-filled";
     if (std.mem.eql(u8, text, "\u{25cb}")) return "dot-hollow";
+    if (std.mem.eql(u8, text, "\u{25c9}")) return "dot-ring";
     if (std.mem.eql(u8, text, "\u{25cc}")) return "dot-dashed";
     return null;
 }
@@ -1256,6 +1257,7 @@ fn iconFit(name: []const u8, bleed: bool) svg.Fit {
     if (bleed) return .stretch;
     if (std.mem.eql(u8, name, "dot-filled") or
         std.mem.eql(u8, name, "dot-hollow") or
+        std.mem.eql(u8, name, "dot-ring") or
         std.mem.eql(u8, name, "dot-dashed") or
         std.mem.startsWith(u8, name, "dot-dashed-"))
     {
@@ -1432,8 +1434,14 @@ const builtins = std.StaticStringMap([]const u8).initComptime(.{
     },
     .{
         "dot-hollow",
-        "<svg viewBox=\"0 0 12 12\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\">" ++
-            "<circle cx=\"6\" cy=\"6\" r=\"4.7\"/></svg>",
+        "<svg viewBox=\"0 0 12 12\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.3\">" ++
+            "<circle cx=\"6\" cy=\"6\" r=\"4.85\"/></svg>",
+    },
+    .{
+        "dot-ring",
+        "<svg viewBox=\"0 0 12 12\">" ++
+            "<circle cx=\"6\" cy=\"6\" r=\"4.85\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.3\"/>" ++
+            "<circle cx=\"6\" cy=\"6\" r=\"2.4\" fill=\"currentColor\"/></svg>",
     },
     .{ "dot-dashed", dot_dashed_svg },
     .{ "dot-dashed-0", dot_dashed_frames[0] },
@@ -1894,9 +1902,10 @@ test "horizontal context pill icons rasterize monotonically from left to right w
     try testing.expectEqualStrings("pill-20", pillName(100));
     try testing.expectEqualStrings("pill-20", pillName(150));
 
+    try testing.expectEqualStrings("dot-hollow", pulseIconName("\u{25cb}") orelse "");
+    try testing.expectEqualStrings("dot-ring", pulseIconName("\u{25c9}") orelse "");
     try testing.expectEqualStrings("dot-dashed", pulseIconName("\u{25cc}") orelse "");
     const filled_src = builtinSource("dot-filled") orelse return error.TestUnexpectedResult;
-    const dashed_src = builtinSource("dot-dashed") orelse return error.TestUnexpectedResult;
     const dot_rgb: [3]u8 = .{ 0x88, 0xc0, 0xd0 };
     for ([_]vxfw.Size{ .{ .width = 10, .height = 20 }, .{ .width = 20, .height = 40 } }) |sz| {
         const filled = (try svg.rasterizeFitRgba(
@@ -1908,19 +1917,22 @@ test "horizontal context pill icons rasterize monotonically from left to right w
             .contain,
         )) orelse return error.TestUnexpectedResult;
         defer testing.allocator.free(filled.pixels);
-        const dashed = (try svg.rasterizeFitRgba(
-            testing.allocator,
-            dashed_src,
-            dot_rgb,
-            sz.width,
-            sz.height,
-            .contain,
-        )) orelse return error.TestUnexpectedResult;
-        defer testing.allocator.free(dashed.pixels);
         const fb = alphaBounds(filled);
-        const db = alphaBounds(dashed);
-        try testing.expect(@abs(@as(isize, @intCast(fb.width)) - @as(isize, @intCast(db.width))) <= 1);
-        try testing.expect(@abs(@as(isize, @intCast(fb.height)) - @as(isize, @intCast(db.height))) <= 1);
+        for ([_][]const u8{ "dot-hollow", "dot-ring", "dot-dashed" }) |other_name| {
+            const other_src = builtinSource(other_name) orelse return error.TestUnexpectedResult;
+            const other = (try svg.rasterizeFitRgba(
+                testing.allocator,
+                other_src,
+                dot_rgb,
+                sz.width,
+                sz.height,
+                .contain,
+            )) orelse return error.TestUnexpectedResult;
+            defer testing.allocator.free(other.pixels);
+            const ob = alphaBounds(other);
+            try testing.expect(@abs(@as(isize, @intCast(fb.width)) - @as(isize, @intCast(ob.width))) <= 1);
+            try testing.expect(@abs(@as(isize, @intCast(fb.height)) - @as(isize, @intCast(ob.height))) <= 1);
+        }
     }
 
     try testing.expectEqualStrings("\u{2500}\u{2500}\u{2500}\u{2500}", pillFallback(0));

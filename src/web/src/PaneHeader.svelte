@@ -104,7 +104,7 @@
   .state { font-variant-numeric: tabular-nums; flex-shrink: 0; }
   .grow { flex: 1; }
   .icon-button { flex-shrink: 0; }
-  .icon-button svg { width: 15px; height: 15px; }
+  .icon-button svg { width: 12px; height: 12px; }
   @media (max-width: 760px) {
     .header { gap: 4px; padding: 3px 6px 3px 10px; }
     .surface-badge { display: none; }

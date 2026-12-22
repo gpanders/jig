@@ -1,6 +1,7 @@
 <script lang="ts">
   import Block from "../Block.svelte";
   import Icon from "../Icon.svelte";
+  import StatusMark from "../StatusMark.svelte";
   import { usePane } from "../context.ts";
   import { resolveIcon } from "../icons.ts";
   import { rootId } from "../ids.ts";
@@ -34,7 +35,7 @@
   {@const icon = (mode === "compact" || mode === "both") && !!resolveIcon(job.icon, app.options.icons)}
   {@const name = toolLabel(mode, job.tool, icon)}
   <div class="job">
-    <span class="mark running">●</span>
+    <StatusMark state="running" />
     <span class="muted">#{short(job.id)}</span>
     {#if icon || name}
       <span class="job-tool" title={job.tool}>{#if icon}<Icon name={job.icon} class="tool-icon" />{/if}{#if name}<span class="bold">{name}</span>{/if}</span>
@@ -87,7 +88,7 @@
 {:else if running.length > 1}
   <details class="jobs" bind:open={expanded}>
     <summary class="jobs-summary">
-      <span class="mark running">●</span>
+      <StatusMark state="running" />
       <span>{running.length} background jobs running</span>
       <span class="expander">{expanded ? "▾" : "▸"}</span>
     </summary>
@@ -111,7 +112,7 @@
   .job-list { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; padding-left: 16px; }
   .job { display: flex; align-items: center; gap: 8px; font-size: var(--small); }
   .job-tool { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
-  .job-tool :global(.tool-icon) { width: 13px; height: 13px; flex-shrink: 0; color: var(--muted); }
+  .job-tool :global(.tool-icon) { width: 11px; height: 11px; flex-shrink: 0; color: var(--muted); }
   .summary {
     flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     color: var(--muted); font: var(--smaller) var(--mono);
@@ -119,6 +120,6 @@
   .elapsed { color: var(--muted); font-variant-numeric: tabular-nums; }
   .job-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
   .row-action { padding: 3px; }
-  .row-action :global(svg) { width: 14px; height: 14px; }
+  .row-action :global(svg) { width: 11px; height: 11px; }
   .row-action.stop:hover { color: var(--error); }
 </style>

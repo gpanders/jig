@@ -24,10 +24,11 @@
 
 ---@alias jig.ui.TuiMark jig.Span|{ icon?: string|false, text?: string, role?: string, bold?: boolean, italic?: boolean }
 
----@class jig.ui.TuiMarks Gutter marks, each one cell wide. Each mark uses its kind's default color unless `role` is set. `running`, `job`, and `background` animate when `spinner`, `pulse`, or `rotate` is set.
+---@class jig.ui.TuiMarks Gutter marks, each one cell wide. Each mark uses its kind's default color unless `role` is set. `pending`, `running`, `job`, and `background` animate when `spinner`, `pulse`, or `rotate` is set.
 ---@field user jig.ui.TuiMark User prompt.
 ---@field assistant jig.ui.TuiMark Assistant reply.
 ---@field aside jig.ui.TuiMark Posted aside outside the user/assistant conversation.
+---@field pending jig.ui.TuiSpan Pending or argument-streaming tool call.
 ---@field running jig.ui.TuiSpan Running tool call.
 ---@field job jig.ui.TuiSpan Running background job in the jobs strip.
 ---@field background jig.ui.TuiSpan Tool call whose background job still runs.
