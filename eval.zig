@@ -1,7 +1,8 @@
 const std = @import("std");
 const ergonomics = @import("eval/ergonomics.zig");
+const docs = @import("eval/docs.zig");
 
-const suites = .{ergonomics};
+const suites = .{ ergonomics, docs };
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
