@@ -2,6 +2,7 @@ const std = @import("std");
 const Session = @import("../Session.zig");
 const Episode = @import("Episode.zig");
 const Report = @import("Report.zig");
+const wilson95 = @import("../stats.zig").wilson95;
 const Io = std.Io;
 const Str = Session.Str;
 
@@ -219,16 +220,6 @@ const Stats = struct {
             .tokens = if (self.tokens) |v| @as(f64, @floatFromInt(v)) / n else null,
         };
     }
-
-    fn interval(self: Stats) [2]f64 {
-        if (self.n == 0) return .{ 0, 0 };
-        const n: f64 = @floatFromInt(self.n);
-        const p = @as(f64, @floatFromInt(self.successes)) / n;
-        const z = 1.96;
-        const center = (p + z * z / (2 * n)) / (1 + z * z / n);
-        const radius = z * @sqrt((p * (1 - p) + z * z / (4 * n)) / n) / (1 + z * z / n);
-        return .{ @max(0, center - radius), @min(1, center + radius) };
-    }
 };
 
 pub fn run(init: std.process.Init, args: []const Str, writer: *Io.Writer, comptime detect: anytype) !void {
@@ -270,7 +261,7 @@ pub fn run(init: std.process.Init, args: []const Str, writer: *Io.Writer, compti
             .case = plan.case.name,
             .runs = stat.n,
             .successes = stat.successes,
-            .wilson95 = stat.interval(),
+            .wilson95 = wilson95(stat.successes, stat.n),
             .per_success = stat.perSuccess(),
             .cost_usd = stat.cost_usd,
             .budget_reached = stopped_by_budget,
