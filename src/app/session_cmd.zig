@@ -297,6 +297,7 @@ const AttachedTarget = struct {
 /// or restart a core from another build.
 const ConnectedTarget = struct {
     id: []const u8,
+    socket: []const u8,
     conn: *client.Conn,
 
     const OpenResult = union(enum) {
@@ -309,6 +310,7 @@ const ConnectedTarget = struct {
         const conn = (try connectTarget(ctx, resolved.socket)) orelse return .{ .exit = exit_err };
         return .{ .ok = .{
             .id = if (resolved.id.len > 0) resolved.id else resolved.socket,
+            .socket = resolved.socket,
             .conn = conn,
         } };
     }
@@ -1394,7 +1396,7 @@ fn cmdStop(ctx: *Context, args: []const []const u8) !u8 {
         ctx,
         args,
         "jig session stop",
-        "Stops a running core cleanly.",
+        "Stops a running core cleanly and waits until it exits.",
     )) {
         .ok => |v| v,
         .exit => |code| return code,
@@ -1411,6 +1413,10 @@ fn cmdStop(ctx: *Context, args: []const []const u8) !u8 {
     const res = opened.conn.call(ctx.gpa, .stop, timeout_ms) catch |err|
         return reportCallError(ctx, opened.conn, "stop", err);
     owned.deinit(ctx.gpa, res);
+    if (!try runtime.waitForExit(ctx.io, opened.socket, timeout_ms)) {
+        try ctx.stderr.print("jig session: stop: {s} is still exiting\n", .{opened.id});
+        return exit_timeout;
+    }
 
     if (opts.json) {
         try writeJsonLine(ctx.stdout, .{ .id = opened.id, .stopped = true });
@@ -1729,6 +1735,7 @@ test "jig session lifecycle end-to-end against a real fake-model core" {
     try testing.expectEqual(exit_ok, stop_res.code);
     try testing.expect(std.mem.find(u8, stop_res.stdout, "\"stopped\":true") != null);
     try testing.expect(std.mem.find(u8, stop_res.stdout, st.socket) != null);
+    try testing.expectEqual(null, runtime.readPid(io, std.Io.Dir.path.dirname(st.socket).?));
 
     const all_res = try runInMemory(arena, io, &env, work, jig_exe, "", &.{
         "ls", "--all", "--limit", "1", "--json",

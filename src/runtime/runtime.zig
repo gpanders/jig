@@ -105,6 +105,20 @@ pub fn readPid(io: Io, root: []const u8) ?u32 {
     return if (pid == 0) null else pid;
 }
 
+/// Waits until the core that listens on `socket` has exited and released its
+/// session. Returns false if it still runs after `timeout_ms`. Returns true at
+/// once when no process id is stored next to the socket.
+pub fn waitForExit(io: Io, socket: []const u8, timeout_ms: u64) Io.Cancelable!bool {
+    const root = Io.Dir.path.dirname(socket) orelse return true;
+    const started = Io.Clock.awake.now(io);
+    const limit = @as(i96, timeout_ms) * std.time.ns_per_ms;
+    while (processRuns(io, root)) {
+        if (started.untilNow(io, .awake).nanoseconds >= limit) return false;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    return true;
+}
+
 fn socketAccepts(io: Io, path: []const u8) bool {
     const address = unixAddress(path) catch return false;
     const stream = address.connect(io) catch return false;
@@ -384,8 +398,12 @@ fn isLiveRuntimeDir(io: Io, dir_path: []const u8) bool {
     if (Io.Dir.cwd().access(io, sock, .{})) |_| {
         return socketAccepts(io, sock);
     } else |_| {}
-    const pid_u32 = readPid(io, dir_path) orelse return false;
-    const pid = std.math.cast(std.c.pid_t, pid_u32) orelse return false;
+    return processRuns(io, dir_path);
+}
+
+/// Whether the process whose id is stored in `root` runs.
+fn processRuns(io: Io, root: []const u8) bool {
+    const pid = std.math.cast(std.c.pid_t, readPid(io, root) orelse return false) orelse return false;
     return alive(pid);
 }
 
