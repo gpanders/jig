@@ -173,13 +173,15 @@ export class Connection {
   }
 
   /** Starts again before the core attaches, as on a new event stream. */
-  reset() {
+  reset(preserve = false) {
     this.#live = false;
     this.#subscribed.clear();
     this.restartPending = { none: {} };
     this.dialogs = [];
-    this.surfaces.clear();
-    for (const feed of this.feeds.values()) feed.clear();
+    if (!preserve) {
+      this.surfaces.clear();
+      for (const feed of this.feeds.values()) feed.clear();
+    }
   }
 
   /** Takes the core's attach result. The event stream subscribes to the root agent itself. */
@@ -269,7 +271,6 @@ export class Connection {
     }
     switch (message.method) {
       case "resync":
-        for (const feed of this.feeds.values()) feed.clear();
         this.jobs.clear();
         this.runs.clear();
         if (this.session) this.session = { ...this.session, vars: null };

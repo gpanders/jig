@@ -346,7 +346,7 @@ class Stream {
       opened = true;
       rpc.client = JSON.parse(event.data).client;
       rpc.failPending(reconnected ? null : ATTACH_ID);
-      connection.reset();
+      connection.reset(reconnected);
       if (reconnected) rpc.expectAttach(applyAttach);
     });
     source.addEventListener("reload", () => waitForReload());

@@ -223,10 +223,10 @@ class Builder {
 
   constructor(
     readonly owner: Transcript,
-    readonly items: Item[],
+    public items: Item[],
     public latest: number,
     public streaming: boolean,
-    readonly tools = owner.tools,
+    public tools = owner.tools,
   ) {}
 
   settle() {
@@ -547,10 +547,13 @@ export class Transcript {
   olderTick = $state(0);
   /** Counts the times the transcript started again, after which a view goes to its end. */
   resets = $state(0);
+  /** Counts reconnect refreshes that update items without resetting scroll. */
+  refreshes = $state(0);
   readonly tools = new Map<string, Tool>();
 
   #main: Builder;
   #prepending = false;
+  #refreshing = false;
   #buffer: Built[] | null = null;
   #chunks: Chunk[] = [];
   #cursor: number | null = null;
@@ -614,6 +617,7 @@ export class Transcript {
     this.resets += 1;
     this.#main = new Builder(this, this.items, 0, true);
     this.#prepending = false;
+    this.#refreshing = false;
     this.#buffer = null;
     this.#chunks = [];
     this.#cursor = null;
@@ -683,10 +687,13 @@ export class Transcript {
 
   #replayStart(prepend: boolean) {
     if (!prepend) {
-      const notices = this.items.concat(this.#main.held).filter((item) => item.kind === "notice");
-      this.clear();
-      this.#main.held = notices;
-      this.replaying = true;
+      this.#refreshing = this.items.length > 0;
+      if (!this.#refreshing) {
+        const notices = this.items.concat(this.#main.held).filter((item) => item.kind === "notice");
+        this.clear();
+        this.#main.held = notices;
+        this.replaying = true;
+      }
     }
     this.#prepending = prepend;
     this.#buffer = [];
@@ -695,8 +702,8 @@ export class Transcript {
   #replayEnd(next: number | null) {
     const chunks = chunkReplay(this.#buffer ?? []);
     this.#buffer = null;
-    this.#cursor = next;
     if (this.#prepending) {
+      this.#cursor = next;
       this.#prepending = false;
       this.#fetching = false;
       this.#chunks = chunks.concat(this.#chunks);
@@ -705,16 +712,216 @@ export class Transcript {
     }
     let first = chunks.length;
     for (let count = 0; first > 0 && count < REPLAY_TAIL;) count += chunks[--first].messages.length;
+    const refreshing = this.#refreshing;
+    this.#refreshing = false;
+    if (!refreshing) {
+      this.#cursor = next;
+      this.#chunks = chunks.slice(0, first);
+      const main = this.#main;
+      if (first < chunks.length) main.latest = chunks[first].latest;
+      main.streaming = false;
+      for (const chunk of chunks.slice(first)) for (const message of chunk.messages) main.handle(message);
+      main.streaming = true;
+      this.replaying = false;
+      main.release();
+      this.resets += 1;
+      this.#countOlder();
+      return;
+    }
+    this.#applyRefresh(chunks, first, next);
+  }
+
+  #applyRefresh(chunks: Chunk[], first: number, next: number | null) {
+    flush();
+    const nextItems: Item[] = [];
+    const nextTools = new Map<string, Tool>();
+    const nextMain = new Builder(this, nextItems, first < chunks.length ? chunks[first].latest : 0, false, nextTools);
+    nextMain.held = this.items.concat(this.#main.held).filter((item) => item.kind === "notice");
+    for (const chunk of chunks.slice(first)) for (const message of chunk.messages) nextMain.handle(message);
+    nextMain.streaming = true;
+    nextMain.release();
+    if (!this.host.running()) {
+      nextMain.open = null;
+      nextMain.settle();
+    }
+
+    for (const [id, nextTool] of nextTools) {
+      const prev = this.tools.get(id);
+      if (!prev) continue;
+      nextTool.open = prev.open;
+      nextTool.groupOpen = prev.groupOpen;
+      nextTool.inputFull = prev.inputFull;
+      nextTool.outputFull = prev.outputFull;
+    }
+
+    const base = findOverlap(this.items, nextItems, next !== null || first > 0);
+    if (base >= 0) {
+      let matched = 0;
+      while (
+        base + matched < this.items.length &&
+        matched < nextItems.length &&
+        !isActiveTail(nextMain, nextItems[matched]) &&
+        sameItem(this.items[base + matched], nextItems[matched])
+      ) {
+        matched += 1;
+      }
+
+      if (base + matched === this.items.length && matched === nextItems.length) {
+        for (const tool of nextTools.values()) tool.dispose();
+        nextMain.items = this.items;
+        nextMain.tools = this.tools;
+        this.#main = nextMain;
+        return;
+      }
+
+      const removed = this.items.slice(base + matched);
+      const skipped = nextItems.slice(0, matched);
+      const added = nextItems.slice(matched);
+      collectTools(removed, (tool) => {
+        tool.dispose();
+        this.tools.delete(tool.call.id);
+      });
+      collectTools(skipped, (tool) => tool.dispose());
+      collectTools(added, (tool) => this.tools.set(tool.call.id, tool));
+
+      this.items.splice(base + matched, removed.length, ...added);
+      this.refreshes += 1;
+      nextMain.items = this.items;
+      nextMain.tools = this.tools;
+      this.#main = nextMain;
+      if (base === 0) {
+        this.#chunks = chunks.slice(0, first);
+        this.#cursor = next;
+        this.#countOlder();
+      }
+      if (added.some(isOutputItem)) this.outputs += 1;
+      return;
+    }
+
+    for (const tool of this.tools.values()) tool.dispose();
+    this.tools.clear();
+    for (const [id, tool] of nextTools) this.tools.set(id, tool);
+    this.items.splice(0, this.items.length, ...nextItems);
+    this.refreshes += 1;
+    nextMain.items = this.items;
+    nextMain.tools = this.tools;
+    this.#main = nextMain;
     this.#chunks = chunks.slice(0, first);
-    const main = this.#main;
-    if (first < chunks.length) main.latest = chunks[first].latest;
-    main.streaming = false;
-    for (const chunk of chunks.slice(first)) for (const message of chunk.messages) main.handle(message);
-    main.streaming = true;
-    this.replaying = false;
-    main.release();
-    this.resets += 1;
+    this.#cursor = next;
     this.#countOlder();
+  }
+}
+
+function isActiveTail(main: Builder, item: Item): boolean {
+  if (item === main.open) return true;
+  if (!main.run) return false;
+  if (item === main.run.group) return true;
+  return item.kind === "tool" && main.run.calls.includes(item);
+}
+
+function collectTools(items: Item[], visit: (tool: Tool) => void) {
+  const walk = (tool: Tool) => {
+    visit(tool);
+    for (const child of tool.children) walk(child);
+  };
+  for (const item of items) {
+    if (item.kind === "tool") walk(item);
+    else if (item.kind === "group") for (const call of item.calls) walk(call);
+  }
+}
+
+function isOutputItem(item: Item): boolean {
+  switch (item.kind) {
+    case "assistant":
+    case "display":
+    case "post":
+    case "tool":
+    case "group":
+      return true;
+    case "thinking":
+      return app.options.thinking !== "hidden";
+    default:
+      return false;
+  }
+}
+
+function findOverlap(existing: Item[], incoming: Item[], hasOlder: boolean): number {
+  if (existing.length === 0 || incoming.length === 0) return -1;
+  if (sameItem(existing[0], incoming[0])) return 0;
+  if (!hasOlder) return -1;
+  for (let i = existing.length - 1; i >= 1; i -= 1) {
+    if (!sameItem(existing[i], incoming[0])) continue;
+    if (incoming.length >= 2) {
+      if (i + 1 < existing.length && sameItem(existing[i + 1], incoming[1])) return i;
+    } else if (i === existing.length - 1) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function sameJson(a: unknown, b: unknown): boolean {
+  return a === b || JSON.stringify(a) === JSON.stringify(b);
+}
+
+function sameTool(a: Tool, b: Tool): boolean {
+  if (
+    a.call.id !== b.call.id ||
+    a.state !== b.state ||
+    a.streaming !== b.streaming ||
+    a.elapsedMs !== b.elapsedMs ||
+    a.progress !== b.progress ||
+    a.children.length !== b.children.length
+  ) {
+    return false;
+  }
+  const active = a.state === "pending" || a.state === "running";
+  if ((active || (a.body.length === 0 && b.body.length === 0)) && a.raw !== b.raw) {
+    return false;
+  }
+  if (
+    !sameJson(a.summary, b.summary) ||
+    !sameJson(a.body, b.body) ||
+    !sameJson(a.call.summary, b.call.summary) ||
+    !sameJson(a.call.body, b.call.body)
+  ) {
+    return false;
+  }
+  return a.children.every((child, index) => sameTool(child, b.children[index]));
+}
+
+function sameItem(a: Item, b: Item): boolean {
+  if (a.kind !== b.kind) return false;
+  switch (a.kind) {
+    case "user": {
+      const other = b as User;
+      return a.text === other.text && a.from === other.from && Math.abs(a.time - other.time) < 60_000 && sameJson(a.images, other.images);
+    }
+    case "divider":
+      return a.text === (b as Divider).text;
+    case "notice": {
+      const other = b as Notice;
+      return a.level === other.level && a.text === other.text;
+    }
+    case "post": {
+      const other = b as Post;
+      return a.label === other.label && a.text === other.text;
+    }
+    case "display": {
+      const other = b as Display;
+      return a.time === other.time && sameJson(a.parts, other.parts);
+    }
+    case "assistant":
+    case "thinking": {
+      const other = b as Text;
+      return a.raw === other.raw;
+    }
+    case "tool":
+      return sameTool(a, b as Tool);
+    case "group": {
+      const other = b as Group;
+      return a.calls.length === other.calls.length && a.calls.every((call, index) => sameTool(call, other.calls[index]));
+    }
   }
 }
 

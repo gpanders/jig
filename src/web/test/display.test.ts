@@ -260,3 +260,149 @@ test("Transcript counts display, post, and non-empty reply as new output", () =>
   assert.equal(transcript.outputs, 3);
   transcript.dispose();
 });
+
+test("Transcript refresh replay keeps items visible, preserves unchanged objects, and avoids resetting scroll", () => {
+  const transcript = new Transcript({ running: () => false });
+  const empty = { text: "", spans: [] };
+  const replay = (messages: Parameters<Transcript["handle"]>[0][], cursor: number | null = null) => {
+    transcript.handle({ method: "replay_started", params: { prepend: false } });
+    for (const msg of messages) transcript.handle(msg);
+    transcript.handle({ method: "replay_ended", params: { cursor } });
+  };
+
+  const base: Parameters<Transcript["handle"]>[0][] = [
+    { method: "user_message", params: { text: "hello", time: 1000, images: [] } },
+    { method: "tool_call", params: { id: "c1", parent: null, name: "read", summary: empty, body: [] } },
+    { method: "tool_result", params: { call_id: "c1", is_error: false, summary: empty, body: [], time: 1001, elapsed_ms: 5 } },
+    { method: "reply", params: { text: "world", thinking: "", time: 1002 } },
+  ];
+  replay(base);
+  const before = [...transcript.items];
+  const resetsBefore = transcript.resets;
+  const outputsBefore = transcript.outputs;
+  const toolBefore = transcript.tools.get("c1")!;
+  toolBefore.open = true;
+
+  transcript.handle({ method: "replay_started", params: { prepend: false } });
+  assert.equal(transcript.items.length, before.length);
+  assert.equal(transcript.replaying, false);
+  for (const msg of base) transcript.handle(msg);
+  transcript.handle({ method: "replay_ended", params: { cursor: null } });
+
+  assert.equal(transcript.resets, resetsBefore);
+  assert.equal(transcript.outputs, outputsBefore);
+  assert.equal(transcript.items.length, before.length);
+  for (let i = 0; i < before.length; i++) assert.equal(transcript.items[i], before[i]);
+  assert.equal(transcript.tools.get("c1")?.open, true);
+  transcript.dispose();
+});
+
+test("Transcript refresh replay preserves loaded older pages and appends new output", () => {
+  const transcript = new Transcript({ running: () => false });
+  const recent: Parameters<Transcript["handle"]>[0][] = [
+    { method: "user_message", params: { text: "recent q", time: 2000, images: [] } },
+    { method: "reply", params: { text: "recent a", thinking: "", time: 2001 } },
+  ];
+  transcript.handle({ method: "replay_started", params: { prepend: false } });
+  for (const msg of recent) transcript.handle(msg);
+  transcript.handle({ method: "replay_ended", params: { cursor: 10 } });
+
+  transcript.handle({ method: "replay_started", params: { prepend: true } });
+  transcript.handle({ method: "user_message", params: { text: "older q", time: 1000, images: [] } });
+  transcript.handle({ method: "reply", params: { text: "older a", thinking: "", time: 1001 } });
+  transcript.handle({ method: "replay_ended", params: { cursor: null } });
+  assert.equal(transcript.buildOlder(), true);
+
+  const before = [...transcript.items];
+  const resetsBefore = transcript.resets;
+  const outputsBefore = transcript.outputs;
+
+  transcript.handle({ method: "replay_started", params: { prepend: false } });
+  for (const msg of recent) transcript.handle(msg);
+  transcript.handle({ method: "user_message", params: { text: "newest q", time: 3000, images: [] } });
+  transcript.handle({ method: "reply", params: { text: "newest a", thinking: "", time: 3001 } });
+  transcript.handle({ method: "replay_ended", params: { cursor: 10 } });
+
+  assert.equal(transcript.resets, resetsBefore);
+  assert.ok(transcript.outputs > outputsBefore);
+  assert.equal(transcript.items.length, before.length + 2);
+  for (let i = 0; i < before.length; i++) assert.equal(transcript.items[i], before[i]);
+  assert.equal(transcript.items[before.length].kind, "user");
+  assert.equal(transcript.items[before.length + 1].kind, "assistant");
+  transcript.dispose();
+});
+
+test("Transcript refresh replay carries open state on updated tool calls and swaps diverged transcripts atomically", () => {
+  const transcript = new Transcript({ running: () => false });
+  const empty = { text: "", spans: [] };
+
+  transcript.handle({ method: "replay_started", params: { prepend: false } });
+  transcript.handle({ method: "user_message", params: { text: "run", time: 1000, images: [] } });
+  transcript.handle({ method: "tool_call", params: { id: "c1", parent: null, name: "bash", summary: empty, body: [] } });
+  transcript.handle({ method: "tool_started", params: { call_id: "c1", started_ms: 1001, actions: [] } });
+  transcript.handle({ method: "replay_ended", params: { cursor: null } });
+
+  const userBefore = transcript.items[0];
+  transcript.tools.get("c1")!.open = true;
+  const resetsBefore = transcript.resets;
+
+  transcript.handle({ method: "replay_started", params: { prepend: false } });
+  transcript.handle({ method: "user_message", params: { text: "run", time: 1000, images: [] } });
+  transcript.handle({ method: "tool_call", params: { id: "c1", parent: null, name: "bash", summary: empty, body: [] } });
+  transcript.handle({ method: "tool_started", params: { call_id: "c1", started_ms: 1001, actions: [] } });
+  transcript.handle({ method: "tool_result", params: { call_id: "c1", is_error: false, summary: empty, body: [], time: 1005, elapsed_ms: 4 } });
+  transcript.handle({ method: "reply", params: { text: "done", thinking: "", time: 1006 } });
+  transcript.handle({ method: "replay_ended", params: { cursor: null } });
+
+  assert.equal(transcript.resets, resetsBefore);
+  assert.equal(transcript.items[0], userBefore);
+  assert.equal(transcript.items.length, 3);
+  const updatedTool = transcript.tools.get("c1")!;
+  assert.equal(updatedTool.state, "done");
+  assert.equal(updatedTool.open, true);
+  assert.equal(transcript.items[1], updatedTool);
+
+  transcript.handle({ method: "replay_started", params: { prepend: false } });
+  assert.equal(transcript.items.length, 3);
+  transcript.handle({ method: "compaction", params: { tokens_before: 100000, tokens_after: 20000, elapsed_ms: 1000 } });
+  transcript.handle({ method: "user_message", params: { text: "after", time: 2000, images: [] } });
+  transcript.handle({ method: "replay_ended", params: { cursor: null } });
+
+  assert.equal(transcript.resets, resetsBefore);
+  assert.equal(transcript.items.length, 2);
+  assert.equal(transcript.items[0].kind, "divider");
+  assert.equal(transcript.items[1].kind, "user");
+  transcript.dispose();
+});
+
+test("Transcript refresh replay matches live-streamed items against replayed journal records", () => {
+  const transcript = new Transcript({ running: () => false });
+  const empty = { text: "", spans: [] };
+  const body = [{ bundle: { "text/plain": "line 1\nline 2\n" } }];
+
+  transcript.prompt("run", 1000);
+  transcript.handle({ method: "tool_call", params: { id: "c1", parent: null, name: "bash", summary: empty, body: [] } });
+  transcript.handle({ method: "tool_started", params: { call_id: "c1", started_ms: 1001, actions: [] } });
+  transcript.handle({ method: "tool_output", params: { call_id: "c1", text: "line 1\nline 2\n" } });
+  transcript.handle({ method: "tool_result", params: { call_id: "c1", is_error: false, summary: empty, body, time: 1050, elapsed_ms: 49 } });
+  transcript.handle({ method: "reply_started", params: { time: 1051 } });
+  transcript.handle({ method: "text_delta", params: "done" });
+  transcript.endRun();
+
+  const before = [...transcript.items];
+  const resetsBefore = transcript.resets;
+  const refreshesBefore = transcript.refreshes;
+
+  transcript.handle({ method: "replay_started", params: { prepend: false } });
+  transcript.handle({ method: "user_message", params: { text: "run", time: 1003, images: [] } });
+  transcript.handle({ method: "tool_call", params: { id: "c1", parent: null, name: "bash", summary: empty, body: [] } });
+  transcript.handle({ method: "tool_result", params: { call_id: "c1", is_error: false, summary: empty, body, time: 1050, elapsed_ms: 49 } });
+  transcript.handle({ method: "reply", params: { text: "done", thinking: "", time: 1090 } });
+  transcript.handle({ method: "replay_ended", params: { cursor: null } });
+
+  assert.equal(transcript.resets, resetsBefore);
+  assert.equal(transcript.refreshes, refreshesBefore);
+  assert.equal(transcript.items.length, before.length);
+  for (let i = 0; i < before.length; i++) assert.equal(transcript.items[i], before[i]);
+  transcript.dispose();
+});

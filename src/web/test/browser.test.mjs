@@ -103,14 +103,44 @@ const helpers = `
     box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
   };
   window.streams = new Set();
-  window.EventSource = class extends window.EventSource {
-    constructor(...args) {
-      super(...args);
+  const NativeEventSource = window.EventSource;
+  window.EventSource = class {
+    static CONNECTING = NativeEventSource.CONNECTING;
+    static OPEN = NativeEventSource.OPEN;
+    static CLOSED = NativeEventSource.CLOSED;
+    #inner;
+    #listeners = [];
+    onmessage = null;
+    onerror = null;
+    constructor(url, init) {
+      this.url = url;
+      this.#init = init;
+      this.#attach(new NativeEventSource(url, init));
       streams.add(this);
+    }
+    #init;
+    #attach(inner) {
+      this.#inner = inner;
+      inner.onmessage = (event) => this.onmessage?.(event);
+      inner.onerror = (event) => this.onerror?.(event);
+      for (const [type, fn, opts] of this.#listeners) inner.addEventListener(type, fn, opts);
+    }
+    get readyState() { return this.#inner.readyState; }
+    addEventListener(type, fn, opts) {
+      this.#listeners.push([type, fn, opts]);
+      this.#inner.addEventListener(type, fn, opts);
+    }
+    removeEventListener(type, fn, opts) {
+      this.#listeners = this.#listeners.filter(([t, f]) => t !== type || f !== fn);
+      this.#inner.removeEventListener(type, fn, opts);
+    }
+    reconnect() {
+      this.#inner.close();
+      this.#attach(new NativeEventSource(this.url, this.#init));
     }
     close() {
       streams.delete(this);
-      super.close();
+      this.#inner.close();
     }
   };
   window.press = (index, label) => {
@@ -1226,4 +1256,65 @@ test("tabs reorder by drag, sessions open in new tabs, and unread replies show d
   await until(`document.querySelectorAll('[role="tablist"] [role="tab"]').length === 2`);
   await evaluate(`document.querySelector('button[aria-label="Close tab 2"]').click()`);
   await until(`!document.querySelector('[role="tablist"]')`);
+});
+
+test("SSE reconnect preserves the visible transcript, scroll position, and open tools without flashing empty", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, "$ seq 1 200")`);
+  await until(`paneText(0).includes("done") && document.querySelector(".tool .toggle")`);
+  await evaluate(`send(0, "$ seq 1 300")`);
+  await until(`document.querySelectorAll(".tool .toggle").length === 2 && paneText(0).split("done").length === 3`);
+  await evaluate(`document.querySelector(".tool .toggle").click()`);
+  await until(`document.querySelector(".tool .output .footer button")`);
+  await evaluate(`document.querySelector(".tool .output .footer button").click()`);
+  await until(`document.querySelector("#transcript").scrollHeight > document.querySelector("#transcript").clientHeight + 500`);
+
+  const label = `document.querySelector(".jump")?.textContent.trim()`;
+  await evaluate(`(() => {
+    const el = document.querySelector("#transcript");
+    el.scrollTop = el.scrollHeight;
+  })()`);
+  await until(`!document.querySelector(".jump")`);
+  await evaluate(`document.querySelector("#transcript").scrollTop = 120`);
+  await until(`${label} === "↓ Jump to bottom"`);
+  await evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+  const beforeTop = await evaluate(`document.querySelector("#transcript").scrollTop`);
+  assert.ok(beforeTop >= 100 && beforeTop <= 140, `expected scrollTop near 120, got ${beforeTop}`);
+
+  await evaluate(`(() => {
+    const list = document.querySelector("#transcript .list");
+    window.__reconnect = { minChildren: list.children.length, hellos: 0, replaysEnded: 0, observer: null };
+    const observer = new MutationObserver(() => {
+      window.__reconnect.minChildren = Math.min(window.__reconnect.minChildren, list.children.length);
+    });
+    observer.observe(list, { childList: true });
+    window.__reconnect.observer = observer;
+    for (const s of window.streams) {
+      if (s.readyState !== EventSource.CLOSED) {
+        s.addEventListener("hello", () => { window.__reconnect.hellos += 1; });
+        s.addEventListener("message", (event) => {
+          const msg = JSON.parse(event.data);
+          if (msg.method === "replay_ended") window.__reconnect.replaysEnded += 1;
+        });
+        s.reconnect();
+      }
+    }
+  })()`);
+
+  await until(`window.__reconnect.hellos >= 1 && window.__reconnect.replaysEnded >= 1`);
+  await evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+
+  const after = await evaluate(`(() => {
+    window.__reconnect.observer.disconnect();
+    return {
+      minChildren: window.__reconnect.minChildren,
+      scrollTop: document.querySelector("#transcript").scrollTop,
+      jump: document.querySelector(".jump")?.textContent.trim() ?? null,
+      openTools: document.querySelectorAll(".tool .output").length,
+    };
+  })()`);
+  assert.ok(after.minChildren > 0, `transcript flashed empty during reconnect (minChildren=${after.minChildren})`);
+  assert.equal(after.scrollTop, beforeTop, `scrollTop jumped across reconnect (${beforeTop} -> ${after.scrollTop})`);
+  assert.equal(after.jump, "↓ Jump to bottom");
+  assert.equal(after.openTools, 1);
 });

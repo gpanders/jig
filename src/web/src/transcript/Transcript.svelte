@@ -46,27 +46,45 @@
   // A transcript that starts again shows its end.
   let lastTranscript = pane.feed.transcript;
   let lastResets = lastTranscript.resets;
+  let lastRefreshes = lastTranscript.refreshes;
   let lastOutputs = lastTranscript.outputs;
+  let savedTop: number | null = null;
 
   $effect.pre(() => {
     const current = transcript;
     const resets = current.resets;
+    const refreshes = current.refreshes;
     const outputs = current.outputs;
     if (current !== lastTranscript || resets !== lastResets) {
       lastTranscript = current;
       lastResets = resets;
+      lastRefreshes = refreshes;
+      savedTop = null;
       pane.pinned = true;
       pane.unseen = false;
-    } else if (outputs !== lastOutputs && !pane.pinned) {
-      pane.unseen = true;
+    } else {
+      if (refreshes !== lastRefreshes) {
+        lastRefreshes = refreshes;
+        if (!pane.pinned && view) savedTop = view.scrollTop;
+      }
+      if (outputs !== lastOutputs && !pane.pinned) {
+        pane.unseen = true;
+      }
     }
     lastOutputs = outputs;
   });
 
   $effect(() => {
+    void transcript.refreshes;
     if (pane.pinned) {
       view.scrollTop = view.scrollHeight;
       lastTop = view.scrollTop;
+      savedTop = null;
+    } else if (savedTop !== null) {
+      view.scrollTop = savedTop;
+      lastTop = view.scrollTop;
+      savedTop = null;
+      measure();
     }
   });
 
