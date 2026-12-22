@@ -423,11 +423,25 @@ function jig.every(seconds, fn) end
 ---@field name string
 ---@field scheme? string Comes before the credential, with a space, as "Bearer" does. Without it, the header holds the credential alone.
 
+---@class jig.CatalogModel Normalized model metadata from `jig.models.catalog`.
+---@field id string Model ID in the global catalog.
+---@field context_window? integer Context window in tokens, when known.
+---@field max_output? integer Maximum output tokens, when known.
+---@field cost? jig.ModelCost Pricing per million tokens, when known.
+---@field images boolean Whether the model accepts images.
+---@field reasoning boolean Whether the model supports reasoning.
+---@field levels? jig.ModelLevels Reasoning effort mapping, when known.
+---@field cache_ttl? integer Prompt cache TTL in seconds, when known.
+
+---Read-only view of the global model catalog (`jig.models.catalog`), indexed by provider name.
+---Valid only during a provider `catalog.parse` call.
+---@alias jig.ModelCatalog table<string, table<string, jig.CatalogModel>>
+
 ---@class jig.Catalog A remote list of models. Jig caches a copy on startup and refreshes it in the background.
 ---@field url string Catalog URL, resolved and expanded against the provider URL. Same-origin URLs receive the provider's headers and credentials.
 ---@field headers? table<string, string> Sent with the request, expanded as the headers of the provider.
 ---@field credential? boolean Send the provider's credential also to a URL at another origin. Default: false.
----@field parse? fun(doc: any): table<string, jig.Model> Makes the models of the decoded body. The default reads the OpenAI `{ data = { { id = ... } } }` form, the Gemini `{ models = { ... } }` form for a `gemini` provider, and the models.dev form for `jig.models.catalog`.
+---@field parse? fun(doc: any, catalog: jig.ModelCatalog): table<string, jig.Model> Parses the decoded JSON body into models. Provider parsers also receive a read-only view of the global model catalog. The default reads the OpenAI `{ data = { { id = ... } } }` form, the Gemini `{ models = { ... } }` form for a `gemini` provider, and the models.dev form for `jig.models.catalog`.
 
 ---@class jig.SandboxPaths
 ---@field allow? string[] Path patterns to open.

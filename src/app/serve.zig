@@ -1092,6 +1092,7 @@ pub const Catalogs = struct {
         index: usize,
         path: ?[]const u8,
         etag: ?[]const u8 = null,
+        body: ?[]const u8 = null,
         remote: ?[]const config.Model = null,
         copied: bool = false,
     };
@@ -1121,6 +1122,9 @@ pub const Catalogs = struct {
             .kept = .init(gpa),
             .global_source = settings.models.catalog,
         };
+        if (self.global_source) |source| self.loadGlobal(gpa, arena, io, env, source) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+        };
         var states: std.ArrayList(State) = .empty;
         for (self.given, self.merged, 0..) |entry, *merged, index| {
             const source = entry.catalog orelse continue;
@@ -1129,9 +1133,6 @@ pub const Catalogs = struct {
             }
         }
         self.states = states.items;
-        if (self.global_source) |source| self.loadGlobal(gpa, arena, io, env, source) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-        };
         for (self.merged) |*entry| entry.models = try catalog.enrich(
             arena,
             entry.name,
@@ -1183,6 +1184,7 @@ pub const Catalogs = struct {
                 );
                 state.remote = parsed.list;
                 state.etag = cached.etag;
+                if (source.parse != null) state.body = cached.body;
                 state.copied = true;
                 merged.models = try catalog.merge(arena, entry.models, parsed.list);
             } else |err| switch (err) {
@@ -1244,7 +1246,7 @@ pub const Catalogs = struct {
     ) error{ Invalid, OutOfMemory }!catalog.Metadata {
         const function = source.parse orelse return catalog.parseModelsDev(gpa, arena, body, reason);
         const host = self.host orelse return catalog.parseModelsDev(gpa, arena, body, reason);
-        return catalog.metadataFromModels(arena, try host.parseCatalog(arena, function, body, reason));
+        return catalog.metadataFromModels(arena, try host.parseCatalog(arena, function, body, null, reason));
     }
 
     pub fn deinit(self: *Catalogs) void {
@@ -1274,9 +1276,13 @@ pub const Catalogs = struct {
         body: []const u8,
         reason: *[]const u8,
     ) error{ Invalid, OutOfMemory }!Parsed {
-        const list = if (function != null and self.host != null)
-            try self.host.?.parseCatalog(arena, function.?, body, reason)
-        else switch (shape) {
+        const list = if (function) |parse_fn| blk: {
+            const host = self.host orelse break :blk switch (shape) {
+                .gemini => try catalog.parseGemini(arena, body, reason),
+                else => try catalog.parseOpenAi(arena, body, reason),
+            };
+            break :blk try host.parseCatalog(arena, parse_fn, body, self.global_meta, reason);
+        } else switch (shape) {
             .gemini => try catalog.parseGemini(arena, body, reason),
             else => try catalog.parseOpenAi(arena, body, reason),
         };
@@ -1370,7 +1376,42 @@ pub const Catalogs = struct {
         };
         self.global_meta = meta;
         self.global_etag = if (got.etag) |tag| try self.kept.allocator().dupe(u8, tag) else null;
+        try self.reparseProviders(core, scratch);
         try self.publish(core, .none);
+    }
+
+    fn reparseProviders(
+        self: *Catalogs,
+        core: *Core,
+        scratch: std.mem.Allocator,
+    ) error{OutOfMemory}!void {
+        const notify = core.notifier();
+        for (self.states) |*state| {
+            const entry = self.given[state.index];
+            const source = entry.catalog orelse continue;
+            if (source.parse == null) continue;
+            const body = state.body orelse continue;
+            var reason: []const u8 = "";
+            const parsed = self.parse(
+                self.kept.allocator(),
+                source.parse,
+                entry.shape,
+                body,
+                &reason,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Invalid => {
+                    notify.send(
+                        notify.ctx,
+                        .err,
+                        try scratch.print("the catalog of {s} cannot be read: {s}", .{ entry.name, reason }),
+                    );
+                    continue;
+                },
+            };
+            if (parsed.cut) notify.send(notify.ctx, .err, try cutText(scratch, entry.name));
+            state.remote = parsed.list;
+        }
     }
 
     fn abandon(self: *Catalogs, core: *Core, reason: []const u8) void {
@@ -1472,6 +1513,7 @@ pub const Catalogs = struct {
         };
         if (parsed.cut) notify.send(notify.ctx, .err, try cutText(scratch, name));
         state.remote = parsed.list;
+        if (request.parse != null) state.body = try self.kept.allocator().dupe(u8, got.body);
         if (state.path) |path| catalog.save(scratch, self.io, path, got) catch |err| {
             notify.send(
                 notify.ctx,
@@ -2716,6 +2758,115 @@ test "a corrupt global cache drops its etag and a failing custom parse emits a n
     try log.waitFor(.notice, 1);
     const req = try global_server.received();
     try testing.expect(std.mem.find(u8, req, "if-none-match") == null);
+}
+
+test "global catalog loads before cached provider parse and re-parses on refresh" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("XDG_CACHE_HOME", try tmp.dir.realPathFileAlloc(testing.io, ".", arena));
+
+    const initial_global =
+        \\{"upstream":{"models":{"m1":{"limit":{"context":1000,"output":100},"reasoning":true}}}}
+    ;
+    const updated_global =
+        \\{"upstream":{"models":{
+        \\  "m1":{"limit":{"context":1000,"output":100},"reasoning":true},
+        \\  "m2":{"limit":{"context":2000,"output":200},"reasoning":true}
+        \\}}}
+    ;
+    try catalog.save(
+        arena,
+        testing.io,
+        try catalog.cachePath(arena, &env, "models-dev"),
+        .{ .body = initial_global, .etag = "\"g1\"" },
+    );
+    try catalog.save(
+        arena,
+        testing.io,
+        try catalog.cachePath(arena, &env, "gw"),
+        .{ .body = "{\"drop\":{}}", .etag = "\"p1\"" },
+    );
+
+    var provider_server: catalog.TestServer = undefined;
+    try provider_server.start(testing.io, "HTTP/1.1 304 Not Modified\r\nconnection: close\r\n\r\n");
+    defer provider_server.deinit();
+    var global_server: catalog.TestServer = undefined;
+    try global_server.start(testing.io, okReply(updated_global, "etag: \"g2\"\r\n"));
+    defer global_server.deinit();
+
+    var builder: Registry.Builder = .{ .arena = arena };
+    const host = try extension.Host.create(testing.allocator, testing.io, &builder, .{});
+    defer host.destroy();
+    try host.setSettings(.{});
+    const script_code = try arena.print(
+        \\jig.providers.gw = {{
+        \\  url = "{s}",
+        \\  catalog = {{
+        \\    url = "models",
+        \\    parse = function(doc, cat)
+        \\      local out = {{}}
+        \\      for id, meta in pairs(cat.upstream or {{}}) do
+        \\        if not doc.drop[id] then
+        \\          out[id] = {{ id = id, context_window = meta.context_window, max_output = meta.max_output }}
+        \\        end
+        \\      end
+        \\      return out
+        \\    end,
+        \\  }},
+        \\}}
+        \\jig.models.catalog = {{ url = "{s}" }}
+    , .{ provider_server.url(), global_server.url() });
+    try host.loadSource(script_code, "@init.lua");
+    const settings = try host.readSettings(arena, .{});
+
+    var notices: std.ArrayList(protocol.Notice) = .empty;
+    var catalogs: Catalogs = undefined;
+    try catalogs.init(testing.allocator, arena, testing.io, &env, host, &settings, &.{}, &notices);
+    defer catalogs.deinit();
+    try testing.expectEqual(0, notices.items.len);
+    catalogs.model = "gw/m1";
+    var loaded = try config.build(arena, .{ .providers = catalogs.merged }, &env);
+    catalogs.loaded = &loaded;
+    try testing.expectEqual(1, loaded.models.len);
+    try testing.expectEqualStrings("m1", loaded.models[0].name);
+    try testing.expectEqual(1000, loaded.models[0].context_window);
+
+    var script: provider_testing.Scripted = .init(testing.io, &.{});
+    defer script.deinit();
+    const core = try Core.init(testing.allocator, testing.io, .{
+        .environ = .empty,
+        .providers = &.{.{ .name = "gw", .provider = script.asProvider() }},
+        .registry = &.empty,
+        .base_prompt = "",
+        .models = loaded.models,
+        .model = 0,
+        .cwd = "/work",
+    });
+    defer core.deinit();
+    try core.start();
+    defer core.stop();
+    var log: protocol_testing.EventLog(protocol.Message) = .{ .io = testing.io, .skip = protocol_testing.isState };
+    defer log.deinit();
+    const link = try core.connect(log.deliveries(), null);
+    defer link.close();
+    const root = try testing.allocator.dupe(u8, core.id);
+    _ = link.requests().send(.{ .id = 0, .method = .{ .subscribe = .{ .agent = root } } });
+    try log.waitFor(.response, 1);
+
+    catalogs.run(core);
+    try log.waitFor(.models, 1);
+    try core.choose("", "gw/m2", null);
+    try log.waitFor(.selection, 2);
+    const session = core.sessionWith("") orelse unreachable;
+    const chosen = (core.chosen(session) orelse unreachable).entry;
+    try testing.expectEqualStrings("m2", chosen.name);
+    try testing.expectEqual(2000, chosen.context_window);
+    try testing.expectEqual(200, chosen.max_output);
 }
 
 test "a publish that changes only models keeps the wait for a provider catalog" {

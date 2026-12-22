@@ -156,20 +156,26 @@ jig.providers["local-llm"] = {
 }
 ```
 
-For another JSON format, provide `parse(doc)`. It must return within 500 ms. Unlike other callbacks, `parse` receives only the decoded JSON document (no `ctx`) and returns a table of model names to model definitions:
+For another JSON format, provide `parse(doc, catalog)`. It must return within 500 ms. Unlike other callbacks, `parse` receives no `ctx`: it receives the decoded JSON document and a read-only view of the global model catalog from `jig.models.catalog`, and returns a table of model names to model definitions:
 
 ```lua
 jig.providers["my-gateway"].catalog = {
   url = "https://models.example/list.json",
-  parse = function(doc)
+  parse = function(doc, catalog)
     local models = {}
     for _, entry in ipairs(doc.models) do
-      models[entry.name] = { id = entry.slug, context_window = entry.context }
+      local base = catalog.anthropic and catalog.anthropic[entry.slug]
+      models[entry.name] = {
+        id = entry.slug,
+        context_window = entry.context or (base and base.context_window),
+      }
     end
     return models
   end,
 }
 ```
+
+`catalog[provider]` returns a table of text-capable models (`{ [id] = { id, context_window, max_output, cost, images, reasoning, levels, cache_ttl } }`) or `nil`, and `pairs(catalog)` iterates across providers. It is populated lazily from whatever `jig.models.catalog` provides and is valid only during the `parse` call. When `jig.models.catalog` refreshes with new data, Jig re-runs custom provider `parse` functions against the updated catalog.
 
 Catalog rules:
 

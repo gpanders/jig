@@ -8,6 +8,7 @@ const Core = @import("../core/core.zig").Core;
 const Surfaces = @import("../core/core.zig").Surfaces;
 const compaction = @import("../core/compaction.zig");
 const agents = @import("../prompt/agents.zig");
+const model_catalog = @import("../providers/catalog.zig");
 const config = @import("../providers/config.zig");
 const lua = @import("lua.zig");
 const LuaActor = @import("LuaActor.zig");
@@ -972,6 +973,7 @@ pub const Host = struct {
         c.lua_pushcclosure(state, callCancel, 1);
         c.lua_setfield(state, -2, "__close");
         c.lua_settop(state, -2);
+        registerBeforeMeta(state, catalog_meta, catalogIndex, catalogNewIndex, catalogPairs);
         c.lua_createtable(state, 0, 0);
         self.open_calls = c.luaL_ref(state, c.LUA_REGISTRYINDEX);
         c.lua_createtable(state, 0, 0);
@@ -1795,11 +1797,11 @@ pub const Host = struct {
         arena: Allocator,
         function: i32,
         body: []const u8,
+        global_meta: ?model_catalog.Metadata,
         reason: *[]const u8,
     ) error{ Invalid, OutOfMemory }![]const config.Model {
         const span = trace.begin("lua.catalog");
         defer span.end();
-        // Each level of nesting takes native stack when Lua gets the value.
         if (depth(body) > max_catalog_depth) {
             reason.* = std.fmt.comptimePrint("it is nested deeper than {d} levels", .{max_catalog_depth});
             return error.Invalid;
@@ -1818,7 +1820,12 @@ pub const Host = struct {
                 return error.Invalid;
             },
         };
-        var run: CatalogRun = .{ .arena = arena, .function = function, .value = value };
+        var run: CatalogRun = .{
+            .arena = arena,
+            .function = function,
+            .value = value,
+            .global_meta = global_meta,
+        };
         var work: Job = undefined;
         work.init(self, .rule, null);
         defer work.deinit();
@@ -1861,22 +1868,140 @@ pub const Host = struct {
         return deepest;
     }
 
+    const catalog_meta = "jig.model_catalog";
+
+    const CatalogView = struct {
+        meta: ?model_catalog.Metadata,
+    };
+
     const CatalogRun = struct {
         arena: Allocator,
         function: i32,
         value: std.json.Value,
+        global_meta: ?model_catalog.Metadata = null,
         models: []const config.Model = &.{},
 
         fn body(vm: *lua.Vm, self: *CatalogRun) void {
             const state = vm.state;
             _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
             lua.pushJson(state, self.value);
-            if (c.lua_pcallk(state, 1, 1, 0, 0, null) != c.LUA_OK) {
+            var view: ?*CatalogView = null;
+            const nargs: c_int = if (self.global_meta) |meta| blk: {
+                const raw = c.lua_newuserdatauv(state, @sizeOf(CatalogView), 0) orelse outOfMemory(state);
+                const ptr: *CatalogView = @ptrCast(@alignCast(raw));
+                ptr.* = .{ .meta = meta };
+                _ = c.luaL_setmetatable(state, catalog_meta);
+                view = ptr;
+                break :blk 2;
+            } else 1;
+            defer if (view) |ptr| {
+                ptr.meta = null;
+            };
+            if (c.lua_pcallk(state, nargs, 1, 0, 0, null) != c.LUA_OK) {
                 lua.raise(state, "catalog.parse: {s}", .{lua.string(state, -1) orelse "an error that is no text"});
             }
             self.models = readModelTable(state, self.arena, c.lua_gettop(state), "catalog.parse()");
         }
     };
+
+    fn checkCatalogView(state: State) model_catalog.Metadata {
+        const raw = c.luaL_checkudata(state, 1, catalog_meta) orelse lua.raise(state, "expected model catalog", .{});
+        const view: *CatalogView = @ptrCast(@alignCast(raw));
+        return view.meta orelse lua.raise(state, "model catalog is only valid during catalog.parse", .{});
+    }
+
+    fn catalogIndex(state_or_null: ?State) callconv(.c) c_int {
+        const state = state_or_null orelse return 0;
+        const meta = checkCatalogView(state);
+        const provider_name = lua.string(state, 2) orelse {
+            c.lua_pushnil(state);
+            return 1;
+        };
+        if (provider_name.len == 0 or !pushProviderCatalog(state, meta.entries, provider_name)) {
+            c.lua_pushnil(state);
+        }
+        return 1;
+    }
+
+    fn catalogNewIndex(state_or_null: ?State) callconv(.c) c_int {
+        const state = state_or_null orelse return 0;
+        lua.raise(state, "model catalog is read-only", .{});
+    }
+
+    fn catalogPairs(state_or_null: ?State) callconv(.c) c_int {
+        const state = state_or_null orelse return 0;
+        _ = checkCatalogView(state);
+        c.lua_pushinteger(state, 0);
+        c.lua_pushcclosure(state, catalogNext, 1);
+        c.lua_pushvalue(state, 1);
+        c.lua_pushnil(state);
+        return 3;
+    }
+
+    fn catalogNext(state_or_null: ?State) callconv(.c) c_int {
+        const state = state_or_null orelse return 0;
+        const meta = checkCatalogView(state);
+        const cursor_raw = c.lua_tointegerx(state, c.lua_upvalueindex(1), null);
+        var index: usize = if (cursor_raw > 0) @intCast(cursor_raw) else 0;
+        while (index < meta.entries.len) : (index += 1) {
+            const entry = meta.entries[index];
+            if (entry.non_text_output or entry.provider.len == 0) continue;
+            if (seenCatalogProvider(meta.entries[0..index], entry.provider)) continue;
+            c.lua_pushinteger(state, @intCast(index + 1));
+            c.lua_replace(state, c.lua_upvalueindex(1));
+            lua.pushString(state, entry.provider);
+            _ = pushProviderCatalog(state, meta.entries, entry.provider);
+            return 2;
+        }
+        c.lua_pushinteger(state, @intCast(meta.entries.len));
+        c.lua_replace(state, c.lua_upvalueindex(1));
+        c.lua_pushnil(state);
+        return 1;
+    }
+
+    fn seenCatalogProvider(entries: []const model_catalog.ModelMeta, provider_name: []const u8) bool {
+        for (entries) |entry| {
+            if (entry.non_text_output) continue;
+            if (std.mem.eql(u8, entry.provider, provider_name)) return true;
+        }
+        return false;
+    }
+
+    fn pushProviderCatalog(state: State, entries: []const model_catalog.ModelMeta, provider_name: []const u8) bool {
+        var count: usize = 0;
+        for (entries) |entry| {
+            if (!entry.non_text_output and std.mem.eql(u8, entry.provider, provider_name)) count += 1;
+        }
+        if (count == 0) return false;
+        c.lua_createtable(state, 0, @intCast(@min(count, std.math.maxInt(c_int))));
+        for (entries) |entry| {
+            if (entry.non_text_output or !std.mem.eql(u8, entry.provider, provider_name)) continue;
+            lua.pushString(state, entry.id);
+            pushCatalogModel(state, entry);
+            c.lua_rawset(state, -3);
+        }
+        return true;
+    }
+
+    fn pushCatalogModel(state: State, entry: model_catalog.ModelMeta) void {
+        lua.push(state, .{
+            .id = entry.id,
+            .context_window = if (entry.context_window > 0) entry.context_window else null,
+            .max_output = entry.max_output,
+            .cost = entry.cost,
+            .images = entry.images,
+            .reasoning = entry.reasoning,
+            .levels = if (levelsNonEmpty(entry.levels)) entry.levels else null,
+            .cache_ttl = entry.cache_ttl,
+        });
+    }
+
+    fn levelsNonEmpty(levels: config.Levels) bool {
+        inline for (comptime @typeInfo(config.Levels).@"struct".field_names) |name| {
+            if (@field(levels, name) != null) return true;
+        }
+        return false;
+    }
 
     /// The table of auth sources at `index`, in no order.
     fn readSources(state: State, arena: Allocator, index: c_int) []const auth.Source {
@@ -10266,6 +10391,7 @@ test "provider catalog parse function builds models and survives round trip" {
             arena,
             gw.catalog.?.parse.?,
             "{\"models\":[{\"name\":\"a\",\"slug\":\"org/a\",\"window\":8192}]}",
+            .{},
             &reason,
         );
         try testing.expectEqual(1, parsed.len);
@@ -10274,21 +10400,24 @@ test "provider catalog parse function builds models and survives round trip" {
         try testing.expectEqual(8192, parsed[0].context_window);
         try testing.expectError(
             error.Invalid,
-            t.host.parseCatalog(arena, gw.catalog.?.parse.?, "{\"other\":1}", &reason),
+            t.host.parseCatalog(arena, gw.catalog.?.parse.?, "{\"other\":1}", .{}, &reason),
         );
         try testing.expect(reason.len > 0);
-        try testing.expectError(error.Invalid, t.host.parseCatalog(arena, gw.catalog.?.parse.?, "not json", &reason));
+        try testing.expectError(
+            error.Invalid,
+            t.host.parseCatalog(arena, gw.catalog.?.parse.?, "not json", .{}, &reason),
+        );
 
         const deep = try arena.alloc(u8, 200);
         @memset(deep[0..100], '[');
         @memset(deep[100..], ']');
-        try testing.expectError(error.Invalid, t.host.parseCatalog(arena, gw.catalog.?.parse.?, deep, &reason));
+        try testing.expectError(error.Invalid, t.host.parseCatalog(arena, gw.catalog.?.parse.?, deep, .{}, &reason));
         try testing.expectEqualStrings("it is nested deeper than 64 levels", reason);
         const quoted = try arena.print(
             "{{\"models\":[{{\"name\":\"{s}\\\"{s}\",\"slug\":\"s\"}}]}}",
             .{ deep[0..100], deep[0..100] },
         );
-        try testing.expectEqual(1, (try t.host.parseCatalog(arena, gw.catalog.?.parse.?, quoted, &reason)).len);
+        try testing.expectEqual(1, (try t.host.parseCatalog(arena, gw.catalog.?.parse.?, quoted, .{}, &reason)).len);
 
         try t.host.setSettings(read);
         try t.loadClean(
@@ -10304,11 +10433,116 @@ test "provider catalog parse function builds models and survives round trip" {
                     arena,
                     entry.catalog.?.parse.?,
                     "{\"models\":[{\"name\":\"b\"}]}",
+                    .{},
                     &reason,
                 )).len,
             );
             try testing.expectEqual(gw.catalog.?.parse.?, entry.catalog.?.parse.?);
         };
+    }
+}
+
+test "provider catalog parse receives lazy read-only global catalog" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const arena = t.dir.arena();
+        try t.host.setSettings(.{});
+        try t.loadClean(
+            \\saved_catalog = nil
+            \\jig.providers.gw = {
+            \\  url = "https://gw.example/v1/",
+            \\  catalog = {
+            \\    url = "models",
+            \\    parse = function(doc, cat)
+            \\      saved_catalog = cat
+            \\      assert(cat.unknown == nil)
+            \\      assert(cat.audio_only == nil)
+            \\      local ok, ro_err = pcall(function() cat.alpha = {} end)
+            \\      assert(not ok and ro_err:find("read-only", 1, true))
+            \\      local providers = {}
+            \\      for name, list in pairs(cat) do
+            \\        providers[name] = list
+            \\      end
+            \\      assert(providers.alpha ~= nil and providers.beta ~= nil)
+            \\      assert(providers.audio_only == nil)
+            \\      local big = cat.alpha.big
+            \\      assert(big.id == "big")
+            \\      assert(big.context_window == 200000)
+            \\      assert(big.max_output == 64000)
+            \\      assert(big.images == true and big.reasoning == true)
+            \\      assert(big.cost.input == 3 and big.cost.output == 15)
+            \\      assert(big.levels.high == "high")
+            \\      assert(big.cache_ttl == 300)
+            \\      assert(cat.alpha.speech == nil)
+            \\      local plain = cat.beta.plain
+            \\      assert(plain.context_window == nil and plain.max_output == nil)
+            \\      assert(plain.cost == nil and plain.levels == nil and plain.cache_ttl == nil)
+            \\      assert(plain.images == false and plain.reasoning == false)
+            \\      local out = {}
+            \\      for id, meta in pairs(cat.alpha) do
+            \\        if not doc.drop[id] then
+            \\          out[id] = { id = id, context_window = meta.context_window }
+            \\        end
+            \\      end
+            \\      return out
+            \\    end,
+            \\  },
+            \\}
+        );
+        const read = try t.host.readSettings(arena, .{});
+        const meta: model_catalog.Metadata = .{ .entries = &.{
+            .{
+                .provider = "alpha",
+                .id = "big",
+                .context_window = 200_000,
+                .max_output = 64_000,
+                .cost = .{ .input = 3, .output = 15, .cache_read = 0.3, .cache_write = 3.75 },
+                .images = true,
+                .reasoning = true,
+                .levels = .{ .high = "high" },
+                .cache_ttl = 300,
+            },
+            .{
+                .provider = "beta",
+                .id = "plain",
+            },
+            .{
+                .provider = "alpha",
+                .id = "speech",
+                .non_text_output = true,
+            },
+            .{
+                .provider = "alpha",
+                .id = "small",
+                .context_window = 32_000,
+            },
+            .{
+                .provider = "audio_only",
+                .id = "tts",
+                .non_text_output = true,
+            },
+        } };
+        var reason: []const u8 = "";
+        const parsed = try t.host.parseCatalog(
+            arena,
+            read.providers[0].catalog.?.parse.?,
+            "{\"drop\":{\"small\":true}}",
+            meta,
+            &reason,
+        );
+        try testing.expectEqual(1, parsed.len);
+        try testing.expectEqualStrings("big", parsed[0].name);
+        try testing.expectEqual(200_000, parsed[0].context_window);
+
+        try t.loadClean(
+            \\local ok, err = pcall(function() return saved_catalog.alpha end)
+            \\assert(not ok and err:find("only valid during catalog.parse", 1, true))
+        );
     }
 }
 
@@ -10333,7 +10567,7 @@ test "jig.models.catalog round-trips and keeps the functions of jig.models" {
         try testing.expectEqualStrings("https://list.example/api.json", read.models.catalog.?.url);
         try testing.expectEqualStrings("all", read.models.catalog.?.headers[0].value);
         var reason: []const u8 = "";
-        const parsed = try t.host.parseCatalog(arena, read.models.catalog.?.parse.?, "{}", &reason);
+        const parsed = try t.host.parseCatalog(arena, read.models.catalog.?.parse.?, "{}", null, &reason);
         try testing.expectEqual(0, parsed.len);
         try testing.expectEqual(1, t.host.parse_refs.items.len);
 
