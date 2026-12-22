@@ -973,3 +973,45 @@ test "tab bar expands to 2 centered OSC 66 rows with full-height hit-testing whe
     try testing.expectEqual(Hit{ .tab = 0 }, drawn.layout.hitAt(1, r0.col + 2).?);
     try testing.expectEqual(@as(?Hit, null), drawn.layout.hitAt(2, r0.col + 2));
 }
+
+test "tab bar places status dots at 1-column width matching pulsing dots" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var cache: ui_icons.Icons = .init(testing.allocator);
+    defer cache.deinit();
+    cache.native_animation = true;
+
+    const owner: vxfw.Widget = .{ .userdata = undefined, .drawFn = undefined };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena,
+        .min = .{},
+        .max = .{ .width = 80, .height = 2 },
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+    const tabs = [_]Tab{
+        .{ .label = "Jobs", .states = .{ .jobs = true }, .current = true },
+        .{ .label = "Blocked", .states = .{ .blocked = true }, .current = false },
+    };
+    var scroll: u16 = 0;
+    const drawn = try draw(ctx, 80, .{
+        .tabs = &tabs,
+        .theme = &themes.default,
+        .palette = &.{},
+        .icons = &cache,
+        .width_method = .wcwidth,
+        .now_ms = 0,
+        .scroll = &scroll,
+        .hovered = null,
+        .dragging = null,
+        .widget = owner,
+    });
+    const r0 = drawn.layout.rects[0];
+    const r1 = drawn.layout.rects[1];
+    const jobs_img = drawn.surface.readCell(r0.col + 1, 0).image.?;
+    const blocked_img = drawn.surface.readCell(r1.col + 1, 0).image.?;
+    try testing.expectEqual(@as(?u16, 1), jobs_img.options.size.?.cols);
+    try testing.expectEqual(@as(?u16, 1), blocked_img.options.size.?.cols);
+}
