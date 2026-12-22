@@ -4,7 +4,8 @@ This documentation explains how to install, use, configure, and extend Jig. Star
 
 | Page | Covers |
 | --- | --- |
-| [Getting started](getting-started.md) | Installation, command-line options, sessions, restarts, and queued prompts. |
+| [Getting started](getting-started.md) | Installation, sessions, restarts, and queued prompts. |
+| [Command line](cli.md) | Commands, options, and controlling a session from a script with `jig session`: JSON output, exit statuses, and wait conditions. |
 | [Configuration](configuration.md) | Models, thinking levels, providers, credentials, MCP servers, compaction, context files, skills, and child agents. |
 | [Tools and hooks](tools-and-hooks.md) | Custom tools, built-in tools, tool replacement, hooks, notices, usage, and JSON helpers. |
 | [Library](library.md) | Files, paths, commands, hashes, and random values for extensions. |

@@ -42,28 +42,7 @@ Jig has two UIs:
 
 Both UIs can show the same session at the same time.
 
-## Command-line options
-
-| Command | Behavior |
-| --- | --- |
-| `jig` | Start a new session in the working directory. |
-| `jig -c`, `jig --continue` | Resume the most recent non-empty session for the working directory. |
-| `jig --no-session` | Run without saving the session to disk. |
-| `jig --model <name>` | Select the starting model (`provider/name` or unambiguous `name`). For a new session, Jig exits and lists the known models when the name matches none, or more than one. |
-| `jig --thinking <level>` | Set the starting thinking level: `off`, `low`, `medium`, `high`, or `max`. |
-| `jig --no-init` | Start without loading `init.lua`. |
-| `jig -h`, `jig --help` | Print the commands and options, then exit. An unknown option prints an error and exits with status 1. |
-| `jig serve [options]` | Run only the core. UIs attach through its socket. Accepts `--session <id>` to resume a saved session. The core runs until a client sends `stop`. |
-| `jig serve --stdio [options]` | Run only the core, with a client on standard input and output. The core ends once that client and every UI on its socket disconnected. |
-| `jig --log-file <path>` | Write the core's standard error (including structured logs and panics) to `<path>`. Structured logs also append to `$XDG_STATE_HOME/jig/jig.log` (or `~/.local/state/jig/jig.log`, rotated at 10 MiB to `.1`). Set `JIG_LOG` to `off`, `err`, `warn`, `info`, or `debug` to override the log level (defaults to `info`). |
-| `jig attach <session> [options]` | Attach the TUI to a running core with session ID `<session>`, or resume that saved session from disk in its original directory. |
-| `jig attach fd://<n> [options]` | Attach the TUI to a core on socket file descriptor `<n>` (`>= 3`). When the core is a child of the TUI's process, the TUI reads its `pid` file after attaching so it can collect its exit status. Additional options apply if the TUI starts a replacement core. |
-| `jig attach unix://<path> [options]` | Attach the TUI to the core that listens on the socket at the absolute path `<path>`. |
-| `jig session <subcommand> [options]` | Inspect and control live cores over their Unix sockets without the TUI: `ls`, `start`, `status`, `inspect`, `send`, `tail`, `wait`, `events`, `interrupt`, `title`, `restart`, `stop`, and `rpc`. Targets accept an exact session ID, unique substring, `SESSION/N` for a child agent, or `unix://PATH`. Pass `--json` for structured JSON output (or NDJSON from `events`). Exit code `124` indicates a `--timeout` expiry. Run `jig session --help` for full usage. |
-| `jig auth login <provider\|mcp:server>` | Store a provider API key and the values its URL and headers use, or run OAuth 2.1 login for an MCP server. |
-| `jig auth logout <provider\|mcp:server>` | Remove stored credentials for a provider or MCP server. |
-| `jig docs [topic...]` | Open the installed docs in a web browser, at the search results for `topic`. |
-| `jig web [options] [-- CORE ARGS...]` | Serve the built-in browser UI over localhost (`127.0.0.1`). Connects to all live and saved sessions, or scopes to a single target with `--attach <session\|unix://PATH>`. |
+See [Command line](cli.md) for all commands and options.
 
 ## Sessions and restarts
 

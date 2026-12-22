@@ -1,0 +1,113 @@
+# Command line
+
+This page lists the `jig` commands and their options. It also explains how to control a session from a script.
+
+## Commands and options
+
+| Command | Behavior |
+| --- | --- |
+| `jig` | Start a new session in the working directory. |
+| `jig -c`, `jig --continue` | Resume the most recent non-empty session for the working directory. |
+| `jig --no-session` | Run without saving the session to disk. |
+| `jig --model <name>` | Select the starting model (`provider/name` or unambiguous `name`). For a new session, Jig exits and lists the known models when the name matches none, or more than one. |
+| `jig --thinking <level>` | Set the starting thinking level: `off`, `low`, `medium`, `high`, or `max`. |
+| `jig --no-init` | Start without loading `init.lua`. |
+| `jig -h`, `jig --help` | Print the commands and options, then exit. An unknown option prints an error and exits with status 1. |
+| `jig serve [options]` | Run only the core. UIs attach through its socket. Accepts `--session <id>` to resume a saved session. The core runs until a client sends `stop`. |
+| `jig serve --stdio [options]` | Run only the core, with a client on standard input and output. The core ends once that client and every UI on its socket disconnected. |
+| `jig --log-file <path>` | Write the core's standard error (including structured logs and panics) to `<path>`. Structured logs also append to `$XDG_STATE_HOME/jig/jig.log` (or `~/.local/state/jig/jig.log`, rotated at 10 MiB to `.1`). Set `JIG_LOG` to `off`, `err`, `warn`, `info`, or `debug` to override the log level (defaults to `info`). |
+| `jig attach <session> [options]` | Attach the TUI to a running core with session ID `<session>`, or resume that saved session from disk in its original directory. |
+| `jig attach fd://<n> [options]` | Attach the TUI to a core on socket file descriptor `<n>` (`>= 3`). When the core is a child of the TUI's process, the TUI reads its `pid` file after attaching so it can collect its exit status. Additional options apply if the TUI starts a replacement core. |
+| `jig attach unix://<path> [options]` | Attach the TUI to the core that listens on the socket at the absolute path `<path>`. |
+| `jig session <subcommand> [options]` | Inspect and control live cores over their Unix sockets without the TUI: `ls`, `start`, `status`, `inspect`, `send`, `tail`, `wait`, `events`, `interrupt`, `title`, `restart`, `stop`, and `rpc`. Targets accept an exact session ID, unique substring, `SESSION/N` for a child agent, or `unix://PATH`. Pass `--json` for structured JSON output (or NDJSON from `events`). Exit code `124` indicates a `--timeout` expiry. See [Control sessions from a script](#control-sessions-from-a-script). |
+| `jig auth login <provider\|mcp:server>` | Store a provider API key and the values its URL and headers use, or run OAuth 2.1 login for an MCP server. |
+| `jig auth logout <provider\|mcp:server>` | Remove stored credentials for a provider or MCP server. |
+| `jig docs [topic...]` | Open the installed docs in a web browser, at the search results for `topic`. |
+| `jig web [options] [-- CORE ARGS...]` | Serve the built-in browser UI over localhost (`127.0.0.1`). Connects to all live and saved sessions, or scopes to a single target with `--attach <session\|unix://PATH>`. |
+
+## Control sessions from a script
+
+`jig session` starts, prompts, inspects, and stops cores without a UI. Use it in scripts and to test a configuration, a tool, or a hook. To write a client that stays connected, see [Protocol](protocol.md).
+
+### Example
+
+This script starts a core, sends a prompt, prints the reply and the output of each tool, and stops the core:
+
+```sh
+id=$(jig session start --cwd "$PWD" --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["id"])')
+jig session send "$id" "Run the tests" --wait --timeout 300
+jig session tail "$id" --tools
+jig session stop "$id"
+```
+
+`jig session start` returns when the core accepts connections. If the core cannot start, the command prints the core's error and exits with status 1.
+
+`TARGET` is a session ID, a unique part of one, `SESSION/N` for child agent `N`, or `unix://PATH`. Run `jig session <subcommand> --help` for all options.
+
+### Exit status
+
+| Status | Meaning |
+| --- | --- |
+| `0` | The command succeeded. This includes a run that failed: read `reason` and `error`. |
+| `1` | The command or its request failed. Standard error has the reason. |
+| `2` | The arguments are not valid. |
+| `124` | The `--timeout` expired. |
+
+### JSON output
+
+With `--json`, a command prints one line of JSON. An empty string means that there is no value, unless the value can be `null`.
+
+| Command | Fields |
+| --- | --- |
+| `ls` | An array of objects with `id`, `cwd`, `title`, `preview`, `state`, `activity`, `jobs`, `live`, `locked`, and `socket`. `live` is true for a running core. `locked` is true for a saved session that another process has open. `socket` is `null` for a saved session. |
+| `start` | `id`, `cwd`, `title`, `preview`, `state`, `activity`, `jobs`, `socket`, and `pid`. |
+| `status` | The fields of `start` without `pid`. |
+| `inspect` | `socket`, `session`, `details`, `usage`, `agents`, `jobs`, and `dialogs`. `session` has `id`, `cwd`, `model`, and `level`. `--full` adds the model list and job results. |
+| `send` | `id`, `agent`, `submitted`, and `bytes`. `--wait` adds `reason`, `reply`, `error`, `running_agents`, `running_jobs`, and `open_dialogs`. |
+| `tail` | `session`, `agent`, and `turns`. See [Turns](#turns). |
+| `wait` | `target`, `reason`, `reply`, `error`, `running_agents`, `running_jobs`, and `open_dialogs`. |
+| `interrupt` | `agent` and `interrupted`. |
+| `title` | `agent` and `title`. |
+| `restart` | `id`, `outcome`, and `reason`. `outcome` is `restarting`, `pending`, `cancelled`, or `reloaded`. `reason` explains a `pending` restart. |
+| `stop` | `id` and `stopped`. |
+
+These fields have the same meaning in each command:
+
+- `id` is the session ID.
+- `state` is `idle`, `running`, `waiting` (a dialog is open), or `failed`. `ls` also uses `saved`.
+- `activity` is the current activity, the open dialog's activity, or the error of a failed run.
+- `jobs` is the number of running background jobs. In `inspect`, it is the list of jobs.
+- `reply` is the agent's last reply during the wait.
+- `error` is the error of the agent's last run, or `null`.
+
+`events` and `rpc` do not have `--json`, because they always print protocol messages. `protocol-reference.md` in the installed documentation describes these messages and the objects in `inspect`.
+
+#### Turns
+
+Each item of `turns` has these fields:
+
+| Field | Value |
+| --- | --- |
+| `role` | `user`, `assistant`, or `post`. |
+| `text` | The text of the prompt, reply, or post. |
+| `name`, `origin`, `from` | For a post: its name, the kind of sender, and the ID of the agent that sent it. |
+| `time` | Unix time in milliseconds. |
+| `tools` | The reply's tool calls. Empty without `--tools`. |
+
+Each item of `tools` has `id`, `name`, `summary`, `result_summary`, `output`, and `is_error`. `summary` is the one-line label of the call. `output` is the text that the tool returned.
+
+A run that calls tools has several `assistant` turns: one for each reply. `tail` prints the last 4 turns by default. Use `--turns` to change that.
+
+### Wait for a condition
+
+`wait --until COND` and `send --wait --until COND` block until the condition is true. `reason` is the condition that ended the wait.
+
+| Condition | True when |
+| --- | --- |
+| `quiescent` | The agent and its child agents are idle, no background job runs, and no dialog is open. The default of `wait`. |
+| `idle` | The agent is idle. Its child agents and jobs can still run. |
+| `dialog` | A dialog is open. |
+| `failed` | The agent's last run failed. |
+| `any` | A dialog is open, the agent's last run failed, or no agent or job runs. The default of `send --wait`. |
+
+`send --wait` ignores the state from before the prompt. `wait` returns at once if the condition is already true. Set `--timeout` in a script, because both commands wait without a limit by default.

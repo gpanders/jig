@@ -2,7 +2,7 @@
 
 The bundled terminal UI attaches with the name `"tui"`.
 
-Run `jig` to start a new session in the terminal UI. `jig -c` resumes the most recent non-empty session in the working directory, and `jig attach <session>` attaches to a live core or resumes a saved session. [Getting started](getting-started.md#command-line-options) lists every option.
+Run `jig` to start a new session in the terminal UI. `jig -c` resumes the most recent non-empty session in the working directory, and `jig attach <session>` attaches to a live core or resumes a saved session. [Command line](cli.md) lists every option.
 
 ## Sessions
 
