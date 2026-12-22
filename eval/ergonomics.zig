@@ -1,5 +1,5 @@
 const std = @import("std");
-const Session = @import("ergonomics/Session.zig");
+const Session = @import("Session.zig");
 const Episode = @import("ergonomics/Episode.zig");
 const Report = @import("ergonomics/Report.zig");
 const trials = @import("ergonomics/trials.zig");

@@ -1,5 +1,5 @@
 const std = @import("std");
-const Session = @import("Session.zig");
+const Session = @import("../Session.zig");
 const Episode = @import("Episode.zig");
 const Report = @import("Report.zig");
 const Io = std.Io;

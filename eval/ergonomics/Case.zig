@@ -16,7 +16,7 @@ seconds: u32 = 90,
 turns: u32 = 12,
 requirement: enum { none, read, edit, cwd, job, fanout, mcp, mcp_bounds, nested } = .none,
 const std = @import("std");
-const Session = @import("Session.zig");
+const Session = @import("../Session.zig");
 const Case = @This();
 
 pub fn matches(self: Case, sessions: []const Session) bool {

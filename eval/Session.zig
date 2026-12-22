@@ -1,5 +1,5 @@
 const std = @import("std");
-const Journal = @import("../../src/session/Journal.zig");
+const Journal = @import("../src/session/Journal.zig");
 const testing = std.testing;
 const Session = @This();
 

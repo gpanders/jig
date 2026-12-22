@@ -1,5 +1,5 @@
 const std = @import("std");
-const Session = @import("Session.zig");
+const Session = @import("../Session.zig");
 const Episode = @This();
 
 pub const Kind = enum {

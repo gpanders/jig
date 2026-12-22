@@ -1,5 +1,5 @@
 const std = @import("std");
-const Session = @import("Session.zig");
+const Session = @import("../Session.zig");
 const Episode = @import("Episode.zig");
 
 test "continuation needs the exact next offset on the next turn" {

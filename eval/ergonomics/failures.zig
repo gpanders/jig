@@ -1,5 +1,5 @@
 const std = @import("std");
-const Session = @import("Session.zig");
+const Session = @import("../Session.zig");
 const Episode = @import("Episode.zig");
 
 test "failure distinguishes shell exit, timeout and missing results" {
