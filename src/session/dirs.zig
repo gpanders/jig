@@ -172,6 +172,116 @@ pub const Summary = struct {
         gpa.free(self.preview);
         if (self.vars.len > 0) gpa.free(self.vars);
     }
+
+    fn dupe(self: Summary, gpa: Allocator) Allocator.Error!Summary {
+        const id = try gpa.dupe(u8, self.id);
+        errdefer gpa.free(id);
+        const cwd = try gpa.dupe(u8, self.cwd);
+        errdefer gpa.free(cwd);
+        const title = try gpa.dupe(u8, self.title);
+        errdefer gpa.free(title);
+        const preview = try gpa.dupe(u8, self.preview);
+        errdefer gpa.free(preview);
+        const vars: []u8 = if (self.vars.len > 0) try gpa.dupe(u8, self.vars) else &.{};
+        return .{
+            .id = id,
+            .cwd = cwd,
+            .mtime_ms = self.mtime_ms,
+            .title = title,
+            .preview = preview,
+            .vars = vars,
+            .locked = self.locked,
+        };
+    }
+};
+
+/// Caches parsed session summaries across repeated `listWithOptions` calls,
+/// keyed by directory and filename and validated against file stat metadata.
+pub const SummaryCache = struct {
+    entries: std.StringHashMapUnmanaged(Cached) = .empty,
+    generation: u64 = 0,
+    scans: usize = 0,
+
+    const Cached = struct {
+        inode: Io.File.INode,
+        size: u64,
+        mtime_ns: i96,
+        dir_cwd: []u8,
+        summary: ?Summary,
+        generation: u64,
+
+        fn deinit(self: Cached, gpa: Allocator) void {
+            gpa.free(self.dir_cwd);
+            if (self.summary) |item| item.deinit(gpa);
+        }
+    };
+
+    pub fn deinit(self: *SummaryCache, gpa: Allocator) void {
+        var iter = self.entries.iterator();
+        while (iter.next()) |entry| {
+            gpa.free(entry.key_ptr.*);
+            entry.value_ptr.deinit(gpa);
+        }
+        self.entries.deinit(gpa);
+        self.* = undefined;
+    }
+
+    fn put(
+        self: *SummaryCache,
+        gpa: Allocator,
+        key: []const u8,
+        stat: Io.File.Stat,
+        dir_cwd: []const u8,
+        summary: ?Summary,
+        generation: u64,
+    ) Allocator.Error!void {
+        const cwd_copy = try gpa.dupe(u8, dir_cwd);
+        errdefer gpa.free(cwd_copy);
+        const summary_copy: ?Summary = if (summary) |item| try item.dupe(gpa) else null;
+        errdefer if (summary_copy) |item| item.deinit(gpa);
+
+        const next: Cached = .{
+            .inode = stat.inode,
+            .size = stat.size,
+            .mtime_ns = stat.mtime.nanoseconds,
+            .dir_cwd = cwd_copy,
+            .summary = summary_copy,
+            .generation = generation,
+        };
+        if (self.entries.getPtr(key)) |existing| {
+            existing.deinit(gpa);
+            existing.* = next;
+            return;
+        }
+        const owned_key = try gpa.dupe(u8, key);
+        errdefer gpa.free(owned_key);
+        try self.entries.putNoClobber(gpa, owned_key, next);
+    }
+
+    fn pruneStale(self: *SummaryCache, gpa: Allocator, generation: u64) void {
+        var stale: std.ArrayList([]const u8) = .empty;
+        defer stale.deinit(gpa);
+        var iter = self.entries.iterator();
+        while (iter.next()) |entry| {
+            if (entry.value_ptr.generation != generation) {
+                stale.append(gpa, entry.key_ptr.*) catch return;
+            }
+        }
+        for (stale.items) |key| {
+            if (self.entries.fetchRemove(key)) |removed| {
+                gpa.free(removed.key);
+                removed.value.deinit(gpa);
+            }
+        }
+    }
+};
+
+/// Options for `listWithOptions`.
+pub const ListOptions = struct {
+    cache: ?*SummaryCache = null,
+    skip_ids: ?*const std.StringHashMapUnmanaged(void) = null,
+    skipped_mtimes: ?*std.StringHashMapUnmanaged(i64) = null,
+    skipped_mtimes_alloc: ?Allocator = null,
 };
 
 pub fn freeSummaries(gpa: Allocator, summaries: []const Summary) void {
@@ -297,12 +407,14 @@ fn lastRecordedCwd(arena: Allocator, io: Io, root_path: []const u8, sid: []const
     return null;
 }
 
+const scan_read_buf_bytes = 64 * 1024;
+
 fn scanLastCwd(arena: Allocator, io: Io, dir: Io.Dir, name: []const u8) Allocator.Error!?[]const u8 {
     const file = dir.openFile(io, name, .{ .mode = .read_only }) catch return null;
     defer file.close(io);
-    var read_buf: [4096]u8 = undefined;
+    const read_buf = try arena.alloc(u8, scan_read_buf_bytes);
     var reader: SessionReader = undefined;
-    reader.init(arena, io, file, name, &read_buf) catch return null;
+    reader.init(arena, io, file, name, read_buf) catch return null;
     defer reader.deinit(arena);
     var line: Io.Writer.Allocating = .init(arena);
     var last: ?[]const u8 = null;
@@ -741,21 +853,41 @@ fn formatSnippet(arena: Allocator, text: []const u8, match_pos: usize) Allocator
 /// When `cwd` is non-null, lists only that project's directory.
 /// Returns an empty slice when the target directory does not exist.
 pub fn list(gpa: Allocator, io: Io, root_path: []const u8, cwd: ?[]const u8) ![]Summary {
+    return listWithOptions(gpa, io, root_path, cwd, .{});
+}
+
+/// Lists non-empty saved sessions under `root_path`, newest first, reusing
+/// `options.cache` for unchanged files and skipping reads for `options.skip_ids`.
+pub fn listWithOptions(
+    gpa: Allocator,
+    io: Io,
+    root_path: []const u8,
+    cwd: ?[]const u8,
+    options: ListOptions,
+) ![]Summary {
     var results: std.ArrayList(Summary) = .empty;
     errdefer {
         for (results.items) |item| item.deinit(gpa);
         results.deinit(gpa);
     }
+    const read_buf = try gpa.alloc(u8, scan_read_buf_bytes);
+    defer gpa.free(read_buf);
+
+    if (options.cache) |cache| cache.generation += 1;
+
     if (cwd) |project| {
         const dir = openDirExisting(io, root_path, project) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => return try results.toOwnedSlice(gpa),
             else => return err,
         };
         defer dir.close(io);
-        try scanDir(gpa, io, dir, &results);
+        try scanDir(gpa, io, dir, project, &results, read_buf, options);
     } else {
         const root_dir = Io.Dir.cwd().openDir(io, root_path, .{ .iterate = true }) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir => return try results.toOwnedSlice(gpa),
+            error.FileNotFound, error.NotDir => {
+                if (options.cache) |cache| cache.pruneStale(gpa, cache.generation);
+                return try results.toOwnedSlice(gpa);
+            },
             else => return err,
         };
         defer root_dir.close(io);
@@ -764,8 +896,9 @@ pub fn list(gpa: Allocator, io: Io, root_path: []const u8, cwd: ?[]const u8) ![]
             if (entry.kind != .directory) continue;
             const sub = root_dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
             defer sub.close(io);
-            try scanDir(gpa, io, sub, &results);
+            try scanDir(gpa, io, sub, entry.name, &results, read_buf, options);
         }
+        if (options.cache) |cache| cache.pruneStale(gpa, cache.generation);
     }
     std.sort.heap(Summary, results.items, {}, summaryNewer);
     return try results.toOwnedSlice(gpa);
@@ -776,37 +909,92 @@ fn summaryNewer(_: void, a: Summary, b: Summary) bool {
     return std.mem.order(u8, a.id, b.id) == .gt;
 }
 
-fn scanDir(gpa: Allocator, io: Io, dir: Io.Dir, results: *std.ArrayList(Summary)) !void {
+fn scanDir(
+    gpa: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    dir_label: []const u8,
+    results: *std.ArrayList(Summary),
+    read_buf: []u8,
+    options: ListOptions,
+) !void {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir_cwd: ?[]const u8 = if (dir.readFile(io, "path", &path_buf)) |raw| blk: {
         const trimmed = std.mem.trim(u8, raw, " \t\r\n");
         break :blk if (trimmed.len > 0) trimmed else null;
     } else |_| null;
+    var key_buf: [std.fs.max_path_bytes]u8 = undefined;
     var entries = dir.iterate();
     while (try entries.next(io)) |entry| {
-        if (sessionId(entry.name) == null or replaced(io, dir, entry.name)) continue;
-        const summary = (try summarizeFile(gpa, io, dir, entry.name, dir_cwd)) orelse continue;
-        results.append(gpa, summary) catch |err| {
-            summary.deinit(gpa);
+        const sid = sessionId(entry.name) orelse continue;
+        if (replaced(io, dir, entry.name)) continue;
+        const stat = dir.statFile(io, entry.name, .{}) catch continue;
+        const cache_key: ?[]const u8 = if (options.cache != null)
+            std.mem.print(&key_buf, "{s}\x00{s}", .{ dir_label, entry.name }) catch null
+        else
+            null;
+        if (options.skip_ids) |skip| if (skip.contains(sid)) {
+            if (options.cache) |cache| if (cache_key) |key| if (cache.entries.getPtr(key)) |cached| {
+                cached.generation = cache.generation;
+            };
+            if (options.skipped_mtimes) |mtimes| if (options.skipped_mtimes_alloc) |alloc| {
+                const mtime_ms: i64 = @intCast(@divTrunc(stat.mtime.nanoseconds, std.time.ns_per_ms));
+                if (mtimes.getPtr(sid)) |existing| {
+                    existing.* = mtime_ms;
+                } else {
+                    const owned_sid = try alloc.dupe(u8, sid);
+                    try mtimes.put(alloc, owned_sid, mtime_ms);
+                }
+            };
+            continue;
+        };
+        if (options.cache) |cache| if (cache_key) |key| if (cache.entries.getPtr(key)) |cached| {
+            if (cached.inode == stat.inode and
+                cached.size == stat.size and
+                cached.mtime_ns == stat.mtime.nanoseconds and
+                std.mem.eql(u8, cached.dir_cwd, dir_cwd orelse ""))
+            {
+                cached.generation = cache.generation;
+                if (cached.summary) |saved| {
+                    var copy = try saved.dupe(gpa);
+                    copy.locked = isLocked(io, dir, entry.name);
+                    results.append(gpa, copy) catch |err| {
+                        copy.deinit(gpa);
+                        return err;
+                    };
+                }
+                continue;
+            }
+        };
+        const summary = try summarizeFileWithStat(gpa, io, dir, entry.name, stat, dir_cwd, read_buf);
+        if (options.cache) |cache| {
+            cache.scans += 1;
+            if (cache_key) |key| {
+                try cache.put(gpa, key, stat, dir_cwd orelse "", summary, cache.generation);
+            }
+        }
+        const found = summary orelse continue;
+        results.append(gpa, found) catch |err| {
+            found.deinit(gpa);
             return err;
         };
     }
 }
 
-fn summarizeFile(
+fn summarizeFileWithStat(
     gpa: Allocator,
     io: Io,
     dir: Io.Dir,
     name: []const u8,
+    stat: Io.File.Stat,
     dir_cwd: ?[]const u8,
+    read_buf: []u8,
 ) Allocator.Error!?Summary {
-    const stat = dir.statFile(io, name, .{}) catch return null;
     const file = dir.openFile(io, name, .{ .mode = .read_only }) catch return null;
     defer file.close(io);
 
-    var read_buf: [4096]u8 = undefined;
     var session_reader: SessionReader = undefined;
-    try session_reader.init(gpa, io, file, name, &read_buf);
+    try session_reader.init(gpa, io, file, name, read_buf);
     defer session_reader.deinit(gpa);
     const reader = session_reader.interface();
     var line: Io.Writer.Allocating = .init(gpa);
@@ -1828,4 +2016,146 @@ test "list returns persisted session vars from plain and sealed journals" {
     defer freeSummaries(testing.allocator, plain_items);
     try testing.expectEqual(@as(usize, 1), plain_items.len);
     try testing.expectEqualStrings("{\"project\":\"/repo\"}", plain_items[0].vars);
+}
+
+test "SummaryCache reuses unchanged files, refreshes lock state, invalidates on change, and prunes deleted files" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const state = try Io.Dir.path.join(arena, &.{ base, "sessions" });
+    const proj = try Io.Dir.path.join(arena, &.{ base, "ws" });
+    try Io.Dir.cwd().createDirPath(io, proj);
+
+    const dir = try openDir(io, state, proj);
+    defer dir.close(io);
+
+    const sid1 = "20260103T060000-abcdef01";
+    const sid2 = "20260103T070000-abcdef02";
+    const sid_empty = "20260103T080000-abcdef03";
+    {
+        var j1: Journal = undefined;
+        try j1.create(io, dir, sid1, proj);
+        _ = try j1.user(.{ .text = "first" }, 10);
+        j1.close();
+        var j2: Journal = undefined;
+        try j2.create(io, dir, sid2, proj);
+        _ = try j2.user(.{ .text = "second" }, 20);
+        j2.close();
+        var j3: Journal = undefined;
+        try j3.create(io, dir, sid_empty, proj);
+        j3.close();
+    }
+
+    var cache: SummaryCache = .{};
+    defer cache.deinit(testing.allocator);
+
+    const first = try listWithOptions(testing.allocator, io, state, null, .{ .cache = &cache });
+    defer freeSummaries(testing.allocator, first);
+    try testing.expectEqual(@as(usize, 2), first.len);
+    try testing.expectEqual(@as(usize, 3), cache.scans);
+
+    const second = try listWithOptions(testing.allocator, io, state, null, .{ .cache = &cache });
+    defer freeSummaries(testing.allocator, second);
+    try testing.expectEqual(@as(usize, 2), second.len);
+    try testing.expectEqual(@as(usize, 3), cache.scans);
+
+    {
+        const locked_file = try dir.openFile(io, sid1 ++ Journal.extension, .{
+            .mode = .read_write,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+        });
+        defer locked_file.close(io);
+        const third = try listWithOptions(testing.allocator, io, state, null, .{ .cache = &cache });
+        defer freeSummaries(testing.allocator, third);
+        try testing.expectEqual(@as(usize, 3), cache.scans);
+        var saw_locked = false;
+        for (third) |item| {
+            if (std.mem.eql(u8, item.id, sid1)) {
+                try testing.expect(item.locked);
+                saw_locked = true;
+            } else {
+                try testing.expect(!item.locked);
+            }
+        }
+        try testing.expect(saw_locked);
+    }
+
+    {
+        var reopened: Journal = undefined;
+        var loaded = try reopened.open(testing.allocator, io, dir, sid1, null);
+        defer loaded.deinit(testing.allocator);
+        try reopened.setTitle("updated");
+        reopened.close();
+    }
+    const fourth = try listWithOptions(testing.allocator, io, state, null, .{ .cache = &cache });
+    defer freeSummaries(testing.allocator, fourth);
+    try testing.expectEqual(@as(usize, 4), cache.scans);
+    for (fourth) |item| {
+        if (std.mem.eql(u8, item.id, sid1)) {
+            try testing.expectEqualStrings("updated", item.title);
+        }
+    }
+
+    try dir.deleteFile(io, sid2 ++ Journal.extension);
+    const fifth = try listWithOptions(testing.allocator, io, state, null, .{ .cache = &cache });
+    defer freeSummaries(testing.allocator, fifth);
+    try testing.expectEqual(@as(usize, 1), fifth.len);
+    try testing.expectEqual(@as(usize, 4), cache.scans);
+    try testing.expectEqual(@as(usize, 2), cache.entries.count());
+}
+
+test "listWithOptions skips disk reads for skip_ids and records their file mtimes" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const state = try Io.Dir.path.join(arena, &.{ base, "sessions" });
+    const proj = try Io.Dir.path.join(arena, &.{ base, "ws" });
+    try Io.Dir.cwd().createDirPath(io, proj);
+
+    const dir = try openDir(io, state, proj);
+    defer dir.close(io);
+
+    const sid1 = "20260104T060000-abcdef01";
+    const sid2 = "20260104T070000-abcdef02";
+    {
+        var j1: Journal = undefined;
+        try j1.create(io, dir, sid1, proj);
+        _ = try j1.user(.{ .text = "live session" }, 10);
+        j1.close();
+        var j2: Journal = undefined;
+        try j2.create(io, dir, sid2, proj);
+        _ = try j2.user(.{ .text = "saved session" }, 20);
+        j2.close();
+    }
+    const stat1 = try dir.statFile(io, sid1 ++ Journal.extension, .{});
+    const expected_mtime: i64 = @intCast(@divTrunc(stat1.mtime.nanoseconds, std.time.ns_per_ms));
+
+    var skip: std.StringHashMapUnmanaged(void) = .empty;
+    try skip.put(arena, sid1, {});
+    var mtimes: std.StringHashMapUnmanaged(i64) = .empty;
+    var cache: SummaryCache = .{};
+    defer cache.deinit(testing.allocator);
+
+    const items = try listWithOptions(testing.allocator, io, state, null, .{
+        .cache = &cache,
+        .skip_ids = &skip,
+        .skipped_mtimes = &mtimes,
+        .skipped_mtimes_alloc = arena,
+    });
+    defer freeSummaries(testing.allocator, items);
+    try testing.expectEqual(@as(usize, 1), items.len);
+    try testing.expectEqualStrings(sid2, items[0].id);
+    try testing.expectEqual(@as(usize, 1), cache.scans);
+    try testing.expectEqual(@as(?i64, expected_mtime), mtimes.get(sid1));
 }

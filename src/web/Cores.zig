@@ -399,6 +399,7 @@ sessions_root: ?[]const u8,
 first: ?First = null,
 started: Locked(std.ArrayList(*SpawnedCore)) = .init(.empty),
 open_lock: Locked(void) = .init({}),
+summary_cache: Locked(session_dirs.SummaryCache) = .init(.{}),
 changed: Io.Event = .unset,
 
 pub fn init(
@@ -437,6 +438,7 @@ pub fn close(self: *Cores) u8 {
         const code = core.closeAndDestroy();
         if (i == 0) first_code = code;
     }
+    self.summary_cache.inner.deinit(gpa);
     gpa.free(self.base_args);
     self.* = undefined;
     return first_code;
@@ -489,6 +491,7 @@ pub fn prepareReload(self: *Cores, arena: Allocator) !ReloadHandover {
         gpa.destroy(core);
     }
 
+    self.summary_cache.inner.deinit(gpa);
     gpa.free(self.base_args);
     self.* = undefined;
     return .{ .cores = kept.items, .files = files.items };
@@ -848,26 +851,8 @@ pub fn liveStatusJson(self: *Cores, arena: Allocator) ![]const u8 {
 
 fn collectSessions(self: *Cores, arena: Allocator, show_all: bool, cwd: []const u8) ![]SessionJson {
     var by_id: std.array_hash_map.String(SessionJson) = .empty;
-
-    if (self.sessions_root) |root| {
-        const saved = try session_dirs.list(self.gpa, self.io, root, null);
-        defer session_dirs.freeSummaries(self.gpa, saved);
-        for (saved) |summary| {
-            const id = try arena.dupe(u8, summary.id);
-            try by_id.put(arena, id, .{
-                .id = id,
-                .cwd = try arena.dupe(u8, summary.cwd),
-                .vars = .{ .text = if (summary.vars.len > 0) try arena.dupe(u8, summary.vars) else "" },
-                .mtime_ms = summary.mtime_ms,
-                .preview = try arena.dupe(u8, summary.preview),
-                .title = try arena.dupe(u8, summary.title),
-                .locked = summary.locked,
-                .live = null,
-                .activity = null,
-                .older_core = false,
-            });
-        }
-    }
+    var skip_ids: std.StringHashMapUnmanaged(void) = .empty;
+    var skipped_mtimes: std.StringHashMapUnmanaged(i64) = .empty;
 
     const now_ms = Io.Clock.real.now(self.io).toMilliseconds();
     const live_cores = try runtime.liveCores(arena, self.io, self.runtime_parent);
@@ -882,28 +867,70 @@ fn collectSessions(self: *Cores, arena: Allocator, show_all: bool, cwd: []const 
             if (v.text.len > 0) try arena.dupe(u8, v.text) else ""
         else
             "";
+        const id = try arena.dupe(u8, info.id);
+        try by_id.put(arena, id, .{
+            .id = id,
+            .cwd = try arena.dupe(u8, info.cwd),
+            .vars = .{ .text = live_vars },
+            .mtime_ms = now_ms,
+            .preview = try arena.dupe(u8, info.preview),
+            .title = try arena.dupe(u8, info.title),
+            .locked = false,
+            .live = st.state,
+            .activity = activity,
+            .older_core = false,
+        });
+        if (info.preview.len > 0 and info.cwd.len > 0) {
+            try skip_ids.put(arena, id, {});
+        }
+    }
 
-        if (by_id.getPtr(info.id)) |entry| {
-            entry.live = st.state;
-            entry.activity = activity;
-            if (entry.preview.len == 0 and info.preview.len > 0) entry.preview = try arena.dupe(u8, info.preview);
-            entry.title = try arena.dupe(u8, info.title);
-            if (entry.cwd.len == 0 and info.cwd.len > 0) entry.cwd = try arena.dupe(u8, info.cwd);
-            if (live_vars.len > 0) entry.vars = .{ .text = live_vars };
-        } else {
-            const id = try arena.dupe(u8, info.id);
-            try by_id.put(arena, id, .{
-                .id = id,
-                .cwd = try arena.dupe(u8, info.cwd),
-                .vars = .{ .text = live_vars },
-                .mtime_ms = now_ms,
-                .preview = try arena.dupe(u8, info.preview),
-                .title = try arena.dupe(u8, info.title),
-                .locked = false,
-                .live = st.state,
-                .activity = activity,
-                .older_core = false,
+    if (self.sessions_root) |root| {
+        const saved = blk: {
+            const guard = self.summary_cache.lock(self.io);
+            defer guard.unlock(self.io);
+            break :blk try session_dirs.listWithOptions(self.gpa, self.io, root, null, .{
+                .cache = guard.value,
+                .skip_ids = &skip_ids,
+                .skipped_mtimes = &skipped_mtimes,
+                .skipped_mtimes_alloc = arena,
             });
+        };
+        defer session_dirs.freeSummaries(self.gpa, saved);
+        for (saved) |summary| {
+            if (by_id.getPtr(summary.id)) |entry| {
+                entry.mtime_ms = summary.mtime_ms;
+                entry.locked = summary.locked;
+                if (entry.preview.len == 0 and summary.preview.len > 0) {
+                    entry.preview = try arena.dupe(u8, summary.preview);
+                }
+                if (entry.cwd.len == 0 and summary.cwd.len > 0) {
+                    entry.cwd = try arena.dupe(u8, summary.cwd);
+                }
+                if (entry.vars.text.len == 0 and summary.vars.len > 0) {
+                    entry.vars = .{ .text = try arena.dupe(u8, summary.vars) };
+                }
+            } else {
+                const id = try arena.dupe(u8, summary.id);
+                try by_id.put(arena, id, .{
+                    .id = id,
+                    .cwd = try arena.dupe(u8, summary.cwd),
+                    .vars = .{ .text = if (summary.vars.len > 0) try arena.dupe(u8, summary.vars) else "" },
+                    .mtime_ms = summary.mtime_ms,
+                    .preview = try arena.dupe(u8, summary.preview),
+                    .title = try arena.dupe(u8, summary.title),
+                    .locked = summary.locked,
+                    .live = null,
+                    .activity = null,
+                    .older_core = false,
+                });
+            }
+        }
+        var mtime_iter = skipped_mtimes.iterator();
+        while (mtime_iter.next()) |item| {
+            if (by_id.getPtr(item.key_ptr.*)) |entry| {
+                entry.mtime_ms = item.value_ptr.*;
+            }
         }
     }
 
