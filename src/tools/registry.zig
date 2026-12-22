@@ -321,9 +321,18 @@ pub const Registry = struct {
     /// Runs the `tool_call` hooks. Returns the result of a blocked call, or
     /// null when every hook allows it.
     pub fn checkCall(self: *const Registry, notify: ?tools.Notify, arena: Allocator, made: Call) ?tools.Result {
+        if (made.abort) |abort| {
+            if (abort.isSet()) return tools.plainResult(arena, "not run: aborted by user", true);
+        }
         for (self.hooks) |hook| {
             const allow = hook.tool_call orelse continue;
+            if (made.abort) |abort| {
+                if (abort.isSet()) return tools.plainResult(arena, "not run: aborted by user", true);
+            }
             const reason = allow(hook.ctx, arena, made) catch |err| {
+                if (err == error.Interrupted) {
+                    return tools.plainResult(arena, "not run: aborted by user", true);
+                }
                 failed(notify, hook, "tool_call", err, null);
                 return tools.fail(arena, "not run: the hook {s} failed in tool_call", .{hook.name});
             };
@@ -1204,6 +1213,14 @@ const BrokenHook = struct {
     const guard: Hook = .{ .name = "guard", .tool_call = check };
     const redact: Hook = .{ .name = "redact", .tool_result = change };
 
+    fn interrupted(_: ?*anyopaque, _: Allocator, _: Call) anyerror!?[]const u8 {
+        return error.Interrupted;
+    }
+
+    fn timedOut(_: ?*anyopaque, _: Allocator, _: Call) anyerror!?[]const u8 {
+        return error.TimedOut;
+    }
+
     /// Allows the call, as the user interrupts it.
     fn allowLate(ctx: ?*anyopaque, _: Allocator, _: Call) anyerror!?[]const u8 {
         const dir: *tools.TestDir = @ptrCast(@alignCast(ctx.?));
@@ -1225,6 +1242,55 @@ test "a call that was interrupted while its hooks ran does not start" {
     try testing.expect(result.is_error);
     try testing.expectEqualStrings("not run: aborted by user", result.text);
     try testing.expectEqual(0, counted.ran);
+}
+
+test "aborted call skips tool_call hooks and interrupted hook emits no notice" {
+    var dir = try tools.TestDir.init(testing.io);
+    defer dir.deinit();
+    var notices: Notices = .{};
+    defer notices.deinit();
+    const notify_sink = notices.notify();
+    var ctx = dir.context();
+    ctx.runtime = tools.Runtime.fromNotify(&notify_sink);
+
+    var counted: BrokenHook = .{};
+    var seen: TestHook = .{};
+    var skipped: Registry.Builder = try .init(dir.arena());
+    try skipped.register(.{
+        .name = "bash",
+        .description = "",
+        .parameters_json = "{}",
+        .ctx = &counted,
+        .execute = BrokenHook.count,
+    });
+    try skipped.hook(seen.hook());
+    dir.abort.set(testing.io);
+    const pre_aborted = skipped.registry().call(ctx, dir.arena(), "bash", "{}");
+    try testing.expect(pre_aborted.is_error);
+    try testing.expectEqualStrings("not run: aborted by user", pre_aborted.text);
+    try testing.expectEqual(0, counted.ran);
+    try testing.expectEqual(0, seen.blocked);
+    try testing.expectEqual(0, notices.texts.items.len);
+
+    dir.abort.reset();
+    var interrupted: Registry.Builder = try .init(dir.arena());
+    try interrupted.register(counted.tool());
+    try interrupted.hook(.{ .name = "guard", .tool_call = BrokenHook.interrupted });
+    const mid_aborted = interrupted.registry().call(ctx, dir.arena(), "count", "{}");
+    try testing.expect(mid_aborted.is_error);
+    try testing.expectEqualStrings("not run: aborted by user", mid_aborted.text);
+    try testing.expectEqual(0, counted.ran);
+    try testing.expectEqual(0, notices.texts.items.len);
+
+    var timed: Registry.Builder = try .init(dir.arena());
+    try timed.register(counted.tool());
+    try timed.hook(.{ .name = "slow", .tool_call = BrokenHook.timedOut });
+    const expired = timed.registry().call(ctx, dir.arena(), "count", "{}");
+    try testing.expect(expired.is_error);
+    try testing.expectEqualStrings("not run: the hook slow failed in tool_call", expired.text);
+    try testing.expectEqual(0, counted.ran);
+    try testing.expectEqual(1, notices.texts.items.len);
+    try testing.expectEqualStrings("the hook slow failed in tool_call: TimedOut", notices.texts.items[0]);
 }
 
 test "a hook changes the prompt of a request, blocks a call, changes a result and runs when a run ends" {

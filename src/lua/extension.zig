@@ -7357,7 +7357,7 @@ const HookRun = struct {
         self: *HookRun,
         comptime pushes: fn (self: *HookRun, state: State) u16,
         comptime reads: fn (self: *HookRun, state: State, results: c_int) void,
-    ) error{Lua}!void {
+    ) error{ Lua, Interrupted, TimedOut }!void {
         const Steps = struct {
             fn start(ctx: *anyopaque, state: State) ?u16 {
                 return pushes(@ptrCast(@alignCast(ctx)), state);
@@ -7368,7 +7368,6 @@ const HookRun = struct {
             pub const cleanup = HookRun.cleanup;
         };
         const host = self.hook.host;
-        // The hook fails, so nothing waits for its dialog.
         errdefer if (self.wait) |id| {
             host.dropWait(id);
             self.wait = null;
@@ -7378,10 +7377,18 @@ const HookRun = struct {
         defer work.deinit();
         host.runWith(&work, Steps, self) catch |err| {
             if (self.diagnostics) |d| d.set(work.message());
+            if (work.request.stopped) |stop| return switch (stop) {
+                .interrupted => error.Interrupted,
+                .timed_out => error.TimedOut,
+            };
             return err;
         };
-        // Treat caught interrupts/timeouts as failures for call-controlling hooks.
-        if (self.call != null and work.request.stopped != null) return error.Lua;
+        if (self.call != null) {
+            if (work.request.stopped) |stop| return switch (stop) {
+                .interrupted => error.Interrupted,
+                .timed_out => error.TimedOut,
+            };
+        }
     }
 };
 
@@ -14733,6 +14740,9 @@ test "a tool_call hook that catches the interrupt stops before its dialog" {
         var t: TestHost = undefined;
         try t.init(io, .{});
         defer t.deinit();
+        t.host.cwd = t.dir.root;
+        var notices: Notices = .{};
+        defer notices.deinit();
         var fake: FakeDialoger = .{ .io = io };
         defer fake.deinit();
         t.host.core = fake.coreHooks();
@@ -14740,16 +14750,76 @@ test "a tool_call hook that catches the interrupt stops before its dialog" {
             \\ran = false
             \\jig.tool { name = "act", execute = function() ran = true end }
             \\jig.on("tool_call", function()
-            \\  pcall(function() while true do end end)
+            \\  pcall(function()
+            \\    assert(jig.fs.write('started', ''))
+            \\    while true do end
+            \\  end)
             \\  return jig.ui.dialog { items = { { text = "Act?", options = { "Yes" } } } }
             \\end)
         );
+        const notify_sink = notices.sink();
+        var ctx = t.dir.context();
+        ctx.runtime = tools.Runtime.fromNotify(&notify_sink);
+        const Caller = struct {
+            reg: registry.Registry,
+            ctx: tools.Context,
+            arena: Allocator,
+            result: tools.Result = .{ .text = "" },
+
+            const Self = @This();
+
+            fn run(self: *Self) void {
+                self.result = self.reg.call(self.ctx, self.arena, "act", "{}");
+            }
+        };
+        var caller: Caller = .{ .reg = t.builder.registry(), .ctx = ctx, .arena = t.dir.arena() };
+        var running = try io.concurrent(Caller.run, .{&caller});
+        errdefer {
+            t.dir.abort.set(io);
+            running.await(io);
+        }
+        try waitForFile(&t, "started");
         t.dir.abort.set(io);
-        const blocked = t.call("act", "{}");
-        try testing.expectEqualStrings("not run: the hook init.lua:3 failed in tool_call", blocked.text);
+        running.await(io);
+        try testing.expect(caller.result.is_error);
+        try testing.expectEqualStrings("not run: aborted by user", caller.result.text);
+        try testing.expectEqual(0, notices.lines.items.len);
         try testing.expectEqual(0, fake.opened.items.len);
         try testing.expectEqual(0, t.host.waits.inner.count());
         t.dir.abort.reset();
+        try t.loadClean("assert(not ran)");
+    }
+}
+
+test "a tool_call hook that times out reports TimedOut even when caught" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        t.host.vm.hook_cost = .fromMilliseconds(10);
+        var notices: Notices = .{};
+        defer notices.deinit();
+        try t.loadClean(
+            \\ran = false
+            \\jig.tool { name = "act", execute = function() ran = true end }
+            \\jig.on("tool_call", function()
+            \\  pcall(function() while true do end end)
+            \\end)
+        );
+        const notify_sink = notices.sink();
+        var ctx = t.dir.context();
+        ctx.runtime = tools.Runtime.fromNotify(&notify_sink);
+        const blocked = t.builder.registry().call(ctx, t.dir.arena(), "act", "{}");
+        try testing.expect(blocked.is_error);
+        try testing.expectEqualStrings("not run: the hook init.lua:3 failed in tool_call", blocked.text);
+        try testing.expectEqual(1, notices.lines.items.len);
+        try testing.expectEqualStrings(
+            "the hook init.lua:3 failed in tool_call: TimedOut",
+            notices.lines.items[0].text,
+        );
         try t.loadClean("assert(not ran)");
     }
 }
