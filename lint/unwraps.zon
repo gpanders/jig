@@ -60,7 +60,6 @@
         .{ .path = "tui/Workspace.zig", .unwraps = 5 },
         .{ .path = "tui/chrome.zig", .unwraps = 1 },
         .{ .path = "tui/keys.zig", .unwraps = 3 },
-        .{ .path = "tui/layout.zig", .unwraps = 1 },
         .{ .path = "tui/spinner.zig", .unwraps = 1 },
         .{ .path = "tui/text/markdown.zig", .unwraps = 7 },
         .{ .path = "tui/text/syntax.zig", .unwraps = 4 },

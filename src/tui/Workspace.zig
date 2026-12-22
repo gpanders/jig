@@ -31,9 +31,6 @@ vx: ?*vaxis.Vaxis = null,
 scaled_text: bool = false,
 
 pub const saved_max = 8;
-pub const min_pane_width = 20;
-/// A bar, four transcript rows and a prompt box of one line.
-pub const min_pane_height = 1 + 4 + 3;
 
 /// Where `tui.open_pane` puts the pane it opens.
 pub const Split = enum { vertical, horizontal, tab };
@@ -326,11 +323,12 @@ pub fn fits(
 ) !bool {
     if (width == 0 or height == 0) return true;
     const area = self.paneArea(screen_area);
-    for (self.tabs.items) |tab| {
+    for (self.tabs.items) |*tab| {
+        tab.layout.zoom(null);
         const placed = try tab.layout.place(gpa, area);
         defer gpa.free(placed);
         for (placed) |entry| {
-            if (entry.rect.width < min_pane_width or entry.rect.height < min_pane_height) return false;
+            if (entry.rect.width < layout.min_pane.width or entry.rect.height < layout.min_pane.height) return false;
         }
     }
     return true;
@@ -345,38 +343,8 @@ pub fn placement(
 ) ![]layout.Tree(*Pane).Placed {
     const area = self.paneArea(screen_area);
     const tab = self.currentTab();
-    if (tab.zoomed) {
-        const one = try gpa.alloc(layout.Tree(*Pane).Placed, 1);
-        one[0] = .{ .leaf = self.pane, .rect = area };
-        return one;
-    }
+    tab.layout.zoom(if (tab.zoomed) self.pane else null);
     return tab.layout.place(gpa, area);
-}
-
-/// The divider under `(col, row)` within `screen_area`, or null when zoomed
-/// or outside all split boundaries.
-pub fn dividerAt(
-    self: *const Workspace,
-    screen_area: layout.Rect,
-    col: i32,
-    row: i32,
-) ?layout.Tree(*Pane).Divider {
-    const tab = self.currentTab();
-    if (tab.zoomed or tab.layout.count() < 2 or col < 0 or row < 0) return null;
-    const area = self.paneArea(screen_area);
-    return tab.layout.dividerAt(area, @intCast(col), @intCast(row), min_pane_width, min_pane_height);
-}
-
-/// Writes vertical split divider rects of the current tab within `screen_area`
-/// into `out` and returns the filled slice.
-pub fn verticalDividers(
-    self: *const Workspace,
-    screen_area: layout.Rect,
-    out: []layout.Rect,
-) []layout.Rect {
-    const tab = self.currentTab();
-    if (tab.zoomed or tab.layout.count() < 2) return out[0..0];
-    return tab.layout.verticalDividers(self.paneArea(screen_area), out);
 }
 
 /// The pane under `(col, row)` while several panes show.
@@ -405,6 +373,7 @@ pub fn neighborPane(
     to: FocusTarget,
 ) !?*Pane {
     const tab = self.currentTab();
+    tab.layout.zoom(null);
     const placed = try tab.layout.place(gpa, self.paneArea(screen_area));
     defer gpa.free(placed);
     const from = for (placed, 0..) |entry, index| {
@@ -604,8 +573,8 @@ fn placePane(
             .layout = try .init(gpa, pane),
             .pane = pane,
         }),
-        .vertical => try self.currentTab().layout.split(gpa, self.pane, pane, .vertical),
-        .horizontal => try self.currentTab().layout.split(gpa, self.pane, pane, .horizontal),
+        .vertical => try self.currentTab().layout.split(gpa, self.pane, pane, .row),
+        .horizontal => try self.currentTab().layout.split(gpa, self.pane, pane, .column),
     }
     errdefer self.unplacePane(gpa, pane, split);
     try place_tw.check(.fits);

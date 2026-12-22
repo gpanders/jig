@@ -47,8 +47,8 @@ key_hints: []const KeyHint = &.{},
 last: ?vxfw.Surface = null,
 /// The panes of the frame being drawn.
 panes: []const Pane = &.{},
-/// Vertical split dividers drawn between side-by-side panes.
-dividers: []const Divider = &.{},
+/// The splits between the panes. Null for one pane.
+splits: ?Splits = null,
 /// The tabs in the top bar. None shows for fewer than two.
 tabs: []const Tab = &.{},
 /// Tab bar geometry from the last drawn frame.
@@ -105,10 +105,10 @@ pub const KeyHint = struct {
     more: bool = false,
 };
 
-/// One vertical split divider drawn between adjacent panes.
-pub const Divider = struct {
+/// Nested `SplitView`s that draw the separators and handle drags. The panes draw above them.
+pub const Splits = struct {
+    widget: vxfw.Widget,
     rect: layout.Rect,
-    active: bool = false,
 };
 
 pub const PaneBarState = enum {
@@ -728,6 +728,25 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
         self.hovered_tab = null;
         self.dragging_tab = null;
     }
+    if (self.splits) |splits| {
+        const rect = clip(splits.rect, bounds);
+        const visible = clip(rect, pane_bounds);
+        const split_size: vxfw.Size = .{ .width = rect.width, .height = rect.height };
+        const placed = try ctx.arena.alloc(vxfw.SubSurface, 1);
+        placed[0] = .{
+            .origin = .{ .row = 0, .col = 0 },
+            .surface = try splits.widget.draw(ctx.withConstraints(split_size, .fromSize(split_size))),
+        };
+        try children.append(ctx.arena, .{
+            .origin = .{ .row = visible.y, .col = visible.x },
+            .surface = .{
+                .size = .{ .width = visible.width, .height = visible.height },
+                .widget = self.widget(),
+                .buffer = &.{},
+                .children = placed,
+            },
+        });
+    }
     var hints_bottom: u16 = 0;
     var toast: ?vxfw.SubSurface = null;
     var pane_buttons: std.ArrayList(PaneButton) = .empty;
@@ -764,26 +783,6 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
                 .z_index = pill.z_index,
             };
         }
-    }
-    for (self.dividers) |divider| {
-        const rect = clip(divider.rect, pane_bounds);
-        if (rect.width == 0 or rect.height == 0) continue;
-        var bar = try vxfw.Surface.init(
-            ctx.arena,
-            self.widget(),
-            .{ .width = rect.width, .height = rect.height },
-        );
-        const style = if (divider.active) self.theme.scrollbar_drag else self.theme.border;
-        for (0..rect.height) |row| {
-            bar.writeCell(0, @intCast(row), .{
-                .char = .{ .grapheme = "│", .width = 1 },
-                .style = style,
-            });
-        }
-        try children.append(ctx.arena, .{
-            .origin = .{ .row = rect.y, .col = rect.x },
-            .surface = bar,
-        });
     }
     if (docked) |d| if (dock_height > 0) {
         const dock_origin: vxfw.Point = .{

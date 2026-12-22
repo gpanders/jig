@@ -253,17 +253,12 @@ pub const Tui = struct {
     mouse_shape: vaxis.Mouse.Shape = .default,
     /// Active wheel scroll target, held until wheel events pause.
     wheel: ?Wheel = null,
-    /// Active mouse drag on a split divider.
-    divider_drag: ?DividerDrag = null,
     /// Active mouse drag on a tab in the tab bar.
     tab_drag: ?TabDrag = null,
     /// Target split when the agent picker opens a new tab instead of replacing the current pane.
     agent_picker_split: ?Split = null,
-    /// Split divider rect currently under the mouse pointer.
-    hovered_divider: ?layout.Rect = null,
-    /// Timestamp and rect of the last divider press, for double-click equalize.
-    last_divider_click_ms: i64 = 0,
-    last_divider_click_rect: ?layout.Rect = null,
+    /// The last pressed split separator, for double-click equalize.
+    split_press: ?SplitPress = null,
     /// True when state changed since the last rendered frame.
     dirty: bool = true,
     /// True when an interactive or non-streaming event should render without waiting for the 60fps window.
@@ -753,29 +748,61 @@ pub const Tui = struct {
         self.dirty = true;
     }
 
-    const DividerDrag = struct {
-        divider: layout.Tree(*Pane).Divider,
-        moved: bool = false,
+    const SplitPress = struct {
+        split: *vxfw.SplitView,
+        ms: i64,
     };
 
-    const divider_double_click_ms: i64 = 400;
+    const split_double_click_ms: i64 = 400;
     const toast_ms: i64 = 1500;
     const toast_buffer_len = 128;
 
-    fn clearDividerState(self: *Tui) void {
-        self.divider_drag = null;
-        self.hovered_divider = null;
-        self.last_divider_click_rect = null;
+    /// Ends the hover, drag and double click of every split. Drops the last
+    /// frame, which can hold splits that no longer show.
+    fn clearSplitState(self: *Tui) void {
+        self.screen.last = null;
+        self.split_press = null;
+        for (self.workspace.tabs.items) |*tab| tab.layout.clearMouse();
     }
 
-    fn dividerCursor(axis: layout.Axis) vaxis.Mouse.Shape {
-        return if (axis == .vertical) .@"ew-resize" else .@"ns-resize";
+    /// Ends the hover and drag of each split of the current tab that is not in `hits`.
+    fn leaveSplits(self: *Tui, hits: []const vxfw.HitResult) !void {
+        const splits = try self.currentTab().layout.splits(self.gpa);
+        defer self.gpa.free(splits);
+        self.ctx.redraw = false;
+        for (splits) |split| {
+            const split_widget = split.widget();
+            for (hits) |hit| {
+                if (hit.widget.eql(split_widget)) break;
+            } else try split_widget.handleEvent(&self.ctx, .mouse_leave);
+        }
+        try self.runCommands();
+        if (self.ctx.redraw) {
+            self.dirty = true;
+            self.urgent_frame = true;
+        }
     }
 
-    fn sameRect(a: ?layout.Rect, b: ?layout.Rect) bool {
-        const ra = a orelse return b == null;
-        const rb = b orelse return false;
-        return std.meta.eql(ra, rb);
+    /// Shares the space of a split equally on the second press of a double click.
+    fn equalizeSplit(self: *Tui, mouse: vaxis.Mouse) !void {
+        if (mouse.type != .press) return;
+        const splits = try self.currentTab().layout.splits(self.gpa);
+        defer self.gpa.free(splits);
+        const split = for (splits) |split| {
+            if (split.drag == .pressed) break split;
+        } else {
+            self.split_press = null;
+            return;
+        };
+        const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
+        if (self.split_press) |last| if (last.split == split and now - last.ms <= split_double_click_ms) {
+            self.split_press = null;
+            split.drag = .none;
+            split.size = .{ .ratio = 0.5 };
+            self.dirty = true;
+            return;
+        };
+        self.split_press = .{ .split = split, .ms = now };
     }
 
     fn handlePaneBarMouse(self: *Tui, mouse: vaxis.Mouse) !bool {
@@ -837,7 +864,7 @@ pub const Tui = struct {
                     if (tab.layout.count() > 1) {
                         if (target != self.pane) try self.focusPane(target);
                         tab.zoomed = !tab.zoomed;
-                        self.clearDividerState();
+                        self.clearSplitState();
                         self.dirty = true;
                         self.urgent_frame = true;
                     }
@@ -855,94 +882,8 @@ pub const Tui = struct {
         return mouse.type == .motion;
     }
 
-    fn handleDividerMouse(self: *Tui, mouse: vaxis.Mouse) !bool {
-        if (mouse.col < 0 or mouse.row < 0) {
-            if (self.divider_drag != null and mouse.type == .release) {
-                self.divider_drag = null;
-                self.dirty = true;
-                self.urgent_frame = true;
-                return true;
-            }
-            return self.divider_drag != null;
-        }
-        const col: u16 = @intCast(mouse.col);
-        const row: u16 = @intCast(mouse.row);
-        if (self.divider_drag) |*drag| {
-            return self.continueDividerDrag(drag, mouse, col, row);
-        }
-        const area = self.screen.area(self.width, self.height);
-        const hit = self.workspace.dividerAt(area, mouse.col, mouse.row);
-        const hit_rect: ?layout.Rect = if (hit) |d| d.rect else null;
-        if (!sameRect(self.hovered_divider, hit_rect)) {
-            self.hovered_divider = hit_rect;
-            self.dirty = true;
-            self.urgent_frame = true;
-        }
-        const divider = hit orelse return false;
-        if (mouse.type == .press and mouse.button == .left) {
-            const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
-            const is_double = sameRect(self.last_divider_click_rect, divider.rect) and
-                now - self.last_divider_click_ms <= divider_double_click_ms;
-            if (is_double) {
-                self.last_divider_click_rect = null;
-                if (layout.Tree(*Pane).resetSplit(divider.node)) {
-                    self.screen.last = null;
-                    self.dirty = true;
-                    self.urgent_frame = true;
-                }
-                self.showShape(dividerCursor(divider.axis));
-                return true;
-            }
-            self.last_divider_click_ms = now;
-            self.last_divider_click_rect = divider.rect;
-            self.divider_drag = .{ .divider = divider };
-            self.showShape(dividerCursor(divider.axis));
-            self.dirty = true;
-            self.urgent_frame = true;
-            return true;
-        }
-        if (mouse.type == .motion) {
-            self.showShape(dividerCursor(divider.axis));
-            return true;
-        }
-        return false;
-    }
-
-    fn continueDividerDrag(self: *Tui, drag: *DividerDrag, mouse: vaxis.Mouse, col: u16, row: u16) !bool {
-        switch (mouse.type) {
-            .drag, .motion => {
-                const target = if (drag.divider.axis == .vertical) col else row;
-                drag.moved = true;
-                if (layout.Tree(*Pane).resizeDivider(drag.divider, target)) {
-                    self.screen.last = null;
-                }
-                self.hovered_divider = null;
-                self.showShape(dividerCursor(drag.divider.axis));
-                self.dirty = true;
-                self.urgent_frame = true;
-                return true;
-            },
-            .release => {
-                const was_moved = drag.moved;
-                const axis = drag.divider.axis;
-                self.divider_drag = null;
-                if (!was_moved and axis == .horizontal) {
-                    if (try self.paneAt(mouse)) |pane| if (pane != self.pane) try self.focusPane(pane);
-                }
-                const area = self.screen.area(self.width, self.height);
-                const hover = self.workspace.dividerAt(area, mouse.col, mouse.row);
-                self.hovered_divider = if (hover) |d| d.rect else null;
-                self.showShape(if (hover) |d| dividerCursor(d.axis) else .default);
-                self.dirty = true;
-                self.urgent_frame = true;
-                return true;
-            },
-            else => return true,
-        }
-    }
-
     fn resize(self: *Tui, size: vaxis.Winsize) !void {
-        self.clearDividerState();
+        self.clearSplitState();
         try self.vx.resize(self.gpa, self.tty.writer(), size);
         // Selection rows wrap at the old width.
         if (size.cols != self.width) {
@@ -1493,6 +1434,7 @@ pub const Tui = struct {
                             self.urgent_frame = true;
                         }
                         self.showShape(if (hover_state.hovered) .pointer else .default);
+                        try self.leaveSplits(&.{});
                         return true;
                     }
                     if (self.dialogs.hasModal()) {
@@ -1532,7 +1474,10 @@ pub const Tui = struct {
                         try self.route(mouse);
                         return true;
                     }
-                    if (try self.handleTabBarMouse(mouse)) return true;
+                    if (try self.handleTabBarMouse(mouse)) {
+                        try self.leaveSplits(&.{});
+                        return true;
+                    }
                     if (mouse.type == .press and mouse.button == .left and mouse.row >= 0 and mouse.col >= 0) {
                         switch (try self.dialogs.handleClick(@intCast(mouse.row), @intCast(mouse.col))) {
                             .none, .ignored => {},
@@ -1550,12 +1495,15 @@ pub const Tui = struct {
                             },
                         }
                     }
-                    if (try self.handleDividerMouse(mouse)) return true;
-                    if (try self.handlePaneBarMouse(mouse)) return true;
+                    if (try self.handlePaneBarMouse(mouse)) {
+                        try self.leaveSplits(&.{});
+                        return true;
+                    }
                     if (mouse.type == .press) {
                         if (try self.paneAt(mouse)) |pane| if (pane != self.pane) try self.focusPane(pane);
                     }
                     try self.route(mouse);
+                    try self.equalizeSplit(mouse);
                     try self.showSender();
                     try self.maybeLoadEarlier(self.pane);
                     if (self.dirty) self.urgent_frame = true;
@@ -2420,7 +2368,7 @@ pub const Tui = struct {
         if (self.wheel) |wheel| if (wheel.pane == pane) {
             self.wheel = null;
         };
-        self.clearDividerState();
+        self.clearSplitState();
         self.screen.last = null;
         var drop_err: ?anyerror = null;
         if (result.orphan) |old_feed| {
@@ -2461,7 +2409,7 @@ pub const Tui = struct {
             try open_pane_tw.check(.notify_refused);
             return self.notify("The screen has no room for another pane there");
         };
-        self.clearDividerState();
+        self.clearSplitState();
         self.screen.last = null;
         try open_pane_tw.check(.focus);
         if (opened.subscribe) |feed| try self.syncFeedRun(feed);
@@ -2707,7 +2655,7 @@ pub const Tui = struct {
                 images.retireAll(&feed.transcript.images, self.gpa, &self.vx, &self.retired_images);
             }
         }
-        self.clearDividerState();
+        self.clearSplitState();
         try self.showTab(tab_index);
     }
 
@@ -2727,7 +2675,7 @@ pub const Tui = struct {
     /// it in layout order. Closing the last pane of a tab closes the tab. The
     /// last pane of the last tab stays open.
     pub fn closePane(self: *Tui, pane: *Pane) !void {
-        self.clearDividerState();
+        self.clearSplitState();
         switch (try self.workspace.closePane(self.gpa, pane)) {
             .keep => return,
             .close_tab => return self.closeTab(),
@@ -2745,7 +2693,7 @@ pub const Tui = struct {
     }
 
     fn closeTabAt(self: *Tui, index: u16) !void {
-        self.clearDividerState();
+        self.clearSplitState();
         self.tab_drag = null;
         self.screen.dragging_tab = null;
         self.screen.hovered_tab = null;
@@ -2787,7 +2735,7 @@ pub const Tui = struct {
     fn showTab(self: *Tui, index: u16) !void {
         const pane = self.workspace.showTab(index);
         self.wheel = null;
-        self.clearDividerState();
+        self.clearSplitState();
         self.screen.last = null;
         self.clearCurrentTabUnseen();
         try self.focusPane(pane);
@@ -3703,8 +3651,12 @@ pub const Tui = struct {
     /// then it bubbles back out until one consumes it. An open dialog takes
     /// every mouse event.
     fn route(self: *Tui, mouse: vaxis.Mouse) !void {
-        if (mouse.row < 0 or mouse.col < 0) return;
+        if (mouse.row < 0 or mouse.col < 0) {
+            self.showShape(.default);
+            return self.leaveSplits(&.{});
+        }
         if (self.dialogs.hasModal()) {
+            try self.leaveSplits(&.{});
             for (self.workspace.panes.items) |pane| {
                 if (pane.feed.transcript.setToolActionHover(null)) self.dirty = true;
             }
@@ -3717,10 +3669,11 @@ pub const Tui = struct {
         var hits: std.ArrayList(vxfw.HitResult) = .empty;
         defer hits.deinit(self.gpa);
         try self.screen.hitTest(self.gpa, .{ .row = @intCast(mouse.row), .col = @intCast(mouse.col) }, &hits);
+        try self.leaveSplits(hits.items);
         self.ctx.consume_event = false;
         self.ctx.redraw = false;
         const docked = self.dialogs.hoverDocked(@intCast(mouse.row), @intCast(mouse.col));
-        const shape = self.screen.mouseShape(.{ .row = @intCast(mouse.row), .col = @intCast(mouse.col) }) orelse
+        var shape = self.screen.mouseShape(.{ .row = @intCast(mouse.row), .col = @intCast(mouse.col) }) orelse
             if (docked) .pointer else vaxis.Mouse.Shape.default;
         var prev_hover: ?struct { pane: *Pane, hover: View.JobHover } = null;
         var prev_tool_hover: ?struct {
@@ -3778,6 +3731,10 @@ pub const Tui = struct {
         }
         if (hits.items.len == 0) return;
         try vxfw.MouseHandler.dispatch(&self.ctx, hits.items, mouse);
+        if (self.ctx.consume_event) for (self.ctx.cmds.items) |command| switch (command) {
+            .set_mouse_shape => |commanded| shape = commanded,
+            else => {},
+        };
         try self.runCommands();
         if (self.ctx.consume_event and self.ctx.phase == .capturing) return;
         var chrome_changed = false;
@@ -5008,7 +4965,7 @@ pub const Tui = struct {
             self.height,
         );
         if (opened) |pane| {
-            self.clearDividerState();
+            self.clearSplitState();
             pane.feed.transcript.setSurface(heading, stored_ptr.parts);
             self.workspace.dropFrames(pane.feed);
             try self.showChrome();
@@ -5028,7 +4985,7 @@ pub const Tui = struct {
         }
         self.closeActionFlowIf(.pick_surface);
         while (self.workspace.firstPaneOnSurface(remove)) |pane| {
-            self.clearDividerState();
+            self.clearSplitState();
             switch (try self.workspace.closeAnyPane(gpa, pane)) {
                 .keep => {
                     try self.showAgent(pane, self.rootId());
@@ -5091,7 +5048,7 @@ pub const Tui = struct {
     }
 
     pub fn openSurface(self: *Tui, surface_id: []const u8, split: Split) !void {
-        self.clearDividerState();
+        self.clearSplitState();
         if (self.workspace.firstPaneOnSurface(surface_id)) |existing| {
             for (self.workspace.tabs.items, 0..) |tab, idx| {
                 if (tab.layout.contains(existing)) {
@@ -7050,7 +7007,7 @@ pub const Tui = struct {
                 const tab = self.currentTab();
                 if (tab.layout.count() == 1) return .passed;
                 tab.zoomed = !tab.zoomed;
-                self.clearDividerState();
+                self.clearSplitState();
                 self.dirty = true;
             },
             .restart => {
@@ -7364,24 +7321,16 @@ pub const Tui = struct {
                 .can_close = self.workspace.panes.items.len > 1,
             };
         }
-        var div_rects: [64]layout.Rect = undefined;
-        const vdivs = self.workspace.verticalDividers(self.screen.area(win.width, win.height), &div_rects);
-        const screen_divs = try arena.alloc(Screen.Divider, vdivs.len);
-        const active_rect: ?layout.Rect = if (self.divider_drag) |drag|
-            if (drag.divider.axis == .vertical) drag.divider.rect else null
-        else
-            self.hovered_divider;
-        for (vdivs, screen_divs) |rect, *out| {
-            const is_active = if (self.divider_drag) |drag|
-                drag.divider.axis == .vertical and drag.divider.index < drag.divider.node.split.children.items.len and
-                    rect.y == drag.divider.rect.y and rect.height == drag.divider.rect.height and
-                    rect.x >= drag.divider.pair_start and rect.x <= drag.divider.pair_start +| drag.divider.pair_size
-            else
-                sameRect(active_rect, rect);
-            out.* = .{ .rect = rect, .active = is_active };
+        const tab = self.currentTab();
+        for (try tab.layout.splits(arena)) |split| {
+            split.style = self.screen.theme.border;
+            split.active_style = self.screen.theme.scrollbar_drag;
         }
-        self.screen.dividers = screen_divs;
-        defer self.screen.dividers = &.{};
+        self.screen.splits = if (tab.layout.count() > 1) .{
+            .widget = tab.layout.widget(),
+            .rect = self.workspace.paneArea(self.screen.area(win.width, win.height)),
+        } else null;
+        defer self.screen.splits = null;
         const icon_gen_before = self.icons.generation;
         self.screen.tabs = if (self.workspace.tabs.items.len > 1) try self.tabBar(arena) else &.{};
         defer self.screen.tabs = &.{};
@@ -16182,11 +16131,29 @@ test "surface_removed drops surface, closes panes across tabs, and falls back to
     }
 }
 
+/// Sends a mouse event, then draws the next frame.
+fn mouseAndDraw(
+    tui: *Tui,
+    screen: *Fixture,
+    col: i16,
+    row: i16,
+    button: vaxis.Mouse.Button,
+    kind: vaxis.Mouse.Type,
+) !void {
+    try testing.expect(try tui.handle(.{
+        .mouse = .{ .col = col, .row = row, .button = button, .type = kind, .mods = .{} },
+    }));
+    try tui.draw(screen.win);
+}
+
 test "dragging a vertical split divider resizes panes, sets cursor shape, and double-click equalizes" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
+    var screen: Fixture = undefined;
+    try screen.init(30, 101);
+    defer screen.deinit();
     tui.width = 101;
     tui.height = 30;
     try harness.setSession("s1", "/tmp");
@@ -16197,29 +16164,27 @@ test "dragging a vertical split divider resizes panes, sets cursor shape, and do
     try testing.expectEqual(@as(u16, 50), before[0].rect.width);
     try testing.expectEqual(@as(u16, 50), before[1].rect.width);
 
-    const sendMouse = struct {
-        fn send(t: *Tui, col: i16, row: i16, button: vaxis.Mouse.Button, kind: vaxis.Mouse.Type) !void {
-            try testing.expect(try t.handle(.{
-                .mouse = .{ .col = col, .row = row, .button = button, .type = kind, .mods = .{} },
-            }));
-        }
-    }.send;
-
-    try sendMouse(tui, 50, 5, .none, .motion);
+    try tui.draw(screen.win);
+    try mouseAndDraw(tui, &screen, 50, 5, .none, .motion);
     try testing.expectEqual(vaxis.Mouse.Shape.@"ew-resize", tui.mouse_shape);
 
-    try sendMouse(tui, 50, 5, .left, .press);
-    try sendMouse(tui, 70, 5, .left, .drag);
-    try sendMouse(tui, 70, 5, .left, .release);
+    try mouseAndDraw(tui, &screen, 50, 5, .left, .press);
+    try mouseAndDraw(tui, &screen, 70, 5, .left, .drag);
+    try testing.expectEqual(vaxis.Mouse.Shape.@"ew-resize", tui.mouse_shape);
+    try mouseAndDraw(tui, &screen, 98, 5, .left, .drag);
+    try testing.expectEqual(vaxis.Mouse.Shape.@"ew-resize", tui.mouse_shape);
+    try testing.expectEqual(layout.min_pane.width, (try rectOf(tui, tui.pane)).width);
+    try mouseAndDraw(tui, &screen, 70, 5, .left, .drag);
+    try mouseAndDraw(tui, &screen, 70, 5, .left, .release);
 
     const after = try tui.placement(testing.allocator);
     defer testing.allocator.free(after);
     try testing.expectEqual(@as(u16, 70), after[0].rect.width);
     try testing.expectEqual(@as(u16, 30), after[1].rect.width);
 
-    try sendMouse(tui, 70, 5, .left, .press);
-    try sendMouse(tui, 70, 5, .left, .release);
-    try sendMouse(tui, 70, 5, .left, .press);
+    try mouseAndDraw(tui, &screen, 70, 5, .left, .press);
+    try mouseAndDraw(tui, &screen, 70, 5, .left, .release);
+    try mouseAndDraw(tui, &screen, 70, 5, .left, .press);
     const reset = try tui.placement(testing.allocator);
     defer testing.allocator.free(reset);
     try testing.expectEqual(@as(u16, 50), reset[0].rect.width);
@@ -16231,6 +16196,9 @@ test "dragging a horizontal split bar resizes panes while a plain click focuses 
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
+    var screen: Fixture = undefined;
+    try screen.init(30, 80);
+    defer screen.deinit();
     tui.width = 80;
     tui.height = 30;
     try harness.setSession("s1", "/tmp");
@@ -16245,30 +16213,88 @@ test "dragging a horizontal split bar resizes panes while a plain click focuses 
     const row_i16: i16 = @intCast(boundary);
     try testing.expectEqual(before[0].rect.height, boundary);
 
-    const sendMouse = struct {
-        fn send(t: *Tui, col: i16, row: i16, button: vaxis.Mouse.Button, kind: vaxis.Mouse.Type) !void {
-            try testing.expect(try t.handle(.{
-                .mouse = .{ .col = col, .row = row, .button = button, .type = kind, .mods = .{} },
-            }));
-        }
-    }.send;
-
-    try sendMouse(tui, 10, row_i16, .none, .motion);
+    try tui.draw(screen.win);
+    try mouseAndDraw(tui, &screen, 10, row_i16, .none, .motion);
     try testing.expectEqual(vaxis.Mouse.Shape.@"ns-resize", tui.mouse_shape);
 
-    try sendMouse(tui, 10, row_i16, .left, .press);
-    try sendMouse(tui, 10, row_i16, .left, .release);
+    try mouseAndDraw(tui, &screen, 10, row_i16, .left, .press);
+    try mouseAndDraw(tui, &screen, 10, row_i16, .left, .release);
     try testing.expectEqual(bottom, tui.pane);
 
-    tui.last_divider_click_rect = null;
-    try sendMouse(tui, 10, row_i16, .left, .press);
-    try sendMouse(tui, 10, row_i16 + 4, .left, .drag);
-    try sendMouse(tui, 10, row_i16 + 4, .left, .release);
+    tui.split_press = null;
+    try mouseAndDraw(tui, &screen, 10, row_i16, .left, .press);
+    try mouseAndDraw(tui, &screen, 10, row_i16 + 4, .left, .drag);
+    try mouseAndDraw(tui, &screen, 10, row_i16 + 4, .left, .release);
 
     const after = try tui.placement(testing.allocator);
     defer testing.allocator.free(after);
     try testing.expectEqual(boundary + 4, after[0].rect.height);
     try testing.expectEqual(before[1].rect.height - 4, after[1].rect.height);
+}
+
+test "a split separator is highlighted only under the mouse, and pane buttons on a split edge get clicks" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    var screen: Fixture = undefined;
+    try screen.init(30, 101);
+    defer screen.deinit();
+    tui.width = 101;
+    tui.height = 30;
+    try harness.setSession("s1", "/tmp");
+    try tui.openPane("s1/1", .vertical);
+    try tui.openPane("s1/2", .horizontal);
+    try tui.draw(screen.win);
+    const splits = try tui.currentTab().layout.splits(testing.allocator);
+    defer testing.allocator.free(splits);
+    const close = for (tui.screen.pane_buttons) |button| {
+        if (button.pane_index == 2 and button.action == .close) break button;
+    } else return error.TestUnexpectedResult;
+
+    try mouseAndDraw(tui, &screen, 50, 5, .none, .motion);
+    try testing.expect(splits[0].hovered);
+    try mouseAndDraw(tui, &screen, @intCast(close.col), @intCast(close.row), .none, .motion);
+    try testing.expect(!splits[0].hovered);
+    try testing.expectEqual(vaxis.Mouse.Shape.pointer, tui.mouse_shape);
+
+    try mouseAndDraw(tui, &screen, 50, 5, .left, .press);
+    try mouseAndDraw(tui, &screen, 40, 5, .left, .drag);
+    try mouseAndDraw(tui, &screen, 40, 29, .left, .release);
+    try mouseAndDraw(tui, &screen, 20, 5, .left, .drag);
+    try testing.expectEqual(40, (try rectOf(tui, tui.workspace.panes.items[0])).width);
+
+    try mouseAndDraw(tui, &screen, @intCast(close.col), @intCast(close.row), .left, .press);
+    try testing.expectEqual(2, tui.currentTab().layout.count());
+}
+
+test "a separator drag ends outside the window, and a zoom leaves no separator to press" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    var screen: Fixture = undefined;
+    try screen.init(30, 101);
+    defer screen.deinit();
+    tui.width = 101;
+    tui.height = 30;
+    try harness.setSession("s1", "/tmp");
+    try tui.openPane("s1/1", .vertical);
+    try tui.draw(screen.win);
+    const splits = try tui.currentTab().layout.splits(testing.allocator);
+    defer testing.allocator.free(splits);
+
+    try mouseAndDraw(tui, &screen, 50, 5, .left, .press);
+    try mouseAndDraw(tui, &screen, 40, 5, .left, .drag);
+    try mouseAndDraw(tui, &screen, -1, 5, .left, .release);
+    try testing.expectEqual(.none, splits[0].drag);
+    try testing.expectEqual(vaxis.Mouse.Shape.default, tui.mouse_shape);
+
+    try testing.expect(try tui.handle(ctrl('s')));
+    try harness.key('z');
+    try testing.expect(tui.currentTab().zoomed);
+    try mouseAndDraw(tui, &screen, 40, 5, .left, .press);
+    try testing.expectEqual(.none, splits[0].drag);
 }
 
 test "scaled_text expands tab bar and split pane headers to 2 rows with row-1 hit-testing" {
