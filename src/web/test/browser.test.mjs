@@ -1068,29 +1068,34 @@ test("mobile header keeps title readable, surfaces menu in viewport, and pane he
   }
 });
 
-test("surfaces menu trash button confirms before deleting a surface and closes its pane", { skip }, async () => {
+test("surfaces menu and pane header trash buttons confirm before deleting a surface and close its pane", { skip }, async () => {
   await load();
   await evaluate(`send(0, ${JSON.stringify('lua jig.ui.surfaces.set("trash-a", { title = "Alpha Surface", body = "alpha" }, { persist = true }); jig.ui.surfaces.set("trash-b", { title = "Beta Surface", body = "beta" }, { persist = true })')})`);
   await until(`document.querySelector("header .surface-pill")?.textContent?.includes("(2)")`);
   await until(`document.querySelector(".surface-view")`);
 
-  await evaluate(`document.querySelector("header .surface-pill").click()`);
-  await until(`document.querySelectorAll("header .surface-row").length === 2`);
+  // Clicking the pane header trash button confirms inline; Cancel keeps the surface.
+  await evaluate(`document.querySelector('.pane .header .surface-delete[aria-label="Delete surface Beta Surface"]').click()`);
+  await until(`document.querySelector(".pane .header .surface-confirm")`);
+  await evaluate(`document.querySelector(".pane .header .surface-confirm .confirm-no").click()`);
+  await until(`!document.querySelector(".pane .header .surface-confirm")`);
+  assert.equal(await evaluate(`document.querySelector("header .surface-pill")?.textContent?.includes("(2)")`), true);
 
-  // Clicking trash opens inline confirmation without deleting yet; Cancel keeps the surface.
-  await evaluate(`document.querySelector('header .surface-delete[aria-label="Delete surface Beta Surface"]').click()`);
+  // Confirming Delete in the pane header removes Beta Surface and closes its pane.
+  await evaluate(`document.querySelector('.pane .header .surface-delete[aria-label="Delete surface Beta Surface"]').click()`);
+  await until(`document.querySelector(".pane .header .surface-confirm .confirm-yes")`);
+  await evaluate(`document.querySelector(".pane .header .surface-confirm .confirm-yes").click()`);
+  await until(`document.querySelector("header .surface-pill")?.textContent?.includes("(1)")`);
+  await until(`!document.querySelector(".surface-view")`);
+
+  // Surfaces menu trash button still confirms before deleting remaining surfaces.
+  await evaluate(`document.querySelector("header .surface-pill").click()`);
+  await until(`document.querySelectorAll("header .surface-row").length === 1`);
+  await evaluate(`document.querySelector('header .surface-delete[aria-label="Delete surface Alpha Surface"]').click()`);
   await until(`document.querySelector("header .surface-confirm")`);
   await evaluate(`document.querySelector("header .surface-confirm .confirm-no").click()`);
   await until(`!document.querySelector("header .surface-confirm")`);
-  assert.equal(await evaluate(`document.querySelectorAll("header .surface-row").length`), 2);
-
-  // Confirming Delete removes the surface and closes its open pane.
-  await evaluate(`document.querySelector('header .surface-delete[aria-label="Delete surface Beta Surface"]').click()`);
-  await until(`document.querySelector("header .surface-confirm .confirm-yes")`);
-  await evaluate(`document.querySelector("header .surface-confirm .confirm-yes").click()`);
-  await until(`document.querySelectorAll("header .surface-row").length === 1`);
-  await until(`document.querySelector("header .surface-pill")?.textContent?.includes("(1)")`);
-  await until(`!document.querySelector(".surface-view")`);
+  assert.equal(await evaluate(`document.querySelectorAll("header .surface-row").length`), 1);
 
   await evaluate(`document.querySelector('header .surface-delete[aria-label="Delete surface Alpha Surface"]').click()`);
   await until(`document.querySelector("header .surface-confirm .confirm-yes")`);
