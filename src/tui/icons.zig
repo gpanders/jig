@@ -88,7 +88,6 @@ const Entry = struct {
     key: Key,
     px_w: u16,
     px_h: u16,
-    terminal_bytes: u64,
     rgba: []u8 = &.{},
     extra_frames: [][]u8 = &.{},
     extra_gaps: []u16 = &.{},
@@ -97,7 +96,6 @@ const Entry = struct {
     replay_seq: u32 = 0,
     replay_pending: bool = false,
     uploaded: bool = false,
-    last_frame: u64 = 0,
 };
 
 const OwnedOverride = struct {
@@ -107,8 +105,6 @@ const OwnedOverride = struct {
 
 /// Cache of rasterized UI icons, user overrides, and kitty graphics upload state.
 pub const Icons = struct {
-    pub const default_max_bytes: u64 = 512 * 1024;
-
     gpa: Allocator,
     ids: images.IdAllocator = .{},
     enabled: bool = true,
@@ -119,9 +115,6 @@ pub const Icons = struct {
     retired_ids: std.ArrayList(u32) = .empty,
     cell_size: vxfw.Size = .{},
     generation: u32 = 0,
-    max_bytes: u64 = default_max_bytes,
-    uploaded_bytes: u64 = 0,
-    frame: u64 = 0,
     pending_uploads: usize = 0,
     pending_replays: usize = 0,
 
@@ -166,7 +159,6 @@ pub const Icons = struct {
         }
         self.entries.clearRetainingCapacity();
         self.by_id.clearRetainingCapacity();
-        self.uploaded_bytes = 0;
         self.pending_uploads = 0;
         self.pending_replays = 0;
         if (dropped > 0) self.generation +%= 1;
@@ -264,7 +256,6 @@ pub const Icons = struct {
             entry.uploaded = false;
             entry.replay_pending = false;
         }
-        self.uploaded_bytes = 0;
         self.pending_uploads = self.entries.items.len;
         self.pending_replays = 0;
     }
@@ -278,7 +269,6 @@ pub const Icons = struct {
         if (!entry.uploaded) return false;
         if (!try resends.allow(self.gpa, id)) return false;
         entry.uploaded = false;
-        self.uploaded_bytes -= entry.terminal_bytes;
         self.pending_uploads += 1;
         if (entry.replay_pending) {
             entry.replay_pending = false;
@@ -383,7 +373,6 @@ pub const Icons = struct {
             .key = .{ .name = name_copy, .rgb = rgb, .width = px_w, .height = px_h, .fit = fit },
             .px_w = raster.width,
             .px_h = raster.height,
-            .terminal_bytes = raster.pixels.len,
             .rgba = raster.pixels,
         });
         return .{ .id = id, .cols = cols, .rows = rows };
@@ -468,14 +457,12 @@ pub const Icons = struct {
         const name_copy = try self.gpa.dupe(u8, anim_key);
         errdefer self.gpa.free(name_copy);
         const id = self.ids.next();
-        const frame_bytes: u64 = @as(u64, px_w) * px_h * 4;
         try self.appendEntry(.{
             .id = id,
             .kind = .spinner,
             .key = .{ .name = name_copy, .rgb = rgb, .width = px_w, .height = px_h, .fit = .padded },
             .px_w = px_w,
             .px_h = px_h,
-            .terminal_bytes = frame_bytes * spinner_frame_count,
             .rgba = series.first,
             .extra_frames = series.extras,
             .gap_ms = effective_ms,
@@ -557,14 +544,12 @@ pub const Icons = struct {
         const name_copy = try self.gpa.dupe(u8, name);
         errdefer self.gpa.free(name_copy);
         const id = self.ids.next();
-        const frame_bytes: u64 = @as(u64, px_w) * px_h * 4;
         try self.appendEntry(.{
             .id = id,
             .kind = .pulse,
             .key = .{ .name = name_copy, .rgb = rgb, .width = px_w, .height = px_h, .fit = fit },
             .px_w = px_w,
             .px_h = px_h,
-            .terminal_bytes = frame_bytes * pulse_frame_count,
             .rgba = series.first,
             .extra_frames = series.extras,
             .gap_ms = gap_ms,
@@ -652,7 +637,6 @@ pub const Icons = struct {
         const gaps_copy = try self.gpa.dupe(u16, transition_gaps[1..]);
         errdefer self.gpa.free(gaps_copy);
         const id = self.ids.next();
-        const frame_bytes: u64 = @as(u64, px_w) * px_h * 4;
         try self.appendEntry(.{
             .id = id,
             .kind = .transition,
@@ -667,7 +651,6 @@ pub const Icons = struct {
             },
             .px_w = px_w,
             .px_h = px_h,
-            .terminal_bytes = frame_bytes * transition_weights.len,
             .rgba = series.first,
             .extra_frames = series.extras,
             .extra_gaps = gaps_copy,
@@ -693,7 +676,6 @@ pub const Icons = struct {
                 )) orelse return false;
                 entry.px_w = raster.width;
                 entry.px_h = raster.height;
-                entry.terminal_bytes = raster.pixels.len;
                 entry.rgba = raster.pixels;
                 return true;
             },
@@ -743,46 +725,7 @@ pub const Icons = struct {
         }
     }
 
-    fn advanceFrame(self: *Icons) void {
-        self.frame +%= 1;
-        if (self.frame == 0) {
-            for (self.entries.items) |*entry| entry.last_frame = 0;
-            self.frame = 1;
-        }
-    }
-
-    fn evictOffscreen(
-        self: *Icons,
-        vx: ?*vaxis.Vaxis,
-        writer: *std.Io.Writer,
-        incoming_bytes: u64,
-    ) std.Io.Writer.Error!void {
-        while (self.uploaded_bytes +| incoming_bytes > self.max_bytes) {
-            var victim: ?usize = null;
-            var victim_frame: u64 = std.math.maxInt(u64);
-            for (self.entries.items, 0..) |entry, idx| {
-                if (!entry.uploaded or entry.last_frame == self.frame) continue;
-                if (victim == null or entry.last_frame < victim_frame) {
-                    victim = idx;
-                    victim_frame = entry.last_frame;
-                }
-            }
-            const idx = victim orelse break;
-            const entry = &self.entries.items[idx];
-            try images.freeImage(vx, writer, entry.id);
-            entry.uploaded = false;
-            if (entry.replay_pending) {
-                entry.replay_pending = false;
-                self.pending_replays -= 1;
-            }
-            std.debug.assert(self.uploaded_bytes >= entry.terminal_bytes);
-            self.uploaded_bytes -= entry.terminal_bytes;
-            self.pending_uploads += 1;
-        }
-    }
-
     /// Transmits any cached icons placed in `cells` that the terminal lacks,
-    /// evicts oldest off-screen uploads when `max_bytes` would be exceeded,
     /// releases heap pixel buffers once uploaded, and deletes retired uploads.
     pub fn send(
         self: *Icons,
@@ -790,91 +733,62 @@ pub const Icons = struct {
         writer: *std.Io.Writer,
         cells: []const vaxis.Cell,
     ) (Allocator.Error || std.Io.Writer.Error)!void {
-        if (self.retired_ids.items.len == 0 and self.pending_uploads == 0 and self.pending_replays == 0) return;
-        if (self.retired_ids.items.len > 0) {
-            for (self.retired_ids.items) |id| {
-                try images.freeImage(vx, writer, id);
-            }
-            self.retired_ids.clearRetainingCapacity();
+        for (self.retired_ids.items) |id| {
+            try images.freeImage(vx, writer, id);
         }
+        self.retired_ids.clearRetainingCapacity();
         if (self.pending_uploads == 0 and self.pending_replays == 0) return;
-
-        self.advanceFrame();
-        var to_upload: std.ArrayList(usize) = .empty;
-        defer to_upload.deinit(self.gpa);
-        var to_replay: std.ArrayList(usize) = .empty;
-        defer to_replay.deinit(self.gpa);
-        var incoming_bytes: u64 = 0;
 
         for (cells) |cell| {
             const placement = cell.image orelse continue;
             const index = self.by_id.get(placement.img_id) orelse continue;
             const entry = &self.entries.items[index];
-            const first_seen = entry.last_frame != self.frame;
-            entry.last_frame = self.frame;
-            if (!first_seen) continue;
             if (!entry.uploaded) {
-                try to_upload.append(self.gpa, index);
-                incoming_bytes +|= entry.terminal_bytes;
+                try self.upload(vx, writer, entry);
             } else if (entry.replay_pending) {
-                try to_replay.append(self.gpa, index);
+                if (entry.kind != .static) {
+                    try images.animate(vx, writer, entry.id, entry.gap_ms, entry.loops, true);
+                }
+                entry.replay_pending = false;
+                self.pending_replays -= 1;
             }
         }
 
-        if (to_upload.items.len > 0 and self.uploaded_bytes +| incoming_bytes > self.max_bytes) {
-            try self.evictOffscreen(vx, writer, incoming_bytes);
+        for (self.entries.items) |*entry| {
+            if (entry.rgba.len > 0) self.freeEntryPixels(entry);
         }
+    }
 
-        for (to_upload.items) |index| {
-            const entry = &self.entries.items[index];
-            if (!try self.ensureEntryPixels(entry)) continue;
-            defer self.freeEntryPixels(entry);
-            try images.transmitRgba(
+    fn upload(
+        self: *Icons,
+        vx: ?*vaxis.Vaxis,
+        writer: *std.Io.Writer,
+        entry: *Entry,
+    ) (Allocator.Error || std.Io.Writer.Error)!void {
+        std.debug.assert(!entry.uploaded);
+        std.debug.assert(!entry.replay_pending);
+        if (!try self.ensureEntryPixels(entry)) return;
+        defer self.freeEntryPixels(entry);
+
+        try images.transmitRgba(vx, self.gpa, writer, entry.id, entry.px_w, entry.px_h, entry.rgba);
+        for (entry.extra_frames, 0..) |frame_rgba, i| {
+            const frame_gap = if (i < entry.extra_gaps.len) entry.extra_gaps[i] else entry.gap_ms;
+            try images.transmitFrame(
                 vx,
                 self.gpa,
                 writer,
                 entry.id,
                 entry.px_w,
                 entry.px_h,
-                entry.rgba,
+                frame_rgba,
+                frame_gap,
             );
-            if (entry.extra_frames.len > 0) {
-                for (entry.extra_frames, 0..) |frame_rgba, i| {
-                    const frame_gap = if (i < entry.extra_gaps.len) entry.extra_gaps[i] else entry.gap_ms;
-                    try images.transmitFrame(
-                        vx,
-                        self.gpa,
-                        writer,
-                        entry.id,
-                        entry.px_w,
-                        entry.px_h,
-                        frame_rgba,
-                        frame_gap,
-                    );
-                }
-                try images.animate(vx, writer, entry.id, entry.gap_ms, entry.loops, false);
-            }
-            entry.uploaded = true;
-            self.uploaded_bytes += entry.terminal_bytes;
-            self.pending_uploads -= 1;
-            if (entry.replay_pending) {
-                entry.replay_pending = false;
-                self.pending_replays -= 1;
-            }
         }
-
-        for (to_replay.items) |index| {
-            const entry = &self.entries.items[index];
-            if (entry.kind != .static) {
-                try images.animate(vx, writer, entry.id, entry.gap_ms, entry.loops, true);
-            }
-            entry.replay_pending = false;
-            self.pending_replays -= 1;
+        if (entry.extra_frames.len > 0) {
+            try images.animate(vx, writer, entry.id, entry.gap_ms, entry.loops, false);
         }
-
-        for (self.entries.items) |*entry| {
-            if (entry.rgba.len > 0) self.freeEntryPixels(entry);
-        }
+        entry.uploaded = true;
+        self.pending_uploads -= 1;
     }
 };
 
@@ -1731,49 +1645,6 @@ test "icons free heap pixel buffers after upload and lazily re-rasterize on mark
     try testing.expect(std.mem.find(u8, out.written(), "a=f,") != null);
     try testing.expect(std.mem.find(u8, out.written(), "a=a,") != null);
     try testing.expectEqual(@as(usize, 0), cache.retainedPixelBytes());
-}
-
-test "icons evicts least-recently-used off-screen uploads within max_bytes and re-uploads when visible again" {
-    var cache: Icons = .init(testing.allocator);
-    defer cache.deinit();
-    const palette: ui_spinner.Palette = .{};
-    const cell: vxfw.Size = .{ .width = 10, .height = 20 };
-    const icon_bytes: u64 = 20 * 20 * 4;
-    cache.max_bytes = icon_bytes * 2;
-
-    const a = (try cache.resolve("terminal", .default, &palette, cell)).?;
-    const b = (try cache.resolve("file", .default, &palette, cell)).?;
-    const c = (try cache.resolve("folder", .default, &palette, cell)).?;
-
-    const cell_a = [_]vaxis.Cell{.{ .image = .{ .img_id = a.id, .options = .{ .size = .{ .rows = 1, .cols = 2 } } } }};
-    const cell_b = [_]vaxis.Cell{.{ .image = .{ .img_id = b.id, .options = .{ .size = .{ .rows = 1, .cols = 2 } } } }};
-    const cell_c = [_]vaxis.Cell{.{ .image = .{ .img_id = c.id, .options = .{ .size = .{ .rows = 1, .cols = 2 } } } }};
-
-    var out: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer out.deinit();
-    try cache.send(null, &out.writer, &cell_a);
-    try testing.expectEqual(icon_bytes, cache.uploaded_bytes);
-
-    out.clearRetainingCapacity();
-    try cache.send(null, &out.writer, &cell_b);
-    try testing.expectEqual(icon_bytes * 2, cache.uploaded_bytes);
-
-    out.clearRetainingCapacity();
-    try cache.send(null, &out.writer, &cell_c);
-    const want_del_a = try testing.allocator.print("\x1b_Ga=d,d=I,i={d},q=2\x1b\\", .{a.id});
-    defer testing.allocator.free(want_del_a);
-    try testing.expect(std.mem.find(u8, out.written(), want_del_a) != null);
-    try testing.expectEqual(icon_bytes * 2, cache.uploaded_bytes);
-
-    out.clearRetainingCapacity();
-    try cache.send(null, &out.writer, &cell_a);
-    const want_del_b = try testing.allocator.print("\x1b_Ga=d,d=I,i={d},q=2\x1b\\", .{b.id});
-    defer testing.allocator.free(want_del_b);
-    try testing.expect(std.mem.find(u8, out.written(), want_del_b) != null);
-    const want_tx_a = try testing.allocator.print("f=32,s=20,v=20,i={d},q=2;", .{a.id});
-    defer testing.allocator.free(want_tx_a);
-    try testing.expect(std.mem.find(u8, out.written(), want_tx_a) != null);
-    try testing.expectEqual(icon_bytes * 2, cache.uploaded_bytes);
 }
 
 test "horizontal context pill icons rasterize monotonically from left to right without colliding with pill endcaps" {

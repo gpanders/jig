@@ -10690,7 +10690,6 @@ test "syncFeedUploads frees uploaded images of hidden tabs" {
     out.clearRetainingCapacity();
     try testing.expect(!try tui.syncFeedUploads(&out.writer, false));
     try testing.expectEqual(@as(usize, 0), root_feed.uploads.sent.count());
-    try testing.expectEqual(@as(u64, 0), root_feed.uploads.total_bytes);
     try testing.expect(std.mem.find(u8, out.written(), "a=d,d=I") != null);
 }
 
