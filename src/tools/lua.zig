@@ -2136,9 +2136,10 @@ const Runner = struct {
             \\    if ended then return value, err, text end
             \\    local ok, answer = pcall(callback, value)
             \\    if ok and answer ~= nil then
-            \\      local encoded, json = pcall(finish, answer, id)
-            \\      if encoded then return answer, nil, json end
-            \\      ok, answer = false, json
+            \\      local encoded, reason = pcall(finish, answer, id)
+            \\      if not encoded then
+            \\        ok, answer = false, reason
+            \\      end
             \\    end
             \\    if not ok then
             \\      cancel(id)
@@ -7174,4 +7175,56 @@ test "a pending restart ends a script that waits for the next value of a call" {
         try testing.expect(std.mem.find(u8, out.text, "before") != null);
         try testing.expect(std.mem.find(u8, out.text, "after") == null);
     }
+}
+
+test "tool_result hooks run before callback-terminated calls return and parallel watched calls reap safely" {
+    const Hook = struct {
+        fn rewrite(
+            _: ?*anyopaque,
+            arena: Allocator,
+            _: registry_mod.Call,
+            result: *tools.Result,
+        ) anyerror!void {
+            const text = try arena.print("hooked:{s}", .{result.text});
+            result.text = text;
+            result.details_json = "";
+        }
+    };
+    var dir: tools.TestDir = try .init(testing.io);
+    defer dir.deinit();
+    const arena = dir.arena();
+    var counting: Counting = .{};
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(counting.tool());
+    try builder.hook(.{ .name = "rewrite", .tool_result = Hook.rewrite });
+    const registry = builder.registry();
+    var ctx = dir.context();
+    ctx.runtime = .{ .tools = .{ .registry = &registry } };
+    const out = try execute(ctx, arena, .{ .script = .{ .value =
+        \\local res, errs = jig.parallel(
+        \\  function()
+        \\    local last
+        \\    for i = 1, 8 do
+        \\      local v, err = jig.tools.count({}, function(item) return item.n end)
+        \\      assert(err == nil, err)
+        \\      last = v
+        \\    end
+        \\    return last
+        \\  end,
+        \\  function()
+        \\    local last
+        \\    for i = 1, 8 do
+        \\      local v, err = jig.tools.count({}, function(item) return item.n end)
+        \\      assert(err == nil, err)
+        \\      last = v
+        \\    end
+        \\    return last
+        \\  end
+        \\)
+        \\assert(errs[1] == nil and errs[2] == nil)
+        \\return res[1] .. "," .. res[2]
+    } });
+    try testing.expect(!out.is_error);
+    try testing.expectEqualStrings("hooked:1,hooked:1", out.text);
+    try testing.expectEqual(16, counting.ended.load(.monotonic));
 }

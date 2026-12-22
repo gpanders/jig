@@ -4403,7 +4403,14 @@ const Watching = struct {
         switch (step) {
             .value => |json| {
                 c.lua_pushvalue(state, 2);
-                lua.pushJson(state, jsonOrNull(state, arena, json));
+                const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}) catch |err| switch (err) {
+                    error.OutOfMemory => {
+                        self.watched.cancel();
+                        outOfMemory(state);
+                    },
+                    else => std.json.Value.null,
+                };
+                lua.pushJson(state, parsed);
                 const status = c.lua_pcallk(state, 1, 1, 0, context, answered);
                 return answered(state, status, context);
             },
@@ -4412,8 +4419,14 @@ const Watching = struct {
                 self.running.last = copy;
                 return pushResult(state, self.running.arena, copy);
             },
-            .restarting => lua.raise(state, "restarting", .{}),
-            .aborted => lua.raise(state, "interrupted", .{}),
+            .restarting => {
+                self.watched.cancel();
+                lua.raise(state, "restarting", .{});
+            },
+            .aborted => {
+                self.watched.cancel();
+                lua.raise(state, "interrupted", .{});
+            },
         }
     }
 
@@ -4438,10 +4451,7 @@ const Watching = struct {
             self.watched.cancel();
             outOfMemory(state);
         };
-        self.running.last = null;
-        c.lua_pushnil(state);
-        lua.pushString(state, json);
-        return 3;
+        return self.waitNext(state);
     }
 };
 
@@ -18454,7 +18464,11 @@ const Counting = struct {
             const text = arena.print("{{\"n\":{d}}}", .{number}) catch return tools.fail(arena, "out of memory", .{});
             switch (callback.call(callback.ctx, text)) {
                 .more => {},
-                .done => |json| return tools.plainResult(arena, json, false),
+                .done => |json| {
+                    var res = tools.plainResult(arena, json, false);
+                    res.details_json = json;
+                    return res;
+                },
                 .aborted => return tools.plainResult(arena, "aborted", true),
             }
         }
@@ -18607,7 +18621,11 @@ test "examples/tools/watch_pipeline.lua returns the status when the pipeline has
                 "{\"type\":\"event\",\"data\":{\"status\":\"failed\"}}",
             }) |item| switch (callback.call(callback.ctx, item)) {
                 .more => {},
-                .done => |json| return tools.plainResult(arena, json, false),
+                .done => |json| {
+                    var res = tools.plainResult(arena, json, false);
+                    res.details_json = json;
+                    return res;
+                },
                 .aborted => break,
             };
             return tools.plainResult(arena, "access revoked", true);

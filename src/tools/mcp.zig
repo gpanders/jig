@@ -58,13 +58,27 @@ const request_meta: struct {
     } = .{},
 } = .{};
 
-/// Error codes of `stateless_version`.
+/// Error codes of `stateless_version` and JSON-RPC 2.0.
 const RpcError = enum(i64) {
     header_mismatch = -32020,
     missing_client_capability = -32021,
     unsupported_protocol_version = -32022,
+    not_found = -32023,
+    access_denied = -32024,
+    subscription_terminated = -32026,
+    invalid_request = -32600,
+    method_not_found = -32601,
+    invalid_params = -32602,
     _,
 };
+
+fn requestId(value: std.json.Value) ?u64 {
+    return switch (value) {
+        .integer => |number| std.math.cast(u64, number),
+        .string => |text| std.fmt.parseInt(u64, text, 10) catch null,
+        else => null,
+    };
+}
 
 pub const OAuthConfig = oauth.ClientConfig;
 
@@ -206,6 +220,14 @@ pub const Servers = struct {
             if (connection.stdio) |*st| st.stop();
         }
         self.connecting.cancel(self.io);
+        {
+            const guard = self.lock.lock(self.io);
+            defer guard.unlock(self.io);
+            for (self.connections) |*connection| {
+                if (connection.state == .connecting) connection.state = .failed;
+            }
+        }
+        self.settled.set(self.io);
         self.notify = null;
     }
 
@@ -521,19 +543,23 @@ const StdioClient = struct {
             count += 1;
         };
         const result = self.pending.wait(io, id, &waiter, ends[0..count]);
+        if (stream != null) self.removeStream(id);
         if (result.canceled) {
             if (result.value) |maybe_raw| {
                 if (maybe_raw) |buf| self.owner.gpa.free(buf);
-            } else self.sendCancel(arena, id);
+            } else self.sendCancel(id);
             return error.Canceled;
         }
         const maybe_raw = result.value orelse {
-            if (options.on_timeout == .cancel or !late.isSet()) self.sendCancel(arena, id);
-            if (options.abort) |abort| if (abort.isSet()) return error.Aborted;
             if (stream) |*open| if (open.stopped.isSet()) {
-                self.removeStream(id);
-                return if (open.out_of_memory) error.OutOfMemory else null;
+                if (open.out_of_memory) {
+                    self.sendCancel(id);
+                    return error.OutOfMemory;
+                }
+                return null;
             };
+            if (options.on_timeout == .cancel or !late.isSet()) self.sendCancel(id);
+            if (options.abort) |abort| if (abort.isSet()) return error.Aborted;
             return failHttp(diagnostics, "the server did not answer in time", .{});
         };
         const raw = maybe_raw orelse return failHttp(diagnostics, "stdio server disconnected", .{});
@@ -579,14 +605,6 @@ const StdioClient = struct {
         if (flow == .stop) stream.stopped.set(io);
     }
 
-    fn requestId(value: std.json.Value) ?u64 {
-        return switch (value) {
-            .integer => |number| std.math.cast(u64, number),
-            .string => |text| std.fmt.parseInt(u64, text, 10) catch null,
-            else => null,
-        };
-    }
-
     fn isRunning(self: *StdioClient) bool {
         const guard = self.state.lock(self.owner.io);
         defer guard.unlock(self.owner.io);
@@ -599,13 +617,15 @@ const StdioClient = struct {
         guard.value.probing = false;
     }
 
-    fn sendCancel(self: *StdioClient, arena: Allocator, id: u64) void {
-        const body = std.json.Stringify.valueAlloc(arena, .{
-            .jsonrpc = "2.0",
-            .method = "notifications/cancelled",
-            .params = .{ .requestId = id, .reason = "the user interrupted" },
-        }, .{}) catch return;
-        // ziglint-ignore: Z026
+    fn sendCancel(self: *StdioClient, id: u64) void {
+        var buffer: [128]u8 = undefined;
+        const body = std.mem.print(
+            &buffer,
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\"," ++
+                "\"params\":{{\"requestId\":{d},\"reason\":\"the user interrupted\"}}}}",
+            .{id},
+        ) catch return;
+        // ziglint-ignore: Z026 -- cancellation notice is advisory during disconnect or shutdown
         self.writeLine(body) catch {};
     }
 
@@ -1353,7 +1373,7 @@ const Connection = struct {
                 .header_mismatch, .missing_client_capability => {
                     return try self.resultOf(reply, method, diagnostics);
                 },
-                _ => return null,
+                else => return null,
             }
             const data = failure.object.get("data") orelse break :versions null;
             break :versions if (data == .object) data.object.get("supported") else null;
@@ -1491,7 +1511,6 @@ const Connection = struct {
         return items.items;
     }
 
-    /// Whether the result of `server/discover` lists the events extension.
     /// The parameters that a request repeats in headers. None for a stdio server.
     fn headerParams(
         self: *const Connection,
@@ -1501,6 +1520,7 @@ const Connection = struct {
         return if (self.stdio) |_| &.{} else HeaderParam.collect(arena, schema);
     }
 
+    /// Whether the result of `server/discover` lists the events extension.
     fn supportsEvents(discovered: std.json.Value) bool {
         var value = discovered;
         for ([_][]const u8{ "capabilities", "extensions", "io.modelcontextprotocol/events" }) |key| {
@@ -1777,7 +1797,7 @@ const Connection = struct {
             if (guard.value.running) return;
             if (guard.value.closed) return failHttp(diagnostics, "stdio server closed", .{});
         }
-        const restart_guard = st.restart_lock.lock(io);
+        const restart_guard = try st.restart_lock.lockCancelable(io);
         defer restart_guard.unlock(io);
         {
             const guard = st.state.lock(io);
@@ -2655,11 +2675,7 @@ const Connection = struct {
 
     fn isResponseTo(message: std.json.Value, id: u64) bool {
         const given = message.object.get("id") orelse return false;
-        return switch (given) {
-            .integer => |number| number == id,
-            .string => |string| std.fmt.parseInt(u64, string, 10) catch null == id,
-            else => false,
-        };
+        return requestId(given) == id;
     }
 };
 
@@ -2753,8 +2769,8 @@ const Subscription = struct {
         /// `data.reason`, or empty.
         reason: []const u8 = "",
 
-        const header_mismatch = -32020;
-        const not_found = -32023;
+        const header_mismatch = @backingInt(RpcError.header_mismatch);
+        const not_found = @backingInt(RpcError.not_found);
 
         /// Reads a JSON-RPC error object. The strings are borrowed from `failure`.
         fn of(failure: Value) Refusal {
@@ -2777,12 +2793,18 @@ const Subscription = struct {
         };
 
         fn action(self: Refusal) Action {
-            return switch (self.code) {
-                header_mismatch => .refresh,
-                not_found => .restart,
-                -32026 => if (std.mem.eql(u8, self.reason, "schema_changed")) .restart else .fail,
-                -32021, -32022, -32024, -32600, -32601, -32602 => .fail,
-                else => .retry,
+            return switch (@as(RpcError, @fromBackingInt(@intCast(self.code)))) {
+                .header_mismatch => .refresh,
+                .not_found => .restart,
+                .subscription_terminated => if (std.mem.eql(u8, self.reason, "schema_changed")) .restart else .fail,
+                .missing_client_capability,
+                .unsupported_protocol_version,
+                .access_denied,
+                .invalid_request,
+                .method_not_found,
+                .invalid_params,
+                => .fail,
+                _ => .retry,
             };
         }
     };
@@ -3106,7 +3128,7 @@ const Subscription = struct {
         self.terminated = null;
         self.stream_arena = arena;
         self.activity.reset();
-        self.silence_ms.store(open_limit_ms, .monotonic);
+        self.silence_ms.store(open_limit_ms, .release);
         const cursor = if (self.cursor) |text| try arena.dupe(u8, text) else null;
 
         var buffer: [2]Done = undefined;
@@ -3136,7 +3158,7 @@ const Subscription = struct {
     /// Returns when no message arrived for the time that the server allows, or on a cancel.
     fn awaitSilence(self: *Subscription) void {
         while (true) {
-            const limit: Io.Duration = .fromMilliseconds(@intCast(self.silence_ms.load(.monotonic)));
+            const limit: Io.Duration = .fromMilliseconds(@intCast(self.silence_ms.load(.acquire)));
             const timeout: Io.Timeout = .{ .duration = .{ .raw = limit, .clock = .awake } };
             const deadline = timeout.toDeadline(self.io);
             while (true) {
@@ -3164,16 +3186,16 @@ const Subscription = struct {
         const kind = std.meta.stringToEnum(Kind, method[prefix.len..]) orelse return .more;
         if (kind == .active) {
             const granted = milliseconds(params, "heartbeatMs") orelse heartbeat_default_ms;
-            self.silence_ms.store(3 * std.math.clamp(granted, std.time.ms_per_s, heartbeat_max_ms), .monotonic);
+            self.silence_ms.store(3 * std.math.clamp(granted, std.time.ms_per_s, heartbeat_max_ms), .release);
         }
         self.activity.set(self.io);
         switch (kind) {
             .active => try self.activate(params),
             .event => {
                 try self.deliver(params);
-                try self.setCursor(string(params, "cursor"));
+                try self.updateCursor(params);
             },
-            .heartbeat => try self.setCursor(string(params, "cursor")),
+            .heartbeat => try self.updateCursor(params),
             .@"error" => self.report(Refusal.of(member(params, "error") orelse .null).message),
             .terminated => {
                 const refusal: Refusal = .of(member(params, "error") orelse .null);
@@ -3192,7 +3214,7 @@ const Subscription = struct {
 
     /// Applies `notifications/events/active`.
     fn activate(self: *Subscription, params: Value) Allocator.Error!void {
-        const skipped = self.cursor != null and flag(params, "truncated");
+        const skipped = flag(params, "truncated");
         const lost = skipped or (!self.announced and !self.resumed);
         self.announced = true;
         try self.setCursor(string(params, "cursor"));
@@ -3224,12 +3246,14 @@ const Subscription = struct {
             .lost => |why| return .{ .retry = why },
             .failed => |why| return .{ .failed = why },
         };
-        try self.goLive(self.restarted or (cursor != null and flag(result, "truncated")));
+        try self.goLive(
+            self.restarted or (self.interrupted and cursor == null) or (cursor != null and flag(result, "truncated")),
+        );
         const events = member(result, "events") orelse .null;
         if (events == .array) for (events.array.items) |event| try self.deliver(event);
         const position = string(result, "cursor");
         const moved = if (position) |now| if (cursor) |old| !std.mem.eql(u8, old, now) else true else false;
-        try self.setCursor(position);
+        try self.updateCursor(result);
         self.reportPosition();
         if (moved and flag(result, "hasMore")) return .{ .again = .zero };
         const pause: Io.Duration = .fromMilliseconds(
@@ -3237,6 +3261,15 @@ const Subscription = struct {
         );
         const floor = self.options.poll_floor;
         return .{ .again = if (pause.nanoseconds < floor.nanoseconds) floor else pause };
+    }
+
+    fn updateCursor(self: *Subscription, params: Value) Allocator.Error!void {
+        const field = member(params, "cursor") orelse return;
+        switch (field) {
+            .string => |text| try self.setCursor(text),
+            .null => self.clearCursor(),
+            else => {},
+        }
     }
 
     fn setCursor(self: *Subscription, cursor: ?[]const u8) Allocator.Error!void {
@@ -3424,7 +3457,7 @@ const EventSource = struct {
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.Canceled => error.Canceled,
-            error.Http => .{ .lost = try describe(arena, diagnostics, err) },
+            error.Http, error.ConcurrencyUnavailable => .{ .lost = try describe(arena, diagnostics, err) },
             error.AuthRequired => .{ .failed = try arena.print(
                 "MCP server {s} disconnected (authentication required)",
                 .{self.connection.name},
@@ -6107,7 +6140,7 @@ test "a stdio MCP server delivers each event to the stream that requested it" {
         errdefer cats.cancel(io) catch {}; // ziglint-ignore: Z026 -- the first failure is reported
         try expectStdioEvents(io, servers, "dogs", &.{ "active", doneEvent("1", "dogs") });
         try cats.await(io);
-        try Io.sleep(io, .fromMilliseconds(100), .awake);
+        servers.stop();
         try testing.expectEqual(2, std.mem.count(u8, StdioPlay.log.items, "stream -\n"));
         try testing.expectEqual(2, std.mem.count(u8, StdioPlay.log.items, "cancel "));
         try testing.expect(std.mem.find(u8, StdioPlay.log.items, "cancel 0") == null);
@@ -6947,6 +6980,58 @@ test "a cancel ends the wait for MCP stream activity while a message arrives" {
     @atomicStore(Io.Event, &subscription.activity, .is_set, .release);
     waiter.cancel(io);
     try testing.expectEqual(1, began.durationTo(Io.Clock.awake.now(io)).toSeconds());
+}
+
+test "an MCP subscription keeps its cursor when heartbeats and events omit cursor" {
+    try expectPlay(.{
+        .scenes = &.{
+            .{
+                .messages = &.{
+                    activeMessage("\"cursor\":\"c1\""),
+                    "{\"method\":\"notifications/events/heartbeat\",\"params\":{}}",
+                    "{\"method\":\"notifications/events/event\",\"params\":{\"eventId\":\"1\",\"data\":{}}}",
+                },
+                .end = .{ .lost = "offline" },
+            },
+            .{
+                .messages = &.{
+                    activeMessage("\"cursor\":\"c1\""),
+                    "{\"method\":\"notifications/events/event\",\"params\":{\"eventId\":\"2\",\"data\":{}}}",
+                },
+                .end = .{ .failed = "done" },
+            },
+        },
+        .items = "active\n1\n2\nended done\n",
+        .log = "stream -\nreport offline; reconnecting\nstream c1\nreport connected again\n",
+    });
+}
+
+test "an MCP subscription reports mid-stream truncation without a cursor" {
+    try expectPlay(.{
+        .scenes = &.{.{
+            .messages = &.{
+                activeMessage(""),
+                activeMessage("\"truncated\":true"),
+            },
+            .end = .{ .failed = "done" },
+        }},
+        .items = "active\ntruncated\nended done\n",
+        .log = "stream -\n",
+    });
+}
+
+test "an MCP poll subscription reports truncation after a transient failure without a cursor" {
+    try expectPlay(.{
+        .mode = .poll,
+        .scenes = &.{
+            .{ .end = .{ .result = "{\"events\":[]}" } },
+            .{ .end = .{ .lost = "offline" } },
+            .{ .end = .{ .result = "{\"events\":[]}" } },
+            .{ .end = .{ .failed = "done" } },
+        },
+        .items = "active\ntruncated\nended done\n",
+        .log = "poll -\npoll -\nreport offline; reconnecting\npoll -\nreport connected again\npoll -\n",
+    });
 }
 
 test "a failed allocation ends the MCP subscription and leaks nothing" {

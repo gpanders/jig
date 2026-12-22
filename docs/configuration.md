@@ -281,7 +281,7 @@ If a stdio server exits during a session, Jig shows any buffered standard error 
 
 ### Events
 
-An MCP server can offer events, such as "a pipeline finished". Jig adds one tool for each event type that a server lists. The tool's name is `wait_` followed by the event's name, so the event `pipeline.finished` of the server `ci` is the tool `ci.wait_pipeline_finished`. The event's input schema defines the tool's parameters. The server setting `tools` also applies to these tools: add `"wait_pipeline.finished"` to the list to keep this one.
+An MCP server can offer events, such as "a pipeline finished". Jig adds one tool for each event type that a server lists. The tool's name is `wait_` followed by the event's name, so server `ci`'s `pipeline.finished` event becomes the tool `ci.wait_pipeline_finished`. The event's input schema defines the tool's parameters. The server setting `tools` also applies to these tools: add `"wait_pipeline.finished"` to the list to keep this one.
 
 A call waits for the next event and returns it. It runs as a [background job](tools-and-hooks.md#background-calls) unless `background` is false. The agent receives the result when the event arrives, and you can stop the job like any other. An agent with a job that still waits has not finished, so a parent agent waits for it too.
 

@@ -33,7 +33,7 @@
         .{ .path = "tools/edit.zig", .bare = 1 },
         .{ .path = "tools/job.zig", .bare = 4 },
         .{ .path = "tools/lua.zig", .bare = 1 },
-        .{ .path = "tools/mcp.zig", .bare = 12 },
+        .{ .path = "tools/mcp.zig", .bare = 11 },
         .{ .path = "tools/read.zig", .bare = 1 },
         .{ .path = "tools/registry.zig", .bare = 4 },
         .{ .path = "tools/tools.zig", .bare = 1 },

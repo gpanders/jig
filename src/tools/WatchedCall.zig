@@ -41,6 +41,8 @@ const State = struct {
     result: ?tools.Result = null,
     /// Whether the caller will not ask for the next step again.
     released: bool = false,
+    /// Whether a caller task is inside `next` and still holds listeners on `self`.
+    in_next: bool = false,
 };
 
 pub const Request = struct {
@@ -68,6 +70,17 @@ pub fn next(
     arena: Allocator,
     restart: ?*tools.Call.RestartPoint,
 ) Allocator.Error!Step {
+    {
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        std.debug.assert(!guard.value.in_next);
+        guard.value.in_next = true;
+    }
+    defer {
+        const guard = self.state.lock(self.io);
+        defer guard.unlock(self.io);
+        guard.value.in_next = false;
+    }
     self.release(.more);
     var on_restart: Latch.Listener = .{ .event = &self.wake };
     if (restart) |point| {
@@ -107,17 +120,19 @@ fn take(self: *WatchedCall, arena: Allocator) Allocator.Error!?Step {
     return .{ .value = copy };
 }
 
-/// Ends the call with `json` as its result. The caller must have received a value.
+/// Ends the call with `json` as its result. The caller must have received a
+/// value and must call `next` to receive the final result after hooks run.
 pub fn finish(self: *WatchedCall, json: []const u8) Allocator.Error!void {
     const text = try self.gpa.dupe(u8, json);
-    {
-        const guard = self.state.lock(self.io);
-        defer guard.unlock(self.io);
-        std.debug.assert(guard.value.answer_text == null);
-        guard.value.answer_text = text;
-        guard.value.released = true;
-    }
-    self.release(.{ .done = text });
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    std.debug.assert(guard.value.answer_text == null);
+    guard.value.answer_text = text;
+    if (!guard.value.received) return;
+    guard.value.value = null;
+    guard.value.received = false;
+    guard.value.answer = .{ .done = text };
+    self.answered.set(self.io);
 }
 
 /// Aborts the call. Does not wait for its end.
@@ -181,7 +196,7 @@ fn run(self: *WatchedCall) void {
 fn canReap(self: *WatchedCall) bool {
     const guard = self.state.lock(self.io);
     defer guard.unlock(self.io);
-    return guard.value.released and guard.value.result != null;
+    return guard.value.released and !guard.value.in_next and guard.value.result != null;
 }
 
 fn destroy(self: *WatchedCall) void {

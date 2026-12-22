@@ -156,6 +156,7 @@ pub const Core = struct {
     runtime_gate: ?*RuntimeGate = null,
     loop_task: ?std.Io.Future(void) = null,
     loop_running: std.atomic.Value(bool) = .init(false),
+    stopping: Latch = .{},
     pub const PlacesState = struct {
         /// Current place used for the root directory.
         current_first: *Place = undefined,
@@ -2373,6 +2374,7 @@ pub const Core = struct {
     }
 
     pub fn stop(self: *Core) void {
+        self.stopping.set(self.io);
         if (self.runtime_gate) |gate| gate.beginClose();
         self.jobs.stopAll();
         if (self.loop_task != null) self.jobs.listen(null);
@@ -3708,15 +3710,19 @@ pub const Core = struct {
     /// tool is missing starts once the MCP servers have connected.
     pub fn resumeJobsWorker(self: *Core, resuming: *Resuming) void {
         defer resuming.deinit(self.gpa);
-        for (resuming.calls.items) |call| if (call.tool != null) self.resumeJob(call, call.tool);
-        var abort: Latch = .{};
+        for (resuming.calls.items) |call| {
+            if (self.stopping.isSet()) break;
+            if (call.tool != null) self.resumeJob(call, call.tool);
+        }
         const limit: std.Io.Timeout = .{ .duration = .{ .raw = Session.tools_wait, .clock = .awake } };
         const deadline = limit.toDeadline(self.io);
         for (resuming.calls.items) |call| {
+            if (self.stopping.isSet()) break;
             if (call.tool != null) continue;
             const registry = call.registry() orelse self.currentRegistry();
             const left = if (deadline.toDurationFromNow(self.io)) |remaining| remaining.raw.nanoseconds else 0;
-            registry.settle(&abort, .fromNanoseconds(@max(left, 0)));
+            registry.settle(&self.stopping, .fromNanoseconds(@max(left, 0)));
+            if (self.stopping.isSet()) break;
             self.resumeJob(call, registry.find(call.job.tool));
         }
         self.events.putUncancelable(self.io, .jobs_resumed) catch unreachable;
