@@ -1808,103 +1808,184 @@ const Connection = struct {
         challenge_arena: Allocator,
         challenge_out: *?oauth.Challenge,
     ) PostError!?std.json.Value {
-        var headers: std.ArrayList(std.http.Header) = .empty;
-        try headers.append(arena, .{ .name = "accept", .value = "application/json, text/event-stream" });
-        try headers.append(arena, .{ .name = "mcp-protocol-version", .value = self.version });
-        const sent_session = try self.currentSession(arena);
-        if (sent_session) |session| {
-            try headers.append(arena, .{ .name = "mcp-session-id", .value = session });
-        }
-        if (bearer) |auth_val| {
-            try headers.append(arena, .{ .name = "authorization", .value = auth_val });
-        }
-        try headers.appendSlice(arena, self.headers);
-
-        var req = self.client.request(.POST, self.uri.?, .{
-            .content_type = "application/json",
-            .extra_headers = headers.items,
-        }) catch |err| return httpFail(null, diagnostics, err);
-        defer req.deinit();
-        req.sendBodyComplete(body) catch |err| return httpFail(req.connection, diagnostics, err);
-        var response = req.receiveHead() catch |err| return httpFail(req.connection, diagnostics, err);
-
-        var www_auth: ?oauth.Challenge = null;
-        var it = response.head.iterateHeaders();
-        while (it.next()) |header| {
-            if (std.ascii.eqlIgnoreCase(header.name, "mcp-session-id")) {
-                try self.updateSession(header.value);
-            } else if (std.ascii.eqlIgnoreCase(header.name, "www-authenticate")) {
-                if (www_auth == null) www_auth = try oauth.parseChallenge(challenge_arena, header.value);
-            }
-        }
-        const status = response.head.status;
-        const streams = if (response.head.content_type) |kind|
-            std.ascii.startsWithIgnoreCase(kind, "text/event-stream")
-        else
-            false;
-        var transfer: [16 * 1024]u8 = undefined;
-        const reader = response.reader(&transfer);
-        if (status == .unauthorized) {
-            // ziglint-ignore: Z026
-            _ = reader.discardRemaining() catch {};
-            challenge_out.* = www_auth;
-            diagnostics.print("HTTP 401: authentication required", .{});
-            return error.Unauthorized;
-        }
-        if (status == .forbidden) if (www_auth) |ch| if (ch.err) |code| {
-            if (std.mem.eql(u8, code, "insufficient_scope")) {
-                // ziglint-ignore: Z026
-                _ = reader.discardRemaining() catch {};
-                if (ch.scope) |sc| {
-                    self.notify(
-                        .err,
-                        "MCP server {s} requires additional scopes ({s}); run `jig auth login mcp:{s}`",
-                        .{ self.name, sc, self.name },
-                    );
-                } else {
-                    self.notify(
-                        .err,
-                        "MCP server {s} requires additional scopes; run `jig auth login mcp:{s}`",
-                        .{ self.name, self.name },
-                    );
-                }
-                return failHttp(diagnostics, "HTTP 403: insufficient_scope", .{});
-            }
+        var exchange: Exchange = undefined;
+        try exchange.open(self, arena, body, bearer, diagnostics, challenge_arena, challenge_out);
+        defer exchange.close();
+        const wanted = id orelse {
+            exchange.discard();
+            return null;
         };
-        if (status.class() != .success) {
-            const text = reader.allocRemaining(arena, .limited(16 * 1024)) catch "";
+        while (try exchange.next(arena, diagnostics)) |message| {
+            if (isResponseTo(message, wanted)) return message;
+        }
+        return null;
+    }
+
+    /// A POST whose response is open. Its messages can be read one at a time.
+    /// Must not move after `open`.
+    const Exchange = struct {
+        gpa: Allocator,
+        request: http_client.Request,
+        response: http_client.Response,
+        transfer: [16 * 1024]u8,
+        reader: *Io.Reader,
+        body: Body,
+
+        const Body = union(enum) {
+            /// One JSON message that has not been read.
+            single,
+            stream: sse.Events,
+            ended,
+        };
+
+        /// Sends `body` and reads the response head. Fails unless the status is a success.
+        fn open(
+            self: *Exchange,
+            connection: *Connection,
+            arena: Allocator,
+            body: []const u8,
+            bearer: ?[]const u8,
+            diagnostics: *Diagnostics,
+            challenge_arena: Allocator,
+            challenge_out: *?oauth.Challenge,
+        ) PostError!void {
+            const sent_session = try connection.currentSession(arena);
+            const headers = try connection.requestHeaders(arena, sent_session, bearer);
+            self.gpa = connection.owner.gpa;
+            self.request = connection.client.request(.POST, connection.uri.?, .{
+                .content_type = "application/json",
+                .extra_headers = headers,
+            }) catch |err| return httpFail(null, diagnostics, err);
+            errdefer self.request.deinit();
+            self.request.sendBodyComplete(body) catch |err| return httpFail(self.request.connection, diagnostics, err);
+            self.response = self.request.receiveHead() catch |err| {
+                return httpFail(self.request.connection, diagnostics, err);
+            };
+
+            var challenge: ?oauth.Challenge = null;
+            var it = self.response.head.iterateHeaders();
+            while (it.next()) |header| {
+                if (std.ascii.eqlIgnoreCase(header.name, "mcp-session-id")) {
+                    try connection.updateSession(header.value);
+                } else if (std.ascii.eqlIgnoreCase(header.name, "www-authenticate")) {
+                    if (challenge == null) challenge = try oauth.parseChallenge(challenge_arena, header.value);
+                }
+            }
+            const streams = if (self.response.head.content_type) |kind|
+                std.ascii.startsWithIgnoreCase(kind, "text/event-stream")
+            else
+                false;
+            self.body = if (streams) .{ .stream = .{} } else .single;
+            const status = self.response.head.status;
+            self.reader = self.response.reader(&self.transfer);
+            if (status.class() == .success) return;
+            if (status == .unauthorized) challenge_out.* = challenge;
+            return self.refused(connection, arena, status, sent_session, challenge, diagnostics);
+        }
+
+        fn close(self: *Exchange) void {
+            switch (self.body) {
+                .stream => |*events| events.deinit(self.gpa),
+                .single, .ended => {},
+            }
+            self.request.deinit();
+            self.* = undefined;
+        }
+
+        /// The error for a response whose status is not a success.
+        fn refused(
+            self: *Exchange,
+            connection: *Connection,
+            arena: Allocator,
+            status: http_client.Status,
+            sent_session: ?[]const u8,
+            challenge: ?oauth.Challenge,
+            diagnostics: *Diagnostics,
+        ) PostError {
+            if (status == .unauthorized) {
+                self.discard();
+                diagnostics.print("HTTP 401: authentication required", .{});
+                return error.Unauthorized;
+            }
+            if (status == .forbidden) if (challenge) |ch| if (ch.err) |code| {
+                if (std.mem.eql(u8, code, "insufficient_scope")) {
+                    self.discard();
+                    connection.notifyMissingScopes(ch.scope);
+                    return failHttp(diagnostics, "HTTP 403: insufficient_scope", .{});
+                }
+            };
+            const text = self.reader.allocRemaining(arena, .limited(16 * 1024)) catch "";
             diagnostics.print("HTTP {d}: {s}", .{
                 @backingInt(status),
                 std.mem.trim(u8, text, &std.ascii.whitespace),
             });
             if (status == .not_found) if (sent_session) |sent| {
-                self.dropSession(sent);
+                connection.dropSession(sent);
                 return error.SessionExpired;
             };
             return error.Http;
         }
-        const wanted = id orelse {
-            if (reader != Io.Reader.ending) {
-                // ziglint-ignore: Z026
-                _ = reader.discardRemaining() catch {};
+
+        fn discard(self: *Exchange) void {
+            if (self.reader == Io.Reader.ending) return;
+            // ziglint-ignore: Z026
+            _ = self.reader.discardRemaining() catch {};
+        }
+
+        /// The next JSON message. Skips data that is not JSON. Null at the end
+        /// of the response.
+        fn next(self: *Exchange, arena: Allocator, diagnostics: *Diagnostics) PostError!?std.json.Value {
+            switch (self.body) {
+                .ended => return null,
+                .single => {
+                    self.body = .ended;
+                    const text = self.reader.allocRemaining(arena, .limited(64 * 1024 * 1024)) catch |err| {
+                        return httpFail(self.request.connection, diagnostics, err);
+                    };
+                    return parseMessage(arena, text);
+                },
+                .stream => |*events| {
+                    while (events.next(self.gpa, self.reader) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => return httpFail(self.request.connection, diagnostics, err),
+                    }) |data| {
+                        if (try parseMessage(arena, data)) |message| return message;
+                    }
+                    return null;
+                },
             }
-            return null;
-        };
-        if (!streams) {
-            const text = reader.allocRemaining(arena, .limited(64 * 1024 * 1024)) catch |err| {
-                return httpFail(req.connection, diagnostics, err);
-            };
-            return try responseTo(arena, text, wanted);
         }
-        var events: sse.Events = .{};
-        defer events.deinit(self.owner.gpa);
-        while (events.next(self.owner.gpa, reader) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return httpFail(req.connection, diagnostics, err),
-        }) |data| {
-            if (try responseTo(arena, data, wanted)) |found| return found;
+    };
+
+    fn requestHeaders(
+        self: *Connection,
+        arena: Allocator,
+        session: ?[]const u8,
+        bearer: ?[]const u8,
+    ) Allocator.Error![]const std.http.Header {
+        var headers: std.ArrayList(std.http.Header) = .empty;
+        try headers.append(arena, .{ .name = "accept", .value = "application/json, text/event-stream" });
+        try headers.append(arena, .{ .name = "mcp-protocol-version", .value = self.version });
+        if (session) |value| try headers.append(arena, .{ .name = "mcp-session-id", .value = value });
+        if (bearer) |value| try headers.append(arena, .{ .name = "authorization", .value = value });
+        try headers.appendSlice(arena, self.headers);
+        return headers.items;
+    }
+
+    fn notifyMissingScopes(self: *Connection, scopes: ?[]const u8) void {
+        if (scopes) |names| {
+            self.notify(
+                .err,
+                "MCP server {s} requires additional scopes ({s}); run `jig auth login mcp:{s}`",
+                .{ self.name, names, self.name },
+            );
+        } else {
+            self.notify(
+                .err,
+                "MCP server {s} requires additional scopes; run `jig auth login mcp:{s}`",
+                .{ self.name, self.name },
+            );
         }
-        return null;
     }
 
     fn httpFail(
@@ -1917,20 +1998,22 @@ const Connection = struct {
         return failHttp(diagnostics, "{s}", .{@errorName(cause)});
     }
 
-    /// The message in `text` when it is the response with the id `id`.
-    fn responseTo(arena: Allocator, text: []const u8, id: u64) error{OutOfMemory}!?std.json.Value {
+    /// The JSON object in `text`, or null when it holds none.
+    fn parseMessage(arena: Allocator, text: []const u8) error{OutOfMemory}!?std.json.Value {
         const value = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return null,
         };
-        if (value != .object) return null;
-        const given = value.object.get("id") orelse return null;
-        const matches = switch (given) {
+        return if (value == .object) value else null;
+    }
+
+    fn isResponseTo(message: std.json.Value, id: u64) bool {
+        const given = message.object.get("id") orelse return false;
+        return switch (given) {
             .integer => |number| number == id,
             .string => |string| std.fmt.parseInt(u64, string, 10) catch null == id,
             else => false,
         };
-        return if (matches) value else null;
     }
 };
 
