@@ -349,6 +349,13 @@ pub const Registry = struct {
             error.OutOfMemory => tools.fail(arena, "out of memory", .{}),
         };
         const run_args = split.args_json;
+        if (ctx.call.callback != null) {
+            if (!tool.callback) return tools.fail(arena, "{s} does not accept a callback", .{tool.name});
+            if (split.background and split.chosen) {
+                return tools.fail(arena, "{s}: a call with a callback cannot run in the background", .{tool.name});
+            }
+            return tool.run(ctx, arena, run_args);
+        }
         if (split.background) {
             if (tool.@"continue" != null) return continueInBackground(ctx, arena, tool, run_args);
             return startGenericJob(ctx, arena, tool, run_args);
@@ -365,7 +372,12 @@ pub const Registry = struct {
         return tool.run(ctx, arena, run_args);
     }
 
-    const Split = struct { background: bool, args_json: []const u8 };
+    const Split = struct {
+        background: bool,
+        /// Whether the arguments set `background`.
+        chosen: bool = false,
+        args_json: []const u8,
+    };
 
     /// Whether a call of `tool` with `args_json` runs as a job, and its
     /// arguments without jig's `background` flag.
@@ -388,7 +400,11 @@ pub const Registry = struct {
         const stripped = try tools.schema.stripBackground(arena, args_json);
         if (stripped.background) |chosen| background = chosen;
         if (background and !tool.background) return error.ForegroundOnly;
-        return .{ .background = background, .args_json = stripped.args_json };
+        return .{
+            .background = background,
+            .chosen = stripped.background != null,
+            .args_json = stripped.args_json,
+        };
     }
 
     /// Runs the first step of `tool` in the caller and its continue steps

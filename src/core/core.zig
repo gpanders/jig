@@ -3521,7 +3521,9 @@ pub const Core = struct {
                         try arena.dupe(u8, s)
                     else
                         null,
-                    .visibility, .background, .collapse => @field(copy, field_name) = @field(def, field_name),
+                    .visibility, .background, .callback, .collapse => {
+                        @field(copy, field_name) = @field(def, field_name);
+                    },
                 }
             }
             out.putAssumeCapacity(try arena.dupe(u8, name), copy);

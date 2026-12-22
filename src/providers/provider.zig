@@ -40,6 +40,8 @@ pub const ToolDefinition = struct {
     visibility: ToolVisibility = .both,
     /// Whether the tool can run as a background job.
     background: bool = false,
+    /// Whether a caller in Lua can pass a function after the arguments.
+    callback: bool = false,
     /// Optional summary of the tool's namespace (the prefix before `__`).
     namespace_description: ?[]const u8 = null,
     collapse: bool = false,

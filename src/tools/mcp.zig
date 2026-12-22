@@ -1484,6 +1484,7 @@ const Connection = struct {
             .namespace_description = self.description,
             .collapse = self.collapse,
             .icon = self.icon,
+            .callback = true,
             .execute = EventWait.execute,
             .@"continue" = EventWait.step,
         };
@@ -3344,8 +3345,11 @@ const EventWait = struct {
         if (restart) |point| point.enterSafeWait();
         defer if (restart) |point| point.leaveSafeWait();
         const pending = if (restart) |point| point.pending else null;
+        var item_arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer item_arena.deinit();
         while (true) {
-            const item = subscription.next(arena, self.call.abort, pending) catch |err| switch (err) {
+            _ = item_arena.reset(.retain_capacity);
+            const item = subscription.next(item_arena.allocator(), self.call.abort, pending) catch |err| switch (err) {
                 error.Aborted, error.Canceled => return tools.plainResult(arena, "aborted by user", true),
                 error.OutOfMemory => return tools.fail(arena, "out of memory", .{}),
                 error.Restarting => {
@@ -3354,13 +3358,21 @@ const EventWait = struct {
                 },
             };
             const text = switch (item) {
-                .active => |state| if (state.truncated) "{\"type\":\"active\",\"truncated\":true}" else continue,
+                .active => |state| if (state.truncated)
+                    "{\"type\":\"active\",\"truncated\":true}"
+                else if (self.call.callback != null)
+                    "{\"type\":\"active\",\"truncated\":false}"
+                else
+                    continue,
                 .event => |text| text,
-                .ended => |why| return tools.plainResult(arena, why, true),
+                .ended => |why| return found(arena, why, .failure),
             };
-            var result = tools.plainResult(arena, text, false);
-            result.details_json = text;
-            return result;
+            const callback = self.call.callback orelse return found(arena, text, .value);
+            switch (callback.call(callback.ctx, text)) {
+                .more => {},
+                .done => |json| return found(arena, json, .value),
+                .aborted => return tools.plainResult(arena, "aborted by user", true),
+            }
         }
     }
 
@@ -4674,6 +4686,41 @@ test "an MCP event tool returns the next event, or that events may be lost since
     const invalid = tool.run(dir.context(), dir.arena(), "7");
     try testing.expect(invalid.is_error);
     try testing.expectEqualStrings("the arguments are not a JSON object", invalid.text);
+}
+
+test "an MCP event tool passes each item to the callback until the callback ends the call" {
+    var fake: FakeServer = undefined;
+    try fake.start(testing.io);
+    defer fake.deinit();
+    fake.versions = .stateless;
+    fake.events = described_event;
+    const servers = try connected(testing.io, &fake, null, .{});
+    defer servers.deinit();
+    var dir = try tools.TestDir.init(testing.io);
+    defer dir.deinit();
+    const Recorder = struct {
+        const Self = @This();
+        items: std.Io.Writer.Allocating,
+
+        fn call(ctx: *anyopaque, json: []const u8) tools.Callback.Answer {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.items.writer.print("{s}\n", .{json}) catch return .aborted;
+            return if (std.mem.find(u8, json, "\"event\"") != null) .{ .done = "{\"seen\":true}" } else .more;
+        }
+    };
+    var recorder: Recorder = .{ .items = .init(testing.allocator) };
+    defer recorder.items.deinit();
+    var context = dir.context();
+    context.call.callback = .{ .ctx = &recorder, .call = Recorder.call };
+    const tool = servers.dynamic().lookup.?(servers, "work__wait_work_done", .exact).?;
+    const ended = tool.run(context, dir.arena(), "{\"q\":\"cats\"}");
+    try testing.expect(!ended.is_error);
+    try testing.expectEqualStrings("{\"seen\":true}", ended.details_json);
+    try testing.expectEqualStrings(
+        \\{"type":"active","truncated":false}
+        \\{"type":"event","eventId":"1","name":"work.done","timestamp":"t","data":{"q":"cats","header":"","cursor":""}}
+        \\
+    , recorder.items.written());
 }
 
 test "a job that waits for an MCP event saves its position and ends when stopped" {

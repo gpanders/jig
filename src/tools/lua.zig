@@ -13,6 +13,7 @@ const models = @import("../providers/models.zig");
 const dialogs = @import("../protocol/dialog.zig");
 const protocol = @import("../protocol/protocol.zig");
 const owned = @import("../base/owned.zig");
+const WatchedCall = @import("WatchedCall.zig");
 const provider = @import("../providers/provider.zig");
 const tools = @import("tools.zig");
 const schema = @import("schema.zig");
@@ -322,6 +323,10 @@ fn appendToolSignature(
     } else {
         try out.print(arena, "---@param args {s}\n", .{param_info.type_text});
     }
+    if (def.callback) {
+        try out.appendSlice(arena, "---@param callback? fun(value: table): any A returned value ends the call\n");
+    }
+    const params = if (def.callback) "args, callback" else "args";
     if (result_type) |rt| {
         if (std.mem.eql(u8, rt, "any") or std.mem.eql(u8, rt, "nil")) {
             try out.print(arena, "---@return {s} result, string? err, string? text\n", .{rt});
@@ -336,7 +341,7 @@ fn appendToolSignature(
     var parts = std.mem.splitScalar(u8, name, '.');
     while (parts.next()) |part| {
         if (!isLuaIdentifier(part)) break;
-    } else return out.print(arena, "function jig.tools.{s}(args) end\n", .{name});
+    } else return out.print(arena, "function jig.tools.{s}({s}) end\n", .{ name, params });
     try out.appendSlice(arena, "jig.tools");
     parts.reset();
     while (parts.next()) |part| {
@@ -348,7 +353,7 @@ fn appendToolSignature(
             try out.append(arena, ']');
         }
     }
-    try out.appendSlice(arena, " = function(args) end\n");
+    try out.print(arena, " = function({s}) end\n", .{params});
 }
 
 /// Returns the type expression for tool `name`'s result, emitting a shared
@@ -720,6 +725,7 @@ var model_call_tag: u8 = 0;
 var batch_call_tag: u8 = 0;
 var parallel_spawn_tag: u8 = 0;
 var dialog_wait_tag: u8 = 0;
+var watch_call_tag: u8 = 0;
 
 fn dupeChatRequest(arena: Allocator, req: provider.ChatRequest) Allocator.Error!provider.ChatRequest {
     const messages = try arena.alloc(provider.Message, req.messages.len);
@@ -765,6 +771,8 @@ const PoolSubmit = struct {
         tool: struct { name: []const u8, args_json: []const u8 },
         sleep: f64,
         model: provider.ChatRequest,
+        /// The next step of a call with a callback.
+        watch: *WatchedCall,
     };
 };
 
@@ -776,12 +784,13 @@ const PoolReply = struct {
         tool: tools.Result,
         sleep: bool,
         model: provider.ChatOutcome,
+        watch: WatchedCall.Step,
     };
 };
 
 const PoolSlot = struct {
     token: u32 = 0,
-    kind: enum { tool, sleep, model } = .tool,
+    kind: enum { tool, sleep, model, watch } = .tool,
     call_id: []const u8 = "",
     name: []const u8 = "",
     args_json: []const u8 = "",
@@ -789,6 +798,8 @@ const PoolSlot = struct {
     sleep_ok: bool = false,
     model_req: provider.ChatRequest = undefined,
     model_outcome: provider.ChatOutcome = .{ .err = "" },
+    watched: *WatchedCall = undefined,
+    watch_step: WatchedCall.Step = .aborted,
     arena: std.heap.ArenaAllocator = undefined,
     result: tools.Result = .{ .text = "" },
     oom: bool = false,
@@ -851,6 +862,7 @@ const ToolPool = struct {
                     } },
                     .sleep => |seconds| .{ .sleep = seconds },
                     .model => |req| .{ .model = try dupeChatRequest(queue_arena, req) },
+                    .watch => |watched| .{ .watch = watched },
                 },
             });
         }
@@ -888,6 +900,7 @@ const ToolPool = struct {
                         .tool => .{ .tool = tools.plainResult(reply_arena, "interrupted", true) },
                         .sleep => .{ .sleep = false },
                         .model => .{ .model = .{ .err = "interrupted" } },
+                        .watch => .{ .watch = .aborted },
                     },
                 });
                 continue;
@@ -956,6 +969,22 @@ const ToolPool = struct {
                         .kind = .sleep,
                         .sleep_seconds = seconds,
                         .arena = .init(gpa),
+                    };
+                    self.slot_used[idx] = true;
+                    self.active += 1;
+                    const task_args = .{ self, idx };
+                    self.group.concurrent(self.runner.ctx.env.io, runPoolSlot, task_args) catch
+                        @call(.auto, runPoolSlot, task_args);
+                },
+                .watch => |watched| {
+                    if (self.active >= max_concurrent_calls) break;
+                    const idx = self.findFreeSlot();
+                    self.queued_head += 1;
+                    self.slots[idx] = .{
+                        .token = item.token,
+                        .kind = .watch,
+                        .watched = watched,
+                        .arena = .init(watched.gpa),
                     };
                     self.slot_used[idx] = true;
                     self.active += 1;
@@ -1054,6 +1083,10 @@ const ToolPool = struct {
                     const duped = try dupeChatOutcome(reply_arena, slot.model_outcome);
                     try replies.append(reply_arena, .{ .token = slot.token, .payload = .{ .model = duped } });
                 },
+                .watch => {
+                    const duped = try owned.dupe(reply_arena, slot.watch_step);
+                    try replies.append(reply_arena, .{ .token = slot.token, .payload = .{ .watch = duped } });
+                },
             }
         }
     }
@@ -1095,6 +1128,13 @@ fn runPoolSlot(pool: *ToolPool, idx: u8) void {
             const rt = pool.runner.ctx.runtime.?;
             slot.model_outcome = rt.modelText(slot.arena.allocator(), slot.model_req);
         },
+        .watch => {
+            slot.watch_step = slot.watched.next(slot.arena.allocator(), pool.runner.ctx.call.restart) catch {
+                slot.oom = true;
+                pool.done_queue.putOneUncancelable(io, idx) catch unreachable;
+                return;
+            };
+        },
     }
     pool.done_queue.putOneUncancelable(io, idx) catch unreachable;
 }
@@ -1121,6 +1161,7 @@ const Runner = struct {
     model_calls_made: u32 = 0,
     open_dialogs_ref: i32 = lua.c.LUA_NOREF,
     open_dialog_ids: std.ArrayList(u32) = .empty,
+    watched: WatchedCall.List = .{},
 
     fn closeOpenDialogs(self: *Runner) void {
         if (self.ctx.runtime) |rt| {
@@ -1240,13 +1281,17 @@ const Runner = struct {
         lua.c.lua_pushcclosure(state, luaPost, 1);
         lua.c.lua_setfield(state, -2, "post");
 
+        pushWatchFunction(state, self);
         lua.c.lua_createtable(state, 0, @intCast(self.offered_tools.len));
         for (self.offered_tools) |tool| {
             lua.c.lua_pushlightuserdata(state, self);
             lua.pushString(state, tool.target.name);
-            lua.c.lua_pushcclosure(state, luaToolCall, 2);
+            lua.c.lua_pushvalue(state, -4);
+            lua.c.lua_pushcclosure(state, luaToolCall, 3);
             lua.setTool(state, tool.name);
         }
+        lua.c.lua_rotate(state, -2, 1);
+        lua.c.lua_settop(state, -2);
         lua.c.lua_setfield(state, -2, "tools");
 
         lua.c.lua_createtable(state, 0, 3);
@@ -1262,7 +1307,7 @@ const Runner = struct {
         lua.c.lua_setfield(state, -2, "catalog");
 
         const parallel_src =
-            \\local tool_tag, sleep_tag, model_tag, spawn_tag, step_pool = ...
+            \\local tool_tag, sleep_tag, model_tag, watch_tag, spawn_tag, step_pool = ...
             \\local select, type, error, tostring, pcall, setmetatable =
             \\  select, type, error, tostring, pcall, setmetatable
             \\local unpack = table.unpack
@@ -1347,6 +1392,11 @@ const Runner = struct {
             \\        waiting[next_token] = task
             \\        inflight = inflight + 1
             \\        submit[#submit + 1] = { next_token, 2, b }
+            \\      elseif a == watch_tag then
+            \\        next_token = next_token + 1
+            \\        waiting[next_token] = task
+            \\        inflight = inflight + 1
+            \\        submit[#submit + 1] = { next_token, 3, b }
             \\      elseif a == spawn_tag then
             \\        local child_group = { parent = task, results = {}, errors = {}, remaining = #b }
             \\        add_group(child_group, b)
@@ -1383,9 +1433,10 @@ const Runner = struct {
         lua.c.lua_pushlightuserdata(state, &tool_call_tag);
         lua.c.lua_pushlightuserdata(state, &sleep_call_tag);
         lua.c.lua_pushlightuserdata(state, &model_call_tag);
+        lua.c.lua_pushlightuserdata(state, &watch_call_tag);
         lua.c.lua_pushlightuserdata(state, &parallel_spawn_tag);
         lua.c.lua_pushcclosure(state, luaBatchCall, 0);
-        lua.c.lua_callk(state, 5, 1, 0, null);
+        lua.c.lua_callk(state, 6, 1, 0, null);
         lua.c.lua_setfield(state, -2, "parallel");
 
         lua.c.lua_setglobal(state, "jig");
@@ -2045,6 +2096,18 @@ const Runner = struct {
         if (lua.c.lua_isyieldable(state) == 0) {
             return lua.raise(state, "tool calls cannot run inside a C callback such as table.sort", .{});
         }
+        switch (lua.c.lua_type(state, 2)) {
+            lua.c.LUA_TNONE, lua.c.LUA_TNIL => {},
+            lua.c.LUA_TFUNCTION => {
+                lua.c.lua_settop(state, 2);
+                lua.c.lua_pushvalue(state, lua.c.lua_upvalueindex(3));
+                lua.c.lua_pushvalue(state, lua.c.lua_upvalueindex(2));
+                lua.c.lua_rotate(state, 1, 2);
+                lua.c.lua_callk(state, 3, lua.c.LUA_MULTRET, 0, afterToolYield);
+                return lua.c.lua_gettop(state);
+            },
+            else => return lua.raise(state, "the callback must be a function", .{}),
+        }
         const self = fromUpvalue(state);
         const name = lua.string(state, lua.c.lua_upvalueindex(2)) orelse "";
         _ = self.scratch.reset(.retain_capacity);
@@ -2058,6 +2121,124 @@ const Runner = struct {
 
     fn afterToolYield(raw: ?lua.State, _: c_int, _: lua.c.lua_KContext) callconv(.c) c_int {
         return lua.c.lua_gettop(raw.?);
+    }
+
+    /// Pushes the Lua function that runs a tool call with a callback.
+    fn pushWatchFunction(state: lua.State, self: *Runner) void {
+        const source =
+            \\local open, next_step, finish, cancel = ...
+            \\local pcall, error = pcall, error
+            \\return function(name, args, callback)
+            \\  local id, problem = open(args, name)
+            \\  if not id then return nil, problem, problem end
+            \\  while true do
+            \\    local ended, value, err, text = next_step(id)
+            \\    if ended then return value, err, text end
+            \\    local ok, answer = pcall(callback, value)
+            \\    if ok and answer ~= nil then
+            \\      local encoded, json = pcall(finish, answer, id)
+            \\      if encoded then return answer, nil, json end
+            \\      ok, answer = false, json
+            \\    end
+            \\    if not ok then
+            \\      cancel(id)
+            \\      error(answer, 0)
+            \\    end
+            \\  end
+            \\end
+        ;
+        if (lua.c.luaL_loadbufferx(state, source, source.len, "=jig", "t") != lua.c.LUA_OK) {
+            _ = lua.c.lua_error(state);
+        }
+        inline for (.{ luaWatchOpen, luaWatchNext, luaWatchFinish, luaWatchCancel }) |function| {
+            lua.c.lua_pushlightuserdata(state, self);
+            lua.c.lua_pushcclosure(state, function, 1);
+        }
+        lua.c.lua_callk(state, 4, 1, 0, null);
+    }
+
+    /// `open(args, name)`: starts the call. Returns its id, or nil and the reason.
+    fn luaWatchOpen(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw orelse return 0;
+        const self = fromUpvalue(state);
+        const name = lua.string(state, 2) orelse "";
+        _ = self.scratch.reset(.retain_capacity);
+        const scratch = self.scratch.allocator();
+        const args_json = encodeArgs(state, scratch);
+        const problem = self.watchProblem(scratch, name) catch return lua.raise(state, "out of memory", .{});
+        if (problem) |text| {
+            lua.c.lua_pushnil(state);
+            lua.pushString(state, text);
+            return 2;
+        }
+        self.calls_made += 1;
+        const call_id = self.nextChildId(scratch) catch return lua.raise(state, "out of memory", .{});
+        const watched = self.watched.open(self.backing_gpa, self.ctx, .{
+            .call_id = call_id,
+            .name = name,
+            .args_json = args_json,
+            .execute = executeWatched,
+        }) catch |err| return lua.raise(state, "cannot start the tool call: {t}", .{err});
+        lua.c.lua_pushinteger(state, watched.id);
+        return 1;
+    }
+
+    /// The reason that a call of the tool `name` with a callback cannot start.
+    fn watchProblem(self: *Runner, arena: Allocator, name: []const u8) Allocator.Error!?[]const u8 {
+        if (self.calls_made >= self.limits.calls) {
+            return try arena.print("tool call limit reached ({d} calls per script)", .{self.limits.calls});
+        }
+        const available = if (self.ctx.runtime) |rt| rt.tools else null;
+        const tool = if (available) |found| found.registry.find(name) else null;
+        if (self.ctx.env.gpa == null or available == null) return "tool calls are not available here";
+        if (!(if (tool) |found| found.callback else false)) {
+            return try arena.print("{s} does not accept a callback", .{try protocol.dottedToolName(arena, name)});
+        }
+        return null;
+    }
+
+    fn executeWatched(
+        request: *const WatchedCall.Request,
+        ctx: tools.Context,
+        arena: Allocator,
+    ) Allocator.Error!tools.Result {
+        return executeNestedCall(ctx, arena, request.call_id, request.name, request.args_json);
+    }
+
+    /// `next_step(id)`: returns false and a value for the callback, or true
+    /// and the result of the call.
+    fn luaWatchNext(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw orelse return 0;
+        const id = lua.c.lua_tointegerx(state, 1, null);
+        lua.c.lua_settop(state, 0);
+        lua.c.lua_pushlightuserdata(state, &watch_call_tag);
+        lua.c.lua_pushinteger(state, id);
+        return lua.c.lua_yieldk(state, 2, 0, afterToolYield);
+    }
+
+    /// `finish(answer, id)`: ends the call with `answer`. Returns its JSON.
+    fn luaWatchFinish(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw orelse return 0;
+        const self = fromUpvalue(state);
+        _ = self.scratch.reset(.retain_capacity);
+        const json = encodeArgs(state, self.scratch.allocator());
+        const watched = self.watchedAt(state, 2) orelse return lua.raise(state, "the call has ended", .{});
+        watched.finish(json) catch return lua.raise(state, "out of memory", .{});
+        lua.pushString(state, json);
+        return 1;
+    }
+
+    fn luaWatchCancel(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw orelse return 0;
+        if (fromUpvalue(state).watchedAt(state, 1)) |watched| watched.cancel();
+        return 0;
+    }
+
+    fn watchedAt(self: *const Runner, state: lua.State, index: c_int) ?*WatchedCall {
+        var is_int: c_int = 0;
+        const id = lua.c.lua_tointegerx(state, index, &is_int);
+        if (is_int == 0) return null;
+        return self.watched.find(std.math.cast(u32, id) orelse return null);
     }
 
     fn encodeArgs(state: lua.State, arena: Allocator) []const u8 {
@@ -2510,6 +2691,42 @@ fn pushResultTriple(state: lua.State, arena: Allocator, result: tools.Result) vo
     lua.pushToolResult(state, arena, result.text, result.details_json, result.is_error);
 }
 
+/// Pushes the results of `next_step` for `step` and returns how many.
+fn pushWatchStep(state: lua.State, arena: Allocator, step: WatchedCall.Step) c_int {
+    switch (step) {
+        .value => |json| {
+            lua.c.lua_pushboolean(state, 0);
+            const value = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}) catch
+                lua.raise(state, "the tool passed a value that is not JSON", .{});
+            lua.pushJson(state, value);
+            return 2;
+        },
+        .ended => |result| {
+            lua.c.lua_pushboolean(state, 1);
+            pushResultTriple(state, arena, result);
+            return 4;
+        },
+        .restarting, .aborted => {
+            lua.c.lua_pushboolean(state, 1);
+            pushResultTriple(state, arena, .{ .text = "interrupted", .is_error = true });
+            return 4;
+        },
+    }
+}
+
+const PushWatchStep = struct {
+    thread: lua.State,
+    arena: Allocator,
+    step: WatchedCall.Step,
+    count: c_int = 0,
+};
+
+fn pushWatchStepProtected(vm: *lua.Vm, payload: *PushWatchStep) void {
+    if (lua.c.lua_checkstack(payload.thread, 4) == 0) lua.raise(vm.state, "not enough stack space", .{});
+    payload.count = pushWatchStep(vm.state, payload.arena, payload.step);
+    lua.c.lua_xmove(vm.state, payload.thread, payload.count);
+}
+
 const PushPoolReplies = struct {
     thread: lua.State,
     arena: Allocator,
@@ -2518,7 +2735,7 @@ const PushPoolReplies = struct {
 
 fn pushPoolReplies(vm: *lua.Vm, payload: *PushPoolReplies) void {
     const state = vm.state;
-    if (lua.c.lua_checkstack(state, 7) == 0) lua.raise(state, "not enough stack space", .{});
+    if (lua.c.lua_checkstack(state, 8) == 0) lua.raise(state, "not enough stack space", .{});
     if (lua.c.lua_checkstack(payload.thread, 1) == 0) lua.raise(state, "not enough stack space", .{});
     lua.c.lua_createtable(state, @intCast(payload.replies.len), 0);
     for (payload.replies, 0..) |reply, index| {
@@ -2553,6 +2770,17 @@ fn pushPoolReplies(vm: *lua.Vm, payload: *PushPoolReplies) void {
                 lua.c.lua_rawseti(state, -3, 4);
                 lua.c.lua_rawseti(state, -2, 3);
             },
+            .watch => |step| {
+                lua.c.lua_createtable(state, 6, 0);
+                const table = lua.c.lua_gettop(state);
+                lua.c.lua_pushinteger(state, @intCast(reply.token));
+                lua.c.lua_rawseti(state, table, 1);
+                const count = pushWatchStep(state, payload.arena, step);
+                var index_in = count;
+                while (index_in > 0) : (index_in -= 1) lua.c.lua_rawseti(state, table, index_in + 2);
+                lua.c.lua_pushinteger(state, count);
+                lua.c.lua_rawseti(state, table, 2);
+            },
         }
         lua.c.lua_rawseti(state, -2, @intCast(index + 1));
     }
@@ -2562,6 +2790,7 @@ fn pushPoolReplies(vm: *lua.Vm, payload: *PushPoolReplies) void {
 const ReadPoolSubmit = struct {
     thread: lua.State,
     arena: Allocator,
+    runner: *const Runner,
     calls: []const PoolSubmit = &.{},
 };
 
@@ -2634,6 +2863,13 @@ fn readPoolSubmitProtected(vm: *lua.Vm, payload: *ReadPoolSubmit) void {
                     .token = @intCast(token_val),
                     .payload = .{ .model = req },
                 };
+            },
+            3 => {
+                _ = lua.c.lua_rawgeti(state, -1, 3);
+                const watched = payload.runner.watchedAt(state, -1) orelse
+                    lua.raise(state, "invalid batch call", .{});
+                lua.c.lua_settop(state, -3);
+                slot.* = .{ .token = @intCast(token_val), .payload = .{ .watch = watched } };
             },
             else => lua.raise(state, "invalid batch entry kind", .{}),
         }
@@ -2866,6 +3102,7 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
     };
     defer runner.scratch.deinit();
     defer runner.closeOpenDialogs();
+    defer runner.watched.deinit(backing_gpa);
     var pool: ToolPool = undefined;
     pool.init(&runner, if (watch != null) &child_abort else null);
     defer pool.deinit();
@@ -2943,7 +3180,29 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                     lua.c.lua_type(thread.state, -2) == lua.c.LUA_TLIGHTUSERDATA and
                     lua.c.lua_touserdata(thread.state, -2) == @as(*anyopaque, &dialog_wait_tag) and
                     lua.c.lua_type(thread.state, -1) == lua.c.LUA_TNUMBER;
-                if (is_tool_call) {
+                const is_watch_call = yielded == 2 and
+                    lua.c.lua_type(thread.state, -2) == lua.c.LUA_TLIGHTUSERDATA and
+                    lua.c.lua_touserdata(thread.state, -2) == @as(*anyopaque, &watch_call_tag);
+                if (is_watch_call) {
+                    const watched = runner.watchedAt(thread.state, -1) orelse
+                        return failScript(vm, &runner, thread.state, "cannot yield from top-level script");
+                    lua.c.lua_settop(thread.state, -3);
+                    var call_scratch: std.heap.ArenaAllocator = .init(backing_gpa);
+                    defer call_scratch.deinit();
+                    const call_alloc = call_scratch.allocator();
+                    const step = try watched.next(call_alloc, run_ctx.call.restart);
+                    if (stopMessage(ctx.call.abort, vm.stopped, &timed_out, deadline, ctx.env.io)) |reason| {
+                        return failScript(vm, &runner, thread.state, reason);
+                    }
+                    if (run_ctx.call.restart) |rp| if (rp.didYield()) {
+                        return yieldScriptForRestart(&runner);
+                    };
+                    var payload: PushWatchStep = .{ .thread = thread.state, .arena = call_alloc, .step = step };
+                    vm.protect(PushWatchStep, pushWatchStepProtected, &payload) catch {
+                        return failProtected(vm, &runner, thread.state);
+                    };
+                    resume_args = payload.count;
+                } else if (is_tool_call) {
                     var call_scratch: std.heap.ArenaAllocator = .init(backing_gpa);
                     defer call_scratch.deinit();
                     const call_alloc = call_scratch.allocator();
@@ -3001,7 +3260,11 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                     defer step_scratch.deinit();
                     const step_alloc = step_scratch.allocator();
 
-                    var read_submit: ReadPoolSubmit = .{ .thread = thread.state, .arena = step_alloc };
+                    var read_submit: ReadPoolSubmit = .{
+                        .thread = thread.state,
+                        .arena = step_alloc,
+                        .runner = &runner,
+                    };
                     vm.protect(ReadPoolSubmit, readPoolSubmitProtected, &read_submit) catch {
                         return failProtected(vm, &runner, thread.state);
                     };
@@ -6726,4 +6989,189 @@ test "lua dialog wait rejects forged, negative, float, and unowned dialog IDs" {
     }
     try testing.expectEqual(@as(u32, 0), tracker.waited);
     try testing.expectEqual(@as(u32, 3), tracker.closed);
+}
+
+const Counting = struct {
+    ended: std.atomic.Value(u32) = .init(0),
+    stopped: std.atomic.Value(u32) = .init(0),
+
+    fn tool(self: *Counting) tools.Tool {
+        return .{
+            .name = "count",
+            .description = "Passes 1, 2, and so on up to `last`.",
+            .parameters_json = "{\"type\":\"object\",\"properties\":{\"last\":{\"type\":\"integer\"}}}",
+            .callback = true,
+            .execute = count,
+            .ctx = self,
+        };
+    }
+
+    fn count(tool_self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
+        const self: *Counting = @ptrCast(@alignCast(tool_self.ctx orelse unreachable));
+        defer _ = self.ended.fetchAdd(1, .monotonic);
+        const args = std.json.parseFromSliceLeaky(struct { last: u32 = 1000 }, arena, args_json, .{}) catch
+            return tools.fail(arena, "bad arguments", .{});
+        const callback = ctx.call.callback orelse return tools.plainResult(arena, "no callback", false);
+        for (1..args.last + 1) |number| {
+            const text = arena.print("{{\"n\":{d}}}", .{number}) catch return tools.fail(arena, "out of memory", .{});
+            switch (callback.call(callback.ctx, text)) {
+                .more => {},
+                .done => |json| {
+                    var result = tools.plainResult(arena, json, false);
+                    result.details_json = json;
+                    return result;
+                },
+                .aborted => {
+                    _ = self.stopped.fetchAdd(1, .monotonic);
+                    return tools.plainResult(arena, "aborted", true);
+                },
+            }
+        }
+        return tools.plainResult(arena, "counted", false);
+    }
+};
+
+test "lua tool passes each value of a call to its callback until the callback returns a value" {
+    var dir: tools.TestDir = try .init(testing.io);
+    defer dir.deinit();
+    const arena = dir.arena();
+    var counting: Counting = .{};
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(counting.tool());
+    try builder.register(.{
+        .name = "echo",
+        .description = "Echoes.",
+        .parameters_json = "{}",
+        .execute = struct {
+            fn run(_: *const tools.Tool, _: tools.Context, a: Allocator, json: []const u8) tools.Result {
+                return tools.plainResult(a, json, false);
+            }
+        }.run,
+    });
+    const registry = builder.registry();
+    var ctx = dir.context();
+    ctx.runtime = .{ .tools = .{ .registry = &registry } };
+
+    const cases = [_]struct { script: []const u8, text: []const u8, stopped: u32 = 0, is_error: bool = false }{
+        .{ .script =
+        \\local seen = {}
+        \\local value, err, text = jig.tools.count({}, function(item)
+        \\  seen[#seen + 1] = item.n
+        \\  if item.n == 3 then return { total = #seen } end
+        \\end)
+        \\return value.total, err, text
+        , .text = "3\n{\"total\":3}" },
+        .{ .script = "return jig.tools.count({ last = 2 }, function() end)", .text = "counted\ncounted" },
+        .{ .script = "return (jig.tools.count({}, function() return false end))", .text = "false" },
+        .{ .script = "return (jig.tools.count({ last = 1 }, nil))", .text = "no callback" },
+        .{ .script =
+        \\return (jig.tools.count({}, function(item) return (jig.tools.echo({ n = item.n })) end))
+        , .text = "{\"n\":1}" },
+        .{ .script =
+        \\local ok, err = pcall(jig.tools.count, {}, function() error("broken") end)
+        \\return ok, err
+        , .text = "false\nscript:1: broken", .stopped = 1 },
+        .{ .script =
+        \\local ok = pcall(jig.tools.count, {}, function() return print end)
+        \\return ok
+        , .text = "false", .stopped = 1 },
+        .{ .script =
+        \\local ok, err = pcall(jig.tools.count, {}, 7)
+        \\return err
+        , .text = "the callback must be a function" },
+        .{ .script =
+        \\local _, err = jig.tools.echo({}, print)
+        \\return err
+        , .text = "echo does not accept a callback" },
+        .{ .script =
+        \\local _, err = jig.tools.count({ background = true }, print)
+        \\return err
+        , .text = "count: a call with a callback cannot run in the background" },
+        .{ .script =
+        \\local function watch(last)
+        \\  return function()
+        \\    return (jig.tools.count({}, function(item)
+        \\      jig.tools.echo({})
+        \\      if item.n == last then return item.n end
+        \\    end))
+        \\  end
+        \\end
+        \\local results, errors = jig.parallel(watch(4), watch(2), function() error("other", 0) end)
+        \\return results[1], results[2], errors[3]
+        , .text = "4\n2\nother" },
+    };
+    for (cases) |case| {
+        counting = .{};
+        const out = try execute(ctx, arena, .{ .script = .{ .value = case.script } });
+        try testing.expectEqualStrings(case.text, out.text);
+        try testing.expect(!out.is_error);
+        try testing.expectEqual(case.stopped, counting.stopped.load(.monotonic));
+    }
+}
+
+test "lua tool frees the calls with callbacks that a script made" {
+    var dir: tools.TestDir = try .init(testing.io);
+    defer dir.deinit();
+    const arena = dir.arena();
+    var counting: Counting = .{};
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(counting.tool());
+    const registry = builder.registry();
+    var ctx = dir.context();
+    ctx.runtime = .{ .tools = .{ .registry = &registry } };
+    const out = try execute(ctx, arena, .{ .script = .{ .value =
+        \\for i = 1, 20 do jig.tools.count({}, function() return i end) end
+        \\coroutine.wrap(function() pcall(jig.tools.count, {}, coroutine.yield) end)()
+        \\error("stop", 0)
+    } });
+    try testing.expect(out.is_error);
+    try testing.expectEqual(21, counting.ended.load(.monotonic));
+}
+
+test "a pending restart ends a script that waits for the next value of a call" {
+    const Quiet = struct {
+        fn wait(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+            var wake: std.Io.Event = .unset;
+            var listener: Latch.Listener = .{ .event = &wake };
+            ctx.call.abort.listen(ctx.env.io, &listener);
+            defer ctx.call.abort.unlisten(ctx.env.io, &listener);
+            wake.waitUncancelable(ctx.env.io);
+            return tools.plainResult(arena, "aborted", true);
+        }
+    };
+    var dir: tools.TestDir = try .init(testing.io);
+    defer dir.deinit();
+    const arena = dir.arena();
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{
+        .name = "quiet",
+        .description = "Waits.",
+        .parameters_json = "{}",
+        .callback = true,
+        .execute = Quiet.wait,
+    });
+    const registry = builder.registry();
+    const Setter = struct {
+        fn run(io: std.Io, latch: *Latch) void {
+            io.sleep(.fromMilliseconds(20), .awake) catch return;
+            latch.set(io);
+        }
+    };
+    for ([_][]const u8{
+        "print('before'); jig.tools.quiet({}, print); print('after')",
+        "print('before'); jig.parallel(function() jig.tools.quiet({}, print) end); print('after')",
+    }) |script| {
+        var pending: Latch = .{};
+        var point: tools.Call.RestartPoint = .{ .pending = &pending };
+        var ctx = dir.context();
+        ctx.runtime = .{ .tools = .{ .registry = &registry } };
+        ctx.call.restart = &point;
+        var setter = try testing.io.concurrent(Setter.run, .{ testing.io, &pending });
+        defer setter.cancel(testing.io);
+        const out = try execute(ctx, arena, .{ .script = .{ .value = script } });
+        try testing.expect(point.didYield());
+        try testing.expect(!point.inSafeWait());
+        try testing.expect(std.mem.find(u8, out.text, "before") != null);
+        try testing.expect(std.mem.find(u8, out.text, "after") == null);
+    }
 }

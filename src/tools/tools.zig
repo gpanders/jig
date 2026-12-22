@@ -227,6 +227,8 @@ pub const Call = struct {
     /// Reports nested tool calls made inside a tool. Null when nested calls
     /// are not streamed to UIs.
     nested: ?Nested = null,
+    /// Receives values while the call runs. Null when the caller passed none.
+    callback: ?Callback = null,
 
     pub const RestartPoint = struct {
         pending: *const Latch,
@@ -310,11 +312,25 @@ pub const Call = struct {
                 .background => true,
                 .call_id => try arena.dupe(u8, self.call_id),
                 .call_summary => try arena.dupe(u8, self.call_summary),
-                .stopped, .restart, .job, .detail, .output, .progress, .nested => null,
+                .stopped, .restart, .job, .detail, .output, .progress, .nested, .callback => null,
             };
         }
         return out;
     }
+};
+
+/// The function that the caller passed after the arguments.
+pub const Callback = struct {
+    ctx: *anyopaque,
+    /// Passes a JSON value and waits for the answer.
+    call: *const fn (ctx: *anyopaque, json: []const u8) Answer,
+
+    pub const Answer = union(enum) {
+        more,
+        /// End the call with this JSON as its result.
+        done: []const u8,
+        aborted,
+    };
 };
 
 /// Foreground-turn-exclusive capabilities. Always null in background jobs and
@@ -713,6 +729,9 @@ pub const Tool = struct {
     /// a job when its `background` argument, or that property's `default` in
     /// `parameters_json`, is true.
     background: bool = true,
+    /// Whether a caller in Lua can pass a function after the arguments. The
+    /// tool passes values to `Call.callback`. Such a call runs in the foreground.
+    callback: bool = false,
     /// Whether this tool handles `Turn.detach` directly instead of wrapping
     /// foreground execution in a detachable background task.
     handles_detach: bool = false,
@@ -828,6 +847,7 @@ pub const Tool = struct {
             .prompt = self.prompt,
             .visibility = self.visibility,
             .background = self.background,
+            .callback = self.callback,
             .namespace_description = self.namespace_description,
             .collapse = self.collapse,
         };
