@@ -678,6 +678,22 @@ fn canAddBackgroundValue(root: std.json.Value) bool {
 /// Adds an optional `background` boolean property to a JSON Schema object if
 /// one is not already present. Leaves non-object or malformed schemas unchanged.
 pub fn withBackground(arena: std.mem.Allocator, parameters_json: []const u8) std.mem.Allocator.Error![]const u8 {
+    return addBackground(arena, parameters_json, null);
+}
+
+/// Adds the property as `withBackground` does, with the default `true`.
+pub fn withBackgroundByDefault(
+    arena: std.mem.Allocator,
+    parameters_json: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    return addBackground(arena, parameters_json, true);
+}
+
+fn addBackground(
+    arena: std.mem.Allocator,
+    parameters_json: []const u8,
+    default: ?bool,
+) std.mem.Allocator.Error![]const u8 {
     var root = std.json.parseFromSliceLeaky(std.json.Value, arena, parameters_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return parameters_json,
@@ -691,6 +707,7 @@ pub fn withBackground(arena: std.mem.Allocator, parameters_json: []const u8) std
     var bg: std.json.ObjectMap = .empty;
     try bg.put(arena, "type", .{ .string = "boolean" });
     try bg.put(arena, "description", .{ .string = background_description });
+    if (default) |value| try bg.put(arena, "default", .{ .bool = value });
     try props_entry.value_ptr.object.put(arena, "background", .{ .object = bg });
     return Stringify.valueAlloc(arena, root, .{});
 }
