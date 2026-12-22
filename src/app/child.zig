@@ -405,13 +405,14 @@ pub fn killNow(process: *std.process.Child, io: Io) void {
 }
 
 /// The end of a stream of text.
-const Tail = struct {
+pub const Tail = struct {
     buffer: [2 * keep]u8 = undefined,
     length: usize = 0,
 
     const keep = 8192;
 
-    fn fill(tail: *Tail, io: Io, file: Io.File) Io.File.Reader.Error!void {
+    /// Reads `file` until it ends.
+    pub fn fill(tail: *Tail, io: Io, file: Io.File) Io.File.Reader.Error!void {
         while (true) {
             if (tail.length == tail.buffer.len) {
                 @memmove(tail.buffer[0..keep], tail.buffer[tail.buffer.len - keep ..]);
@@ -432,7 +433,7 @@ const Tail = struct {
     /// For panic traces, returns `count` lines starting at the panic line so the
     /// failure message and top frames are preserved; otherwise returns the last
     /// `count` lines.
-    fn summary(tail: *const Tail, count: usize) []const u8 {
+    pub fn summary(tail: *const Tail, count: usize) []const u8 {
         const text = tail.full();
         if (std.mem.findLast(u8, text, "panic:")) |pos| {
             const line_start = if (std.mem.findScalarLast(u8, text[0..pos], '\n')) |nl| nl + 1 else 0;
@@ -1081,6 +1082,14 @@ test "a core that cannot start reports why" {
     defer tc.deinit();
     try tc.start(&.{ "serve", "--stdio", "--no-init", "--session", "nope" });
     try testing.expectStringStartsWith(try tc.ending.wait(), "cannot continue session nope");
+}
+
+test "a core with an unknown --model reports the known models and exits" {
+    var tc: TestCore = undefined;
+    try tc.init(testing.io);
+    defer tc.deinit();
+    try tc.start(&.{ "serve", "--stdio", "--no-session", "--no-init", "--model", "nosuch" });
+    try testing.expectStringStartsWith(try tc.ending.wait(), "unknown model nosuch; known models: ");
 }
 
 test "the built jig with --log-file writes its problems to the file, but not a bad flag" {

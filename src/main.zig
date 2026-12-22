@@ -475,10 +475,13 @@ pub fn main(init: std.process.Init) !void {
     const entries = try serve.entriesFor(arena, &loaded, name);
     catalogs.fake = entries.len > loaded.models.len;
     const started = try serve.startModel(arena, &loaded, entries, name);
-    if (started.notice) |text| try events.append(arena, try protocol.Notice.initPlain(arena, .err, text));
     const catalog_waits = for (try catalogs.waiting(arena)) |provider| {
         if (loaded.provider(provider) != null) break true;
     } else false;
+    if (started.notice) |text| {
+        if (started.unknown and parsed.model != null and parsed.session != .id and !catalog_waits) fail("{s}", .{text});
+        try events.append(arena, try protocol.Notice.initPlain(arena, .err, text));
+    }
     if (started.model == null and !catalog_waits) {
         try problems.append(
             arena,

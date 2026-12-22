@@ -5,6 +5,7 @@
 
 const std = @import("std");
 
+const child_process = @import("child.zig");
 const owned = @import("../base/owned.zig");
 const protocol = @import("../protocol/protocol.zig");
 const wire = @import("../protocol/wire.zig");
@@ -942,12 +943,14 @@ pub const Started = struct {
 
 /// Spawns a detached `jig serve` process in `opts.cwd`, waits until its Unix
 /// socket accepts connections, optionally sets its title, and returns its info.
+/// On `error.CoreExited`, `reason` is the core's error output.
 pub fn startDetached(
     gpa: Allocator,
     arena: Allocator,
     io: Io,
     env: *const std.process.Environ.Map,
     opts: StartOptions,
+    reason: *[]const u8,
 ) !Started {
     const cwd = try Io.Dir.cwd().realPathFileAlloc(io, opts.cwd, arena);
     var dir = try Io.Dir.cwd().openDir(io, cwd, .{});
@@ -968,17 +971,49 @@ pub fn startDetached(
     if (opts.no_session) try argv.append(arena, "--no-session");
     if (opts.log_file) |path| try argv.appendSlice(arena, &.{ "--log-file", path });
 
-    const child = try std.process.spawn(io, .{
+    var child = try std.process.spawn(io, .{
         .argv = argv.items,
         .cwd = .{ .path = cwd },
         .environ_map = env,
         .stdin = .ignore,
         .stdout = .ignore,
-        .stderr = .ignore,
+        .stderr = .pipe,
     });
     const child_pid: u32 = if (child.id) |pid| @intCast(pid) else 0;
 
-    const sock = try waitForStartedSocket(arena, io, parent, opts.session_id, child_pid, opts.timeout_ms);
+    const sock = sock: {
+        // lint-ignore: J011 -- the child was spawned with a stderr pipe
+        var watch: Watch = .{ .io = io, .stderr = child.stderr.? };
+        child.stderr = null;
+        defer watch.stderr.close(io);
+        var reading = io.concurrent(Watch.read, .{&watch}) catch |err| {
+            child_process.killNow(&child, io);
+            return err;
+        };
+        defer reading.cancel(io);
+        var waiting = io.concurrent(Watch.wait, .{ &watch, &child }) catch |err| {
+            child_process.killNow(&child, io);
+            return err;
+        };
+        defer waiting.cancel(io);
+        break :sock waitForStartedSocket(
+            arena,
+            io,
+            parent,
+            opts.session_id,
+            child_pid,
+            opts.timeout_ms,
+            &watch.exited,
+        ) catch |err| {
+            if (err == error.CoreExited) {
+                // ziglint-ignore: Z026 -- a late reader leaves a shorter reason
+                watch.drained.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } }) catch {};
+                reading.cancel(io);
+                reason.* = try arena.dupe(u8, watch.output.summary(8));
+            }
+            return err;
+        };
+    };
 
     const conn = try Conn.connect(gpa, io, sock);
     defer conn.close();
@@ -1000,6 +1035,26 @@ pub fn startDetached(
     };
 }
 
+/// Observes a starting core's error output and exit.
+const Watch = struct {
+    io: Io,
+    stderr: Io.File,
+    output: child_process.Tail = .{},
+    drained: Io.Event = .unset,
+    exited: Io.Event = .unset,
+
+    fn read(self: *Watch) void {
+        defer self.drained.set(self.io);
+        // ziglint-ignore: Z026 -- the output read before the error is kept
+        self.output.fill(self.io, self.stderr) catch {};
+    }
+
+    fn wait(self: *Watch, child: *std.process.Child) void {
+        _ = child.wait(self.io) catch return;
+        self.exited.set(self.io);
+    }
+};
+
 fn waitForStartedSocket(
     arena: Allocator,
     io: Io,
@@ -1007,6 +1062,7 @@ fn waitForStartedSocket(
     session_id: ?[]const u8,
     child_pid: u32,
     timeout_ms: u64,
+    exited: *const Io.Event,
 ) ![]const u8 {
     const began = Io.Clock.awake.now(io);
     const limit_ns: i96 = @as(i96, timeout_ms) * std.time.ns_per_ms;
@@ -1026,6 +1082,7 @@ fn waitForStartedSocket(
                 }
             }
         }
+        if (exited.isSet()) return error.CoreExited;
         if (began.untilNow(io, .awake).nanoseconds >= limit_ns) return error.Timeout;
         try io.sleep(.fromMilliseconds(start_poll_ms), .awake);
     }

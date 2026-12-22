@@ -515,6 +515,7 @@ fn cmdStart(ctx: *Context, args: []const []const u8) !u8 {
     };
     const opts = parsed.options;
 
+    var reason: []const u8 = "";
     const started = client.startDetached(ctx.gpa, ctx.arena, ctx.io, ctx.env, .{
         .cwd = opts.cwd orelse ctx.cwd,
         .exe = ctx.exe_override,
@@ -526,7 +527,15 @@ fn cmdStart(ctx: *Context, args: []const []const u8) !u8 {
         .no_session = opts.no_session,
         .log_file = opts.log_file,
         .timeout_ms = if (opts.timeout) |t| t.ms else client.default_start_timeout_ms,
-    }) catch |err| switch (err) {
+    }, &reason) catch |err| switch (err) {
+        error.CoreExited => {
+            if (reason.len == 0) reason = if (opts.log_file) |path|
+                try ctx.arena.print("see {s}", .{path})
+            else
+                "it exited without an error message";
+            try ctx.stderr.print("jig session start: the core did not start: {s}\n", .{reason});
+            return exit_err;
+        },
         error.Timeout => {
             try ctx.stderr.writeAll("jig session start: timed out waiting for core socket\n");
             return exit_timeout;
@@ -1603,6 +1612,15 @@ test "jig session lifecycle end-to-end against a real fake-model core" {
     try env.put("XDG_RUNTIME_DIR", run_tmp);
     try env.put("TMPDIR", run_tmp);
     try env.put("PATH", "/usr/local/bin:/usr/bin:/bin");
+
+    const refused = try runInMemory(arena, io, &env, work, jig_exe, "", &.{
+        "start", "--cwd", work, "--model=nosuch", "--no-init",
+    });
+    try testing.expectEqual(exit_err, refused.code);
+    try testing.expectStringStartsWith(
+        refused.stderr,
+        "jig session start: the core did not start: unknown model nosuch; known models: ",
+    );
 
     const started = try runInMemory(arena, io, &env, work, jig_exe, "", &.{
         "start", "--cwd", work, "--model=fake", "--title", "demo-session", "--no-init", "--json",

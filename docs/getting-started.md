@@ -49,7 +49,7 @@ Both UIs can show the same session at the same time.
 | `jig` | Start a new session in the working directory. |
 | `jig -c`, `jig --continue` | Resume the most recent non-empty session for the working directory. |
 | `jig --no-session` | Run without saving the session to disk. |
-| `jig --model <name>` | Select the starting model (`provider/name` or unambiguous `name`). |
+| `jig --model <name>` | Select the starting model (`provider/name` or unambiguous `name`). For a new session, Jig exits and lists the known models when the name matches none, or more than one. |
 | `jig --thinking <level>` | Set the starting thinking level: `off`, `low`, `medium`, `high`, or `max`. |
 | `jig --no-init` | Start without loading `init.lua`. |
 | `jig -h`, `jig --help` | Print the commands and options, then exit. An unknown option prints an error and exits with status 1. |

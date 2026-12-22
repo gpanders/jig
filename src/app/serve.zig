@@ -335,6 +335,8 @@ pub fn entriesFor(arena: std.mem.Allocator, loaded: *const config.Config, name: 
 pub const Start = struct {
     model: ?usize,
     notice: ?[]const u8 = null,
+    /// The requested name matches no model, or more than one.
+    unknown: bool = false,
 };
 
 pub fn startModel(
@@ -348,6 +350,7 @@ pub fn startModel(
             return .{
                 .model = firstUsable(loaded, entries),
                 .notice = try explainStart(arena, loaded, entries, name, err),
+                .unknown = err != error.ProviderUnavailable,
             };
         }
     }

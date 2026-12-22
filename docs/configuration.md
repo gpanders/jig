@@ -51,7 +51,7 @@ Jig chooses the starting model in this order:
 3. `model` of the `default` agent
 4. First usable model, sorted by provider and model name
 
-If a requested model cannot be used, Jig reports the reason and uses the next source. If no model is usable, Jig cannot send requests until a catalog supplies one.
+When `--model` names an unknown or ambiguous model for a new session, Jig exits and reports the known names. It starts anyway while a provider's catalog is still loading. In every other case, if a requested model cannot be used, Jig reports the reason and uses the next source. If no model is usable, Jig cannot send requests until a catalog supplies one.
 
 Thinking levels are `off`, `low`, `medium` (default), `high`, and `max`. If a model does not support the requested level, Jig selects the next higher supported level. If no higher level is supported, Jig selects the highest lower level. A model without thinking uses `off`.
 
