@@ -418,6 +418,19 @@ pub const Uploads = struct {
         }
     }
 
+    /// Deletes the uploaded images if `images` was cleared since they were
+    /// sent. A render must follow.
+    pub fn freeCleared(
+        self: *Uploads,
+        vx: ?*vaxis.Vaxis,
+        writer: *std.Io.Writer,
+        images: *const Images,
+    ) std.Io.Writer.Error!void {
+        if (self.epoch == images.epoch) return;
+        try self.deleteAll(vx, writer, .next_render);
+        self.epoch = images.epoch;
+    }
+
     /// Sends each image of `images` that `cells` place and the terminal lacks.
     /// A render must follow.
     /// Returns true when at least one uncached image was deferred by
@@ -431,10 +444,7 @@ pub const Uploads = struct {
         cells: []vaxis.Cell,
         opts: SendOptions,
     ) (Allocator.Error || std.Io.Writer.Error)!bool {
-        if (self.epoch != images.epoch) {
-            self.epoch = images.epoch;
-            try self.deleteAll(vx, writer, .next_render);
-        }
+        try self.freeCleared(vx, writer, images);
         if (images.count() == 0) return false;
 
         var deferred = false;

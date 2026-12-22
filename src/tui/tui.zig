@@ -676,13 +676,20 @@ pub const Tui = struct {
         }
     }
 
+    /// Frees the images in the terminal and restores its modes and main screen.
+    fn leaveScreen(self: *Tui, writer: *std.Io.Writer) !void {
+        // ziglint-ignore: Z026 -- best-effort kitty graphics cleanup
+        if (self.vx.caps.kitty_graphics) self.freeImages(writer) catch {};
+        try self.vx.resetState(writer);
+    }
+
     fn pauseTerminal(self: *Tui) !void {
         const writer = self.tty.writer();
         // ziglint-ignore: Z026 -- best-effort terminal status cleanup before pausing
         self.vx.clearProgramStatus(writer, null) catch {};
         self.reported = null;
         self.clearWindowTitle();
-        try self.vx.resetState(writer);
+        try self.leaveScreen(writer);
         if (self.signal_resize) {
             self.loop.uninstallResizeHandler();
         }
@@ -733,7 +740,7 @@ pub const Tui = struct {
         self.reported = null;
         self.clearWindowTitle();
         self.loop.pause();
-        try self.vx.resetState(writer);
+        try self.leaveScreen(writer);
         try termios.set(self.tty.fd.handle, .FLUSH, self.tty.termios);
         // ziglint-ignore: Z026 -- SIGTSTP delivery is best-effort
         std.posix.raise(.TSTP) catch {};
@@ -959,7 +966,7 @@ pub const Tui = struct {
         self.clearWindowTitle();
         if (self.vx.caps.kitty_graphics) {
             // ziglint-ignore: Z026 -- best-effort kitty graphics cleanup on close
-            self.vx.deleteImages(writer, .visible, .{ .free = true }) catch {};
+            self.freeImages(writer) catch {};
         }
         self.icons.ids.vx = null;
         self.workspace.setVaxis(null);
@@ -2659,11 +2666,17 @@ pub const Tui = struct {
                 if (try feed.uploads.send(self.gpa, vx, writer, &feed.transcript.images, cells, opts)) {
                     deferred = true;
                 }
-            } else if (feed.uploads.sent.count() > 0) {
-                try feed.uploads.deleteAll(vx, writer, .next_render);
+            } else {
+                try feed.uploads.freeCleared(vx, writer, &feed.transcript.images);
             }
         }
         return deferred;
+    }
+
+    /// Frees every image and icon that the TUI sent.
+    fn freeImages(self: *Tui, writer: *std.Io.Writer) !void {
+        for (self.workspace.feeds.items) |feed| try feed.uploads.deleteAll(&self.vx, writer, .now);
+        try self.icons.deleteAll(&self.vx, writer);
     }
 
     /// Records that the terminal evicted image `id`. Returns whether a frame
@@ -10494,6 +10507,8 @@ const GraphicsHarness = struct {
     harness: Harness,
     env_map: std.process.Environ.Map,
     out: std.Io.Writer.Allocating,
+    /// Whether frames show images with Unicode placeholders.
+    placeholders: bool,
 
     fn init(self: *GraphicsHarness, io: std.Io) !void {
         try splitHarness(io, &self.harness);
@@ -10502,6 +10517,7 @@ const GraphicsHarness = struct {
         errdefer self.env_map.deinit();
         self.out = .init(testing.allocator);
         errdefer self.out.deinit();
+        self.placeholders = false;
         const tui = self.harness.tui;
         tui.vx = try vaxis.init(io, testing.allocator, &self.env_map, .{});
         errdefer tui.vx.deinit(testing.allocator, &self.out.writer);
@@ -10512,13 +10528,11 @@ const GraphicsHarness = struct {
         tui.icons.ids.vx = &tui.vx;
         tui.workspace.setVaxis(&tui.vx);
         tui.icons.native_animation = true;
-        tui.opened = true;
         try self.frame(&.{});
     }
 
     fn deinit(self: *GraphicsHarness) void {
         const tui = self.harness.tui;
-        tui.opened = false;
         tui.vx.deinit(testing.allocator, &self.out.writer);
         self.out.deinit();
         self.env_map.deinit();
@@ -10534,8 +10548,14 @@ const GraphicsHarness = struct {
         tui.urgent_frame = false;
         @memset(tui.vx.screen.buf, .{});
         for (ids, 0..) |id, i| {
-            tui.vx.screen.buf[i].image = .{ .img_id = id, .options = .{ .size = .{ .rows = 1, .cols = 1 } } };
+            tui.vx.screen.buf[i].image = .{
+                .img_id = id,
+                .options = .{ .size = .{ .rows = 1, .cols = 1 }, .placeholder = self.placeholders },
+                .placeholder = if (self.placeholders) .{ .row = 0, .col = 0 } else null,
+            };
         }
+        tui.opened = true;
+        defer tui.opened = false;
         try tui.renderFrame(&self.out.writer, 0);
     }
 
@@ -10705,25 +10725,91 @@ test "a graphics reply for an unknown image or another error requests no frame" 
     try testing.expect(!tui.needsFrame());
 }
 
-test "syncFeedUploads frees uploaded images of hidden tabs" {
-    var harness: Harness = undefined;
-    try splitHarness(testing.io, &harness);
-    defer harness.deinit();
-    const tui = harness.tui;
-    const root_feed = tui.pane.feed;
-    const pic = (try root_feed.transcript.images.add(testing.allocator, images.test_png)).?;
+test "the images of a hidden tab stay in the terminal without placements" {
+    for ([_]bool{ false, true }) |placeholders| {
+        var graphics: GraphicsHarness = undefined;
+        try graphics.init(testing.io);
+        defer graphics.deinit();
+        graphics.placeholders = placeholders;
+        const tui = graphics.harness.tui;
+        const id = try graphics.addPicture();
+        try graphics.frame(&.{id});
+        try testing.expectEqual(1, try graphics.commands("a=p", id));
 
-    var out: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer out.deinit();
-    var cell = [_]vaxis.Cell{.{ .image = .{ .img_id = pic.id, .options = .{} } }};
-    _ = try root_feed.uploads.send(testing.allocator, null, &out.writer, &root_feed.transcript.images, &cell, .{});
-    try testing.expectEqual(@as(usize, 1), root_feed.uploads.sent.count());
+        try tui.openPane("s/1", .tab);
+        try graphics.frame(&.{});
+        try testing.expectEqual(1, try graphics.commands("a=d,d=i", id));
+        try testing.expectEqual(0, try graphics.commands("a=d,d=I", id));
+
+        try tui.showTab(0);
+        try graphics.frame(&.{id});
+        try testing.expectEqual(0, try graphics.commands("f=", id));
+        try testing.expectEqual(1, try graphics.commands("a=p", id));
+    }
+}
+
+test "images that leave the transcript of a hidden tab are freed" {
+    var graphics: GraphicsHarness = undefined;
+    try graphics.init(testing.io);
+    defer graphics.deinit();
+    const tui = graphics.harness.tui;
+    const feed = tui.pane.feed;
+    const id = try graphics.addPicture();
+    try graphics.frame(&.{id});
 
     try tui.openPane("s/1", .tab);
-    out.clearRetainingCapacity();
-    try testing.expect(!try tui.syncFeedUploads(&out.writer, false));
-    try testing.expectEqual(@as(usize, 0), root_feed.uploads.sent.count());
-    try testing.expect(std.mem.find(u8, out.written(), "a=d,d=I") != null);
+    feed.transcript.images.clear(testing.allocator);
+    try graphics.frame(&.{});
+    try testing.expectEqual(1, try graphics.commands("a=d,d=I", id));
+    try graphics.frame(&.{});
+    try testing.expectEqual(0, try graphics.commands("", id));
+}
+
+test "closing the TUI frees the images of each tab and the icons" {
+    var graphics: GraphicsHarness = undefined;
+    try graphics.init(testing.io);
+    defer graphics.deinit();
+    const tui = graphics.harness.tui;
+    const cell: vxfw.Size = .{ .width = 10, .height = 20 };
+    const hidden = try graphics.addPicture();
+    const retired = (try tui.icons.resolve("copy", .default, &tui.palette, cell)).?.id;
+    try graphics.frame(&.{ hidden, retired });
+
+    try tui.openPane("s/1", .tab);
+    const shown = try graphics.addPicture();
+    try testing.expect(try tui.icons.configure(true, &.{.{ .name = "custom", .source = "M4 4L20 20" }}));
+    const icon = (try tui.icons.resolve("copy", .default, &tui.palette, cell)).?.id;
+    try graphics.frame(&.{ shown, icon });
+    const unsent = (try tui.icons.resolve("check", .default, &tui.palette, cell)).?.id;
+    try testing.expect(try tui.icons.configure(true, &.{}));
+
+    graphics.out.clearRetainingCapacity();
+    try tui.freeImages(&graphics.out.writer);
+    for ([_]u32{ hidden, shown, icon }) |id| try testing.expectEqual(1, try graphics.commands("a=d,d=I", id));
+    for ([_]u32{ retired, unsent }) |id| try testing.expectEqual(0, try graphics.commands("", id));
+    try testing.expect(std.mem.find(u8, graphics.out.written(), vaxis.ctlseqs.sync_set) == null);
+}
+
+test "leaving the screen frees the images of each tab and the icons" {
+    var graphics: GraphicsHarness = undefined;
+    try graphics.init(testing.io);
+    defer graphics.deinit();
+    const tui = graphics.harness.tui;
+    const hidden = try graphics.addPicture();
+    try graphics.frame(&.{hidden});
+
+    try tui.openPane("s/1", .tab);
+    const icon = (try tui.icons.resolve("copy", .default, &tui.palette, .{ .width = 10, .height = 20 })).?.id;
+    try graphics.frame(&.{icon});
+
+    graphics.out.clearRetainingCapacity();
+    try tui.leaveScreen(&graphics.out.writer);
+    for ([_]u32{ hidden, icon }) |id| try testing.expectEqual(1, try graphics.commands("a=d,d=I", id));
+
+    try tui.vx.enterAltScreen(&graphics.out.writer);
+    try graphics.frame(&.{icon});
+    try testing.expectEqual(1, try graphics.commands("f=", icon));
+    try testing.expectEqual(1, try graphics.commands("a=p", icon));
 }
 
 test "scroll actions defer large uncached image uploads until the settle window elapses" {

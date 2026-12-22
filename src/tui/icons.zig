@@ -760,6 +760,16 @@ pub const Icons = struct {
         }
     }
 
+    /// Deletes every uploaded icon from the terminal.
+    pub fn deleteAll(self: *Icons, vx: ?*vaxis.Vaxis, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        for (self.retired_ids.items) |id| try images.freeImage(vx, writer, id, .now);
+        self.retired_ids.clearRetainingCapacity();
+        for (self.entries.items) |entry| {
+            if (entry.uploaded) try images.freeImage(vx, writer, entry.id, .now);
+        }
+        self.markMissing();
+    }
+
     fn upload(
         self: *Icons,
         vx: ?*vaxis.Vaxis,
