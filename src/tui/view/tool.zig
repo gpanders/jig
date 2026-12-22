@@ -22,6 +22,7 @@ const selections = @import("selection.zig");
 const source_map = @import("../text/source.zig");
 const clipboard = @import("../clipboard.zig");
 const syntax = @import("../text/syntax.zig");
+const mouse_view = @import("mouse.zig");
 const view_markdown = @import("markdown.zig");
 const view_text = @import("text.zig");
 const gutters = @import("gutter.zig");
@@ -418,35 +419,16 @@ const HeaderButton = struct {
             .origin = .{ .row = 0, .col = @intCast(col) },
             .surface = .{
                 .size = .{ .width = button_width, .height = 1 },
-                .widget = button.widget(),
+                .widget = mouse_view.clickable(HeaderButton, button, .{ .click = click }),
                 .buffer = &.{},
                 .children = &.{},
             },
         };
     }
 
-    fn widget(self: *const HeaderButton) vxfw.Widget {
-        return .{
-            .userdata = @constCast(self),
-            .drawFn = typeErasedDrawFn,
-            .eventHandler = typeErasedEventHandler,
-        };
-    }
-
-    fn typeErasedDrawFn(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-        const self: *const HeaderButton = @ptrCast(@alignCast(ptr));
-        return vxfw.Surface.empty(self.widget());
-    }
-
-    fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
-        const self: *const HeaderButton = @ptrCast(@alignCast(ptr));
-        const mouse = switch (event) {
-            .mouse => |mouse| mouse,
-            else => return,
-        };
-        if (mouse.button != .left or mouse.type != .release) return;
+    fn click(self: *HeaderButton, ctx: *vxfw.EventContext) !void {
         switch (self.action) {
-            .toggle_full => if (!self.place.transcript.toggleFull(self.place.index)) return,
+            .toggle_full => _ = self.place.transcript.toggleFull(self.place.index),
             .copy => {
                 const items = self.place.transcript.items.items;
                 if (self.place.index >= items.len or items[self.place.index] != .tool) return;
@@ -454,7 +436,6 @@ const HeaderButton = struct {
                 self.place.transcript.markToolCopied(self.place.index);
             },
         }
-        ctx.consumeAndRedraw();
     }
 };
 
@@ -482,47 +463,29 @@ const ActionButton = struct {
     place: Place,
     action_index: usize,
 
-    fn widget(self: *const ActionButton) vxfw.Widget {
-        return .{
-            .userdata = @constCast(self),
-            .drawFn = typeErasedDrawFn,
-            .eventHandler = typeErasedEventHandler,
-        };
+    fn widget(self: *ActionButton) vxfw.Widget {
+        return mouse_view.clickable(ActionButton, self, .{ .click = click, .hover = hover });
     }
 
-    fn typeErasedDrawFn(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-        const self: *const ActionButton = @ptrCast(@alignCast(ptr));
-        return vxfw.Surface.empty(self.widget());
-    }
-
-    fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
-        const self: *const ActionButton = @ptrCast(@alignCast(ptr));
-        const mouse = switch (event) {
-            .mouse => |mouse| mouse,
-            else => return,
-        };
-        try ctx.setMouseShape(.pointer);
+    fn hover(self: *ActionButton, _: *vxfw.EventContext) !void {
         self.place.transcript.tool_action_hover = .{
             .index = self.place.index,
             .action_index = self.action_index,
         };
-        if (mouse.button != .left) return ctx.consumeEvent();
-        if (mouse.type == .press) return ctx.consumeEvent();
-        if (mouse.type == .release) {
-            const transcript = self.place.transcript;
-            if (self.place.index < transcript.items.items.len and
-                transcript.items.items[self.place.index] == .tool)
-            {
-                const tool = transcript.items.items[self.place.index].tool;
-                if (self.action_index < tool.action_hints.len) {
-                    transcript.tool_action_click = .{
-                        .call_id = tool.id,
-                        .action = tool.action_hints[self.action_index].name,
-                    };
-                }
-            }
-            ctx.consumeAndRedraw();
-        }
+    }
+
+    fn click(self: *ActionButton, _: *vxfw.EventContext) !void {
+        const transcript = self.place.transcript;
+        if (self.place.index >= transcript.items.items.len) return;
+        const tool = switch (transcript.items.items[self.place.index]) {
+            .tool => |tool| tool,
+            else => return,
+        };
+        if (self.action_index >= tool.action_hints.len) return;
+        transcript.tool_action_click = .{
+            .call_id = tool.id,
+            .action = tool.action_hints[self.action_index].name,
+        };
     }
 };
 
@@ -1602,6 +1565,17 @@ test "a running call renders stop and background icons and records action clicks
     }
 }
 
+/// The clipboard copy at `index` among the copies that `ctx` holds.
+fn copyAt(ctx: *const vxfw.EventContext, index: usize) !@FieldType(vxfw.Command, "copy_to_clipboard") {
+    var seen: usize = 0;
+    for (ctx.cmds.items) |command| {
+        if (command != .copy_to_clipboard) continue;
+        if (seen == index) return command.copy_to_clipboard;
+        seen += 1;
+    }
+    return error.TestUnexpectedResult;
+}
+
 test "an open call with output has a copy button that copies its output" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -1639,7 +1613,7 @@ test "an open call with output has a copy button that copies its output" {
     try testing.expectEqual(null, glyphCol(open, "\u{2195}"));
     var ev_ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = arena, .cmds = .empty };
     try releaseAt(arena, &ev_ctx, open, glyphCol(open, "\u{29c9}") orelse return error.TestUnexpectedResult);
-    const plain = ev_ctx.cmds.items[0].copy_to_clipboard.mime.items;
+    const plain = (try copyAt(&ev_ctx, 0)).mime.items;
     try testing.expectEqual(1, plain.len);
     try testing.expectEqualStrings("text/plain", plain[0].mime);
     try testing.expectEqualStrings("1\n2\n3\n4\n5", plain[0].data);
@@ -1650,11 +1624,11 @@ test "an open call with output has a copy button that copies its output" {
     try testing.expectEqual(toggle_col + 2, copy_col);
     try releaseAt(arena, &ev_ctx, short, toggle_col);
     try testing.expect(tool.full);
-    try testing.expectEqual(1, ev_ctx.cmds.items.len);
+    try testing.expectError(error.TestUnexpectedResult, copyAt(&ev_ctx, 1));
 
     tool.markdown = true;
     try releaseAt(arena, &ev_ctx, short, copy_col);
-    const rich = ev_ctx.cmds.items[1].copy_to_clipboard.mime.items;
+    const rich = (try copyAt(&ev_ctx, 1)).mime.items;
     try testing.expectEqualStrings("text/html", rich[0].mime);
     try testing.expectEqualStrings("text/markdown", rich[1].mime);
 }
@@ -1710,7 +1684,7 @@ test "tool header copy button renders at 2-column icon width and animates when s
 
     var ev_ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = arena, .cmds = .empty };
     try releaseAt(arena, &ev_ctx, before, start_col + 1);
-    try testing.expectEqual(@as(usize, 1), ev_ctx.cmds.items.len);
+    _ = try copyAt(&ev_ctx, 0);
     try testing.expect(tool.copied.active);
 
     const after = try (try widget(arena, tool, &themes.default, 0, .{

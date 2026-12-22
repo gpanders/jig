@@ -13678,12 +13678,19 @@ test "clicking open call icon toggles between full output and row limit" {
         const row: i16 = for (0..16) |row| {
             if (std.mem.find(u8, try screen.row(@intCast(row), arena), "seq 6") != null) break @intCast(row);
         } else return error.TestUnexpectedResult;
+        try testing.expectEqual(vaxis.Mouse.Shape.pointer, try hoverShape(tui, row, 17));
         for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
             _ = try tui.handle(.{ .mouse = .{ .col = 17, .row = row, .button = .left, .mods = .{}, .type = kind } });
         }
         try testing.expect(tui.pane.feed.transcript.items.items[0].tool.open);
         try testing.expectEqual(full, tui.pane.feed.transcript.items.items[0].tool.full);
     }
+}
+
+/// The mouse shape after the mouse moves to `row` and `col`.
+fn hoverShape(tui: *Tui, row: i16, col: i16) !vaxis.Mouse.Shape {
+    _ = try tui.handle(.{ .mouse = .{ .row = row, .col = col, .button = .none, .mods = .{}, .type = .motion } });
+    return tui.mouse_shape;
 }
 
 /// Shows the call `id` of `name` with the text `text` as running with `offered` actions.

@@ -22,6 +22,7 @@ const view_theme = @import("theme.zig");
 const Theme = view_theme.Theme;
 const tui_options = @import("../options.zig");
 const Look = tui_options.Look;
+const mouse_view = @import("mouse.zig");
 const row_view = @import("row.zig");
 const local_time = @import("../local_time.zig");
 
@@ -31,14 +32,6 @@ const helpers = @import("../../testing.zig");
 const wire = @import("../../protocol/wire.zig");
 const ui_content = @import("../../protocol/content.zig");
 const tui_images = @import("../images.zig");
-
-/// Asks for the mouse `shape` without asking for a frame. The TUI draws a
-/// frame only when the shape changes, so motion over one widget draws none.
-pub fn setShape(ctx: *vxfw.EventContext, shape: vaxis.Mouse.Shape) std.mem.Allocator.Error!void {
-    const redraw = ctx.redraw;
-    try ctx.addCmd(.{ .set_mouse_shape = shape });
-    ctx.redraw = redraw;
-}
 
 /// One focusable row in the transcript: either an item or the coalesced group
 /// summary row above a group's first call.
@@ -419,38 +412,17 @@ const HeaderHit = struct {
 
     const Action = enum { toggle_group, open_sender, toggle_item };
 
-    fn widget(self: *const HeaderHit) vxfw.Widget {
-        return .{
-            .userdata = @constCast(self),
-            .drawFn = typeErasedDrawFn,
-            .eventHandler = typeErasedEventHandler,
-        };
+    fn widget(self: *HeaderHit) vxfw.Widget {
+        return mouse_view.clickable(HeaderHit, self, .{ .click = click });
     }
 
-    fn typeErasedDrawFn(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-        const self: *const HeaderHit = @ptrCast(@alignCast(ptr));
-        return vxfw.Surface.empty(self.widget());
-    }
-
-    fn typeErasedEventHandler(
-        ptr: *anyopaque,
-        ctx: *vxfw.EventContext,
-        event: vxfw.Event,
-    ) anyerror!void {
-        const self: *HeaderHit = @ptrCast(@alignCast(ptr));
+    fn click(self: *HeaderHit, _: *vxfw.EventContext) !void {
         if (self.index >= self.transcript.items.items.len) return;
-        const mouse = switch (event) {
-            .mouse => |mouse| mouse,
-            else => return,
-        };
-        try setShape(ctx, .pointer);
-        if (mouse.type != .release or mouse.button != .left) return;
         switch (self.action) {
             .toggle_group => self.transcript.toggleGroup(self.index),
             .open_sender => self.transcript.opened = self.index,
             .toggle_item => self.transcript.toggleItem(self.index),
         }
-        ctx.consumeAndRedraw();
     }
 };
 
@@ -513,7 +485,7 @@ const Item = struct {
     ) anyerror!void {
         const self: *Item = @ptrCast(@alignCast(ptr));
         if (self.index >= self.transcript.items.items.len) return;
-        if (event == .mouse) try setShape(ctx, .text);
+        if (event == .mouse) try mouse_view.setShape(ctx, .text);
     }
 
     fn typeErasedEventHandler(
@@ -523,7 +495,7 @@ const Item = struct {
     ) anyerror!void {
         const self: *Item = @ptrCast(@alignCast(ptr));
         if (self.index >= self.transcript.items.items.len) return;
-        if (event == .mouse and ctx.phase == .at_target) try setShape(ctx, .text);
+        if (event == .mouse and ctx.phase == .at_target) try mouse_view.setShape(ctx, .text);
     }
 
     fn typeErasedDrawFn(

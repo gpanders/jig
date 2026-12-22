@@ -12,6 +12,7 @@ const editors = @import("../editor.zig");
 const row_view = @import("row.zig");
 const dialog_view = @import("dialog.zig");
 const protocol = @import("../../protocol/protocol.zig");
+const mouse_view = @import("mouse.zig");
 const transcript_view = @import("transcript.zig");
 const transcripts = @import("../transcript.zig");
 const view_text = @import("text.zig");
@@ -40,7 +41,7 @@ const Prompt = struct {
     }
 
     fn typeErasedEventHandler(_: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
-        if (event == .mouse) try transcript_view.setShape(ctx, .text);
+        if (event == .mouse) try mouse_view.setShape(ctx, .text);
     }
 
     fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -857,24 +858,11 @@ pub const View = struct {
     }
 
     fn jobsToggleWidget(self: *View) vxfw.Widget {
-        return .{
-            .userdata = self,
-            .eventHandler = jobsToggleEvent,
-            .drawFn = drawNothing,
-        };
+        return mouse_view.clickable(View, self, .{ .click = clickJobsToggle });
     }
 
-    fn jobsToggleEvent(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
-        const self: *View = @ptrCast(@alignCast(ptr));
-        if (event != .mouse) return;
-        const mouse = event.mouse;
-        try transcript_view.setShape(ctx, .pointer);
-        if (mouse.button != .left) return ctx.consumeEvent();
-        if (mouse.type == .press) return ctx.consumeEvent();
-        if (mouse.type == .release) {
-            self.job_click = .toggle;
-            ctx.consumeAndRedraw();
-        }
+    fn clickJobsToggle(self: *View, _: *vxfw.EventContext) !void {
+        self.job_click = .toggle;
     }
 
     const JobButton = struct {
@@ -883,42 +871,24 @@ pub const View = struct {
         action: JobAction,
 
         fn widget(self: *JobButton) vxfw.Widget {
-            return .{
-                .userdata = self,
-                .eventHandler = handleEvent,
-                .drawFn = drawNothingButton,
-            };
+            return mouse_view.clickable(JobButton, self, .{ .click = click, .hover = hover });
         }
 
-        fn drawNothingButton(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-            const self: *JobButton = @ptrCast(@alignCast(ptr));
-            return vxfw.Surface.empty(self.widget());
+        fn hover(self: *JobButton, ctx: *vxfw.EventContext) !void {
+            const next: JobHover = .{ .row = self.row, .action = self.action };
+            if (self.view.job_hover) |prev| if (prev.eql(next)) return;
+            self.view.job_hover = next;
+            ctx.redraw = true;
         }
 
-        fn handleEvent(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
-            const self: *JobButton = @ptrCast(@alignCast(ptr));
-            if (event != .mouse) return;
-            const mouse = event.mouse;
-            try transcript_view.setShape(ctx, .pointer);
-            const hover: JobHover = .{ .row = self.row, .action = self.action };
-            const changed = if (self.view.job_hover) |prev| !prev.eql(hover) else true;
-            if (changed) {
-                self.view.job_hover = hover;
-                ctx.redraw = true;
-            }
-            if (mouse.button != .left) return ctx.consumeEvent();
-            if (mouse.type == .press) return ctx.consumeEvent();
-            if (mouse.type == .release) {
-                if (self.row < self.view.job_rows.len) switch (self.view.job_rows[self.row].kind) {
-                    .job => |job| {
-                        self.view.job_click = switch (self.action) {
-                            .open => .{ .open = job.id },
-                            .stop => .{ .stop = job.id },
-                        };
-                    },
-                    else => {},
-                };
-                ctx.consumeAndRedraw();
+        fn click(self: *JobButton, _: *vxfw.EventContext) !void {
+            if (self.row >= self.view.job_rows.len) return;
+            switch (self.view.job_rows[self.row].kind) {
+                .job => |job| self.view.job_click = switch (self.action) {
+                    .open => .{ .open = job.id },
+                    .stop => .{ .stop = job.id },
+                },
+                else => {},
             }
         }
     };
@@ -992,16 +962,11 @@ pub const View = struct {
     }
 
     fn pillWidget(self: *View) vxfw.Widget {
-        return .{
-            .userdata = self,
-            .eventHandler = pillEvent,
-            .drawFn = drawNothing,
-        };
+        return mouse_view.clickable(View, self, .{ .click = clickPill });
     }
 
-    fn drawNothing(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-        const self: *View = @ptrCast(@alignCast(ptr));
-        return vxfw.Surface.empty(self.pillWidget());
+    fn clickPill(self: *View, _: *vxfw.EventContext) !void {
+        self.toBottom();
     }
 
     fn toastWidget(self: *View) vxfw.Widget {
@@ -1011,19 +976,6 @@ pub const View = struct {
     fn drawToast(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const self: *View = @ptrCast(@alignCast(ptr));
         return vxfw.Surface.empty(self.toastWidget());
-    }
-
-    fn pillEvent(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
-        const self: *View = @ptrCast(@alignCast(ptr));
-        if (event != .mouse) return;
-        const mouse = event.mouse;
-        try transcript_view.setShape(ctx, .pointer);
-        if (mouse.button != .left) return ctx.consumeEvent();
-        if (mouse.type == .press) return ctx.consumeEvent();
-        if (mouse.type == .release) {
-            self.toBottom();
-            ctx.consumeAndRedraw();
-        }
     }
 
     fn drawQueuedSection(
