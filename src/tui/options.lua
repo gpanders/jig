@@ -9,6 +9,7 @@
 ---@field thinking "hidden"|"collapsed"|"expanded" How thinking blocks show when the UI attaches. Defaults to `"hidden"`.
 ---@field tool_presentation "compact"|"name"|"both"|"neither" How individual calls show icons and names. Defaults to "compact".
 ---@field tools "coalesced"|"collapsed"|"expanded" How tool calls show when the UI attaches. Defaults to `"coalesced"`.
+---@field tool_group_min integer Minimum consecutive completed tool calls collapsed into a group when `tools` is `"coalesced"` (at least `2`). Defaults to `4`.
 ---@field divider integer Seconds. A prompt that comes more than this long after the latest time above it has a rule with its time. `0` shows no rules. Defaults to `900`.
 ---@field timestamps boolean Whether each prompt, reply and tool call shows its time at the right edge. Defaults to `false`.
 ---@field footer jig.Segment[][]? Rows below the editor. Defaults to empty. Strings expand `$var` (including `$keys` and `$mode`) and conditional `(...)` groups.
@@ -24,14 +25,13 @@
 
 ---@alias jig.ui.TuiMark jig.Span|{ icon?: string|false, text?: string, role?: string, bold?: boolean, italic?: boolean }
 
----@class jig.ui.TuiMarks Gutter marks, each one cell wide. Each mark uses its kind's default color unless `role` is set. `pending`, `running`, `job`, and `background` animate when `spinner`, `pulse`, or `rotate` is set.
+---@class jig.ui.TuiMarks Gutter marks, each one cell wide. Each mark uses its kind's default color unless `role` is set. `pending`, `running`, and `background` animate when `spinner`, `pulse`, or `rotate` is set.
 ---@field user jig.ui.TuiMark User prompt.
 ---@field assistant jig.ui.TuiMark Assistant reply.
 ---@field aside jig.ui.TuiMark Posted aside outside the user/assistant conversation.
 ---@field pending jig.ui.TuiSpan Pending or argument-streaming tool call.
 ---@field running jig.ui.TuiSpan Running tool call.
----@field job jig.ui.TuiSpan Running background job in the jobs strip.
----@field background jig.ui.TuiSpan Tool call whose background job still runs.
+---@field background jig.ui.TuiSpan Running background job in the transcript or jobs strip.
 ---@field done jig.ui.TuiMark Completed tool call.
 ---@field failed jig.ui.TuiMark Failed tool call.
 ---@field focus jig.ui.TuiMark Focused transcript item indicator.

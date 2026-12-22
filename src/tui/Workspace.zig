@@ -76,6 +76,7 @@ pub const Defaults = struct {
     look: tui_options.Look,
     thinking: transcripts.ThinkingDisplay,
     tools: transcripts.ToolsDisplay,
+    tool_group_min: u16 = transcripts.default_tool_group_min,
     timestamps: bool,
 };
 
@@ -266,6 +267,13 @@ pub fn setTools(self: *Workspace, tools: transcripts.ToolsDisplay) void {
     }
 }
 
+pub fn setToolGroupMin(self: *Workspace, min: u16) void {
+    for (self.feeds.items) |feed| feed.transcript.setToolGroupMin(min);
+    for (self.saved.items) |saved| {
+        for (saved.feeds.items) |feed| feed.transcript.setToolGroupMin(min);
+    }
+}
+
 pub fn setTimestamps(self: *Workspace, timestamps: bool) void {
     for (self.panes.items) |pane| pane.view.timestamps = timestamps;
     for (self.saved.items) |saved| {
@@ -430,6 +438,7 @@ pub fn addFeed(
     feed.transcript.images.ids.vx = self.vx;
     feed.transcript.setThinking(defaults.thinking);
     feed.transcript.setTools(defaults.tools);
+    feed.transcript.setToolGroupMin(defaults.tool_group_min);
     feed.activity.timing = .{ .delay_ms = self.pane.feed.activity.timing.delay_ms };
     feed.hints_timing = .{ .delay_ms = self.pane.feed.hints_timing.delay_ms };
     try self.feeds.append(gpa, feed);
@@ -569,6 +578,7 @@ fn addSurfaceFeed(
     feed.transcript.images.ids.vx = self.vx;
     feed.transcript.setThinking(defaults.thinking);
     feed.transcript.setTools(defaults.tools);
+    feed.transcript.setToolGroupMin(defaults.tool_group_min);
     try self.feeds.append(gpa, feed);
     return feed;
 }
@@ -781,6 +791,7 @@ fn rootLayout(self: *Workspace, gpa: std.mem.Allocator, io: std.Io, defaults: De
     feed.transcript.images.ids.vx = self.vx;
     feed.transcript.setThinking(defaults.thinking);
     feed.transcript.setTools(defaults.tools);
+    feed.transcript.setToolGroupMin(defaults.tool_group_min);
     feed.activity.timing = self.pane.feed.activity.timing;
     feed.hints_timing = self.pane.feed.hints_timing;
     const pane = try Pane.create(gpa, io, feed);

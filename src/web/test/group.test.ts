@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { partitionToolGroup, toolLabel } from "../src/transcript/group.ts";
+import { readOptions } from "../src/state.svelte.ts";
+import { defaultToolGroupMin, partitionToolGroup, toolLabel } from "../src/transcript/group.ts";
 import type { Tool } from "../src/transcript/model.svelte.ts";
 
 function fakeTool(id: string, name: string, state: Tool["state"] = "done", held: Tool["held"] = "none"): Tool {
@@ -11,6 +12,22 @@ function fakeTool(id: string, name: string, state: Tool["state"] = "done", held:
     held,
   } as unknown as Tool;
 }
+
+test("partitionToolGroup leaves 1 to 3 calls standalone by default and groups 4 or more", () => {
+  assert.equal(defaultToolGroupMin, 4);
+  const three = [fakeTool("1", "edit"), fakeTool("2", "edit"), fakeTool("3", "read")];
+  assert.deepEqual(
+    partitionToolGroup(three, false).map((s) => s.kind),
+    ["single", "single", "single"],
+  );
+  const four = [...three, fakeTool("4", "bash")];
+  const settled = partitionToolGroup(four, false);
+  assert.equal(settled.length, 1);
+  assert.equal(settled[0].kind, "group");
+  if (settled[0].kind === "group") {
+    assert.deepEqual(settled[0].calls.map((c) => c.call.id), ["1", "2", "3", "4"]);
+  }
+});
 
 test("partitionToolGroup separates running calls and the active tail while grouping earlier done and failed calls", () => {
   const calls = [
@@ -24,7 +41,7 @@ test("partitionToolGroup separates running calls and the active tail while group
     fakeTool("8", "read"),
     fakeTool("9", "read"),
   ];
-  const segments = partitionToolGroup(calls, true);
+  const segments = partitionToolGroup(calls, true, 2);
   assert.deepEqual(
     segments.map((s) => (s.kind === "single" ? ["single", s.tool.call.id] : ["group", s.calls.map((c) => c.call.id)])),
     [
@@ -36,16 +53,6 @@ test("partitionToolGroup separates running calls and the active tail while group
       ["single", "9"],
     ],
   );
-});
-
-test("partitionToolGroup keeps a run of done calls in one group", () => {
-  const calls = [fakeTool("1", "edit"), fakeTool("2", "edit"), fakeTool("3", "read")];
-  const segments = partitionToolGroup(calls, false);
-  assert.equal(segments.length, 1);
-  assert.equal(segments[0].kind, "group");
-  if (segments[0].kind === "group") {
-    assert.deepEqual(segments[0].calls.map((c) => c.call.id), ["1", "2", "3"]);
-  }
 });
 
 test("compact tool labels retain the local name and fall back to the full name", () => {
@@ -61,21 +68,24 @@ test("compact tool labels retain the local name and fall back to the full name",
   }
 });
 
-test("active groups roll after five results and coalesce failures past the tail", () => {
-  const calls = Array.from({ length: 7 }, (_, i) => fakeTool(String(i), "read", i === 3 ? "failed" : "done"));
-  const rows = (n: number, active = true) => partitionToolGroup(calls.slice(0, n), active)
-    .map(s => s.kind === "group" ? s.calls.length : s.tool.call.id);
-  assert.deepEqual(rows(4), ["0", "1", "2", "3"]);
-  assert.deepEqual(rows(5), [2, "2", "3", "4"]);
+test("active groups roll after tail + min results and coalesce failures past the tail", () => {
+  const calls = Array.from({ length: 8 }, (_, i) => fakeTool(String(i), "read", i === 3 ? "failed" : "done"));
+  const rows = (n: number, active = true, min = defaultToolGroupMin) =>
+    partitionToolGroup(calls.slice(0, n), active, min)
+      .map((s) => (s.kind === "group" ? s.calls.length : s.tool.call.id));
+  assert.deepEqual(rows(6), ["0", "1", "2", "3", "4", "5"]);
   assert.deepEqual(rows(7), [4, "4", "5", "6"]);
   assert.deepEqual(rows(7, false), [7]);
+  assert.deepEqual(rows(4, true, 2), ["0", "1", "2", "3"]);
+  assert.deepEqual(rows(5, true, 2), [2, "2", "3", "4"]);
   calls[3].open = true;
-  assert.deepEqual(rows(7, false), [3, "3", 3]);
+  assert.deepEqual(rows(7, false, 2), [3, "3", 3]);
+  assert.deepEqual(rows(7, false, 4), ["0", "1", "2", "3", "4", "5", "6"]);
 });
 
 test("active groups coalesce the earliest tail item when a new visible call starts", () => {
-  const rows = (calls: Tool[]) => partitionToolGroup(calls, true)
-    .map((s) => s.kind === "group" ? s.calls.length : s.tool.call.id);
+  const rows = (calls: Tool[], min = 2) => partitionToolGroup(calls, true, min)
+    .map((s) => (s.kind === "group" ? s.calls.length : s.tool.call.id));
 
   const fourDone = [
     fakeTool("0", "read"),
@@ -93,14 +103,25 @@ test("active groups coalesce the earliest tail item when a new visible call star
 });
 
 test("an active group coalesces failed calls past the tail while keeping the tail standalone", () => {
-  const calls = Array.from({ length: 6 }, (_, i) => fakeTool(String(i), "db.search", "failed"));
+  const calls = Array.from({ length: 7 }, (_, i) => fakeTool(String(i), "db.search", "failed"));
   const active = partitionToolGroup(calls, true);
   assert.deepEqual(
-    active.map(s => s.kind === "group" ? s.calls.length : s.tool.call.id),
-    [3, "3", "4", "5"],
+    active.map((s) => (s.kind === "group" ? s.calls.length : s.tool.call.id)),
+    [4, "4", "5", "6"],
   );
   const settled = partitionToolGroup(calls, false);
   assert.equal(settled.length, 1);
   assert.equal(settled[0].kind, "group");
   assert.equal(partitionToolGroup(calls.slice(0, 1), false)[0].kind, "single");
+});
+
+test("readOptions validates tool_group_min as an integer of at least 2", () => {
+  assert.equal(readOptions({}).options.tool_group_min, 4);
+  assert.equal(readOptions({ tool_group_min: 2 }).options.tool_group_min, 2);
+  assert.equal(readOptions({ tool_group_min: 6 }).options.tool_group_min, 6);
+  for (const bad of [0, 1, -2, 2.5, "4"]) {
+    const res = readOptions({ tool_group_min: bad });
+    assert.equal(res.options.tool_group_min, 4);
+    assert.equal(res.invalid.length, 1);
+  }
 });

@@ -1890,6 +1890,7 @@ test "a click on a group's row opens the group, and a click on a call opens only
     var draw_state: Draw = undefined;
     try draw_state.init(testing.io, 20, 40);
     defer draw_state.deinit();
+    draw_state.transcript.setToolGroupMin(2);
     const output = "hi\n[exit code 0, elapsed 1.20s]";
     draw_state.tool("bash", "echo hi", .ok, "1.20s", output, false);
     draw_state.tool("bash", "echo hi", .ok, "1.20s", output, false);

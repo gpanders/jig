@@ -102,6 +102,11 @@ pub fn pulseStyle(base: vaxis.Style, period_ms: u16, now_ms: i64, palette: *cons
     }
     const step = @mod(@divFloor(now_ms * 4, period), 4);
     var out = base;
+    if (base.dim) {
+        out.bold = false;
+        out.dim = step != 2;
+        return out;
+    }
     switch (step) {
         0 => {
             out.dim = true;
@@ -179,4 +184,16 @@ test "pulseStyle blends RGB smoothly when terminal colors are known and falls ba
     try testing.expectEqual(vaxis.Color{ .index = 4 }, pulseStyle(base, 1000, 250, &empty).fg);
     try testing.expectEqual(vaxis.Color{ .index = 12 }, pulseStyle(base, 1000, 500, &empty).fg);
     try testing.expectEqual(@as(u16, 350), pulseInterval(1400, &empty, base.fg));
+
+    const dim_low = pulseStyle(.{ .dim = true }, 1000, 0, &empty);
+    const dim_peak = pulseStyle(.{ .dim = true }, 1000, 500, &empty);
+    try testing.expect(dim_low.dim and !dim_low.bold);
+    try testing.expect(!dim_peak.dim and !dim_peak.bold);
+
+    var fg_palette: Palette = .{ .rgb = true };
+    fg_palette.record(.{ .kind = .bg, .value = .{ 0, 0, 0 } });
+    fg_palette.record(.{ .kind = .fg, .value = .{ 200, 200, 200 } });
+    const full_rgb = pulseStyle(.{}, 1000, 500, &fg_palette).fg.rgb;
+    const dim_rgb = pulseStyle(.{ .dim = true }, 1000, 500, &fg_palette).fg.rgb;
+    try testing.expect(dim_rgb[0] < full_rgb[0]);
 }

@@ -2,12 +2,14 @@ import { MediaQuery } from "svelte/reactivity";
 import type { Level, SessionChoice } from "$protocol";
 import { isValidIconsOption, normalizeIconsOption, type IconsOption } from "./icons.ts";
 import { narrow } from "./sidebar/store.svelte.ts";
+import { defaultToolGroupMin } from "./transcript/group.ts";
 
 export const token = new URLSearchParams(location.search).get("token") ?? "";
 
 export const defaults = {
   thinking: "hidden",
   tools: "coalesced",
+  tool_group_min: defaultToolGroupMin,
   tool_presentation: "compact",
   divider: 900,
   timestamps: false,
@@ -26,6 +28,8 @@ export interface Options {
   thinking: (typeof choices.thinking)[number];
   tool_presentation: (typeof choices.tool_presentation)[number];
   tools: (typeof choices.tools)[number];
+  /** Minimum consecutive completed calls collapsed into a group (at least 2). */
+  tool_group_min: number;
   /** Seconds between two prompts that put a divider between them. */
   divider: number;
   timestamps: boolean;
@@ -104,6 +108,11 @@ export function readOptions(given: unknown): { options: Options; invalid: string
   for (const [name, value] of Object.entries((given ?? {}) as Record<string, unknown>)) {
     if (name === "icons") {
       if (isValidIconsOption(value)) options.icons = normalizeIconsOption(value);
+      else invalid.push(`invalid web option ${name}: ${JSON.stringify(value)}`);
+      continue;
+    }
+    if (name === "tool_group_min") {
+      if (typeof value === "number" && Number.isSafeInteger(value) && value >= 2) options.tool_group_min = value;
       else invalid.push(`invalid web option ${name}: ${JSON.stringify(value)}`);
       continue;
     }

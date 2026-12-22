@@ -16,6 +16,7 @@
     partitionToolGroup(
       group.calls,
       group.current && pane.feed.running,
+      app.options.tool_group_min,
     ),
   );
 

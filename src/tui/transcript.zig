@@ -152,8 +152,8 @@ pub const ToolResult = struct {
     /// Returns the effective display state of this call.
     pub fn visualState(self: *const ToolResult) VisualState {
         if (self.state == .running and (self.streaming or self.started_ms == null)) return .pending;
-        if (self.showsRunning()) return .running;
         if (self.job_running) return .background;
+        if (self.showsRunning()) return .running;
         if (self.state == .failed) return .failed;
         if (self.job_status) |status| {
             if (status == .failed or status == .signal or
@@ -202,6 +202,8 @@ pub const Queued = struct {
 
 pub const ToolsDisplay = enum { coalesced, collapsed, expanded };
 
+pub const default_tool_group_min: u16 = 4;
+
 /// Where an item shows.
 pub const Place = struct {
     /// How many rows it nests under.
@@ -226,6 +228,7 @@ pub const Transcript = struct {
     items: std.ArrayList(Item) = .empty,
     /// How tool calls show. A new call starts open while this is `expanded`.
     tools: ToolsDisplay = .coalesced,
+    tool_group_min: u16 = default_tool_group_min,
     /// How thinking blocks show. A new block starts open while this is
     /// `expanded`.
     thinking: ThinkingDisplay = .hidden,
@@ -1058,6 +1061,18 @@ pub const Transcript = struct {
         });
     }
 
+    /// Sets the minimum number of consecutive completed calls required to
+    /// collapse into a group when `tools` is `.coalesced`. Values below 2 clamp to 2.
+    pub fn setToolGroupMin(self: *Transcript, min: u16) void {
+        const clamped = @max(min, 2);
+        if (self.tool_group_min == clamped) return;
+        self.tool_group_min = clamped;
+        for (self.items.items) |item| {
+            if (item == .tool) item.tool.group_open = false;
+        }
+        self.markAllChanged();
+    }
+
     /// Sets how tool calls show. Expanded opens every call. The others
     /// close every call, and coalesced also closes every group.
     pub fn setTools(self: *Transcript, tools: ToolsDisplay) void {
@@ -1127,8 +1142,10 @@ pub const Transcript = struct {
 
         fn next(self: *Groups) ?GroupRange {
             const items = self.transcript.items.items;
+            const min_group: usize = @max(self.transcript.tool_group_min, 2);
             var head: ?usize = null;
             var last: usize = 0;
+            var count: usize = 0;
             var open = false;
             while (self.index < self.tail) {
                 const i = self.index;
@@ -1140,16 +1157,18 @@ pub const Transcript = struct {
                     if (tool.state != .running and (!tool.open or tool.group_open)) {
                         if (head == null) head = i;
                         last = i;
+                        count += 1;
                         open = open or tool.group_open;
                         continue;
                     }
                 }
-                if (head) |first| if (first < last) break;
+                if (count >= min_group) break;
                 head = null;
+                count = 0;
                 open = false;
             }
             const first = head orelse return null;
-            if (first == last) return null;
+            if (count < min_group) return null;
             return .{ .head = first, .group = .{ .last = last, .open = open } };
         }
     };
@@ -1172,8 +1191,8 @@ pub const Transcript = struct {
     }
 
     fn groups(self: *const Transcript) Groups {
-        const threshold = 5;
-        const tail = 3;
+        const tail: usize = 3;
+        const threshold: usize = tail + @max(self.tool_group_min, 2);
         const items = self.items.items;
         var result: Groups = .{ .transcript = self, .tail = items.len };
         if (!self.running) return result;
@@ -2022,6 +2041,7 @@ test "nested calls arriving after assistant text for a coalesced parent stay nes
     const gpa = testing.allocator;
     var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
+    transcript.setToolGroupMin(2);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2078,6 +2098,7 @@ test "events and visible replies split tool groups" {
     const gpa = testing.allocator;
     var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
+    transcript.setToolGroupMin(2);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2669,6 +2690,7 @@ test "active calls roll as soon as a fifth visible call starts and settle on idl
     defer arena.deinit();
     var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
+    transcript.setToolGroupMin(2);
     transcript.setRunning(true);
     var now_ms: i64 = 1000;
     for ([_][]const u8{ "a", "b", "c", "d", "e", "f", "g" }, 0..) |id, i| {
@@ -2721,6 +2743,7 @@ test "running tool calls stay outside coalesced groups and calls with background
     var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
     transcript.setTools(.coalesced);
+    transcript.setToolGroupMin(2);
 
     transcript.apply(try makeCall(gpa, "c1"));
     transcript.apply(try makeResult(gpa, "c1", "ok", "ok", false));
@@ -2808,6 +2831,7 @@ test "a pending call splits a coalesced group" {
     var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
     transcript.setTools(.coalesced);
+    transcript.setToolGroupMin(2);
 
     transcript.apply(try makeCall(gpa, "c1"));
     transcript.apply(try makeResult(gpa, "c1", "ok", "ok", false));
@@ -2952,6 +2976,7 @@ test "rolling groups preserve invocation order across parallel results" {
     defer arena.deinit();
     var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
+    transcript.setToolGroupMin(2);
     transcript.setRunning(true);
     const ids = [_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h" };
     for (ids) |id| transcript.apply(try makeCall(gpa, id));
@@ -2983,6 +3008,7 @@ test "a failed background job stays coalesced inside an active group" {
     defer arena.deinit();
     var transcript: Transcript = .init(gpa);
     defer transcript.deinit();
+    transcript.setToolGroupMin(2);
     transcript.setRunning(true);
     for ([_][]const u8{ "a", "b", "c", "d", "e", "f" }) |id| {
         transcript.apply(try makeCall(gpa, id));
@@ -3037,4 +3063,44 @@ test "tool visualState transitions through pending, running, background, and set
 
     transcript.endJob("c1", .completed, 0, &.{}, 500);
     try testing.expectEqual(ToolResult.VisualState.ok, tool.visualState());
+}
+
+test "tool_group_min keeps runs shorter than the threshold uncollapsed in settled and active groups" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var transcript: Transcript = .init(gpa);
+    defer transcript.deinit();
+    try testing.expectEqual(@as(u16, 4), transcript.tool_group_min);
+
+    for ([_][]const u8{ "a", "b", "c" }) |id| {
+        transcript.apply(try makeCall(gpa, id));
+        transcript.apply(try makeResult(gpa, id, "ok", "", false));
+    }
+    const three = try transcript.places(arena.allocator());
+    for (three) |place| {
+        try testing.expectEqual(@as(?Group, null), place.group);
+        try testing.expect(!place.hidden);
+    }
+
+    transcript.apply(try makeCall(gpa, "d"));
+    transcript.apply(try makeResult(gpa, "d", "ok", "", false));
+    const four = try transcript.places(arena.allocator());
+    try testing.expectEqual(@as(?usize, 3), if (four[0].group) |g| g.last else null);
+
+    transcript.setRunning(true);
+    for ([_][]const u8{ "e", "f" }) |id| {
+        transcript.apply(try makeCall(gpa, id));
+        transcript.apply(try makeResult(gpa, id, "ok", "", false));
+    }
+    const six_active = try transcript.places(arena.allocator());
+    try testing.expectEqual(@as(?Group, null), six_active[0].group);
+
+    transcript.apply(try makeCall(gpa, "g"));
+    transcript.apply(try makeResult(gpa, "g", "ok", "", false));
+    const seven_active = try transcript.places(arena.allocator());
+    try testing.expectEqual(@as(?usize, 3), if (seven_active[0].group) |g| g.last else null);
+    try testing.expect(!seven_active[4].hidden);
+    try testing.expect(!seven_active[5].hidden);
+    try testing.expect(!seven_active[6].hidden);
 }

@@ -24,19 +24,21 @@
     return now > 0 && pane.feed.transcript.tools.has(call);
   }
 
+  const maxIdWidth = $derived(Math.max(1, ...running.map((job) => short(job.id).length)) + 1);
+
   function short(id: string) {
     return id.slice(id.lastIndexOf("/") + 1);
   }
 </script>
 
-{#snippet jobRow(job: Job)}
+{#snippet jobRow(job: Job, showMark: boolean)}
   {@const line = job.summary.split("\n")[0]}
   {@const mode = app.options.tool_presentation}
   {@const icon = (mode === "compact" || mode === "both") && !!resolveIcon(job.icon, app.options.icons)}
   {@const name = toolLabel(mode, job.tool, icon)}
   <div class="job">
-    <StatusMark state="running" />
-    <span class="muted">#{short(job.id)}</span>
+    {#if showMark}<StatusMark state="background" />{/if}
+    <span class="muted job-id" style:min-width={showMark ? undefined : `${maxIdWidth}ch`}>#{short(job.id)}</span>
     {#if icon || name}
       <span class="job-tool" title={job.tool}>{#if icon}<Icon name={job.icon} class="tool-icon" />{/if}{#if name}<span class="bold">{name}</span>{/if}</span>
     {/if}
@@ -83,19 +85,19 @@
 
 {#if running.length === 1}
   <div class="jobs">
-    {@render jobRow(running[0])}
+    {@render jobRow(running[0], true)}
   </div>
 {:else if running.length > 1}
   <details class="jobs" bind:open={expanded}>
     <summary class="jobs-summary">
-      <StatusMark state="running" />
+      <StatusMark state="background" />
       <span>{running.length} background jobs running</span>
       <span class="expander">{expanded ? "▾" : "▸"}</span>
     </summary>
     {#if expanded}
       <div class="job-list">
         {#each running as job (job.id)}
-          {@render jobRow(job)}
+          {@render jobRow(job, false)}
         {/each}
       </div>
     {/if}
@@ -109,8 +111,9 @@
   }
   .jobs-summary::-webkit-details-marker { display: none; }
   .expander { color: var(--muted); }
-  .job-list { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; padding-left: 16px; }
+  .job-list { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; padding-left: calc(1em + 8px); }
   .job { display: flex; align-items: center; gap: 8px; font-size: var(--small); }
+  .job-id { font-variant-numeric: tabular-nums; flex-shrink: 0; }
   .job-tool { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
   .job-tool :global(.tool-icon) { width: 11px; height: 11px; flex-shrink: 0; color: var(--muted); }
   .summary {

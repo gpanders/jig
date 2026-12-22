@@ -316,10 +316,7 @@ fn pieceOf(
 }
 
 fn glyphIconName(line: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, line, "\u{25cf}")) return "dot-filled";
-    if (std.mem.eql(u8, line, "\u{25cb}")) return "dot-hollow";
-    if (std.mem.eql(u8, line, "\u{25c9}")) return "dot-ring";
-    if (std.mem.eql(u8, line, "\u{25cc}")) return "dot-dashed";
+    if (tui_icons.pulseIconName(line)) |name| return name;
     if (std.mem.eql(u8, line, "\u{25b8}")) return "chevron-right";
     if (std.mem.eql(u8, line, "\u{25be}")) return "chevron-down";
     return null;

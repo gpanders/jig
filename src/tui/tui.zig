@@ -2393,6 +2393,7 @@ pub const Tui = struct {
             .look = self.screen.look,
             .thinking = self.options.thinking,
             .tools = self.options.tools,
+            .tool_group_min = self.options.tool_group_min,
             .timestamps = self.options.timestamps,
         };
     }
@@ -3369,18 +3370,7 @@ pub const Tui = struct {
         for (view.borders) |row| fastest = self.fastestIn(row, fastest);
         for (view.job_rows) |row| fastest = self.fastestIn(row.segments, fastest);
         const running = pane.feed.transcript.runningTools();
-        const bg_interval: ?u16 = switch (view.look.background.animation) {
-            .rotate => |period_ms| if (self.icons.enabled and !self.icons.native_animation and
-                ui_icons.rotateIconName(view.look.background.text) != null)
-                ui_icons.rotateGapMs(period_ms)
-            else
-                null,
-            else => if (!self.isNativeAnimation(view.look.background.text, view.look.background.animation))
-                view.look.background.redrawInterval(&self.palette)
-            else
-                null,
-        };
-        if (bg_interval) |bg_ms| {
+        if (self.animMarkInterval(view.look.background)) |bg_ms| {
             for (running) |tool| {
                 if (tool.visualState() != .background) continue;
                 fastest = @min(bg_ms, fastest orelse bg_ms);
@@ -3391,15 +3381,17 @@ pub const Tui = struct {
             if (tool.held == .running) break true;
         } else false;
         if (held) {
-            const ms = self.runningSpinnerMs(view.look.running);
-            return @min(ms, fastest orelse ms);
+            const ms = self.animMarkInterval(view.look.running) orelse std.time.ms_per_s;
+            fastest = @min(ms, fastest orelse ms);
         }
         if (!pane.feed.transcript.running) return fastest;
         for (running) |tool| {
             if (tool.state != .running or tool.held == .hidden) continue;
-            const mark = if (tool.visualState() == .pending) view.look.pending else view.look.running;
-            const ms = self.runningSpinnerMs(mark);
-            fastest = @min(ms, fastest orelse ms);
+            const is_pending = tool.visualState() == .pending;
+            const mark = if (is_pending) view.look.pending else view.look.running;
+            const tick: ?u16 = self.animMarkInterval(mark) orelse
+                if (!is_pending or tool.started_ms != null) std.time.ms_per_s else null;
+            if (tick) |ms| fastest = @min(ms, fastest orelse ms);
         }
         return fastest;
     }
@@ -3414,15 +3406,26 @@ pub const Tui = struct {
         };
     }
 
-    fn runningSpinnerMs(self: *const Tui, mark: tui_options.AnimMark) u16 {
-        if (self.isNativeAnimation(mark.text, mark.animation)) return std.time.ms_per_s;
-        const ms = mark.redrawInterval(&self.palette) orelse std.time.ms_per_s;
-        if (self.icons.enabled and !self.icons.native_animation and
-            mark.animation == .frames and std.mem.eql(u8, mark.text, ui_spinner.default.frames))
-        {
-            return ui_icons.spinnerStepMs(ms);
-        }
-        return ms;
+    fn animMarkInterval(self: *const Tui, mark: tui_options.AnimMark) ?u16 {
+        return switch (mark.animation) {
+            .none => null,
+            .rotate => |period_ms| if (self.icons.enabled and !self.icons.native_animation and
+                ui_icons.rotateIconName(mark.text) != null)
+                ui_icons.rotateGapMs(period_ms)
+            else
+                null,
+            .frames => |ms| if (self.isNativeAnimation(mark.text, mark.animation))
+                null
+            else if (self.icons.enabled and !self.icons.native_animation and
+                std.mem.eql(u8, mark.text, ui_spinner.default.frames))
+                ui_icons.spinnerStepMs(ms)
+            else
+                ms,
+            .pulse => if (self.isNativeAnimation(mark.text, mark.animation))
+                null
+            else
+                mark.redrawInterval(&self.palette),
+        };
     }
 
     fn fastestIn(self: *const Tui, row: chrome.Row, faster: ?u16) ?u16 {
@@ -3648,6 +3651,9 @@ pub const Tui = struct {
         }
         if (options.tools != self.options.tools) {
             self.workspace.setTools(options.tools);
+        }
+        if (options.tool_group_min != self.options.tool_group_min) {
+            self.workspace.setToolGroupMin(options.tool_group_min);
         }
         if (options.timestamps != self.options.timestamps) {
             self.workspace.setTimestamps(options.timestamps);
@@ -4147,6 +4153,14 @@ pub const Tui = struct {
         return out.written();
     }
 
+    fn maxJobIdWidth(self: *const Tui, indices: []const usize) usize {
+        var width: usize = 0;
+        for (indices) |job_idx| {
+            width = @max(width, shortJobSuffix(self.jobs.items[job_idx].id).len);
+        }
+        return width;
+    }
+
     fn makeJobRow(
         self: *const Tui,
         arena: std.mem.Allocator,
@@ -4156,6 +4170,7 @@ pub const Tui = struct {
         in_jobs_mode: bool,
         selected: bool,
         indent: bool,
+        id_width: usize,
         changes_at: *?i64,
     ) std.mem.Allocator.Error!View.JobRow {
         const openable = job.call_id.len > 0 and (pane.feed.transcript.hasCall(job.call_id) or
@@ -4178,6 +4193,7 @@ pub const Tui = struct {
                 in_jobs_mode,
                 selected,
                 indent,
+                id_width,
                 row_hint,
                 changes_at,
             ),
@@ -4216,8 +4232,10 @@ pub const Tui = struct {
                 if (self.jobs_selected >= limit) window_start = self.jobs_selected - limit + 1;
                 window_len = @min(ordered.len - window_start, limit);
             }
+            const visible = ordered[window_start .. window_start + window_len];
+            const id_width = self.maxJobIdWidth(visible);
             const rows = try arena.alloc(View.JobRow, window_len);
-            for (ordered[window_start .. window_start + window_len], 0..) |job_idx, row_i| {
+            for (visible, 0..) |job_idx, row_i| {
                 const selected = window_start + row_i == self.jobs_selected;
                 rows[row_i] = try self.makeJobRow(
                     arena,
@@ -4227,12 +4245,14 @@ pub const Tui = struct {
                     true,
                     selected,
                     false,
+                    id_width,
                     changes_at,
                 );
             }
             return rows;
         }
 
+        const id_width = self.maxJobIdWidth(ordered);
         if (ordered.len <= self.options.jobs.max_rows) {
             pane.jobs_expanded = false;
             const rows = try arena.alloc(View.JobRow, ordered.len);
@@ -4245,6 +4265,7 @@ pub const Tui = struct {
                     false,
                     false,
                     false,
+                    id_width,
                     changes_at,
                 );
             }
@@ -4276,6 +4297,7 @@ pub const Tui = struct {
                 false,
                 false,
                 true,
+                id_width,
                 changes_at,
             );
         }
@@ -4292,9 +4314,9 @@ pub const Tui = struct {
         std.debug.assert(count >= 2);
         const left = try arena.dupe(row_view.Span, &.{
             .{
-                .text = look.job.text,
-                .resolved = look.job.style,
-                .animation = look.job.animation,
+                .text = look.background.text,
+                .resolved = look.background.style,
+                .animation = look.background.animation,
             },
             .{
                 .text = try arena.print(" {d} background jobs running ", .{count}),
@@ -4318,6 +4340,7 @@ pub const Tui = struct {
         in_jobs_mode: bool,
         selected: bool,
         indent: bool,
+        id_width: usize,
         hint: []const u8,
         changes_at: *?i64,
     ) std.mem.Allocator.Error!chrome.Row {
@@ -4332,19 +4355,33 @@ pub const Tui = struct {
         } else if (indent) {
             try left.append(arena, .{ .text = "  " });
         }
+        const show_running_mark = !indent;
         if (job.status == null) {
-            try left.append(arena, .{
-                .text = look.job.text,
-                .resolved = look.job.style,
-                .animation = look.job.animation,
-            });
+            if (show_running_mark) {
+                try left.append(arena, .{
+                    .text = look.background.text,
+                    .resolved = look.background.style,
+                    .animation = look.background.animation,
+                });
+            }
         } else {
             const glyph, const mark_style = jobStatusGlyph(job.status.?, job.code, theme);
             try left.append(arena, .{ .text = glyph, .resolved = mark_style });
         }
         const short_id = shortJobSuffix(job.id);
+        const prefix: []const u8 = if (job.status == null and !show_running_mark) "" else " ";
+        const pad = id_width -| short_id.len;
+        const id_buf = try arena.alloc(u8, prefix.len + 1 + short_id.len + 1 + pad);
+        var pos: usize = 0;
+        @memcpy(id_buf[pos .. pos + prefix.len], prefix);
+        pos += prefix.len;
+        id_buf[pos] = '#';
+        pos += 1;
+        @memcpy(id_buf[pos .. pos + short_id.len], short_id);
+        pos += short_id.len;
+        @memset(id_buf[pos..], ' ');
         try left.append(arena, .{
-            .text = try arena.print(" #{s} ", .{short_id}),
+            .text = id_buf,
             .style = .{ .role = .muted },
         });
         const row_style, const name_style, const icon_style = if (selected)
@@ -10425,6 +10462,12 @@ test "native kitty animations suppress fast redraw ticks for border spinners, to
         .summary = try .init(gpa, &.{.{ .text = "sleep 5" }}),
     } });
     try harness.showTools();
+    try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
+    try harness.apply(.{ .tool_started = .{
+        .call_id = try dupe("c1"),
+        .started_ms = now,
+        .actions = &.{},
+    } });
     try testing.expectEqual(@as(?u16, std.time.ms_per_s), harness.tui.spinInterval());
 
     try harness.apply(.{ .tool_result = .{
@@ -12827,6 +12870,7 @@ test "a click with ctrl or alt held opens or closes a tool call from any of its 
 test "a drag with ctrl held gives each tool call it moves over the state that the first one took" {
     const tui = try Tui.init(testing.allocator, testing.io);
     defer tui.deinit();
+    tui.pane.feed.transcript.setToolGroupMin(2);
     try appendCall(tui, "a", "read", "a.zig");
     try appendCall(tui, "b", "read", "b.zig");
     try appendCall(tui, "c", "read", "c.zig");
@@ -13038,6 +13082,7 @@ test "clickable transcript items only show pointer and toggle over text or expan
     {
         const tui = try Tui.init(gpa, testing.io);
         defer tui.deinit();
+        tui.pane.feed.transcript.setToolGroupMin(2);
         try appendCall(tui, "a", "read", "a.zig");
         try appendCall(tui, "b", "bash", "ls");
         var screen: Fixture = undefined;
@@ -14245,6 +14290,7 @@ test "default transcript mode navigates, toggles, scrolls open calls, copies, an
     defer screen.deinit();
 
     // Populate a prompt, two coalesced tool calls, and a reply.
+    tui.pane.feed.transcript.setToolGroupMin(2);
     try tui.pane.feed.transcript.appendItem(.{
         .user = .{ .prompt = .{ .text = try testing.allocator.dupe(u8, "run checks"), .time = 0 } },
     });
@@ -14641,7 +14687,7 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
     try testing.expectEqual(@as(usize, 1), tui.pane.view.job_rows.len);
     try testing.expect(tui.pane.view.job_rows[0].kind == .job);
     const job_span = tui.pane.view.job_rows[0].segments[0][0];
-    const default_job = tui_options.Look.default.job;
+    const default_job = tui_options.Look.default.background;
     try testing.expectEqualStrings(default_job.text, job_span.text);
     try testing.expectEqual(default_job.animation, job_span.animation);
     try testing.expectEqual(default_job.redrawInterval(&tui.palette), tui.spinInterval());
@@ -14662,7 +14708,7 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
     try testing.expectEqualStrings(default_job.text, summary_span.text);
     try testing.expectEqual(default_job.animation, summary_span.animation);
     try testing.expectEqualStrings(
-        "\u{25cf} 4 background jobs running \u{25b8}",
+        "\u{25c9} 4 background jobs running \u{25b8}",
         try row_view.plain(arena, tui.pane.view.job_rows[0].segments[0]),
     );
 
@@ -14684,10 +14730,10 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
     try testing.expectEqual(@as(usize, 5), tui.pane.view.job_rows.len);
     try testing.expect(tui.pane.view.job_rows[0].kind == .toggle);
     try testing.expectEqualStrings(
-        "\u{25cf} 4 background jobs running \u{25be}",
+        "\u{25c9} 4 background jobs running \u{25be}",
         try row_view.plain(arena, tui.pane.view.job_rows[0].segments[0]),
     );
-    try testing.expectStringStartsWith(try row_view.plain(arena, tui.pane.view.job_rows[1].segments[0]), "  ");
+    try testing.expectStringStartsWith(try row_view.plain(arena, tui.pane.view.job_rows[1].segments[0]), "  #1 ");
     const row4 = try row_view.plain(arena, tui.pane.view.job_rows[4].segments[0]);
     try testing.expect(std.mem.find(u8, row4, "#4") != null);
 
@@ -14702,7 +14748,7 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
     _ = try tui.handle(.{ .mouse = .{ .col = 60, .row = expanded_y, .button = .left, .mods = .{}, .type = .release } });
     try testing.expectEqual(@as(usize, 1), tui.pane.view.job_rows.len);
     try testing.expectEqualStrings(
-        "\u{25cf} 4 background jobs running \u{25b8}",
+        "\u{25c9} 4 background jobs running \u{25b8}",
         try row_view.plain(arena, tui.pane.view.job_rows[0].segments[0]),
     );
 
@@ -14726,7 +14772,7 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
     try harness.apply(.{ .job_started = try makeJob(testing.allocator, "s1/5", "c5", "bash", "work", now_ms - 500) });
     try testing.expectEqual(@as(usize, 1), tui.pane.view.job_rows.len);
     try testing.expectEqualStrings(
-        "\u{25cf} 2 background jobs running \u{25b8}",
+        "\u{25c9} 2 background jobs running \u{25b8}",
         try row_view.plain(arena, tui.pane.view.job_rows[0].segments[0]),
     );
 
@@ -15177,6 +15223,7 @@ test "job rows respect tool_presentation across icon availability" {
         false,
         false,
         false,
+        0,
         "",
         &changes_at,
     );
@@ -15193,6 +15240,7 @@ test "job rows respect tool_presentation across icon availability" {
         false,
         false,
         false,
+        0,
         "",
         &changes_at,
     );
@@ -15210,6 +15258,7 @@ test "job rows respect tool_presentation across icon availability" {
         false,
         false,
         false,
+        0,
         "",
         &changes_at,
     );
@@ -15230,6 +15279,7 @@ test "job rows respect tool_presentation across icon availability" {
         false,
         false,
         false,
+        0,
         "",
         &changes_at,
     );
@@ -15247,10 +15297,27 @@ test "job rows respect tool_presentation across icon availability" {
         false,
         false,
         false,
+        0,
         "",
         &changes_at,
     );
     try testing.expectEqualStrings("Check alarm", neither[0][2].text);
+
+    const padded = try Tui.formatJobRow(
+        arena,
+        &view_theme.default,
+        &look,
+        null,
+        &job,
+        3_000,
+        false,
+        false,
+        true,
+        2,
+        "",
+        &changes_at,
+    );
+    try testing.expectEqualStrings("#1  ", padded[0][1].text);
 }
 
 test "Tui.init, submit, and runCoreAction clean up without double free on tripwire errors" {
@@ -15633,6 +15700,7 @@ test "transcript mode o opens an agent pane and exits transcript mode across age
     }
 
     try tui.focusPane(root);
+    root.feed.transcript.setToolGroupMin(2);
     try tui.enterMode("{\"name\":\"transcript\"}");
     root.view.focus = .{ .index = 0, .group = true };
     try harness.key('o');

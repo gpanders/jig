@@ -64,8 +64,8 @@ Press `alt+enter` with a prompt in the editor to interrupt the current turn and 
 - Click the first row of a tool call or thinking block to expand or collapse it. The pointer changes to a hand over that row.
 - Each completed tool call shows its recorded duration. Group headers show only the call count and any failures.
 - Jig waits 200 ms before showing a running call. In the default mode, results appear as soon as calls finish.
-- The default `tools` mode groups consecutive calls. During a run, the first four visible calls stay separate. Once a fifth visible call appears, the oldest two completed calls form a group. The three most recent visible calls stay separate. Running calls and calls you open stay separate. Failed calls join the group once they move past the three most recent visible calls, and the group header shows the failure count. A call whose background job still runs can join a group. Visible transcript items split groups.
-- When the assistant resumes writing or the run ends, the UI groups all consecutive results. A single call stays separate. The group shows the total and any failure count. Click to inspect calls in order. Calls and groups you open stay open.
+- The default `tools` mode groups consecutive calls when at least `tool_group_min` (default `4`) completed calls accumulate. During a run, the three most recent visible calls stay separate. Once `3 + tool_group_min` visible calls appear, older completed calls form a group. Running calls and calls you open stay separate. Failed calls join the group once they move past the three most recent visible calls, and the group header shows the failure count. A call whose background job still runs can join a group. Visible transcript items split groups.
+- When the assistant resumes writing or the run ends, the UI groups any run of at least `tool_group_min` consecutive results. Shorter runs stay separate. The group shows the total and any failure count. Click to inspect calls in order. Calls and groups you open stay open.
 - An expanded tool call renders in a box showing at most 20 rows (configurable via the `open_call_rows` TUI option). Short call headers, such as a `bash` command, stay pinned in a top section while only the result scrolls. When the body exceeds the limit, a thicker part of the right border marks the visible slice, and the bottom border shows the output's line count (except for diffs) and `show all ↕`. Use the mouse wheel over the box to scroll the body; scrolling up at the top or down at the end scrolls the transcript instead. Click `show all ↕` to show the full body. Click `show less ↕` on the bottom border, or `↕` on the call's header row, to return to the row limit.
 - Each section of an expanded call has a copy icon (`⧉`) at its top right. Click it to copy that section. A copied command leaves out the `$` prompt and notes such as the working directory. Finished output of type `text/markdown` copies like selected Markdown in the transcript, with HTML for rich text editors. Other output, and the output of a running call, copies as plain text.
 - An expanded running call shows its output as it comes, such as the output of `bash`. The body follows the end of the output until you scroll it up. Scroll it down to the end to follow the end again.
@@ -109,8 +109,7 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 | `marks.aside` | `◆` | Gutter mark for posted asides. |
 | `marks.pending` | Pulsing `○` | Gutter mark for pending or argument-streaming tool calls. |
 | `marks.running` | Pulsing `●` | Gutter mark for running tool calls. |
-| `marks.job` | Pulsing `●` | Mark for running background jobs in the jobs strip. |
-| `marks.background` | Pulsing `◉` | Gutter mark for tool calls whose background job still runs. |
+| `marks.background` | Pulsing `◉` | Mark for running background jobs in the transcript and jobs strip. |
 | `marks.done`, `marks.failed` | `✓`, `✗` | Gutter mark for completed or failed tool calls. |
 | `marks.focus` | `▎` | Indicator mark for the focused transcript item. |
 | `cursor.style` | `"beam"` | Editor cursor shape: `"block"`, `"beam"`, or `"underline"`. |
@@ -119,6 +118,7 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 | `thinking` | `"hidden"` | How thinking blocks show: `"hidden"`, `"collapsed"` to one label each, or `"expanded"` in full. `tui.cycle_thinking` changes it until the option changes. |
 | `tool_presentation` | `"compact"` | [Tool icons and names](ui.md#options) in individual rows. Choose `"compact"`, `"name"`, `"both"` or `"neither"`. |
 | `tools` | `"coalesced"` | How tool calls show: `"coalesced"` groups consecutive calls, `"collapsed"` shows one row for each call, and `"expanded"` opens every call. `tui.cycle_tools` changes it until the option changes. |
+| `tool_group_min` | `4` | Minimum number of consecutive completed tool calls collapsed into a group when `tools` is `"coalesced"` (at least `2`). |
 | `divider` | `900` | Seconds. A prompt that comes more than this long after the latest time above it has a dim rule with its local time, and the date when the day changed. `0` shows no rules. |
 | `timestamps` | `false` | Whether each prompt, reply and tool call shows its local time at the right edge of its first row. A group of calls shows its first call's time. `tui.toggle_timestamps` changes it until the option changes. |
 | `footer` | `{}` | Rows below the editor. Empty by default. `nil` resets to the default. |
@@ -132,7 +132,7 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 | `jobs.max_rows` | `1` | Running background job rows shown directly above a pane's editor before they collapse into one expandable summary row. Each job row shows clickable open (`↗`) and stop (`■`) buttons, and `jobs` mode shows the bound open and stop keys on the selected row. Set to `0` to hide the automatic strip. |
 | `key_hints` | `500` | Milliseconds before a pending key sequence opens a popup listing the next keys. `0` turns the popup off. |
 
-Each mark is a span one cell wide and uses the default color for its kind unless `role` is set. Static marks also accept `{ icon = "check", text = "✓", role? }` to render a named vector icon when the terminal supports the Kitty graphics protocol, falling back to `text` otherwise. `marks.pending`, `marks.running`, `marks.job`, and `marks.background` animate when `spinner`, `pulse`, or `rotate` is set.
+Each mark is a span one cell wide and uses the default color for its kind unless `role` is set. Static marks also accept `{ icon = "check", text = "✓", role? }` to render a named vector icon when the terminal supports the Kitty graphics protocol, falling back to `text` otherwise. `marks.pending`, `marks.running`, and `marks.background` animate when `spinner`, `pulse`, or `rotate` is set.
 
 A span in the TUI options can set `spinner` (seconds from `0.05` to `60`, showing each line of text as a frame), `pulse` (seconds from `0.2` to `60`, modulating the span's color across a breathing cycle), or `rotate` (seconds from `0.5` to `60`, rotating a supported vector icon such as `◌` through one full turn). Setting more than one animation on the same span is an error.
 

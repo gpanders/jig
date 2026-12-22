@@ -12,20 +12,23 @@ export function toolLabel(mode: Options["tool_presentation"], name: string, icon
   return dot === -1 ? "" : name.slice(dot + 1);
 }
 
-const threshold = 5;
+export const defaultToolGroupMin = 4;
 const tail = 3;
 
 export function partitionToolGroup(
   calls: Tool[],
   active: boolean,
+  minGroup = defaultToolGroupMin,
 ): GroupSegment[] {
+  const min = Number.isFinite(minGroup) ? Math.max(2, Math.trunc(minGroup)) : defaultToolGroupMin;
+  const threshold = tail + min;
   const segments: GroupSegment[] = [];
   let run: Tool[] = [];
 
   const flush = () => {
     if (run.length === 0) return;
-    if (run.length === 1) {
-      segments.push({ kind: "single", tool: run[0] });
+    if (run.length < min) {
+      for (const tool of run) segments.push({ kind: "single", tool });
     } else {
       segments.push({ kind: "group", calls: run });
     }

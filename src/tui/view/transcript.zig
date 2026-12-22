@@ -915,8 +915,8 @@ const Item = struct {
         };
     }
 
-    /// Overlays a running or background call's animated mark on its cached
-    /// surface so the call body is not laid out again for each frame.
+    /// Overlays a pending, running, or background call's animated mark on its
+    /// cached surface so the call body is not laid out again for each frame.
     fn withSpinner(
         self: *const Item,
         ctx: vxfw.DrawContext,
@@ -1871,6 +1871,7 @@ test "active and settled groups coalesce failed calls past the tail and count fa
 
     var transcript: transcripts.Transcript = .init(gpa);
     defer transcript.deinit();
+    transcript.setToolGroupMin(2);
     try namedCall(gpa, &transcript, "1", "read", .ok);
     try namedCall(gpa, &transcript, "2", "edit", .ok);
     try namedCall(gpa, &transcript, "3", "read", .failed);
@@ -1891,6 +1892,7 @@ test "active and settled groups coalesce failed calls past the tail and count fa
 
     var done: transcripts.Transcript = .init(gpa);
     defer done.deinit();
+    done.setToolGroupMin(2);
     try namedCall(gpa, &done, "1", "read", .ok);
     try namedCall(gpa, &done, "2", "read", .ok);
     const done_row = try surfaceOf(arena, &done, 0);
@@ -1959,6 +1961,7 @@ test "a running call stays standalone outside a completed group and folds in onc
 
     var transcript: transcripts.Transcript = .init(gpa);
     defer transcript.deinit();
+    transcript.setToolGroupMin(2);
     try namedCall(gpa, &transcript, "1", "read", .ok);
     try namedCall(gpa, &transcript, "2", "read", .ok);
     try namedCall(gpa, &transcript, "3", "bash", .running);
@@ -2015,6 +2018,7 @@ test "an open group shows each call's row, and an open call shows its body" {
 
     var transcript: transcripts.Transcript = .init(gpa);
     defer transcript.deinit();
+    transcript.setToolGroupMin(2);
     try namedCall(gpa, &transcript, "1", "read", .ok);
     try namedCall(gpa, &transcript, "2", "bash", .ok);
 
@@ -2153,6 +2157,7 @@ test "with timestamps, the first row of a prompt, a reply, a call and a group sh
     vxfw.DrawContext.init(.wcwidth);
     var transcript: transcripts.Transcript = .init(testing.allocator);
     defer transcript.deinit();
+    transcript.setToolGroupMin(2);
     const gpa = testing.allocator;
     try transcript.appendItem(.{ .user = .{ .prompt = .{ .text = try gpa.dupe(u8, "go"), .time = two_pm } } });
     try transcript.appendItem(.{
@@ -2290,6 +2295,7 @@ test "a memoized parent call redraws when nested calls arrive and keeps its coun
     const gpa = testing.allocator;
     var owned: transcripts.Transcript = .init(gpa);
     defer owned.deinit();
+    owned.setToolGroupMin(2);
     owned.setTools(.collapsed);
     try owned.appendTool(.{
         .id = try gpa.dupe(u8, "p"),
@@ -2578,9 +2584,9 @@ test "running tool pulse mark shares the native kitty animation with job rows an
     const owner: vxfw.Widget = .{ .userdata = undefined, .drawFn = undefined };
     const job_seg: row_view.Segment = &.{
         .{
-            .text = Look.default.job.text,
-            .resolved = Look.default.job.style,
-            .animation = Look.default.job.animation,
+            .text = Look.default.background.text,
+            .resolved = Look.default.background.style,
+            .animation = Look.default.background.animation,
         },
         .{ .text = " #1" },
     };
@@ -2590,7 +2596,7 @@ test "running tool pulse mark shares the native kitty animation with job rows an
         .icons = &icons,
     });
     const job_img = job_surf.children[0].surface.buffer[0].image orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(tool_img0.img_id, job_img.img_id);
+    try testing.expectEqual(bg_img.img_id, job_img.img_id);
 }
 
 test "an event is a row with its mark, its source and its text" {
@@ -3264,6 +3270,7 @@ test "a group renders only the chevron icon" {
 
     var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
+    owned.setToolGroupMin(2);
     for ([_]struct { id: []const u8, name: []const u8, icon: []const u8 }{
         .{ .id = "c1", .name = "read", .icon = "file" },
         .{ .id = "c2", .name = "read", .icon = "file" },

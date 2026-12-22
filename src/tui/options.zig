@@ -35,6 +35,9 @@ pub const Options = struct {
     thinking: transcripts.ThinkingDisplay = .hidden,
     /// How tool calls show when the UI attaches.
     tools: transcripts.ToolsDisplay = .coalesced,
+    /// Minimum consecutive completed tool calls collapsed into a group when
+    /// `tools` is `.coalesced`. Must be at least 2.
+    tool_group_min: u16 = transcripts.default_tool_group_min,
     /// A prompt that comes more than this many seconds after the latest
     /// time above it has a rule with its time. 0 shows no rules.
     divider: u32 = 900,
@@ -608,9 +611,7 @@ pub const Marks = struct {
     pending: Mark = .{ .span = .{ .text = "\u{25cb}" }, .animation = .{ .pulse = 1400 } },
     /// A tool call that runs. Defaults to a pulsing dot.
     running: Mark = .{ .span = .{ .text = "\u{25cf}" }, .animation = .{ .pulse = 1400 } },
-    /// A running background job in the jobs strip. Defaults to a pulsing dot.
-    job: Mark = .{ .span = .{ .text = "\u{25cf}" }, .animation = .{ .pulse = 1400 } },
-    /// A tool call whose background job still runs. Defaults to a pulsing dot-in-ring.
+    /// A running background job in the transcript or jobs strip. Defaults to a pulsing dot-in-ring.
     background: Mark = .{ .span = .{ .text = "\u{25c9}" }, .animation = .{ .pulse = 1400 } },
     done: Mark = .{ .span = .{ .text = "\u{2713}" } },
     failed: Mark = .{ .span = .{ .text = "\u{2717}" } },
@@ -724,6 +725,9 @@ pub fn read(arena: std.mem.Allocator, json: []const u8, problem: *[]const u8) er
     };
     var options: Options = .{};
     try readInto(Options, arena, &options, value, "", problem);
+    if (options.tool_group_min < 2) {
+        return badAt(arena, problem, "tool_group_min", "a whole number at least 2");
+    }
     if (options.theme.ui.agent_marks) |list| {
         if (list.len > themes.max_agent_marks) {
             return badAt(
@@ -1219,9 +1223,7 @@ pub const Look = struct {
     pending: AnimMark,
     /// Mark for a running tool call.
     running: AnimMark,
-    /// Mark for a running background job in the jobs strip.
-    job: AnimMark,
-    /// Mark for a call whose background job still runs.
+    /// Mark for a running background job in the transcript or jobs strip.
     background: AnimMark,
     cursor: vaxis.Cell.CursorShape,
     open_call_rows: u16,
@@ -1255,7 +1257,6 @@ pub const Look = struct {
             .focus = mark(marks.focus, resolved.focus, &resolved),
             .pending = animMark(marks.pending, resolved.roles.get(.muted), &resolved),
             .running = animMark(marks.running, resolved.running, &resolved),
-            .job = animMark(marks.job, resolved.running, &resolved),
             .background = animMark(marks.background, resolved.running, &resolved),
             .cursor = options.cursor.shape(),
             .open_call_rows = options.open_call_rows,
@@ -1274,7 +1275,6 @@ pub const Look = struct {
             markEql(a.focus, b.focus) and
             a.pending.eql(b.pending) and
             a.running.eql(b.running) and
-            a.job.eql(b.job) and
             a.background.eql(b.background) and
             a.cursor == b.cursor and
             a.open_call_rows == b.open_call_rows and
@@ -1293,7 +1293,6 @@ pub const Look = struct {
             .focus = try cloneMark(arena, self.focus),
             .pending = try self.pending.clone(arena),
             .running = try self.running.clone(arena),
-            .job = try self.job.clone(arena),
             .background = try self.background.clone(arena),
             .cursor = self.cursor,
             .open_call_rows = self.open_call_rows,
@@ -1423,8 +1422,6 @@ test "mark parses string or span while omitted options keep defaults" {
     try testing.expectEqual(themes.default.running, Look.default.background.style);
     try testing.expectEqualStrings("\u{25cf}", Look.default.running.text);
     try testing.expectEqual(ui_spinner.Animation{ .pulse = 1400 }, Look.default.running.animation);
-    try testing.expectEqualStrings("\u{25cf}", Look.default.job.text);
-    try testing.expectEqual(ui_spinner.Animation{ .pulse = 1400 }, Look.default.job.animation);
 
     const look: Look = .of(options);
     try testing.expectEqualStrings("+", look.done.glyph);
@@ -1482,7 +1479,7 @@ test "the interval of a spinner reads back as the milliseconds it was written fr
     const written = try std.json.Stringify.valueAlloc(arena, options, .{});
     const back = try read(arena, written, &problem);
     try testing.expectEqual(ui_spinner.Animation{ .frames = 1001 }, back.marks.running.animation);
-    try testing.expectEqual(ui_spinner.Animation{ .pulse = 1400 }, back.marks.job.animation);
+    try testing.expectEqual(ui_spinner.Animation{ .pulse = 1400 }, back.marks.background.animation);
 }
 
 test "an option of the wrong kind or a mark that is not one cell wide names the option" {
@@ -1736,4 +1733,27 @@ test "icons option and mark icon parse overrides and disables" {
     const look: Look = .of(parsed);
     try testing.expectEqualStrings("check", look.done.icon.?);
     try testing.expectEqualStrings("✓", look.done.glyph);
+}
+
+test "tool_group_min defaults to 4 and rejects values below 2" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var problem: []const u8 = "";
+
+    const defaults = try read(arena, "{}", &problem);
+    try testing.expectEqual(@as(u16, 4), defaults.tool_group_min);
+
+    const two = try read(arena, "{\"tool_group_min\":2}", &problem);
+    try testing.expectEqual(@as(u16, 2), two.tool_group_min);
+
+    for ([_][]const u8{
+        "{\"tool_group_min\":0}",
+        "{\"tool_group_min\":1}",
+        "{\"tool_group_min\":-1}",
+    }) |raw| {
+        problem = "";
+        try testing.expectError(error.Invalid, read(arena, raw, &problem));
+        try testing.expect(problem.len > 0);
+    }
 }
