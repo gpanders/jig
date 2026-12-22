@@ -234,7 +234,7 @@ pub fn freeImage(
 
 /// Appends one straight RGBA animation frame of `width` by `height` pixels to
 /// existing image `id` with `gap_ms` display duration (`a=f`). Uses zlib
-/// compression when supported by `vx`.
+/// compression when supported by `vx`. Flushes immediately when `vx` is set.
 pub fn transmitFrame(
     vx: ?*vaxis.Vaxis,
     gpa: Allocator,
@@ -279,7 +279,8 @@ pub fn transmitFrame(
 
 /// Starts animation playback on image `id`, setting frame 1's gap to `gap_ms`.
 /// `loops` follows Kitty's `v` key (1 loops forever; 2 plays once). When
-/// `restart` is true, resets the active frame to frame 1 (`c=1`).
+/// `restart` is true, resets the active frame to frame 1 (`c=1`). Flushes
+/// immediately when `vx` is set.
 pub fn animate(
     vx: ?*vaxis.Vaxis,
     writer: *std.Io.Writer,
@@ -363,7 +364,7 @@ pub const Resends = struct {
     }
 };
 
-/// Which images of one store the terminal holds.
+/// Tracks which images from one store are uploaded to the terminal.
 pub const Uploads = struct {
     pub const default_defer_bytes: u64 = 512 * 1024;
 
@@ -395,6 +396,15 @@ pub const Uploads = struct {
         return self.sent.remove(id);
     }
 
+    /// Moves every uploaded image ID from this store into `retired` for
+    /// deletion on the next synchronized render frame.
+    pub fn retireAll(self: *Uploads, gpa: Allocator, retired: *std.ArrayList(u32)) void {
+        defer self.sent.clearRetainingCapacity();
+        retired.ensureUnusedCapacity(gpa, self.sent.count()) catch return;
+        var it = self.sent.keyIterator();
+        while (it.next()) |id| retired.appendAssumeCapacity(id.*);
+    }
+
     /// Deletes every uploaded image tracked for this store from the terminal.
     pub fn deleteAll(
         self: *Uploads,
@@ -402,11 +412,11 @@ pub const Uploads = struct {
         writer: *std.Io.Writer,
         timing: Timing,
     ) std.Io.Writer.Error!void {
+        defer self.sent.clearRetainingCapacity();
         var it = self.sent.keyIterator();
         while (it.next()) |id| {
             try freeImage(vx, writer, id.*, timing);
         }
-        self.sent.clearRetainingCapacity();
     }
 
     fn clearDeferredCell(cell: *vaxis.Cell, is_placeholder: bool) void {

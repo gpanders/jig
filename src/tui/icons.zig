@@ -762,12 +762,21 @@ pub const Icons = struct {
 
     /// Deletes every uploaded icon from the terminal.
     pub fn deleteAll(self: *Icons, vx: ?*vaxis.Vaxis, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        for (self.retired_ids.items) |id| try images.freeImage(vx, writer, id, .now);
-        self.retired_ids.clearRetainingCapacity();
-        for (self.entries.items) |entry| {
-            if (entry.uploaded) try images.freeImage(vx, writer, entry.id, .now);
+        defer self.retired_ids.clearRetainingCapacity();
+        defer self.markMissing();
+        var failed: ?std.Io.Writer.Error = null;
+        for (self.retired_ids.items) |id| {
+            images.freeImage(vx, writer, id, .now) catch |err| {
+                if (failed == null) failed = err;
+            };
         }
-        self.markMissing();
+        for (self.entries.items) |entry| {
+            if (!entry.uploaded) continue;
+            images.freeImage(vx, writer, entry.id, .now) catch |err| {
+                if (failed == null) failed = err;
+            };
+        }
+        if (failed) |err| return err;
     }
 
     fn upload(
