@@ -16,6 +16,9 @@ pub const Rendered = struct {
     block: Block = .{},
     tokens: []const ?syntax.Kind = &.{},
     markdown: bool = false,
+    /// The bytes of `block` before the notes that follow a typed part, such
+    /// as a command.
+    typed_len: usize = 0,
 
     pub fn deinit(self: Rendered, gpa: Allocator) void {
         self.block.deinit(gpa);
@@ -84,13 +87,14 @@ pub fn render(gpa: Allocator, languages: ?*syntax.Languages, body: content.Body)
                 return .{
                     .block = try Block.init(gpa, &.{.{ .text = md }}),
                     .markdown = true,
+                    .typed_len = md.len,
                 };
             }
         }
         if (body[0].bundle.entries.len == 1) {
             if (body[0].bundle.plain()) |plain| {
                 if (plain.len == 0) return .{};
-                return .{ .block = try Block.init(gpa, &.{.{ .text = plain }}) };
+                return .{ .block = try Block.init(gpa, &.{.{ .text = plain }}), .typed_len = plain.len };
             }
         }
     }
@@ -102,6 +106,7 @@ pub fn render(gpa: Allocator, languages: ?*syntax.Languages, body: content.Body)
 
     var out: Out = .{};
     var wrote_any = false;
+    var typed_spans: usize = 0;
     for (body) |part| {
         const start_len = out.spans.items.len;
         if (wrote_any) try out.append(arena, .{ .text = "\n" }, null);
@@ -117,15 +122,19 @@ pub fn render(gpa: Allocator, languages: ?*syntax.Languages, body: content.Body)
             out.shrink(start_len);
         } else {
             wrote_any = true;
+            if (part.bundle.segments() == null) typed_spans = out.spans.items.len;
         }
     }
     if (out.spans.items.len == 0) return .{};
     const block = try Block.init(gpa, out.spans.items);
     errdefer block.deinit(gpa);
-    if (!out.has_tokens) return .{ .block = block };
+    var typed_len: usize = 0;
+    for (out.spans.items[0..typed_spans]) |span| typed_len += span.text.len;
+    if (typed_len == 0) typed_len = block.text.len;
+    if (!out.has_tokens) return .{ .block = block, .typed_len = typed_len };
     std.debug.assert(block.runs.len == out.tokens.items.len);
     const tokens = try gpa.dupe(?syntax.Kind, out.tokens.items);
-    return .{ .block = block, .tokens = tokens };
+    return .{ .block = block, .tokens = tokens, .typed_len = typed_len };
 }
 
 fn renderPart(

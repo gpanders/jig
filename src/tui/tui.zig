@@ -13652,7 +13652,7 @@ test "tui.open_editor edits the prompt buffer and opens explicit file paths" {
     try testing.expect(has_open_editor);
 }
 
-test "clicking open call icon toggles between full output and row limit" {
+test "clicking the footer of an open call toggles its full output and keeps the call in view" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -13662,29 +13662,48 @@ test "clicking open call icon toggles between full output and row limit" {
     look.open_call_rows = 4;
     tui.pane.view.setLook(look);
     tui.screen.setLook(look);
+    const lines: [60][2]u8 = @splat("1\n".*);
     try tui.pane.feed.transcript.appendTool(.{
         .id = try testing.allocator.dupe(u8, "call"),
         .name = try testing.allocator.dupe(u8, "bash"),
         .state = .ok,
         .call = try .init(testing.allocator, &.{.{ .text = "seq 6" }}),
-        .expanded = try .init(testing.allocator, &.{.{ .text = "1\n2\n3\n4\n5\n6" }}),
+        .expanded = try .init(testing.allocator, &.{.{ .text = std.mem.asBytes(&lines) }}),
         .open = true,
     });
+    for ([_][]const u8{ "first", "second" }) |reply| {
+        tui.pane.feed.transcript.apply(.{ .reply_started = .{ .time = 1 } });
+        tui.pane.feed.transcript.apply(.{ .text_delta = try testing.allocator.dupe(u8, reply) });
+    }
     var screen: Fixture = undefined;
     try screen.init(16, 40);
     defer screen.deinit();
     for ([_]bool{ true, false }) |full| {
+        tui.pane.view.toBottom();
         try tui.draw(screen.win);
-        const row: i16 = for (0..16) |row| {
-            if (std.mem.find(u8, try screen.row(@intCast(row), arena), "seq 6") != null) break @intCast(row);
-        } else return error.TestUnexpectedResult;
-        try testing.expectEqual(vaxis.Mouse.Shape.pointer, try hoverShape(tui, row, 17));
+        const row, const col = try findOnScreen(&screen, arena, if (full) "show all" else "show less");
+        try testing.expectEqual(vaxis.Mouse.Shape.pointer, try hoverShape(tui, row, col));
         for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
-            _ = try tui.handle(.{ .mouse = .{ .col = 17, .row = row, .button = .left, .mods = .{}, .type = kind } });
+            _ = try tui.handle(.{ .mouse = .{ .col = col, .row = row, .button = .left, .mods = .{}, .type = kind } });
         }
         try testing.expect(tui.pane.feed.transcript.items.items[0].tool.open);
         try testing.expectEqual(full, tui.pane.feed.transcript.items.items[0].tool.full);
     }
+    try tui.draw(screen.win);
+    _ = try findOnScreen(&screen, arena, "seq 6");
+    const row, const col = try findOnScreen(&screen, arena, "\u{29c9}");
+    try testing.expectEqual(vaxis.Mouse.Shape.pointer, try hoverShape(tui, row, col));
+    try testing.expectEqual(vaxis.Mouse.Shape.text, try hoverShape(tui, row, col - 4));
+}
+
+/// The row and column where `needle` starts on `screen`.
+fn findOnScreen(screen: *Fixture, arena: std.mem.Allocator, needle: []const u8) !struct { i16, i16 } {
+    for (0..screen.win.height) |row| {
+        const text = try screen.row(@intCast(row), arena);
+        const at = std.mem.find(u8, text, needle) orelse continue;
+        return .{ @intCast(row), @intCast(try std.unicode.utf8CountCodepoints(text[0..at])) };
+    }
+    return error.TestUnexpectedResult;
 }
 
 /// The mouse shape after the mouse moves to `row` and `col`.

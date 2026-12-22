@@ -39,6 +39,8 @@ pub const ToolResult = struct {
     call_tokens: []const ?syntax.Kind = &.{},
     /// True when `call_expanded.text` should be rendered as Markdown.
     call_markdown: bool = false,
+    /// The bytes of `call_expanded.text` before the notes that follow it.
+    call_typed_len: usize = 0,
     summary: protocol.Block = .{},
     /// When the call started to run, in Unix milliseconds. Null until it starts.
     started_ms: ?i64 = null,
@@ -72,8 +74,8 @@ pub const ToolResult = struct {
     markdown: bool = false,
     /// Counts the changes of `output` and of the highlighting.
     revision: u32 = 0,
-    /// Active copy button confirmation animation state.
-    copied: CopyButton.Feedback = .{},
+    /// The confirmation animation of each part's copy button.
+    copied: std.EnumArray(Part, CopyButton.Feedback) = .initFill(.{}),
     /// Bodies of the call and its result waiting to be rendered (and highlighted)
     /// when the call first shows open.
     call_source: ui_content.Body = &.{},
@@ -85,6 +87,9 @@ pub const ToolResult = struct {
     /// When `Transcript.present` first saw the call's result.
     done_ms: ?i64 = null,
     held: Held = .none,
+
+    /// A part of an open call that has a copy button.
+    pub const Part = enum { call, output };
 
     /// How long a running call shows nothing, in milliseconds.
     pub const show_delay_ms = 200;
@@ -819,6 +824,7 @@ pub const Transcript = struct {
             tool.call_expanded = rendered.block;
             tool.call_tokens = rendered.tokens;
             tool.call_markdown = rendered.markdown;
+            tool.call_typed_len = rendered.typed_len;
             tool.revision +%= 1;
         }
         if (result_rendered) |rendered| {
@@ -1258,19 +1264,22 @@ pub const Transcript = struct {
         }
     }
 
-    /// Marks the tool call at `index` as the most recently copied call, clearing
-    /// any previously copied call so only the newly clicked button animates.
-    pub fn markToolCopied(self: *Transcript, index: usize) void {
+    /// Marks `part` of the tool call at `index` as the most recently copied,
+    /// clearing any other mark so only the newly clicked button animates.
+    pub fn markToolCopied(self: *Transcript, index: usize, part: ToolResult.Part) void {
         if (index >= self.items.items.len or self.items.items[index] != .tool) return;
         const target = self.items.items[index].tool;
         for (self.items.items, 0..) |item, i| {
-            if (item != .tool or item.tool == target) continue;
-            if (item.tool.copied.clear()) {
-                item.tool.revision +%= 1;
-                self.markChanged(i);
+            if (item != .tool) continue;
+            for (std.enums.values(ToolResult.Part)) |other| {
+                if (item.tool == target and other == part) continue;
+                if (item.tool.copied.getPtr(other).clear()) {
+                    item.tool.revision +%= 1;
+                    self.markChanged(i);
+                }
             }
         }
-        target.copied.trigger();
+        target.copied.getPtr(part).trigger();
         target.revision +%= 1;
         self.markChanged(index);
     }
