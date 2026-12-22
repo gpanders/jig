@@ -2916,13 +2916,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         const text = utf8Text(state, arena, raw);
         break :icon if (text.len > 0) text else null;
     };
-    const annotations: tools.Annotations = annotations: {
-        const kind = c.lua_getfield(state, 1, "read_only");
-        c.lua_settop(state, -2);
-        var out = if (base) |b| b.annotations else tools.Annotations{};
-        if (kind != c.LUA_TNIL) out.read_only = boolField(state, 1, who, "read_only");
-        break :annotations out;
-    };
+    const annotations: tools.Annotations = if (base) |b| b.annotations else .{};
     const visibility = toolVisibility(who, state, arena, 1);
     const background_field = boolField(state, 1, who, "background");
     const background = background_field orelse if (base) |b| b.background else true;
@@ -4579,8 +4573,8 @@ fn renderToolResult(state_or_null: ?State) callconv(.c) c_int {
 }
 
 /// `jig.tools.<name>`: `{ name, description, prompt, parameters, result,
-/// read_only, visibility, background, annotations }` for the tool
-/// registered as `name`, constructed fresh, or nil.
+/// visibility, background, annotations }` for the tool registered as `name`,
+/// constructed fresh, or nil.
 fn describeTool(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
@@ -4596,7 +4590,6 @@ fn describeTool(state_or_null: ?State) callconv(.c) c_int {
         .description = described.description,
         .icon = described.icon,
         .prompt = described.prompt,
-        .read_only = described.isReadOnly(),
         .visibility = described.visibility,
         .background = described.background,
         .annotations = described.annotations,
@@ -8775,16 +8768,16 @@ test "jig.tools returns a fresh schema copy on each access" {
         \\local parameters = bash.parameters
         \\parameters.properties.reason = { type = "string" }
         \\assert(jig.tools.bash.parameters.properties.reason == nil)
-        \\assert(bash.read_only == false and next(bash.annotations) == nil)
-        \\assert(jig.tools.read.read_only == true and jig.tools.read.annotations.read_only == true)
+        \\assert(bash.read_only == nil and next(bash.annotations) == nil)
+        \\assert(jig.tools.read.read_only == nil and jig.tools.read.annotations.read_only == true)
         \\assert(jig.tools.read.visibility == "both" and jig.tools.cd.visibility == "direct")
         \\assert(jig.tools.lua.visibility == "direct")
         \\assert(jig.tools.read.annotations ~= jig.tools.read.annotations)
-        \\jig.tool { name = "lookup", read_only = true, visibility = "lua",
+        \\jig.tool { name = "lookup", visibility = "lua",
         \\  execute = function() return "ok" end }
-        \\assert(jig.tools.lookup.read_only == true and jig.tools.lookup.visibility == "lua")
+        \\assert(jig.tools.lookup.read_only == nil and jig.tools.lookup.visibility == "lua")
         \\jig.tool { name = "plain", execute = function() return "ok" end }
-        \\assert(jig.tools.plain.read_only == false and next(jig.tools.plain.annotations) == nil)
+        \\assert(jig.tools.plain.read_only == nil and next(jig.tools.plain.annotations) == nil)
         \\jig.tool { name = "bash", description = bash.description, prompt = bash.prompt, parameters = parameters,
         \\  execute = function(ctx, args)
         \\    args.reason = nil
@@ -8803,8 +8796,6 @@ test "jig.tools returns a fresh schema copy on each access" {
     try testing.expectStringStartsWith(ran.text, "hi\n[exit code 0, elapsed ");
     try testing.expect(std.mem.find(u8, ran.details_json, "\"code\":0") != null);
     try testing.expect(t.call("bash", "{\"command\":5}").is_error);
-    try t.load("jig.tool { name = \"bad\", read_only = \"yes\", execute = function() return \"\" end }");
-    try testing.expectEqualStrings("init.lua:1: jig.tool: read_only must be a boolean", t.lastNotice());
 
     var remote: tools.Tool = .{
         .name = "mcp__search",
@@ -8832,7 +8823,7 @@ test "jig.tools returns a fresh schema copy on each access" {
     defer t.host.tool_registry = null;
     try t.loadClean(
         \\local info = jig.tools.mcp.search
-        \\assert(info.read_only == true)
+        \\assert(info.read_only == nil)
         \\assert(info.annotations.title == "Search")
         \\assert(info.annotations.read_only == true)
         \\assert(info.annotations.destructive == false)

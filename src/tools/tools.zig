@@ -755,10 +755,6 @@ pub const Tool = struct {
         state_json: []const u8,
     ) Result = null,
 
-    pub fn isReadOnly(self: *const Tool) bool {
-        return self.annotations.read_only == true;
-    }
-
     /// Runs a call of the tool: `execute`, then each continue step until a
     /// step returns a result. The result keeps the details of `execute` when
     /// the last step sets none.

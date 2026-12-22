@@ -4773,7 +4773,6 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
     try testing.expectEqual(@as(?bool, false), listed[0].annotations.destructive);
     try testing.expectEqual(@as(?bool, true), listed[0].annotations.idempotent);
     try testing.expectEqual(@as(?bool, false), listed[0].annotations.open_world);
-    try testing.expect(listed[0].isReadOnly());
     try testing.expect(listed[0].background);
     try testing.expectEqualStrings("work__drop_all", listed[1].name);
     try testing.expect(!listed[1].background);
@@ -4783,7 +4782,6 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
     try testing.expectEqual(@as(?bool, true), listed[1].annotations.destructive);
     try testing.expectEqual(@as(?bool, null), listed[1].annotations.idempotent);
     try testing.expectEqual(@as(?bool, null), listed[1].annotations.open_world);
-    try testing.expect(!listed[1].isReadOnly());
 
     var abort: Latch = .{};
     const context: tools.Context = .{
@@ -5121,7 +5119,7 @@ test "each MCP event type is a tool that runs in the background by default" {
     const tool = (try servers.dynamic().list(servers, arena))[2];
     try testing.expectStringStartsWith(tool.description, "Waits for an event: Sent when work ends.\n\n");
     try testing.expectEqualStrings("Work done", tool.annotations.title orelse "");
-    try testing.expect(tool.isReadOnly());
+    try testing.expectEqual(@as(?bool, true), tool.annotations.read_only);
     try testing.expect(try tools.schema.backgroundDefault(arena, tool.parameters_json));
     const parameters = try std.json.parseFromSliceLeaky(std.json.Value, arena, tool.parameters_json, .{});
     try testing.expect(parameters.object.get("properties").?.object.get("q") != null);

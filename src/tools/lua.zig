@@ -214,7 +214,7 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "---@return jig.CatalogEntry[]\n" ++
             "function jig.catalog.search(query, opts) end\n" ++
             "---@return {{ name: string, description: string, signature: string, parameters: table, " ++
-            "result?: table, read_only: boolean }}?\n" ++
+            "result?: table }}?\n" ++
             "function jig.catalog.describe(name) end\n" ++
             "---@return jig.CatalogEntry[]\n" ++
             "function jig.catalog.list(prefix) end\n",
@@ -2426,7 +2426,6 @@ const Runner = struct {
             .signature = sig,
             .parameters = params,
             .result = result_schema,
-            .read_only = tool.target.isReadOnly(),
         });
         return 1;
     }
@@ -4676,7 +4675,7 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
         "---@return jig.CatalogEntry[]\nfunction jig.catalog.list(prefix) end",
     ) != null);
     try testing.expect(std.mem.find(u8, desc, "---@return jig.CatalogEntry[]\nfunction jig.catalog.search") != null);
-    try testing.expect(std.mem.find(u8, desc, "read_only: boolean }?\nfunction jig.catalog.describe") != null);
+    try testing.expect(std.mem.find(u8, desc, "result?: table }?\nfunction jig.catalog.describe") != null);
     try testing.expect(std.mem.find(u8, desc, "---@type { id?: string, session?: string,") != null);
     try testing.expect(std.mem.find(u8, desc, "200 tool calls") != null);
     try testing.expect(
@@ -4919,14 +4918,14 @@ test "catalog discovers, describes, lists, and filters lua-only tools" {
         \\assert(info ~= nil)
         \\assert(info.name == "tracker.get_ticket")
         \\assert(info.description == "Fetch one issue ticket by ID.\n\nReturns full metadata.")
-        \\assert(info.read_only == true)
+        \\assert(info.read_only == nil)
         \\assert(info.signature:find("function jig.tools.tracker.get_ticket") ~= nil)
         \\assert(info.parameters.properties.id.type == "string")
         \\assert(info.parameters.required[1] == "id")
         \\assert(info.result.properties.title.type == "string")
         \\assert(info.result.required[1] == "id")
         \\local update_info = jig.catalog.describe("tracker.update_ticket")
-        \\assert(update_info.read_only == false)
+        \\assert(update_info.read_only == nil)
         \\assert(update_info.result == nil)
         \\assert(jig.catalog.describe("cd") == nil)
         \\assert(jig.catalog.describe("deferred_only") == nil)
