@@ -1853,17 +1853,27 @@ const Runner = struct {
         else
             null;
 
+        const plan = library.historyQueryFromOptions(opts, at_id);
         _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         const scratch_alloc = self.scratch.allocator();
-        const branch = (rt.readHistory(scratch_alloc, at_id, opts.context) catch |err| switch (err) {
+        const page = (rt.readHistory(scratch_alloc, plan.query) catch |err| switch (err) {
             error.OutOfMemory => return lua.outOfMemory(state),
             error.ReadFailed => return lua.raise(state, "jig.history: cannot read session history", .{}),
         }) orelse {
             lua.c.lua_pushnil(state);
             return 1;
         };
-        const kept = library.filterHistory(scratch_alloc, branch, opts) catch return lua.outOfMemory(state);
-        const shown = library.sliceHistory(branch, kept, opts.from, opts.to);
+        if (plan.pre_sliced) {
+            lua.createArray(state, page.entries.len);
+            for (page.entries, 1..) |entry, idx| {
+                library.pushHistoryEntry(state, scratch_alloc, entry);
+                lua.c.lua_rawseti(state, -2, @intCast(idx));
+            }
+            lua.c.lua_pushinteger(state, @intCast(page.total));
+            return 2;
+        }
+        const kept = library.filterHistory(scratch_alloc, page.entries, opts) catch return lua.outOfMemory(state);
+        const shown = library.sliceHistory(page.entries, kept, opts.from, opts.to);
         lua.createArray(state, shown.len);
         for (shown, 1..) |item, idx| {
             library.pushHistoryEntry(state, scratch_alloc, item.entry);
@@ -6586,13 +6596,12 @@ test "lua tool exposes read-only introspection and withholds host capabilities" 
             _: *anyopaque,
             _: []const u8,
             a: Allocator,
-            _: ?u32,
-            _: bool,
-        ) HistoryError!?[]const Journal.Snapshot {
+            query: Journal.HistoryQuery,
+        ) HistoryError!?Journal.HistoryPage {
             const entries = try a.alloc(Journal.Snapshot, 2);
             entries[0] = .{ .id = 1, .body = .{ .user = .{ .text = "hello" } } };
             entries[1] = .{ .id = 2, .body = .{ .assistant = .{ .text = "hi there", .thinking = "", .calls = &.{} } } };
-            return entries;
+            return try Journal.filterAndSliceSnapshots(a, entries, query);
         }
 
         fn fillUsage(

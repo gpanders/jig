@@ -1377,6 +1377,535 @@ pub fn branchSnapshots(
     return entries.items;
 }
 
+pub const SnapshotKind = std.meta.Tag(Snapshot.Body);
+pub const SnapshotKindSet = std.EnumSet(SnapshotKind);
+
+/// Parameters for querying branch snapshots from a journal or history cache.
+pub const HistoryQuery = struct {
+    at: ?u32 = null,
+    context: bool = false,
+    kinds: SnapshotKindSet = .full,
+    from_pos: ?i64 = null,
+    to_pos: ?i64 = null,
+};
+
+/// Result of a snapshot history query.
+pub const HistoryPage = struct {
+    entries: []const Snapshot,
+    total: usize,
+};
+
+/// Append-only index of journal lines enabling incremental branch history queries
+/// without rereading or reparsing earlier journal bytes.
+pub const HistoryIndex = struct {
+    source_kind: SourceKind = .none,
+    inode: Io.File.INode = 0,
+    synced_bytes: u64 = 0,
+    header_checked: bool = false,
+    nodes: std.ArrayList(IndexedNode) = .empty,
+    bytes_read: usize = 0,
+
+    const SourceKind = enum { none, open, memory };
+
+    const IndexedNode = struct {
+        parent: ?u32,
+        offset: u64,
+        len: u32,
+        tag: std.meta.Tag(Record),
+        snapshot_kind: ?SnapshotKind,
+        model_visible: bool,
+        kept: u32 = 0,
+    };
+
+    pub fn deinit(self: *HistoryIndex, gpa: Allocator) void {
+        self.nodes.deinit(gpa);
+        self.* = undefined;
+    }
+
+    pub fn clear(self: *HistoryIndex) void {
+        self.source_kind = .none;
+        self.inode = 0;
+        self.synced_bytes = 0;
+        self.header_checked = false;
+        self.nodes.clearRetainingCapacity();
+    }
+
+    pub fn release(self: *HistoryIndex, gpa: Allocator) void {
+        self.nodes.deinit(gpa);
+        self.nodes = .empty;
+        self.source_kind = .none;
+        self.inode = 0;
+        self.synced_bytes = 0;
+        self.header_checked = false;
+    }
+};
+
+const PositionRange = struct { start: usize, end: usize };
+
+fn slicePositionBounds(len: usize, from_pos: ?i64, to_pos: ?i64) PositionRange {
+    if (len == 0) return .{ .start = 0, .end = 0 };
+    const start: usize = if (from_pos) |pos| blk: {
+        if (pos > 0) {
+            const idx: usize = @intCast(pos - 1);
+            if (idx >= len) return .{ .start = 0, .end = 0 };
+            break :blk idx;
+        }
+        if (pos == 0) break :blk 0;
+        const resolved = @as(i64, @intCast(len)) + pos;
+        break :blk if (resolved <= 0) 0 else @intCast(resolved);
+    } else 0;
+    const end_inclusive: usize = if (to_pos) |pos| blk: {
+        if (pos > 0) break :blk @min(@as(usize, @intCast(pos - 1)), len - 1);
+        if (pos == 0) return .{ .start = 0, .end = 0 };
+        const resolved = @as(i64, @intCast(len)) + pos;
+        if (resolved < 0) return .{ .start = 0, .end = 0 };
+        break :blk @intCast(resolved);
+    } else len - 1;
+    if (start > end_inclusive or start >= len) return .{ .start = 0, .end = 0 };
+    return .{ .start = start, .end = end_inclusive + 1 };
+}
+
+/// Applies `query.kinds` and optional positional bounds to an already-materialized branch.
+pub fn filterAndSliceSnapshots(
+    arena: Allocator,
+    raw: []const Snapshot,
+    query: HistoryQuery,
+) Allocator.Error!HistoryPage {
+    if (query.kinds.eql(SnapshotKindSet.full) and query.from_pos == null and query.to_pos == null) {
+        return .{ .entries = raw, .total = raw.len };
+    }
+    var kept: std.ArrayList(Snapshot) = .empty;
+    for (raw) |snap| {
+        if (query.kinds.contains(std.meta.activeTag(snap.body))) {
+            try kept.append(arena, snap);
+        }
+    }
+    const range = slicePositionBounds(kept.items.len, query.from_pos, query.to_pos);
+    return .{ .entries = kept.items[range.start..range.end], .total = kept.items.len };
+}
+
+fn toolResultHasParentCallId(prefix: []const u8) ?bool {
+    const call_id_key = "\"call_id\":\"";
+    const key_pos = std.mem.find(u8, prefix, call_id_key) orelse return null;
+    var i = key_pos + call_id_key.len;
+    while (i < prefix.len) : (i += 1) {
+        if (prefix[i] == '\\') {
+            i += 1;
+            continue;
+        }
+        if (prefix[i] == '"') {
+            const after = prefix[i + 1 ..];
+            if (std.mem.startsWith(u8, after, ",\"is_error\":")) return false;
+            if (std.mem.startsWith(u8, after, ",\"parent_call_id\":")) return true;
+            return null;
+        }
+    }
+    return null;
+}
+
+const IndexSource = union(enum) {
+    open: struct { io: Io, file: Io.File },
+    memory: []const u8,
+
+    fn readSlice(
+        self: IndexSource,
+        scratch: Allocator,
+        index: *HistoryIndex,
+        offset: u64,
+        len: usize,
+    ) ![]const u8 {
+        switch (self) {
+            .memory => |bytes| {
+                const start: usize = @intCast(offset);
+                if (start > bytes.len or len > bytes.len - start) return error.Invalid;
+                index.bytes_read += len;
+                return bytes[start .. start + len];
+            },
+            .open => |handle| {
+                const buf = try scratch.alloc(u8, len);
+                const got = try handle.file.readPositionalAll(handle.io, buf, offset);
+                index.bytes_read += got;
+                if (got != len) return error.Invalid;
+                return buf;
+            },
+        }
+    }
+};
+
+fn indexJournalLine(
+    gpa: Allocator,
+    scratch: Allocator,
+    src: IndexSource,
+    index: *HistoryIndex,
+    line_start: u64,
+    line_len: usize,
+    prefix: []const u8,
+) !void {
+    if (!index.header_checked) {
+        const line = if (line_len <= prefix.len)
+            prefix[0..line_len]
+        else
+            try src.readSlice(scratch, index, line_start, line_len);
+        const header = try parseLine(Header, scratch, line);
+        try checkHeader(header);
+        index.header_checked = true;
+        return;
+    }
+
+    var full_line: ?[]const u8 = if (line_len <= prefix.len) prefix[0..line_len] else null;
+    const meta = if (scanPrefixMeta(prefix)) |fast| fast else blk: {
+        const line = full_line orelse try src.readSlice(scratch, index, line_start, line_len);
+        full_line = line;
+        break :blk try scanLineMeta(scratch, line);
+    };
+    if (meta.id != index.nodes.items.len) return error.Invalid;
+    if (meta.parent) |parent| if (parent >= meta.id) return error.Invalid;
+    const len_u32 = std.math.cast(u32, line_len) orelse return error.Invalid;
+
+    var snapshot_kind: ?SnapshotKind = null;
+    var model_visible = false;
+    var kept: u32 = 0;
+
+    switch (meta.tag) {
+        .assistant => {
+            snapshot_kind = .assistant;
+            model_visible = true;
+        },
+        .tool_result => {
+            const has_parent = toolResultHasParentCallId(prefix) orelse blk: {
+                const line = full_line orelse try src.readSlice(scratch, index, line_start, line_len);
+                full_line = line;
+                const parsed = try parseLine(struct { parent_call_id: ?[]const u8 = null }, scratch, line);
+                break :blk parsed.parent_call_id != null;
+            };
+            if (!has_parent) {
+                snapshot_kind = .tool_result;
+                model_visible = true;
+            }
+        },
+        .user => {
+            const line = full_line orelse try src.readSlice(scratch, index, line_start, line_len);
+            full_line = line;
+            const has_from = if (std.mem.find(u8, line, "\"from\":") == null)
+                false
+            else blk: {
+                const parsed = try parseLine(struct { from: ?[]const u8 = null }, scratch, line);
+                break :blk parsed.from != null;
+            };
+            snapshot_kind = if (has_from) .post else .user;
+            model_visible = true;
+        },
+        .compaction => {
+            const line = full_line orelse try src.readSlice(scratch, index, line_start, line_len);
+            full_line = line;
+            const parsed = try parseLine(struct { kept: u32 }, scratch, line);
+            snapshot_kind = .summary;
+            model_visible = true;
+            kept = parsed.kept;
+        },
+        .post => {
+            const line = full_line orelse try src.readSlice(scratch, index, line_start, line_len);
+            full_line = line;
+            const parsed = try parseLine(struct {
+                visibility: Post.Visibility = .both,
+                text: []const u8 = "",
+            }, scratch, line);
+            snapshot_kind = .post;
+            model_visible = parsed.visibility != .user and parsed.text.len > 0;
+        },
+        .event => {
+            const line = full_line orelse try src.readSlice(scratch, index, line_start, line_len);
+            full_line = line;
+            const parsed = try parseLine(struct { text: []const u8 = "" }, scratch, line);
+            snapshot_kind = .post;
+            model_visible = parsed.text.len > 0;
+        },
+        .selection,
+        .cwd,
+        .title,
+        .@"var",
+        .usage,
+        .tool_call,
+        .display,
+        .surface,
+        .surface_remove,
+        .restart,
+        .unknown,
+        => {},
+    }
+
+    try index.nodes.append(gpa, .{
+        .parent = meta.parent,
+        .offset = line_start,
+        .len = len_u32,
+        .tag = meta.tag,
+        .snapshot_kind = snapshot_kind,
+        .model_visible = model_visible,
+        .kept = kept,
+    });
+}
+
+fn syncHistoryIndexFromBytes(
+    gpa: Allocator,
+    index: *HistoryIndex,
+    bytes: []const u8,
+) !void {
+    if (index.source_kind != .memory or bytes.len < index.synced_bytes) {
+        index.clear();
+        index.source_kind = .memory;
+    }
+    var scratch_state: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch_state.deinit();
+
+    var pos: usize = @intCast(index.synced_bytes);
+    const src: IndexSource = .{ .memory = bytes };
+    while (std.mem.findScalarPos(u8, bytes, pos, '\n')) |end| {
+        const line = bytes[pos..end];
+        if (end + 1 == bytes.len and isCrashDamage(line)) break;
+        index.bytes_read += (end + 1) - pos;
+        _ = scratch_state.reset(.{ .retain_with_limit = 64 * 1024 });
+        try indexJournalLine(gpa, scratch_state.allocator(), src, index, pos, line.len, line);
+        pos = end + 1;
+        index.synced_bytes = pos;
+    }
+    if (!index.header_checked) return error.Invalid;
+}
+
+fn syncHistoryIndexFromFile(
+    gpa: Allocator,
+    io: Io,
+    file: Io.File,
+    index: *HistoryIndex,
+) !void {
+    const stat = try file.stat(io);
+    const file_size = stat.size;
+    if (index.source_kind != .open or index.inode != stat.inode or file_size < index.synced_bytes) {
+        index.clear();
+        index.source_kind = .open;
+        index.inode = stat.inode;
+    }
+    if (file_size == index.synced_bytes) {
+        if (!index.header_checked) return error.Invalid;
+        return;
+    }
+
+    const chunk_bytes = 64 * 1024;
+    const chunk = try gpa.alloc(u8, chunk_bytes);
+    defer gpa.free(chunk);
+
+    var scratch_state: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch_state.deinit();
+
+    var cursor: u64 = index.synced_bytes;
+    var line_start: u64 = cursor;
+    var prefix_buf: [256]u8 = undefined;
+    var prefix_len: usize = 0;
+    var line_has_nul = false;
+    const src: IndexSource = .{ .open = .{ .io = io, .file = file } };
+
+    while (cursor < file_size) {
+        const remaining = file_size - cursor;
+        const want: usize = @intCast(@min(remaining, chunk_bytes));
+        const got = try file.readPositionalAll(io, chunk[0..want], cursor);
+        if (got == 0) break;
+        index.bytes_read += got;
+
+        var in_chunk: usize = 0;
+        while (in_chunk < got) {
+            const rest = chunk[in_chunk..got];
+            const nl = std.mem.findScalar(u8, rest, '\n');
+            const seg_len = nl orelse rest.len;
+            const seg = rest[0..seg_len];
+            if (!line_has_nul and std.mem.findScalar(u8, seg, 0) != null) {
+                line_has_nul = true;
+            }
+            if (prefix_len < prefix_buf.len) {
+                const take = @min(prefix_buf.len - prefix_len, seg.len);
+                @memcpy(prefix_buf[prefix_len..][0..take], seg[0..take]);
+                prefix_len += take;
+            }
+            if (nl) |nl_pos| {
+                const line_end = cursor + in_chunk + nl_pos;
+                const next_offset = line_end + 1;
+                if (next_offset == file_size and line_has_nul) {
+                    if (!index.header_checked) return error.Invalid;
+                    return;
+                }
+                const line_len: usize = @intCast(line_end - line_start);
+                _ = scratch_state.reset(.{ .retain_with_limit = 64 * 1024 });
+                try indexJournalLine(
+                    gpa,
+                    scratch_state.allocator(),
+                    src,
+                    index,
+                    line_start,
+                    line_len,
+                    prefix_buf[0..prefix_len],
+                );
+                index.synced_bytes = next_offset;
+                line_start = next_offset;
+                prefix_len = 0;
+                line_has_nul = false;
+                in_chunk += nl_pos + 1;
+            } else {
+                in_chunk = got;
+            }
+        }
+        cursor += got;
+    }
+    if (!index.header_checked) return error.Invalid;
+}
+
+fn parseSnapshotLine(
+    scratch: Allocator,
+    arena: Allocator,
+    line: []const u8,
+    tag: std.meta.Tag(Record),
+    source: ?ArtifactSource,
+) ParseError!?Snapshot {
+    switch (tag) {
+        .post => {
+            const post = try parseLine(Post, scratch, line);
+            const snap: Snapshot = .{ .id = post.id, .body = .{ .post = .{
+                .name = post.name,
+                .text = post.text,
+                .data = post.data,
+                .origin = post.origin,
+                .from = post.from,
+                .visibility = post.visibility,
+            } } };
+            return try dupeSnapshot(arena, snap);
+        },
+        .event => {
+            const event = try parseLine(Event, scratch, line);
+            const post = eventPost(event);
+            const snap: Snapshot = .{ .id = post.id, .body = .{ .post = .{
+                .name = post.name,
+                .text = post.text,
+                .data = post.data,
+                .origin = post.origin,
+                .from = post.from,
+                .visibility = post.visibility,
+            } } };
+            return try dupeSnapshot(arena, snap);
+        },
+        .user => {
+            const record = try parseLine(User, scratch, line);
+            const item = (try recordToMessage(scratch, .{ .user = record }, source)) orelse return null;
+            const snap: Snapshot = .{
+                .id = item.id,
+                .body = try Snapshot.fromMessage(scratch, item.message),
+            };
+            return try dupeSnapshot(arena, snap);
+        },
+        .assistant => {
+            const raw = try parseLine(HistoryAssistant, scratch, line);
+            const record = try raw.toAssistant(scratch);
+            const item = (try recordToMessage(scratch, .{ .assistant = record }, source)) orelse return null;
+            const snap: Snapshot = .{
+                .id = item.id,
+                .body = try Snapshot.fromMessage(scratch, item.message),
+            };
+            return try dupeSnapshot(arena, snap);
+        },
+        .tool_result => {
+            const raw = try parseLine(HistoryToolResult, scratch, line);
+            const item = (try recordToMessage(
+                scratch,
+                .{ .tool_result = raw.toToolResult() },
+                source,
+            )) orelse return null;
+            const snap: Snapshot = .{
+                .id = item.id,
+                .body = try Snapshot.fromMessage(scratch, item.message),
+            };
+            return try dupeSnapshot(arena, snap);
+        },
+        .compaction => {
+            const r = try parseLine(Compaction, scratch, line);
+            return .{ .id = r.id, .body = .{ .summary = try arena.dupe(u8, r.summary) } };
+        },
+        else => return null,
+    }
+}
+
+fn queryIndexedSnapshots(
+    gpa: Allocator,
+    arena: Allocator,
+    src: IndexSource,
+    index: *HistoryIndex,
+    query: HistoryQuery,
+    source: ?ArtifactSource,
+) !HistoryPage {
+    const nodes = index.nodes.items;
+    var next: ?u32 = if (query.at) |target|
+        (if (target < nodes.len) target else null)
+    else if (nodes.len == 0)
+        null
+    else
+        @intCast(nodes.len - 1);
+
+    var scratch_state: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+
+    var branch_ids: std.ArrayList(u32) = .empty;
+    while (next) |id| : (next = nodes[id].parent) {
+        try branch_ids.append(scratch, id);
+    }
+    std.mem.reverse(u32, branch_ids.items);
+
+    var candidate_ids: std.ArrayList(u32) = .empty;
+    if (query.context) {
+        for (branch_ids.items) |id| {
+            const node = nodes[id];
+            if (node.tag == .compaction) {
+                if (node.kept > candidate_ids.items.len) return error.Invalid;
+                const dropped = candidate_ids.items.len - node.kept;
+                try candidate_ids.replaceRange(scratch, 0, dropped, &.{id});
+                continue;
+            }
+            if (node.snapshot_kind != null and node.model_visible) {
+                try candidate_ids.append(scratch, id);
+            }
+        }
+    } else {
+        for (branch_ids.items) |id| {
+            if (nodes[id].snapshot_kind != null) {
+                try candidate_ids.append(scratch, id);
+            }
+        }
+    }
+
+    var matched_ids: std.ArrayList(u32) = .empty;
+    for (candidate_ids.items) |id| {
+        const kind = nodes[id].snapshot_kind orelse continue;
+        if (query.kinds.contains(kind)) {
+            try matched_ids.append(scratch, id);
+        }
+    }
+
+    const total = matched_ids.items.len;
+    const range = slicePositionBounds(total, query.from_pos, query.to_pos);
+    const selected = matched_ids.items[range.start..range.end];
+    if (selected.len == 0) return .{ .entries = &.{}, .total = total };
+
+    var out: std.ArrayList(Snapshot) = .empty;
+    try out.ensureTotalCapacity(arena, selected.len);
+
+    var line_scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer line_scratch.deinit();
+    for (selected) |id| {
+        const node = nodes[id];
+        _ = line_scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+        const line = try src.readSlice(line_scratch.allocator(), index, node.offset, node.len);
+        if (try parseSnapshotLine(line_scratch.allocator(), arena, line, node.tag, source)) |snap| {
+            out.appendAssumeCapacity(snap);
+        }
+    }
+    return .{ .entries = out.items, .total = total };
+}
+
 pub fn branchEntriesWithArtifacts(
     arena: Allocator,
     text: []const u8,
@@ -3424,6 +3953,93 @@ pub fn snapshot(self: *Journal, gpa: Allocator) ![]u8 {
         },
         .open => |file| return readFileSnapshot(gpa, self.io, file, 1 << 30),
         .compressed => |comp| return readGzipFile(gpa, self.io, comp.file),
+    }
+}
+
+/// Queries snapshots on the branch described by `query`, updating `index`
+/// incrementally for open file and in-memory journals and reading only the
+/// matching lines.
+pub fn querySnapshots(
+    self: *Journal,
+    gpa: Allocator,
+    arena: Allocator,
+    index: *HistoryIndex,
+    query: HistoryQuery,
+    source: ?ArtifactSource,
+) !HistoryPage {
+    const guard = self.lock.lock(self.io);
+    defer guard.unlock(self.io);
+    switch (self.storage) {
+        .open => |file| {
+            try syncHistoryIndexFromFile(gpa, self.io, file, index);
+            return queryIndexedSnapshots(
+                gpa,
+                arena,
+                .{ .open = .{ .io = self.io, .file = file } },
+                index,
+                query,
+                source,
+            );
+        },
+        .memory => |*mem| {
+            const bytes = mem.writer.written();
+            try syncHistoryIndexFromBytes(gpa, index, bytes);
+            return queryIndexedSnapshots(
+                gpa,
+                arena,
+                .{ .memory = bytes },
+                index,
+                query,
+                source,
+            );
+        },
+        .closed => return .{ .entries = &.{}, .total = 0 },
+        .pending, .compressed => {
+            var scratch: std.heap.ArenaAllocator = .init(gpa);
+            defer scratch.deinit();
+            const text = switch (self.storage) {
+                .compressed => |comp| try readGzipFile(scratch.allocator(), self.io, comp.file),
+                .pending => |*pending| blk: {
+                    var out: Io.Writer.Allocating = .init(scratch.allocator());
+                    try writeLine(&out.writer, Header{
+                        .type = "session",
+                        .version = version,
+                        .id = &pending.id,
+                        .cwd = pending.cwd,
+                        .time = pending.time,
+                    });
+                    var next_id: u32 = 0;
+                    var leaf: ?u32 = null;
+                    if (pending.title) |t| {
+                        try writeLine(
+                            &out.writer,
+                            Title{ .id = next_id, .parent = leaf, .time = pending.time, .title = t },
+                        );
+                        leaf = next_id;
+                        next_id += 1;
+                    }
+                    var it = pending.vars.iterator();
+                    while (it.next()) |entry| {
+                        try writeLine(&out.writer, Var{
+                            .id = next_id,
+                            .parent = leaf,
+                            .time = pending.time,
+                            .name = entry.key_ptr.*,
+                            .value = .{ .text = entry.value_ptr.* },
+                        });
+                        leaf = next_id;
+                        next_id += 1;
+                    }
+                    break :blk out.written();
+                },
+                else => unreachable,
+            };
+            const raw = try branchSnapshots(scratch.allocator(), text, query.at, query.context, source);
+            const filtered = try filterAndSliceSnapshots(scratch.allocator(), raw, query);
+            const out = try arena.alloc(Snapshot, filtered.entries.len);
+            for (out, filtered.entries) |*dst, snap| dst.* = try dupeSnapshot(arena, snap);
+            return .{ .entries = out, .total = filtered.total };
+        },
     }
 }
 
@@ -6717,4 +7333,177 @@ test "snapshot on an open journal file does not panic during concurrent appends"
         try testing.expect(snap.len > 0);
     }
     try writer.await(io);
+}
+
+test "HistoryIndex incrementally indexes open journals, matches branchSnapshots, and reads only selected lines" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var journal: Journal = undefined;
+    try journal.create(io, tmp.dir, "20260105T060000-abcdef01", "/work");
+    defer journal.close();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const big_body = try arena.alloc(u8, 64 * 1024);
+    @memset(big_body, 'a');
+
+    const first_user = try journal.user(.{ .text = "first prompt" }, 1);
+    const calls = [_]provider.ToolCall{.{ .id = "c1", .name = "bash", .args_json = "{}" }};
+    _ = try journal.assistant("m", .{ .text = "running", .tool_calls = &calls }, &.{}, 2);
+    const nested_parts = [_]content.Part{.{
+        .bundle = .{ .entries = &.{.{ .mime = "text/plain", .value = .{ .text = "nested ignored" } }} },
+    }};
+    const big_parts = [_]content.Part{.{
+        .bundle = .{ .entries = &.{.{ .mime = "text/plain", .value = .{ .text = big_body } }} },
+    }};
+    _ = try journal.toolCallRecord(&.{ .call_id = "c1", .name = "bash", .args = "{}", .time = 3 });
+    _ = try journal.toolResultRecord(&.{
+        .call_id = "c1",
+        .parent_call_id = "outer",
+        .is_error = false,
+        .parts = &nested_parts,
+        .time = 4,
+    });
+    _ = try journal.toolResultRecord(&.{
+        .call_id = "c1",
+        .is_error = false,
+        .parts = &big_parts,
+        .time = 5,
+    });
+    _ = try journal.appendPost(.{
+        .id = 0,
+        .parent = null,
+        .time = 0,
+        .name = "ci.only",
+        .data = "{\"n\":1}",
+        .visibility = .both,
+    }, 6);
+    _ = try journal.appendPost(.{
+        .id = 0,
+        .parent = null,
+        .time = 0,
+        .name = "ui.note",
+        .text = "ui only",
+        .visibility = .user,
+    }, 7);
+    _ = try journal.appendPost(.{
+        .id = 0,
+        .parent = null,
+        .time = 0,
+        .name = "watch.msg",
+        .text = "for agent",
+        .visibility = .agent,
+    }, 8);
+    _ = try journal.compaction("summary text", 1, 100, 10, "m", null);
+    _ = try journal.user(.{ .text = "second prompt" }, 9);
+    const a2 = try journal.assistant("m", .{ .text = "after compaction", .tool_calls = &.{} }, &.{}, 10);
+
+    var index: HistoryIndex = .{};
+    defer index.deinit(testing.allocator);
+
+    const full_text = try journal.snapshot(arena);
+    const expected_full = try branchSnapshots(arena, full_text, null, false, null);
+    const got_full = try journal.querySnapshots(testing.allocator, arena, &index, .{}, null);
+    try testing.expectEqual(expected_full.len, got_full.total);
+    try testing.expectEqual(expected_full.len, got_full.entries.len);
+    for (expected_full, got_full.entries) |exp, act| {
+        try testing.expectEqual(exp.id, act.id);
+        try testing.expectEqual(std.meta.activeTag(exp.body), std.meta.activeTag(act.body));
+    }
+
+    const expected_ctx = try branchSnapshots(arena, full_text, null, true, null);
+    const got_ctx = try journal.querySnapshots(testing.allocator, arena, &index, .{ .context = true }, null);
+    try testing.expectEqual(expected_ctx.len, got_ctx.total);
+    try testing.expectEqual(expected_ctx.len, got_ctx.entries.len);
+    for (expected_ctx, got_ctx.entries) |exp, act| {
+        try testing.expectEqual(exp.id, act.id);
+        try testing.expectEqual(std.meta.activeTag(exp.body), std.meta.activeTag(act.body));
+    }
+
+    const got_at = try journal.querySnapshots(testing.allocator, arena, &index, .{ .at = first_user }, null);
+    try testing.expectEqual(@as(usize, 1), got_at.entries.len);
+    try testing.expectEqualStrings("first prompt", got_at.entries[0].body.user.text);
+
+    const bytes_before = index.bytes_read;
+    _ = try journal.user(.{ .text = "third prompt" }, 11);
+    const users_tail = try journal.querySnapshots(testing.allocator, arena, &index, .{
+        .kinds = SnapshotKindSet.initOne(.user),
+        .from_pos = -1,
+    }, null);
+    const bytes_delta = index.bytes_read - bytes_before;
+    try testing.expectEqual(@as(usize, 3), users_tail.total);
+    try testing.expectEqual(@as(usize, 1), users_tail.entries.len);
+    try testing.expectEqualStrings("third prompt", users_tail.entries[0].body.user.text);
+    try testing.expect(bytes_delta < 4096);
+
+    const ctx_at_a2 = try journal.querySnapshots(testing.allocator, arena, &index, .{
+        .at = a2,
+        .context = true,
+        .kinds = SnapshotKindSet.initOne(.summary),
+    }, null);
+    try testing.expectEqual(@as(usize, 1), ctx_at_a2.total);
+    try testing.expectEqualStrings("summary text", ctx_at_a2.entries[0].body.summary);
+}
+
+test "HistoryIndex handles reordered JSON keys, legacy user.from posts, crash damage at EOF, and memory journals" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const sid = "20260105T070000-abcdef02";
+    const raw =
+        "{\"type\":\"session\",\"version\":1,\"id\":\"" ++ sid ++ "\",\"time\":1,\"cwd\":\"/work\"}\n" ++
+        "{\"id\":0,\"parent\":null,\"type\":\"user\",\"time\":2,\"text\":\"reordered\"}\n" ++
+        "{\"type\":\"user\",\"id\":1,\"parent\":0,\"time\":3,\"text\":\"from peer\",\"from\":\"s/1\"}\n" ++
+        "{\"type\":\"assistant\",\"id\":2,\"parent\":1,\"time\":4,\"model\":\"m\"," ++
+        "\"calls\":[{\"id\":\"c1\",\"name\":\"read\",\"args\":\"{}\"}]}\n" ++
+        "{\"type\":\"tool_result\",\"id\":3,\"parent\":2,\"time\":5," ++
+        "\"parts\":[],\"is_error\":false,\"call_id\":\"c1\"}\n" ++
+        "{\"type\":\"user\",\"id\":4,\"parent\":3,\"time\":6,\"text\":\"cut\x00line\"}\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = sid ++ extension, .data = raw });
+
+    var journal: Journal = undefined;
+    var loaded = try journal.open(testing.allocator, io, tmp.dir, sid, null);
+    defer loaded.deinit(testing.allocator);
+    defer journal.close();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var index: HistoryIndex = .{};
+    defer index.deinit(testing.allocator);
+
+    const posts = try journal.querySnapshots(testing.allocator, arena, &index, .{
+        .kinds = SnapshotKindSet.initOne(.post),
+    }, null);
+    try testing.expectEqual(@as(usize, 1), posts.total);
+    try testing.expectEqual(@as(usize, 1), posts.entries.len);
+    try testing.expectEqualStrings("from peer", posts.entries[0].body.post.text);
+
+    const users = try journal.querySnapshots(testing.allocator, arena, &index, .{
+        .kinds = SnapshotKindSet.initOne(.user),
+    }, null);
+    try testing.expectEqual(@as(usize, 1), users.total);
+    try testing.expectEqualStrings("reordered", users.entries[0].body.user.text);
+
+    var mem_journal: Journal = undefined;
+    try mem_journal.createMemory(testing.allocator, io, "/work");
+    defer mem_journal.close();
+    _ = try mem_journal.user(.{ .text = "mem one" }, 1);
+    _ = try mem_journal.user(.{ .text = "mem two" }, 2);
+
+    var mem_index: HistoryIndex = .{};
+    defer mem_index.deinit(testing.allocator);
+    const mem_tail = try mem_journal.querySnapshots(testing.allocator, arena, &mem_index, .{
+        .kinds = SnapshotKindSet.initOne(.user),
+        .from_pos = -1,
+    }, null);
+    try testing.expectEqual(@as(usize, 2), mem_tail.total);
+    try testing.expectEqual(@as(usize, 1), mem_tail.entries.len);
+    try testing.expectEqualStrings("mem two", mem_tail.entries[0].body.user.text);
 }

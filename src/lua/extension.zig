@@ -384,9 +384,8 @@ pub const Host = struct {
             ctx: *anyopaque,
             arena: Allocator,
             agent: []const u8,
-            at: ?u32,
-            context: bool,
-        ) HistoryError!?[]const Journal.Snapshot = null,
+            query: Journal.HistoryQuery,
+        ) HistoryError!?Journal.HistoryPage = null,
         list_actions: ?*const fn (
             ctx: *anyopaque,
             arena: Allocator,
@@ -568,10 +567,9 @@ pub const Host = struct {
             ctx: *anyopaque,
             arena: Allocator,
             agent: []const u8,
-            at: ?u32,
-            context: bool,
-        ) HistoryError!?[]const Journal.Snapshot {
-            return coreOf(ctx).readHistory(arena, agent, at, context);
+            query: Journal.HistoryQuery,
+        ) HistoryError!?Journal.HistoryPage {
+            return coreOf(ctx).readHistoryQuery(arena, agent, query);
         }
 
         fn listActions(ctx: *anyopaque, arena: Allocator, agent: []const u8) Allocator.Error![]const ui_status.Hint {
@@ -4086,24 +4084,34 @@ fn ctxHistory(state_or_null: ?State) callconv(.c) c_int {
     else
         null;
 
+    const plan = library.historyQueryFromOptions(opts, at_id);
     const outcome: ?Host.CoreHooks.HistoryError = blk: {
         var scratch: std.heap.ArenaAllocator = .init(host.gpa);
         defer scratch.deinit();
         const arena = scratch.allocator();
-        const branch = (read_history(host.core.ctx, arena, agent, at_id, opts.context) catch |err| {
+        const page = (read_history(host.core.ctx, arena, agent, plan.query) catch |err| {
             break :blk err;
         }) orelse {
             c.lua_pushnil(state);
             return 1;
         };
-        const kept = library.filterHistory(arena, branch, opts) catch |err| break :blk err;
-        const shown = library.sliceHistory(branch, kept, opts.from, opts.to);
-        lua.createArray(state, shown.len);
-        for (shown, 1..) |item, index| {
-            library.pushHistoryEntry(state, arena, item.entry);
-            c.lua_rawseti(state, -2, @intCast(index));
+        if (plan.pre_sliced) {
+            lua.createArray(state, page.entries.len);
+            for (page.entries, 1..) |entry, index| {
+                library.pushHistoryEntry(state, arena, entry);
+                c.lua_rawseti(state, -2, @intCast(index));
+            }
+            c.lua_pushinteger(state, @intCast(page.total));
+        } else {
+            const kept = library.filterHistory(arena, page.entries, opts) catch |err| break :blk err;
+            const shown = library.sliceHistory(page.entries, kept, opts.from, opts.to);
+            lua.createArray(state, shown.len);
+            for (shown, 1..) |item, index| {
+                library.pushHistoryEntry(state, arena, item.entry);
+                c.lua_rawseti(state, -2, @intCast(index));
+            }
+            c.lua_pushinteger(state, @intCast(kept.len));
         }
-        c.lua_pushinteger(state, @intCast(kept.len));
         break :blk null;
     };
     if (outcome) |err| switch (err) {
@@ -15787,23 +15795,24 @@ test "ctx.history filters by kind and tool, slices by position or id, omits imag
                 ctx: *anyopaque,
                 arena: Allocator,
                 agent: []const u8,
-                at: ?u32,
-                context: bool,
-            ) Host.CoreHooks.HistoryError!?[]const Journal.Snapshot {
+                query: Journal.HistoryQuery,
+            ) Host.CoreHooks.HistoryError!?Journal.HistoryPage {
                 const self: *Self = @ptrCast(@alignCast(ctx));
                 if (!std.mem.eql(u8, agent, "s1")) return null;
-                self.last_at = at;
-                self.last_context = context;
+                self.last_at = query.at;
+                self.last_context = query.context;
                 var out: std.ArrayList(Journal.Snapshot) = .empty;
                 for (self.entries) |entry| {
-                    if (context and entry.id < 5) continue;
+                    if (query.context and entry.id < 5) continue;
                     try out.append(arena, entry);
-                    if (at) |target| if (entry.id == target) break;
+                    if (query.at) |target| if (entry.id == target) break;
                 }
-                if (at) |target| {
-                    if (out.items.len == 0 or out.items[out.items.len - 1].id != target) return &.{};
+                if (query.at) |target| {
+                    if (out.items.len == 0 or out.items[out.items.len - 1].id != target) {
+                        return .{ .entries = &.{}, .total = 0 };
+                    }
                 }
-                return out.items;
+                return try Journal.filterAndSliceSnapshots(arena, out.items, query);
             }
         };
 
@@ -15904,12 +15913,12 @@ test "ctx.history exposes posted entries with name, text and decoded data" {
                 ctx: *anyopaque,
                 arena: Allocator,
                 agent: []const u8,
-                _: ?u32,
-                _: bool,
-            ) Host.CoreHooks.HistoryError!?[]const Journal.Snapshot {
+                query: Journal.HistoryQuery,
+            ) Host.CoreHooks.HistoryError!?Journal.HistoryPage {
                 const self: *const Self = @ptrCast(@alignCast(ctx));
                 if (!std.mem.eql(u8, agent, "s1")) return null;
-                return try arena.dupe(Journal.Snapshot, self.entries);
+                const copy = try arena.dupe(Journal.Snapshot, self.entries);
+                return try Journal.filterAndSliceSnapshots(arena, copy, query);
             }
         };
         const entries = [_]Journal.Snapshot{
@@ -15972,9 +15981,8 @@ test "ctx.history frees snapshot scratch before returning" {
             ctx: *anyopaque,
             arena: Allocator,
             _: []const u8,
-            _: ?u32,
-            _: bool,
-        ) Host.CoreHooks.HistoryError!?[]const Journal.Snapshot {
+            query: Journal.HistoryQuery,
+        ) Host.CoreHooks.HistoryError!?Journal.HistoryPage {
             const self: *Self = @ptrCast(@alignCast(ctx));
             const payload = try arena.alloc(u8, 64 * 1024);
             @memset(payload, 'x');
@@ -15983,7 +15991,7 @@ test "ctx.history frees snapshot scratch before returning" {
             if (self.host.job()) |work| {
                 self.peak_job_scratch = @max(self.peak_job_scratch, work.scratch.queryCapacity());
             }
-            return out;
+            return try Journal.filterAndSliceSnapshots(arena, out, query);
         }
     };
     var source: Source = .{ .host = t.host };

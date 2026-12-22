@@ -1407,10 +1407,22 @@ pub const Core = struct {
         at: ?u32,
         context: bool,
     ) HistoryError!?[]const Journal.Snapshot {
+        const page = (try self.readHistoryQuery(arena, agent, .{ .at = at, .context = context })) orelse return null;
+        return page.entries;
+    }
+
+    /// Queries conversation entries of `agent`'s branch described by `query`
+    /// into `arena` from any task. Returns null when `agent` does not exist.
+    pub fn readHistoryQuery(
+        self: *Core,
+        arena: std.mem.Allocator,
+        agent: []const u8,
+        query: Journal.HistoryQuery,
+    ) HistoryError!?Journal.HistoryPage {
         const status_guard = self.status_lock.lock(self.io);
         defer status_guard.unlock(self.io);
         const session = self.sessionWith(agent) orelse return null;
-        return session.snapshotHistory(arena, at, context) catch |err| switch (err) {
+        return session.snapshotHistoryQuery(arena, query) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             else => error.ReadFailed,
         };
@@ -26355,7 +26367,7 @@ test "retained tools.Runtime gates Lua runtime and Store calls safely after core
     try testing.expectEqual(@as(usize, 0), (try retained.modelList(arena)).len);
     try testing.expectEqual(@as(usize, 0), (try retained.agentsList(arena)).len);
     try testing.expectEqual(@as(usize, 0), (try retained.agentsDefs(arena)).len);
-    try testing.expectEqual(@as(?[]const Journal.Snapshot, null), try retained.readHistory(arena, null, false));
+    try testing.expectEqual(@as(?Journal.HistoryPage, null), try retained.readHistory(arena, .{}));
     var status: ui_status.Status = .{ .model = "", .cwd = "" };
     try testing.expect(!(try retained.fillUsage(arena, &status, false)));
     try testing.expectEqual(@as(?[]u8, null), try retained.varsGet(arena, "flag"));

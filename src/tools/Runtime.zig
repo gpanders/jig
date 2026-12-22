@@ -85,9 +85,8 @@ pub const VTable = struct {
         ptr: *anyopaque,
         agent_id: []const u8,
         arena: Allocator,
-        at: ?u32,
-        context: bool,
-    ) lua.HistoryError!?[]const Journal.Snapshot = null,
+        query: Journal.HistoryQuery,
+    ) lua.HistoryError!?Journal.HistoryPage = null,
     fill_usage: ?*const fn (
         ptr: *anyopaque,
         agent_id: []const u8,
@@ -342,11 +341,10 @@ pub fn agentsDefs(self: Runtime, arena: Allocator) Allocator.Error![]const lua.A
 pub fn readHistory(
     self: Runtime,
     arena: Allocator,
-    at: ?u32,
-    context: bool,
-) lua.HistoryError!?[]const Journal.Snapshot {
+    query: Journal.HistoryQuery,
+) lua.HistoryError!?Journal.HistoryPage {
     const func = self.vtable.read_history orelse return null;
-    return func(self.ptr, self.agent_id, arena, at, context);
+    return func(self.ptr, self.agent_id, arena, query);
 }
 
 pub fn fillUsage(

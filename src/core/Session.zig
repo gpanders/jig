@@ -85,6 +85,8 @@ core: *Core,
 history: Journal.History = .empty,
 /// Guards mutations and cross-task snapshots of `history`.
 history_lock: Locked(void) = .init({}),
+/// Append-only line index of `journal` for incremental history queries.
+history_index: Locked(Journal.HistoryIndex) = .init(.{}),
 /// Whether `history` holds the history. Guarded by `history_lock`.
 loaded: bool = true,
 /// Next entry id when no journal records the session (or after a write error).
@@ -321,6 +323,11 @@ pub fn unload(self: *Session) void {
     self.history = .empty;
     Journal.freePostItems(self.core.gpa, self.posts.items);
     self.posts.clearRetainingCapacity();
+    {
+        const index_guard = self.history_index.lock(io);
+        defer index_guard.unlock(io);
+        index_guard.value.release(self.core.gpa);
+    }
     self.journal.?.close();
     self.loaded = false;
 }
@@ -385,6 +392,7 @@ pub fn deinit(self: *Session) void {
     Journal.freePostItems(gpa, self.posts.items);
     self.posts.deinit(gpa);
     self.useFile(null);
+    self.history_index.inner.deinit(gpa);
     self.last_prompt.deinit();
     self.memory.deinit();
     self.core.leave(self.place);
@@ -852,25 +860,50 @@ pub fn snapshotHistory(
     at: ?u32,
     context: bool,
 ) ![]const Journal.Snapshot {
+    const page = try self.snapshotHistoryQuery(arena, .{ .at = at, .context = context });
+    return page.entries;
+}
+
+/// Queries conversation entries on the branch described by `query` into `arena`
+/// without raw image bytes. Safe from any task while the caller keeps `self` alive.
+pub fn snapshotHistoryQuery(
+    self: *Session,
+    arena: std.mem.Allocator,
+    query: Journal.HistoryQuery,
+) !Journal.HistoryPage {
     var loaded = true;
     {
         const history_guard = self.history_lock.lock(self.core.io);
         defer history_guard.unlock(self.core.io);
         loaded = self.loaded;
-        if (loaded and ((context and at == null) or !self.hasCompacted() or self.journal == null)) {
-            return self.snapshotFromMemory(arena, at, context);
+        if (loaded and ((query.context and query.at == null) or !self.hasCompacted() or self.journal == null)) {
+            const raw = try self.snapshotFromMemory(arena, query.at, query.context);
+            return Journal.filterAndSliceSnapshots(arena, raw, query);
         }
     }
-    // Use a scratch arena for raw journal bytes so image base64 is freed before returning.
+    if (loaded and !self.unrecorded.load(.acquire)) {
+        if (self.journal) |journal| {
+            const index_guard = self.history_index.lock(self.core.io);
+            defer index_guard.unlock(self.core.io);
+            return journal.querySnapshots(
+                self.core.gpa,
+                arena,
+                index_guard.value,
+                query,
+                self.artifactSource(),
+            );
+        }
+    }
     var scratch: std.heap.ArenaAllocator = .init(self.core.gpa);
     defer scratch.deinit();
     const raw = if (loaded)
-        try self.snapshotJournalEntries(scratch.allocator(), at, context)
+        try self.snapshotJournalEntries(scratch.allocator(), query.at, query.context)
     else
-        try self.snapshotUnloadedEntries(scratch.allocator(), at, context);
-    const out = try arena.alloc(Journal.Snapshot, raw.len);
-    for (out, raw) |*dst, snap| dst.* = try Journal.dupeSnapshot(arena, snap);
-    return out;
+        try self.snapshotUnloadedEntries(scratch.allocator(), query.at, query.context);
+    const filtered = try Journal.filterAndSliceSnapshots(scratch.allocator(), raw, query);
+    const out = try arena.alloc(Journal.Snapshot, filtered.entries.len);
+    for (out, filtered.entries) |*dst, snap| dst.* = try Journal.dupeSnapshot(arena, snap);
+    return .{ .entries = out, .total = filtered.total };
 }
 
 fn snapshotUnloadedEntries(

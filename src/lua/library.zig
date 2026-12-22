@@ -1524,8 +1524,42 @@ pub fn pushJobInfo(
     });
 }
 
-pub const HistoryKind = std.meta.Tag(Journal.Snapshot.Body);
-pub const HistoryKinds = std.EnumSet(HistoryKind);
+pub const HistoryKind = Journal.SnapshotKind;
+pub const HistoryKinds = Journal.SnapshotKindSet;
+
+pub const HistoryPlan = struct {
+    query: Journal.HistoryQuery,
+    pre_sliced: bool,
+};
+
+/// Translates Lua history options into a `Journal.HistoryQuery` and reports
+/// whether the returned `HistoryPage` is already filtered and sliced.
+pub fn historyQueryFromOptions(opts: HistoryOptions, at_id: ?u32) HistoryPlan {
+    const has_id_bound = (if (opts.from) |b| b == .id else false) or
+        (if (opts.to) |b| b == .id else false);
+    if (opts.name == null and opts.tool == null and !has_id_bound) {
+        return .{
+            .query = .{
+                .at = at_id,
+                .context = opts.context,
+                .kinds = opts.kinds,
+                .from_pos = if (opts.from) |b| b.position else null,
+                .to_pos = if (opts.to) |b| b.position else null,
+            },
+            .pre_sliced = true,
+        };
+    }
+    var kinds = if (has_id_bound) Journal.SnapshotKindSet.full else opts.kinds;
+    if (opts.tool != null and kinds.contains(.tool_result)) kinds.insert(.assistant);
+    return .{
+        .query = .{
+            .at = at_id,
+            .context = opts.context,
+            .kinds = kinds,
+        },
+        .pre_sliced = false,
+    };
+}
 
 pub const HistoryBound = union(enum) {
     position: i64,
