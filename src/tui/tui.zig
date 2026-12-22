@@ -4219,7 +4219,7 @@ pub const Tui = struct {
             .kind = .toggle,
         };
         if (!pane.jobs_expanded) {
-            return try arena.dupe(View.JobRow, &.{summary});
+            return arena.dupe(View.JobRow, &.{summary});
         }
         const rows = try arena.alloc(View.JobRow, 1 + ordered.len);
         rows[0] = summary;
@@ -4262,7 +4262,7 @@ pub const Tui = struct {
                 .resolved = theme.decoration,
             },
         });
-        return try arena.dupe(row_view.Segment, &.{left});
+        return arena.dupe(row_view.Segment, &.{left});
     }
 
     fn formatJobRow(
@@ -4401,7 +4401,7 @@ pub const Tui = struct {
             try right_spans.append(arena, .{ .text = " \u{b7} ", .style = .{ .role = .muted } });
         }
         try right_spans.append(arena, .{ .text = right_text, .style = .{ .role = right_role } });
-        return try arena.dupe(row_view.Segment, &.{ left.items, right_spans.items });
+        return arena.dupe(row_view.Segment, &.{ left.items, right_spans.items });
     }
 
     fn shortJobSuffix(id: []const u8) []const u8 {
@@ -5817,7 +5817,7 @@ pub const Tui = struct {
             {
                 const suffix = id[session_id.len + 1 ..];
                 if (std.mem.eql(u8, suffix, "0")) return "root";
-                return try arena.print("#{s}", .{suffix});
+                return arena.print("#{s}", .{suffix});
             }
         }
         return id;
@@ -6874,7 +6874,7 @@ pub const Tui = struct {
             .stdout = .inherit,
             .stderr = .inherit,
         });
-        return try child.wait(self.io);
+        return child.wait(self.io);
     }
 
     fn runUiAction(self: *Tui, name: []const u8, args: []const u8) !KeyResult {

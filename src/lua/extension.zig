@@ -18349,14 +18349,14 @@ test "Lua tool composing ctx.spawn and ctx.wait matches agent__spawn" {
                 if (mode == .agent_start) {
                     for (msgs) |msg| {
                         if (msg == .post and std.mem.eql(u8, msg.post.name, "job_end")) {
-                            return try arena.dupe(u8, msg.post.text);
+                            return arena.dupe(u8, msg.post.text);
                         }
                     }
                     return error.MissingJobEvent;
                 }
                 for (msgs) |msg| {
                     if (msg == .tool_result and std.mem.eql(u8, msg.tool_result.call_id, "c1")) {
-                        return try arena.dupe(u8, msg.tool_result.text);
+                        return arena.dupe(u8, msg.tool_result.text);
                     }
                 }
                 return error.MissingToolResult;

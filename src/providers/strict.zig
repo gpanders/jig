@@ -324,7 +324,7 @@ pub fn stripNulls(arena: Allocator, raw_schema_json: []const u8, args_json: []co
         else => return args_json,
     };
     if (!try stripValue(arena, schema_root, &args_root, 0)) return args_json;
-    return try std.json.Stringify.valueAlloc(arena, args_root, .{});
+    return std.json.Stringify.valueAlloc(arena, args_root, .{});
 }
 
 fn stripValue(arena: Allocator, schema_node: Value, value: *Value, depth: usize) Allocator.Error!bool {

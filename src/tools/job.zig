@@ -2046,12 +2046,12 @@ const Job = struct {
         const kept = self.kept.items;
         if (self.result_text.len > 0) {
             if (kept.len == 0 or std.mem.eql(u8, kept, self.result_text)) {
-                return try arena.dupe(u8, self.result_text);
+                return arena.dupe(u8, self.result_text);
             }
             const gap = if (std.mem.endsWith(u8, kept, "\n")) "\n" else "\n\n";
-            return try std.mem.concat(arena, u8, &.{ kept, gap, self.result_text });
+            return std.mem.concat(arena, u8, &.{ kept, gap, self.result_text });
         }
-        return try arena.dupe(u8, kept);
+        return arena.dupe(u8, kept);
     }
 
     fn readLocked(self: *Job, arena: Allocator, io: Io) Allocator.Error!Jobs.Report {

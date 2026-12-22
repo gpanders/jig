@@ -493,7 +493,7 @@ fn renderToSurface(
         var path: z2d.Path = .{};
         defer path.deinit(gpa);
         if (!try parsePathData(gpa, &path, source, tf)) return false;
-        return try paintPath(gpa, surface, &path, PaintStyle.bare_path, tf.scale);
+        return paintPath(gpa, surface, &path, PaintStyle.bare_path, tf.scale);
     }
 
     var parser: XmlParser = .{ .src = source };

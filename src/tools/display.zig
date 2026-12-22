@@ -194,13 +194,13 @@ fn loadPathPayload(
         if (explicit_mime.len > 0) {
             return fail("start_line, end_line, and annotations show the file as text; omit mime", detail, arena, .{});
         }
-        return try buildCodePayload(detail, arena, raw_path, path, raw_bytes, args);
+        return buildCodePayload(detail, arena, raw_path, path, raw_bytes, args);
     }
 
     const detected = detectMime(path, raw_bytes);
     if (explicit_mime.len == 0 and detected == null) {
         if (detectCodeLanguage(path) != null) {
-            return try buildCodePayload(detail, arena, raw_path, path, raw_bytes, args);
+            return buildCodePayload(detail, arena, raw_path, path, raw_bytes, args);
         }
         return fail("{s}: could not determine MIME type; specify mime", detail, arena, .{path});
     }

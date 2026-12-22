@@ -319,7 +319,7 @@ pub const Pending = struct {
             const guard = self.state.lock(io);
             defer guard.unlock(io);
             if (guard.value.running or !self.done.isSet()) continue;
-            return try guard.value.clone(gpa);
+            return guard.value.clone(gpa);
         }
     }
 
@@ -369,7 +369,7 @@ pub const Pending = struct {
                 const guard = self.state.lock(io);
                 defer guard.unlock(io);
                 if (!guard.value.running and self.done.isSet()) {
-                    return try guard.value.clone(gpa);
+                    return guard.value.clone(gpa);
                 }
             }
 

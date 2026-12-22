@@ -575,7 +575,7 @@ pub fn loadToken(
     }
     if (env.get("JIG_WEB_TOKEN")) |existing| {
         const trimmed = std.mem.trim(u8, existing, " \t\r\n");
-        if (trimmed.len > 0) return try arena.dupe(u8, trimmed);
+        if (trimmed.len > 0) return arena.dupe(u8, trimmed);
     }
     return randomToken(arena, io);
 }
@@ -1228,7 +1228,7 @@ fn expandHome(arena: Allocator, env: *const std.process.Environ.Map, raw: []cons
     }
     if (std.mem.startsWith(u8, raw, "~/")) {
         const home = env.get("HOME") orelse return raw;
-        return try Io.Dir.path.join(arena, &.{ home, raw[2..] });
+        return Io.Dir.path.join(arena, &.{ home, raw[2..] });
     }
     return raw;
 }
@@ -1246,7 +1246,7 @@ fn resolveExistingDir(
     defer dir.close(io);
     var real_buf: [std.fs.max_path_bytes]u8 = undefined;
     const real_len = dir.realPath(io, &real_buf) catch return error.InvalidDir;
-    return try arena.dupe(u8, real_buf[0..real_len]);
+    return arena.dupe(u8, real_buf[0..real_len]);
 }
 
 fn listDirsJson(

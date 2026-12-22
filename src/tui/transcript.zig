@@ -700,7 +700,7 @@ pub const Transcript = struct {
             found.deinit(self.gpa);
             return &.{};
         }
-        return try found.toOwnedSlice(self.gpa);
+        return found.toOwnedSlice(self.gpa);
     }
 
     pub fn addUser(self: *Transcript, prompt: protocol.Prompt, show_images: bool) std.mem.Allocator.Error!void {

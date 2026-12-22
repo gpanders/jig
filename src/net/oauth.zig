@@ -405,7 +405,7 @@ fn parseAuthParamValue(arena: Allocator, rest: *[]const u8) Allocator.Error![]co
     if (s[0] != '"') {
         const end = std.mem.findAny(u8, s, ", \t") orelse s.len;
         rest.* = s[end..];
-        return try arena.dupe(u8, s[0..end]);
+        return arena.dupe(u8, s[0..end]);
     }
     var out: std.ArrayList(u8) = .empty;
     var i: usize = 1;

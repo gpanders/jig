@@ -929,7 +929,7 @@ pub fn markdownBody(
     markdown_text: []const u8,
 ) std.mem.Allocator.Error!Body {
     if (markdown_text.len == 0) return &.{};
-    return try arena.dupe(Part, &.{try markdownPart(arena, markdown_text)});
+    return arena.dupe(Part, &.{try markdownPart(arena, markdown_text)});
 }
 
 /// Builds a `Part` carrying `text/x-diff`.

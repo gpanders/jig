@@ -900,7 +900,7 @@ pub fn listWithOptions(
         if (options.cache) |cache| cache.pruneStale(gpa, cache.generation);
     }
     std.sort.heap(Summary, results.items, {}, summaryNewer);
-    return try results.toOwnedSlice(gpa);
+    return results.toOwnedSlice(gpa);
 }
 
 fn summaryNewer(_: void, a: Summary, b: Summary) bool {
@@ -1176,7 +1176,7 @@ pub fn formatPreview(gpa: Allocator, text: []const u8) Allocator.Error![]u8 {
         try out.appendSlice(gpa, text[index..end]);
         index = end;
     }
-    return try out.toOwnedSlice(gpa);
+    return out.toOwnedSlice(gpa);
 }
 
 /// The id of the session in `dir` that was written to last, or null when

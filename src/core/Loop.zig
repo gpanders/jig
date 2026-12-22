@@ -4345,11 +4345,11 @@ fn replayFile(self: *Loop, agent: *const Node, before: ?u64, limit: ?u32, stream
     }
     const journal = (if (agent.parent() == null) self.core.root.journal else agent.journal) orelse return null;
     if (journal.openFile()) |file| {
-        return try self.replayFromFile(file, before, limit, stream, call_id_prefix);
+        return self.replayFromFile(file, before, limit, stream, call_id_prefix);
     }
     const text = try journal.snapshot(self.core.gpa);
     defer self.core.gpa.free(text);
-    return try self.replayText(text, before, limit, stream, call_id_prefix);
+    return self.replayText(text, before, limit, stream, call_id_prefix);
 }
 
 fn replayFromFile(
@@ -4369,7 +4369,7 @@ fn replayFromFile(
             sink.loop.send(message);
         }
     };
-    return try replay_records.fromFile(
+    return replay_records.fromFile(
         self.core.gpa,
         self.core.io,
         file,
@@ -4402,7 +4402,7 @@ fn replayText(
             sink.loop.send(message);
         }
     };
-    return try replay_records.fromText(
+    return replay_records.fromText(
         self.core.gpa,
         text,
         before,

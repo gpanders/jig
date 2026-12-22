@@ -691,7 +691,7 @@ const DetachedProcess = struct {
         const guard = self.spill.lock(io);
         defer guard.unlock(io);
         if (guard.value.file) |*file| {
-            return try file.spilled(arena, @max(total, guard.value.total));
+            return file.spilled(arena, @max(total, guard.value.total));
         }
         return null;
     }
