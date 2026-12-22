@@ -3145,6 +3145,8 @@ const Subscription = struct {
     const retry_max: Io.Duration = .fromSeconds(30);
     /// A stream that lasts this long clears earlier failures.
     const healthy_after: Io.Duration = .fromSeconds(30);
+    /// A clean stream close after `active` and at least this duration rotates immediately.
+    const clean_rotation_after: Io.Duration = .fromSeconds(5);
 
     const Queue = struct {
         items: std.ArrayList(Item) = .empty,
@@ -3192,6 +3194,8 @@ const Subscription = struct {
     const Step = union(enum) {
         /// The poll succeeded. Holds the time until the next one.
         again: Io.Duration,
+        /// The push stream ended cleanly with a JSON-RPC result.
+        closed,
         retry: []const u8,
         refused: Refusal,
         failed: []const u8,
@@ -3298,17 +3302,21 @@ const Subscription = struct {
                 .poll => try self.pollOnce(arena),
             };
             const lasted = began.durationTo(Io.Clock.awake.now(self.io));
-            const healthy = step == .again or
+            const clean_rotation = step == .closed and self.announced and
+                lasted.nanoseconds >= clean_rotation_after.nanoseconds;
+            const healthy = step == .again or clean_rotation or
                 (self.mode == .push and self.announced and lasted.nanoseconds >= healthy_after.nanoseconds);
             if (healthy) {
                 failures = 0;
                 self.refreshed = false;
             }
+            if (clean_rotation) continue;
             const why = switch (step) {
                 .again => |pause| {
                     try Io.sleep(self.io, pause, .awake);
                     continue;
                 },
+                .closed => "the server closed the stream",
                 .failed => |text| return self.gpa.dupe(u8, text),
                 .retry => |text| text,
                 .refused => |refusal| switch (refusal.action()) {
@@ -3402,7 +3410,7 @@ const Subscription = struct {
         return switch (done) {
             .silent => .{ .retry = "the server stopped sending" },
             .reply => |reply| switch (try reply) {
-                .result => .{ .retry = "the server closed the stream" },
+                .result => .closed,
                 .refused => |refusal| .{ .refused = refusal },
                 .lost => |why| .{ .retry = why },
                 .failed => |why| .{ .failed = why },
@@ -7199,6 +7207,24 @@ test "each failure in a row doubles the delay before a new MCP event stream up t
         try expectBetween(longest * 500, longest * 1000 + 100, time);
     }
     try expectBetween(40_500, 41_100, times[7]);
+}
+
+test "a clean MCP stream rotation after five seconds reconnects immediately without notices" {
+    try expectPlay(.{
+        .scenes = &.{
+            .{ .messages = &.{ activeMessage("\"cursor\":\"0\""), "5000" }, .end = .{ .result = "{}" } },
+            .{ .messages = &.{ activeMessage("\"cursor\":\"0\""), eventMessage("a") } },
+        },
+        .items = "active\na\n",
+        .log = "stream -\nstream 0\n",
+    });
+    const times = try gaps(3, .push, &.{
+        .{ .messages = &.{ activeMessage("\"cursor\":\"0\""), "5000" }, .end = .{ .result = "{}" } },
+        .{ .messages = &.{ activeMessage("\"cursor\":\"0\""), "1000" }, .end = .{ .result = "{}" } },
+        .{},
+    });
+    try expectBetween(5000, 5100, times[0]);
+    try expectBetween(1500, 2100, times[1]);
 }
 
 test "a full MCP event queue is replaced by one truncated active item" {
