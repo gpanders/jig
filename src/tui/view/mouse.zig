@@ -5,14 +5,6 @@ const vaxis = @import("vaxis");
 
 const vxfw = vaxis.vxfw;
 
-/// Requests the mouse `shape` without requesting a frame. The TUI draws a
-/// frame only when the shape changes, so motion over one widget draws none.
-pub fn setShape(ctx: *vxfw.EventContext, shape: vaxis.Mouse.Shape) std.mem.Allocator.Error!void {
-    const redraw = ctx.redraw;
-    try ctx.addCmd(.{ .set_mouse_shape = shape });
-    ctx.redraw = redraw;
-}
-
 /// Clickable widget handlers for state `T`.
 pub fn Handlers(comptime T: type) type {
     return struct {
@@ -29,7 +21,7 @@ pub fn Handlers(comptime T: type) type {
 pub fn clickable(comptime T: type, target: *T, comptime on: Handlers(T)) vxfw.Widget {
     const Clickable = struct {
         fn widget(self: *T) vxfw.Widget {
-            return .{ .userdata = self, .drawFn = draw, .eventHandler = handleEvent };
+            return .{ .userdata = self, .drawFn = draw, .eventHandler = handleEvent, .mouse_shape = .pointer };
         }
 
         fn draw(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -42,7 +34,6 @@ pub fn clickable(comptime T: type, target: *T, comptime on: Handlers(T)) vxfw.Wi
                 .mouse => |mouse| mouse,
                 else => return,
             };
-            try setShape(ctx, .pointer);
             if (on.hover) |hover| try hover(self, ctx);
             if (mouse.button != .left or mouse.type != .release) return;
             try on.click(self, ctx);
@@ -68,6 +59,7 @@ test "a clickable widget shows the pointer and acts only when the left button is
     defer arena_state.deinit();
     var counter: Counter = .{};
     const widget = clickable(Counter, &counter, .{ .click = Counter.click });
+    try testing.expectEqual(vaxis.Mouse.Shape.pointer, widget.mouse_shape);
     const cases = [_]struct { vaxis.Mouse.Button, vaxis.Mouse.Type, bool }{
         .{ .none, .motion, false },
         .{ .left, .press, false },
@@ -90,6 +82,5 @@ test "a clickable widget shows the pointer and acts only when the left button is
         try testing.expectEqual(@as(usize, @intFromBool(case[2])), counter.clicks);
         try testing.expectEqual(case[2], ctx.consume_event);
         try testing.expectEqual(case[2], ctx.redraw);
-        try testing.expectEqual(vaxis.Mouse.Shape.pointer, ctx.cmds.items[0].set_mouse_shape);
     }
 }

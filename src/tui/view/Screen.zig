@@ -271,6 +271,13 @@ fn clip(rect: layout.Rect, bounds: layout.Rect) layout.Rect {
     };
 }
 
+/// The declared mouse shape at `point` in the last frame.
+pub fn mouseShape(self: *const Screen, point: vxfw.Point) ?vaxis.Mouse.Shape {
+    const surface = self.last orelse return null;
+    if (point.row >= surface.size.height or point.col >= surface.size.width) return null;
+    return surface.mouseShape(point);
+}
+
 /// Appends the widgets under a point from the last frame, innermost last.
 pub fn hitTest(self: *Screen, gpa: std.mem.Allocator, point: vxfw.Point, hits: *std.ArrayList(vxfw.HitResult)) !void {
     const surface = self.last orelse return;

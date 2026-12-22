@@ -473,29 +473,8 @@ const Item = struct {
             .userdata = @constCast(self),
             .drawFn = typeErasedDrawFn,
             .measureFn = typeErasedMeasureFn,
-            .captureHandler = typeErasedCaptureHandler,
-            .eventHandler = typeErasedEventHandler,
+            .mouse_shape = .text,
         };
-    }
-
-    fn typeErasedCaptureHandler(
-        ptr: *anyopaque,
-        ctx: *vxfw.EventContext,
-        event: vxfw.Event,
-    ) anyerror!void {
-        const self: *Item = @ptrCast(@alignCast(ptr));
-        if (self.index >= self.transcript.items.items.len) return;
-        if (event == .mouse) try mouse_view.setShape(ctx, .text);
-    }
-
-    fn typeErasedEventHandler(
-        ptr: *anyopaque,
-        ctx: *vxfw.EventContext,
-        event: vxfw.Event,
-    ) anyerror!void {
-        const self: *Item = @ptrCast(@alignCast(ptr));
-        if (self.index >= self.transcript.items.items.len) return;
-        if (event == .mouse and ctx.phase == .at_target) try mouse_view.setShape(ctx, .text);
     }
 
     fn typeErasedDrawFn(

@@ -36,12 +36,8 @@ const Prompt = struct {
         return .{
             .userdata = @constCast(self),
             .drawFn = typeErasedDrawFn,
-            .eventHandler = typeErasedEventHandler,
+            .mouse_shape = .text,
         };
-    }
-
-    fn typeErasedEventHandler(_: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
-        if (event == .mouse) try mouse_view.setShape(ctx, .text);
     }
 
     fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {

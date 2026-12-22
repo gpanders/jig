@@ -251,8 +251,6 @@ pub const Tui = struct {
     surfaces: std.ArrayList(protocol.Surface) = .empty,
     /// The shape of the mouse pointer, which the next frame sends.
     mouse_shape: vaxis.Mouse.Shape = .default,
-    /// The shape that the widgets under the pointer ask for while an event routes.
-    next_shape: vaxis.Mouse.Shape = .default,
     /// Active wheel scroll target, held until wheel events pause.
     wheel: ?Wheel = null,
     /// Active mouse drag on a split divider.
@@ -2880,7 +2878,6 @@ pub const Tui = struct {
         defer self.ctx.cmds.clearRetainingCapacity();
         for (self.ctx.cmds.items) |command| switch (command) {
             .tick => |next| try self.timers.arm(next),
-            .set_mouse_shape => |shape| self.next_shape = shape,
             .copy_to_clipboard => |copy| {
                 defer vxfw.freeClipboardCopy(self.ctx.alloc, copy);
                 if (self.opened) try self.vx.copyToSystemClipboard(self.tty.writer(), self.gpa, copy);
@@ -3696,7 +3693,6 @@ pub const Tui = struct {
 
     /// Shows `shape` as the mouse cursor from the next frame.
     fn showShape(self: *Tui, shape: vaxis.Mouse.Shape) void {
-        self.next_shape = shape;
         if (self.mouse_shape == shape) return;
         self.mouse_shape = shape;
         self.dirty = true;
@@ -3723,10 +3719,9 @@ pub const Tui = struct {
         try self.screen.hitTest(self.gpa, .{ .row = @intCast(mouse.row), .col = @intCast(mouse.col) }, &hits);
         self.ctx.consume_event = false;
         self.ctx.redraw = false;
-        self.next_shape = if (self.dialogs.hoverDocked(@intCast(mouse.row), @intCast(mouse.col)))
-            .pointer
-        else
-            .default;
+        const docked = self.dialogs.hoverDocked(@intCast(mouse.row), @intCast(mouse.col));
+        const shape = self.screen.mouseShape(.{ .row = @intCast(mouse.row), .col = @intCast(mouse.col) }) orelse
+            if (docked) .pointer else vaxis.Mouse.Shape.default;
         var prev_hover: ?struct { pane: *Pane, hover: View.JobHover } = null;
         var prev_tool_hover: ?struct {
             feed: *Feed,
@@ -3779,24 +3774,12 @@ pub const Tui = struct {
                 pane.view.afterMouse();
             };
             if (scrolled) self.noteScroll();
-            self.showShape(self.next_shape);
+            self.showShape(shape);
         }
-        const target = hits.pop() orelse return;
-        self.ctx.phase = .capturing;
-        for (hits.items) |hit| {
-            try hit.widget.captureEvent(&self.ctx, .{ .mouse = localTo(mouse, hit) });
-            if (self.ctx.consume_event) return self.runCommands();
-        }
-        self.ctx.phase = .at_target;
-        try target.widget.handleEvent(&self.ctx, .{ .mouse = localTo(mouse, target) });
-        if (!self.ctx.consume_event) {
-            self.ctx.phase = .bubbling;
-            while (hits.pop()) |hit| {
-                try hit.widget.handleEvent(&self.ctx, .{ .mouse = localTo(mouse, hit) });
-                if (self.ctx.consume_event) break;
-            }
-        }
+        if (hits.items.len == 0) return;
+        try vxfw.MouseHandler.dispatch(&self.ctx, hits.items, mouse);
         try self.runCommands();
+        if (self.ctx.consume_event and self.ctx.phase == .capturing) return;
         var chrome_changed = false;
         for (self.workspace.panes.items) |pane| {
             if (pane.feed.transcript.takeToolActionClick()) |action_click| {
