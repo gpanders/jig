@@ -11,6 +11,7 @@ const agents = @import("../prompt/agents.zig");
 const config = @import("../providers/config.zig");
 const lua = @import("lua.zig");
 const LuaActor = @import("LuaActor.zig");
+const WatchedCall = @import("../tools/WatchedCall.zig");
 const Locked = @import("../base/Locked.zig").Locked;
 const trace = @import("../base/trace.zig");
 const owned = @import("../base/owned.zig");
@@ -151,6 +152,8 @@ pub const Host = struct {
         run_id: u64 = 0,
         /// Result returned by the last `ctx.tools` call.
         last: ?tools.Result = null,
+        /// Calls of `ctx.tools` with a callback.
+        watched: WatchedCall.List = .{},
     };
 
     const Rendering = struct {
@@ -3312,6 +3315,7 @@ fn runStep(
         .input_json = input_json,
         .running = .{ .ctx = ctx, .arena = arena },
     };
+    defer run.running.watched.deinit(host.gpa);
     var work: Host.Job = undefined;
     work.init(host, .task, ctx.call.abort);
     defer work.deinit();
@@ -4272,6 +4276,15 @@ fn executeTool(state_or_null: ?State) callconv(.c) c_int {
     var available = rt.tools orelse lua.raise(state, "ctx.tools works only while the tool runs", .{});
     if (available.depth == max_nesting) lua.raise(state, "ctx.tools.{s}: the calls nest too deep", .{target.name});
     available.depth += 1;
+    switch (c.lua_type(state, 2)) {
+        c.LUA_TNONE, c.LUA_TNIL => {},
+        c.LUA_TFUNCTION => {
+            var ctx = running.ctx;
+            ctx.runtime = rt.withTools(available);
+            return Watching.start(state, work, ctx, target, if (replaced) .itself else .through_hooks);
+        },
+        else => lua.raise(state, "ctx.tools.{s}: the callback must be a function", .{target.name}),
+    }
     const nested = work.scratch.allocator().create(NestedCall) catch outOfMemory(state);
     nested.* = .{
         .target = target,
@@ -4283,18 +4296,158 @@ fn executeTool(state_or_null: ?State) callconv(.c) c_int {
     };
     nested.ctx.runtime = rt.withTools(available);
     if (!replaced) {
-        nested.ctx.call.hidden = true;
-        nested.ctx.call.call_summary = "";
-        nested.ctx.call.background = false;
-        nested.ctx.call.job = null;
+        hideCall(&nested.ctx.call);
     }
     return host.lua_actor.wait(state, &nested.wait, executedTool, @intCast(@intFromPtr(nested)));
 }
 
+/// Makes `call` a nested call that no UI shows.
+fn hideCall(call: *tools.Call) void {
+    call.hidden = true;
+    call.call_summary = "";
+    call.background = false;
+    call.job = null;
+}
+
+/// Replaced tools execute directly to avoid re-running hooks.
+const Route = enum { itself, through_hooks };
+
+/// A call of `ctx.tools` with a callback. The stack holds the arguments and
+/// the callback while the call runs.
+const Watching = struct {
+    host: *Host,
+    running: *Host.Running,
+    watched: *WatchedCall,
+    step: ?WatchedCall.Step = null,
+    wait: LuaActor.Wait,
+
+    fn start(state: State, work: *Host.Job, ctx: tools.Context, target: *const tools.Tool, route: Route) c_int {
+        const running = work.running orelse lua.raise(state, "ctx.tools works only while the tool runs", .{});
+        c.lua_settop(state, 2);
+        if (!target.callback) {
+            const arena = work.scratch.allocator();
+            const name = protocol.dottedToolName(arena, target.name) catch outOfMemory(state);
+            return pushFailure(state, arena.print("{s} does not accept a callback", .{name}) catch outOfMemory(state));
+        }
+        if (!work.host.lua_actor.canWait(state)) {
+            lua.raise(state, "ctx.tools.{s}: cannot wait here", .{target.name});
+        }
+        const self = work.scratch.allocator().create(Watching) catch outOfMemory(state);
+        const args = if (c.lua_type(state, 1) <= c.LUA_TNIL)
+            "{}"
+        else
+            encode(state, work.scratch.allocator(), 1, "ctx.tools");
+        var call_ctx = ctx;
+        if (route == .through_hooks) hideCall(&call_ctx.call);
+        const watched = running.watched.open(work.host.gpa, call_ctx, .{
+            .name = target.name,
+            .args_json = args,
+            .tool = target,
+            .execute = switch (route) {
+                .itself => runItself,
+                .through_hooks => runThroughHooks,
+            },
+        }) catch |err| lua.raise(state, "cannot start the tool call: {t}", .{err});
+        self.* = .{
+            .host = work.host,
+            .running = running,
+            .watched = watched,
+            .wait = .{ .ctx = self, .run = next },
+        };
+        return self.waitNext(state);
+    }
+
+    fn runItself(
+        request: *const WatchedCall.Request,
+        ctx: tools.Context,
+        arena: Allocator,
+    ) Allocator.Error!tools.Result {
+        const target = request.tool orelse return tools.fail(arena, "unknown tool", .{});
+        return target.run(ctx, arena, request.args_json);
+    }
+
+    fn runThroughHooks(
+        request: *const WatchedCall.Request,
+        ctx: tools.Context,
+        arena: Allocator,
+    ) Allocator.Error!tools.Result {
+        const target = request.tool orelse return tools.fail(arena, "unknown tool", .{});
+        const rt = ctx.runtime orelse return tools.fail(arena, "tool calls are not available here", .{});
+        const available = rt.tools orelse return tools.fail(arena, "tool calls are not available here", .{});
+        return available.registry.callTool(ctx, arena, target, request.args_json);
+    }
+
+    fn waitNext(self: *Watching, state: State) c_int {
+        c.lua_settop(state, 2);
+        return self.host.lua_actor.wait(state, &self.wait, received, @intCast(@intFromPtr(self)));
+    }
+
+    /// Runs on another task while Lua waits.
+    fn next(ctx: *anyopaque, _: Io) void {
+        const self: *Watching = @ptrCast(@alignCast(ctx));
+        _ = self.watched.caller_arena.reset(.retain_capacity);
+        self.step = self.watched.next(
+            self.watched.caller_arena.allocator(),
+            self.running.ctx.call.restart,
+        ) catch null;
+    }
+
+    fn received(state_or_null: ?State, _: c_int, context: c.lua_KContext) callconv(.c) c_int {
+        const state = state_or_null orelse return 0;
+        const self: *Watching = @ptrFromInt(@as(usize, @intCast(context)));
+        const arena = self.watched.caller_arena.allocator();
+        const step = self.step orelse {
+            self.watched.cancel();
+            outOfMemory(state);
+        };
+        switch (step) {
+            .value => |json| {
+                c.lua_pushvalue(state, 2);
+                lua.pushJson(state, jsonOrNull(state, arena, json));
+                const status = c.lua_pcallk(state, 1, 1, 0, context, answered);
+                return answered(state, status, context);
+            },
+            .ended => |result| {
+                const copy = owned.dupe(self.running.arena, result) catch outOfMemory(state);
+                self.running.last = copy;
+                return pushResult(state, self.running.arena, copy);
+            },
+            .restarting => lua.raise(state, "restarting", .{}),
+            .aborted => lua.raise(state, "interrupted", .{}),
+        }
+    }
+
+    fn answered(state_or_null: ?State, status: c_int, context: c.lua_KContext) callconv(.c) c_int {
+        const state = state_or_null orelse return 0;
+        const self: *Watching = @ptrFromInt(@as(usize, @intCast(context)));
+        if (status != c.LUA_OK and status != c.LUA_YIELD) {
+            self.watched.cancel();
+            return c.lua_error(state);
+        }
+        if (c.lua_type(state, -1) == c.LUA_TNIL) return self.waitNext(state);
+        var problem: []const u8 = "";
+        const arena = self.watched.caller_arena.allocator();
+        const json = lua.toJson(arena, state, -1, &problem) catch |err| {
+            self.watched.cancel();
+            switch (err) {
+                error.OutOfMemory => outOfMemory(state),
+                error.Unsupported => lua.raise(state, "the callback's result: {s}", .{problem}),
+            }
+        };
+        self.watched.finish(json) catch {
+            self.watched.cancel();
+            outOfMemory(state);
+        };
+        self.running.last = null;
+        c.lua_pushnil(state);
+        lua.pushString(state, json);
+        return 3;
+    }
+};
+
 const NestedCall = struct {
     target: *const tools.Tool,
-    /// Replaced tools execute directly to avoid re-running hooks.
-    replaced: enum { itself, through_hooks },
+    replaced: Route,
     ctx: tools.Context,
     running: *Host.Running,
     args: []const u8,
@@ -18274,4 +18427,165 @@ test "jig.notify forwards MIME bundles and styled segments to sink.bundle" {
     try testing.expectEqualStrings("Attention", cap.entries.items[3].alert_title.?);
     try testing.expectEqualStrings("Please sign in", cap.entries.items[3].alert_body.?);
     try testing.expectEqual(@as(?[]u8, null), cap.entries.items[4].alert_body);
+}
+
+const Counting = struct {
+    ended: std.atomic.Value(u32) = .init(0),
+
+    fn tool(self: *Counting) tools.Tool {
+        return .{
+            .name = "count",
+            .description = "Passes 1, 2, and so on up to `last`.",
+            .parameters_json = "{}",
+            .callback = true,
+            .execute = count,
+            .ctx = self,
+        };
+    }
+
+    fn count(tool_self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
+        const self: *Counting = @ptrCast(@alignCast(tool_self.ctx orelse unreachable));
+        defer _ = self.ended.fetchAdd(1, .monotonic);
+        if (ctx.call.callback != null and ctx.call.job != null) return tools.fail(arena, "the call has a job", .{});
+        const args = std.json.parseFromSliceLeaky(struct { last: u32 = 1000 }, arena, args_json, .{}) catch
+            return tools.fail(arena, "bad arguments", .{});
+        const callback = ctx.call.callback orelse return tools.plainResult(arena, "no callback", false);
+        for (1..args.last + 1) |number| {
+            const text = arena.print("{{\"n\":{d}}}", .{number}) catch return tools.fail(arena, "out of memory", .{});
+            switch (callback.call(callback.ctx, text)) {
+                .more => {},
+                .done => |json| return tools.plainResult(arena, json, false),
+                .aborted => return tools.plainResult(arena, "aborted", true),
+            }
+        }
+        return tools.plainResult(arena, "counted", false);
+    }
+};
+
+test "ctx.tools passes each value of a call to its callback until the callback returns a value" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var counting: Counting = .{};
+        try t.builder.register(counting.tool());
+        const Native = struct {
+            fn echo(_: *const tools.Tool, _: tools.Context, arena: Allocator, json: []const u8) tools.Result {
+                return tools.plainResult(arena, json, false);
+            }
+        };
+        try t.builder.register(.{ .name = "echo", .description = "", .parameters_json = "{}", .execute = Native.echo });
+        try t.loadClean(
+            \\jig.tool { name = "probe", execute = function(ctx)
+            \\  local count = ctx.tools.count.execute
+            \\  local seen = {}
+            \\  local value, err, text = count({}, function(item)
+            \\    seen[#seen + 1] = ctx.tools.echo.execute({ n = item.n })
+            \\    if item.n == 3 then return { total = #seen } end
+            \\  end)
+            \\  assert(value.total == 3 and err == nil and text == '{"total":3}', text)
+            \\  assert(seen[3] == '{"n":3}', seen[3])
+            \\  assert(count({}, function() return false end) == false)
+            \\  assert(count({ last = 2 }, function() end) == "counted")
+            \\  assert(count({}, nil) == "no callback")
+            \\  local ok, message = pcall(count, {}, function() error("broken", 0) end)
+            \\  assert(not ok and message == "broken", message)
+            \\  ok, message = pcall(count, {}, function() return print end)
+            \\  assert(not ok and message:find("function"), message)
+            \\  ok, message = pcall(count, {}, 7)
+            \\  assert(not ok and message:find("callback must be a function"), message)
+            \\  local none, why = ctx.tools.echo.execute({}, print)
+            \\  assert(none == nil and why == "echo does not accept a callback", why)
+            \\  none, why = count({ background = true }, print)
+            \\  assert(none == nil and why == "count: a call with a callback cannot run in the background", why)
+            \\  ok, message = pcall(coroutine.wrap(function() count({}, print) end))
+            \\  assert(not ok and message:find("cannot wait here"), message)
+            \\  count({}, function() error("last", 0) end)
+            \\end }
+        );
+        const result = t.call("probe", "{}");
+        try testing.expect(result.is_error);
+        try testing.expect(std.mem.find(u8, result.text, "last") != null);
+        try testing.expectEqual(7, counting.ended.load(.monotonic));
+    }
+}
+
+test "a call with a callback does not receive the job of the tool that replaced it" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+    var counting: Counting = .{};
+    try t.builder.register(counting.tool());
+    try t.loadClean(
+        \\jig.tool { name = "count", execute = function(ctx)
+        \\  result, problem = ctx.tools.count.execute({}, function(item) return item.n end)
+        \\  return "ok"
+        \\end }
+    );
+    const made = t.builder.registry();
+    var jobs: tools.Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    t.dir.jobs = &jobs;
+    t.dir.metadata.agent_id = "s";
+    var ctx = t.dir.context();
+    ctx.runtime.?.tools = .{ .registry = &made };
+    const started = made.call(ctx, t.dir.arena(), "count", "{\"background\":true}");
+    try testing.expectEqualStrings("{\"job\":1}", started.details_json);
+    const deadline = (Io.Timeout{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }).toDeadline(testing.io);
+    while (counting.ended.load(.monotonic) == 0) {
+        if (deadline.toDurationFromNow(testing.io).?.raw.nanoseconds <= 0) return error.TestTimedOut;
+        try Io.sleep(testing.io, .fromMilliseconds(2), .awake);
+    }
+    jobs.stopAll();
+    try t.loadClean("assert(result == 1, problem)");
+}
+
+test "a pending restart ends an extension tool that waits for the next value of a call" {
+    const Quiet = struct {
+        fn wait(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+            var wake: Io.Event = .unset;
+            var listener: Latch.Listener = .{ .event = &wake };
+            ctx.call.abort.listen(ctx.env.io, &listener);
+            defer ctx.call.abort.unlisten(ctx.env.io, &listener);
+            wake.waitUncancelable(ctx.env.io);
+            return tools.plainResult(arena, "aborted", true);
+        }
+
+        fn setLater(io: Io, latch: *Latch) void {
+            io.sleep(.fromMilliseconds(20), .awake) catch return;
+            latch.set(io);
+        }
+    };
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+    try t.builder.register(.{
+        .name = "quiet",
+        .description = "",
+        .parameters_json = "{}",
+        .callback = true,
+        .execute = Quiet.wait,
+    });
+    try t.loadClean(
+        \\after_wait = false
+        \\jig.tool { name = "outer", execute = function(ctx)
+        \\  ctx.tools.quiet.execute({}, print)
+        \\  after_wait = true
+        \\end }
+    );
+    const made = t.builder.registry();
+    var pending: Latch = .{};
+    var point: tools.Context.RestartPoint = .{ .pending = &pending };
+    var ctx = t.dir.context();
+    ctx.runtime.?.tools = .{ .registry = &made };
+    ctx.call.restart = &point;
+    var setter = try testing.io.concurrent(Quiet.setLater, .{ testing.io, &pending });
+    defer setter.cancel(testing.io);
+    _ = made.call(ctx, t.dir.arena(), "outer", "{}");
+    try testing.expect(point.didYield());
+    try testing.expect(!point.inSafeWait());
+    try t.loadClean("assert(after_wait == false)");
 }

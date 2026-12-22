@@ -16,6 +16,8 @@ gpa: Allocator,
 io: Io,
 /// Owns the request and the result. Only the task of the call uses it.
 arena_state: std.heap.ArenaAllocator,
+/// Memory for the caller. The caller can reset it between steps.
+caller_arena: std.heap.ArenaAllocator,
 request: Request,
 ctx: tools.Context,
 abort: Latch = .{},
@@ -45,6 +47,7 @@ pub const Request = struct {
     call_id: []const u8 = "",
     name: []const u8,
     args_json: []const u8,
+    /// The tool that `name` identifies, when `execute` needs it.
     tool: ?*const tools.Tool = null,
     execute: *const fn (request: *const Request, ctx: tools.Context, arena: Allocator) Allocator.Error!tools.Result,
 };
@@ -185,6 +188,7 @@ fn destroy(self: *WatchedCall) void {
     self.task.await(self.io);
     self.parent.unlisten(self.io, &self.on_parent);
     if (self.state.inner.answer_text) |text| self.gpa.free(text);
+    self.caller_arena.deinit();
     self.arena_state.deinit();
     self.gpa.destroy(self);
 }
@@ -211,6 +215,7 @@ pub const List = struct {
             .gpa = gpa,
             .io = io,
             .arena_state = .init(gpa),
+            .caller_arena = .init(gpa),
             .request = request,
             .ctx = ctx,
             .parent = ctx.call.abort,
