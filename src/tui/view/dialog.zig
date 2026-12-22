@@ -1193,8 +1193,8 @@ const Drawer = struct {
         const hint_palette: *const ui_spinner.Palette = if (self.dialogs) |set| set.palette else &.{};
         if (try keycaps.renderHintLine(arena, self.ctx, text, hint_icons, hint_style, hint_palette)) |rendered| {
             const seg = try arena.dupe(vaxis.Segment, &.{.{ .text = rendered.text, .style = hint_style }});
-            var drawn = try self.line(seg, width);
-            keycaps.applySpans(&drawn, 0, 0, width, rendered.spans);
+            const drawn = try self.line(seg, width);
+            keycaps.applySpans(&drawn.children[0].surface, 0, 0, width, rendered.spans);
             return drawn;
         }
         const seg = try arena.dupe(vaxis.Segment, &.{.{ .text = text, .style = hint_style }});
@@ -2556,6 +2556,37 @@ test "modal picker uses top-anchored Option A layout, multi-token filter, right-
     _ = try set.drawModals(ctx, owner, &nord, .beam_blink, .{ .width = 100, .height = 30 });
     const outside = try set.handleModalClick(0, 0);
     try testing.expectEqual(dialogs.Answer.cancel, outside.answered.reply.answer);
+}
+
+test "a modal picker's footer shows icons for its keys" {
+    if (!keycaps.native_macos) return error.SkipZigTest;
+
+    var icons: tui_icons.Icons = .init(testing.allocator);
+    defer icons.deinit();
+    var set: Dialogs = .init(testing.allocator);
+    defer set.deinit();
+    set.icons = &icons;
+    try set.show(try owned(fruit), .command_palette);
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    vxfw.DrawContext.init(.wcwidth);
+    const owner: vxfw.Widget = .{ .userdata = &set, .drawFn = undefined };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena_state.allocator(),
+        .min = .{},
+        .max = .{ .width = 100, .height = 30 },
+        .cell_size = .{ .width = 16, .height = 32 },
+    };
+    const drawn = try set.drawModals(ctx, owner, &themes.default, .beam_blink, .{ .width = 100, .height = 30 });
+    const flat = try flattenSurface(ctx.arena, drawn[0].surface);
+
+    const footer = flat.size.height - 2;
+    var count: usize = 0;
+    for (0..flat.size.width) |col| {
+        if (flat.readCell(@intCast(col), footer).image != null) count += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), count);
 }
 
 fn flattenSurface(arena: Allocator, root: vxfw.Surface) !vxfw.Surface {
