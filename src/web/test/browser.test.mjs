@@ -1214,10 +1214,7 @@ test("tabs reorder by drag, sessions open in new tabs, and unread replies show d
   await evaluate(`document.querySelector('.session.agent').click()`);
   await until(`document.querySelectorAll('[role="tablist"] [role="tab"]')[1].getAttribute("aria-selected") === "true"`);
   // Tab 1 still holds the root session (not replaced with the child agent).
-  assert.equal(
-    await evaluate(`(paneAt(0)?.querySelector(".list")?.textContent ?? "").includes("second tab seed")`),
-    true,
-  );
+  await until(`(paneAt(0)?.querySelector(".list")?.textContent ?? "").includes("second tab seed")`);
   // Open firstId in Tab 3; secondId's child agent tree remains visible in the sidebar while Tab 3 is active.
   await evaluate(`document.querySelector('.session-row:has(.session[data-session=${JSON.stringify(firstId)}]) .tab-session').click()`);
   await until(`document.querySelectorAll('[role="tablist"] [role="tab"]').length === 3`);
