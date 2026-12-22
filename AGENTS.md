@@ -43,7 +43,7 @@ The web UI in `src/web` is a Svelte and TypeScript app built with Vite. See [Cha
 
 ## Lint
 
-Normal builds (`zig build` and `bs build`) run `ziglint` and the checks in `lint/` automatically. Run `mise run lint` before you commit to run `bs build lint` plus the web UI and site checks. Each finding reports what is wrong. `mise run check` also runs the tests and `zig fmt --check`.
+Normal builds (`zig build` and `bs build`) run `ziglint` and the checks in `lint/` automatically. Run `mise run lint` before you commit to run `bs build lint` plus the web UI and site checks. Each finding reports what is wrong. Run `mise run lint-fix` to apply `ziglint`'s automatic fixes and report the remaining findings. `mise run check` also runs the tests and `zig fmt --check`.
 
 ## Testing
 

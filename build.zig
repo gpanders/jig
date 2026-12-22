@@ -282,7 +282,7 @@ pub fn build(b: *std.Build) void {
     run_lint.expectExitCode(0);
 
     const ziglint_dep = b.dependency("ziglint", .{ .optimize = .fast });
-    const run_ziglint = ziglint.addLint(b, ziglint_dep, &.{
+    const ziglint_paths = [_]std.Build.LazyPath{
         b.path("build.zig"),
         b.path("bench.zig"),
         b.path("eval.zig"),
@@ -291,9 +291,17 @@ pub fn build(b: *std.Build) void {
         b.path("eval"),
         b.path("lint"),
         b.path("test"),
-    });
+    };
+    const run_ziglint = ziglint.addLint(b, ziglint_dep, &ziglint_paths);
     const ziglint_run: *std.Build.Step.Run = @fieldParentPtr("step", run_ziglint);
     ziglint_run.addFileInput(b.path(".ziglint.zon"));
+
+    const run_ziglint_fix = ziglint.addLint(b, ziglint_dep, &ziglint_paths);
+    const ziglint_fix_run: *std.Build.Step.Run = @fieldParentPtr("step", run_ziglint_fix);
+    ziglint_fix_run.addArg("--fix");
+    ziglint_fix_run.has_side_effects = true;
+    b.step("lint-fix", "Apply ziglint's automatic fixes and report the remaining findings")
+        .dependOn(run_ziglint_fix);
 
     const lint_step = b.step("lint", "Run ziglint and check the rules of jig's source layout");
     lint_step.dependOn(run_ziglint);
