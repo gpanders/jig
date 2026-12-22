@@ -256,7 +256,7 @@ jig.mcp["work"] = {
 - `oauth` is optional: `{ client_id?, client_secret?, scopes? }`. Without it, Jig uses Dynamic Client Registration and server-advertised scopes. `client_secret` supports `${NAME}` expansion.
 - `tools` is an optional list of raw server tool names to expose. Omit it to expose all tools, or set `tools = jig.json.array()` to expose none.
 - `visibility` sets where the server's tools are offered: `"lua"` (default), `"both"`, `"direct"`, or `"deferred"`.
-- `description` is an optional summary of what the server provides. When omitted, Jig falls back to the server's `initialize` `instructions`. When the server's tools are offered, Jig includes this text (capped at 4 KiB) under `# tools` in the system prompt.
+- `description` is an optional summary of what the server provides. When omitted, Jig falls back to the `instructions` that the server returns when Jig connects. When the server's tools are offered, Jig includes this text (capped at 4 KiB) under `# tools` in the system prompt.
 - `icon` is an optional opaque UI icon name inherited by every tool registered from this server.
 
 Run `jig auth login mcp:<server>` to authenticate a server configured in `init.lua` from the command line. The command prints the login URL and opens it in the browser that `BROWSER` specifies, or in the default browser. You can also start Jig directly. If an HTTP server returns HTTP 401 without a static `Authorization` header, Jig starts a localhost callback listener and emits a notice with the login URL. Jig does not open a browser automatically. Prompts do not wait while login is pending, and tool calls against the server return `disconnected (authentication required)` until login finishes. The login listener times out after 300 seconds. If a server returns HTTP 403 with `insufficient_scope`, Jig emits a notice prompting you to run `jig auth login mcp:<server>`. After you complete login, Jig stores credentials in `auth.json` under the server's canonical resource URL, connects the server, and refreshes tokens automatically. Remove stored credentials with `jig auth logout mcp:<server>`.
@@ -281,7 +281,7 @@ If a stdio server exits during a session, Jig shows any buffered standard error 
 
 ### Startup and hooks
 
-Jig connects to MCP servers in the background at startup. The first prompt waits up to 30 seconds for pending connections. Servers waiting on interactive OAuth login do not block prompts. If a server fails to connect, Jig reports a notice and continues with available tools. If an HTTP server answers HTTP 404 to a request with a session ID, Jig starts a new session and sends the request once more. MCP tool calls run through the same [hooks](tools-and-hooks.md#hooks) as built-in and Lua tools.
+Jig connects to MCP servers in the background at startup. The first prompt waits up to 30 seconds for pending connections. Servers waiting on interactive OAuth login do not block prompts. If a server fails to connect, Jig reports a notice and continues with available tools. Jig uses MCP version 2026-07-28 with HTTP servers that support it. It starts a session with `initialize` for older HTTP servers and for all stdio servers. If an HTTP server answers HTTP 404 to a request with a session ID, Jig starts a new session and sends the request once more. MCP tool calls run through the same [hooks](tools-and-hooks.md#hooks) as built-in and Lua tools.
 
 ## Compaction
 

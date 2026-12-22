@@ -40,8 +40,27 @@ fn failHttp(diagnostics: *Diagnostics, comptime fmt: []const u8, args: anytype) 
 /// Encodes as `{}`, which an empty tuple does not.
 const Empty = struct {};
 
-/// The protocol version that jig asks for.
-pub const protocol_version = "2025-11-25";
+/// The protocol version that jig requests with `initialize`.
+const session_version = "2025-11-25";
+/// The first protocol version without `initialize` or sessions.
+const stateless_version = "2026-07-28";
+
+const client_info: struct { name: []const u8, version: []const u8 } = .{ .name = "jig", .version = "0" };
+
+/// The `_meta` of each request to a server that uses `stateless_version`.
+const request_meta: struct {
+    @"io.modelcontextprotocol/protocolVersion": []const u8 = stateless_version,
+    @"io.modelcontextprotocol/clientInfo": @TypeOf(client_info) = client_info,
+    @"io.modelcontextprotocol/clientCapabilities": Empty = .{},
+} = .{};
+
+/// Error codes of `stateless_version`.
+const RpcError = enum(i64) {
+    header_mismatch = -32020,
+    missing_client_capability = -32021,
+    unsupported_protocol_version = -32022,
+    _,
+};
 
 pub const OAuthConfig = oauth.ClientConfig;
 
@@ -78,7 +97,7 @@ pub const Server = struct {
     /// Where this server's tools are offered to the model.
     visibility: tools.Visibility = .lua,
     collapse: bool = true,
-    /// Short summary of what this server provides. Overrides `initialize` `instructions`.
+    /// Short summary of what this server provides. Overrides the server's `instructions`.
     description: ?[]const u8 = null,
     /// Opaque UI icon name inherited by every tool registered from this server.
     icon: ?[]const u8 = null,
@@ -92,6 +111,7 @@ pub const Servers = struct {
     auth_path: ?[]const u8 = null,
     login_timeout: Io.Duration = .fromSeconds(300),
     shutdown_wait: Io.Duration = .fromSeconds(2),
+    discover_timeout: Io.Duration = .fromSeconds(10),
     cwd: []const u8 = "",
     sandbox: ?*const sandbox.Sandbox = null,
     signals: Signals = .os,
@@ -108,6 +128,8 @@ pub const Servers = struct {
         auth_path: ?[]const u8 = null,
         login_timeout: Io.Duration = .fromSeconds(300),
         shutdown_wait: Io.Duration = .fromSeconds(2),
+        /// Time an HTTP server has to reply to `server/discover` before jig sends `initialize`.
+        discover_timeout: Io.Duration = .fromSeconds(10),
         cwd: []const u8 = "",
         sandbox: ?*const sandbox.Sandbox = null,
         /// Stops stdio servers.
@@ -150,6 +172,7 @@ pub const Servers = struct {
             .auth_path = auth_path,
             .login_timeout = options.login_timeout,
             .shutdown_wait = options.shutdown_wait,
+            .discover_timeout = options.discover_timeout,
             .cwd = cwd,
             .sandbox = options.sandbox,
             .signals = options.signals,
@@ -740,7 +763,7 @@ const Connection = struct {
     renew_lock: Locked(void) = .init({}),
     /// Backed by its own arena.
     auth: Locked(TokenState) = .init(.{}),
-    version: []const u8 = protocol_version,
+    protocol: Protocol = .{ .session = session_version },
     tools: []Tool = &.{},
     by_name: std.StringHashMapUnmanaged(*const Tool) = .empty,
     prefix: []const u8,
@@ -748,6 +771,37 @@ const Connection = struct {
     next_id: std.atomic.Value(u64) = .init(1),
 
     const State = enum { connecting, authorizing, ready, failed };
+
+    const Protocol = union(enum) {
+        /// `initialize` starts a session. Holds the version that the server chose.
+        session: []const u8,
+        /// Each request carries `stateless_version` and stands alone.
+        stateless,
+
+        fn version(self: Protocol) []const u8 {
+            return switch (self) {
+                .session => |chosen| chosen,
+                .stateless => stateless_version,
+            };
+        }
+    };
+
+    /// One JSON-RPC message to POST.
+    const Message = struct {
+        body: []const u8,
+        /// Null for a notification.
+        id: ?u64 = null,
+        headers: []const std.http.Header = &.{},
+        timeout: ?Io.Duration = null,
+    };
+
+    const RequestOptions = struct {
+        abort: ?*Latch = null,
+        /// Whether to renew a lost session or start a new login when the server requires it.
+        mid_session: bool = false,
+        /// Applies only to HTTP.
+        timeout: ?Io.Duration = null,
+    };
 
     const TokenState = struct {
         token: ?StoredToken = null,
@@ -1035,7 +1089,11 @@ const Connection = struct {
         var diagnostics: Diagnostics = .{};
         var ignored: ?oauth.Challenge = null;
         const scratch = probe_arena.allocator();
-        _ = self.initializeSession(scratch, null, &diagnostics, scratch, &ignored) catch |err| switch (err) {
+        const opened = switch (self.protocol) {
+            .session => self.initializeSession(scratch, null, &diagnostics, scratch, &ignored),
+            .stateless => self.rpcInner(scratch, "server/discover", Empty{}, .{}, &diagnostics, scratch, &ignored),
+        };
+        _ = opened catch |err| switch (err) {
             error.Canceled => return,
             else => return self.fail(if (diagnostics.len > 0) diagnostics.message() else @errorName(err)),
         };
@@ -1111,12 +1169,101 @@ const Connection = struct {
         challenge_out: *?oauth.Challenge,
     ) !std.json.Value {
         const started = try self.rpcInner(scratch, "initialize", .{
-            .protocolVersion = protocol_version,
+            .protocolVersion = session_version,
             .capabilities = Empty{},
-            .clientInfo = .{ .name = "jig", .version = "0" },
-        }, abort, diagnostics, false, challenge_arena, challenge_out);
+            .clientInfo = client_info,
+        }, .{ .abort = abort }, diagnostics, challenge_arena, challenge_out);
         try self.notifyServer(scratch, "notifications/initialized", diagnostics, challenge_arena, challenge_out);
         return started;
+    }
+
+    /// Determines the protocol of the server. Returns the result that holds
+    /// its `instructions`.
+    fn negotiate(
+        self: *Connection,
+        arena: Allocator,
+        scratch: Allocator,
+        diagnostics: *Diagnostics,
+        challenge_arena: Allocator,
+        challenge_out: *?oauth.Challenge,
+    ) !std.json.Value {
+        const stdio: ?*StdioClient = if (self.stdio) |*st| st else null;
+        if (stdio == null) {
+            self.protocol = .stateless;
+            if (try self.discover(scratch, diagnostics, challenge_arena, challenge_out)) |found| return found;
+            self.protocol = .{ .session = session_version };
+            diagnostics.* = .{};
+        }
+        const started = try self.initializeSession(scratch, null, diagnostics, challenge_arena, challenge_out);
+        if (started.object.get("protocolVersion")) |version| if (version == .string) {
+            self.protocol = .{ .session = try arena.dupe(u8, version.string) };
+        };
+        return started;
+    }
+
+    /// The result of `server/discover`, or null when the server requires `initialize`.
+    fn discover(
+        self: *Connection,
+        scratch: Allocator,
+        diagnostics: *Diagnostics,
+        challenge_arena: Allocator,
+        challenge_out: *?oauth.Challenge,
+    ) !?std.json.Value {
+        const method = "server/discover";
+        const reply = self.request(scratch, method, Empty{}, .{
+            .timeout = self.owner.discover_timeout,
+        }, diagnostics, challenge_arena, challenge_out) catch |err| switch (err) {
+            error.Http => return null,
+            else => return err,
+        };
+        const versions = if (reply.object.get("error")) |failure| versions: {
+            switch (errorCode(failure) orelse return null) {
+                .unsupported_protocol_version => {},
+                .header_mismatch, .missing_client_capability => {
+                    return try self.resultOf(reply, method, diagnostics);
+                },
+                _ => return null,
+            }
+            const data = failure.object.get("data") orelse break :versions null;
+            break :versions if (data == .object) data.object.get("supported") else null;
+        } else versions: {
+            const result = reply.object.get("result") orelse return null;
+            if (result != .object) return null;
+            break :versions result.object.get("supportedVersions") orelse return null;
+        };
+        const support: Support = if (versions) |listed| .of(listed) else .none;
+        return switch (support) {
+            .stateless => try self.resultOf(reply, method, diagnostics),
+            .session => null,
+            .none => error.UnsupportedVersion,
+        };
+    }
+
+    /// Which of jig's protocols a list of protocol versions allows.
+    const Support = enum {
+        stateless,
+        session,
+        none,
+
+        fn of(versions: std.json.Value) Support {
+            if (versions != .array) return .none;
+            var found: Support = .none;
+            for (versions.array.items) |version| {
+                if (version != .string) continue;
+                switch (std.mem.order(u8, version.string, stateless_version)) {
+                    .eq => return .stateless,
+                    .lt => found = .session,
+                    .gt => {},
+                }
+            }
+            return found;
+        }
+    };
+
+    fn errorCode(failure: std.json.Value) ?RpcError {
+        if (failure != .object) return null;
+        const code = failure.object.get("code") orelse return null;
+        return if (code == .integer) @fromBackingInt(code.integer) else null;
     }
 
     fn handshake(
@@ -1130,9 +1277,9 @@ const Connection = struct {
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
 
-        const started = try self.initializeSession(scratch, null, diagnostics, challenge_arena, challenge_out);
-        if (started.object.get("protocolVersion")) |version| if (version == .string) {
-            self.version = try arena.dupe(u8, version.string);
+        const started = self.negotiate(arena, scratch, diagnostics, challenge_arena, challenge_out) catch |err| {
+            if (err != error.UnsupportedVersion) return err;
+            return failHttp(diagnostics, "it supports none of jig's MCP protocol versions", .{});
         };
         if (self.description == null) {
             if (started.object.get("instructions")) |inst| if (inst == .string) {
@@ -1151,9 +1298,8 @@ const Connection = struct {
                     scratch,
                     "tools/list",
                     .{ .cursor = next },
-                    null,
+                    .{},
                     diagnostics,
-                    false,
                     challenge_arena,
                     challenge_out,
                 )
@@ -1162,9 +1308,8 @@ const Connection = struct {
                     scratch,
                     "tools/list",
                     Empty{},
-                    null,
+                    .{},
                     diagnostics,
-                    false,
                     challenge_arena,
                     challenge_out,
                 );
@@ -1261,7 +1406,8 @@ const Connection = struct {
     ) !std.json.Value {
         if (self.stdio) |*st| try self.ensureStdioRunning(st, abort, diagnostics);
         var challenge: ?oauth.Challenge = null;
-        return self.rpcInner(arena, method, params, abort, diagnostics, true, arena, &challenge);
+        const options: RequestOptions = .{ .abort = abort, .mid_session = true };
+        return self.rpcInner(arena, method, params, options, diagnostics, arena, &challenge);
     }
 
     fn ensureStdioRunning(self: *Connection, st: *StdioClient, abort: ?*Latch, diagnostics: *Diagnostics) !void {
@@ -1299,40 +1445,109 @@ const Connection = struct {
         st.consecutive_failures = 0;
     }
 
+    /// Sends a request and returns its result.
     fn rpcInner(
         self: *Connection,
         arena: Allocator,
         method: []const u8,
         params: anytype,
-        abort: ?*Latch,
+        options: RequestOptions,
         diagnostics: *Diagnostics,
-        mid_session: bool,
+        challenge_arena: Allocator,
+        challenge_out: *?oauth.Challenge,
+    ) !std.json.Value {
+        const reply = try self.request(arena, method, params, options, diagnostics, challenge_arena, challenge_out);
+        return self.resultOf(reply, method, diagnostics);
+    }
+
+    /// Sends a request and returns the response, which holds a result or an error.
+    fn request(
+        self: *Connection,
+        arena: Allocator,
+        method: []const u8,
+        params: anytype,
+        options: RequestOptions,
+        diagnostics: *Diagnostics,
         challenge_arena: Allocator,
         challenge_out: *?oauth.Challenge,
     ) !std.json.Value {
         const id = self.next_id.fetchAdd(1, .monotonic);
-        const body = try std.json.Stringify.valueAlloc(
-            arena,
-            .{ .jsonrpc = "2.0", .id = id, .method = method, .params = params },
-            .{},
-        );
-        const message: ?std.json.Value = if (self.stdio) |*st|
-            try st.request(arena, id, body, abort, diagnostics)
+        const body = try encodeRequest(arena, id, method, params, self.protocol);
+        const reply: ?std.json.Value = if (self.stdio) |*st|
+            try st.request(arena, id, body, options.abort, diagnostics)
         else
-            self.sendHttp(
-                arena,
-                body,
-                id,
-                abort,
-                diagnostics,
-                mid_session,
-                challenge_arena,
-                challenge_out,
-            ) catch |err| {
-                if (err == error.Aborted) self.cancelRequest(arena, id);
+            self.sendHttp(arena, .{
+                .body = body,
+                .id = id,
+                .headers = switch (self.protocol) {
+                    .session => &.{},
+                    .stateless => try routingHeaders(arena, method, params),
+                },
+                .timeout = options.timeout,
+            }, options.abort, diagnostics, options.mid_session, challenge_arena, challenge_out) catch |err| {
+                if (err == error.Aborted and self.protocol == .session) self.cancelRequest(arena, id);
                 return err;
             };
-        const reply = message orelse return failHttp(diagnostics, "{s}: the server sent no response", .{method});
+        return reply orelse failHttp(diagnostics, "{s}: the server sent no response", .{method});
+    }
+
+    fn encodeRequest(
+        arena: Allocator,
+        id: u64,
+        method: []const u8,
+        params: anytype,
+        protocol: Protocol,
+    ) Allocator.Error![]const u8 {
+        var out: Io.Writer.Allocating = .init(arena);
+        writeRequest(&out.writer, id, method, params, protocol) catch return error.OutOfMemory;
+        return out.written();
+    }
+
+    fn writeRequest(
+        writer: *Io.Writer,
+        id: u64,
+        method: []const u8,
+        params: anytype,
+        protocol: Protocol,
+    ) Io.Writer.Error!void {
+        var json: std.json.Stringify = .{ .writer = writer };
+        try json.beginObject();
+        try json.objectField("jsonrpc");
+        try json.write("2.0");
+        try json.objectField("id");
+        try json.write(id);
+        try json.objectField("method");
+        try json.write(method);
+        try json.objectField("params");
+        try json.beginObject();
+        inline for (@typeInfo(@TypeOf(params)).@"struct".field_names) |name| {
+            try json.objectField(name);
+            try json.write(@field(params, name));
+        }
+        if (protocol == .stateless) {
+            try json.objectField("_meta");
+            try json.write(request_meta);
+        }
+        try json.endObject();
+        try json.endObject();
+    }
+
+    /// The headers that repeat the method and the name in a request's body.
+    fn routingHeaders(arena: Allocator, method: []const u8, params: anytype) Allocator.Error![]const std.http.Header {
+        var headers: std.ArrayList(std.http.Header) = .empty;
+        try headers.append(arena, .{ .name = "mcp-method", .value = method });
+        if (@hasField(@TypeOf(params), "name")) {
+            try headers.append(arena, .{ .name = "mcp-name", .value = try headerValue(arena, params.name) });
+        }
+        return headers.items;
+    }
+
+    fn resultOf(
+        self: *const Connection,
+        reply: std.json.Value,
+        method: []const u8,
+        diagnostics: *Diagnostics,
+    ) error{Http}!std.json.Value {
         if (reply.object.get("error")) |failure| {
             const text = if (failure == .object)
                 if (failure.object.get("message")) |found|
@@ -1350,16 +1565,23 @@ const Connection = struct {
         const result = reply.object.get("result") orelse
             return failHttp(diagnostics, "{s}: the response has no result", .{method});
         if (result != .object) return failHttp(diagnostics, "{s}: the result is not an object", .{method});
-        return result;
+        if (self.protocol == .session) return result;
+        const kind = result.object.get("resultType") orelse return result;
+        if (kind == .string) {
+            if (std.mem.eql(u8, kind.string, "complete")) return result;
+            if (std.mem.eql(u8, kind.string, "input_required")) {
+                return failHttp(diagnostics, "{s}: the server requires input, which jig does not support", .{method});
+            }
+        }
+        return failHttp(diagnostics, "{s}: the type of the result is unknown", .{method});
     }
 
-    /// Sends `body`. When the server has lost the session, starts a new one
-    /// and sends `body` once more.
+    /// Sends `message`. When the server has lost the session, starts a new one
+    /// and sends `message` once more.
     fn sendHttp(
         self: *Connection,
         arena: Allocator,
-        body: []const u8,
-        id: u64,
+        message: Message,
         abort: ?*Latch,
         diagnostics: *Diagnostics,
         mid_session: bool,
@@ -1368,8 +1590,7 @@ const Connection = struct {
     ) !?std.json.Value {
         return self.sendWithAuthRetry(
             arena,
-            body,
-            id,
+            message,
             abort,
             diagnostics,
             mid_session,
@@ -1381,8 +1602,7 @@ const Connection = struct {
                 try self.renewSession(arena, abort, diagnostics);
                 return self.sendWithAuthRetry(
                     arena,
-                    body,
-                    id,
+                    message,
                     abort,
                     diagnostics,
                     mid_session,
@@ -1417,21 +1637,22 @@ const Connection = struct {
     fn sendWithAuthRetry(
         self: *Connection,
         arena: Allocator,
-        body: []const u8,
-        id: ?u64,
+        message: Message,
         abort: ?*Latch,
         diagnostics: *Diagnostics,
         mid_session: bool,
         challenge_arena: Allocator,
         challenge_out: *?oauth.Challenge,
     ) !?std.json.Value {
+        var never: Latch = .{};
+        const stop = abort orelse if (message.timeout != null) &never else null;
         var attempt: u2 = 0;
         while (attempt < 2) : (attempt += 1) {
             const sent_token = try self.currentBearer(arena);
-            const result = if (abort) |set|
-                self.postAbortable(arena, body, id, set, null, sent_token, diagnostics, challenge_arena, challenge_out)
+            const result = if (stop) |set|
+                self.postAbortable(arena, message, set, sent_token, diagnostics, challenge_arena, challenge_out)
             else
-                self.post(arena, body, id, sent_token, diagnostics, challenge_arena, challenge_out);
+                self.post(arena, message, sent_token, diagnostics, challenge_arena, challenge_out);
             return result catch |err| switch (err) {
                 error.Unauthorized => {
                     if (attempt == 0 and !self.has_static_auth) {
@@ -1481,7 +1702,8 @@ const Connection = struct {
             st.writeLine(body) catch return failHttp(diagnostics, "stdio server disconnected", .{});
             return;
         }
-        _ = try self.sendWithAuthRetry(arena, body, null, null, diagnostics, false, challenge_arena, challenge_out);
+        const message: Message = .{ .body = body };
+        _ = try self.sendWithAuthRetry(arena, message, null, diagnostics, false, challenge_arena, challenge_out);
     }
 
     fn cancelRequest(self: *Connection, arena: Allocator, id: u64) void {
@@ -1496,10 +1718,8 @@ const Connection = struct {
         const tok = self.cachedBearer(arena) catch null;
         _ = self.postAbortable(
             arena,
-            body,
-            null,
+            .{ .body = body, .timeout = cancel_wait },
             &never,
-            cancel_wait,
             tok,
             &diagnostics,
             arena,
@@ -1510,10 +1730,8 @@ const Connection = struct {
     fn postAbortable(
         self: *Connection,
         arena: Allocator,
-        body: []const u8,
-        id: ?u64,
+        message: Message,
         abort: *Latch,
-        timeout: ?Io.Duration,
         bearer: ?[]const u8,
         diagnostics: *Diagnostics,
         challenge_arena: Allocator,
@@ -1530,11 +1748,11 @@ const Connection = struct {
         var select: Io.Select(Done) = .init(self.owner.io, &buffer);
         defer select.cancelDiscard();
         try select.concurrent(.stop, Latch.wait, .{ abort, self.owner.io, .none });
-        if (timeout) |limit| try select.concurrent(.late, Io.sleep, .{ self.owner.io, limit, .awake });
+        if (message.timeout) |limit| try select.concurrent(.late, Io.sleep, .{ self.owner.io, limit, .awake });
         try select.concurrent(
             .reply,
             post,
-            .{ self, arena, body, id, bearer, diagnostics, challenge_arena, challenge_out },
+            .{ self, arena, message, bearer, diagnostics, challenge_arena, challenge_out },
         );
         while (true) switch (try select.await()) {
             .reply => |result| return result,
@@ -1548,7 +1766,7 @@ const Connection = struct {
         };
     }
 
-    const PostError = error{ OutOfMemory, Http, Unauthorized, SessionExpired, Canceled };
+    const PostError = error{ OutOfMemory, Http, Unauthorized, MissingScope, SessionExpired, Canceled };
 
     const RefreshOutcome = enum { refreshed, reauth, transient, canceled };
 
@@ -1801,22 +2019,22 @@ const Connection = struct {
     fn post(
         self: *Connection,
         arena: Allocator,
-        body: []const u8,
-        id: ?u64,
+        message: Message,
         bearer: ?[]const u8,
         diagnostics: *Diagnostics,
         challenge_arena: Allocator,
         challenge_out: *?oauth.Challenge,
     ) PostError!?std.json.Value {
         var exchange: Exchange = undefined;
-        try exchange.open(self, arena, body, bearer, diagnostics, challenge_arena, challenge_out);
+        try exchange.open(self, arena, message, bearer, diagnostics, challenge_arena, challenge_out);
         defer exchange.close();
-        const wanted = id orelse {
+        const wanted = message.id orelse {
             exchange.discard();
             return null;
         };
-        while (try exchange.next(arena, diagnostics)) |message| {
-            if (isResponseTo(message, wanted)) return message;
+        if (exchange.body == .refusal) return exchange.body.refusal;
+        while (try exchange.next(arena, diagnostics)) |received| {
+            if (isResponseTo(received, wanted)) return received;
         }
         return null;
     }
@@ -1835,29 +2053,34 @@ const Connection = struct {
             /// One JSON message that has not been read.
             single,
             stream: sse.Events,
+            /// The JSON-RPC error of a response whose status is not a success.
+            refusal: std.json.Value,
             ended,
         };
 
-        /// Sends `body` and reads the response head. Fails unless the status is a success.
+        /// Sends `message` and reads the response head. Fails unless the status is
+        /// a success or the body holds a JSON-RPC error of `stateless_version`.
         fn open(
             self: *Exchange,
             connection: *Connection,
             arena: Allocator,
-            body: []const u8,
+            message: Message,
             bearer: ?[]const u8,
             diagnostics: *Diagnostics,
             challenge_arena: Allocator,
             challenge_out: *?oauth.Challenge,
         ) PostError!void {
             const sent_session = try connection.currentSession(arena);
-            const headers = try connection.requestHeaders(arena, sent_session, bearer);
+            const headers = try connection.requestHeaders(arena, sent_session, bearer, message.headers);
             self.gpa = connection.owner.gpa;
             self.request = connection.client.request(.POST, connection.uri.?, .{
                 .content_type = "application/json",
                 .extra_headers = headers,
             }) catch |err| return httpFail(null, diagnostics, err);
             errdefer self.request.deinit();
-            self.request.sendBodyComplete(body) catch |err| return httpFail(self.request.connection, diagnostics, err);
+            self.request.sendBodyComplete(message.body) catch |err| {
+                return httpFail(self.request.connection, diagnostics, err);
+            };
             self.response = self.request.receiveHead() catch |err| {
                 return httpFail(self.request.connection, diagnostics, err);
             };
@@ -1866,7 +2089,7 @@ const Connection = struct {
             var it = self.response.head.iterateHeaders();
             while (it.next()) |header| {
                 if (std.ascii.eqlIgnoreCase(header.name, "mcp-session-id")) {
-                    try connection.updateSession(header.value);
+                    if (connection.protocol == .session) try connection.updateSession(header.value);
                 } else if (std.ascii.eqlIgnoreCase(header.name, "www-authenticate")) {
                     if (challenge == null) challenge = try oauth.parseChallenge(challenge_arena, header.value);
                 }
@@ -1880,28 +2103,29 @@ const Connection = struct {
             self.reader = self.response.reader(&self.transfer);
             if (status.class() == .success) return;
             if (status == .unauthorized) challenge_out.* = challenge;
-            return self.refused(connection, arena, status, sent_session, challenge, diagnostics);
+            return self.refuse(connection, arena, message, status, sent_session, challenge, diagnostics);
         }
 
         fn close(self: *Exchange) void {
             switch (self.body) {
                 .stream => |*events| events.deinit(self.gpa),
-                .single, .ended => {},
+                .single, .refusal, .ended => {},
             }
             self.request.deinit();
             self.* = undefined;
         }
 
-        /// The error for a response whose status is not a success.
-        fn refused(
+        /// Handles a response whose status is not a success.
+        fn refuse(
             self: *Exchange,
             connection: *Connection,
             arena: Allocator,
+            message: Message,
             status: http_client.Status,
             sent_session: ?[]const u8,
             challenge: ?oauth.Challenge,
             diagnostics: *Diagnostics,
-        ) PostError {
+        ) PostError!void {
             if (status == .unauthorized) {
                 self.discard();
                 diagnostics.print("HTTP 401: authentication required", .{});
@@ -1911,10 +2135,19 @@ const Connection = struct {
                 if (std.mem.eql(u8, code, "insufficient_scope")) {
                     self.discard();
                     connection.notifyMissingScopes(ch.scope);
-                    return failHttp(diagnostics, "HTTP 403: insufficient_scope", .{});
+                    diagnostics.print("HTTP 403: insufficient_scope", .{});
+                    return error.MissingScope;
                 }
             };
             const text = self.reader.allocRemaining(arena, .limited(16 * 1024)) catch "";
+            if (connection.protocol == .stateless and message.id != null) {
+                if (try parseMessage(arena, text)) |reply| if (reply.object.get("error")) |failure| {
+                    if (errorCode(failure) != null) {
+                        self.body = .{ .refusal = reply };
+                        return;
+                    }
+                };
+            }
             diagnostics.print("HTTP {d}: {s}", .{
                 @backingInt(status),
                 std.mem.trim(u8, text, &std.ascii.whitespace),
@@ -1936,7 +2169,7 @@ const Connection = struct {
         /// of the response.
         fn next(self: *Exchange, arena: Allocator, diagnostics: *Diagnostics) PostError!?std.json.Value {
             switch (self.body) {
-                .ended => return null,
+                .refusal, .ended => return null,
                 .single => {
                     self.body = .ended;
                     const text = self.reader.allocRemaining(arena, .limited(64 * 1024 * 1024)) catch |err| {
@@ -1962,12 +2195,14 @@ const Connection = struct {
         arena: Allocator,
         session: ?[]const u8,
         bearer: ?[]const u8,
+        extra: []const std.http.Header,
     ) Allocator.Error![]const std.http.Header {
         var headers: std.ArrayList(std.http.Header) = .empty;
         try headers.append(arena, .{ .name = "accept", .value = "application/json, text/event-stream" });
-        try headers.append(arena, .{ .name = "mcp-protocol-version", .value = self.version });
+        try headers.append(arena, .{ .name = "mcp-protocol-version", .value = self.protocol.version() });
         if (session) |value| try headers.append(arena, .{ .name = "mcp-session-id", .value = value });
         if (bearer) |value| try headers.append(arena, .{ .name = "authorization", .value = value });
+        try headers.appendSlice(arena, extra);
         try headers.appendSlice(arena, self.headers);
         return headers.items;
     }
@@ -2022,6 +2257,25 @@ const Remote = struct {
     connection: *Connection,
     name: []const u8,
 };
+
+/// `text` as the value of an `Mcp-Name` or `Mcp-Param` header. Text that a
+/// header cannot hold unchanged is encoded as Base64.
+fn headerValue(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    const prefix = "=?base64?";
+    const suffix = "?=";
+    const plain = for (text) |byte| {
+        if (byte != '\t' and !std.ascii.isPrint(byte)) break false;
+    } else true;
+    const padded = std.mem.trim(u8, text, " \t").len != text.len;
+    const marked = std.mem.startsWith(u8, text, prefix) and std.mem.endsWith(u8, text, suffix);
+    if (plain and !padded and !marked) return text;
+    const encoder = std.base64.standard.Encoder;
+    const out = try arena.alloc(u8, prefix.len + encoder.calcSize(text.len) + suffix.len);
+    @memcpy(out[0..prefix.len], prefix);
+    _ = encoder.encode(out[prefix.len .. out.len - suffix.len], text);
+    @memcpy(out[out.len - suffix.len ..], suffix);
+    return out;
+}
 
 pub fn namespace(arena: Allocator, server: []const u8) Allocator.Error![]const u8 {
     const name = try arena.dupe(u8, server);
@@ -2138,8 +2392,18 @@ const FakeServer = struct {
     refresh_count: std.atomic.Value(u32) = .init(0),
     refresh_delay_ms: u32 = 0,
     instructions: ?[]const u8 = null,
+    versions: Versions = .{ .session = .unknown_method },
     base_buf: [64]u8 = undefined,
     base_len: usize = 0,
+
+    const Versions = union(enum) {
+        /// Only versions that start with `initialize`. Holds the reply to `server/discover`.
+        session: enum { unknown_method, bad_request, not_found, broken, silent },
+        /// Only 2026-07-28.
+        stateless,
+        /// Rejects 2026-07-28 and lists these versions, a JSON array.
+        other: []const u8,
+    };
 
     fn baseUrl(self: *const FakeServer) []const u8 {
         return self.base_buf[0..self.base_len];
@@ -2203,8 +2467,16 @@ const FakeServer = struct {
             var session_buffer: [64]u8 = undefined;
             var team_buffer: [64]u8 = undefined;
             var auth_buffer: [128]u8 = undefined;
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            var headers: std.ArrayList(std.http.Header) = .empty;
             var it = request.iterateHeaders();
             while (it.next()) |header| {
+                try headers.append(arena, .{
+                    .name = try arena.dupe(u8, header.name),
+                    .value = try arena.dupe(u8, header.value),
+                });
                 if (std.ascii.eqlIgnoreCase(header.name, "mcp-session-id")) {
                     session = try copyInto(&session_buffer, header.value);
                 }
@@ -2215,9 +2487,6 @@ const FakeServer = struct {
                     auth_hdr = try copyInto(&auth_buffer, header.value);
                 }
             }
-            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-            defer arena_state.deinit();
-            const arena = arena_state.allocator();
             const target = request.head.target;
             if (!std.mem.eql(u8, target, "/mcp")) {
                 try self.answerOAuth(arena, &request, target);
@@ -2251,11 +2520,19 @@ const FakeServer = struct {
             const body_reader = request.readerExpectNone(&body_buffer);
             const body = try body_reader.allocRemaining(arena, .limited(1 << 20));
             const message = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+            const given = try std.json.parseFromValueLeaky(Given, arena, message, .{ .ignore_unknown_fields = true });
             const method = message.object.get("method").?.string;
             {
                 const guard = self.lock.lock(self.io);
                 defer guard.unlock(self.io);
                 try self.seen.print(testing.allocator, "{s} {s} {s}\n", .{ method, session, team });
+            }
+            if (self.versions == .stateless) {
+                try self.answerStateless(arena, &request, headers.items, given);
+                continue;
+            }
+            if (std.mem.eql(u8, method, "server/discover")) {
+                if (try self.refuseDiscover(arena, &request, given)) continue;
             }
             const live = blk: {
                 const guard = self.lock.lock(self.io);
@@ -2358,6 +2635,136 @@ const FakeServer = struct {
                 });
             }
         }
+    }
+
+    /// The parts of a request that the server reads.
+    const Given = struct {
+        id: ?u64 = null,
+        method: []const u8,
+        params: Params = .{},
+
+        const Params = struct {
+            name: ?[]const u8 = null,
+            arguments: struct { q: []const u8 = "" } = .{},
+            _meta: ?Meta = null,
+        };
+
+        const Meta = struct {
+            @"io.modelcontextprotocol/protocolVersion": []const u8,
+            @"io.modelcontextprotocol/clientCapabilities": struct {},
+            @"io.modelcontextprotocol/clientInfo": struct { name: []const u8, version: []const u8 },
+        };
+    };
+
+    /// Whether it replied to a `server/discover` request.
+    fn refuseDiscover(
+        self: *FakeServer,
+        arena: Allocator,
+        request: *std.http.Server.Request,
+        given: Given,
+    ) !bool {
+        switch (self.versions) {
+            .stateless => unreachable,
+            .other => |supported| try respondError(arena, request, .bad_request, given, try arena.print(
+                "{{\"code\":-32022,\"message\":\"Unsupported protocol version\"," ++
+                    "\"data\":{{\"supported\":{s},\"requested\":\"2026-07-28\"}}}}",
+                .{supported},
+            )),
+            .session => |reply| switch (reply) {
+                .unknown_method => return false,
+                .bad_request => try request.respond("Bad Request: no session ID", .{ .status = .bad_request }),
+                .not_found => try request.respond("", .{ .status = .not_found }),
+                .broken => try request.respond("oops", .{ .status = .internal_server_error }),
+                .silent => try Io.sleep(self.io, .fromSeconds(30), .awake),
+            },
+        }
+        return true;
+    }
+
+    fn headerOf(headers: []const std.http.Header, name: []const u8) ?[]const u8 {
+        for (headers) |header| if (std.ascii.eqlIgnoreCase(header.name, name)) return header.value;
+        return null;
+    }
+
+    fn respondError(
+        arena: Allocator,
+        request: *std.http.Server.Request,
+        status: std.http.Status,
+        given: Given,
+        failure: []const u8,
+    ) !void {
+        try respondJson(request, status, try arena.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{s}}}",
+            .{ given.id orelse 0, failure },
+        ));
+    }
+
+    fn respondJson(request: *std.http.Server.Request, status: std.http.Status, body: []const u8) !void {
+        try request.respond(body, .{
+            .status = status,
+            .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+        });
+    }
+
+    /// The first rule of 2026-07-28 that a request breaks.
+    fn requestProblem(arena: Allocator, headers: []const std.http.Header, given: Given) !?[]const u8 {
+        const meta = given.params._meta orelse return "no _meta";
+        const version = meta.@"io.modelcontextprotocol/protocolVersion";
+        if (!std.mem.eql(u8, version, "2026-07-28")) return "wrong version";
+        if (headerOf(headers, "mcp-session-id") != null) return "a session ID";
+        const version_header = headerOf(headers, "mcp-protocol-version") orelse return "no version header";
+        if (!std.mem.eql(u8, version_header, version)) return "wrong version header";
+        const method_header = headerOf(headers, "mcp-method") orelse return "no method header";
+        if (!std.mem.eql(u8, method_header, given.method)) return "wrong method header";
+        const name = given.params.name orelse return null;
+        const name_header = headerOf(headers, "mcp-name") orelse return "no name header";
+        if (!std.mem.eql(u8, try decodeHeader(arena, name_header), name)) return "wrong name header";
+        return null;
+    }
+
+    fn decodeHeader(arena: Allocator, value: []const u8) ![]const u8 {
+        if (!std.mem.startsWith(u8, value, "=?base64?") or !std.mem.endsWith(u8, value, "?=")) return value;
+        const encoded = value["=?base64?".len .. value.len - "?=".len];
+        const decoder = std.base64.standard.Decoder;
+        const out = try arena.alloc(u8, try decoder.calcSizeForSlice(encoded));
+        try decoder.decode(out, encoded);
+        return out;
+    }
+
+    fn answerStateless(
+        self: *FakeServer,
+        arena: Allocator,
+        request: *std.http.Server.Request,
+        headers: []const std.http.Header,
+        given: Given,
+    ) !void {
+        const id = given.id orelse return request.respond("", .{ .status = .bad_request });
+        if (try requestProblem(arena, headers, given)) |problem| {
+            const failure = try arena.print("{{\"code\":-32020,\"message\":\"{s}\"}}", .{problem});
+            return respondError(arena, request, .bad_request, given, failure);
+        }
+        const method = given.method;
+        const result = if (std.mem.eql(u8, method, "server/discover"))
+            "{\"resultType\":\"complete\",\"supportedVersions\":[\"2026-07-28\"]," ++
+                "\"capabilities\":{\"tools\":{}},\"instructions\":\"Stateless instructions.\"}"
+        else if (std.mem.eql(u8, method, "tools/list"))
+            "{\"resultType\":\"complete\",\"tools\":[" ++
+                "{\"name\":\"search\",\"inputSchema\":{\"type\":\"object\"}}," ++
+                "{\"name\":\"s\\u00fcche\",\"inputSchema\":{\"type\":\"object\"}}]}"
+        else if (std.mem.eql(u8, method, "tools/call")) called: {
+            const q = given.params.arguments.q;
+            if (std.mem.eql(u8, q, "wait")) try Io.sleep(self.io, .fromSeconds(10), .awake);
+            if (std.mem.eql(u8, q, "ask")) break :called "{\"resultType\":\"input_required\",\"inputRequests\":[]}";
+            break :called try arena.print(
+                "{{\"resultType\":\"complete\",\"content\":[{{\"type\":\"text\",\"text\":\"{s} found {s}\"}}]}}",
+                .{ given.params.name orelse "", q },
+            );
+        } else {
+            const failure = "{\"code\":-32601,\"message\":\"Method not found\"}";
+            return respondError(arena, request, .not_found, given, failure);
+        };
+        const body = "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{s}}}";
+        try respondJson(request, .ok, try arena.print(body, .{ id, result }));
     }
 
     fn answerOAuth(
@@ -2593,6 +3000,7 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
     try testing.expect(listed[0].execute(listed[0], context, arena, "{\"q\":\"bad\"}").is_error);
 
     try testing.expectEqualStrings(
+        \\server/discover - core
         \\initialize - core
         \\notifications/initialized s-1 core
         \\tools/list s-1 core
@@ -2659,6 +3067,172 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
         try testing.expectEqualStrings("Configured summary.", tool.namespace_description.?);
         try testing.expectEqualStrings("cloud", tool.icon.?);
     }
+}
+
+/// The servers of a config that holds only `fake`, named `work`, once it has connected or failed.
+fn connected(io: Io, fake: *const FakeServer, notify: ?tools.Notify, options: Servers.Options) !*Servers {
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    const servers = try Servers.init(
+        testing.allocator,
+        io,
+        &.{.{ .name = "work", .transport = .{ .http = .{ .url = fake.url() } } }},
+        &env,
+        options,
+    );
+    servers.start(notify);
+    settled(servers);
+    return servers;
+}
+
+test "MCP tools of a 2026-07-28 server are listed and called without a session" {
+    var fake: FakeServer = undefined;
+    try fake.start(testing.io);
+    defer fake.deinit();
+    fake.versions = .stateless;
+    var notices: Notices = .{ .io = testing.io };
+    defer notices.deinit();
+    const servers = try connected(testing.io, &fake, notices.notify(), .{});
+    defer servers.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const listed = try servers.dynamic().list(servers, arena);
+    try testing.expectEqual(0, notices.count());
+    try testing.expectEqual(2, listed.len);
+    try testing.expectEqualStrings("Stateless instructions.", listed[0].namespace_description orelse "");
+
+    var abort: Latch = .{};
+    const context: tools.Context = .{
+        .env = .{ .io = testing.io, .environ = .empty },
+        .call = .{ .abort = &abort },
+    };
+    const found = listed[0].execute(listed[0], context, arena, "{\"q\":\"cats\"}");
+    try testing.expectEqualStrings("search found cats", found.text);
+    const encoded = listed[1].execute(listed[1], context, arena, "{\"q\":\"cats\"}");
+    try testing.expectEqualStrings("s\u{fc}che found cats", encoded.text);
+    const asked = listed[0].execute(listed[0], context, arena, "{\"q\":\"ask\"}");
+    try testing.expect(asked.is_error);
+    try testing.expectEqualStrings("tools/call: the server requires input, which jig does not support", asked.text);
+    try testing.expectEqualStrings(
+        \\server/discover - -
+        \\tools/list - -
+        \\tools/call - -
+        \\tools/call - -
+        \\tools/call - -
+        \\
+    , fake.requests());
+}
+
+test "an interrupted call to a 2026-07-28 MCP server closes its request without a cancel notification" {
+    var fake: FakeServer = undefined;
+    try fake.start(testing.io);
+    defer fake.deinit();
+    fake.versions = .stateless;
+    const servers = try connected(testing.io, &fake, null, .{});
+    defer servers.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tool = (try servers.dynamic().list(servers, arena))[0];
+
+    var abort: Latch = .{};
+    var interrupting = try testing.io.concurrent(interruptCall, .{ testing.io, &fake, &abort });
+    defer interrupting.cancel(testing.io);
+    const result = tool.execute(
+        tool,
+        .{ .env = .{ .io = testing.io, .environ = .empty }, .call = .{ .abort = &abort } },
+        arena,
+        "{\"q\":\"wait\"}",
+    );
+    try testing.expectEqualStrings("aborted by user", result.text);
+    try testing.expectEqualStrings(
+        \\server/discover - -
+        \\tools/list - -
+        \\tools/call - -
+        \\
+    , fake.requests());
+}
+
+/// Sets `abort` once `fake` has received a tool call.
+fn interruptCall(io: Io, fake: *FakeServer, abort: *Latch) void {
+    while (true) {
+        const received = blk: {
+            const guard = fake.lock.lock(io);
+            defer guard.unlock(io);
+            break :blk std.mem.find(u8, fake.seen.items, "tools/call") != null;
+        };
+        if (received) return abort.set(io);
+        Io.sleep(io, .fromMilliseconds(1), .awake) catch return;
+    }
+}
+
+test "MCP starts a session with a server that does not support 2026-07-28" {
+    const refusals: []const FakeServer.Versions = &.{
+        .{ .session = .unknown_method },
+        .{ .session = .bad_request },
+        .{ .session = .not_found },
+        .{ .session = .broken },
+        .{ .session = .silent },
+        .{ .other = "[\"2025-11-25\",\"2027-01-01\"]" },
+    };
+    for (refusals) |versions| {
+        var fake: FakeServer = undefined;
+        try fake.start(testing.io);
+        defer fake.deinit();
+        fake.versions = versions;
+        var notices: Notices = .{ .io = testing.io };
+        defer notices.deinit();
+        const servers = try connected(testing.io, &fake, notices.notify(), .{
+            .discover_timeout = if (std.meta.eql(versions, .{ .session = .silent }))
+                .fromMilliseconds(100)
+            else
+                .fromSeconds(30),
+        });
+        defer servers.deinit();
+        try testing.expectEqual(0, notices.count());
+        try testing.expectEqualStrings(
+            \\server/discover - -
+            \\initialize - -
+            \\notifications/initialized s-1 -
+            \\tools/list s-1 -
+            \\tools/list s-1 -
+            \\
+        , fake.requests());
+    }
+}
+
+test "an MCP server without a protocol version that jig supports cannot be used" {
+    var fake: FakeServer = undefined;
+    try fake.start(testing.io);
+    defer fake.deinit();
+    fake.versions = .{ .other = "[\"2027-01-01\"]" };
+    var notices: Notices = .{ .io = testing.io };
+    defer notices.deinit();
+    const servers = try connected(testing.io, &fake, notices.notify(), .{});
+    defer servers.deinit();
+    try testing.expectEqualStrings("server/discover - -\n", fake.requests());
+    try testing.expectEqual(1, notices.count());
+    try testing.expectEqualStrings(
+        "the MCP server work cannot be used: it supports none of jig's MCP protocol versions",
+        notices.texts.inner.items[0],
+    );
+}
+
+test "an MCP header value that is not plain text is encoded as Base64" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cases = [_][2][]const u8{
+        .{ "us-west1", "us-west1" },
+        .{ "a b", "a b" },
+        .{ "Hello, \u{4e16}\u{754c}", "=?base64?SGVsbG8sIOS4lueVjA==?=" },
+        .{ " padded ", "=?base64?IHBhZGRlZCA=?=" },
+        .{ "line1\nline2", "=?base64?bGluZTEKbGluZTI=?=" },
+        .{ "=?base64?literal?=", "=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?=" },
+    };
+    for (cases) |case| try testing.expectEqualStrings(case[1], try headerValue(arena, case[0]));
 }
 
 fn unstarted(io: Io, names: []const []const u8) !*Servers {
@@ -2963,103 +3537,134 @@ fn hitCallbackUrl(io: Io, url: []const u8) !void {
 }
 
 test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth notice" {
-    var fake: FakeServer = undefined;
-    try fake.start(testing.io);
-    defer fake.deinit();
-    fake.required_token = "acc-1";
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
-    const auth_path = try Io.Dir.path.join(arena, &.{ root, "auth.json" });
-
-    var env: std.process.Environ.Map = .init(testing.allocator);
-    defer env.deinit();
-    const servers = try Servers.init(
-        testing.allocator,
-        testing.io,
-        &.{.{ .name = "work", .transport = .{ .http = .{ .url = fake.url() } } }},
-        &env,
-        .{ .auth_path = auth_path, .login_timeout = .fromSeconds(5) },
-    );
-    defer servers.deinit();
-    var notices: Notices = .{ .io = testing.io };
-    defer notices.deinit();
-    servers.start(notices.notify());
-
-    // Settle must not block while interactive OAuth login is waiting on the user.
-    settled(servers);
-    const login_notice = try notices.waitForSubstring("MCP server work requires login: ", 0);
-    const url_start = std.mem.find(u8, login_notice, "http://").?;
-    const auth_url = login_notice[url_start..];
-    const redir = try extractQueryParam(arena, auth_url, "redirect_uri");
-    const state = try extractQueryParam(arena, auth_url, "state");
-    const cb_url = try arena.print("{s}?code=ok&state={s}&iss={s}", .{ redir, state, fake.baseUrl() });
-    try hitCallbackUrl(testing.io, cb_url);
-
-    _ = try notices.waitForSubstring("MCP server work connected", 0);
-    const listed = try servers.dynamic().list(servers, arena);
-    try testing.expectEqual(3, listed.len);
-
-    const saved = try auth.load(arena, testing.io, auth_path);
-    try testing.expectEqualStrings("acc-1", saved.map.get(fake.url()).?.kind.oauth.access);
-
-    {
-        const guard = fake.lock.lock(testing.io);
-        defer guard.unlock(testing.io);
-        fake.required_token = "acc-2";
-    }
-    var abort: Latch = .{};
-    const ctx: tools.Context = .{ .env = .{ .io = testing.io, .environ = .empty }, .call = .{ .abort = &abort } };
-    const refreshed_call = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"cats\"}");
-    try testing.expect(!refreshed_call.is_error);
-    try testing.expectEqualStrings("found cats\n[image left out]", refreshed_call.text);
-
-    const saved2 = try auth.load(arena, testing.io, auth_path);
-    try testing.expectEqualStrings("acc-2", saved2.map.get(fake.url()).?.kind.oauth.access);
-
-    const notice_count = notices.count();
-    {
-        const guard = fake.lock.lock(testing.io);
-        defer guard.unlock(testing.io);
+    const cases = [_]struct {
+        versions: FakeServer.Versions,
+        tools: usize,
+        before: []const u8,
+        after: []const u8 = "",
+        reopened: []const u8,
+    }{
+        .{
+            .versions = .{ .session = .unknown_method },
+            .tools = 3,
+            .before = "found",
+            .after = "\n[image left out]",
+            .reopened = "initialize - -\n",
+        },
+        .{
+            .versions = .stateless,
+            .tools = 2,
+            .before = "search found",
+            .reopened = "server/discover - -\n",
+        },
+    };
+    for (cases) |case| {
+        var fake: FakeServer = undefined;
+        try fake.start(testing.io);
+        defer fake.deinit();
+        fake.versions = case.versions;
         fake.required_token = "acc-1";
-        fake.reject_refresh = true;
+
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+        const auth_path = try Io.Dir.path.join(arena, &.{ root, "auth.json" });
+
+        var env: std.process.Environ.Map = .init(testing.allocator);
+        defer env.deinit();
+        const servers = try Servers.init(
+            testing.allocator,
+            testing.io,
+            &.{.{ .name = "work", .transport = .{ .http = .{ .url = fake.url() } } }},
+            &env,
+            .{ .auth_path = auth_path, .login_timeout = .fromSeconds(5) },
+        );
+        defer servers.deinit();
+        var notices: Notices = .{ .io = testing.io };
+        defer notices.deinit();
+        servers.start(notices.notify());
+
+        settled(servers);
+        const login_notice = try notices.waitForSubstring("MCP server work requires login: ", 0);
+        const url_start = std.mem.find(u8, login_notice, "http://").?;
+        const auth_url = login_notice[url_start..];
+        const redir = try extractQueryParam(arena, auth_url, "redirect_uri");
+        const state = try extractQueryParam(arena, auth_url, "state");
+        const cb_url = try arena.print("{s}?code=ok&state={s}&iss={s}", .{ redir, state, fake.baseUrl() });
+        try hitCallbackUrl(testing.io, cb_url);
+
+        _ = try notices.waitForSubstring("MCP server work connected", 0);
+        const listed = try servers.dynamic().list(servers, arena);
+        try testing.expectEqual(case.tools, listed.len);
+
+        const saved = try auth.load(arena, testing.io, auth_path);
+        try testing.expectEqualStrings("acc-1", saved.map.get(fake.url()).?.kind.oauth.access);
+
+        {
+            const guard = fake.lock.lock(testing.io);
+            defer guard.unlock(testing.io);
+            fake.required_token = "acc-2";
+        }
+        var abort: Latch = .{};
+        const ctx: tools.Context = .{ .env = .{ .io = testing.io, .environ = .empty }, .call = .{ .abort = &abort } };
+        const refreshed_call = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"cats\"}");
+        try testing.expect(!refreshed_call.is_error);
+        try testing.expectEqualStrings(
+            try arena.print("{s} cats{s}", .{ case.before, case.after }),
+            refreshed_call.text,
+        );
+
+        const saved2 = try auth.load(arena, testing.io, auth_path);
+        try testing.expectEqualStrings("acc-2", saved2.map.get(fake.url()).?.kind.oauth.access);
+
+        const notice_count = notices.count();
+        {
+            const guard = fake.lock.lock(testing.io);
+            defer guard.unlock(testing.io);
+            fake.required_token = "acc-1";
+            fake.reject_refresh = true;
+        }
+        const failed_call = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"dogs\"}");
+        try testing.expect(failed_call.is_error);
+        try testing.expect(std.mem.find(u8, failed_call.text, "MCP server work disconnected") != null);
+        _ = try notices.waitForSubstring("MCP server work: token refresh failed", notice_count);
+
+        const relogin_len = fake.requests().len;
+        const relogin = try notices.waitForSubstring("MCP server work requires login: ", notice_count);
+        const url2 = relogin[std.mem.find(u8, relogin, "http://").?..];
+        const redir2 = try extractQueryParam(arena, url2, "redirect_uri");
+        const state2 = try extractQueryParam(arena, url2, "state");
+        try hitCallbackUrl(
+            testing.io,
+            try arena.print("{s}?code=ok&state={s}&iss={s}", .{ redir2, state2, fake.baseUrl() }),
+        );
+        _ = try notices.waitForSubstring("MCP server work reconnected", notice_count);
+        try testing.expect(std.mem.find(u8, fake.requests()[relogin_len..], case.reopened) != null);
+
+        const after_relogin = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"birds\"}");
+        try testing.expect(!after_relogin.is_error);
+        try testing.expectEqualStrings(
+            try arena.print("{s} birds{s}", .{ case.before, case.after }),
+            after_relogin.text,
+        );
+
+        {
+            const guard = fake.lock.lock(testing.io);
+            defer guard.unlock(testing.io);
+            fake.reject_refresh = false;
+            fake.required_token = "acc-2";
+        }
+        const refreshed_again = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"fish\"}");
+        try testing.expect(!refreshed_again.is_error);
+        try testing.expectEqualStrings(
+            try arena.print("{s} fish{s}", .{ case.before, case.after }),
+            refreshed_again.text,
+        );
     }
-    const failed_call = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"dogs\"}");
-    try testing.expect(failed_call.is_error);
-    try testing.expect(std.mem.find(u8, failed_call.text, "MCP server work disconnected") != null);
-    _ = try notices.waitForSubstring("MCP server work: token refresh failed", notice_count);
-
-    const relogin_len = fake.requests().len;
-    const relogin = try notices.waitForSubstring("MCP server work requires login: ", notice_count);
-    const url2 = relogin[std.mem.find(u8, relogin, "http://").?..];
-    const redir2 = try extractQueryParam(arena, url2, "redirect_uri");
-    const state2 = try extractQueryParam(arena, url2, "state");
-    try hitCallbackUrl(
-        testing.io,
-        try arena.print("{s}?code=ok&state={s}&iss={s}", .{ redir2, state2, fake.baseUrl() }),
-    );
-    _ = try notices.waitForSubstring("MCP server work reconnected", notice_count);
-    try testing.expect(std.mem.find(u8, fake.requests()[relogin_len..], "initialize - -\n") != null);
-
-    const after_relogin = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"birds\"}");
-    try testing.expect(!after_relogin.is_error);
-    try testing.expectEqualStrings("found birds\n[image left out]", after_relogin.text);
-
-    // After interactive re-login, silent refresh must work again (refresh_failed was cleared).
-    {
-        const guard = fake.lock.lock(testing.io);
-        defer guard.unlock(testing.io);
-        fake.reject_refresh = false;
-        fake.required_token = "acc-2";
-    }
-    const refreshed_again = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"fish\"}");
-    try testing.expect(!refreshed_again.is_error);
-    try testing.expectEqualStrings("found fish\n[image left out]", refreshed_again.text);
 }
 
 test "MCP OAuth serializes concurrent refreshes across sessions and adopts disk tokens after refresh_failed" {

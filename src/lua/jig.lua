@@ -565,7 +565,7 @@ jig.compaction = { auto = true, reserve = 16384, keep_recent = 20000 }
 ---@field tools? string[] Raw server tool names to expose. Default exposes all tools.
 ---@field collapse? boolean Summarize the namespace in the Lua tool description. Defaults to true.
 ---@field visibility? "both"|"direct"|"lua"|"deferred" Where this server's tools are offered. Defaults to `"lua"`.
----@field description? string Short summary of what this server provides. Overrides the server's `initialize` `instructions`.
+---@field description? string Short summary of what this server provides. Overrides the server's own `instructions`.
 ---@field icon? string Opaque UI icon name inherited by every tool registered from this server.
 
 ---MCP servers by name. Jig connects in the background on startup. The first
