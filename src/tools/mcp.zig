@@ -6433,7 +6433,7 @@ test "a stdio MCP server delivers each event to the stream that requested it" {
 
         const expected: []const []const u8 = &.{ "active", doneEvent("1", "cats") };
         var cats = try io.concurrent(expectStdioEvents, .{ io, servers, "cats", expected });
-        errdefer cats.cancel(io) catch {}; // ziglint-ignore: Z026 -- the first failure is reported
+        errdefer cats.cancel(io) catch {};
         try expectStdioEvents(io, servers, "dogs", &.{ "active", doneEvent("1", "dogs") });
         try cats.await(io);
         servers.stop();

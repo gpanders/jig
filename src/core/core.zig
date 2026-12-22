@@ -24905,7 +24905,6 @@ test "after an interrupt, an event waits for the next prompt and comes before it
         try harness.interrupt();
         try harness.log.waitForRunEnds(1);
         harness.core.raise("", "bash", "job 1 ended");
-        // ziglint-ignore: Z026
         _ = try harness.roundTrip(.{ .status = .{} });
         harness.log.collect();
         try testing.expectEqual(0, harness.log.count(.post));

@@ -280,7 +280,7 @@ fn persistLocked(self: *Store, state: *const State) !void {
     var file_closed = false;
     errdefer {
         if (!file_closed) file.close(self.io);
-        dir.deleteFile(self.io, tmp_path) catch {}; // ziglint-ignore: Z026
+        dir.deleteFile(self.io, tmp_path) catch {};
     }
     try file.writeStreamingAll(self.io, buf.written());
     file.close(self.io);

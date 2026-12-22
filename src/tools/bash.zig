@@ -1084,7 +1084,6 @@ fn abortWhenStarted(dir: *tools.TestDir) void {
     const io = dir.tmp.io;
     for (0..3000) |_| {
         if (dir.tmp.dir.access(io, "started", .{})) |_| break else |_| {}
-        // ziglint-ignore: Z026
         std.Io.sleep(io, .fromMilliseconds(10), .awake) catch return;
     }
     dir.abort.set(io);

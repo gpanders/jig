@@ -2987,7 +2987,6 @@ pub fn create(self: *Journal, io: Io, dir: Io.Dir, id: []const u8, cwd: []const 
     );
     errdefer {
         file.close(io);
-        // ziglint-ignore: Z026
         dir.deleteFile(io, name) catch {};
         self.storage = .closed;
     }
@@ -3063,7 +3062,6 @@ pub fn createAgent(
     );
     errdefer {
         file.close(io);
-        // ziglint-ignore: Z026
         dir.deleteFile(io, path.items) catch {};
         self.storage = .closed;
     }
@@ -4164,7 +4162,6 @@ pub fn compressInPlace(self: *Journal, gpa: Allocator, dir: Io.Dir, path: []cons
     var committed = false;
     errdefer if (!committed) {
         staged.file.close(self.io);
-        // ziglint-ignore: Z026 -- best-effort staging file cleanup on error
         dir.deleteFile(self.io, staged.path) catch {};
     };
     const write_buffer = try gpa.alloc(u8, 65536);
@@ -4219,7 +4216,6 @@ fn inflateCompressed(self: *Journal) Error!void {
     var committed = false;
     errdefer if (!committed) {
         staged.file.close(self.io);
-        // ziglint-ignore: Z026 -- best-effort staging file cleanup on error
         comp.dir.deleteFile(self.io, staged.path) catch {};
     };
     var write_buffer: [65536]u8 = undefined;
@@ -5168,7 +5164,6 @@ fn materializeWith(
     ) catch return error.WriteFailed;
     errdefer {
         file.close(self.io);
-        // ziglint-ignore: Z026
         target.dir.deleteFile(self.io, name) catch {};
     }
     const guard = self.lock.lock(self.io);

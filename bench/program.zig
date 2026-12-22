@@ -150,7 +150,6 @@ fn prepareRun(
     const dir_name = try arena.print("jig-bench-{x}", .{rand});
     const work_rel = try Io.Dir.path.join(arena, &.{ dir_name, "work" });
     try tmp.createDirPath(io, work_rel);
-    // ziglint-ignore: Z026
     errdefer tmp.deleteTree(io, dir_name) catch {};
 
     const root = try tmp.realPathFileAlloc(io, dir_name, arena);

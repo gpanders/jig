@@ -56,7 +56,6 @@ fn run(h: *Harness, bytes: usize, comptime body: fn (*Context) anyerror!void) !R
     defer {
         dir.close(h.io);
         // A fixture that cannot be removed is not worth failing a benchmark over.
-        // ziglint-ignore: Z026
         cwd.deleteTree(h.io, fixture_dir) catch {};
     }
     try session.write(h.setup, h.io, dir, bytes);

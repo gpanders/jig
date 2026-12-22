@@ -867,7 +867,6 @@ pub const Registry = struct {
         var buffer: [256]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&buffer);
         const detail = if (diagnostics) |d| d.message() else "";
-        // ziglint-ignore: Z026
         writer.print(
             "the hook {s} failed in " ++ function ++ ": {s}",
             .{ hook.name, if (detail.len > 0) detail else @errorName(err) },
@@ -886,7 +885,6 @@ pub const Registry = struct {
         var buffer: [256]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&buffer);
         const detail = if (diagnostics) |d| d.message() else "";
-        // ziglint-ignore: Z026
         writer.print(
             "the converter {s} failed: {s}",
             .{ entry.name, if (detail.len > 0) detail else @errorName(err) },

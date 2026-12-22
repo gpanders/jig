@@ -1573,7 +1573,7 @@ test "loopback callback answers with the complete page or the failed page" {
     defer denied.deinit();
     const denied_url = try arena.print("{s}?error=access_denied&state={s}", .{ denied.redirect_uri, denied.state });
     var denied_fetch = try testing.io.concurrent(fetchLoopbackCallback, .{ reply_arena, testing.io, denied_url });
-    defer _ = denied_fetch.cancel(testing.io) catch {}; // ziglint-ignore: Z026 -- the reply is checked after await
+    defer _ = denied_fetch.cancel(testing.io) catch {};
     try testing.expectError(error.OAuth, denied.waitAndExchange(arena, 10_000, .fromSeconds(5), &diagnostics));
     const failed = try denied_fetch.await(testing.io);
     try testing.expectEqual(std.http.Status.bad_request, failed.status);
@@ -1585,7 +1585,7 @@ test "loopback callback answers with the complete page or the failed page" {
     defer missing.deinit();
     const missing_url = try arena.print("{s}?state={s}", .{ missing.redirect_uri, missing.state });
     var missing_fetch = try testing.io.concurrent(fetchLoopbackCallback, .{ reply_arena, testing.io, missing_url });
-    defer _ = missing_fetch.cancel(testing.io) catch {}; // ziglint-ignore: Z026 -- the reply is checked after await
+    defer _ = missing_fetch.cancel(testing.io) catch {};
     try testing.expectError(error.OAuth, missing.waitAndExchange(arena, 10_000, .fromSeconds(5), &diagnostics));
     const missing_reply = try missing_fetch.await(testing.io);
     try testing.expectEqual(std.http.Status.bad_request, missing_reply.status);
@@ -1598,7 +1598,7 @@ test "loopback callback answers with the complete page or the failed page" {
         .{ granted.redirect_uri, granted.state, fake.baseUrl() },
     );
     var granted_fetch = try testing.io.concurrent(fetchLoopbackCallback, .{ reply_arena, testing.io, granted_url });
-    defer _ = granted_fetch.cancel(testing.io) catch {}; // ziglint-ignore: Z026 -- the reply is checked after await
+    defer _ = granted_fetch.cancel(testing.io) catch {};
     _ = try granted.waitAndExchange(arena, 10_000, .fromSeconds(5), &diagnostics);
     const complete = try granted_fetch.await(testing.io);
     try testing.expectEqual(std.http.Status.ok, complete.status);

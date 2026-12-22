@@ -2513,7 +2513,7 @@ test "built jig with --log-file writes structured HTTP and retry logs" {
     };
 
     var task = try io.concurrent(Server.run, .{ &listener, io });
-    defer task.cancel(io) catch {}; // ziglint-ignore: Z026
+    defer task.cancel(io) catch {};
 
     try tc.writeInit(try arena.print(
         \\jig.providers["demo"] = {{

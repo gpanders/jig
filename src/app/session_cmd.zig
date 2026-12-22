@@ -94,11 +94,9 @@ pub fn command(
     var stdin = Io.File.stdin().readerStreaming(io, &in_buf);
     var out_buf: [8192]u8 = undefined;
     var stdout = Io.File.stdout().writerStreaming(io, &out_buf);
-    // ziglint-ignore: Z026
     defer stdout.interface.flush() catch {};
     var err_buf: [2048]u8 = undefined;
     var stderr = Io.File.stderr().writerStreaming(io, &err_buf);
-    // ziglint-ignore: Z026
     defer stderr.interface.flush() catch {};
 
     var ctx: Context = .{

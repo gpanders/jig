@@ -2277,7 +2277,6 @@ fn stopFakeCore(
     task: *Io.Future(void),
 ) void {
     stopping.store(true, .release);
-    // ziglint-ignore: Z026
     if (addr.connect(io)) |conn| conn.close(io) else |_| {}
     task.cancel(io);
 }

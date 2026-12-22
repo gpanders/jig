@@ -1430,7 +1430,7 @@ test "callTracking clears pre-subscribe resync when subscribe succeeds" {
     };
 
     var srv_future = try io.concurrent(Server.run, .{ io, &server });
-    defer srv_future.cancel(io) catch {}; // ziglint-ignore: Z026
+    defer srv_future.cancel(io) catch {};
 
     const conn = try Conn.connect(testing.allocator, io, sock_path);
     defer conn.close();

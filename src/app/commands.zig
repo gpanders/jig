@@ -21,7 +21,6 @@ pub fn authCommand(
 ) !u8 {
     var out_buffer: [256]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(io, &out_buffer);
-    // ziglint-ignore: Z026 -- best-effort stdout flush on command exit
     defer out.interface.flush() catch {};
     const path = auth.filePath(arena, env) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

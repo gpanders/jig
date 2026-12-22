@@ -1273,7 +1273,8 @@ pub fn permit(
     return error.SandboxDenied;
 }
 
-pub fn fail(arena: Allocator, comptime fmt: []const u8, args: anytype) Result { // ziglint-ignore: Z023
+// ziglint-ignore: Z023 -- the format follows the allocator, as in std
+pub fn fail(arena: Allocator, comptime fmt: []const u8, args: anytype) Result {
     const text = arena.print(fmt, args) catch "out of memory";
     return plainResult(arena, text, true);
 }

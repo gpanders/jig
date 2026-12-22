@@ -6697,7 +6697,6 @@ pub const Tui = struct {
         const temp_path = self.writePromptTempFile(arena) catch |err| {
             return self.note(self.pane.feed, .err, try arena.print("Could not create temporary file: {t}", .{err}));
         };
-        // ziglint-ignore: Z026
         defer std.Io.Dir.cwd().deleteFile(self.io, temp_path) catch {};
 
         const ok = try self.runExternalEditor(arena, editor_cmd, temp_path);

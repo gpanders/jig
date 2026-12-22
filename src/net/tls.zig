@@ -753,7 +753,7 @@ test "Stream transfers multi-record payload over loopback TCP with P-521 CA" {
     };
 
     var task = try io.concurrent(ServerTask.run, .{ &listener, io, payload });
-    defer task.cancel(io) catch {}; // ziglint-ignore: Z026
+    defer task.cancel(io) catch {};
 
     var trust: TrustStore = undefined;
     try trust.initPem(test_p521_root_pem);
@@ -821,7 +821,7 @@ test "tls.Stream reports TlsConnectionTruncated on abrupt TCP EOF" {
     };
 
     var task = try io.concurrent(ServerTask.run, .{ &listener, io });
-    defer task.cancel(io) catch {}; // ziglint-ignore: Z026
+    defer task.cancel(io) catch {};
 
     var trust: TrustStore = undefined;
     try trust.initPem(test_p521_root_pem);

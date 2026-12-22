@@ -92,7 +92,7 @@ pub fn resolveWithIo(
     var buffer: [32]HostName.LookupResult = undefined;
     var queue: Io.Queue(HostName.LookupResult) = .init(&buffer);
     var lookup = io.async(HostName.lookup, .{ host_name, io, &queue, .{ .port = port } });
-    defer lookup.cancel(io) catch {}; // ziglint-ignore: Z026
+    defer lookup.cancel(io) catch {};
     var len: usize = 0;
     while (queue.getOne(io)) |result| switch (result) {
         .address => |address| if (len < out.len) {
@@ -1112,7 +1112,7 @@ test "http.Client performs GET and POST over plain HTTP with keep-alive reuse" {
 
     var accepted_count: u32 = 0;
     var task = try io.concurrent(Server.run, .{ &listener, io, &accepted_count });
-    defer task.cancel(io) catch {}; // ziglint-ignore: Z026
+    defer task.cancel(io) catch {};
 
     var client: Client = .{ .allocator = testing.allocator, .io = io };
     defer client.deinit();
@@ -1186,7 +1186,7 @@ test "http.Client pools a connection only after a complete response" {
 
     var accepted: u32 = 0;
     var task = try io.concurrent(Server.run, .{ &listener, io, &accepted });
-    defer task.cancel(io) catch {}; // ziglint-ignore: Z026
+    defer task.cancel(io) catch {};
 
     var client: Client = .{ .allocator = testing.allocator, .io = io };
     defer client.deinit();
@@ -1251,7 +1251,7 @@ test "http.Client performs HTTPS POST and chunked streaming over P-521 root CA" 
     };
 
     var task = try io.concurrent(Server.run, .{ &listener, io });
-    defer task.cancel(io) catch {}; // ziglint-ignore: Z026
+    defer task.cancel(io) catch {};
 
     var trust: tls.TrustStore = undefined;
     try trust.initPem(tls.test_p521_root_pem);
@@ -1362,7 +1362,7 @@ test "http.Client detects truncated Content-Length and does not block in Request
     };
 
     var task = try io.concurrent(Server.run, .{ &listener, io });
-    defer task.cancel(io) catch {}; // ziglint-ignore: Z026
+    defer task.cancel(io) catch {};
 
     var client: Client = .{ .allocator = testing.allocator, .io = io };
     defer client.deinit();
@@ -1449,7 +1449,7 @@ test "http.Client handles HEAD, 204, unsupported encoding, and too many 1xx resp
     };
 
     var task = try io.concurrent(Server.run, .{ &listener, io });
-    defer task.cancel(io) catch {}; // ziglint-ignore: Z026
+    defer task.cancel(io) catch {};
 
     var client: Client = .{ .allocator = testing.allocator, .io = io };
     defer client.deinit();
@@ -1530,7 +1530,7 @@ test "http.Client reuses HTTPS keep-alive connections and rejects truncated clos
 
     var accepted: u32 = 0;
     var task = try io.concurrent(Server.run, .{ &listener, io, &accepted });
-    defer task.cancel(io) catch {}; // ziglint-ignore: Z026
+    defer task.cancel(io) catch {};
 
     var trust: tls.TrustStore = undefined;
     try trust.initPem(tls.test_p521_root_pem);
@@ -1598,7 +1598,7 @@ test "http.Client sets TCP keepalive and outbound retransmit timeout on connecti
     };
 
     var task = try io.concurrent(Server.run, .{ &listener, io });
-    defer task.cancel(io) catch {}; // ziglint-ignore: Z026
+    defer task.cancel(io) catch {};
 
     var client: Client = .{ .allocator = testing.allocator, .io = io };
     defer client.deinit();
@@ -1671,7 +1671,7 @@ test "http.Client evicts server-closed idle connection before reuse" {
     var accepted: u32 = 0;
     var first_closed: Io.Event = .unset;
     var task = try io.concurrent(Server.run, .{ &listener, io, &accepted, &first_closed });
-    defer task.cancel(io) catch {}; // ziglint-ignore: Z026
+    defer task.cancel(io) catch {};
 
     var client: Client = .{ .allocator = testing.allocator, .io = io };
     defer client.deinit();
@@ -1757,7 +1757,7 @@ fn expectTlsCloseNotifyEviction(io: Io, delayed: bool) !void {
     defer {
         send_close.set(io);
         done.set(io);
-        task.cancel(io) catch {}; // ziglint-ignore: Z026
+        task.cancel(io) catch {};
     }
 
     var trust: tls.TrustStore = undefined;
@@ -1852,7 +1852,7 @@ test "http.Client evicts pooled connections past max_idle_age" {
     var task = try io.concurrent(Server.run, .{ &listener, io, &accepted, &done });
     defer {
         done.set(io);
-        task.cancel(io) catch {}; // ziglint-ignore: Z026
+        task.cancel(io) catch {};
     }
 
     var client: Client = .{
@@ -1950,7 +1950,7 @@ test "http.Client with resolveWithIo connects to a host name that the Io resolve
         var listener = try mar.AnyNetworkControl.hostIp4(0, 8080).listen(io, .{});
         defer listener.deinit(io);
         var task = try io.concurrent(servePong, .{ &listener, io });
-        defer task.cancel(io) catch {}; // ziglint-ignore: Z026
+        defer task.cancel(io) catch {};
 
         var client: Client = .{
             .allocator = testing.allocator,

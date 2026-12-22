@@ -203,7 +203,6 @@ pub const Watch = struct {
         errdefer {
             process.stdin.?.close(io);
             process.stdin = null;
-            // ziglint-ignore: Z026
             _ = process.wait(io) catch {};
         }
         const stdout = process.stdout.?;

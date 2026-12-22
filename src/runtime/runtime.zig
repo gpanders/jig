@@ -196,7 +196,6 @@ pub const Socket = struct {
         var server = try address.listen(io, .{});
         errdefer {
             server.deinit(io);
-            // ziglint-ignore: Z026
             Io.Dir.cwd().deleteFile(io, path) catch {};
         }
         return serve(gpa, io, server, options, path);
