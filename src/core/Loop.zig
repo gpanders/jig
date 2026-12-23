@@ -1171,7 +1171,7 @@ pub const Node = struct {
     state: State = .idle,
     /// How and when its last run in this core ended. Null before then.
     ended: ?Ended = null,
-    /// Whether the agent was last seen quiescent (no run, no running jobs, no pending input).
+    /// Whether the agent was quiescent when the actions were last published.
     quiescent: bool = true,
     /// The first error of its current or last run.
     failure: ?[]const u8 = null,
@@ -2881,7 +2881,7 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
         buffer[count] = actions.compact;
         count += 1;
     }
-    if (!agent.machine().quiescent()) {
+    if (!self.tree.subtreeQuiescent(agent.number)) {
         buffer[count] = actions.stop;
         count += 1;
     }
@@ -2892,7 +2892,10 @@ fn publish(self: *Loop) void {
     self.tree.lockPointers();
     defer self.tree.unlockPointers();
     var all = self.tree.iterate();
-    while (all.next()) |agent| self.publishFor(agent, false);
+    while (all.next()) |agent| {
+        agent.quiescent = agent.machine().quiescent();
+        self.publishFor(agent, false);
+    }
 }
 
 fn publishForced(self: *Loop) void {
@@ -3008,8 +3011,8 @@ fn runAction(
         return ran;
     }
     if (std.mem.eql(u8, name, actions.stop.name)) {
-        if (agent.machine().quiescent()) return false;
-        agent.return_to = caller_serial;
+        if (self.tree.subtreeQuiescent(agent.number)) return false;
+        if (!agent.machine().quiescent()) agent.return_to = caller_serial;
         self.stopAgent(agent);
         return true;
     }
@@ -3060,7 +3063,8 @@ fn stateOf(agent: *const Node) Node.State {
 }
 
 /// Sends the activity and actions of `agent` when its activity, state or
-/// quiescence changed.
+/// quiescence changed. A change in quiescence also changes the actions of
+/// the agents above it.
 fn showState(self: *Loop, agent: *Node) void {
     const now = stateOf(agent);
     const now_quiescent = agent.machine().quiescent();
@@ -3072,6 +3076,9 @@ fn showState(self: *Loop, agent: *Node) void {
     agent.quiescent = now_quiescent;
     if (activity_changed) self.sendAgent(agent);
     if (state_changed or quiescence_changed) self.publishFor(agent, false);
+    if (!quiescence_changed) return;
+    var above = self.tree.parent(agent.number);
+    while (above) |number| : (above = self.tree.parent(number)) self.publishFor(self.tree.node(number), false);
 }
 
 fn showStates(self: *Loop) void {

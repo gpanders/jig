@@ -112,7 +112,7 @@ table.insert(event.options.keys, {
 Core actions are available only in specific states:
 
 - `interrupt` (`ctrl+c`, `esc`): available during an active run or while an extension action's function runs. Stops the active run and returns queued prompts to the editor, while background jobs and child agents keep running.
-- `stop` (unbound): available while the agent runs or has running jobs. Ends the run and stops the agent's jobs. Stopping a job that waits for another agent stops that agent too. The agent's queued prompts return to the editor.
+- `stop` (unbound): available while the agent or an agent below it runs or has running jobs. Ends their runs and stops their jobs. The agent's queued prompts return to the editor.
 - `recall` (`alt+up`): available while the user's prompts are queued. Returns them to the editor while the run continues. Messages from other agents stay in the queue.
 - `send_now` (`alt+enter` when editor is empty): available while prompts are queued during an active run. Interrupts the current turn without a notice and sends queued prompts immediately in the same run.
 - `compact` (unbound): available while idle with a usable model. Accepts `{ instructions = "..." }` to guide the summary:

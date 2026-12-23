@@ -58,7 +58,7 @@ jig = {}
 ---@field stop fun(options?: jig.StopOptions): string?, string? Stops `options.agent` (defaulting to this context's agent), every busy agent below it, and their jobs, returning the result text (including any returned queued prompts), or nil and an error string.
 ---@field jobs jig.Jobs Read-only access to background jobs started by the calling agent.
 ---@field after? fun(seconds: number, fn: fun(ctx: jig.Context)): jig.Timer Schedules `fn(ctx)` once after `seconds` with a context for this agent. Present only when `ctx.agent` is set.
----@field actions? table<string, jig.Action|table<string, jig.Action>> Read-only core and extension actions available to this agent: `interrupt` while a run is active, `stop` while the agent runs or has running jobs, `recall` while the user's prompts are queued, `send_now` while prompts are queued during an active run, `compact` while idle with a usable model, and actions registered with `jig.action`. Nil when the context has no agent.
+---@field actions? table<string, jig.Action|table<string, jig.Action>> Read-only core and extension actions available to this agent: `interrupt` while a run is active, `stop` while the agent or an agent below it runs or has running jobs, `recall` while the user's prompts are queued, `send_now` while prompts are queued during an active run, `compact` while idle with a usable model, and actions registered with `jig.action`. Nil when the context has no agent.
 ---@field calls? jig.RunningCall[] Read-only list of this agent's running calls, in the order they started. Nil when the context has no agent.
 ---@field emit fun(namespace: string, name: string, event?: table): table Emits an extension event (`namespace .. "." .. name`) with this context and returns `event`.
 

@@ -10175,6 +10175,29 @@ test "restart pauses a multi-turn child agent at turn boundary and resumes it wi
         try tmp.dir.writeFile(io, .{ .sub_path = root_file, .data = root_at_exec });
         try tmp.dir.writeFile(io, .{ .sub_path = child_file, .data = child_at_exec });
 
+        {
+            const journal = try testing.allocator.create(Journal);
+            var saved = try journal.open(testing.allocator, io, tmp.dir, sid, null);
+            defer saved.deinit(testing.allocator);
+            var options = testOptions(&.{});
+            options.session_id = sid;
+            options.session_dir = tmp.dir;
+            options.journal = journal;
+            options.history = saved.history;
+            options.posts = saved.posts;
+            saved.history = .empty;
+            var idle: Harness = undefined;
+            try idle.initOptions(io, &.{}, options);
+            defer idle.deinit();
+            const child = try arena.print("{s}/1", .{sid});
+            try waitStopAction(&idle, child, true);
+            try tmp.dir.deleteFile(io, child_file);
+            idle.core.resumeRun(false);
+            try waitStopAction(&idle, child, false);
+        }
+        try tmp.dir.writeFile(io, .{ .sub_path = root_file, .data = root_at_exec });
+        try tmp.dir.writeFile(io, .{ .sub_path = child_file, .data = child_at_exec });
+
         const resumed_journal = try testing.allocator.create(Journal);
         var opened = try resumed_journal.open(testing.allocator, io, tmp.dir, sid, null);
         defer opened.deinit(testing.allocator);
@@ -12614,6 +12637,22 @@ fn waitForStop(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocato
 }
 
 /// Waits until the actions of the core that can run now are `names`.
+/// Waits until the `stop` action is available on `agent`, or is not.
+fn waitStopAction(harness: *Harness, agent: []const u8, wanted: bool) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    for (0..2000) |_| {
+        _ = arena_state.reset(.retain_capacity);
+        const list = try harness.core.actionList(arena_state.allocator(), agent);
+        const found = for (list) |hint| {
+            if (std.mem.eql(u8, hint.name, "stop")) break true;
+        } else false;
+        if (found == wanted) return;
+        try std.Io.sleep(harness.io, .fromMilliseconds(1), .awake);
+    }
+    return error.Timeout;
+}
+
 fn expectActions(harness: *Harness, names: []const []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -18707,6 +18746,32 @@ fn stopRequest(io: std.Io, unload: Core.Unload) !void {
     try harness.waitQuiescent(UnloadDir.sid);
     try testing.expectEqual(0, jobs.running());
     try testing.expectEqual(4, harness.script.count());
+}
+
+test "stop is available on a quiescent agent while an agent below it is busy" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var harness: Harness = undefined;
+        try harness.init(io, &.{
+            .{ .text = &.{"working"}, .wait_for_abort = true, .prompt = "first" },
+        });
+        defer harness.deinit();
+
+        try expectActions(&harness, &.{"compact"});
+        const spawned = harness.core.spawnFrom(arena, harness.core.id, "one", null, "first", null);
+        try harness.script.waitForStep(0);
+        try testing.expect(harness.inspect(harness.core.id).quiescent);
+        try expectActions(&harness, &.{ "compact", "stop" });
+
+        try testing.expectEqual(.ok, try harness.roundTrip(try runAction("stop", "")));
+        try harness.waitQuiescent(spawned.ok.agent);
+        try expectActions(&harness, &.{"compact"});
+    }
 }
 
 test "spawnFrom and agent__spawn accept optional cwd and reject invalid directories" {

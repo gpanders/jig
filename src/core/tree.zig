@@ -171,6 +171,15 @@ pub fn Tree(comptime Node: type) type {
             return false;
         }
 
+        /// Whether agent `number` and every agent below it are quiescent.
+        pub fn subtreeQuiescent(self: *const Self, number: u32) bool {
+            if (!self.agent(number).quiescent()) return false;
+            for (self.children.items) |*child| {
+                if (!child.machine.quiescent() and self.isBelow(child.number, number)) return false;
+            }
+            return true;
+        }
+
         /// Advances agent `number` through `event` and appends its commands
         /// to `out`.
         pub fn handle(self: *Self, number: u32, event: Agent.Event, out: *Agent.Commands) void {
@@ -373,6 +382,20 @@ test "an agent's depth is the number of agents above it" {
     try testing.expectEqual(0, tree.depth(0));
     try testing.expectEqual(1, tree.depth(1));
     try testing.expectEqual(2, tree.depth(2));
+}
+
+test "a subtree is quiescent when every agent in it is" {
+    var tree: Test = .init(0, 3);
+    defer tree.deinit(testing.allocator);
+    try testing.expect(tree.subtreeQuiescent(0));
+    try tree.reserve(testing.allocator);
+    tree.restore(1, 0, 1, 3);
+    _ = try spawnBusy(&tree, 2, 1, .{});
+    try tree.reserve(testing.allocator);
+    tree.restore(3, 0, 3, 3);
+    try testing.expect(tree.agent(0).quiescent());
+    for ([_]u32{ 0, 1, 2 }) |number| try testing.expect(!tree.subtreeQuiescent(number));
+    try testing.expect(tree.subtreeQuiescent(3));
 }
 
 test "a spawn below an agent at the depth limit is refused" {
