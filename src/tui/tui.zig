@@ -651,8 +651,7 @@ pub const Tui = struct {
         self.syncGraphicsCaps();
         if (self.vx.caps.clipboard) try self.vx.setClipboardPasteEvents(writer, true);
         self.screen.palette = &self.palette;
-        if (self.vx.caps.rgb) self.queryPalette(writer);
-        try self.syncTerminalColors(writer);
+        try self.applyTerminalColors(writer);
         self.signal_resize = !self.vx.state.in_band_resize;
         if (self.signal_resize) {
             try self.loop.installResizeHandler();
@@ -716,6 +715,11 @@ pub const Tui = struct {
         }
         if (self.vx.caps.clipboard) try self.vx.setClipboardPasteEvents(writer, true);
         try self.syncTerminalColors(writer);
+    }
+
+    fn applyTerminalColors(self: *Tui, writer: *std.Io.Writer) !void {
+        try self.syncTerminalColors(writer);
+        if (self.vx.caps.rgb) self.queryPalette(writer);
     }
 
     fn syncTerminalColors(self: *Tui, writer: *std.Io.Writer) !void {
@@ -3532,7 +3536,7 @@ pub const Tui = struct {
             self.look_arena = next_look_arena;
             const next_normal = self.screen.look.theme.role(.normal);
             if (self.opened and !std.meta.eql(prev_normal, next_normal)) {
-                try self.syncTerminalColors(self.tty.writer());
+                try self.applyTerminalColors(self.tty.writer());
             }
         }
         if (options.thinking != self.options.thinking) {
@@ -13762,6 +13766,42 @@ test "syncTerminalColors applies RGB normal colors via OSC 10/11 and restores de
     try testing.expect(std.mem.find(u8, out.written(), "\x1b]11;rgb:2e2e/3434/4040\x1b\\") != null);
     try testing.expect(tui.vx.state.changed_default_fg);
     try testing.expect(tui.vx.state.changed_default_bg);
+}
+
+test "applyTerminalColors queries the palette after it sets or resets the theme's colors" {
+    const tui = try Tui.init(testing.allocator, testing.io);
+    defer tui.deinit();
+    var env_map: std.process.Environ.Map = .init(testing.allocator);
+    defer env_map.deinit();
+    tui.vx = try vaxis.init(testing.io, testing.allocator, &env_map, .{});
+    defer {
+        var discard: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer discard.deinit();
+        tui.vx.deinit(testing.allocator, &discard.writer);
+    }
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+
+    tui.vx.caps.rgb = true;
+    try tui.useOptions("{\"theme\":{\"roles\":{\"normal\":{\"bg\":\"#2e3440\"}}}}");
+    try tui.applyTerminalColors(&out.writer);
+    try testing.expectStringStartsWith(
+        out.written(),
+        "\x1b]11;rgb:2e2e/3434/4040\x1b\\" ++ vaxis.ctlseqs.osc11_query,
+    );
+
+    out.clearRetainingCapacity();
+    try tui.useOptions("{}");
+    try tui.applyTerminalColors(&out.writer);
+    try testing.expectStringStartsWith(
+        out.written(),
+        vaxis.ctlseqs.osc11_reset ++ vaxis.ctlseqs.osc11_query,
+    );
+
+    out.clearRetainingCapacity();
+    tui.vx.caps.rgb = false;
+    try tui.applyTerminalColors(&out.writer);
+    try testing.expectEqualStrings("", out.written());
 }
 
 test "the wheel scrolls the transcript" {
