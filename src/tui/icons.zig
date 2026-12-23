@@ -1190,7 +1190,7 @@ const spinner_frame_svgs: [spinner_frame_count][]const u8 = blk: {
     var svgs: [spinner_frame_count][]const u8 = undefined;
     const cx: f64 = 12.0;
     const cy: f64 = 12.0;
-    const r: f64 = 10.0;
+    const r: f64 = 8.4;
     const span: f64 = std.math.tau * 2.0 / 3.0;
     for (0..spinner_frame_count) |i| {
         const start = std.math.tau * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(spinner_frame_count));
@@ -1201,9 +1201,9 @@ const spinner_frame_svgs: [spinner_frame_count][]const u8 = blk: {
         const ey = cy + r * @sin(end);
         svgs[i] = std.fmt.comptimePrint(
             "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" " ++
-                "stroke-width=\"2.8\" stroke-linecap=\"round\">" ++
-                "<path d=\"M{d:.3} {d:.3}A10.0 10.0 0 1 1 {d:.3} {d:.3}\"/></svg>",
-            .{ sx, sy, ex, ey },
+                "stroke-width=\"2.5\" stroke-linecap=\"round\">" ++
+                "<path d=\"M{d:.3} {d:.3}A{d:.1} {d:.1} 0 1 1 {d:.3} {d:.3}\"/></svg>",
+            .{ sx, sy, r, r, ex, ey },
         );
     }
     break :blk svgs;
