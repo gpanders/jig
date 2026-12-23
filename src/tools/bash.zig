@@ -43,7 +43,8 @@ pub const Args = struct {
         .max = 1800,
     }) = null,
     cwd: ?schema.String(.{
-        .description = "The working directory of the command. Default: the working directory of the session.",
+        .description = "The working directory of the command (supports leading ~). " ++
+            "Default: the working directory of the session.",
     }) = null,
 };
 
