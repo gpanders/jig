@@ -71,16 +71,23 @@ ending: bool = false,
 unload_pending: bool = false,
 /// The worker tasks that the loop started (runs, jobs and UI attach).
 workers: Workers = .{},
+/// Tasks running `agent_quiescent` hooks, kept separate from `workers` so
+/// yielding hooks do not block `agent_update` (`cwd`) or restarts.
+quiescent_workers: Workers = .{},
 /// Tasks started by idle cache warming, kept separate from `workers` so
 /// waiting warm timers do not block `agent_update` (`cwd`) or reload reclamation.
 warm_workers: Workers = .{},
-/// Wait task group for per-agent quiescent idle compression, kept separate from
-/// `workers` so waiting timers do not block restart safe points or reload reclamation.
+/// Wait task group for per-agent quiescent idle compression and shutdown grace
+/// timers, kept separate from `workers` so waiting timers do not block restart
+/// safe points or reload reclamation.
 idle_group: std.Io.Group = .init,
 /// The agent whose `change_directory` hooks for an `agent_update` (`cwd`) run.
 moving: ?*Node = null,
 /// Separate latch for `agent_update` (`cwd`) hooks so interrupting a run does not cut them.
 change_dir_abort: Latch = .{},
+/// Separate latch for `agent_quiescent` hooks, set only after the shutdown grace
+/// period expires.
+quiescent_abort: Latch = .{},
 /// The functions of actions that run.
 functions: u32 = 0,
 /// The replies that handlers of dialogs, other than those of the core, have
@@ -96,6 +103,16 @@ next_action: u32 = 1,
 catalog: Core.CatalogState = .idle,
 warmer: CacheWarmer = .{},
 idle_timer: IdleTimer = .{},
+quiescent_grace: GraceTimer = .{},
+
+/// Grace period given to running `agent_quiescent` hooks before core shutdown
+/// aborts them.
+pub const quiescent_grace_ns: u64 = 2 * std.time.ns_per_s;
+
+const GraceTimer = struct {
+    generation: u64 = 0,
+    cancel: ?*Core.WarmCancel = null,
+};
 
 const IdleTimer = struct {
     generation: u64 = 0,
@@ -1751,7 +1768,16 @@ pub fn main(core: *Core, root: *Session) void {
                 _ = ensureFreshPlace(moved);
                 self.wakeHeld();
             },
-            .quiescent_hooks_ran => self.workers.ended(),
+            .quiescent_hooks_ran => {
+                self.quiescent_workers.ended();
+                if (self.quiescent_workers.idle()) self.disarmQuiescentGrace();
+            },
+            .quiescent_grace_expired => |generation| {
+                if (generation == self.quiescent_grace.generation) {
+                    self.clearQuiescentGrace();
+                    if (!self.quiescent_workers.idle()) self.quiescent_abort.set(core.io);
+                }
+            },
             .stale => |serial| self.resync(serial),
             .marked => |serial| if (self.removeRestartMark(serial) and self.restarting_marks.items.len == 0) {
                 self.restarting_requester = null;
@@ -1911,11 +1937,13 @@ pub fn main(core: *Core, root: *Session) void {
     }
     self.disarmCacheWarm();
     self.disarmIdleCompress();
+    self.disarmQuiescentGrace();
     self.warm_workers.await(core.io);
     self.idle_group.await(core.io) catch |err| switch (err) {
         error.Canceled => unreachable,
     };
     self.workers.await(core.io);
+    self.quiescent_workers.await(core.io);
     self.flushSurfaces();
     assert(!self.anyRuns());
     var all = self.tree.iterate();
@@ -1944,8 +1972,9 @@ fn shouldContinue(self: *Loop) bool {
     self.failUiActions(true);
     if (self.warmer.cancel != null) self.disarmCacheWarm();
     if (self.idle_timer.cancel != null) self.disarmIdleCompress();
+    if (!self.quiescent_workers.idle()) self.armQuiescentGrace();
     if (self.anyRuns() or self.functions > 0 or self.deliveries > 0 or
-        !self.workers.idle() or !self.warm_workers.idle())
+        !self.workers.idle() or !self.warm_workers.idle() or !self.quiescent_workers.idle())
     {
         return true;
     }
@@ -2873,6 +2902,10 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
             buffer[count] = actions.interrupt;
             count += 1;
         }
+        if (!self.tree.subtreeQuiescent(agent.number)) {
+            buffer[count] = actions.stop;
+            count += 1;
+        }
         return buffer[0..count];
     }
     if (agent.queued.items.len > 0) {
@@ -2900,20 +2933,21 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
 }
 
 fn publish(self: *Loop) void {
+    self.publishAll(false);
+}
+
+fn publishForced(self: *Loop) void {
+    self.publishAll(true);
+}
+
+fn publishAll(self: *Loop, force: bool) void {
     self.tree.lockPointers();
     defer self.tree.unlockPointers();
     var all = self.tree.iterate();
     while (all.next()) |agent| {
         agent.quiescent = agent.machine().quiescent();
-        self.publishFor(agent, false);
+        self.publishFor(agent, force);
     }
-}
-
-fn publishForced(self: *Loop) void {
-    self.tree.lockPointers();
-    defer self.tree.unlockPointers();
-    var all = self.tree.iterate();
-    while (all.next()) |agent| self.publishFor(agent, true);
 }
 
 fn publishFor(self: *Loop, agent: *Node, force: bool) void {
@@ -3073,9 +3107,8 @@ fn stateOf(agent: *const Node) Node.State {
     return if (isBusy(agent)) .running else .idle;
 }
 
-/// Sends the activity and actions of `agent` when its activity, state or
-/// quiescence changed. A change in quiescence also changes the actions of
-/// the agents above it.
+/// Sends `agent`'s activity and actions when its activity, state, or
+/// quiescence changed. A quiescence change also updates ancestor agents' actions.
 fn showState(self: *Loop, agent: *Node) void {
     const now = stateOf(agent);
     const now_quiescent = agent.machine().quiescent();
@@ -3751,7 +3784,7 @@ fn ensureFreshPlace(agent: *Node) bool {
 }
 
 fn maybeReclaimReload(self: *Loop) void {
-    if (!self.has_retired_reload or !self.atSafePointWith(true)) return;
+    if (!self.has_retired_reload or !self.atSafePointWith(true) or !self.quiescent_workers.idle()) return;
     const reload = self.core.reload orelse {
         self.has_retired_reload = false;
         return;
@@ -4527,6 +4560,7 @@ fn sendJobs(self: *Loop, peer: Peer) void {
 }
 
 fn greet(self: *Loop, ui: Peer) void {
+    self.sendJobs(ui);
     {
         self.clients.subscriptions.lockPointers();
         defer self.clients.subscriptions.unlockPointers();
@@ -4537,7 +4571,6 @@ fn greet(self: *Loop, ui: Peer) void {
             self.replayTo(ui, agent, null, null, subscription.stream);
         }
     }
-    self.sendJobs(ui);
     self.sendEvents(ui);
 }
 
@@ -5763,11 +5796,17 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
 }
 
 /// Runs the `agent_quiescent` hooks on a worker. `agent` does not wait for
-/// them.
+/// them. Skipped when the core is shutting down or force-restarting.
 fn runQuiescentHooks(self: *Loop, agent: *Node) void {
+    if (self.ending or self.tree.stopping or self.restart_forced) return;
     const core = self.core;
     if (!core.currentRegistry().hasAgentQuiescent()) return;
-    self.workers.start(core.io, workQuiescent, .{ core, agent.id, agent.session.require().notifier() }) catch {
+    self.quiescent_workers.start(core.io, workQuiescent, .{
+        core,
+        agent.id,
+        agent.session.require().notifier(),
+        &self.quiescent_abort,
+    }) catch {
         self.sendNoticeTo(agent, .err, "Cannot run the agent_quiescent hooks");
     };
 }
@@ -6007,12 +6046,13 @@ fn workBatch(agent: *Node, ref: Borrowed(*Session).Ref) void {
 }
 
 fn workStart(core: *Core, agent: *Node, notify: tools.Notify, run: tools.Context.Metadata, spawned: bool) void {
-    if (spawned) core.currentRegistry().agentSpawn(run, agent.abort, notify);
-    core.currentRegistry().runStart(run, agent.abort, notify);
+    const registry = core.currentRegistry();
+    if (spawned) registry.agentSpawn(run, agent.abort, notify);
+    if (!agent.abort.isSet()) registry.runStart(run, agent.abort, notify);
     core.events.putUncancelable(core.io, .{ .started = agent }) catch unreachable;
 }
 
-fn workQuiescent(core: *Core, agent_id: []const u8, notify: tools.Notify) void {
+fn workQuiescent(core: *Core, agent_id: []const u8, notify: tools.Notify, abort: *const Latch) void {
     defer core.events.putUncancelable(core.io, .quiescent_hooks_ran) catch unreachable;
     var arena_state: std.heap.ArenaAllocator = .init(core.gpa);
     defer arena_state.deinit();
@@ -6020,7 +6060,7 @@ fn workQuiescent(core: *Core, agent_id: []const u8, notify: tools.Notify) void {
         return notify.send(notify.ctx, .err, "out of memory; the agent_quiescent hooks did not run");
     const seen = entered orelse return;
     defer core.leave(seen.place);
-    core.currentRegistry().agentQuiescent(seen.metadata, notify);
+    core.currentRegistry().agentQuiescent(seen.metadata, abort, notify);
 }
 
 fn workBeforeEnd(core: *Core, agent: *Node, notify: tools.Notify, run: tools.Context.Metadata) void {
@@ -6317,6 +6357,7 @@ fn stop(self: *Loop) void {
     self.failUiActions(true);
     self.disarmCacheWarm();
     self.change_dir_abort.set(core.io);
+    if (!self.quiescent_workers.idle()) self.armQuiescentGrace();
     self.abortAll();
     if (core.caller) |caller| caller.stop(caller.ctx);
     self.interruptStopped(self.tree.stop(null));
@@ -6965,6 +7006,44 @@ fn onWarmPinged(self: *Loop, result: Core.WarmResult) void {
     self.scheduleCacheWarm();
 }
 
+fn clearQuiescentGrace(self: *Loop) void {
+    if (self.quiescent_grace.cancel) |cancel| {
+        cancel.release(self.core.gpa);
+        self.quiescent_grace.cancel = null;
+    }
+}
+
+fn disarmQuiescentGrace(self: *Loop) void {
+    self.quiescent_grace.generation +%= 1;
+    if (self.quiescent_grace.cancel) |cancel| {
+        cancel.cancel(self.core.io);
+        cancel.release(self.core.gpa);
+        self.quiescent_grace.cancel = null;
+    }
+}
+
+fn armQuiescentGrace(self: *Loop) void {
+    if (self.quiescent_grace.cancel != null or self.quiescent_abort.isSet() or self.quiescent_workers.idle()) return;
+    const core = self.core;
+    self.quiescent_grace.generation +%= 1;
+    const cancel = Core.WarmCancel.create(core.gpa) catch {
+        self.quiescent_abort.set(core.io);
+        return;
+    };
+    self.idle_group.concurrent(core.io, Core.quiescentGraceWorker, .{
+        core,
+        self.quiescent_grace.generation,
+        quiescent_grace_ns,
+        cancel,
+    }) catch {
+        cancel.release(core.gpa);
+        cancel.release(core.gpa);
+        self.quiescent_abort.set(core.io);
+        return;
+    };
+    self.quiescent_grace.cancel = cancel;
+}
+
 fn clearIdleCancel(self: *Loop) void {
     if (self.idle_timer.cancel) |cancel| {
         cancel.release(self.core.gpa);
@@ -7072,7 +7151,11 @@ fn rescheduleIdleCompress(self: *Loop) void {
 
 fn allQuiescent(self: *Loop) bool {
     if (self.core.jobs.running() != 0) return false;
-    if (self.functions != 0 or !self.workers.idle() or self.deliveries != 0) return false;
+    if (self.functions != 0 or !self.workers.idle() or
+        !self.quiescent_workers.idle() or self.deliveries != 0)
+    {
+        return false;
+    }
     if (self.clients.pending.items.len != 0) return false;
     var all = self.tree.iterate();
     while (all.next()) |agent| {

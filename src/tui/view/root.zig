@@ -3225,7 +3225,7 @@ test "an image shows behind the rounded ends of a pill" {
     try testing.expect(stacked.get(pill.row, pill.col + pill.width - 1) != null);
 }
 
-test "a picture shows behind the border of a popup and not over its title" {
+test "a picture shows behind a popup's border and not over its title" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -3297,6 +3297,16 @@ test "a picture shows behind the border of a popup and not over its title" {
                 area.col < col + "Title".len and col < area.col + area.cols;
             try testing.expect(!over_title);
         }
+        const has_left_segment = for (screen.stacked.items()) |entry| {
+            const area = entry.area();
+            if (area.row == row and area.col == col - 2 and area.cols == 1) break true;
+        } else false;
+        const has_left_corner = for (screen.stacked.items()) |entry| {
+            const area = entry.area();
+            if (area.row == row and area.col == col - 3 and area.cols == 1) break true;
+        } else false;
+        try testing.expect(has_left_segment);
+        try testing.expect(has_left_corner);
     }
 }
 

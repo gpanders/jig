@@ -724,8 +724,9 @@ pub fn recordSurfaceRemove(self: *Session, surface_id: []const u8, time: i64) vo
         null);
 }
 
-/// Whether the history holds a reply of the model, or a summary of one.
+/// Whether the history holds a model reply or a compaction summary.
 pub fn hasReply(self: *const Session) bool {
+    assert(self.loaded);
     for (self.history.items(.message)) |message| switch (message) {
         .assistant, .summary => return true,
         .user, .tool_result, .post => {},

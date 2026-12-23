@@ -788,7 +788,7 @@ const Drawer = struct {
             open.label
         else
             try arena.print("{s} · {s}", .{ open.label, header });
-        if (inner == 0) return self.box(title, vxfw.Surface.empty(self.owner), width);
+        if (inner == 0) return self.boxSections(title, &.{vxfw.Surface.empty(self.owner)}, width);
 
         if (isFilterable(question) and question.options.len > 0) {
             return self.modalFilterBox(title, width, room);
@@ -820,7 +820,7 @@ const Drawer = struct {
             const footer = try self.modalHintLine(inner);
             return self.boxSections(title, &.{ body, footer }, width);
         }
-        return self.box(title, body, width);
+        return self.boxSections(title, &.{body}, width);
     }
 
     fn modalFilterBox(self: *Drawer, title: []const u8, width: u16, room: u16) Allocator.Error!vxfw.Surface {
@@ -1819,25 +1819,6 @@ const Drawer = struct {
             vxfw.SubSurface,
             &.{.{ .origin = .{ .row = 0, .col = 0 }, .surface = drawn }},
         );
-        return surface;
-    }
-
-    fn box(self: *Drawer, title: []const u8, child: vxfw.Surface, width: u16) Allocator.Error!vxfw.Surface {
-        std.debug.assert(width >= 2);
-        const arena = self.ctx.arena;
-        const rows = child.size.height + 2;
-        var surface = try self.blank(width, rows);
-        try self.drawBorder(&surface, &.{});
-        var children: std.ArrayList(vxfw.SubSurface) = .empty;
-        try children.append(arena, .{ .origin = .{ .row = 1, .col = 2 }, .surface = child });
-        if (title.len > 0 and width > 6) {
-            const label = try arena.print(" {s} ", .{title});
-            const room: u16 = @intCast(@min(self.ctx.stringWidth(label), width - 4));
-            const title_seg = try arena.dupe(vaxis.Segment, &.{.{ .text = label, .style = self.theme.strong }});
-            const drawn = try self.line(title_seg, room);
-            try children.append(arena, .{ .origin = .{ .row = 0, .col = 2 }, .surface = drawn });
-        }
-        surface.children = children.items;
         return surface;
     }
 

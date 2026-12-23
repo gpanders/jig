@@ -404,9 +404,9 @@ Agents send each other messages with the `agent__message` tool. `to` is an agent
 
 An agent is quiescent when it has no run, no running background jobs, and no input that would start a run. A tree is quiescent when every agent in it is quiescent.
 
-A job belongs to the agent that gets its result. While a job waits for a child agent, its owner is not quiescent. An agent can also run with no job that waits for it. The agents above it can then be quiescent while it runs:
+A job belongs to the agent receiving its result. While a job waits for a child agent, its owner is not quiescent. An agent can also run with no job waiting for it. The agents above it can then be quiescent while it runs:
 
-| How the agent starts to run | Who gets its last reply | Job |
+| How the agent starts to run | Recipient of the last reply | Job |
 | --- | --- | --- |
 | `agent__spawn`, or `agent__message` to an agent below the sender | The calling agent | Yes |
 | The user prompts it | The user, in its transcript | No |

@@ -142,8 +142,8 @@ pub const Hook = struct {
         call: Call,
         result: *tools.Result,
     ) anyerror!void = null,
-    /// Runs once for each new agent, before the `run_start` hooks of its
-    /// first run. `abort` stops the hook when the agent stops.
+    /// Runs once for each new agent, before its first run's `run_start` hooks.
+    /// `abort` stops the hook when the agent stops.
     agent_spawn: ?*const fn (
         ctx: ?*anyopaque,
         run: tools.Context.Metadata,
@@ -151,10 +151,12 @@ pub const Hook = struct {
         diagnostics: *Diagnostics,
     ) anyerror!void = null,
     /// Runs each time an agent becomes quiescent. The agent can start to run
-    /// again before the hook returns. An interrupt does not stop the hook.
+    /// again before the hook returns. Per-agent interrupts do not stop the hook;
+    /// `abort` stops it when the core shuts down after the grace period.
     agent_quiescent: ?*const fn (
         ctx: ?*anyopaque,
         run: tools.Context.Metadata,
+        abort: ?*const Latch,
         diagnostics: *Diagnostics,
     ) anyerror!void = null,
     /// `abort` stops the hook when the agent of the run stops. Null leaves
@@ -759,8 +761,13 @@ pub const Registry = struct {
         return self.has("agent_quiescent");
     }
 
-    pub fn agentQuiescent(self: *const Registry, about: tools.Context.Metadata, notify: ?tools.Notify) void {
-        self.dispatchVoid("agent_quiescent", .{about}, notify);
+    pub fn agentQuiescent(
+        self: *const Registry,
+        about: tools.Context.Metadata,
+        abort: ?*const Latch,
+        notify: ?tools.Notify,
+    ) void {
+        self.dispatchVoid("agent_quiescent", .{ about, abort }, notify);
     }
 
     pub fn hasRunStart(self: *const Registry) bool {

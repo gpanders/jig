@@ -2,9 +2,9 @@
 //!
 //! UIs register their own action names on attach. Core actions activate by
 //! state: `interrupt` during a run, `compact` while idle, `stop` while an
-//! agent runs or has jobs, `recall` while the user's prompts are queued, and
-//! `send_now` while prompts are queued during a run. A running call offers
-//! `tool.stop` and, when supported, `tool.background`.
+//! agent or a descendant runs or has jobs, `recall` while the user's prompts
+//! are queued, and `send_now` while prompts are queued during a run. A running
+//! call offers `tool.stop` and, when supported, `tool.background`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -257,7 +257,7 @@ pub fn freeList(gpa: Allocator, list: []const Available) void {
 }
 
 pub const interrupt: Available = .{ .name = "interrupt", .label = "Interrupt", .description = "Stop the active run" };
-/// Ends the run and stops the jobs of the agent.
+/// Ends the run and stops jobs for the agent and any busy agents below it.
 pub const stop: Available = .{ .name = "stop", .label = "Stop", .description = "Stop the agent and its jobs" };
 /// Returns the user's queued prompts to the editor while the current run
 /// continues.

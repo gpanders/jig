@@ -6645,18 +6645,25 @@ fn uiDialog(state_or_null: ?State) callconv(.c) c_int {
     return 1;
 }
 
-const events = [_][:0]const u8{
-    "turn_start",
-    "turn_end",
-    "tool_call",
-    "tool_result",
-    "run_start",
-    "before_run_end",
-    "run_end",
-    "ui_attach",
-    "change_directory",
-    "agent_spawn",
-    "agent_quiescent",
+const HookEvent = enum(c_int) {
+    turn_start,
+    turn_end,
+    tool_call,
+    tool_result,
+    run_start,
+    before_run_end,
+    run_end,
+    ui_attach,
+    change_directory,
+    agent_spawn,
+    agent_quiescent,
+
+    const names: [std.enums.values(HookEvent).len:null][*c]const u8 = blk: {
+        const values = std.enums.values(HookEvent);
+        var list: [values.len:null][*c]const u8 = undefined;
+        for (values, 0..) |value, i| list[i] = @tagName(value).ptr;
+        break :blk list;
+    };
 };
 
 var custom_events_key: u8 = 0;
@@ -6699,7 +6706,7 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
         validateEventName(state, rest, "event");
 
         const place = hookLocation(state, arena);
-        _ = c.lua_rawgetp(state, c.LUA_REGISTRYINDEX, &custom_events_key); // slot 3: map
+        _ = c.lua_rawgetp(state, c.LUA_REGISTRYINDEX, &custom_events_key);
         c.lua_pushvalue(state, 1);
         if (c.lua_rawget(state, 3) != c.LUA_TTABLE) {
             c.lua_settop(state, 3);
@@ -6708,7 +6715,6 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
             c.lua_pushvalue(state, -2);
             c.lua_rawset(state, 3);
         }
-        // slot 4: handler list for event_name
         c.lua_createtable(state, 2, 0);
         lua.pushString(state, place);
         c.lua_rawseti(state, -2, 1);
@@ -6719,16 +6725,7 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
         return 0;
     }
 
-    const event = c.luaL_checkoption(
-        state,
-        1,
-        null,
-        &[_:null][*c]const u8{
-            events[0],  events[1], events[2], events[3], events[4],
-            events[5],  events[6], events[7], events[8], events[9],
-            events[10],
-        },
-    );
+    const event: HookEvent = @fromBackingInt(@intCast(c.luaL_checkoption(state, 1, null, &HookEvent.names)));
 
     const name = hookLocation(state, arena);
     c.lua_settop(state, 2);
@@ -6737,17 +6734,17 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
     kept.* = .{ .host = host, .name = name, .function = c.luaL_ref(state, c.LUA_REGISTRYINDEX) };
     var hook: registry.Hook = .{ .name = name, .ctx = kept };
     switch (event) {
-        0 => hook.turn_start = turnStart,
-        1 => hook.turn_end = turnEnd,
-        2 => hook.tool_call = checkCall,
-        3 => hook.tool_result = changeResult,
-        4 => hook.run_start = runStart,
-        5 => hook.before_run_end = beforeRunEnd,
-        6 => hook.run_end = runEnd,
-        7 => hook.ui_attach = attachUi,
-        8 => hook.change_directory = changedDirectory,
-        9 => hook.agent_spawn = runStart,
-        else => hook.agent_quiescent = agentQuiescent,
+        .turn_start => hook.turn_start = turnStart,
+        .turn_end => hook.turn_end = turnEnd,
+        .tool_call => hook.tool_call = checkCall,
+        .tool_result => hook.tool_result = changeResult,
+        .run_start => hook.run_start = runStart,
+        .before_run_end => hook.before_run_end = beforeRunEnd,
+        .run_end => hook.run_end = runEnd,
+        .ui_attach => hook.ui_attach = attachUi,
+        .change_directory => hook.change_directory = changedDirectory,
+        .agent_spawn => hook.agent_spawn = runStart,
+        .agent_quiescent => hook.agent_quiescent = agentQuiescent,
     }
     builder.hook(hook) catch outOfMemory(state);
     return 0;
@@ -8045,21 +8042,23 @@ fn runEnd(
     about: tools.Context.Metadata,
     diagnostics: *registry.Diagnostics,
 ) anyerror!void {
-    try observe(ctx, about, diagnostics, true);
+    try observe(ctx, about, null, diagnostics, true);
 }
 
 fn agentQuiescent(
     ctx: ?*anyopaque,
     about: tools.Context.Metadata,
+    abort: ?*const Latch,
     diagnostics: *registry.Diagnostics,
 ) anyerror!void {
-    try observe(ctx, about, diagnostics, false);
+    try observe(ctx, about, abort, diagnostics, false);
 }
 
-/// Runs a hook with an empty event to its end, also after an interrupt.
+/// Runs a hook with an empty event. When `abort` is null, interrupts do not stop it.
 fn observe(
     ctx: ?*anyopaque,
     about: tools.Context.Metadata,
+    abort: ?*const Latch,
     diagnostics: *registry.Diagnostics,
     blocks_agent: bool,
 ) anyerror!void {
@@ -8067,7 +8066,8 @@ fn observe(
         .hook = @ptrCast(@alignCast(ctx.?)),
         .diagnostics = diagnostics,
         .about = about,
-        .interruptible = false,
+        .run_abort = abort,
+        .interruptible = abort != null,
         .blocks_agent = blocks_agent,
     };
     try run.run(HookRun.emptyStart, HookRun.emptyFinish);
@@ -9966,7 +9966,7 @@ const Notices = struct {
     }
 };
 
-test "Lua agent_spawn and agent_quiescent hooks get the agent" {
+test "Lua agent_spawn and agent_quiescent hooks receive ctx.agent" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -9988,7 +9988,7 @@ test "Lua agent_spawn and agent_quiescent hooks get the agent" {
         const def: agents.Definition = .{ .name = "default", .description = "" };
         const run: tools.Context.Metadata = .{ .session = "s1", .agent = &def, .agent_id = "s1/2" };
         made.agentSpawn(run, null, null);
-        made.agentQuiescent(run, null);
+        made.agentQuiescent(run, null, null);
         try testing.expectEqualStrings("agent_spawn s1/2, agent_quiescent s1/2", t.call("seen", "{}").text);
     }
 }
@@ -15402,7 +15402,7 @@ test "only a stop of the calling agent ends the wait of a tool_call hook for its
     }
 }
 
-test "a dialog opened by an agent_quiescent hook names no waiting agent" {
+test "a dialog opened by an agent_quiescent hook has no waiting agent" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -15421,7 +15421,7 @@ test "a dialog opened by an agent_quiescent hook names no waiting agent" {
         const made = t.builder.registry();
         made.runEnd(.{ .agent_id = "s1/2" }, null);
         try testing.expectEqualStrings("s1/2", fake.last().agent);
-        made.agentQuiescent(.{ .agent_id = "s1/2" }, null);
+        made.agentQuiescent(.{ .agent_id = "s1/2" }, null, null);
         try testing.expectEqualStrings("", fake.last().agent);
     }
 }

@@ -928,13 +928,8 @@ fn drawKeyHints(
     var box = try vxfw.Surface.init(arena, self.widget(), .{ .width = box_w, .height = box_h });
     @memset(box.buffer, .{ .char = .{ .grapheme = " ", .width = 1 } });
     try border.draw(ctx, &box, &self.theme, self.palette, self.icons, &.{});
-    if (title_text.len > 0 and box_w > 4) {
-        const width = @min(title_w + 2, box_w - 2);
-        var title = try vxfw.Surface.init(arena, self.widget(), .{ .width = width, .height = 1 });
-        @memset(title.buffer, .{ .char = .{ .grapheme = " ", .width = 1 } });
-        view_text.writeClipped(&title, ctx, 1, 0, width - 1, title_text, self.theme.role(.hint));
-        if (title_rendered) |tr| keycaps.applySpans(&title, 1, 0, width - 1, tr.spans);
-        box.children = try arena.dupe(vxfw.SubSurface, &.{.{ .origin = .{ .row = 0, .col = 1 }, .surface = title }});
+    if (title_text.len > 0 and box_w > 6) {
+        box.children = try self.drawKeyHintsTitle(ctx, title_text, title_rendered, title_w, box_w);
     }
     const inner_max = box_w - 2;
     var col_x: u16 = 2;
@@ -961,6 +956,24 @@ fn drawKeyHints(
         .surface = box,
         .z_index = 1,
     };
+}
+
+fn drawKeyHintsTitle(
+    self: *Screen,
+    ctx: vxfw.DrawContext,
+    title_text: []const u8,
+    title_rendered: ?keycaps.Rendered,
+    title_w: u16,
+    box_w: u16,
+) std.mem.Allocator.Error![]vxfw.SubSurface {
+    std.debug.assert(box_w > 6);
+    const arena = ctx.arena;
+    const width = @min(title_w + 2, box_w - 4);
+    var title = try vxfw.Surface.init(arena, self.widget(), .{ .width = width, .height = 1 });
+    @memset(title.buffer, .{ .char = .{ .grapheme = " ", .width = 1 } });
+    view_text.writeClipped(&title, ctx, 1, 0, width - 1, title_text, self.theme.role(.hint));
+    if (title_rendered) |tr| keycaps.applySpans(&title, 1, 0, width - 1, tr.spans);
+    return arena.dupe(vxfw.SubSurface, &.{.{ .origin = .{ .row = 0, .col = 2 }, .surface = title }});
 }
 
 /// Redraws while spinners show. Each spinner picks its frame from the time

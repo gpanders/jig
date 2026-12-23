@@ -710,9 +710,10 @@ pub const Tracker = struct {
     arena: Allocator,
     target: []const u8,
     agents: std.ArrayList(TrackedAgent) = .empty,
-    /// The agent of each running job, by the job's ID.
+    /// Each running job's agent, keyed by job ID.
     running_jobs: std.StringHashMapUnmanaged([]const u8) = .empty,
-    open_dialogs: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// Each open dialog's owning agent (empty when unowned), keyed by dialog ID.
+    open_dialogs: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
     reply_buf: std.ArrayList(u8) = .empty,
     saw_target_transition: bool = false,
     /// Set by `resync` until the target's replay ends, since the
@@ -733,7 +734,7 @@ pub const Tracker = struct {
             }
         }
         for (attached.snapshot.dialogs) |dialog| {
-            try self.open_dialogs.put(arena, dialog.id, {});
+            try self.putDialog(dialog);
         }
         return self;
     }
@@ -741,6 +742,11 @@ pub const Tracker = struct {
     fn putJob(self: *Tracker, job: protocol.Job) Allocator.Error!void {
         const agent = try self.arena.dupe(u8, protocol.bareId(job.agent));
         try self.running_jobs.put(self.arena, try self.arena.dupe(u8, job.id), agent);
+    }
+
+    fn putDialog(self: *Tracker, dialog: protocol.Dialog) Allocator.Error!void {
+        const agent = try self.arena.dupe(u8, protocol.bareId(dialog.agent));
+        try self.open_dialogs.put(self.arena, dialog.id, agent);
     }
 
     fn upsertSnapshot(self: *Tracker, snap: protocol.AgentSnapshot, track_transition: bool) Allocator.Error!void {
@@ -799,7 +805,7 @@ pub const Tracker = struct {
                 _ = self.running_jobs.remove(id);
             },
             .dialog_opened => |dialog| {
-                try self.open_dialogs.put(self.arena, dialog.id, {});
+                try self.putDialog(dialog);
             },
             .dialog_closed => |id| {
                 _ = self.open_dialogs.remove(id);
@@ -831,7 +837,7 @@ pub const Tracker = struct {
         if (self.resyncing) return null;
         const running_subtree = self.runningInSubtree();
         const jobs = self.jobsInSubtree();
-        const dialogs = self.open_dialogs.count();
+        const dialogs = self.dialogsInSubtree();
         const target_agent = self.findAgentConst(self.target);
         const target_running = if (target_agent) |a| a.running else false;
         const target_failed = if (target_agent) |a| a.failed else false;
@@ -890,6 +896,15 @@ pub const Tracker = struct {
         var count: usize = 0;
         var owners = self.running_jobs.valueIterator();
         while (owners.next()) |owner| count += @intFromBool(self.inSubtree(owner.*));
+        return count;
+    }
+
+    fn dialogsInSubtree(self: *const Tracker) usize {
+        var count: usize = 0;
+        var owners = self.open_dialogs.valueIterator();
+        while (owners.next()) |owner| {
+            if (owner.*.len > 0 and self.inSubtree(owner.*)) count += 1;
+        }
         return count;
     }
 
@@ -1352,6 +1367,51 @@ test "a job holds up only a wait on its agent or an agent above it" {
     }
 }
 
+test "Tracker counts only open dialogs owned by the target agent or an agent below it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const agents = [_]protocol.AgentSnapshot{
+        .{ .agent = .{ .id = "s1", .parent = "", .call_id = "", .name = "root", .title = "", .cwd = "/tmp" } },
+        .{ .agent = .{ .id = "s1/1", .parent = "s1", .call_id = "c1", .name = "a", .title = "", .cwd = "/tmp" } },
+        .{ .agent = .{ .id = "s1/1/1", .parent = "s1/1", .call_id = "c2", .name = "b", .title = "", .cwd = "/tmp" } },
+        .{ .agent = .{ .id = "s1/2", .parent = "s1", .call_id = "c3", .name = "c", .title = "", .cwd = "/tmp" } },
+    };
+    const attached: protocol.Attached = .{ .snapshot = .{
+        .session = .{ .id = "s1", .cwd = "/tmp", .model = "" },
+        .agents = &agents,
+        .dialogs = &.{
+            .{ .id = 1, .agent = "", .questions = &.{} },
+            .{ .id = 2, .agent = "s1/2", .questions = &.{} },
+        },
+    } };
+
+    for ([_][]const u8{ "s1", "s1/1", "s1/2" }, [_]usize{ 1, 0, 1 }) |target, expected| {
+        var tracker: Tracker = try .init(arena, attached, target);
+        try testing.expectEqual(expected > 0, tracker.check(.dialog, false) != null);
+        try testing.expectEqual(expected, tracker.check(.idle, false).?.open_dialogs);
+    }
+
+    var child: Tracker = try .init(arena, attached, "s1/1");
+    try testing.expect(child.check(.dialog, false) == null);
+    try child.apply(.{ .message = .{ .dialog_opened = .{ .id = 3, .agent = "s1/1/1", .questions = &.{} } } });
+    try testing.expectEqual(WaitReason.dialog, child.check(.dialog, false).?.reason);
+    try testing.expectEqual(@as(usize, 1), child.check(.any, false).?.open_dialogs);
+    try child.apply(.{ .message = .{ .dialog_closed = 3 } });
+    try testing.expect(child.check(.dialog, false) == null);
+
+    const unowned_only: protocol.Attached = .{ .snapshot = .{
+        .session = .{ .id = "s1", .cwd = "/tmp", .model = "" },
+        .agents = &agents,
+        .dialogs = &.{.{ .id = 4, .agent = "", .questions = &.{} }},
+    } };
+    var root: Tracker = try .init(arena, unowned_only, "s1");
+    try testing.expect(root.check(.dialog, false) == null);
+    try testing.expectEqual(WaitReason.quiescent, root.check(.any, false).?.reason);
+    try testing.expectEqual(@as(usize, 0), root.check(.idle, false).?.open_dialogs);
+}
+
 test "after a resync, Tracker matches only once the target's replay ends, with the replayed reply" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1389,6 +1449,42 @@ test "after a resync, Tracker matches only once the target's replay ends, with t
     const outcome = tracker.check(.idle, true).?;
     try testing.expectEqual(WaitReason.idle, outcome.reason);
     try testing.expectEqualStrings("final", outcome.reply_text);
+}
+
+test "a resync keeps running jobs ahead of replay_ended so quiescent waits stay blocked" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const root_agent: protocol.Agent = .{
+        .id = "s1",
+        .parent = "",
+        .call_id = "",
+        .name = "root",
+        .title = "",
+        .cwd = "/tmp",
+    };
+    const attached: protocol.Attached = .{ .snapshot = .{
+        .session = .{ .id = "s1", .cwd = "/tmp", .model = "" },
+        .agents = &.{.{ .agent = root_agent, .state = .{} }},
+        .jobs = &.{.{ .id = "s1/1", .agent = "s1", .tool = "bash", .started_ms = 100 }},
+    } };
+    var tracker: Tracker = try .init(arena, attached, "s1");
+
+    try tracker.apply(.{ .message = .resync });
+    try tracker.apply(.{ .message = .{ .job_started = .{
+        .id = "s1/1",
+        .agent = "s1",
+        .tool = "bash",
+        .started_ms = 100,
+    } } });
+    try tracker.apply(.{ .agent = "s1", .message = .{ .replay_started = .{ .prepend = false } } });
+    try tracker.apply(.{ .agent = "s1", .message = .{ .replay_ended = .{} } });
+    try testing.expect(tracker.check(.quiescent, false) == null);
+    try testing.expect(tracker.check(.any, false) == null);
+
+    try tracker.apply(.{ .message = .{ .job_ended = .{ .id = "s1/1", .status = .completed, .ended_ms = 110 } } });
+    try testing.expectEqual(WaitReason.quiescent, tracker.check(.quiescent, false).?.reason);
 }
 
 test "Tracker clears reply on user_message and counts new ended time across resync" {

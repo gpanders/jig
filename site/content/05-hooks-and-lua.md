@@ -4,17 +4,18 @@ jig's core does only what every user needs. Everything else is an extension writ
 
 ## Hooks run at fixed points
 
-A hook is a Lua function that runs at one point in an agent's run. The points follow the turn from section 2:
+A hook is a Lua function that runs at a fixed lifecycle point. The agent and run points follow the turn from section 2:
 
 | Point | A hook can |
 | --- | --- |
 | `agent_spawn` | Observe a new agent before its first run. |
-| `run_start`, `run_end` | Observe the start and the end of a run. |
+| `run_start` | Observe the start of a run. |
 | `turn_start` | Change the system prompt sections, the tools, and the messages that go into one request. |
 | `tool_call` | Block a call, or ask the user about it first. |
 | `tool_result` | Change a result before the model receives it. |
 | `turn_end` | Observe a finished turn. |
 | `before_run_end` | Continue the run with a new prompt. |
+| `run_end` | Observe the end of a run. |
 | `agent_quiescent` | Observe that an agent has no run, no running jobs, and no waiting input. The agent does not wait for this hook. |
 
 Other hooks run when a UI attaches and when an agent changes directory. Extensions can also define and emit their own events. [Tools and hooks](/docs/tools-and-hooks#hooks) documents each hook.
@@ -39,7 +40,7 @@ Each kind of request has a time limit, because each kind blocks something differ
 | --- | --- | --- |
 | Render | 50 ms | A UI that draws a tool call. |
 | Rule, such as a model catalog parser | 500 ms | Loading models. |
-| Hook | 10 s | The agent's run. |
+| Hook | 10 s | The agent's run (except `agent_quiescent`, `ui_attach`, and `change_directory`). |
 | Task, such as a tool call | None | Nothing. The user can stop it. |
 
 Lua code cannot hide an interrupt. jig replaces `pcall`, `xpcall`, and `coroutine.resume` with versions that pass an interrupt or a timeout through, so an extension that catches every error still stops when it must.

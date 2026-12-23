@@ -301,10 +301,12 @@ function jig.converter(converter) end
 ---withholds the result. Both omit the error message from their notice.
 ---After an interrupt, Jig stops long `tool_result` hooks and withholds the
 ---result. Errors in other hooks make no change.
----`agent_spawn` runs once for each new agent, before the `run_start` hooks of
----its first run. `agent_quiescent` runs each time an agent becomes quiescent:
----its run and background jobs ended and no input would start a run. The agent
----does not wait for it.
+---`agent_spawn` runs once for each new agent, before its first run's
+---`run_start` hooks. It skips resumed agents that already have a reply.
+---`agent_quiescent` runs each time an agent becomes quiescent: its run and
+---background jobs ended and no input would start a run. The agent does not
+---wait for it, an interrupt does not stop it within the hook time limit, and
+---dialogs opened from it do not mark the agent as waiting.
 ---`run_start` runs when a run of any agent or a manual compaction starts,
 ---before its first request. `run_end` runs when the run ends and the agent is
 ---idle, including after an interrupt. A prompt or event that waits when the

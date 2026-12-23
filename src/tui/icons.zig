@@ -38,21 +38,31 @@ pub const Placement = struct {
 };
 
 const Key = struct {
-    name: []u8,
+    name: []u8 = &.{},
     rgb: [3]u8,
     to_name: []u8 = &.{},
     to_rgb: [3]u8 = .{ 0, 0, 0 },
+    border_part: ?BorderPart = null,
     width: u16,
     height: u16,
     fit: svg.Fit = .padded,
 
     fn matches(self: Key, name: []const u8, rgb: [3]u8, width: u16, height: u16, fit: svg.Fit) bool {
         return self.to_name.len == 0 and
+            self.border_part == null and
             self.width == width and
             self.height == height and
             self.fit == fit and
             std.mem.eql(u8, &self.rgb, &rgb) and
             std.mem.eql(u8, self.name, name);
+    }
+
+    fn matchesBorder(self: Key, part: BorderPart, line: [3]u8, fill: [3]u8, width: u16, height: u16) bool {
+        return self.border_part == part and
+            self.width == width and
+            self.height == height and
+            std.mem.eql(u8, &self.rgb, &line) and
+            std.mem.eql(u8, &self.to_rgb, &fill);
     }
 
     fn matchesTransition(
@@ -75,6 +85,7 @@ const Key = struct {
     }
 };
 
+/// One cell piece of a popup box border.
 pub const BorderPart = enum {
     top_left,
     top_right,
@@ -96,6 +107,10 @@ fn borderPixels(
     fill: [3]u8,
     cell: vxfw.Size,
 ) Allocator.Error![]u8 {
+    std.debug.assert(cell.width >= min_cell_w);
+    std.debug.assert(cell.height >= min_cell_h);
+    std.debug.assert(cell.width <= max_canvas_px);
+    std.debug.assert(cell.height <= max_canvas_px);
     const pixels = try gpa.alloc(u8, @as(usize, cell.width) * cell.height * 4);
     const w: f32 = @floatFromInt(cell.width);
     const h: f32 = @floatFromInt(cell.height);
@@ -104,7 +119,7 @@ fn borderPixels(
     const mid_y = @floor((h - thickness) / 2) + thickness / 2;
     const flip_x = part == .top_right or part == .bottom_right or part == .right or part == .divider_right;
     const flip_y = part == .bottom_left or part == .bottom_right or part == .bottom;
-    const radius = @min(w, h) / 2;
+    const radius = @min(@min(mid_x, w - mid_x), @min(mid_y, h - mid_y));
     for (0..cell.height) |row| for (0..cell.width) |col| {
         const px = @as(f32, @floatFromInt(col)) + 0.5;
         const py = @as(f32, @floatFromInt(row)) + 0.5;
@@ -140,10 +155,15 @@ fn borderPixels(
 
 const EntryKind = enum {
     static,
+    border,
     spinner,
     pulse,
     rotate,
     transition,
+
+    fn isAnimated(self: EntryKind) bool {
+        return self != .static and self != .border;
+    }
 };
 
 const Entry = struct {
@@ -208,7 +228,7 @@ pub const Icons = struct {
     }
 
     fn freeEntry(self: *Icons, entry: *Entry) void {
-        self.gpa.free(entry.key.name);
+        if (entry.key.name.len > 0) self.gpa.free(entry.key.name);
         if (entry.key.to_name.len > 0) self.gpa.free(entry.key.to_name);
         self.freeEntryPixels(entry);
         if (entry.extra_gaps.len > 0) self.gpa.free(entry.extra_gaps);
@@ -239,7 +259,18 @@ pub const Icons = struct {
     /// Reports whether `id` belongs to a cached native animated icon.
     pub fn isAnimatedImage(self: *const Icons, id: u32) bool {
         const index = self.by_id.get(id) orelse return false;
-        return self.entries.items[index].kind != .static;
+        return self.entries.items[index].kind.isAnimated();
+    }
+
+    fn syncCell(self: *Icons, cell_size: vxfw.Size) vxfw.Size {
+        const cell = effectiveCell(cell_size);
+        if (self.entries.items.len > 0 and
+            (self.cell_size.width != cell.width or self.cell_size.height != cell.height))
+        {
+            self.clearEntries();
+        }
+        self.cell_size = cell;
+        return cell;
     }
 
     fn appendEntry(self: *Icons, entry: Entry) Allocator.Error!void {
@@ -388,13 +419,7 @@ pub const Icons = struct {
     ) Allocator.Error!?Placement {
         if (cols == 0 or rows == 0) return null;
         const source = self.sourceFor(name) orelse return null;
-        const cell = effectiveCell(cell_size);
-        if (self.entries.items.len > 0 and
-            (self.cell_size.width != cell.width or self.cell_size.height != cell.height))
-        {
-            self.clearEntries();
-        }
-        self.cell_size = cell;
+        const cell = self.syncCell(cell_size);
 
         const px_w = @min(cell.width *| cols, max_canvas_px);
         const px_h = @min(cell.height *| rows, max_canvas_px);
@@ -426,8 +451,8 @@ pub const Icons = struct {
         return .{ .id = id, .cols = cols, .rows = rows };
     }
 
-    /// Returns one cell of a box border. The line has the `line` color. The inside of the box has the
-    /// `fill` color, and the outside is transparent.
+    /// Returns one cell of a box border, or null when icons are disabled. The line uses `line`.
+    /// The box interior uses `fill`. The exterior is transparent.
     pub fn resolveBorder(
         self: *Icons,
         part: BorderPart,
@@ -436,41 +461,31 @@ pub const Icons = struct {
         cell_size: vxfw.Size,
     ) Allocator.Error!?Placement {
         if (!self.enabled) return null;
-        const cell = effectiveCell(cell_size);
-        if (self.entries.items.len > 0 and
-            (self.cell_size.width != cell.width or self.cell_size.height != cell.height))
-        {
-            self.clearEntries();
-        }
-        self.cell_size = cell;
+        const cell = self.syncCell(cell_size);
+        const px_w = @min(cell.width, max_canvas_px);
+        const px_h = @min(cell.height, max_canvas_px);
         for (self.entries.items) |entry| {
-            if (entry.kind == .static and
-                entry.key.matchesTransition(@tagName(part), line, "border", fill, cell.width, cell.height))
-            {
+            if (entry.kind == .border and entry.key.matchesBorder(part, line, fill, px_w, px_h)) {
                 return .{ .id = entry.id, .cols = 1, .rows = 1 };
             }
         }
         if (self.entries.items.len >= max_entries) self.clearEntries();
 
-        const pixels = try borderPixels(self.gpa, part, line, fill, cell);
+        const pixels = try borderPixels(self.gpa, part, line, fill, .{ .width = px_w, .height = px_h });
         errdefer self.gpa.free(pixels);
-        const name = try self.gpa.dupe(u8, @tagName(part));
-        errdefer self.gpa.free(name);
-        const to_name = try self.gpa.dupe(u8, "border");
-        errdefer self.gpa.free(to_name);
         const id = try self.ids.next(self.gpa);
         try self.appendEntry(.{
             .id = id,
+            .kind = .border,
             .key = .{
-                .name = name,
                 .rgb = line,
-                .to_name = to_name,
                 .to_rgb = fill,
-                .width = cell.width,
-                .height = cell.height,
+                .border_part = part,
+                .width = px_w,
+                .height = px_h,
             },
-            .px_w = cell.width,
-            .px_h = cell.height,
+            .px_w = px_w,
+            .px_h = px_h,
             .rgba = pixels,
         });
         return .{ .id = id, .cols = 1, .rows = 1 };
@@ -540,13 +555,7 @@ pub const Icons = struct {
         if (!self.native_animation) {
             return self.resolveRows(spinnerFrameName(effective_ms, now_ms), rows, color, palette, cell_size);
         }
-        const cell = effectiveCell(cell_size);
-        if (self.entries.items.len > 0 and
-            (self.cell_size.width != cell.width or self.cell_size.height != cell.height))
-        {
-            self.clearEntries();
-        }
-        self.cell_size = cell;
+        const cell = self.syncCell(cell_size);
         const px_w = @min(cell.width *| icon_cols, max_canvas_px);
         const px_h = @min(cell.height *| rows, max_canvas_px);
         const rgb = colorToRgb(color, palette);
@@ -620,13 +629,7 @@ pub const Icons = struct {
     ) Allocator.Error!?Placement {
         if (!self.enabled or !self.native_animation or rows == 0) return null;
         const source = self.sourceFor(name) orelse return null;
-        const cell = effectiveCell(cell_size);
-        if (self.entries.items.len > 0 and
-            (self.cell_size.width != cell.width or self.cell_size.height != cell.height))
-        {
-            self.clearEntries();
-        }
-        self.cell_size = cell;
+        const cell = self.syncCell(cell_size);
         const px_w = @min(cell.width, max_canvas_px);
         const px_h = @min(cell.height *| rows, max_canvas_px);
         const rgb = colorToRgb(color, palette);
@@ -688,13 +691,7 @@ pub const Icons = struct {
         if (!self.native_animation) {
             return self.resolveCols(rotateFrameName(gap_ms, now_ms), 1, color, palette, cell_size);
         }
-        const cell = effectiveCell(cell_size);
-        if (self.entries.items.len > 0 and
-            (self.cell_size.width != cell.width or self.cell_size.height != cell.height))
-        {
-            self.clearEntries();
-        }
-        self.cell_size = cell;
+        const cell = self.syncCell(cell_size);
         const px_w = @min(cell.width, max_canvas_px);
         const px_h = @min(cell.height, max_canvas_px);
         const rgb = colorToRgb(color, palette);
@@ -759,13 +756,7 @@ pub const Icons = struct {
         if (!self.enabled or !self.native_animation) return null;
         const from_src = self.sourceFor(from_name) orelse return null;
         const to_src = self.sourceFor(to_name) orelse return null;
-        const cell = effectiveCell(cell_size);
-        if (self.entries.items.len > 0 and
-            (self.cell_size.width != cell.width or self.cell_size.height != cell.height))
-        {
-            self.clearEntries();
-        }
-        self.cell_size = cell;
+        const cell = self.syncCell(cell_size);
         const px_w = @min(cell.width *| icon_cols, max_canvas_px);
         const px_h = @min(cell.height, max_canvas_px);
         const from_rgb = colorToRgb(from_color, palette);
@@ -851,6 +842,19 @@ pub const Icons = struct {
                 entry.rgba = raster.pixels;
                 return true;
             },
+            .border => {
+                const part = entry.key.border_part orelse return false;
+                entry.rgba = try borderPixels(
+                    self.gpa,
+                    part,
+                    entry.key.rgb,
+                    entry.key.to_rgb,
+                    .{ .width = entry.key.width, .height = entry.key.height },
+                );
+                entry.px_w = entry.key.width;
+                entry.px_h = entry.key.height;
+                return true;
+            },
             .spinner => {
                 const series = (try self.rasterizeSpinnerFrames(
                     entry.key.rgb,
@@ -932,7 +936,7 @@ pub const Icons = struct {
             const index = self.by_id.get(placement.img_id) orelse continue;
             const entry = &self.entries.items[index];
             if (!entry.replay_pending) continue;
-            if (entry.kind != .static) {
+            if (entry.kind.isAnimated()) {
                 try images.animate(vx, writer, entry.id, entry.gap_ms, entry.loops, true);
             }
             entry.replay_pending = false;
@@ -2180,4 +2184,48 @@ test "a border cell is transparent outside the box and has the fill color inside
         const again = (try icons.resolveBorder(part, line, fill, cell)).?;
         try testing.expectEqual(placed.id, again.id);
     }
+
+    const tr = (try icons.resolveBorder(.top_right, line, fill, cell)).?;
+    const tr_pixels = for (icons.entries.items) |entry| {
+        if (entry.id == tr.id) break entry.rgba;
+    } else return error.TestUnexpectedResult;
+    const mid_row = 9;
+    try testing.expect(tr_pixels[(mid_row * cell.width) * 4 + 3] >= 250);
+    try testing.expectEqual(@as(u8, 0), tr_pixels[(cell.width - 1) * 4 + 3]);
+
+    const huge = (try icons.resolveBorder(.top, line, fill, .{ .width = 500, .height = 500 })).?;
+    const huge_entry = for (icons.entries.items) |entry| {
+        if (entry.id == huge.id) break entry;
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqual(max_canvas_px, huge_entry.px_w);
+    try testing.expectEqual(max_canvas_px, huge_entry.px_h);
+
+    icons.enabled = false;
+    try testing.expectEqual(@as(?Placement, null), try icons.resolveBorder(.left, line, fill, cell));
+}
+
+test "a border cell re-rasterizes and uploads after its pixel buffer is released" {
+    var fixture: images.TestTerminal = undefined;
+    try fixture.init(testing.io);
+    defer fixture.deinit();
+    var icons: Icons = .init(testing.allocator);
+    defer icons.deinit();
+    icons.ids.vx = &fixture.vx;
+
+    const line = [3]u8{ 200, 100, 50 };
+    const fill = [3]u8{ 10, 20, 30 };
+    const placed = (try icons.resolveBorder(.top_left, line, fill, .{ .width = 10, .height = 20 })).?;
+    try testing.expect(!icons.isAnimatedImage(placed.id));
+
+    var drop_buf: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer drop_buf.deinit();
+    try icons.send(&fixture.vx, &drop_buf.writer, &.{}, &.{});
+    try testing.expectEqual(@as(usize, 0), icons.retainedPixelBytes());
+    try testing.expect(!fixture.vx.hasImage(placed.id));
+
+    var upload_buf: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer upload_buf.deinit();
+    try icons.send(&fixture.vx, &upload_buf.writer, &.{placed.id}, &.{});
+    try testing.expect(fixture.vx.hasImage(placed.id));
+    try testing.expect(upload_buf.written().len > 0);
 }
