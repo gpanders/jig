@@ -29,6 +29,8 @@ pub const Option = struct {
 
 const Question = struct {
     header: []const u8 = "",
+    /// The placeholder of the filter. When this is empty, the filter shows a generic one.
+    placeholder: []const u8 = "",
     text: content.Block = .{},
     options: []const Option = &.{},
     multiple: bool = false,
@@ -966,7 +968,11 @@ const Drawer = struct {
             .style = self.theme.role(.accent),
         });
         if (value.len == 0) {
-            try segs.append(arena, .{ .text = "Type to filter\u{2026}", .style = self.theme.role(.muted) });
+            const placeholder = self.open.question().placeholder;
+            try segs.append(arena, .{
+                .text = if (placeholder.len > 0) placeholder else "Type to filter\u{2026}",
+                .style = self.theme.role(.muted),
+            });
         } else {
             try segs.append(arena, .{ .text = value });
         }
@@ -2467,7 +2473,7 @@ test "modal picker uses top-anchored Option A layout, multi-token filter, right-
     try set.show(try owned(.{
         .id = 0,
         .questions = &.{.{
-            .header = "Commands",
+            .placeholder = "Search commands\u{2026}",
             .options = &.{
                 .{ .label = "Switch model", .detail = "Choose the active model", .hint = "ctrl+m" },
                 .{ .label = "Cycle model", .detail = "Next configured model", .hint = "alt+m" },
@@ -2496,6 +2502,8 @@ test "modal picker uses top-anchored Option A layout, multi-token filter, right-
     const top_before = before[0].origin.row;
     const height_before = before[0].surface.size.height;
     try testing.expect(top_before <= 6);
+    const empty_row = try surfaceRowText(ctx.arena, try flattenSurface(ctx.arena, before[0].surface), 1);
+    try testing.expect(std.mem.find(u8, empty_row, "\u{203a} Search commands\u{2026}") != null);
 
     for ("sw mod") |ch| {
         const buf = [_]u8{ch};

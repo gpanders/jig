@@ -6223,7 +6223,7 @@ pub const Tui = struct {
         rows.clearRetainingCapacity();
 
         try self.showDialog(
-            .{ .id = 0, .questions = &.{.{ .header = "Commands", .options = items }} },
+            .{ .id = 0, .questions = &.{.{ .placeholder = "Search commands\u{2026}", .options = items }} },
             .command_palette,
         );
     }

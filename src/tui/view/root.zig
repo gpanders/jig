@@ -3157,7 +3157,7 @@ test "a modal dialog clips an underlying displayed image around its bounds" {
     try set.show(try (dialog_view.Dialog{
         .id = 2,
         .questions = &.{.{
-            .header = "Commands",
+            .placeholder = "Search commands\u{2026}",
             .options = &.{
                 .{ .label = "Open web UI" },
                 .{ .label = "Switch model" },
