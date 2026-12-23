@@ -155,7 +155,7 @@ pub const Layout = struct {
 pub const DrawOptions = struct {
     tabs: []const Tab,
     theme: *const themes.Theme,
-    palette: *const ui_spinner.Palette,
+    palette: *const vaxis.Palette,
     icons: ?*ui_icons.Icons,
     width_method: vaxis.gwidth.Method,
     now_ms: i64,
@@ -273,29 +273,27 @@ fn isFlatInactive(opts: DrawOptions, index: u16) bool {
 }
 
 fn blendColor(
-    palette: *const ui_spinner.Palette,
     base: ?[3]u8,
     target: ?[3]u8,
-    t: f64,
+    t: f32,
     fallback: vaxis.Color,
 ) vaxis.Color {
-    if (!palette.rgb) return fallback;
     const bg = base orelse return fallback;
     const fg = target orelse return fallback;
-    return .{ .rgb = ui_spinner.blend(bg, fg, t) };
+    return .{ .rgb = vaxis.Palette.blend(bg, fg, t) };
 }
 
-fn resolveColors(theme: *const themes.Theme, palette: *const ui_spinner.Palette) Colors {
+fn resolveColors(theme: *const themes.Theme, palette: *const vaxis.Palette) Colors {
     const bg_rgb = palette.bg orelse palette.ansi[0];
     const fg_rgb = palette.fg orelse palette.ansi[7];
-    const derived_bar = blendColor(palette, bg_rgb, fg_rgb, 0.045, .default);
+    const derived_bar = blendColor(bg_rgb, fg_rgb, 0.045, .default);
     const bar_bg = if (theme.tab_bar.bg != .default) theme.tab_bar.bg else derived_bar;
     const inactive_bg = if (theme.tab_inactive.bg != .default) theme.tab_inactive.bg else bar_bg;
-    const hover_bg = blendColor(palette, bg_rgb, fg_rgb, 0.095, inactive_bg);
+    const hover_bg = blendColor(bg_rgb, fg_rgb, 0.095, inactive_bg);
     const active_bg = if (theme.tab_active.bg != .default) theme.tab_active.bg else .default;
     const accent_fg = if (theme.tab_accent.fg != .default) theme.tab_accent.fg else theme.role(.accent).fg;
-    const blocked_bg = blendColor(palette, bg_rgb, palette.resolve(theme.role(.warning).fg), 0.14, inactive_bg);
-    const drag_bg = blendColor(palette, bg_rgb, palette.resolve(accent_fg), 0.16, hover_bg);
+    const blocked_bg = blendColor(bg_rgb, palette.resolve(theme.role(.warning).fg, .fg), 0.14, inactive_bg);
+    const drag_bg = blendColor(bg_rgb, palette.resolve(accent_fg, .fg), 0.16, hover_bg);
     return .{
         .bar_bg = bar_bg,
         .inactive_bg = inactive_bg,
@@ -634,6 +632,10 @@ fn drawStatusIndicator(
                 ctx.cell_size,
             );
             if (spinner_icon) |icon| {
+                if (!cache.native_animation) redrawAt(surf, ui_spinner.untilStep(
+                    ui_icons.spinnerStepMs(ui_spinner.default.interval_ms),
+                    opts.now_ms,
+                ));
                 try icon_spans.append(ctx.arena, .{ .col = col, .placed = icon });
                 for (0..icon.cols) |dx| {
                     surf.writeCell(col + @as(u16, @intCast(dx)), 0, .{
@@ -645,6 +647,7 @@ fn drawStatusIndicator(
             }
         };
         const frame = ui_spinner.frameAt(ui_spinner.default.frames, ui_spinner.default.interval_ms, opts.now_ms);
+        redrawAt(surf, ui_spinner.untilStep(ui_spinner.default.interval_ms, opts.now_ms));
         surf.writeCell(col, 0, .{ .char = .{ .grapheme = frame, .width = 1 }, .style = base_style });
         return 1;
     }
@@ -667,12 +670,20 @@ fn drawStatusIndicator(
         }
     };
     const glyph: []const u8 = if (state == .jobs) "\u{00b7}" else "\u{25cf}";
+    if (pulsing) redrawAt(surf, ui_spinner.untilStep(
+        ui_spinner.pulseInterval(pulse_period_ms, opts.palette, base_style),
+        opts.now_ms,
+    ));
     const dot_style = if (pulsing)
         ui_spinner.pulseStyle(base_style, pulse_period_ms, opts.now_ms, opts.palette)
     else
         base_style;
     surf.writeCell(col, 0, .{ .char = .{ .grapheme = glyph, .width = 1 }, .style = dot_style });
     return 1;
+}
+
+fn redrawAt(surf: *vxfw.Surface, delay_ms: u32) void {
+    surf.redraw_after_ms = ui_spinner.earliest(surf.redraw_after_ms, delay_ms);
 }
 
 fn drawCloseButton(
@@ -781,8 +792,7 @@ test "tab bar draws 2 rows with underline on active tab, shading on inactive tab
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var palette: ui_spinner.Palette = .{
-        .rgb = true,
+    var palette: vaxis.Palette = .{
         .bg = .{ 46, 52, 64 },
         .fg = .{ 216, 222, 233 },
     };
@@ -794,6 +804,7 @@ test "tab bar draws 2 rows with underline on active tab, shading on inactive tab
         .arena = arena,
         .min = .{},
         .max = .{ .width = 80, .height = rows },
+        .now = .zero,
         .cell_size = .{ .width = 10, .height = 20 },
     };
     const tabs = [_]Tab{
@@ -894,6 +905,7 @@ test "tab bar shrinks tabs proportionally and activates overflow controls when n
         .arena = arena,
         .min = .{},
         .max = .{ .width = 45, .height = rows },
+        .now = .zero,
         .cell_size = .{ .width = 10, .height = 20 },
     };
     const tabs = [_]Tab{
@@ -934,6 +946,7 @@ test "tab bar expands to 2 centered OSC 66 rows with full-height hit-testing whe
         .arena = arena,
         .min = .{},
         .max = .{ .width = 80, .height = 2 },
+        .now = .zero,
         .cell_size = .{ .width = 10, .height = 20 },
     };
     const tabs = [_]Tab{
@@ -990,6 +1003,7 @@ test "tab bar places status dots at 1-column width matching pulsing dots" {
         .arena = arena,
         .min = .{},
         .max = .{ .width = 80, .height = 2 },
+        .now = .zero,
         .cell_size = .{ .width = 10, .height = 20 },
     };
     const tabs = [_]Tab{

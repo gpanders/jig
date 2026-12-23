@@ -10,7 +10,6 @@ const vxfw = vaxis.vxfw;
 const CountingAllocator = @import("../../base/CountingAllocator.zig");
 const helpers = @import("../../testing.zig");
 const tui_icons = @import("../icons.zig");
-const ui_spinner = @import("../spinner.zig");
 const markdown = @import("../text/markdown.zig");
 const Block = markdown.Block;
 const Inline = markdown.Inline;
@@ -28,7 +27,7 @@ const Theme = @import("theme.zig").Theme;
 /// Optional vector rendering context for high-res Markdown rules and quote bars.
 pub const Visuals = struct {
     icons: ?*tui_icons.Icons = null,
-    palette: *const ui_spinner.Palette = &.{},
+    palette: *const vaxis.Palette = &.{},
 };
 
 /// Renders `text` blocks separated by blank rows with plain-text style `base`.
@@ -187,7 +186,7 @@ const Context = struct {
     /// Source origin for copying rendered Markdown.
     origin: ?*const source.Origin = null,
     icons: ?*tui_icons.Icons = null,
-    palette: *const ui_spinner.Palette = &.{},
+    palette: *const vaxis.Palette = &.{},
 };
 
 /// Segments paired with their byte-level source pieces.
@@ -485,7 +484,7 @@ const IconPrefix = struct {
     style: vaxis.Style,
     child: vxfw.Widget,
     icons: ?*tui_icons.Icons = null,
-    palette: *const ui_spinner.Palette = &.{},
+    palette: *const vaxis.Palette = &.{},
 
     fn widget(self: *const IconPrefix) vxfw.Widget {
         return .{ .userdata = @constCast(self), .drawFn = draw, .measureFn = measure };
@@ -1217,7 +1216,7 @@ fn endsWithBlankLine(text: []const u8) bool {
 }
 
 fn testContext(arena: Allocator, width: u16) vxfw.DrawContext {
-    return .{ .arena = arena, .min = .{}, .max = .{ .width = width, .height = null }, .cell_size = .{} };
+    return .{ .arena = arena, .min = .{}, .max = .{ .width = width, .height = null }, .now = .zero, .cell_size = .{} };
 }
 
 fn rowText(arena: Allocator, surface: vxfw.Surface, row: u16) ![]const u8 {
@@ -1269,7 +1268,7 @@ test "markup shows as styles, not as its characters" {
     const strong_fg: vaxis.Color = .{ .rgb = .{ 0xec, 0xef, 0xf4 } };
     custom.strong = .{ .fg = strong_fg, .italic = true };
     const sub = try (try widget(arena, "### Sub\n\n| Col |\n| --- |\n| val |", &custom, null, .{}, .join, false)).draw(
-        .{ .arena = arena, .min = .{}, .max = .{ .width = 40, .height = null }, .cell_size = .{} },
+        .{ .arena = arena, .min = .{}, .max = .{ .width = 40, .height = null }, .now = .zero, .cell_size = .{} },
     );
     try testing.expectEqual(strong_fg, cellAt(sub, 0, 0).?.style.fg);
     try testing.expect(cellAt(sub, 0, 0).?.style.italic);
@@ -1352,7 +1351,7 @@ test "markdown task checkboxes render as vector icons while list bullets stay un
     vxfw.DrawContext.init(.wcwidth);
     var icons: tui_icons.Icons = .init(testing.allocator);
     defer icons.deinit();
-    var palette: ui_spinner.Palette = .{};
+    var palette: vaxis.Palette = .{};
 
     const doc = "- plain\n  - nested\n- [ ] todo\n- [x] done";
     const built = try widgetWithVisuals(
@@ -1369,6 +1368,7 @@ test "markdown task checkboxes render as vector icons while list bullets stay un
         .arena = arena,
         .min = .{},
         .max = .{ .width = 30, .height = null },
+        .now = .zero,
         .cell_size = .{ .width = 10, .height = 20 },
     });
     const b0 = cellAt(surface, 0, 0).?;
@@ -1596,6 +1596,7 @@ test "empty cells, header-only tables, and extremely narrow widths render cleanl
         .arena = arena,
         .min = .{},
         .max = .{ .width = 20, .height = 4 },
+        .now = .zero,
         .cell_size = .{},
     };
     const clipped = try (try widget(arena, wrapped_header, default_theme, null, .{}, .join, false)).draw(clipped_ctx);

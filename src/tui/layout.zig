@@ -303,6 +303,7 @@ pub fn Tree(comptime Leaf: type) type {
                 .arena = arena.allocator(),
                 .min = size,
                 .max = .fromSize(size),
+                .now = .zero,
                 .cell_size = .{ .width = 0, .height = 0 },
             });
             var out: std.ArrayList(Placed) = .empty;

@@ -34,74 +34,64 @@ pub const default: Spinner = .{
 /// Redraw interval in milliseconds for smooth RGB color pulsing (~20 fps).
 pub const pulse_redraw_ms: u16 = 50;
 
-/// Terminal RGB palette discovered via OSC 4/10/11 color reports.
-pub const Palette = struct {
-    rgb: bool = false,
-    bg: ?[3]u8 = null,
-    fg: ?[3]u8 = null,
-    ansi: [16]?[3]u8 = @splat(null),
-
-    /// Applies a terminal color report to the cached palette.
-    pub fn record(self: *Palette, report: vaxis.Color.Report) void {
-        switch (report.kind) {
-            .bg => self.bg = report.value,
-            .fg => self.fg = report.value,
-            .index => |idx| if (idx < self.ansi.len) {
-                self.ansi[idx] = report.value;
-            },
-            .cursor => {},
-        }
-    }
-
-    /// Resolves `color` to an RGB triple when known, or null.
-    pub fn resolve(self: *const Palette, color: vaxis.Color) ?[3]u8 {
-        return switch (color) {
-            .rgb => |value| value,
-            .default => self.fg,
-            .index => |idx| if (idx < self.ansi.len) self.ansi[idx] else xterm256Rgb(idx),
-        };
-    }
-};
-
 /// The frame of `frames` that shows at `now_ms`, so that spinners alike
 /// turn together.
 pub fn frameAt(frames: []const u8, interval_ms: u16, now_ms: i64) []const u8 {
-    const count = std.mem.countScalar(u8, frames, '\n') + 1;
-    var index: usize = @intCast(@mod(@divFloor(now_ms, @max(interval_ms, 1)), @as(i64, @intCast(count))));
+    const timing: vaxis.animation.Frames = .{
+        .count = std.mem.countScalar(u8, frames, '\n') + 1,
+        .interval_ms = interval_ms,
+    };
     var lines = std.mem.splitScalar(u8, frames, '\n');
-    while (index > 0) : (index -= 1) _ = lines.next();
-    return lines.next().?;
+    for (0..timing.index(elapsed(now_ms))) |_| _ = lines.next();
+    return lines.next() orelse "";
+}
+
+fn elapsed(now_ms: i64) u64 {
+    return @intCast(@max(now_ms, 0));
+}
+
+/// Milliseconds until the next multiple of `interval_ms` after `now_ms`.
+pub fn untilStep(interval_ms: u16, now_ms: i64) u32 {
+    const step: i64 = @max(interval_ms, 1);
+    return @intCast(step - @mod(now_ms, step));
+}
+
+/// The smaller of two delays, where null is none.
+pub fn earliest(a: ?u32, b: ?u32) ?u32 {
+    const left = a orelse return b;
+    return @min(left, b orelse left);
 }
 
 /// Returns the redraw interval in milliseconds for a pulsing span of `period_ms`.
-pub fn pulseInterval(period_ms: u16, palette: *const Palette, color: vaxis.Color) u16 {
-    if (palette.rgb and palette.resolve(color) != null) {
-        return pulse_redraw_ms;
-    }
+pub fn pulseInterval(period_ms: u16, palette: *const vaxis.Palette, base: vaxis.Style) u16 {
+    if (fadeText(palette, base, 1) != null) return pulse_redraw_ms;
     return @max(pulse_redraw_ms, @divFloor(period_ms, 4));
 }
 
-/// Returns `base` modulated at `now_ms` along a breathing cycle of `period_ms`.
-/// Blends smoothly between terminal background (falling back to ANSI 0 or
-/// black) and foreground when RGB colors are known; otherwise falls back to a
-/// 4-step ANSI dim/normal/bright cycle.
-pub fn pulseStyle(base: vaxis.Style, period_ms: u16, now_ms: i64, palette: *const Palette) vaxis.Style {
-    const period: i64 = @max(period_ms, 1);
-    if (palette.rgb) {
-        if (palette.resolve(base.fg)) |fg| {
-            const bg = palette.bg orelse palette.ansi[0] orelse [3]u8{ 0, 0, 0 };
-            const target = if (base.dim) blend(bg, fg, 0.5) else fg;
-            const pos: f64 = @floatFromInt(@mod(now_ms, period));
-            const phase = pos / @as(f64, @floatFromInt(period));
-            const wave = 0.5 - 0.5 * @cos(2.0 * std.math.pi * phase);
-            const t = 0.25 + 0.75 * wave;
-            var out = base;
-            out.fg = .{ .rgb = blend(bg, target, t) };
-            out.dim = false;
-            return out;
-        }
-    }
-    const step = @mod(@divFloor(now_ms * 4, period), 4);
+/// The opacity of a pulse, from 0.25 to 1 and back over `period_ms`.
+pub fn pulseOpacity(period_ms: u16, elapsed_ms: u64) f32 {
+    const timing: vaxis.animation.Timing = .{
+        .duration_ms = @max(period_ms / 2, 1),
+        .repeat = .alternate,
+        .easing = .ease_in_out,
+    };
+    return 0.25 + 0.75 * timing.progress(elapsed_ms);
+}
+
+/// The style with its text blended over its background, or null if a color is unknown.
+fn fadeText(palette: *const vaxis.Palette, base: vaxis.Style, opacity: f32) ?vaxis.Style {
+    const flat = palette.flatten(base) orelse return null;
+    var out = palette.fade(flat, flat.bg, opacity) orelse return null;
+    out.ul = base.ul;
+    return out;
+}
+
+/// Returns `base` with its text faded in and out over `period_ms`. Without
+/// known colors, it steps through dim, normal and bright instead.
+pub fn pulseStyle(base: vaxis.Style, period_ms: u16, now_ms: i64, palette: *const vaxis.Palette) vaxis.Style {
+    if (fadeText(palette, base, pulseOpacity(period_ms, elapsed(now_ms)))) |faded| return faded;
+    const steps: vaxis.animation.Frames = .{ .count = 4, .interval_ms = period_ms / 4 };
+    const step = steps.index(elapsed(now_ms));
     var out = base;
     if (base.dim) {
         out.bold = false;
@@ -132,28 +122,16 @@ pub fn pulseStyle(base: vaxis.Style, period_ms: u16, now_ms: i64, palette: *cons
     return out;
 }
 
-pub fn blend(bg: [3]u8, fg: [3]u8, t: f64) [3]u8 {
-    var out: [3]u8 = undefined;
-    for (0..3) |i| {
-        const a: f64 = @floatFromInt(bg[i]);
-        const b: f64 = @floatFromInt(fg[i]);
-        out[i] = @intFromFloat(@round(std.math.clamp(a + (b - a) * t, 0.0, 255.0)));
-    }
-    return out;
-}
-
-fn xterm256Rgb(idx: u8) [3]u8 {
-    std.debug.assert(idx >= 16);
-    if (idx >= 232) {
-        const v: u8 = 8 + (idx - 232) * 10;
-        return .{ v, v, v };
-    }
-    const levels = [_]u8{ 0, 95, 135, 175, 215, 255 };
-    const n = idx - 16;
-    return .{ levels[n / 36], levels[(n / 6) % 6], levels[n % 6] };
-}
-
 const testing = std.testing;
+
+test "untilStep counts to the next step" {
+    try testing.expectEqual(100, untilStep(100, 0));
+    try testing.expectEqual(1, untilStep(100, 299));
+    try testing.expectEqual(1, untilStep(0, 5));
+    try testing.expectEqual(null, earliest(null, null));
+    try testing.expectEqual(5, earliest(null, 5));
+    try testing.expectEqual(3, earliest(3, 5));
+}
 
 test "a spinner shows its frames in turn, each for its interval" {
     try testing.expectEqualStrings("a", frameAt("a\nb\nc", 100, 0));
@@ -164,7 +142,7 @@ test "a spinner shows its frames in turn, each for its interval" {
 }
 
 test "pulseStyle blends RGB smoothly when terminal colors are known and falls back to ANSI steps" {
-    var palette: Palette = .{ .rgb = true };
+    var palette: vaxis.Palette = .{};
     palette.record(.{ .kind = .bg, .value = .{ 0, 0, 0 } });
     palette.record(.{ .kind = .{ .index = 4 }, .value = .{ 100, 150, 200 } });
 
@@ -173,25 +151,20 @@ test "pulseStyle blends RGB smoothly when terminal colors are known and falls ba
     const peak = pulseStyle(base, 1000, 500, &palette);
     try testing.expectEqual(vaxis.Color{ .rgb = .{ 25, 38, 50 } }, low.fg);
     try testing.expectEqual(vaxis.Color{ .rgb = .{ 100, 150, 200 } }, peak.fg);
-    try testing.expectEqual(pulse_redraw_ms, pulseInterval(1400, &palette, base.fg));
+    try testing.expectEqual(pulse_redraw_ms, pulseInterval(1400, &palette, base));
 
-    var no_bg: Palette = .{ .rgb = true };
-    no_bg.record(.{ .kind = .{ .index = 4 }, .value = .{ 100, 150, 200 } });
-    try testing.expectEqual(pulse_redraw_ms, pulseInterval(1400, &no_bg, base.fg));
-    try testing.expectEqual(vaxis.Color{ .rgb = .{ 25, 38, 50 } }, pulseStyle(base, 1000, 0, &no_bg).fg);
-
-    const empty: Palette = .{};
+    const empty: vaxis.Palette = .{};
     try testing.expect(pulseStyle(base, 1000, 0, &empty).dim);
     try testing.expectEqual(vaxis.Color{ .index = 4 }, pulseStyle(base, 1000, 250, &empty).fg);
     try testing.expectEqual(vaxis.Color{ .index = 12 }, pulseStyle(base, 1000, 500, &empty).fg);
-    try testing.expectEqual(@as(u16, 350), pulseInterval(1400, &empty, base.fg));
+    try testing.expectEqual(@as(u16, 350), pulseInterval(1400, &empty, base));
 
     const dim_low = pulseStyle(.{ .dim = true }, 1000, 0, &empty);
     const dim_peak = pulseStyle(.{ .dim = true }, 1000, 500, &empty);
     try testing.expect(dim_low.dim and !dim_low.bold);
     try testing.expect(!dim_peak.dim and !dim_peak.bold);
 
-    var fg_palette: Palette = .{ .rgb = true };
+    var fg_palette: vaxis.Palette = .{};
     fg_palette.record(.{ .kind = .bg, .value = .{ 0, 0, 0 } });
     fg_palette.record(.{ .kind = .fg, .value = .{ 200, 200, 200 } });
     const full_rgb = pulseStyle(.{}, 1000, 500, &fg_palette).fg.rgb;

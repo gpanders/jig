@@ -129,6 +129,7 @@ pub const Theme = struct {
 
     pub fn eql(a: Theme, b: Theme) bool {
         const info = @typeInfo(Theme).@"struct";
+        @setEvalBranchQuota(10_000);
         inline for (info.field_names, info.field_types) |name, Field| {
             const va = @field(a, name);
             const vb = @field(b, name);

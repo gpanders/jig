@@ -30,8 +30,7 @@ io: std.Io,
 arena: std.heap.ArenaAllocator,
 theme: themes.Theme = themes.default,
 look: Look = .default,
-palette: *const ui_spinner.Palette = &.{},
-animation: Animation,
+palette: *const vaxis.Palette = &.{},
 /// Footer rows of segments.
 footer_rows: []const []const row_view.Segment = &.{},
 /// The open dialogs.
@@ -183,7 +182,7 @@ pub fn tabDragTarget(self: *const Screen, col: u16, current: u16) u16 {
 const frame_retain_bytes = 1 << 20;
 
 pub fn init(gpa: std.mem.Allocator, io: std.Io) Screen {
-    return .{ .io = io, .arena = .init(gpa), .animation = .{ .io = io } };
+    return .{ .io = io, .arena = .init(gpa) };
 }
 
 pub fn deinit(self: *Screen) void {
@@ -242,6 +241,8 @@ pub fn render(self: *Screen, win: vaxis.Window, panes: []const Pane) !void {
             .height = if (screen.height == 0) 0 else screen.height_pix / screen.height,
         },
         .image_placeholders = self.placeholders,
+        .now = .now(self.io, .awake),
+        .palette = &screen.palette,
     });
     win.clear();
     win.hideCursor();
@@ -307,18 +308,23 @@ pub fn hitTest(self: *Screen, gpa: std.mem.Allocator, point: vxfw.Point, hits: *
     try surface.hitTest(gpa, hits, point);
 }
 
-pub fn isAnimation(self: *const Screen, w: vxfw.Widget) bool {
-    return @intFromPtr(w.userdata) == @intFromPtr(&self.animation);
+/// Milliseconds until the last frame changes without an event, or null.
+pub fn nextRedraw(self: *const Screen) ?u32 {
+    const surface = self.last orelse return null;
+    return @max(surface.nextRedraw() orelse return null, 1);
 }
 
-/// Redraws every `interval_ms` while spinners show, or stops when null.
-/// Returns the tick to arm when the redraws start.
-pub fn animate(self: *Screen, interval_ms: ?u16) ?vxfw.Tick {
-    self.animation.interval_ms = interval_ms;
-    const ms = interval_ms orelse return null;
-    if (self.animation.armed) return null;
-    self.animation.armed = true;
-    return vxfw.Tick.in(self.io, ms, self.animation.widget()).tick;
+/// The timer that draws the next frame of an animation.
+pub fn redrawTimer(self: *Screen) vxfw.Widget {
+    return .{ .userdata = self, .eventHandler = onRedraw, .drawFn = typeErasedDrawFn };
+}
+
+pub fn isRedrawTimer(self: *const Screen, w: vxfw.Widget) bool {
+    return w.userdata == @as(*const anyopaque, self) and w.eventHandler == &onRedraw;
+}
+
+fn onRedraw(_: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+    if (event == .tick) ctx.redraw = true;
 }
 
 /// Whether a modal dialog, an info box or the next-key popup covers the panes.
@@ -400,9 +406,9 @@ fn paneBarColors(self: *const Screen, focused: bool) PaneBarColors {
     var bg: vaxis.Color = .default;
     var hover_bg: vaxis.Color = .default;
     var blended = false;
-    if (self.palette.rgb) if (bg_rgb) |b| if (fg_rgb) |f| {
-        bg = .{ .rgb = ui_spinner.blend(b, f, if (focused) 0.085 else 0.035) };
-        hover_bg = .{ .rgb = ui_spinner.blend(b, f, 0.16) };
+    if (bg_rgb) |b| if (fg_rgb) |f| {
+        bg = .{ .rgb = vaxis.Palette.blend(b, f, if (focused) 0.085 else 0.035) };
+        hover_bg = .{ .rgb = vaxis.Palette.blend(b, f, 0.16) };
         blended = true;
     };
     const accent = if (self.theme.tab_accent.fg != .default)
@@ -476,6 +482,10 @@ fn drawPaneStatusMark(
             .surface => null,
         };
         if (placed) |icon| {
+            if (state == .running and !cache.native_animation) surf.redraw_after_ms = ui_spinner.untilStep(
+                ui_icons.spinnerStepMs(ui_spinner.default.interval_ms),
+                now_ms,
+            );
             surf.writeCell(col, 0, .{
                 .char = .{ .grapheme = " ", .width = 1 },
                 .style = mark_style,
@@ -490,6 +500,14 @@ fn drawPaneStatusMark(
         .jobs, .idle => "\u{00b7}",
         .surface => return,
     };
+    switch (state) {
+        .running => surf.redraw_after_ms = ui_spinner.untilStep(ui_spinner.default.interval_ms, now_ms),
+        .waiting => surf.redraw_after_ms = ui_spinner.untilStep(
+            ui_spinner.pulseInterval(1400, self.palette, mark_style),
+            now_ms,
+        ),
+        else => {},
+    }
     const styled = if (state == .waiting)
         ui_spinner.pulseStyle(mark_style, 1400, now_ms, self.palette)
     else
@@ -1046,36 +1064,3 @@ fn drawKeyHintsTitle(
     if (title_rendered) |tr| try keycaps.applySpans(arena, &title, 1, 0, width - 1, tr.spans);
     return arena.dupe(vxfw.SubSurface, &.{.{ .origin = .{ .row = 0, .col = 2 }, .surface = title }});
 }
-
-/// Redraws while spinners show. Each spinner picks its frame from the time
-/// of the frame, so one timer serves them all.
-const Animation = struct {
-    io: std.Io,
-    /// How often to redraw, or null to stop.
-    interval_ms: ?u16 = null,
-    /// A tick waits.
-    armed: bool = false,
-
-    fn widget(self: *Animation) vxfw.Widget {
-        return .{ .userdata = self, .eventHandler = handle, .drawFn = draw };
-    }
-
-    fn handle(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
-        const self: *Animation = @ptrCast(@alignCast(ptr));
-        if (event != .tick) return;
-        const ms = self.interval_ms orelse {
-            self.armed = false;
-            return;
-        };
-        const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
-        const step: i64 = @max(ms, 1);
-        const wait: u32 = @intCast(step - @mod(now_ms, step));
-        try ctx.tick(@max(wait, 1), self.widget());
-        ctx.redraw = true;
-    }
-
-    fn draw(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-        const self: *Animation = @ptrCast(@alignCast(ptr));
-        return vxfw.Surface.empty(self.widget());
-    }
-};

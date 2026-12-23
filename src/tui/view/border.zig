@@ -7,7 +7,6 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const tui_icons = @import("../icons.zig");
-const ui_spinner = @import("../spinner.zig");
 const surfaceText = @import("testing.zig").surfaceText;
 const themes = @import("theme.zig");
 const Theme = themes.Theme;
@@ -20,7 +19,7 @@ pub fn draw(
     ctx: vxfw.DrawContext,
     surface: *vxfw.Surface,
     theme: *const Theme,
-    palette: *const ui_spinner.Palette,
+    palette: *const vaxis.Palette,
     icons: ?*tui_icons.Icons,
     dividers: []const u16,
 ) Allocator.Error!void {
@@ -41,7 +40,7 @@ pub fn draw(
 
 /// Sets the popup's background color on non-transparent cells in `surface`
 /// and its children that use the default background.
-pub fn fillBackground(surface: vxfw.Surface, theme: *const Theme, palette: *const ui_spinner.Palette) void {
+pub fn fillBackground(surface: vxfw.Surface, theme: *const Theme, palette: *const vaxis.Palette) void {
     const color = background(theme, palette) orelse return;
     setBackground(surface, .{ .rgb = color });
 }
@@ -64,7 +63,7 @@ fn setBackground(root: vxfw.Surface, color: vaxis.Color) void {
     }
 }
 
-fn background(theme: *const Theme, palette: *const ui_spinner.Palette) ?[3]u8 {
+fn background(theme: *const Theme, palette: *const vaxis.Palette) ?[3]u8 {
     const normal = theme.role(.normal);
     return if (normal.bg != .default) tui_icons.colorToRgb(normal.bg, palette) else palette.bg;
 }
@@ -73,7 +72,7 @@ fn drawImages(
     ctx: vxfw.DrawContext,
     surface: *vxfw.Surface,
     theme: *const Theme,
-    palette: *const ui_spinner.Palette,
+    palette: *const vaxis.Palette,
     icons: *tui_icons.Icons,
     dividers: []const u16,
 ) Allocator.Error!bool {
@@ -164,7 +163,7 @@ const testing = std.testing;
 
 fn testContext(arena: Allocator) vxfw.DrawContext {
     vxfw.DrawContext.init(.wcwidth);
-    return .{ .arena = arena, .min = .{}, .max = .{}, .cell_size = .{ .width = 10, .height = 20 } };
+    return .{ .arena = arena, .min = .{}, .max = .{}, .now = .zero, .cell_size = .{ .width = 10, .height = 20 } };
 }
 
 fn testBox(arena: Allocator) !vxfw.Surface {
@@ -180,7 +179,7 @@ test "images cover each edge cell of a box and its dividers once" {
     var icons: tui_icons.Icons = .init(testing.allocator);
     defer icons.deinit();
     var box = try testBox(arena_state.allocator());
-    const palette: ui_spinner.Palette = .{ .bg = .{ 1, 2, 3 } };
+    const palette: vaxis.Palette = .{ .bg = .{ 1, 2, 3 } };
     try draw(testContext(arena_state.allocator()), &box, &themes.default, &palette, &icons, &.{2});
 
     var covered: [6][6]u8 = @splat(@splat(0));
@@ -208,7 +207,7 @@ test "a border is text without icons or a background color" {
     var disabled: tui_icons.Icons = .init(testing.allocator);
     defer disabled.deinit();
     disabled.enabled = false;
-    const palettes = [_]ui_spinner.Palette{ .{ .bg = .{ 1, 2, 3 } }, .{}, .{ .bg = .{ 1, 2, 3 } } };
+    const palettes = [_]vaxis.Palette{ .{ .bg = .{ 1, 2, 3 } }, .{}, .{ .bg = .{ 1, 2, 3 } } };
     for (palettes, [_]?*tui_icons.Icons{ null, &icons, &disabled }) |palette, cache| {
         var box = try testBox(arena);
         try draw(testContext(arena), &box, &themes.default, &palette, cache, &.{2});
@@ -230,7 +229,7 @@ test "images cover a minimum 2x2 box and multiple dividers cleanly" {
     var icons: tui_icons.Icons = .init(testing.allocator);
     defer icons.deinit();
     const owner: vxfw.Widget = .{ .userdata = undefined, .drawFn = undefined };
-    const palette: ui_spinner.Palette = .{ .bg = .{ 1, 2, 3 } };
+    const palette: vaxis.Palette = .{ .bg = .{ 1, 2, 3 } };
 
     var small = try vxfw.Surface.init(arena, owner, .{ .width = 2, .height = 2 });
     @memset(small.buffer, .{ .char = .{ .grapheme = " ", .width = 1 } });

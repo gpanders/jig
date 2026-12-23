@@ -16,7 +16,6 @@ const tui_icons = @import("../icons.zig");
 const images = @import("../images.zig");
 const tui_options = @import("../options.zig");
 const Look = tui_options.Look;
-const ui_spinner = @import("../spinner.zig");
 const transcripts = @import("../transcript.zig");
 const view_body = @import("body.zig");
 const dialog_view = @import("dialog.zig");
@@ -654,6 +653,7 @@ pub const View = struct {
                 .arena = arena,
                 .min = .{ .width = width },
                 .max = .{ .width = width, .height = null },
+                .now = .zero,
                 .cell_size = .{},
             });
             out.* = .{ .surface = surface, .row = row, .col = col };
@@ -790,13 +790,7 @@ pub const View = struct {
         if (self.toast) |toast| if (list_rows > 0) {
             const below: u16 = if (self.pill != null) 1 else 0;
             if (list_rows > below) {
-                self.toast_pill = try self.drawPill(ctx, .{
-                    .owner = self.toastWidget(),
-                    .total_width = size.width,
-                    .row = list_rows - 1 - below,
-                    .text = toast.text,
-                    .style = self.toastStyle(toast),
-                });
+                self.toast_pill = try self.drawToast(ctx, toast, size.width, list_rows - 1 - below);
             }
         };
         if (retry_surface) |drawn| {
@@ -997,25 +991,51 @@ pub const View = struct {
             .warning => style.fg = self.theme.notice_warning.fg,
             .err => style.fg = self.theme.notice_error.fg,
         }
-        if (toast.opacity >= 1) return style;
-        const palette = self.builder.palette;
-        const base = palette.bg orelse return style;
-        const fg = tui_icons.colorToRgb(tui_icons.styleForeground(style, palette), palette);
-        const bg = tui_icons.colorToRgb(tui_icons.styleBackground(style, palette), palette);
-        style.fg = .{ .rgb = ui_spinner.blend(base, fg, toast.opacity) };
-        style.bg = .{ .rgb = ui_spinner.blend(base, bg, toast.opacity) };
-        style.reverse = false;
-        style.dim = false;
         return style;
     }
 
-    fn toastWidget(self: *View) vxfw.Widget {
-        return .{ .userdata = self, .drawFn = drawToast };
-    }
+    const ToastPill = struct {
+        view: *View,
+        toast: Toast,
+        width: u16,
 
-    fn drawToast(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-        const self: *View = @ptrCast(@alignCast(ptr));
-        return vxfw.Surface.empty(self.toastWidget());
+        fn widget(self: *ToastPill) vxfw.Widget {
+            return .{ .userdata = self, .drawFn = drawPillFn };
+        }
+
+        fn drawPillFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+            const self: *ToastPill = @ptrCast(@alignCast(ptr));
+            const placed = try self.view.drawPill(ctx, .{
+                .owner = self.widget(),
+                .total_width = self.width,
+                .row = 0,
+                .text = self.toast.text,
+                .style = self.view.toastStyle(self.toast),
+                .opacity = if (self.toast.fade) |fade| fade.opacity(ctx) else 1,
+            }) orelse return vxfw.Surface.empty(self.widget());
+            return placed.surface;
+        }
+    };
+
+    fn drawToast(
+        self: *View,
+        ctx: vxfw.DrawContext,
+        toast: Toast,
+        width: u16,
+        row: u16,
+    ) std.mem.Allocator.Error!?vxfw.SubSurface {
+        const pill = try ctx.arena.create(ToastPill);
+        pill.* = .{ .view = self, .toast = toast, .width = width };
+        const surface = if (toast.fade) |fade| faded: {
+            fade.child = pill.widget();
+            break :faded try fade.widget().draw(ctx);
+        } else try pill.widget().draw(ctx);
+        if (surface.size.width == 0) return null;
+        return .{
+            .origin = .{ .row = @intCast(row), .col = @intCast((width - 1 - surface.size.width) / 2) },
+            .surface = surface,
+            .z_index = 1,
+        };
     }
 
     fn drawQueuedSection(
@@ -1135,8 +1155,8 @@ pub const View = struct {
     pub const Toast = struct {
         kind: protocol.Notice.Kind = .info,
         text: []const u8,
-        /// From 0, the color of the background, to 1, the full colors.
-        opacity: f64 = 1,
+        /// Fades the pill. Null shows it in full.
+        fade: ?*vxfw.Fade = null,
     };
 
     const Pill = struct {
@@ -1146,7 +1166,16 @@ pub const View = struct {
         text: []const u8,
         icon: ?struct { name: []const u8, glyph: []const u8 } = null,
         style: vaxis.Style,
+        /// The opacity that the end caps imitate, because images don't fade.
+        opacity: f32 = 1,
     };
+
+    fn capColor(style: vaxis.Style, palette: *const vaxis.Palette, opacity: f32) vaxis.Color {
+        const color = tui_icons.styleBackground(style, palette);
+        if (opacity >= 1) return color;
+        const base = palette.bg orelse return color;
+        return .{ .rgb = vaxis.Palette.blend(base, tui_icons.colorToRgb(color, palette), opacity) };
+    }
 
     /// A one-row pill centered over the transcript on `pill.row`. The label
     /// is clipped to the transcript's width. Null when the transcript is
@@ -1162,7 +1191,7 @@ pub const View = struct {
             )
         else
             null else null;
-        const cap_bg = tui_icons.styleBackground(style, self.builder.palette);
+        const cap_bg = capColor(style, self.builder.palette, pill.opacity);
         const left_cap: ?tui_icons.Placement = if (self.builder.icons) |cache|
             try cache.resolveBleed("pill-left", 1, cap_bg, self.builder.palette, ctx.cell_size)
         else
@@ -3177,15 +3206,20 @@ test "a toast blends into the background while it fades" {
     try draw_state.init(testing.io, 10, 36);
     defer draw_state.deinit();
     draw_state.assistant("hello");
-    const palette: ui_spinner.Palette = .{ .rgb = true, .bg = .{ 0, 0, 0 }, .fg = .{ 200, 200, 200 } };
+    const palette: vaxis.Palette = .{ .bg = .{ 0, 0, 0 }, .fg = .{ 200, 200, 200 } };
     draw_state.screen.palette = &palette;
+    draw_state.fixture.screen.palette = .{ .bg = palette.bg, .fg = palette.fg };
     draw_state.view.theme.selected = .{ .fg = .{ .rgb = .{ 200, 100, 0 } }, .bg = .{ .rgb = .{ 40, 80, 120 } } };
-    for ([_]struct { f64, [3]u8, [3]u8 }{
+    for ([_]struct { f32, [3]u8, [3]u8 }{
         .{ 0.5, .{ 100, 50, 0 }, .{ 20, 40, 60 } },
         .{ 1, .{ 200, 100, 0 }, .{ 40, 80, 120 } },
     }) |case| {
         const opacity, const fg, const bg = case;
-        draw_state.screen.toast = .{ .text = "Text", .opacity = opacity };
+        var fade: vxfw.Fade = .{
+            .child = undefined,
+            .current = .{ .duration_ms = 0, .from = opacity, .to = opacity },
+        };
+        draw_state.screen.toast = .{ .text = "Text", .fade = &fade };
         try draw_state.redraw();
         const toast = draw_state.view.toast_pill orelse return error.TestUnexpectedResult;
         const style = draw_state.fixture.style(@intCast(toast.origin.col + 1), @intCast(toast.origin.row));
@@ -3450,7 +3484,7 @@ test "a picture shows behind a popup's border and not over its title" {
     var icons: tui_icons.Icons = .init(testing.allocator);
     defer icons.deinit();
     draw_state.screen.icons = &icons;
-    const palette: ui_spinner.Palette = .{ .bg = .{ 1, 2, 3 } };
+    const palette: vaxis.Palette = .{ .bg = .{ 1, 2, 3 } };
     draw_state.screen.palette = &palette;
 
     var header: [24]u8 = undefined;
@@ -3728,6 +3762,7 @@ test "the prompt draws the visible rows and places the cursor" {
         .arena = arena,
         .min = .{ .width = width, .height = @intCast(rows) },
         .max = .{ .width = width, .height = @intCast(rows) },
+        .now = .zero,
         .cell_size = .{},
     });
 
@@ -3745,6 +3780,7 @@ test "the prompt draws the visible rows and places the cursor" {
         .arena = arena,
         .min = .{ .width = width, .height = @intCast(rows) },
         .max = .{ .width = width, .height = @intCast(rows) },
+        .now = .zero,
         .cell_size = .{},
     });
     try testing.expectEqual(vaxis.Cell.CursorShape.block, blocked.cursor.?.shape);
@@ -3767,6 +3803,7 @@ test "a row that fills the width at the end of the text moves the cursor to a ne
         .arena = arena,
         .min = .{ .width = width, .height = 2 },
         .max = .{ .width = width, .height = 2 },
+        .now = .zero,
         .cell_size = .{},
     });
 
@@ -3908,6 +3945,7 @@ test "job strip buttons render SVG icons when enabled and fall back to glyphs wh
         .arena = arena,
         .min = .{},
         .max = .{ .width = 2, .height = 1 },
+        .now = .zero,
         .cell_size = .{ .width = 10, .height = 20 },
     };
 

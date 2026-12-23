@@ -499,7 +499,7 @@ const Drawn = struct {
         vxfw.DrawContext.init(.wcwidth);
         try self.fixture.init(rows, cols);
         const surface = try widget.draw(
-            .{ .arena = arena, .min = .{}, .max = .{ .width = cols, .height = rows }, .cell_size = .{} },
+            .{ .arena = arena, .min = .{}, .max = .{ .width = cols, .height = rows }, .now = .zero, .cell_size = .{} },
         );
         surface.render(self.fixture.win, widget);
         self.frame = try .init(arena, &.{.{ .surface = surface }});

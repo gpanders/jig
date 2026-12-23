@@ -8,7 +8,6 @@ const vxfw = vaxis.vxfw;
 
 const tui_icons = @import("../icons.zig");
 const keys = @import("../keys.zig");
-const ui_spinner = @import("../spinner.zig");
 
 /// Whether the host platform defaults to macOS keycap glyphs.
 pub const native_macos: bool = builtin.os.tag == .macos;
@@ -36,7 +35,7 @@ pub fn renderKey(
     raw: []const u8,
     icons: ?*tui_icons.Icons,
     style: vaxis.Style,
-    palette: *const ui_spinner.Palette,
+    palette: *const vaxis.Palette,
 ) std.mem.Allocator.Error!?Rendered {
     if (!native_macos) return null;
     return renderKeyExplicit(arena, ctx, raw, icons, style, palette);
@@ -49,7 +48,7 @@ pub fn renderKeyExplicit(
     raw: []const u8,
     icons: ?*tui_icons.Icons,
     style: vaxis.Style,
-    palette: *const ui_spinner.Palette,
+    palette: *const vaxis.Palette,
 ) std.mem.Allocator.Error!?Rendered {
     const cache = icons orelse return null;
     if (!cache.enabled or raw.len == 0) return null;
@@ -81,7 +80,7 @@ pub fn renderHintLine(
     line: []const u8,
     icons: ?*tui_icons.Icons,
     style: vaxis.Style,
-    palette: *const ui_spinner.Palette,
+    palette: *const vaxis.Palette,
 ) std.mem.Allocator.Error!?Rendered {
     if (!native_macos) return null;
     return renderHintLineExplicit(arena, ctx, line, icons, style, palette);
@@ -94,7 +93,7 @@ pub fn renderHintLineExplicit(
     line: []const u8,
     icons: ?*tui_icons.Icons,
     style: vaxis.Style,
-    palette: *const ui_spinner.Palette,
+    palette: *const vaxis.Palette,
 ) std.mem.Allocator.Error!?Rendered {
     const cache = icons orelse return null;
     if (!cache.enabled or line.len == 0) return null;
@@ -144,7 +143,7 @@ fn appendClause(
     clause: []const u8,
     cache: *tui_icons.Icons,
     style: vaxis.Style,
-    palette: *const ui_spinner.Palette,
+    palette: *const vaxis.Palette,
 ) std.mem.Allocator.Error!void {
     const lead_spaces = countLeadingSpaces(clause);
     if (lead_spaces > 0) {
@@ -187,7 +186,7 @@ fn appendKey(
     key: keys.Key,
     cache: *tui_icons.Icons,
     fg: vaxis.Color,
-    palette: *const ui_spinner.Palette,
+    palette: *const vaxis.Palette,
 ) std.mem.Allocator.Error!void {
     const mods = [_]struct { active: bool, icon: []const u8, fallback: []const u8 }{
         .{ .active = key.mods.ctrl, .icon = "key-ctrl", .fallback = "ctrl+" },
@@ -241,7 +240,7 @@ fn appendIconOrText(
     icon_name: []const u8,
     fallback: []const u8,
     fg: vaxis.Color,
-    palette: *const ui_spinner.Palette,
+    palette: *const vaxis.Palette,
 ) std.mem.Allocator.Error!void {
     if (try cache.resolve(icon_name, fg, palette, ctx.cell_size)) |placed| {
         try spans.append(arena, .{ .col = col.*, .placed = placed });
@@ -303,12 +302,13 @@ test "renderKeyExplicit converts modifiers, uppercase letters, sequences, and na
         .arena = arena,
         .min = .{},
         .max = .{ .width = 80, .height = 1 },
+        .now = .zero,
         .cell_size = .{ .width = 16, .height = 32 },
     };
 
     var icons: tui_icons.Icons = .init(testing.allocator);
     defer icons.deinit();
-    const palette: ui_spinner.Palette = .{};
+    const palette: vaxis.Palette = .{};
 
     const up = (try renderKeyExplicit(arena, ctx, "alt+up", &icons, .{}, &palette)).?;
     try testing.expectEqual(@as(usize, 2), up.spans.len);
@@ -333,12 +333,13 @@ test "renderHintLineExplicit vectorizes leading keys in dot-separated hint claus
         .arena = arena,
         .min = .{},
         .max = .{ .width = 80, .height = 1 },
+        .now = .zero,
         .cell_size = .{ .width = 16, .height = 32 },
     };
 
     var icons: tui_icons.Icons = .init(testing.allocator);
     defer icons.deinit();
-    const palette: ui_spinner.Palette = .{};
+    const palette: vaxis.Palette = .{};
 
     const line = (try renderHintLineExplicit(
         arena,

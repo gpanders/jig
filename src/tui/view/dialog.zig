@@ -12,7 +12,6 @@ const content = @import("../../protocol/content.zig");
 const dialogs = @import("../../protocol/dialog.zig");
 const editors = @import("../editor.zig");
 const tui_icons = @import("../icons.zig");
-const ui_spinner = @import("../spinner.zig");
 const border = @import("border.zig");
 const keycaps = @import("keycaps.zig");
 const surfaceText = @import("testing.zig").surfaceText;
@@ -231,7 +230,7 @@ pub const Dialogs = struct {
     modal_bounds: ?Hit = null,
     modal_option_hits: std.ArrayList(Hit) = .empty,
     icons: ?*tui_icons.Icons = null,
-    palette: *const ui_spinner.Palette = &.{},
+    palette: *const vaxis.Palette = &.{},
 
     /// Interactive hit region recorded in coordinates local to the last drawn
     /// docked dialog surface.
@@ -902,7 +901,7 @@ const Drawer = struct {
                 (first * (list_h - thumb_h)) / max_scroll;
             const sb_col = inner;
             const cache = if (self.dialogs) |set| set.icons else null;
-            const palette: *const ui_spinner.Palette = if (self.dialogs) |set| set.palette else &.{};
+            const palette: *const vaxis.Palette = if (self.dialogs) |set| set.palette else &.{};
             for (0..list_h) |r| {
                 const in_thumb = r >= thumb_top and r < thumb_top + thumb_h;
                 if (in_thumb) {
@@ -1112,7 +1111,7 @@ const Drawer = struct {
 
         const show_hint = option.hint.len > 0 and hint_col_w > 0;
         const hint_icons = if (self.dialogs) |set| set.icons else null;
-        const hint_palette: *const ui_spinner.Palette = if (self.dialogs) |set| set.palette else &.{};
+        const hint_palette: *const vaxis.Palette = if (self.dialogs) |set| set.palette else &.{};
         const rendered_hint: ?keycaps.Rendered = if (show_hint and filter.len == 0)
             try keycaps.renderKey(arena, self.ctx, option.hint, hint_icons, hint_base, hint_palette)
         else
@@ -1232,7 +1231,7 @@ const Drawer = struct {
         const arena = self.ctx.arena;
         const hint_style = self.theme.role(.hint);
         const hint_icons = if (self.dialogs) |set| set.icons else null;
-        const hint_palette: *const ui_spinner.Palette = if (self.dialogs) |set| set.palette else &.{};
+        const hint_palette: *const vaxis.Palette = if (self.dialogs) |set| set.palette else &.{};
         if (try keycaps.renderHintLine(arena, self.ctx, text, hint_icons, hint_style, hint_palette)) |rendered| {
             const seg = try arena.dupe(vaxis.Segment, &.{.{ .text = rendered.text, .style = hint_style }});
             const drawn = try self.line(seg, width);
@@ -1245,7 +1244,7 @@ const Drawer = struct {
 
     fn drawBorder(self: *Drawer, surface: *vxfw.Surface, dividers: []const u16) Allocator.Error!void {
         const icons = if (self.dialogs) |set| set.icons else null;
-        const palette: *const ui_spinner.Palette = if (self.dialogs) |set| set.palette else &.{};
+        const palette: *const vaxis.Palette = if (self.dialogs) |set| set.palette else &.{};
         try border.draw(self.ctx, surface, self.theme, palette, icons, dividers);
     }
 
@@ -1289,7 +1288,7 @@ const Drawer = struct {
             try children.append(arena, .{ .origin = .{ .row = 0, .col = 2 }, .surface = drawn });
         }
         surface.children = children.items;
-        const palette: *const ui_spinner.Palette = if (self.dialogs) |set| set.palette else &.{};
+        const palette: *const vaxis.Palette = if (self.dialogs) |set| set.palette else &.{};
         border.fillBackground(surface, self.theme, palette);
         return surface;
     }
@@ -2051,6 +2050,7 @@ fn drawAll(set: *Dialogs, width: u16, height: u16) !void {
         .arena = arena_state.allocator(),
         .min = .{},
         .max = .{ .width = width, .height = height },
+        .now = .zero,
         .cell_size = .{},
     };
     _ = try set.drawDocked(ctx, owner, &themes.default, .beam_blink, width, @max(height / 2, @min(height, 8)));
@@ -2099,6 +2099,7 @@ test "a dialog's label shows before its header in the title" {
         .arena = arena_state.allocator(),
         .min = .{},
         .max = .{ .width = 40, .height = 12 },
+        .now = .zero,
         .cell_size = .{},
     };
     const drawn = (try set.drawDocked(ctx, owner, &themes.default, .beam_blink, 40, 12)).?;
@@ -2313,6 +2314,7 @@ test "docked core dialogs wrap option descriptions, show shortcuts and hints, an
         .arena = arena,
         .min = .{},
         .max = .{ .width = 60, .height = 20 },
+        .now = .zero,
         .cell_size = .{},
     };
     var custom = themes.default;
@@ -2380,6 +2382,7 @@ test "clicking docked tabs switches questions and clicking multi-select options 
         .arena = arena,
         .min = .{},
         .max = .{ .width = 60, .height = 20 },
+        .now = .zero,
         .cell_size = .{},
     };
     _ = try set.drawDocked(ctx, owner, &themes.default, .beam_blink, 60, 16);
@@ -2463,6 +2466,7 @@ test "select filter supports readline editing, cursor placement, padding and bol
         .arena = arena_state.allocator(),
         .min = .{},
         .max = .{ .width = 40, .height = 12 },
+        .now = .zero,
         .cell_size = .{},
     };
     const drawn = try set.drawModals(ctx, owner, &themes.default, .beam_blink, .{ .width = 40, .height = 12 });
@@ -2514,6 +2518,7 @@ test "modal picker uses top-anchored Option A layout, multi-token filter, right-
         .arena = arena_state.allocator(),
         .min = .{},
         .max = .{ .width = 100, .height = 30 },
+        .now = .zero,
         .cell_size = .{},
     };
 
@@ -2599,6 +2604,7 @@ test "a filter shows a search icon and lines up with the options" {
         .arena = arena_state.allocator(),
         .min = .{},
         .max = .{ .width = 100, .height = 30 },
+        .now = .zero,
         .cell_size = .{ .width = 16, .height = 32 },
     };
     const drawn = try set.drawModals(ctx, owner, &themes.default, .beam_blink, .{ .width = 100, .height = 30 });
@@ -2632,6 +2638,7 @@ test "the selected option has rounded ends outside its text" {
             .arena = arena_state.allocator(),
             .min = .{},
             .max = .{ .width = 60, .height = 40 },
+            .now = .zero,
             .cell_size = .{ .width = 16, .height = 32 },
         };
         const drawn = try set.drawModals(ctx, owner, &themes.default, .beam_blink, .{ .width = 60, .height = 40 });
@@ -2667,6 +2674,7 @@ test "a modal picker's footer shows icons for its keys" {
         .arena = arena_state.allocator(),
         .min = .{},
         .max = .{ .width = 100, .height = 30 },
+        .now = .zero,
         .cell_size = .{ .width = 16, .height = 32 },
     };
     const drawn = try set.drawModals(ctx, owner, &themes.default, .beam_blink, .{ .width = 100, .height = 30 });

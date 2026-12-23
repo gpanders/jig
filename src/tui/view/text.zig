@@ -698,6 +698,7 @@ fn context(arena: std.mem.Allocator) vxfw.DrawContext {
         .arena = arena,
         .min = .{},
         .max = .{ .width = 20, .height = null },
+        .now = .zero,
         .cell_size = .{},
     };
 }
@@ -861,6 +862,7 @@ test "Column.draw clamps child heights that exceed the height limit instead of u
         .arena = arena,
         .min = .{},
         .max = .{ .width = 10, .height = 4 },
+        .now = .zero,
         .cell_size = .{},
     };
     const surface = try col.draw(ctx);

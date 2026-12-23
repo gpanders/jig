@@ -7,7 +7,6 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const ui_icons = @import("../icons.zig");
-const ui_spinner = @import("../spinner.zig");
 const themes = @import("theme.zig");
 const Theme = themes.Theme;
 
@@ -61,7 +60,7 @@ pub fn width(icons: ?*const ui_icons.Icons, fallback_width: u16) u16 {
 pub fn resolve(
     icons: ?*ui_icons.Icons,
     theme: *const Theme,
-    palette: *const ui_spinner.Palette,
+    palette: *const vaxis.Palette,
     cell_size: vxfw.Size,
     opts: Options,
 ) Allocator.Error!?ui_icons.Placement {
@@ -91,7 +90,7 @@ pub fn draw(
     ctx: vxfw.DrawContext,
     owner: vxfw.Widget,
     theme: *const Theme,
-    palette: *const ui_spinner.Palette,
+    palette: *const vaxis.Palette,
     icons: ?*ui_icons.Icons,
     opts: Options,
 ) Allocator.Error!vxfw.Surface {
@@ -110,7 +109,7 @@ const testing = std.testing;
 test "CopyButton resolves a 2-column static icon without native animation and animates with it" {
     var cache: ui_icons.Icons = .init(testing.allocator);
     defer cache.deinit();
-    const palette: ui_spinner.Palette = .{};
+    const palette: vaxis.Palette = .{};
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };
     const idle_color = themes.default.role(.accent).fg;
 
@@ -151,13 +150,14 @@ test "CopyButton.draw falls back to text when icons are unavailable" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     vxfw.DrawContext.init(.wcwidth);
-    const palette: ui_spinner.Palette = .{};
+    const palette: vaxis.Palette = .{};
     var tag: u8 = 0;
     const owner: vxfw.Widget = .{ .userdata = &tag, .drawFn = undefined };
     const ctx: vxfw.DrawContext = .{
         .arena = arena_state.allocator(),
         .min = .{},
         .max = .{ .width = 10, .height = 1 },
+        .now = .zero,
         .cell_size = .{ .width = 10, .height = 20 },
     };
 

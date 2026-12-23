@@ -63,7 +63,7 @@ pub const Frame = struct {
     /// The time, in Unix milliseconds, that picks the frame of a spinner.
     now_ms: i64 = 0,
     /// Terminal RGB palette for smooth color pulsing.
-    palette: *const ui_spinner.Palette = &.{},
+    palette: *const vaxis.Palette = &.{},
     /// Optional icon cache for macOS vector key glyphs in `.hint` spans.
     icons: ?*tui_icons.Icons = null,
     /// The look of the fill and of the segments that bring no color.
@@ -74,6 +74,7 @@ const Piece = struct {
     text: []const vaxis.Segment,
     width: u16,
     spans: []const keycaps.Span = &.{},
+    redraw_after_ms: ?u32 = null,
 };
 
 /// Lays out `segments` across `width` cells: 1 segment left-aligned, 2 at the
@@ -110,6 +111,7 @@ pub fn row(
         const shown: u16 = @min(piece.width, width);
         if (shown > 0) {
             var drawn = try draw(ctx, piece.text, shown);
+            drawn.redraw_after_ms = piece.redraw_after_ms;
             try keycaps.applySpans(arena, &drawn, 0, 0, shown, piece.spans);
             children.appendAssumeCapacity(.{
                 .origin = .{ .row = 0, .col = @intCast(col) },
@@ -156,6 +158,7 @@ fn pieceOf(
     var text: std.ArrayList(vaxis.Segment) = try .initCapacity(ctx.arena, 3 * segment.len);
     var key_spans: std.ArrayList(keycaps.Span) = .empty;
     var width: usize = 0;
+    var redraw_after_ms: ?u32 = null;
     for (segment) |span| {
         const over: vaxis.Style = if (span.resolved) |direct|
             direct
@@ -178,6 +181,10 @@ fn pieceOf(
                         ctx.cell_size,
                     );
                     if (placed) |icon| {
+                        if (!cache.native_animation) redraw_after_ms = ui_spinner.earliest(
+                            redraw_after_ms,
+                            ui_spinner.untilStep(tui_icons.spinnerStepMs(interval_ms), frame.now_ms),
+                        );
                         try key_spans.append(ctx.arena, .{
                             .col = @intCast(@min(width, std.math.maxInt(u16))),
                             .placed = icon,
@@ -188,6 +195,10 @@ fn pieceOf(
                     }
                 };
                 const shown = ui_spinner.frameAt(frames, interval_ms, frame.now_ms);
+                redraw_after_ms = ui_spinner.earliest(
+                    redraw_after_ms,
+                    ui_spinner.untilStep(interval_ms, frame.now_ms),
+                );
                 var widest: usize = 0;
                 var each = std.mem.splitScalar(u8, frames, '\n');
                 while (each.next()) |one| widest = @max(widest, ctx.stringWidth(one));
@@ -226,6 +237,10 @@ fn pieceOf(
                         frame.palette,
                         ctx.cell_size,
                     )) |placed| {
+                        if (!cache.native_animation) redraw_after_ms = ui_spinner.earliest(
+                            redraw_after_ms,
+                            ui_spinner.untilStep(tui_icons.rotateGapMs(period_ms), frame.now_ms),
+                        );
                         try key_spans.append(ctx.arena, .{
                             .col = @intCast(@min(width, std.math.maxInt(u16))),
                             .placed = placed,
@@ -239,7 +254,14 @@ fn pieceOf(
             .none => {},
         }
         const rendered_style = switch (span.animation) {
-            .pulse => |period_ms| ui_spinner.pulseStyle(style, period_ms, frame.now_ms, frame.palette),
+            .pulse => |period_ms| pulsing: {
+                const interval_ms = ui_spinner.pulseInterval(period_ms, frame.palette, style);
+                redraw_after_ms = ui_spinner.earliest(
+                    redraw_after_ms,
+                    ui_spinner.untilStep(interval_ms, frame.now_ms),
+                );
+                break :pulsing ui_spinner.pulseStyle(style, period_ms, frame.now_ms, frame.palette);
+            },
             .none, .frames, .rotate => style,
         };
         const whole = span.text;
@@ -312,6 +334,7 @@ fn pieceOf(
         .text = text.items,
         .width = @intCast(@min(width, std.math.maxInt(u16))),
         .spans = key_spans.items,
+        .redraw_after_ms = redraw_after_ms,
     };
 }
 
@@ -336,6 +359,7 @@ test "status dot spans and context pill icons render via vector cache and fall b
         .arena = arena,
         .min = .{},
         .max = .{ .width = 30, .height = 1 },
+        .now = .zero,
         .cell_size = .{ .width = 10, .height = 20 },
     };
     const seg: Segment = &.{
@@ -384,6 +408,7 @@ test "default spinner span renders rotating and native-animated vector frames wh
         .arena = arena,
         .min = .{},
         .max = .{ .width = 20, .height = 1 },
+        .now = .zero,
         .cell_size = .{ .width = 10, .height = 20 },
     };
 
@@ -428,10 +453,11 @@ test "pulsing dot uses native kitty animation when supported and unicode fallbac
         .arena = arena,
         .min = .{},
         .max = .{ .width = 20, .height = 1 },
+        .now = .zero,
         .cell_size = .{ .width = 10, .height = 20 },
     };
     const owner: vxfw.Widget = .{ .userdata = undefined, .drawFn = undefined };
-    var palette: ui_spinner.Palette = .{ .rgb = true };
+    var palette: vaxis.Palette = .{};
     palette.record(.{ .kind = .bg, .value = .{ 0, 0, 0 } });
     palette.record(.{ .kind = .{ .index = 4 }, .value = .{ 100, 150, 200 } });
 
@@ -483,6 +509,7 @@ test "spinner span renders current frame in widest-frame width" {
         .arena = arena,
         .min = .{},
         .max = .{ .width = 20, .height = 1 },
+        .now = .zero,
         .cell_size = .{},
     };
     const owner: vxfw.Widget = .{ .userdata = undefined, .drawFn = undefined };
@@ -521,6 +548,7 @@ test "a spinner whose frames differ widely in width keeps the text after it in p
         .arena = arena,
         .min = .{},
         .max = .{ .width = 60, .height = 1 },
+        .now = .zero,
         .cell_size = .{},
     };
     const owner: vxfw.Widget = .{ .userdata = undefined, .drawFn = undefined };
@@ -545,6 +573,7 @@ test "span icon places vector image before text when icons are enabled" {
         .arena = arena,
         .min = .{},
         .max = .{ .width = 40, .height = 1 },
+        .now = .zero,
         .cell_size = .{ .width = 16, .height = 32 },
     };
     const owner: vxfw.Widget = .{ .userdata = undefined, .drawFn = undefined };

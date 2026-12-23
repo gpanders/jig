@@ -18,7 +18,6 @@ const Journal = @import("../src/session/Journal.zig");
 const registry = @import("../src/tools/registry.zig");
 const tools = @import("../src/tools/tools.zig");
 const ui_icons = @import("../src/tui/icons.zig");
-const ui_spinner = @import("../src/tui/spinner.zig");
 const markdown = @import("../src/tui/text/markdown.zig");
 const Info = @import("../src/tui/view/Info.zig");
 const themes = @import("../src/tui/view/theme.zig");
@@ -494,7 +493,7 @@ fn turnStartRun(ctx: *TurnStartBench) !void {
 const IconRasterBench = struct {
     h: *Harness,
     name: []const u8,
-    palette: ui_spinner.Palette = .{},
+    palette: vaxis.Palette = .{},
 };
 
 pub fn iconRasterizeCopy(h: *Harness) !Result {
@@ -522,14 +521,14 @@ fn iconRasterizeRun(ctx: *IconRasterBench) !void {
 const IconWarmBench = struct {
     icons: *ui_icons.Icons,
     vx: ?*vaxis.Vaxis = null,
-    palette: ui_spinner.Palette = .{},
+    palette: vaxis.Palette = .{},
     out: std.Io.Writer.Allocating,
 };
 
 pub fn iconResolveCached(h: *Harness) !Result {
     var icons: ui_icons.Icons = .init(h.allocator());
     defer icons.deinit();
-    const palette: ui_spinner.Palette = .{};
+    const palette: vaxis.Palette = .{};
     _ = try icons.resolve("copy", .{ .rgb = .{ 97, 175, 239 } }, &palette, .{ .width = 18, .height = 40 });
     _ = try icons.resolve("check", .{ .rgb = .{ 152, 195, 121 } }, &palette, .{ .width = 18, .height = 40 });
     _ = try icons.resolve("close", .{ .rgb = .{ 224, 108, 117 } }, &palette, .{ .width = 18, .height = 40 });
@@ -564,7 +563,7 @@ pub fn iconSendWarm(h: *Harness) !Result {
     var icons: ui_icons.Icons = .init(h.allocator());
     defer icons.deinit();
     icons.ids.vx = &vx;
-    const palette: ui_spinner.Palette = .{};
+    const palette: vaxis.Palette = .{};
     const placed = (try icons.resolve(
         "copy",
         .{ .rgb = .{ 97, 175, 239 } },
@@ -596,7 +595,7 @@ const InfoFrameBench = struct {
     h: *Harness,
     info: *Info,
     icons: ?*ui_icons.Icons,
-    palette: ui_spinner.Palette = .{},
+    palette: vaxis.Palette = .{},
 };
 
 pub fn iconFrameText(h: *Harness) !Result {
@@ -644,6 +643,7 @@ fn infoFrameRun(ctx: *InfoFrameBench) !void {
         .arena = arena.allocator(),
         .min = .{},
         .max = .{ .width = size.width, .height = size.height },
+        .now = .zero,
         .cell_size = .{ .width = 18, .height = 40 },
     }, owner, &themes.default, &ctx.palette, ctx.icons, size);
     std.mem.doNotOptimizeAway(sub);

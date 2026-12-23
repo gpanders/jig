@@ -182,9 +182,9 @@ const Entry = struct {
     px_h: u16,
     rgba: []u8 = &.{},
     extra_frames: [][]u8 = &.{},
-    extra_gaps: []u16 = &.{},
     gap_ms: u16 = 0,
-    loops: u32 = 1,
+    /// Null for a still icon, and without a terminal.
+    playback: ?vaxis.AnimatedImage = null,
     replay_seq: u32 = 0,
     replay_pending: bool = false,
 };
@@ -203,7 +203,6 @@ pub const Icons = struct {
     overrides: std.ArrayList(OwnedOverride) = .empty,
     entries: std.ArrayList(Entry) = .empty,
     by_id: std.AutoHashMapUnmanaged(u32, usize) = .empty,
-    retired_ids: std.ArrayList(u32) = .empty,
     cell_size: vxfw.Size = .{},
     generation: u32 = 0,
     pending_replays: usize = 0,
@@ -214,13 +213,17 @@ pub const Icons = struct {
 
     pub fn deinit(self: *Icons) void {
         self.clearEntries();
-        for (self.retired_ids.items) |id| self.ids.release(id);
         self.entries.deinit(self.gpa);
         self.by_id.deinit(self.gpa);
-        self.retired_ids.deinit(self.gpa);
         self.clearOverrides();
         self.overrides.deinit(self.gpa);
         self.* = undefined;
+    }
+
+    /// Drops the icons and the terminal. Call it before the terminal closes.
+    pub fn detach(self: *Icons) void {
+        self.clearEntries();
+        self.ids.vx = null;
     }
 
     fn freeEntryPixels(self: *Icons, entry: *Entry) void {
@@ -239,13 +242,37 @@ pub const Icons = struct {
         if (entry.key.name.len > 0) self.gpa.free(entry.key.name);
         if (entry.key.to_name.len > 0) self.gpa.free(entry.key.to_name);
         self.freeEntryPixels(entry);
-        if (entry.extra_gaps.len > 0) self.gpa.free(entry.extra_gaps);
+    }
+
+    fn releaseImage(self: *Icons, entry: *Entry) void {
+        if (entry.playback) |*playback| {
+            if (self.ids.vx) |vx| return playback.deinit(vx, self.gpa);
+        }
+        self.ids.release(entry.id);
+    }
+
+    const Animation = struct { id: u32, playback: ?vaxis.AnimatedImage };
+
+    /// Reserves an animated image. `plays` is null to loop forever.
+    fn animation(self: *Icons, gaps: []const u32, plays: ?u32, px_w: u16, px_h: u16) Allocator.Error!Animation {
+        const vx = self.ids.vx orelse return .{ .id = try self.ids.next(self.gpa), .playback = null };
+        const playback = vaxis.AnimatedImage.init(vx, self.gpa, gaps, .{
+            .format = .rgba,
+            .width = px_w,
+            .height = px_h,
+            .plays = plays,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NoGraphicsCapability => return .{ .id = try self.ids.next(self.gpa), .playback = null },
+            error.NoFrames => unreachable,
+        };
+        return .{ .id = playback.imageAt(.zero).id, .playback = playback };
     }
 
     fn clearEntries(self: *Icons) void {
         const dropped = self.entries.items.len;
         for (self.entries.items) |*entry| {
-            self.retired_ids.appendAssumeCapacity(entry.id);
+            self.releaseImage(entry);
             self.freeEntry(entry);
         }
         self.entries.clearRetainingCapacity();
@@ -281,12 +308,12 @@ pub const Icons = struct {
         return cell;
     }
 
-    fn appendEntry(self: *Icons, entry: Entry) Allocator.Error!void {
-        errdefer self.ids.release(entry.id);
+    fn appendEntry(self: *Icons, new: Entry) Allocator.Error!void {
+        var entry = new;
+        errdefer self.releaseImage(&entry);
         const index = self.entries.items.len;
         try self.entries.ensureUnusedCapacity(self.gpa, 1);
         try self.by_id.ensureUnusedCapacity(self.gpa, 1);
-        try self.retired_ids.ensureTotalCapacity(self.gpa, self.retired_ids.items.len + self.entries.items.len + 1);
         self.entries.appendAssumeCapacity(entry);
         self.by_id.putAssumeCapacityNoClobber(entry.id, index);
     }
@@ -356,7 +383,7 @@ pub const Icons = struct {
         self: *Icons,
         name: []const u8,
         color: vaxis.Color,
-        palette: *const ui_spinner.Palette,
+        palette: *const vaxis.Palette,
         cell_size: vxfw.Size,
     ) Allocator.Error!?Placement {
         return self.resolveCols(name, defaultCols(name), color, palette, cell_size);
@@ -369,7 +396,7 @@ pub const Icons = struct {
         name: []const u8,
         cols: u16,
         color: vaxis.Color,
-        palette: *const ui_spinner.Palette,
+        palette: *const vaxis.Palette,
         cell_size: vxfw.Size,
     ) Allocator.Error!?Placement {
         return self.resolveInner(name, cols, 1, color, palette, cell_size, false);
@@ -382,7 +409,7 @@ pub const Icons = struct {
         name: []const u8,
         rows: u16,
         color: vaxis.Color,
-        palette: *const ui_spinner.Palette,
+        palette: *const vaxis.Palette,
         cell_size: vxfw.Size,
     ) Allocator.Error!?Placement {
         return self.resolveGrid(name, icon_cols, rows, color, palette, cell_size);
@@ -396,7 +423,7 @@ pub const Icons = struct {
         cols: u16,
         rows: u16,
         color: vaxis.Color,
-        palette: *const ui_spinner.Palette,
+        palette: *const vaxis.Palette,
         cell_size: vxfw.Size,
     ) Allocator.Error!?Placement {
         return self.resolveInner(name, cols, rows, color, palette, cell_size, false);
@@ -409,7 +436,7 @@ pub const Icons = struct {
         name: []const u8,
         cols: u16,
         color: vaxis.Color,
-        palette: *const ui_spinner.Palette,
+        palette: *const vaxis.Palette,
         cell_size: vxfw.Size,
     ) Allocator.Error!?Placement {
         return self.resolveInner(name, cols, 1, color, palette, cell_size, true);
@@ -421,7 +448,7 @@ pub const Icons = struct {
         cols: u16,
         rows: u16,
         color: vaxis.Color,
-        palette: *const ui_spinner.Palette,
+        palette: *const vaxis.Palette,
         cell_size: vxfw.Size,
         bleed: bool,
     ) Allocator.Error!?Placement {
@@ -542,7 +569,7 @@ pub const Icons = struct {
         interval_ms: u16,
         now_ms: i64,
         color: vaxis.Color,
-        palette: *const ui_spinner.Palette,
+        palette: *const vaxis.Palette,
         cell_size: vxfw.Size,
     ) Allocator.Error!?Placement {
         return self.resolveSpinnerRows(interval_ms, now_ms, 1, color, palette, cell_size);
@@ -555,7 +582,7 @@ pub const Icons = struct {
         now_ms: i64,
         rows: u16,
         color: vaxis.Color,
-        palette: *const ui_spinner.Palette,
+        palette: *const vaxis.Palette,
         cell_size: vxfw.Size,
     ) Allocator.Error!?Placement {
         if (!self.enabled or rows == 0) return null;
@@ -587,9 +614,11 @@ pub const Icons = struct {
         }
         const name_copy = try self.gpa.dupe(u8, anim_key);
         errdefer self.gpa.free(name_copy);
-        const id = try self.ids.next(self.gpa);
+        const gaps: [spinner_frame_count]u32 = @splat(effective_ms);
+        const animated = try self.animation(&gaps, null, px_w, px_h);
         try self.appendEntry(.{
-            .id = id,
+            .id = animated.id,
+            .playback = animated.playback,
             .kind = .spinner,
             .key = .{ .name = name_copy, .rgb = rgb, .width = px_w, .height = px_h, .fit = .padded },
             .px_w = px_w,
@@ -598,7 +627,7 @@ pub const Icons = struct {
             .extra_frames = series.extras,
             .gap_ms = effective_ms,
         });
-        return .{ .id = id, .cols = icon_cols, .rows = rows, .px_w = px_w, .px_h = px_h };
+        return .{ .id = animated.id, .cols = icon_cols, .rows = rows, .px_w = px_w, .px_h = px_h };
     }
 
     fn pulseFactors() [pulse_frame_count]f64 {
@@ -619,7 +648,7 @@ pub const Icons = struct {
         name: []const u8,
         period_ms: u16,
         color: vaxis.Color,
-        palette: *const ui_spinner.Palette,
+        palette: *const vaxis.Palette,
         cell_size: vxfw.Size,
     ) Allocator.Error!?Placement {
         return self.resolvePulseRows(name, period_ms, 1, color, palette, cell_size);
@@ -632,7 +661,7 @@ pub const Icons = struct {
         period_ms: u16,
         rows: u16,
         color: vaxis.Color,
-        palette: *const ui_spinner.Palette,
+        palette: *const vaxis.Palette,
         cell_size: vxfw.Size,
     ) Allocator.Error!?Placement {
         if (!self.enabled or !self.native_animation or rows == 0) return null;
@@ -668,9 +697,11 @@ pub const Icons = struct {
         }
         const name_copy = try self.gpa.dupe(u8, name);
         errdefer self.gpa.free(name_copy);
-        const id = try self.ids.next(self.gpa);
+        const gaps: [pulse_frame_count]u32 = @splat(gap_ms);
+        const animated = try self.animation(&gaps, null, px_w, px_h);
         try self.appendEntry(.{
-            .id = id,
+            .id = animated.id,
+            .playback = animated.playback,
             .kind = .pulse,
             .key = .{ .name = name_copy, .rgb = rgb, .width = px_w, .height = px_h, .fit = fit },
             .px_w = px_w,
@@ -679,7 +710,7 @@ pub const Icons = struct {
             .extra_frames = series.extras,
             .gap_ms = gap_ms,
         });
-        return .{ .id = id, .cols = 1, .rows = rows, .px_w = px_w, .px_h = px_h };
+        return .{ .id = animated.id, .cols = 1, .rows = rows, .px_w = px_w, .px_h = px_h };
     }
 
     /// Resolves a 1-column rotating dashed-ring vector icon tinted with `color`.
@@ -691,7 +722,7 @@ pub const Icons = struct {
         period_ms: u16,
         now_ms: i64,
         color: vaxis.Color,
-        palette: *const ui_spinner.Palette,
+        palette: *const vaxis.Palette,
         cell_size: vxfw.Size,
     ) Allocator.Error!?Placement {
         if (!self.enabled or !std.mem.eql(u8, name, "dot-dashed")) return null;
@@ -720,9 +751,11 @@ pub const Icons = struct {
         }
         const name_copy = try self.gpa.dupe(u8, name);
         errdefer self.gpa.free(name_copy);
-        const id = try self.ids.next(self.gpa);
+        const gaps: [dot_dashed_frame_count]u32 = @splat(gap_ms);
+        const animated = try self.animation(&gaps, null, px_w, px_h);
         try self.appendEntry(.{
-            .id = id,
+            .id = animated.id,
+            .playback = animated.playback,
             .kind = .rotate,
             .key = .{ .name = name_copy, .rgb = rgb, .width = px_w, .height = px_h, .fit = fit },
             .px_w = px_w,
@@ -731,7 +764,7 @@ pub const Icons = struct {
             .extra_frames = series.extras,
             .gap_ms = gap_ms,
         });
-        return .{ .id = id, .cols = 1, .rows = 1, .px_w = px_w, .px_h = px_h };
+        return .{ .id = animated.id, .cols = 1, .rows = 1, .px_w = px_w, .px_h = px_h };
     }
 
     const transition_weights = [_][2]f64{
@@ -744,7 +777,7 @@ pub const Icons = struct {
         .{ 1.0, 0.0 },
     };
 
-    const transition_gaps = [_]u16{ 1, 40, 40, 1200, 50, 50, 40 };
+    const transition_gaps = [_]u32{ 1, 40, 40, 1200, 50, 50, 40 };
 
     /// Resolves a 2-column native Kitty one-shot transition that crossfades from
     /// `from_name` (`from_color`) to `to_name` (`to_color`), holds, and fades
@@ -757,7 +790,7 @@ pub const Icons = struct {
         to_name: []const u8,
         from_color: vaxis.Color,
         to_color: vaxis.Color,
-        palette: *const ui_spinner.Palette,
+        palette: *const vaxis.Palette,
         cell_size: vxfw.Size,
         trigger_seq: u32,
     ) Allocator.Error!?Placement {
@@ -775,7 +808,7 @@ pub const Icons = struct {
             {
                 if (trigger_seq != 0 and entry.replay_seq != trigger_seq) {
                     entry.replay_seq = trigger_seq;
-                    if (self.isSent(entry.id) and !entry.replay_pending) {
+                    if (!entry.replay_pending) {
                         entry.replay_pending = true;
                         self.pending_replays += 1;
                     }
@@ -805,11 +838,10 @@ pub const Icons = struct {
         errdefer self.gpa.free(from_copy);
         const to_copy = try self.gpa.dupe(u8, to_name);
         errdefer self.gpa.free(to_copy);
-        const gaps_copy = try self.gpa.dupe(u16, transition_gaps[1..]);
-        errdefer self.gpa.free(gaps_copy);
-        const id = try self.ids.next(self.gpa);
+        const animated = try self.animation(&transition_gaps, 1, px_w, px_h);
         try self.appendEntry(.{
-            .id = id,
+            .id = animated.id,
+            .playback = animated.playback,
             .kind = .transition,
             .key = .{
                 .name = from_copy,
@@ -824,12 +856,9 @@ pub const Icons = struct {
             .px_h = px_h,
             .rgba = series.first,
             .extra_frames = series.extras,
-            .extra_gaps = gaps_copy,
-            .gap_ms = transition_gaps[0],
-            .loops = 2,
             .replay_seq = trigger_seq,
         });
-        return .{ .id = id, .cols = icon_cols, .rows = 1, .px_w = px_w, .px_h = px_h };
+        return .{ .id = animated.id, .cols = icon_cols, .rows = 1, .px_w = px_w, .px_h = px_h };
     }
 
     fn ensureEntryPixels(self: *Icons, entry: *Entry) Allocator.Error!bool {
@@ -919,13 +948,8 @@ pub const Icons = struct {
         }
     }
 
-    fn isSent(self: *const Icons, id: u32) bool {
-        const vx = self.ids.vx orelse return false;
-        return vx.hasImage(id);
-    }
-
     /// Sends the icons listed in `missing` and the pending replays on screen,
-    /// releases heap pixel buffers once uploaded, and deletes retired uploads.
+    /// and releases heap pixel buffers once uploaded.
     /// A render must follow.
     pub fn send(
         self: *Icons,
@@ -933,7 +957,6 @@ pub const Icons = struct {
         writer: *std.Io.Writer,
         missing: []const u32,
     ) (Allocator.Error || std.Io.Writer.Error)!void {
-        try self.freeRetired(vx, writer, .next_render);
         for (missing) |id| {
             const index = self.by_id.get(id) orelse continue;
             try self.upload(vx, writer, &self.entries.items[index]);
@@ -944,9 +967,10 @@ pub const Icons = struct {
             if (!screen.images.isVisible(i, screen.buf, screen.width)) continue;
             const entry = &self.entries.items[index];
             if (!entry.replay_pending) continue;
-            if (entry.kind.isAnimated()) {
-                try images.animate(vx, writer, entry.id, entry.gap_ms, entry.loops, true);
-            }
+            if (entry.playback) |*playback| playback.restart(vx, writer, .{ .batch = true }) catch |err| switch (err) {
+                error.WriteFailed => return error.WriteFailed,
+                else => {},
+            };
             entry.replay_pending = false;
             self.pending_replays -= 1;
         };
@@ -956,30 +980,9 @@ pub const Icons = struct {
         }
     }
 
-    fn freeRetired(
-        self: *Icons,
-        vx: *vaxis.Vaxis,
-        writer: *std.Io.Writer,
-        timing: images.Timing,
-    ) std.Io.Writer.Error!void {
-        defer self.retired_ids.clearRetainingCapacity();
-        var failed: ?std.Io.Writer.Error = null;
-        for (self.retired_ids.items) |id| {
-            defer vx.releaseImageId(id);
-            if (!vx.hasImage(id)) continue;
-            images.freeImage(vx, writer, id, timing) catch |err| {
-                if (failed == null) failed = err;
-            };
-        }
-        if (failed) |err| return err;
-    }
-
     /// Deletes every icon that the terminal has.
     pub fn deleteAll(self: *Icons, vx: *vaxis.Vaxis, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         var failed: ?std.Io.Writer.Error = null;
-        self.freeRetired(vx, writer, .now) catch |err| {
-            failed = err;
-        };
         for (self.entries.items) |entry| {
             if (!vx.hasImage(entry.id)) continue;
             images.freeImage(vx, writer, entry.id, .now) catch |err| {
@@ -995,30 +998,26 @@ pub const Icons = struct {
         writer: *std.Io.Writer,
         entry: *Entry,
     ) (Allocator.Error || std.Io.Writer.Error)!void {
-        if (entry.replay_pending) {
-            entry.replay_pending = false;
-            self.pending_replays -= 1;
-        }
         if (!try self.ensureEntryPixels(entry)) return;
         defer self.freeEntryPixels(entry);
 
-        try images.transmitRgba(vx, self.gpa, writer, entry.id, entry.px_w, entry.px_h, entry.rgba);
-        for (entry.extra_frames, 0..) |frame_rgba, i| {
-            const frame_gap = if (i < entry.extra_gaps.len) entry.extra_gaps[i] else entry.gap_ms;
-            try images.transmitFrame(
-                vx,
-                self.gpa,
-                writer,
-                entry.id,
-                entry.px_w,
-                entry.px_h,
-                frame_rgba,
-                frame_gap,
-            );
+        const playback = if (entry.playback) |*playback| playback else {
+            return images.transmitRgba(vx, self.gpa, writer, entry.id, entry.px_w, entry.px_h, entry.rgba);
+        };
+        const frames = try self.gpa.alloc(vaxis.AnimatedImage.Frame, playback.gaps.len);
+        defer self.gpa.free(frames);
+        frames[0] = .{ .bytes = entry.rgba, .gap_ms = playback.gaps[0] };
+        for (frames[1..], entry.extra_frames, playback.gaps[1..]) |*frame, pixels, gap| {
+            frame.* = .{ .bytes = pixels, .gap_ms = gap };
         }
-        if (entry.extra_frames.len > 0) {
-            try images.animate(vx, writer, entry.id, entry.gap_ms, entry.loops, false);
-        }
+        playback.send(vx, self.gpa, writer, frames, .{
+            .compress = vx.caps.kitty_graphics_features.compression,
+            .batch = true,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.WriteFailed => return error.WriteFailed,
+            else => return,
+        };
     }
 };
 
@@ -1039,7 +1038,7 @@ pub fn iconSurface(
 /// Resolves the visible foreground color of `style` for icon tinting,
 /// swapping foreground and background when `style.reverse` is set and dimming
 /// toward the terminal background when `style.dim` is set.
-pub fn styleForeground(style: vaxis.Style, palette: *const ui_spinner.Palette) vaxis.Color {
+pub fn styleForeground(style: vaxis.Style, palette: *const vaxis.Palette) vaxis.Color {
     if (style.reverse) {
         if (style.bg != .default) return style.bg;
         if (palette.bg) |bg| return .{ .rgb = bg };
@@ -1062,7 +1061,7 @@ pub fn styleForeground(style: vaxis.Style, palette: *const ui_spinner.Palette) v
 pub fn paintScrollbar(
     arena: Allocator,
     cache: *Icons,
-    palette: *const ui_spinner.Palette,
+    palette: *const vaxis.Palette,
     cell_size: vxfw.Size,
     surface: *vxfw.Surface,
     col: u16,
@@ -1111,7 +1110,7 @@ pub fn paintScrollbar(
 
 /// Resolves the visible background color of `style` for capsule endcaps,
 /// swapping foreground and background when `style.reverse` is set.
-pub fn styleBackground(style: vaxis.Style, palette: *const ui_spinner.Palette) vaxis.Color {
+pub fn styleBackground(style: vaxis.Style, palette: *const vaxis.Palette) vaxis.Color {
     if (style.reverse) {
         if (style.fg != .default) return style.fg;
         if (palette.fg) |fg| return .{ .rgb = fg };
@@ -1735,8 +1734,8 @@ fn effectiveCell(cell: vxfw.Size) vxfw.Size {
     };
 }
 
-pub fn colorToRgb(color: vaxis.Color, palette: *const ui_spinner.Palette) [3]u8 {
-    if (palette.resolve(color)) |rgb| return rgb;
+pub fn colorToRgb(color: vaxis.Color, palette: *const vaxis.Palette) [3]u8 {
+    if (palette.resolve(color, .fg)) |rgb| return rgb;
     return switch (color) {
         .rgb => |rgb| rgb,
         .default => .{ 200, 208, 220 },
@@ -1773,7 +1772,7 @@ test "resolve caches named built-ins, supports overrides, and transmits on send"
     defer cache.deinit();
     cache.ids.vx = &fixture.vx;
 
-    const palette: ui_spinner.Palette = .{};
+    const palette: vaxis.Palette = .{};
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };
 
     const term = (try cache.resolve("terminal", .{ .rgb = .{ 0x80, 0xc0, 0xff } }, &palette, cell)).?;
@@ -1796,7 +1795,6 @@ test "resolve caches named built-ins, supports overrides, and transmits on send"
         .{ .name = "terminal", .source = null },
         .{ .name = "custom", .source = "M4 4L20 20" },
     }));
-    try testing.expectEqual(@as(usize, 1), cache.retired_ids.items.len);
     try testing.expectEqual(@as(?Placement, null), try cache.resolve("terminal", .default, &palette, cell));
     const custom = (try cache.resolve("custom", .default, &palette, cell)).?;
     try testing.expect(custom.id != term.id);
@@ -1819,7 +1817,7 @@ test "clearing the icon cache reserves fresh ids from vaxis and frees retired up
     cache.ids.vx = &vx;
     try vx.resize(testing.allocator, &out.writer, .{ .rows = 1, .cols = 1, .x_pixel = 0, .y_pixel = 0 });
     try vx.render(&out.writer);
-    const palette: ui_spinner.Palette = .{};
+    const palette: vaxis.Palette = .{};
     const cell1: vxfw.Size = .{ .width = 10, .height = 20 };
     const cell2: vxfw.Size = .{ .width = 12, .height = 24 };
 
@@ -1836,15 +1834,17 @@ test "clearing the icon cache reserves fresh ids from vaxis and frees retired up
     try testing.expect(pill.id != dot.id);
 
     try cache.send(&vx, &out.writer, vx.missingImages());
+    vx.screen.clear();
+    try vx.render(&out.writer);
     const want_del = try testing.allocator.print("\x1b_Ga=d,d=I,i={d},q=1\x1b\\", .{dot.id});
     defer testing.allocator.free(want_del);
-    try testing.expectEqualStrings(want_del, out.written());
+    try testing.expectEqual(1, std.mem.count(u8, out.written(), want_del));
 }
 
 test "all built-in icon definitions rasterize without error" {
     var cache: Icons = .init(testing.allocator);
     defer cache.deinit();
-    const palette: ui_spinner.Palette = .{};
+    const palette: vaxis.Palette = .{};
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };
     for (builtins.keys()) |name| {
         const placed = try cache.resolve(name, .{ .rgb = .{ 0xe0, 0xe0, 0xe0 } }, &palette, cell);
@@ -1859,7 +1859,7 @@ test "resolvePulse caches one native animated dot distinct from static dots" {
     var cache: Icons = .init(testing.allocator);
     defer cache.deinit();
     cache.ids.vx = &fixture.vx;
-    const palette: ui_spinner.Palette = .{};
+    const palette: vaxis.Palette = .{};
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };
     const color: vaxis.Color = .{ .rgb = .{ 0x88, 0xc0, 0xd0 } };
 
@@ -1893,7 +1893,7 @@ test "resolveRotate caches a native rotating dashed ring and cycles static frame
     var cache: Icons = .init(testing.allocator);
     defer cache.deinit();
     cache.ids.vx = &fixture.vx;
-    const palette: ui_spinner.Palette = .{};
+    const palette: vaxis.Palette = .{};
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };
     const color: vaxis.Color = .{ .rgb = .{ 0x88, 0xc0, 0xd0 } };
 
@@ -1932,7 +1932,7 @@ test "resolveTransition uploads a one-shot variable-gap animation and replays on
     var cache: Icons = .init(testing.allocator);
     defer cache.deinit();
     cache.ids.vx = &fixture.vx;
-    const palette: ui_spinner.Palette = .{};
+    const palette: vaxis.Palette = .{};
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };
     const idle_color: vaxis.Color = .{ .rgb = .{ 0x80, 0x90, 0xa0 } };
     const check_color: vaxis.Color = .{ .rgb = .{ 0x40, 0xd0, 0x70 } };
@@ -1955,7 +1955,6 @@ test "resolveTransition uploads a one-shot variable-gap animation and replays on
     try testing.expect(std.mem.find(u8, out.written(), "a=f,") != null);
     try testing.expect(std.mem.find(u8, out.written(), "z=1200") != null);
     try testing.expect(std.mem.find(u8, out.written(), "s=3,v=2") != null);
-    try testing.expect(std.mem.find(u8, out.written(), "c=1") == null);
 
     out.clearRetainingCapacity();
     const same = (try cache.resolveTransition("copy", "check", idle_color, check_color, &palette, cell, 1)).?;
@@ -1977,7 +1976,7 @@ test "full-bleed uniform tiles collapse to 1D pixel strips on transmit" {
     var cache: Icons = .init(testing.allocator);
     defer cache.deinit();
     cache.ids.vx = &fixture.vx;
-    const palette: ui_spinner.Palette = .{};
+    const palette: vaxis.Palette = .{};
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };
 
     const vert = (try cache.resolveBleed("scroll-mid", 1, .default, &palette, cell)).?;
@@ -1998,7 +1997,7 @@ test "icons free heap pixel buffers after upload and lazily re-rasterize after m
     defer cache.deinit();
     cache.ids.vx = &fixture.vx;
     cache.native_animation = true;
-    const palette: ui_spinner.Palette = .{};
+    const palette: vaxis.Palette = .{};
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };
     const color: vaxis.Color = .{ .rgb = .{ 0x80, 0xc0, 0xff } };
 
@@ -2024,7 +2023,7 @@ test "icons free heap pixel buffers after upload and lazily re-rasterize after m
 test "horizontal context pill icons rasterize monotonically from left to right without colliding with pill endcaps" {
     var cache: Icons = .init(testing.allocator);
     defer cache.deinit();
-    const palette: ui_spinner.Palette = .{};
+    const palette: vaxis.Palette = .{};
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };
 
     try testing.expectEqualStrings("pill-0", pillName(0));
@@ -2146,7 +2145,7 @@ test "Icons.deinit releases active and retired image ids in vaxis" {
         var cache: Icons = .init(testing.allocator);
         defer cache.deinit();
         cache.ids.vx = &fixture.vx;
-        const palette: ui_spinner.Palette = .{};
+        const palette: vaxis.Palette = .{};
         const placed = (try cache.resolve("check", .default, &palette, .{ .width = 10, .height = 20 })).?;
         id = placed.id;
         const cells = [_]u32{id};

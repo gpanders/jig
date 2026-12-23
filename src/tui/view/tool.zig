@@ -15,7 +15,6 @@ const folding = @import("../folds.zig");
 const tui_icons = @import("../icons.zig");
 const AnimMark = @import("../options.zig").AnimMark;
 const Look = @import("../options.zig").Look;
-const ui_spinner = @import("../spinner.zig");
 const source_map = @import("../text/source.zig");
 const syntax = @import("../text/syntax.zig");
 const transcripts = @import("../transcript.zig");
@@ -129,7 +128,7 @@ pub const Options = struct {
     /// Optional vector icon cache for rendering tool icons beside tool names.
     icons: ?*tui_icons.Icons = null,
     /// Terminal color palette used to tint vector icons.
-    palette: *const ui_spinner.Palette = &.{},
+    palette: *const vaxis.Palette = &.{},
 };
 
 /// Draws `header` above `body` wrapped in the same rounded box used by open tool calls.
@@ -251,7 +250,7 @@ const Body = struct {
     part: Part = .both,
     languages: ?*syntax.Languages = null,
     sources: bool = false,
-    palette: *const ui_spinner.Palette = &.{},
+    palette: *const vaxis.Palette = &.{},
     place: ?Place = null,
 
     const Part = enum { call, result, both };
@@ -378,7 +377,7 @@ const Body = struct {
 };
 
 /// The tints behind added and removed lines of a diff.
-pub fn diffBg(theme: *const Theme, palette: *const ui_spinner.Palette) view_text.DiffBg {
+pub fn diffBg(theme: *const Theme, palette: *const vaxis.Palette) view_text.DiffBg {
     const bg = tui_icons.colorToRgb(tui_icons.styleBackground(theme.role(.normal), palette), palette);
     const add = tui_icons.colorToRgb(tui_icons.styleForeground(theme.role(.added), palette), palette);
     const rem = tui_icons.colorToRgb(tui_icons.styleForeground(theme.role(.removed), palette), palette);
@@ -557,7 +556,7 @@ const Region = struct {
     place: ?Place,
     theme: *const Theme,
     icons: ?*tui_icons.Icons = null,
-    palette: *const ui_spinner.Palette = &.{},
+    palette: *const vaxis.Palette = &.{},
     /// The largest offset, from the last layout.
     max: u32 = 0,
     /// Whether the body is taller than `rows`, from the last layout.
@@ -1023,7 +1022,7 @@ const Header = struct {
     children: u32 = 0,
     place: ?Place = null,
     icons: ?*tui_icons.Icons = null,
-    palette: *const ui_spinner.Palette = &.{},
+    palette: *const vaxis.Palette = &.{},
     /// Collapse button shown on the header when a tall body is expanded to full height.
     collapse: ?Place = null,
 
@@ -1437,6 +1436,7 @@ fn context(arena: std.mem.Allocator) vxfw.DrawContext {
         .arena = arena,
         .min = .{},
         .max = .{ .width = 20, .height = null },
+        .now = .zero,
         .cell_size = .{},
     };
 }
@@ -1595,7 +1595,7 @@ test "a collapsed call is one row: the mark of its state, the name, the call and
 
     var icons: tui_icons.Icons = .init(testing.allocator);
     defer icons.deinit();
-    var palette: ui_spinner.Palette = .{};
+    var palette: vaxis.Palette = .{};
     const icon_fg: vaxis.Color = .{ .rgb = .{ 0x8f, 0xbc, 0xbb } };
     var icon_theme = custom_theme;
     icon_theme.tool_done_icon = .{ .fg = icon_fg };
@@ -1909,12 +1909,13 @@ test "an open call's copy button renders at 2-column icon width and animates whe
     var icons: tui_icons.Icons = .init(testing.allocator);
     defer icons.deinit();
     icons.native_animation = true;
-    const palette: ui_spinner.Palette = .{};
+    const palette: vaxis.Palette = .{};
     const place: Place = .{ .transcript = &transcript, .index = 0 };
     const bounds: vxfw.DrawContext = .{
         .arena = arena,
         .min = .{ .width = 40, .height = 1 },
         .max = .{ .width = 40, .height = null },
+        .now = .zero,
         .cell_size = .{ .width = 10, .height = 20 },
     };
 

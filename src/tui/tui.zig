@@ -297,8 +297,10 @@ pub const Tui = struct {
     /// The toast that shows over the focused transcript.
     toast: ?View.Toast = null,
     toast_buffer: [toast_buffer_len]u8 = undefined,
-    toast_step: u8 = toast_fade_steps,
-    toast_leaving: bool = false,
+    toast_fade: vxfw.Fade = .{
+        .child = undefined,
+        .onHidden = onToastHidden,
+    },
     toast_due: std.Io.Timestamp = .{ .nanoseconds = 0 },
     icons: ui_icons.Icons,
     retired_images: std.ArrayList(u32) = .empty,
@@ -359,7 +361,7 @@ pub const Tui = struct {
     /// Last OSC 2 title written to the terminal. Owned.
     window_title: ?[]u8 = null,
     /// Terminal RGB palette discovered via OSC 4/10/11 color reports.
-    palette: ui_spinner.Palette = .{},
+    palette: vaxis.Palette = .{},
 
     const max_editor_bytes: usize = 16 * 1024 * 1024;
     const palette_kinds: [18]vaxis.Color.Kind = blk: {
@@ -624,7 +626,7 @@ pub const Tui = struct {
         self.icons.ids.vx = &self.vx;
         self.workspace.setVaxis(&self.vx);
         errdefer {
-            self.icons.ids.vx = null;
+            self.icons.detach();
             self.workspace.setVaxis(null);
         }
         self.vx.setPasteAllocator(self.gpa);
@@ -648,9 +650,8 @@ pub const Tui = struct {
         try self.vx.queryTerminal(writer, .fromSeconds(1));
         self.syncGraphicsCaps();
         if (self.vx.caps.clipboard) try self.vx.setClipboardPasteEvents(writer, true);
-        self.palette.rgb = self.vx.caps.rgb;
         self.screen.palette = &self.palette;
-        if (self.palette.rgb) self.queryPalette(writer);
+        if (self.vx.caps.rgb) self.queryPalette(writer);
         try self.syncTerminalColors(writer);
         self.signal_resize = !self.vx.state.in_band_resize;
         if (self.signal_resize) {
@@ -789,8 +790,6 @@ pub const Tui = struct {
     const toast_info_ms: i64 = 1500;
     const toast_problem_ms: i64 = 4000;
     const toast_buffer_len = 128;
-    const toast_fade_steps = 4;
-    const toast_fade_step_ms: i64 = 40;
 
     /// Ends the hover, drag and double click of every split. Drops the last
     /// frame, which can hold splits that no longer show.
@@ -951,7 +950,7 @@ pub const Tui = struct {
             // ziglint-ignore: Z026 -- best-effort kitty graphics cleanup on close
             self.freeImages(writer) catch {};
         }
-        self.icons.ids.vx = null;
+        self.icons.detach();
         self.workspace.setVaxis(null);
         self.languages.stopAsync();
         self.timers.stop();
@@ -1268,7 +1267,7 @@ pub const Tui = struct {
     }
 
     fn onToolsTick(self: *Tui, ctx: *vxfw.EventContext) anyerror!void {
-        try self.animate();
+        try self.armReveals();
         ctx.redraw = true;
     }
 
@@ -1285,41 +1284,22 @@ pub const Tui = struct {
     fn onToastTick(self: *Tui, ctx: *vxfw.EventContext) anyerror!void {
         const now: std.Io.Timestamp = .now(self.io, .awake);
         if (now.nanoseconds < self.toast_due.nanoseconds) return;
-        self.dirty = true;
-        ctx.redraw = true;
-        const shown = self.toast orelse return;
-        if (!self.toast_leaving and self.toast_step < toast_fade_steps) {
-            self.toast_step += 1;
-        } else {
-            self.toast_leaving = true;
-            self.toast_step = if (self.toastFades()) self.toast_step - 1 else 0;
-        }
-        if (self.toast_step == 0) {
-            self.toast = null;
-            return;
-        }
-        try self.placeToast(shown.kind, shown.text);
+        try self.toast_fade.hide(ctx);
+        try self.armTicks(ctx);
     }
 
-    fn toastFades(self: *const Tui) bool {
-        return self.palette.rgb and self.palette.bg != null and self.palette.fg != null;
+    fn onToastHidden(ptr: ?*anyopaque, _: *vxfw.EventContext) anyerror!void {
+        const self: *Tui = @ptrCast(@alignCast(ptr));
+        self.toast = null;
     }
 
-    /// Shows the toast at its current step and arms the timer for the next one.
-    fn placeToast(self: *Tui, kind: protocol.Notice.Kind, text: []const u8) !void {
-        std.debug.assert(self.toast_step > 0);
-        std.debug.assert(self.toast_step <= toast_fade_steps);
-        self.toast = .{
-            .kind = kind,
-            .text = text,
-            .opacity = @as(f64, @floatFromInt(self.toast_step)) / toast_fade_steps,
+    fn armTicks(self: *Tui, ctx: *vxfw.EventContext) !void {
+        defer ctx.cmds.clearRetainingCapacity();
+        for (ctx.cmds.items) |command| switch (command) {
+            .tick => |tick| try self.timers.arm(tick),
+            .cancel_ticks => |widget| self.timers.cancel(widget),
+            else => {},
         };
-        const wait_ms = if (self.toast_step < toast_fade_steps) toast_fade_step_ms else switch (kind) {
-            .info => toast_info_ms,
-            .warning, .err => toast_problem_ms,
-        };
-        self.toast_due = std.Io.Timestamp.now(self.io, .awake).addDuration(.fromMilliseconds(wait_ms));
-        try self.armTimer(wait_ms, onToastTick);
     }
 
     fn drawNothing(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -1375,7 +1355,7 @@ pub const Tui = struct {
                 .text_delta, .thinking_delta, .tool_output => true,
                 else => false,
             },
-            .tick => |widget| self.screen.isAnimation(widget),
+            .tick => |widget| self.screen.isRedrawTimer(widget),
             else => false,
         };
     }
@@ -1442,7 +1422,7 @@ pub const Tui = struct {
                 const key_result = try self.pressKey(key);
                 if (!self.keymap.snapshot().eql(prev_keymap) or self.jobs_selected != prev_jobs_selected) {
                     try self.showChrome();
-                    try self.animate();
+                    try self.armReveals();
                 }
                 switch (key_result) {
                     .quit => {
@@ -1609,13 +1589,14 @@ pub const Tui = struct {
             },
             .color_report => |report| {
                 self.palette.record(report);
+                _ = self.vx.recordColor(report);
                 self.screen.palette = &self.palette;
                 self.dirty = true;
-                try self.animate();
+                try self.armReveals();
             },
             .cap_kitty_graphics_features => {
                 self.syncGraphicsCaps();
-                try self.animate();
+                try self.armReveals();
             },
             .graphics_reply => |reply| if (self.vx.handleGraphicsReply(reply)) {
                 self.dirty = true;
@@ -1869,12 +1850,12 @@ pub const Tui = struct {
                     .tool_result,
                     .stream_discarded,
                     .replay_ended,
-                    => if (!feed.replaying) try self.animate(),
-                    .agent_updated => try self.animate(),
+                    => if (!feed.replaying) try self.armReveals(),
+                    .agent_updated => try self.armReveals(),
                     .job_started,
                     .job_ended,
                     .job_removed,
-                    => if (!self.pane.feed.replaying) try self.animate(),
+                    => if (!self.pane.feed.replaying) try self.armReveals(),
                     else => {},
                 }
                 switch (tag) {
@@ -2307,7 +2288,6 @@ pub const Tui = struct {
             feed.clearPendingOpenCall(self.gpa);
         }
         self.clearRuns();
-        _ = self.screen.animate(null);
     }
 
     /// Detaches the core, restores unrun prompts to their agents' editors
@@ -2699,7 +2679,6 @@ pub const Tui = struct {
         var deferred = false;
         for (self.workspace.feeds.items) |feed| {
             const store = &feed.transcript.images;
-            try images.freeCleared(store, &self.vx, writer, .next_render);
             if (try images.send(store, self.gpa, &self.vx, writer, missing, opts)) deferred = true;
         }
         return deferred;
@@ -2758,9 +2737,6 @@ pub const Tui = struct {
             if (sent.prompt) |*prompt| {
                 if (prompt.feed == feed) prompt.feed = null;
             }
-        }
-        if (self.vx.caps.kitty_graphics) {
-            images.retireAll(&feed.transcript.images, self.gpa, &self.vx, &self.retired_images);
         }
         self.workspace.dropFeed(self.gpa, feed);
     }
@@ -2912,6 +2888,7 @@ pub const Tui = struct {
         defer self.ctx.cmds.clearRetainingCapacity();
         for (self.ctx.cmds.items) |command| switch (command) {
             .tick => |next| try self.timers.arm(next),
+            .cancel_ticks => |widget| self.timers.cancel(widget),
             .copy_to_clipboard => |copy| {
                 defer vxfw.freeClipboardCopy(self.ctx.alloc, copy);
                 if (self.opened) try self.vx.copyToSystemClipboard(self.tty.writer(), self.gpa, copy);
@@ -3043,7 +3020,7 @@ pub const Tui = struct {
             self.screen.key_hints = try self.keymap.collectHints(arena, self.hintContext());
         }
         if (changes_at) |at| try self.armTimer(at - now_ms, onClockTick);
-        try self.animate();
+        try self.armReveals();
         if (self.opened) {
             // ziglint-ignore: Z026
             self.writeWindowTitle(arena, self.tty.writer(), status) catch {};
@@ -3334,10 +3311,9 @@ pub const Tui = struct {
         return status;
     }
 
-    /// Redraws as often as the fastest animation that shows needs, or stops.
-    fn animate(self: *Tui) !void {
+    /// Shows the tools that are due and arms the timers that show the later tools and jobs.
+    fn armReveals(self: *Tui) !void {
         try self.presentTools();
-        if (self.screen.animate(self.spinInterval())) |tick| try self.timers.arm(tick);
         try self.armJobsReveal();
     }
 
@@ -3365,132 +3341,6 @@ pub const Tui = struct {
         }
         const at = earliest orelse return;
         try self.armTimer(at - now_ms, onJobsTick);
-    }
-
-    /// How often the fastest animation turns: one in a widget, or the mark of a
-    /// call that runs. Null when none shows.
-    fn spinInterval(self: *const Tui) ?u16 {
-        var fastest: ?u16 = null;
-        for (self.screen.footer_rows) |row| fastest = self.fastestIn(row, fastest);
-        for (self.workspace.panes.items) |pane| {
-            if (self.shows(pane)) fastest = self.paneSpinInterval(pane, fastest);
-        }
-        if ((self.workspace.tabs.items.len > 1 or self.currentTab().layout.count() > 1) and
-            !self.icons.native_animation)
-        {
-            if (self.tabSpinInterval()) |ms| fastest = if (fastest) |f| @min(f, ms) else ms;
-        }
-        return fastest;
-    }
-
-    fn tabSpinInterval(self: *const Tui) ?u16 {
-        var fastest: ?u16 = null;
-        for (self.workspace.feeds.items) |feed| {
-            if (feed.surface != null) continue;
-            const agent = self.agentOf(feed);
-            if (self.waitingOn(agent) != null) {
-                fastest = if (fastest) |f| @min(f, ui_spinner.pulse_redraw_ms) else ui_spinner.pulse_redraw_ms;
-            } else if (self.feedRun(feed).started_ms != null or feed.activity.current() != null) {
-                const ms = ui_spinner.default.interval_ms;
-                fastest = if (fastest) |f| @min(f, ms) else ms;
-            }
-        }
-        return fastest;
-    }
-
-    fn paneSpinInterval(self: *const Tui, pane: *const Pane, faster: ?u16) ?u16 {
-        var fastest = faster;
-        const view = &pane.view;
-        for (view.borders) |row| fastest = self.fastestIn(row, fastest);
-        for (view.job_rows) |row| fastest = self.fastestIn(row.segments, fastest);
-        const running = pane.feed.transcript.runningTools();
-        if (self.animMarkInterval(view.look.background)) |bg_ms| {
-            for (running) |tool| {
-                if (tool.visualState() != .background) continue;
-                fastest = @min(bg_ms, fastest orelse bg_ms);
-                break;
-            }
-        }
-        const held = for (pane.feed.transcript.presented_tools.items) |tool| {
-            if (tool.held == .running) break true;
-        } else false;
-        if (held) {
-            const ms = self.animMarkInterval(view.look.running) orelse std.time.ms_per_s;
-            fastest = @min(ms, fastest orelse ms);
-        }
-        if (!pane.feed.transcript.running) return fastest;
-        for (running) |tool| {
-            if (tool.state != .running or tool.held == .hidden) continue;
-            const is_pending = tool.visualState() == .pending;
-            const mark = if (is_pending) view.look.pending else view.look.running;
-            const tick: ?u16 = self.animMarkInterval(mark) orelse
-                if (!is_pending or tool.started_ms != null) std.time.ms_per_s else null;
-            if (tick) |ms| fastest = @min(ms, fastest orelse ms);
-        }
-        return fastest;
-    }
-
-    fn isNativeAnimation(self: *const Tui, text: []const u8, anim: ui_spinner.Animation) bool {
-        if (!self.icons.enabled or !self.icons.native_animation) return false;
-        return switch (anim) {
-            .none => false,
-            .frames => std.mem.eql(u8, text, ui_spinner.default.frames),
-            .pulse => ui_icons.pulseIconName(text) != null,
-            .rotate => ui_icons.rotateIconName(text) != null,
-        };
-    }
-
-    fn animMarkInterval(self: *const Tui, mark: tui_options.AnimMark) ?u16 {
-        return switch (mark.animation) {
-            .none => null,
-            .rotate => |period_ms| if (self.icons.enabled and !self.icons.native_animation and
-                ui_icons.rotateIconName(mark.text) != null)
-                ui_icons.rotateGapMs(period_ms)
-            else
-                null,
-            .frames => |ms| if (self.isNativeAnimation(mark.text, mark.animation))
-                null
-            else if (self.icons.enabled and !self.icons.native_animation and
-                std.mem.eql(u8, mark.text, ui_spinner.default.frames))
-                ui_icons.spinnerStepMs(ms)
-            else
-                ms,
-            .pulse => if (self.isNativeAnimation(mark.text, mark.animation))
-                null
-            else
-                mark.redrawInterval(&self.palette),
-        };
-    }
-
-    fn fastestIn(self: *const Tui, row: chrome.Row, faster: ?u16) ?u16 {
-        var fastest = faster;
-        for (row) |segment| for (segment) |span| {
-            const ms = switch (span.animation) {
-                .none => continue,
-                .frames => |s| blk: {
-                    if (self.isNativeAnimation(span.text, span.animation)) continue;
-                    break :blk if (self.icons.enabled and !self.icons.native_animation and
-                        std.mem.eql(u8, span.text, ui_spinner.default.frames))
-                        ui_icons.spinnerStepMs(s)
-                    else
-                        s;
-                },
-                .pulse => |p| blk: {
-                    const line = span.text[0 .. std.mem.findScalar(u8, span.text, '\n') orelse span.text.len];
-                    if (span.icon == null and self.isNativeAnimation(line, span.animation)) continue;
-                    const fg = if (span.resolved) |style| style.fg else vaxis.Color.default;
-                    break :blk ui_spinner.pulseInterval(p, &self.palette, fg);
-                },
-                .rotate => |p| blk: {
-                    const line = span.text[0 .. std.mem.findScalar(u8, span.text, '\n') orelse span.text.len];
-                    if (span.icon != null or !self.icons.enabled or self.icons.native_animation or
-                        ui_icons.rotateIconName(line) == null) continue;
-                    break :blk ui_icons.rotateGapMs(p);
-                },
-            };
-            fastest = @min(ms, fastest orelse ms);
-        };
-        return fastest;
     }
 
     fn syncGraphicsCaps(self: *Tui) void {
@@ -3855,7 +3705,7 @@ pub const Tui = struct {
         }
         if (chrome_changed) {
             try self.showChrome();
-            try self.animate();
+            try self.armReveals();
         }
         if (self.ctx.consume_event and self.hasActiveMode("transcript") and self.pane.view.focus == null) {
             self.popModeNamed("transcript");
@@ -6777,10 +6627,19 @@ pub const Tui = struct {
             error.NoSpaceLeft => return,
         };
         @memcpy(self.toast_buffer[0..text.len], text);
-        self.toast_step = if (self.toast == null and self.toastFades()) 1 else toast_fade_steps;
-        self.toast_leaving = false;
+        self.toast = .{ .kind = kind, .text = self.toast_buffer[0..text.len], .fade = &self.toast_fade };
+        self.toast_fade.userdata = self;
         self.dirty = true;
-        try self.placeToast(kind, self.toast_buffer[0..text.len]);
+        var ctx: vxfw.EventContext = .{ .io = self.io, .alloc = self.gpa, .cmds = .empty };
+        defer ctx.cmds.deinit(self.gpa);
+        try self.toast_fade.show(&ctx);
+        try self.armTicks(&ctx);
+        const wait_ms = switch (kind) {
+            .info => toast_info_ms,
+            .warning, .err => toast_problem_ms,
+        };
+        self.toast_due = std.Io.Timestamp.now(self.io, .awake).addDuration(.fromMilliseconds(wait_ms));
+        try self.armTimer(wait_ms, onToastTick);
     }
 
     fn formatBytes(buf: *[32]u8, bytes: u64) []const u8 {
@@ -7586,6 +7445,9 @@ pub const Tui = struct {
     pub fn draw(self: *Tui, win: vaxis.Window) !void {
         self.dirty = false;
         try self.render(win);
+        if (self.screen.nextRedraw()) |delay_ms| {
+            try self.timers.arm(vxfw.Tick.in(self.io, delay_ms, self.screen.redrawTimer()).tick);
+        }
         // Drawing an open call can highlight it, which can leave a notice.
         // The notice joins the transcript after the items are unlocked.
         if (self.drainSyntaxNotices()) self.dirty = true;
@@ -7709,6 +7571,16 @@ const Timers = struct {
             }
         } else try guard.value.append(self.gpa, tick);
         guard.signal(self.io);
+    }
+
+    fn cancel(self: *Timers, widget: vxfw.Widget) void {
+        const guard = self.armed.lock(self.io);
+        defer guard.unlock(self.io);
+        var index = guard.value.items.len;
+        while (index > 0) {
+            index -= 1;
+            if (guard.value.items[index].widget.eql(widget)) _ = guard.value.swapRemove(index);
+        }
     }
 
     fn taskMain(self: *Timers) std.Io.Cancelable!void {
@@ -7915,6 +7787,7 @@ test "a copy shows a toast until its timer ends" {
     defer harness.deinit();
     const tui = harness.tui;
     var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .cmds = .empty };
+    defer ctx.cmds.deinit(testing.allocator);
 
     try tui.ctx.copyToClipboard("text");
     try tui.runCommands();
@@ -7934,6 +7807,13 @@ test "a copy shows a toast until its timer ends" {
 fn endToastWait(tui: *Tui, ctx: *vxfw.EventContext) !void {
     tui.toast_due = .{ .nanoseconds = 0 };
     try tui.onToastTick(ctx);
+    try endToastFade(tui, ctx);
+}
+
+fn endToastFade(tui: *Tui, ctx: *vxfw.EventContext) !void {
+    const fade = if (tui.toast_fade.current) |*fade| fade else return error.TestUnexpectedResult;
+    fade.started = .zero;
+    for (0..2) |_| try tui.toast_fade.widget().handleEvent(ctx, .tick);
 }
 
 test "a timer that fires for a replaced toast leaves the new toast alone" {
@@ -7942,40 +7822,37 @@ test "a timer that fires for a replaced toast leaves the new toast alone" {
     defer harness.deinit();
     const tui = harness.tui;
     var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .cmds = .empty };
+    defer ctx.cmds.deinit(testing.allocator);
 
-    for ([_]bool{ false, true }) |fades| {
-        tui.palette = .{ .rgb = fades, .bg = .{ 0, 0, 0 }, .fg = .{ 200, 200, 200 } };
-        try tui.showToast(.err, "one", .{});
-        try tui.showToast(.err, "two", .{});
-        try tui.onToastTick(&ctx);
-        const shown = tui.toast orelse return error.TestUnexpectedResult;
-        try testing.expectEqualStrings("two", shown.text);
-        try testing.expectEqual(1, shown.opacity);
-    }
+    try tui.showToast(.err, "one", .{});
+    try tui.showToast(.err, "two", .{});
+    try tui.onToastTick(&ctx);
+    try endToastFade(tui, &ctx);
+    try testing.expectEqualStrings("two", (tui.toast orelse return error.TestUnexpectedResult).text);
+    try testing.expect(tui.toast_fade.isShown());
 }
 
-test "a toast fades in and out when the terminal's colors are known" {
+test "a toast fades out before it goes, and a new toast fades it back in" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    tui.palette = .{ .rgb = true, .bg = .{ 0, 0, 0 }, .fg = .{ 200, 200, 200 } };
     var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .cmds = .empty };
+    defer ctx.cmds.deinit(testing.allocator);
 
     try tui.showToast(.info, "one", .{});
-    for ([_]f64{ 0.25, 0.5, 0.75, 1, 0.75, 0.5, 0.25 }) |opacity| {
-        try testing.expectEqual(opacity, (tui.toast orelse return error.TestUnexpectedResult).opacity);
-        try endToastWait(tui, &ctx);
-    }
-    try testing.expectEqual(null, tui.toast);
+    try testing.expect(tui.toast_fade.isShown());
+    try endToastFade(tui, &ctx);
+
+    tui.toast_due = .{ .nanoseconds = 0 };
+    try tui.onToastTick(&ctx);
+    try testing.expect(!tui.toast_fade.isShown());
+    try testing.expectEqualStrings("one", (tui.toast orelse return error.TestUnexpectedResult).text);
 
     try tui.showToast(.info, "two", .{});
-    try tui.showToast(.info, "three", .{});
-    const shown = tui.toast orelse return error.TestUnexpectedResult;
-    try testing.expectEqualStrings("three", shown.text);
-    try testing.expectEqual(1, shown.opacity);
+    try testing.expect(tui.toast_fade.isShown());
     try endToastWait(tui, &ctx);
-    try testing.expectEqual(0.75, (tui.toast orelse return error.TestUnexpectedResult).opacity);
+    try testing.expectEqual(null, tui.toast);
 }
 
 test "a warning or error toast shows longer than an info toast" {
@@ -8120,6 +7997,19 @@ test "a timer posts a tick for its widget when its deadline passes" {
     try timers.expectTick(widget.widget());
 }
 
+test "a cancelled timer does not fire" {
+    var first: RearmingWidget = .{};
+    var second: RearmingWidget = .{};
+    var timers: TimerTest = undefined;
+    try timers.init(testing.io);
+    defer timers.deinit();
+
+    try timers.timers.arm(tickIn(testing.io, 20, first.widget()));
+    timers.timers.cancel(first.widget());
+    try timers.timers.arm(tickIn(testing.io, 40, second.widget()));
+    try timers.expectTick(second.widget());
+}
+
 test "a fired timer does not fire again" {
     var first: RearmingWidget = .{};
     var second: RearmingWidget = .{};
@@ -8209,10 +8099,14 @@ const Harness = struct {
     tui: *Tui,
     /// How many of the sent requests have a response.
     answered: usize,
+    graphics: Graphics = .none,
+
+    const Graphics = enum { none, stills, animations };
 
     fn init(self: *Harness, io: std.Io) !void {
         self.sent = .{};
         self.answered = 0;
+        self.graphics = .none;
         self.tui = try Tui.init(testing.allocator, io);
         self.tui.width = 80;
         self.tui.pane.feed.activity = .{ .timing = .{ .delay_ms = 0 } };
@@ -8223,6 +8117,34 @@ const Harness = struct {
         } });
         try self.respond(.ok);
         try self.respond(.ok);
+    }
+
+    /// Draws a frame and returns when it changes without an event.
+    fn redrawDelay(self: *Harness) !?u32 {
+        var fixture: Fixture = undefined;
+        try fixture.init(24, 80);
+        defer fixture.deinit();
+        fixture.screen.width_pix = 800;
+        fixture.screen.height_pix = 480;
+        const tui = self.tui;
+        const was_opened = tui.opened;
+        defer tui.opened = was_opened;
+        if (self.graphics != .none) {
+            tui.opened = true;
+            tui.vx.caps.kitty_graphics = true;
+            tui.vx.caps.kitty_graphics_features = .{ .animation = self.graphics == .animations };
+            tui.vx.caps.kitty_graphics_features_guessed = false;
+        }
+        tui.screen.palette = &tui.palette;
+        try tui.draw(fixture.win);
+        const delay = self.tui.screen.nextRedraw();
+        self.tui.screen.last = null;
+        return delay;
+    }
+
+    /// The delay to the next step of an animation that changes every `interval_ms`.
+    fn untilStep(self: *Harness, interval_ms: u16) ?u32 {
+        return ui_spinner.untilStep(interval_ms, std.Io.Clock.real.now(self.tui.io).toMilliseconds());
     }
 
     fn expectToast(self: *const Harness, kind: protocol.Notice.Kind, text: []const u8) !void {
@@ -8325,7 +8247,7 @@ const Harness = struct {
                 if (tool.seen_ms) |seen| tool.seen_ms = seen - transcripts.ToolResult.show_delay_ms;
             }
         }
-        try self.tui.animate();
+        try self.tui.armReveals();
     }
 
     /// Applies `message` as part of the subscription to `agent`.
@@ -10374,7 +10296,7 @@ test "an activity shows and hides at once" {
 
     try harness.runAgent(harness.tui.rootId(), test_started_ms, "Reading");
     try testing.expectEqualStrings("Reading", harness.tui.programStatus().msg.?);
-    try testing.expect(harness.tui.screen.animation.armed);
+    try testing.expect(try harness.redrawDelay() != null);
     try harness.setActivity(harness.tui.rootId(), "");
     try testing.expectEqual(null, harness.tui.programStatus().msg);
 }
@@ -10412,13 +10334,13 @@ test "opening or switching a pane to a running child agent shows its activity an
     const child = tui.pane;
     try testing.expect(child.feed.transcript.running);
     try testing.expect(std.mem.find(u8, try row_view.plain(arena, child.view.borders[0][0]), "Reading") != null);
-    try testing.expect(tui.spinInterval() != null);
+    try testing.expect(try harness.redrawDelay() != null);
 
     try harness.runAgent("s/2", test_started_ms, "Building");
     try tui.showAgent(child, "s/2");
     try testing.expect(child.feed.transcript.running);
     try testing.expect(std.mem.find(u8, try row_view.plain(arena, child.view.borders[0][0]), "Building") != null);
-    try testing.expect(tui.spinInterval() != null);
+    try testing.expect(try harness.redrawDelay() != null);
 }
 
 test "the footer shows the focused pane's agent with its model, cwd and usage" {
@@ -10617,18 +10539,17 @@ test "spinners redraw at the fastest active interval and stop when none show" {
     try harness.setSession("s1", "/tmp");
     try harness.tui.timers.start(&harness.tui.loop.queue);
     const gpa = testing.allocator;
-    const animation = &harness.tui.screen.animation;
     const running_ms = harness.tui.pane.view.look.running.redrawInterval(&harness.tui.palette).?;
 
     try harness.startRun();
-    try testing.expectEqual(@as(?u16, null), animation.interval_ms);
+    try testing.expectEqual(null, try harness.redrawDelay());
     try harness.setOptions("{\"editor\":{\"top\":[[\" \",[\"a\\nb\",{\"spinner\":0.05}]]]}}");
-    try testing.expectEqual(@as(?u16, 50), animation.interval_ms);
+    try testing.expectEqual(harness.untilStep(50), try harness.redrawDelay());
     const before = std.Io.Clock.awake.now(io);
     try harness.applyUntilTick();
     try testing.expectEqual(50, before.untilNow(io, .awake).toMilliseconds());
     try harness.setOptions("{\"editor\":{}}");
-    try testing.expectEqual(@as(?u16, null), animation.interval_ms);
+    try testing.expectEqual(null, try harness.redrawDelay());
 
     try harness.apply(
         .{
@@ -10639,9 +10560,9 @@ test "spinners redraw at the fastest active interval and stop when none show" {
             },
         },
     );
-    try testing.expectEqual(@as(?u16, null), animation.interval_ms);
+    try testing.expectEqual(null, try harness.redrawDelay());
     try harness.showTools();
-    try testing.expectEqual(@as(?u16, running_ms), animation.interval_ms);
+    try testing.expectEqual(harness.untilStep(running_ms), try harness.redrawDelay());
     try harness.apply(
         .{
             .tool_result = .{
@@ -10654,32 +10575,30 @@ test "spinners redraw at the fastest active interval and stop when none show" {
     );
     const call = harness.tui.pane.feed.transcript.items.items[0].tool;
     while (call.held == .running) try harness.applyUntilTick();
-    try testing.expectEqual(@as(?u16, null), animation.interval_ms);
+    try testing.expectEqual(null, try harness.redrawDelay());
 
     try harness.endRun();
     try harness.apply(.{ .job_started = try makeJob(gpa, "s1/1", "call", "bash", "ls", 0) });
     harness.tui.pane.view.job_rows = &.{};
-    try testing.expectEqual(@as(?u16, 350), harness.tui.spinInterval());
-    harness.tui.icons.native_animation = true;
-    try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
-    harness.tui.icons.enabled = false;
-    harness.tui.icons.native_animation = false;
-    try testing.expectEqual(@as(?u16, 350), harness.tui.spinInterval());
-    harness.tui.icons.enabled = true;
+    try testing.expectEqual(harness.untilStep(350), try harness.redrawDelay());
+    harness.graphics = .animations;
+    try testing.expectEqual(null, try harness.redrawDelay());
+    harness.graphics = .none;
+    try testing.expectEqual(harness.untilStep(350), try harness.redrawDelay());
+    harness.graphics = .stills;
     try harness.setOptions("{\"marks\":{\"background\":[\"\\u25cc\",{\"rotate\":2.4}]}}");
     harness.tui.pane.view.job_rows = &.{};
-    try testing.expectEqual(@as(?u16, ui_icons.rotateGapMs(2400)), harness.tui.spinInterval());
-    harness.tui.icons.native_animation = true;
-    try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
-    harness.tui.icons.enabled = false;
-    harness.tui.icons.native_animation = false;
-    try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
+    try testing.expectEqual(harness.untilStep(ui_icons.rotateGapMs(2400)), try harness.redrawDelay());
+    harness.graphics = .animations;
+    try testing.expectEqual(null, try harness.redrawDelay());
+    harness.graphics = .none;
+    try testing.expectEqual(null, try harness.redrawDelay());
     try harness.setOptions("{\"marks\":{\"background\":[\"a\\nb\",{\"spinner\":0.25}]}}");
     harness.tui.pane.view.job_rows = &.{};
-    try testing.expectEqual(@as(?u16, 250), harness.tui.spinInterval());
+    try testing.expectEqual(harness.untilStep(250), try harness.redrawDelay());
     try harness.apply(.{ .job_ended = .{ .id = try dupe("s1/1"), .status = .completed, .ended_ms = 100 } });
     harness.tui.pane.view.job_rows = &.{};
-    try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
+    try testing.expectEqual(null, try harness.redrawDelay());
 }
 
 test "a running call shows after the show delay and keeps its running look for the minimum" {
@@ -10721,7 +10640,7 @@ test "a running call shows after the show delay and keeps its running look for t
     try testing.expectEqual(transcripts.ToolResult.VisualState.ok, tool.visualState());
 }
 
-test "spinInterval stays null while the only running call is hidden behind the show delay" {
+test "nothing redraws while the only running call is hidden behind the show delay" {
     var sim: helpers.Sim = undefined;
     try sim.init(.{});
     defer sim.deinit();
@@ -10741,12 +10660,10 @@ test "spinInterval stays null while the only running call is hidden behind the s
     } });
     const tool = harness.tui.pane.feed.transcript.items.items[0].tool;
     try testing.expectEqual(transcripts.ToolResult.Held.hidden, tool.held);
-    try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
-    try testing.expectEqual(@as(?u16, null), harness.tui.screen.animation.interval_ms);
+    try testing.expectEqual(null, try harness.redrawDelay());
 
     while (tool.held == .hidden) try harness.applyUntilTick();
-    try testing.expect(harness.tui.spinInterval() != null);
-    try testing.expect(harness.tui.screen.animation.interval_ms != null);
+    try testing.expect(try harness.redrawDelay() != null);
 }
 
 test "a running call from replay stays visible immediately after replay_ended" {
@@ -10782,7 +10699,7 @@ test "a running call from replay stays visible immediately after replay_ended" {
     try testing.expectEqual(transcripts.ToolResult.VisualState.ok, tool.visualState());
 }
 
-test "color reports enable smooth RGB pulsing and update spinInterval" {
+test "color reports enable smooth RGB pulsing" {
     var sim: helpers.Sim = undefined;
     try sim.init(.{});
     defer sim.deinit();
@@ -10804,13 +10721,12 @@ test "color reports enable smooth RGB pulsing and update spinInterval" {
     });
     try harness.apply(.{ .tool_started = .{ .call_id = try dupe("c1"), .started_ms = now, .actions = &.{} } });
     try harness.showTools();
-    try testing.expectEqual(@as(?u16, 350), harness.tui.spinInterval());
+    try testing.expectEqual(harness.untilStep(350), try harness.redrawDelay());
 
-    harness.tui.palette.rgb = true;
     try testing.expect(try harness.tui.handle(.{ .color_report = .{ .kind = .bg, .value = .{ 20, 24, 30 } } }));
     const blue: vaxis.Color.Report = .{ .kind = .{ .index = 4 }, .value = .{ 110, 175, 255 } };
     try testing.expect(try harness.tui.handle(.{ .color_report = blue }));
-    try testing.expectEqual(@as(?u16, ui_spinner.pulse_redraw_ms), harness.tui.spinInterval());
+    try testing.expectEqual(harness.untilStep(ui_spinner.pulse_redraw_ms), try harness.redrawDelay());
 }
 
 test "native kitty animations suppress fast redraw ticks for border spinners, tools, and jobs" {
@@ -10826,14 +10742,13 @@ test "native kitty animations suppress fast redraw ticks for border spinners, to
     const gpa = testing.allocator;
 
     const now = std.Io.Clock.real.now(io).toMilliseconds();
-    harness.tui.palette.rgb = true;
     harness.tui.palette.record(.{ .kind = .bg, .value = .{ 20, 24, 30 } });
     harness.tui.palette.record(.{ .kind = .{ .index = 4 }, .value = .{ 110, 175, 255 } });
-    harness.tui.icons.native_animation = true;
+    harness.graphics = .animations;
 
     try harness.runAgent(harness.tui.rootId(), now, "Thinking");
     try harness.tui.showChrome();
-    try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
+    try testing.expectEqual(null, try harness.redrawDelay());
 
     try harness.apply(.{ .tool_call = .{
         .id = try dupe("c1"),
@@ -10841,13 +10756,13 @@ test "native kitty animations suppress fast redraw ticks for border spinners, to
         .summary = try .init(gpa, &.{.{ .text = "sleep 5" }}),
     } });
     try harness.showTools();
-    try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
+    try testing.expectEqual(null, try harness.redrawDelay());
     try harness.apply(.{ .tool_started = .{
         .call_id = try dupe("c1"),
         .started_ms = now,
         .actions = &.{},
     } });
-    try testing.expectEqual(@as(?u16, std.time.ms_per_s), harness.tui.spinInterval());
+    try testing.expectEqual(harness.untilStep(std.time.ms_per_s), try harness.redrawDelay());
 
     try harness.apply(.{ .tool_result = .{
         .call_id = try dupe("c1"),
@@ -10864,7 +10779,7 @@ test "native kitty animations suppress fast redraw ticks for border spinners, to
     harness.tui.jobs.items[0].started_ms = std.Io.Clock.real.now(io).toMilliseconds() - 500;
     try harness.tui.showChrome();
     try testing.expectEqual(@as(usize, 1), harness.tui.pane.view.job_rows.len);
-    try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
+    try testing.expectEqual(null, try harness.redrawDelay());
 }
 
 test "cap_kitty_graphics_features enables native animations and stops fast ticks once confirmed" {
@@ -10879,7 +10794,6 @@ test "cap_kitty_graphics_features enables native animations and stops fast ticks
     try harness.tui.timers.start(&harness.tui.loop.queue);
     const gpa = testing.allocator;
 
-    harness.tui.palette.rgb = true;
     harness.tui.palette.record(.{ .kind = .bg, .value = .{ 20, 24, 30 } });
     harness.tui.palette.record(.{ .kind = .{ .index = 4 }, .value = .{ 110, 175, 255 } });
 
@@ -10898,7 +10812,7 @@ test "cap_kitty_graphics_features enables native animations and stops fast ticks
 
     harness.tui.syncGraphicsCaps();
     try testing.expect(!harness.tui.icons.native_animation);
-    try testing.expectEqual(@as(?u16, ui_spinner.pulse_redraw_ms), harness.tui.spinInterval());
+    try testing.expectEqual(harness.untilStep(ui_spinner.pulse_redraw_ms), try harness.redrawDelay());
 
     harness.tui.dirty = false;
     harness.tui.urgent_frame = false;
@@ -10909,7 +10823,7 @@ test "cap_kitty_graphics_features enables native animations and stops fast ticks
     try testing.expect(harness.tui.icons.native_animation);
     try testing.expect(harness.tui.dirty);
     try testing.expect(harness.tui.urgent_frame);
-    try testing.expectEqual(@as(?u16, null), harness.tui.spinInterval());
+    try testing.expectEqual(null, try harness.redrawDelay());
 }
 
 test "cached rows are laid out again when pictures switch to placeholders" {
@@ -11012,7 +10926,7 @@ const GraphicsHarness = struct {
 
     fn deinit(self: *GraphicsHarness) void {
         const tui = self.harness.tui;
-        tui.icons.ids.vx = null;
+        tui.icons.detach();
         tui.workspace.setVaxis(null);
         tui.vx.deinit(testing.allocator, &self.out.writer);
         self.out.deinit();
@@ -11266,9 +11180,13 @@ test "closing the TUI frees the images of each tab and the icons" {
 
     graphics.out.clearRetainingCapacity();
     try tui.freeImages(&graphics.out.writer);
-    for ([_]u32{ hidden, shown, icon }) |id| try testing.expectEqual(1, try graphics.commands("a=d,d=I", id));
-    for ([_]u32{ retired, unsent }) |id| try testing.expectEqual(0, try graphics.commands("", id));
+    for ([_]u32{ hidden, shown }) |id| try testing.expectEqual(1, try graphics.commands("a=d,d=I", id));
     try testing.expect(std.mem.find(u8, graphics.out.written(), vaxis.ctlseqs.sync_set) == null);
+
+    graphics.out.clearRetainingCapacity();
+    try tui.vx.render(&graphics.out.writer);
+    try testing.expectEqual(1, try graphics.commands("a=d,d=I", icon));
+    for ([_]u32{ retired, unsent }) |id| try testing.expectEqual(0, try graphics.commands("", id));
 }
 
 test "dropping a feed defers image deletion into the next synchronized update" {
@@ -11350,7 +11268,7 @@ test "a call that runs in a pane without the focus turns the spinner" {
     } });
     try harness.applyFor("s/1", .{ .tool_started = .{ .call_id = try dupe("c1"), .started_ms = 0, .actions = &.{} } });
     try harness.showTools();
-    try testing.expect(tui.spinInterval() != null);
+    try testing.expect(try harness.redrawDelay() != null);
 }
 
 test "ctrl+t and ctrl+p cycle reasoning level and model with wraparound" {
@@ -12573,8 +12491,7 @@ test "streaming deltas pace to 60fps while interactive and non-delta events draw
     // Spinner animation ticks also respect the 60fps pacing window.
     tui.last_frame_ns = t0;
     tui.urgent_frame = false;
-    const anim_tick = tui.screen.animate(80).?;
-    try testing.expect(try tui.handle(.{ .tick = anim_tick.widget }));
+    try testing.expect(try tui.handle(.{ .tick = tui.screen.redrawTimer() }));
     try testing.expectEqual(@as(?u32, 12), tui.frameDeferMs(t0 + 4 * std.time.ns_per_ms));
 }
 
@@ -15200,7 +15117,8 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
     const default_job = tui_options.Look.default.background;
     try testing.expectEqualStrings(default_job.text, job_span.text);
     try testing.expectEqual(default_job.animation, job_span.animation);
-    try testing.expectEqual(default_job.redrawInterval(&tui.palette), tui.spinInterval());
+    const delay_ms = try harness.redrawDelay() orelse return error.TestUnexpectedResult;
+    try testing.expect(delay_ms <= default_job.redrawInterval(&tui.palette).?);
     const row0 = try row_view.plain(arena, tui.pane.view.job_rows[0].segments[0]);
     try testing.expect(std.mem.find(u8, row0, "#1") != null);
 

@@ -8,7 +8,6 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const ui_icons = @import("../icons.zig");
-const ui_spinner = @import("../spinner.zig");
 const border = @import("border.zig");
 const CopyButton = @import("copy_button.zig");
 const surfaceText = @import("testing.zig").surfaceText;
@@ -186,7 +185,7 @@ pub fn draw(
     ctx: vxfw.DrawContext,
     owner: vxfw.Widget,
     theme: *const Theme,
-    palette: *const ui_spinner.Palette,
+    palette: *const vaxis.Palette,
     icons: ?*ui_icons.Icons,
     size: vxfw.Size,
 ) Allocator.Error!?vxfw.SubSurface {
@@ -242,7 +241,7 @@ fn drawFields(
     ctx: vxfw.DrawContext,
     owner: vxfw.Widget,
     theme: *const Theme,
-    palette: *const ui_spinner.Palette,
+    palette: *const vaxis.Palette,
     icons: ?*ui_icons.Icons,
     inner: u16,
     body_max: u16,
@@ -289,7 +288,7 @@ fn drawCopyButton(
     ctx: vxfw.DrawContext,
     owner: vxfw.Widget,
     theme: *const Theme,
-    palette: *const ui_spinner.Palette,
+    palette: *const vaxis.Palette,
     icons: ?*ui_icons.Icons,
     field_idx: u32,
     button_width: u16,
@@ -358,7 +357,7 @@ fn drawFrame(
     height: u16,
     body_height: u16,
     copies: bool,
-    palette: *const ui_spinner.Palette,
+    palette: *const vaxis.Palette,
     icons: ?*ui_icons.Icons,
     body: []const vxfw.SubSurface,
 ) Allocator.Error!vxfw.Surface {
@@ -424,9 +423,10 @@ fn drawInfo(info: *Info, arena: Allocator, size: vxfw.Size) !struct { sub: vxfw.
         .arena = arena,
         .min = .{},
         .max = .{ .width = size.width, .height = size.height },
+        .now = .zero,
         .cell_size = .{},
     };
-    const palette: ui_spinner.Palette = .{};
+    const palette: vaxis.Palette = .{};
     const sub = (try info.draw(ctx, owner, &themes.default, &palette, null, size)).?;
     var rows: std.ArrayList([]const u8) = .empty;
     var lines = std.mem.splitScalar(u8, try surfaceText(arena, sub.surface), '\n');
@@ -521,9 +521,10 @@ test "a closed box draws nothing and a tiny screen does not underflow" {
         .arena = arena_state.allocator(),
         .min = .{},
         .max = .{ .width = 40, .height = 12 },
+        .now = .zero,
         .cell_size = .{},
     };
-    const palette: ui_spinner.Palette = .{};
+    const palette: vaxis.Palette = .{};
     const box_size: vxfw.Size = .{ .width = 40, .height = 12 };
     try testing.expectEqual(null, try info.draw(ctx, owner, &themes.default, &palette, null, box_size));
 
@@ -595,13 +596,14 @@ test "copy buttons render vector icons with a hover state when icons are enabled
     defer info.deinit();
     var icons: ui_icons.Icons = .init(testing.allocator);
     defer icons.deinit();
-    const palette: ui_spinner.Palette = .{};
+    const palette: vaxis.Palette = .{};
     const owner: vxfw.Widget = .{ .userdata = &info, .drawFn = undefined };
     const size: vxfw.Size = .{ .width = 50, .height = 12 };
     const ctx: vxfw.DrawContext = .{
         .arena = arena,
         .min = .{},
         .max = .{ .width = size.width, .height = size.height },
+        .now = .zero,
         .cell_size = .{ .width = 16, .height = 32 },
     };
 

@@ -57,7 +57,7 @@ pub const Builder = struct {
     memo: ?*Memo = null,
     /// The time of the frame, in Unix milliseconds, for running calls.
     now_ms: i64 = 0,
-    palette: *const ui_spinner.Palette = &.{},
+    palette: *const vaxis.Palette = &.{},
     icons: ?*tui_icons.Icons = null,
     look: *const Look = &Look.default,
     theme: *const Theme = &view_theme.default,
@@ -409,7 +409,7 @@ const Item = struct {
     memo: ?*Memo = null,
     /// The time of the frame, in Unix milliseconds.
     now_ms: i64 = 0,
-    palette: *const ui_spinner.Palette = &.{},
+    palette: *const vaxis.Palette = &.{},
     icons: ?*tui_icons.Icons = null,
     look: *const Look = &Look.default,
     theme: *const Theme = &view_theme.default,
@@ -872,16 +872,20 @@ const Item = struct {
             else => return surface,
         };
         if (surface.size.height == 0) return surface;
+        var timed = surface;
+        if (tool.showsRunning()) if (tool.started_ms) |started_ms| {
+            timed.redraw_after_ms = ui_spinner.untilStep(std.time.ms_per_s, self.now_ms - started_ms);
+        };
         const anim = switch (tool.visualState()) {
             .pending => self.look.pending,
             .running => self.look.running,
             .background => self.look.background,
             .ok, .failed => return surface,
         };
-        if (!anim.animated()) return surface;
+        if (!anim.animated()) return timed;
         const mark_surf = try self.animatedMarkSurface(ctx, anim);
         const children = try ctx.arena.alloc(vxfw.SubSurface, 2);
-        children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = surface };
+        children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = timed };
         children[1] = .{
             .origin = .{ .row = @intFromBool(self.separator), .col = @as(u16, self.visualDepth()) * gutters.width },
             .surface = mark_surf,
@@ -911,10 +915,22 @@ const Item = struct {
                     null,
                 .none => null,
             };
-            if (placed) |icon| return tui_icons.iconSurface(ctx.arena, self.widget(), icon, anim.style);
+            if (placed) |icon| {
+                var surface = try tui_icons.iconSurface(ctx.arena, self.widget(), icon, anim.style);
+                if (!cache.native_animation) surface.redraw_after_ms = switch (anim.animation) {
+                    .rotate => |period_ms| ui_spinner.untilStep(tui_icons.rotateGapMs(period_ms), self.now_ms),
+                    .frames => |interval_ms| ui_spinner.untilStep(
+                        tui_icons.spinnerStepMs(interval_ms),
+                        self.now_ms,
+                    ),
+                    .none, .pulse => null,
+                };
+                return surface;
+            }
         }
         const resolved = anim.resolve(self.now_ms, self.palette);
-        const cell = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = 1, .height = 1 });
+        var cell = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = 1, .height = 1 });
+        if (anim.redrawInterval(self.palette)) |ms| cell.redraw_after_ms = ui_spinner.untilStep(ms, self.now_ms);
         cell.writeCell(0, 0, .{ .char = .{ .grapheme = resolved.glyph, .width = 1 }, .style = resolved.style });
         return cell;
     }
@@ -1197,7 +1213,7 @@ pub const PromptContent = struct {
     base: vaxis.Style = .{},
     sources: bool = false,
     icons: ?*tui_icons.Icons = null,
-    palette: *const ui_spinner.Palette = &.{},
+    palette: *const vaxis.Palette = &.{},
 };
 
 /// Renders a user prompt's Markdown text and expands `[image #N ...]` markers
@@ -1441,6 +1457,7 @@ fn context(arena: std.mem.Allocator, width: u16) vxfw.DrawContext {
         .arena = arena,
         .min = .{},
         .max = .{ .width = width, .height = null },
+        .now = .zero,
         .cell_size = .{},
     };
 }
@@ -2476,7 +2493,7 @@ test "running call updates animated mark without re-laying out its body" {
     });
     var memo: Memo = .init(testing.allocator);
     defer memo.deinit();
-    var palette: ui_spinner.Palette = .{ .rgb = true };
+    var palette: vaxis.Palette = .{};
     palette.record(.{ .kind = .bg, .value = .{ 0, 0, 0 } });
     palette.record(.{ .kind = .{ .index = 4 }, .value = .{ 100, 150, 200 } });
     var item: Item = .{ .transcript = &owned, .index = 0, .separator = false, .memo = &memo, .palette = &palette };
@@ -2510,7 +2527,7 @@ test "running tool pulse mark shares the native kitty animation with job rows an
     });
     var memo: Memo = .init(testing.allocator);
     defer memo.deinit();
-    var palette: ui_spinner.Palette = .{ .rgb = true };
+    var palette: vaxis.Palette = .{};
     palette.record(.{ .kind = .bg, .value = .{ 0, 0, 0 } });
     palette.record(.{ .kind = .{ .index = 4 }, .value = .{ 100, 150, 200 } });
 
@@ -2528,6 +2545,7 @@ test "running tool pulse mark shares the native kitty animation with job rows an
         .arena = arena,
         .min = .{ .width = 30, .height = 0 },
         .max = .{ .width = 30, .height = null },
+        .now = .zero,
         .cell_size = .{ .width = 10, .height = 20 },
     };
 

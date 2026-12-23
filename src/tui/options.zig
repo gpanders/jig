@@ -1171,15 +1171,15 @@ pub const AnimMark = struct {
         return self.animation != .none;
     }
 
-    pub fn redrawInterval(self: AnimMark, palette: *const ui_spinner.Palette) ?u16 {
+    pub fn redrawInterval(self: AnimMark, palette: *const vaxis.Palette) ?u16 {
         return switch (self.animation) {
             .none, .rotate => null,
             .frames => |ms| ms,
-            .pulse => |ms| ui_spinner.pulseInterval(ms, palette, self.style.fg),
+            .pulse => |ms| ui_spinner.pulseInterval(ms, palette, self.style),
         };
     }
 
-    pub fn resolve(self: AnimMark, now_ms: i64, palette: *const ui_spinner.Palette) gutters.Mark {
+    pub fn resolve(self: AnimMark, now_ms: i64, palette: *const vaxis.Palette) gutters.Mark {
         return switch (self.animation) {
             .none, .rotate => .{ .glyph = self.text, .style = self.style },
             .frames => |ms| .{

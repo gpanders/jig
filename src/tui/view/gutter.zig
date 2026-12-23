@@ -9,7 +9,6 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const tui_icons = @import("../icons.zig");
-const ui_spinner = @import("../spinner.zig");
 const cellAt = @import("testing.zig").cellAt;
 const view_text = @import("text.zig");
 
@@ -35,7 +34,7 @@ pub const Gutter = struct {
     child: vxfw.Widget,
     repeat: bool = false,
     icons: ?*tui_icons.Icons = null,
-    palette: *const ui_spinner.Palette = &.{},
+    palette: *const vaxis.Palette = &.{},
 
     pub fn widget(self: *const Gutter) vxfw.Widget {
         return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn, .measureFn = typeErasedMeasureFn };
@@ -111,7 +110,7 @@ pub fn gutterStyled(
     mark: ?Mark,
     child: vxfw.Widget,
     icons: ?*tui_icons.Icons,
-    palette: *const ui_spinner.Palette,
+    palette: *const vaxis.Palette,
 ) Allocator.Error!vxfw.Widget {
     const out = try arena.create(Gutter);
     out.* = .{ .mark = mark, .child = child, .icons = icons, .palette = palette };
@@ -159,7 +158,7 @@ test "a gutter shows its mark on the first row and its child right of it on ever
     const body = try view_text.text(arena, &.{.{ .text = "one\ntwo" }}, .{}, true);
     const marked = try gutter(arena, .{ .glyph = "\u{25cf}", .style = .{ .fg = .{ .index = 4 } } }, body);
     const surface = try marked.draw(
-        .{ .arena = arena, .min = .{}, .max = .{ .width = 10, .height = null }, .cell_size = .{} },
+        .{ .arena = arena, .min = .{}, .max = .{ .width = 10, .height = null }, .now = .zero, .cell_size = .{} },
     );
 
     try testing.expectEqual(@as(u16, 2), surface.size.height);
@@ -180,7 +179,7 @@ test "a gutter around nothing draws nothing, also its mark" {
     column.* = .{ .children = &.{} };
     const marked = try gutter(arena, .{ .glyph = "x" }, column.widget());
     const surface = try marked.draw(
-        .{ .arena = arena, .min = .{}, .max = .{ .width = 10, .height = null }, .cell_size = .{} },
+        .{ .arena = arena, .min = .{}, .max = .{ .width = 10, .height = null }, .now = .zero, .cell_size = .{} },
     );
     try testing.expectEqual(@as(u16, 0), surface.size.height);
 }
@@ -199,7 +198,7 @@ test "a repeating bar gutter draws its mark on every row" {
 
     const marked = try gutterBar(arena, bar, body);
     const surface = try marked.draw(
-        .{ .arena = arena, .min = .{}, .max = .{ .width = 10, .height = null }, .cell_size = .{} },
+        .{ .arena = arena, .min = .{}, .max = .{ .width = 10, .height = null }, .now = .zero, .cell_size = .{} },
     );
 
     try testing.expectEqual(@as(u16, 3), surface.size.height);
