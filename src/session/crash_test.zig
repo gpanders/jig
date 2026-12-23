@@ -22,7 +22,7 @@ const Outcome = struct {
 
 /// Writes a journal, loses power after `ops` disk operations, and checks
 /// the journal that is left.
-fn crashWhileWriting(start: Start, seed: u64, ops: u64) !Outcome {
+fn crashWhileWriting(start: Start, seed: u64, ops: u64, call: usize, end: usize) !Outcome {
     var world: mar.World = try .init(std.heap.smp_allocator, .{ .seed = seed });
     defer world.deinit();
     const sim = try world.simulate(.{ .disk = .{ .sector_size = 16 } });
@@ -49,8 +49,20 @@ fn crashWhileWriting(start: Start, seed: u64, ops: u64) !Outcome {
         };
         if (started) |_| {
             created = start != .deferred;
-            for (prompts) |prompt| {
-                _ = journal.user(.{ .text = prompt }, 0) catch break;
+            for (prompts[0..end], 0..) |prompt, i| {
+                _ = if (i == call)
+                    journal.assistant("fake", .{ .text = prompt, .tool_calls = &.{.{
+                        .id = "c1",
+                        .name = "read",
+                        .args_json = "{}",
+                    }} }, &.{}, 0) catch break
+                else if (i == call + 1)
+                    journal.toolResult("c1", false, .{}, &.{.{ .bundle = .{ .entries = &.{.{
+                        .mime = "text/plain",
+                        .value = .{ .text = prompt },
+                    }} } }}, 0) catch break
+                else
+                    journal.user(.{ .text = prompt }, 0) catch break;
                 written += 1;
                 created = true;
             }
@@ -82,7 +94,21 @@ fn crashWhileWriting(start: Start, seed: u64, ops: u64) !Outcome {
         });
         return err;
     };
-    for (messages, 0..) |message, i| try testing.expectEqualStrings(prompts[i], message.user.text);
+    try testing.expect(messages.len <= end + @intFromBool(end == call + 1));
+    for (messages, 0..) |message, i| {
+        if (i == call) {
+            try testing.expectEqualStrings(prompts[i], message.assistant.text);
+            try testing.expectEqualStrings("c1", message.assistant.tool_calls[0].id);
+            try testing.expect(messages.len > i + 1);
+        } else if (i == call + 1) {
+            try testing.expectEqualStrings("c1", message.tool_result.call_id);
+            const repaired = "result unknown: the core stopped";
+            if (i >= written and std.mem.eql(u8, message.tool_result.text, repaired)) continue;
+            try testing.expectEqualStrings(prompts[i], message.tool_result.text);
+        } else {
+            try testing.expectEqualStrings(prompts[i], message.user.text);
+        }
+    }
     _ = try again.user(.{ .text = "after" }, 0);
     again.close();
 
@@ -102,7 +128,7 @@ fn expectSurvives(start: Start) !void {
         var ops: u64 = 0;
         while (true) : (ops += 1) {
             try testing.expect(ops < 1000);
-            const outcome = try crashWhileWriting(start, seed, ops);
+            const outcome = try crashWhileWriting(start, seed, ops, prompts.len, prompts.len);
             if (!outcome.finished) continue;
             try testing.expectEqual(prompts.len, outcome.written);
             break;
@@ -120,4 +146,22 @@ test "a session created with its first record survives a power loss" {
 
 test "a child agent's file survives a power loss" {
     try expectSurvives(.agent);
+}
+
+test "fuzz journal recovery after mixed writes" {
+    const choices = @import("../testing.zig").fuzzChoices;
+    try testing.fuzz({}, fuzzRecovery, .{ .corpus = &.{
+        choices(&.{ @backingInt(Start.create), 1, 100, 1, 2 }),
+        choices(&.{ @backingInt(Start.deferred), 2, 100, 1, 0 }),
+        choices(&.{ @backingInt(Start.agent), 3, 15, 0, 2 }),
+    } });
+}
+
+fn fuzzRecovery(_: void, smith: *testing.Smith) !void {
+    const start = smith.value(Start);
+    const seed = smith.value(u64);
+    const ops = smith.valueRangeAtMost(u64, 0, 100);
+    const call = smith.index(prompts.len - 1);
+    const end = call + 1 + smith.index(prompts.len - call);
+    _ = try crashWhileWriting(start, seed, ops, call, end);
 }

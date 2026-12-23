@@ -29506,3 +29506,63 @@ test "a resumed session keeps posted entries in history" {
         try testing.expectEqualStrings("{\"n\":1}", full[2].body.post.data.?);
     }
 }
+
+test "fuzz concurrent UI connections during a run" {
+    try testing.fuzz({}, fuzzConnections, .{ .corpus = &.{
+        helpers.fuzzChoices(&.{ 1, 0 }),
+        helpers.fuzzChoices(&.{ 1, 1 }),
+    } });
+}
+
+fn fuzzConnections(_: void, smith: *testing.Smith) !void {
+    const detach = smith.value(bool);
+    const disconnect = !detach or smith.value(bool);
+    var sim: helpers.Sim = undefined;
+    try sim.init(.{ .decisions = helpers.Sim.fuzzDecisions(smith) });
+    defer sim.deinit();
+    const io = try sim.io(0);
+    var second: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+    defer second.deinit();
+    var harness: Harness = undefined;
+    try harness.init(io, &.{.{ .text = &.{"pong"}, .hold = true }});
+    defer harness.deinit();
+
+    try harness.send(try harness.rootPrompt("ping"));
+    const sink = second.deliveries();
+    try harness.sendFrom(sink, .{ .attach = .{ .version = protocol.version } });
+    try harness.subscribeFrom(sink);
+    try harness.log.waitFor(.text_delta, 1);
+    try second.waitFor(.replay_ended, 1);
+    try second.waitFor(.response, 3);
+    if (detach) try harness.sendFrom(sink, .detach);
+    try harness.send(.{ .status = .{} });
+    if (detach) try second.waitFor(.response, 4);
+    if (disconnect) try harness.unlink(sink);
+    second.collect();
+    const count = second.events.items.len;
+    harness.script.release();
+    try harness.log.waitForRunEnds(1);
+    try harness.log.waitFor(.response, 2);
+    try harness.waitQuiescent(harness.core.id);
+    if (!disconnect) try harness.unlink(sink);
+    try harness.unlink(harness.log.deliveries());
+    second.collect();
+    harness.log.collect();
+    try testing.expectEqual(count, second.events.items.len);
+    const last = std.math.maxInt(protocol.RequestId);
+    try expectResponseIds(&second, if (detach) &.{ 2, last - 1, last, 3 } else &.{ 2, last - 1, last });
+    try expectResponseIds(&harness.log, &.{ 1, if (detach) 4 else 3 });
+}
+
+fn expectResponseIds(log: *EventLog, ids: []const protocol.RequestId) !void {
+    try testing.expectEqual(ids.len, log.count(.response));
+    for (ids) |id| {
+        var count: usize = 0;
+        for (log.events.items) |event| {
+            if (event != .response or event.response.id != id) continue;
+            try testing.expect(event.response.outcome == .result);
+            count += 1;
+        }
+        try testing.expectEqual(1, count);
+    }
+}

@@ -82,6 +82,22 @@ pub fn Watchdog(comptime Queue: type) type {
     };
 }
 
+/// Encodes integer choices for a Smith corpus.
+pub fn fuzzChoices(comptime choices: []const u64) []const u8 {
+    return comptime blk: {
+        var bytes: [choices.len * 8]u8 = undefined;
+        for (choices, 0..) |value, i| std.mem.writeInt(u64, bytes[i * 8 ..][0..8], value, .little);
+        const encoded = bytes;
+        break :blk &encoded;
+    };
+}
+
+/// Encodes a byte slice for a Smith corpus.
+pub fn fuzzSlice(comptime input: []const u8) []const u8 {
+    const len: [4]u8 = @bitCast(std.mem.nativeToLittle(u32, @intCast(input.len)));
+    return &len ++ input;
+}
+
 /// Runs a byte-slice fuzz target with a bounded input buffer and verifies at
 /// compile time that every corpus entry fits within `max_len`.
 pub fn fuzzBytes(
@@ -95,8 +111,7 @@ pub fn fuzzBytes(
             if (entry.len > max_len) {
                 @compileError("fuzz corpus entry exceeds max_len");
             }
-            const len: [4]u8 = @bitCast(std.mem.nativeToLittle(u32, @intCast(entry.len)));
-            out[i] = &len ++ entry;
+            out[i] = fuzzSlice(entry);
         }
         break :blk out;
     };

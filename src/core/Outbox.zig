@@ -781,3 +781,79 @@ test "an oversized droppable message wakes a waiting writer and reports stale" {
     joined = true;
     try testing.expectEqualSlices(News, &.{.stale}, reports.items());
 }
+
+test "fuzz outbox order and limits between reads" {
+    const seed = @import("../testing.zig").fuzzSlice;
+    const full = @as([hard_factor]u8, @splat('!'));
+    try testing.fuzz(testing.io, fuzzOutbox, .{ .corpus = &.{
+        seed("ab|xx!yy|"),
+        seed("123456789|!!!|z"),
+        seed(full ++ "!"),
+        seed(full ++ "z"),
+    } });
+}
+
+fn fuzzOutbox(io: Io, smith: *testing.Smith) !void {
+    var log: EventLog = .{ .io = io };
+    defer log.deinit();
+    var reports: Reports = .{ .io = io };
+    defer reports.deinit();
+    const box = try create(testing.allocator, io, log.deliveries(), 8, reports.report());
+    defer box.destroy();
+    var input: [64]u8 = undefined;
+    var batches = std.mem.splitScalar(u8, input[0..smith.slice(&input)], '|');
+    while (batches.next()) |pending| {
+        var dialogs: usize = 0;
+        for (pending, 1..) |byte, id| {
+            const message: Message = if (byte == '!')
+                .{ .dialog_closed = @intCast(id) }
+            else
+                .{ .text_delta = dupe(&.{byte}) };
+            box.put(null, message, .limited);
+            try testing.expect(box.state.inner.queued <= box.limit_bytes * hard_factor);
+            if (dialogs == hard_factor) {
+                try testing.expectEqualSlices(News, &.{.gave_up}, reports.items());
+                try testing.expectEqual(0, box.state.inner.entries.items.len);
+                return;
+            }
+            try testing.expect(!box.state.inner.gave_up);
+            if (byte == '!') dialogs += 1;
+        }
+        try checkBatch(box, pending, dialogs);
+    }
+    box.close();
+}
+
+fn checkBatch(box: *Outbox, pending: []const u8, dialogs: usize) !void {
+    const stale = pending.len > dialogs and (dialogs > 0 or pending.len > 2);
+    var batch: std.ArrayList(Entry) = .empty;
+    defer batch.deinit(testing.allocator);
+    defer for (batch.items) |*entry| entry.deinit(testing.allocator);
+    box.mark();
+    try testing.expectEqual(Next{ .batch = true }, box.next(&batch));
+    if (stale or dialogs > 0) {
+        try testing.expectEqual(dialogs, batch.items.len);
+        var index: usize = 0;
+        for (pending, 1..) |byte, id| {
+            if (byte != '!') continue;
+            try testing.expectEqual(id, batch.items[index].message.dialog_closed);
+            index += 1;
+        }
+    } else if (pending.len > 0) {
+        try testing.expectEqual(1, batch.items.len);
+        const delta = batch.items[0].settle(testing.allocator);
+        try testing.expectEqualStrings(pending, delta.text_delta);
+    } else {
+        try testing.expectEqual(0, batch.items.len);
+    }
+    try testing.expectEqual(if (stale) Sync.lost else Sync.current, box.state.inner.sync);
+    if (!stale) return;
+    var reset: std.ArrayList(Entry) = .empty;
+    defer reset.deinit(testing.allocator);
+    defer for (reset.items) |*entry| entry.deinit(testing.allocator);
+    try testing.expectEqual(.stale, box.next(&reset));
+    box.put(null, .resync, .exempt);
+    try testing.expectEqual(Next{ .batch = false }, box.next(&reset));
+    try testing.expectEqual(1, reset.items.len);
+    try testing.expect(reset.items[0].message == .resync);
+}

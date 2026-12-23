@@ -401,3 +401,39 @@ test "PartialObject caps long strings on valid UTF-8 boundaries and survives mal
     const after_parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, after, .{});
     try testing.expectEqualStrings("a.zig", after_parsed.object.get("path").?.string);
 }
+
+test "fuzz partial JSON snapshots across chunk boundaries" {
+    const helpers = @import("../testing.zig");
+    try helpers.fuzzBytes(8192, checkSnapshots, &.{
+        "\x00{\"name\":\"€\\n\\u00e9\",\"x\":[{}],\"n\":-3.5e2}",
+        "\x02{\"path\":\"old\",\"path\":\"new",
+        "\x7f{\"text\":\"" ++ @as([4095]u8, @splat('a')) ++ "€\"}",
+    });
+}
+
+fn checkSnapshots(input: []const u8) !void {
+    if (input.len == 0) return;
+    const size = @max(1 + @as(usize, input[0]), input.len / 64);
+    const text = input[1..];
+    var chunks: PartialObject = .init(testing.allocator);
+    defer chunks.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var offset: usize = 0;
+    while (offset < text.len) {
+        const end = @min(offset + size, text.len);
+        chunks.feed(text[offset..end]);
+        offset = end;
+        const snap = try chunks.snapshot(arena.allocator());
+        try testing.expect(std.unicode.utf8ValidateSlice(snap));
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), snap, .{});
+        try testing.expect(parsed == .object);
+        _ = arena.reset(.retain_capacity);
+    }
+    var whole: PartialObject = .init(testing.allocator);
+    defer whole.deinit();
+    whole.feed(text);
+    if (!whole.broken) {
+        try testing.expectEqualStrings(try whole.snapshot(arena.allocator()), try chunks.snapshot(arena.allocator()));
+    }
+}

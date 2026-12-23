@@ -1053,27 +1053,47 @@ fn readAnyRequest(line: []const u8) anyerror!void {
 }
 
 test "any line reads as a delivery or fails with Invalid" {
-    try helpers.fuzzBytes(4096, readAnyDelivery, &.{
+    const corpus = comptime blk: {
+        @setEvalBranchQuota(30000);
+        var lines: [response_methods.len][]const u8 = undefined;
+        for (response_methods, 0..) |method, id| {
+            const result = switch (method) {
+                .attach => "{\"snapshot\":{\"session\":{\"model\":\"m\",\"cwd\":\"/\"}}}",
+                .action_run => "{\"count\":42}",
+                .action_options => "{\"options\":[{\"label\":\"A\"}]}",
+                .sandbox_run => "{\"deny\":\"no\"}",
+                .restart => "{\"pending\":\"busy\"}",
+                .status => "{\"session\":{}}",
+                else => if (@FieldType(Result, @tagName(method)) == void) "null" else @compileError(@tagName(method)),
+            };
+            lines[id] = std.fmt.comptimePrint("{{\"id\":{d},\"result\":{s}}}", .{ id, result });
+        }
+        break :blk lines;
+    };
+    try helpers.fuzzBytes(4096, readAnyDelivery, &(corpus ++ [_][]const u8{
         "{\"method\":\"text_delta\",\"params\":\"hi\"}",
         "{\"method\":\"agent_updated\",\"params\":{\"agent\":{\"id\":\"s/1\"},\"state\":{\"ended\":null}}}",
-        "{\"id\":1,\"result\":{}}",
         "{\"id\":2,\"error\":{\"code\":\"invalid\",\"message\":\"bad\"}}",
-    });
+    }));
+}
+
+const response_methods = std.enums.values(std.meta.Tag(Request.Method));
+
+fn responseMethod(_: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(Request.Method) {
+    return if (id < response_methods.len) response_methods[id] else null;
 }
 
 fn readAnyDelivery(line: []const u8) anyerror!void {
-    const lookup = struct {
-        fn call(_: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(Request.Method) {
-            return switch (id) {
-                1 => .status,
-                2 => .prompt_send,
-                else => null,
-            };
-        }
-    }.call;
-    const delivery = readDelivery(testing.allocator, line, .{ .of = lookup }) catch |err| switch (err) {
+    const delivery = readDelivery(testing.allocator, line, .{ .of = responseMethod }) catch |err| switch (err) {
         error.Invalid => return,
         error.OutOfMemory => return err,
     };
     defer delivery.deinit(testing.allocator);
+    if (delivery.message != .response) return;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try writeDelivery(&out.writer, delivery);
+    const again = try readDelivery(testing.allocator, try oneLine(out.written()), .{ .of = responseMethod });
+    defer again.deinit(testing.allocator);
+    try testing.expectEqualDeep(delivery, again);
 }
