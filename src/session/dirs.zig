@@ -73,12 +73,6 @@ pub fn openDir(io: Io, root_path: []const u8, cwd: []const u8) !Io.Dir {
     const name = try dirName(io, &name_buffer, root_path, real);
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.mem.print(&path_buffer, "{s}{c}{s}", .{ root_path, Io.Dir.path.sep, name });
-    var old_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const old = try std.mem.print(&old_buffer, "{s}{c}{s}", .{ root_path, Io.Dir.path.sep, hashedName(real) });
-    Io.Dir.cwd().rename(old, Io.Dir.cwd(), path, io) catch |err| switch (err) {
-        error.FileNotFound, error.DirNotEmpty => {},
-        else => return err,
-    };
     _ = try Io.Dir.cwd().createDirPathStatus(io, path, Journal.private_dir);
     const dir = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
     errdefer dir.close(io);
@@ -95,16 +89,13 @@ pub fn openDirExisting(io: Io, root_path: []const u8, cwd: []const u8) !Io.Dir {
 
 fn openNamed(io: Io, root_path: []const u8, path: []const u8) !?Io.Dir {
     var name_buffer: [max_name_bytes]u8 = undefined;
-    const hashed = hashedName(path);
-    const names = [_][]const u8{ try dirName(io, &name_buffer, root_path, path), &hashed };
+    const name = try dirName(io, &name_buffer, root_path, path);
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    for (names) |name| {
-        const full = try std.mem.print(&path_buffer, "{s}{c}{s}", .{ root_path, Io.Dir.path.sep, name });
-        if (Io.Dir.cwd().openDir(io, full, .{ .iterate = true })) |dir| return dir else |err| {
-            if (err != error.FileNotFound) return err;
-        }
-    }
-    return null;
+    const full = try std.mem.print(&path_buffer, "{s}{c}{s}", .{ root_path, Io.Dir.path.sep, name });
+    return Io.Dir.cwd().openDir(io, full, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => err,
+    };
 }
 
 const SessionReader = struct {
@@ -1428,36 +1419,6 @@ test "a session directory is named after its project's path" {
     }
     {
         const dir = try openDirExisting(io, sessions, long);
-        defer dir.close(io);
-        _ = try dir.statFile(io, "marker", .{});
-    }
-
-    try tmp.dir.createDirPath(io, "old");
-    const old = try Io.Dir.path.join(arena, &.{ base, "old" });
-    const hashed = hashedName(old);
-    try tmp.dir.createDirPath(io, try Io.Dir.path.join(arena, &.{ "state", &hashed }));
-    try tmp.dir.writeFile(io, .{
-        .sub_path = try Io.Dir.path.join(arena, &.{ "state", &hashed, "marker" }),
-        .data = "",
-    });
-    {
-        const dir = try openDirExisting(io, sessions, old);
-        defer dir.close(io);
-        _ = try dir.statFile(io, "marker", .{});
-    }
-    {
-        const dir = try openDir(io, sessions, old);
-        defer dir.close(io);
-        _ = try dir.statFile(io, "marker", .{});
-    }
-    try testing.expectError(
-        error.FileNotFound,
-        tmp.dir.statFile(io, try Io.Dir.path.join(arena, &.{ "state", &hashed }), .{}),
-    );
-
-    try tmp.dir.deleteTree(io, "old");
-    {
-        const dir = try openDirExisting(io, sessions, old);
         defer dir.close(io);
         _ = try dir.statFile(io, "marker", .{});
     }
