@@ -553,8 +553,20 @@ pub const Icons = struct {
         return .{ .first = first.pixels, .extras = extras };
     }
 
-    fn rasterizeSpinnerFrames(self: *const Icons, rgb: [3]u8, px_w: u16, px_h: u16) Allocator.Error!?svg.PixelSeries {
-        return self.rasterizeFrameSeries(&spinner_frame_names, rgb, px_w, px_h, .padded);
+    const SpinnerSize = enum { regular, compact };
+
+    fn rasterizeSpinnerFrames(
+        self: *const Icons,
+        size: SpinnerSize,
+        rgb: [3]u8,
+        px_w: u16,
+        px_h: u16,
+    ) Allocator.Error!?svg.PixelSeries {
+        const names = switch (size) {
+            .regular => &spinner_frame_names,
+            .compact => &spinner_compact_frame_names,
+        };
+        return self.rasterizeFrameSeries(names, rgb, px_w, px_h, .padded);
     }
 
     fn rasterizeRotateFrames(self: *const Icons, rgb: [3]u8, px_w: u16, px_h: u16) Allocator.Error!?svg.PixelSeries {
@@ -572,10 +584,11 @@ pub const Icons = struct {
         palette: *const vaxis.Palette,
         cell_size: vxfw.Size,
     ) Allocator.Error!?Placement {
-        return self.resolveSpinnerRows(interval_ms, now_ms, 1, color, palette, cell_size);
+        return self.resolveSpinnerSized(interval_ms, now_ms, 1, .regular, color, palette, cell_size);
     }
 
-    /// Like `resolveSpinner`, sized to `rows` terminal rows.
+    /// Resolves a compact rotating vector spinner sized to `rows` terminal rows
+    /// for tab and pane title bars.
     pub fn resolveSpinnerRows(
         self: *Icons,
         interval_ms: u16,
@@ -585,16 +598,32 @@ pub const Icons = struct {
         palette: *const vaxis.Palette,
         cell_size: vxfw.Size,
     ) Allocator.Error!?Placement {
+        return self.resolveSpinnerSized(interval_ms, now_ms, rows, .compact, color, palette, cell_size);
+    }
+
+    fn resolveSpinnerSized(
+        self: *Icons,
+        interval_ms: u16,
+        now_ms: i64,
+        rows: u16,
+        size: SpinnerSize,
+        color: vaxis.Color,
+        palette: *const vaxis.Palette,
+        cell_size: vxfw.Size,
+    ) Allocator.Error!?Placement {
         if (!self.enabled or rows == 0) return null;
         const effective_ms = spinnerStepMs(interval_ms);
         if (!self.native_animation) {
-            return self.resolveRows(spinnerFrameName(effective_ms, now_ms), rows, color, palette, cell_size);
+            return self.resolveRows(spinnerFrameNameFor(size, effective_ms, now_ms), rows, color, palette, cell_size);
         }
         const cell = self.syncCell(cell_size);
         const px_w = @min(cell.width *| icon_cols, max_canvas_px);
         const px_h = @min(cell.height *| rows, max_canvas_px);
         const rgb = colorToRgb(color, palette);
-        const anim_key = "spinner-anim";
+        const anim_key = switch (size) {
+            .regular => "spinner-anim",
+            .compact => "spinner-compact-anim",
+        };
         for (self.entries.items) |entry| {
             if (entry.kind == .spinner and
                 entry.gap_ms == effective_ms and
@@ -606,7 +635,7 @@ pub const Icons = struct {
         if (self.entries.items.len >= max_entries) {
             self.clearEntries();
         }
-        const series = (try self.rasterizeSpinnerFrames(rgb, px_w, px_h)) orelse return null;
+        const series = (try self.rasterizeSpinnerFrames(size, rgb, px_w, px_h)) orelse return null;
         errdefer {
             self.gpa.free(series.first);
             for (series.extras) |frame| self.gpa.free(frame);
@@ -893,7 +922,12 @@ pub const Icons = struct {
                 return true;
             },
             .spinner => {
+                const size: SpinnerSize = if (std.mem.eql(u8, entry.key.name, "spinner-compact-anim"))
+                    .compact
+                else
+                    .regular;
                 const series = (try self.rasterizeSpinnerFrames(
+                    size,
                     entry.key.rgb,
                     entry.key.width,
                     entry.key.height,
@@ -1176,20 +1210,22 @@ pub fn spinnerStepMs(interval_ms: u16) u16 {
     return @max(interval_ms, 1);
 }
 
-const spinner_frame_names: [spinner_frame_count][]const u8 = blk: {
+fn buildSpinnerNames(comptime prefix: []const u8) [spinner_frame_count][]const u8 {
     var names: [spinner_frame_count][]const u8 = undefined;
     for (0..spinner_frame_count) |i| {
-        names[i] = std.fmt.comptimePrint("spinner-{d}", .{i});
+        names[i] = std.fmt.comptimePrint("{s}{d}", .{ prefix, i });
     }
-    break :blk names;
-};
+    return names;
+}
 
-const spinner_frame_svgs: [spinner_frame_count][]const u8 = blk: {
+const spinner_frame_names = buildSpinnerNames("spinner-");
+const spinner_compact_frame_names = buildSpinnerNames("spinner-compact-");
+
+fn buildSpinnerSvgs(comptime r: f64, comptime stroke_width: f64) [spinner_frame_count][]const u8 {
     @setEvalBranchQuota(20_000);
     var svgs: [spinner_frame_count][]const u8 = undefined;
     const cx: f64 = 12.0;
     const cy: f64 = 12.0;
-    const r: f64 = 8.4;
     const span: f64 = std.math.tau * 2.0 / 3.0;
     for (0..spinner_frame_count) |i| {
         const start = std.math.tau * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(spinner_frame_count));
@@ -1200,19 +1236,29 @@ const spinner_frame_svgs: [spinner_frame_count][]const u8 = blk: {
         const ey = cy + r * @sin(end);
         svgs[i] = std.fmt.comptimePrint(
             "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" " ++
-                "stroke-width=\"2.5\" stroke-linecap=\"round\">" ++
+                "stroke-width=\"{d:.1}\" stroke-linecap=\"round\">" ++
                 "<path d=\"M{d:.3} {d:.3}A{d:.1} {d:.1} 0 1 1 {d:.3} {d:.3}\"/></svg>",
-            .{ sx, sy, r, r, ex, ey },
+            .{ stroke_width, sx, sy, r, r, ex, ey },
         );
     }
-    break :blk svgs;
-};
+    return svgs;
+}
+
+const spinner_frame_svgs = buildSpinnerSvgs(10.0, 2.8);
+const spinner_compact_frame_svgs = buildSpinnerSvgs(8.4, 2.5);
+
+fn spinnerFrameNameFor(size: Icons.SpinnerSize, interval_ms: u16, now_ms: i64) []const u8 {
+    const step: i64 = @max(interval_ms, 1);
+    const index: usize = @intCast(@mod(@divFloor(now_ms, step), @as(i64, spinner_frame_count)));
+    return switch (size) {
+        .regular => spinner_frame_names[index],
+        .compact => spinner_compact_frame_names[index],
+    };
+}
 
 /// Returns the built-in vector spinner icon name for `now_ms` at `interval_ms`.
 pub fn spinnerFrameName(interval_ms: u16, now_ms: i64) []const u8 {
-    const step: i64 = @max(interval_ms, 1);
-    const index: usize = @intCast(@mod(@divFloor(now_ms, step), @as(i64, spinner_frame_count)));
-    return spinner_frame_names[index];
+    return spinnerFrameNameFor(.regular, interval_ms, now_ms);
 }
 
 /// Number of steps in the built-in horizontal progress pill (`pill-0`..`pill-20`).
@@ -1366,6 +1412,11 @@ const ring_svgs: [ring_steps + 1][]const u8 = blk: {
 
 /// Returns the built-in monochrome SVG source for `name`, or `null` when unknown.
 pub fn builtinSource(name: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, name, "spinner-compact-")) {
+        const idx = std.fmt.parseInt(usize, name["spinner-compact-".len..], 10) catch return null;
+        if (idx < spinner_frame_count) return spinner_compact_frame_svgs[idx];
+        return null;
+    }
     if (std.mem.startsWith(u8, name, "spinner-")) {
         const idx = std.fmt.parseInt(usize, name["spinner-".len..], 10) catch return null;
         if (idx < spinner_frame_count) return spinner_frame_svgs[idx];
@@ -2018,6 +2069,49 @@ test "icons free heap pixel buffers after upload and lazily re-rasterize after m
     try testing.expect(std.mem.find(u8, out.written(), "a=f,") != null);
     try testing.expect(std.mem.find(u8, out.written(), "a=a,") != null);
     try testing.expectEqual(@as(usize, 0), cache.retainedPixelBytes());
+}
+
+test "resolveSpinner keeps regular size while resolveSpinnerRows uses compact bar size" {
+    var cache: Icons = .init(testing.allocator);
+    defer cache.deinit();
+    const palette: vaxis.Palette = .{};
+    const cell: vxfw.Size = .{ .width = 12, .height = 24 };
+    const color: vaxis.Color = .{ .rgb = .{ 0x80, 0xc0, 0xff } };
+
+    const regular_src = builtinSource("spinner-0") orelse return error.TestUnexpectedResult;
+    const compact_src = builtinSource("spinner-compact-0") orelse return error.TestUnexpectedResult;
+    const rgb: [3]u8 = .{ 0x80, 0xc0, 0xff };
+    const regular_px = (try svg.rasterizeFitRgba(
+        testing.allocator,
+        regular_src,
+        rgb,
+        cell.width * 2,
+        cell.height,
+        .padded,
+    )) orelse return error.TestUnexpectedResult;
+    defer testing.allocator.free(regular_px.pixels);
+    const compact_px = (try svg.rasterizeFitRgba(
+        testing.allocator,
+        compact_src,
+        rgb,
+        cell.width * 2,
+        cell.height,
+        .padded,
+    )) orelse return error.TestUnexpectedResult;
+    defer testing.allocator.free(compact_px.pixels);
+    const rb = alphaBounds(regular_px);
+    const cb = alphaBounds(compact_px);
+    try testing.expect(rb.width > cb.width);
+    try testing.expect(rb.height > cb.height);
+
+    const cycled_regular = (try cache.resolveSpinner(80, 0, color, &palette, cell)).?;
+    const cycled_compact = (try cache.resolveSpinnerRows(80, 0, 1, color, &palette, cell)).?;
+    try testing.expect(cycled_regular.id != cycled_compact.id);
+
+    cache.native_animation = true;
+    const native_regular = (try cache.resolveSpinner(80, 0, color, &palette, cell)).?;
+    const native_compact = (try cache.resolveSpinnerRows(80, 0, 1, color, &palette, cell)).?;
+    try testing.expect(native_regular.id != native_compact.id);
 }
 
 test "horizontal context pill icons rasterize monotonically from left to right without colliding with pill endcaps" {
