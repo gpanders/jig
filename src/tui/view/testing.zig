@@ -91,9 +91,12 @@ pub fn imageAt(surface: vaxis.vxfw.Surface, col: i32, row: i32) ?vaxis.ImageList
     while (i > 0) {
         i -= 1;
         const child = surface.children[i];
-        if (imageAt(child.surface, col - child.origin.col, row - child.origin.row)) |image| return image;
+        const c = col - child.origin.col;
+        const r = row - child.origin.row;
+        if (c < 0 or r < 0 or c >= child.surface.size.width or r >= child.surface.size.height) continue;
+        if (imageAt(child.surface, c, r)) |image| return image;
     }
-    if (col < 0 or row < 0) return null;
+    if (col < 0 or row < 0 or col >= surface.size.width or row >= surface.size.height) return null;
     return surface.imageAt(@intCast(col), @intCast(row));
 }
 

@@ -39,17 +39,29 @@ pub fn draw(
     drawText(surface, theme.border, dividers);
 }
 
-/// Sets the popup's background color on the cells of `surface` and its children that have none.
+/// Sets the popup's background color on non-transparent cells in `surface`
+/// and its children that use the default background.
 pub fn fillBackground(surface: vxfw.Surface, theme: *const Theme, palette: *const ui_spinner.Palette) void {
     const color = background(theme, palette) orelse return;
     setBackground(surface, .{ .rgb = color });
 }
 
-fn setBackground(surface: vxfw.Surface, color: vaxis.Color) void {
-    for (surface.buffer) |*cell| {
-        if (!cell.transparent and cell.style.bg == .default) cell.style.bg = color;
+fn setBackground(root: vxfw.Surface, color: vaxis.Color) void {
+    var stack: [64]vxfw.Surface = undefined;
+    var len: usize = 1;
+    stack[0] = root;
+    while (len > 0) {
+        len -= 1;
+        const surface = stack[len];
+        for (surface.buffer) |*cell| {
+            if (!cell.transparent and cell.style.bg == .default) cell.style.bg = color;
+        }
+        for (surface.children) |child| {
+            std.debug.assert(len < stack.len);
+            stack[len] = child.surface;
+            len += 1;
+        }
     }
-    for (surface.children) |child| setBackground(child.surface, color);
 }
 
 fn background(theme: *const Theme, palette: *const ui_spinner.Palette) ?[3]u8 {
@@ -114,8 +126,10 @@ fn writePart(
     cols: u16,
 ) Allocator.Error!void {
     const icon = (try icons.resolveBorder(part, line, fill, ctx.cell_size)) orelse unreachable;
-    for (row..row + rows) |r| {
-        @memset(surface.buffer[r * surface.size.width + col ..][0..cols], .{ .transparent = true });
+    if (part != .divider) {
+        for (row..row + rows) |r| {
+            @memset(surface.buffer[r * surface.size.width + col ..][0..cols], .{ .transparent = true });
+        }
     }
     var image = icon.image(col, row);
     image.rows = rows;

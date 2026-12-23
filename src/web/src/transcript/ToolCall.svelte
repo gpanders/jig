@@ -80,10 +80,12 @@
   }
 
   function actionIcon(name: string): "stop" | "background" | null {
-    if (name === "tool.stop") return "stop";
+    if (name === "tool.stop" && resolveIcon("stop", app.options.icons)) return "stop";
     if (name === "tool.background" && resolveIcon("background", app.options.icons)) return "background";
     return null;
   }
+
+  const openIcon = $derived(resolveIcon("open", app.options.icons));
 </script>
 
 {#if tool.held !== "hidden"}
@@ -120,16 +122,18 @@
       {#if spawned}
         <button
           type="button"
-          class="icon-button row-action open-agent"
+          class:icon-button={openIcon !== null}
+          class:row-action={openIcon !== null}
+          class="open-agent"
           title="Open child agent (Alt-click to split)"
           aria-label="Open child agent"
           onclick={openSpawned}
         >
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M14 4h6v6" />
-            <path d="M10 14 20 4" />
-            <path d="M19 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5" />
-          </svg>
+          {#if openIcon}
+            <Icon name="open" />
+          {:else}
+            Open
+          {/if}
         </button>
       {/if}
       {#each tool.actions as action (action.name)}
@@ -143,12 +147,8 @@
           aria-label={action.label || action.name}
           onclick={() => pane.runOnCall(action.name, tool.call.id)}
         >
-          {#if icon === "stop"}
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <rect x="5" y="5" width="14" height="14" rx="2.5" fill="currentColor" />
-            </svg>
-          {:else if icon === "background"}
-            <Icon name="background" />
+          {#if icon}
+            <Icon name={icon} />
           {:else}
             {action.label}
           {/if}

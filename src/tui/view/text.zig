@@ -523,35 +523,80 @@ pub const center_two_row_scale: vaxis.Cell.Scale = .{
     .vertical_alignment = .center,
 };
 
-/// Flattens row 0 of `surface` and its direct children into a surface without children.
+/// Flattens row 0 of `surface` and its nested descendants into a surface without children.
 pub fn flattenRow(arena: std.mem.Allocator, surface: vxfw.Surface) std.mem.Allocator.Error!vxfw.Surface {
     const width = surface.size.width;
     const out = try arena.alloc(vaxis.Cell, width);
-    if (surface.buffer.len >= width) {
-        @memcpy(out, surface.buffer[0..width]);
-    } else {
-        @memset(out, .{ .char = .{ .grapheme = " ", .width = 1 } });
-    }
+    @memset(out, .{ .char = .{ .grapheme = " ", .width = 1 } });
     var flat: vxfw.Surface = .{
         .size = .{ .width = width, .height = 1 },
         .widget = surface.widget,
         .buffer = out,
         .children = &.{},
     };
-    try flat.images.appendSlice(arena, surface.images.items);
-    for (surface.children) |child| {
-        if (child.origin.row != 0 or child.surface.size.height == 0) continue;
-        for (child.surface.images.items) |image| {
-            var moved = image;
-            moved.col += child.origin.col;
-            try flat.addImage(arena, moved);
+    const Frame = struct {
+        surf: vxfw.Surface,
+        col_off: i32,
+        clip_left: i32,
+        clip_right: i32,
+    };
+    var stack: std.ArrayList(Frame) = .empty;
+    try stack.append(arena, .{
+        .surf = surface,
+        .col_off = 0,
+        .clip_left = 0,
+        .clip_right = width,
+    });
+    while (stack.items.len > 0) {
+        const frame = stack.pop().?; // lint-ignore: J011 -- loop checks stack.items.len > 0
+        if (frame.surf.size.height == 0 or frame.clip_left >= frame.clip_right) continue;
+        const surf_left = @max(frame.clip_left, frame.col_off);
+        const surf_right = @min(frame.clip_right, frame.col_off + @as(i32, frame.surf.size.width));
+        if (surf_left < surf_right) {
+            const dst_start: usize = @intCast(surf_left);
+            const src_start: usize = @intCast(surf_left - frame.col_off);
+            const count: usize = @intCast(surf_right - surf_left);
+            if (frame.surf.buffer.len >= src_start + count) {
+                @memcpy(out[dst_start..][0..count], frame.surf.buffer[src_start..][0..count]);
+            }
+            for (frame.surf.images.items) |image| {
+                if (image.row != 0) continue;
+                var moved = image;
+                moved.col += frame.col_off;
+                const img_end = moved.col + @as(i32, @max(moved.cols, 1));
+                if (img_end <= surf_left or moved.col >= surf_right) continue;
+                if (moved.clip) |clip| {
+                    const left = @max(@as(i64, surf_left), @as(i64, @intCast(clip.col)) + frame.col_off);
+                    const right = @min(@as(i64, surf_right), @as(i64, @intCast(clip.col + clip.cols)) + frame.col_off);
+                    if (left >= right) continue;
+                    moved.clip = .{
+                        .row = clip.row,
+                        .col = @intCast(left),
+                        .rows = clip.rows,
+                        .cols = @intCast(right - left),
+                    };
+                } else if (moved.col < surf_left or img_end > surf_right) {
+                    moved.clip = .{
+                        .row = 0,
+                        .col = @intCast(surf_left),
+                        .rows = 1,
+                        .cols = @intCast(surf_right - surf_left),
+                    };
+                }
+                try flat.addImage(arena, moved);
+            }
         }
-        const dst_start: usize = @intCast(@max(child.origin.col, 0));
-        const src_start: usize = @intCast(@max(-child.origin.col, 0));
-        if (dst_start >= width or src_start >= child.surface.size.width) continue;
-        const count = @min(width - dst_start, child.surface.size.width - src_start);
-        if (child.surface.buffer.len >= src_start + count) {
-            @memcpy(out[dst_start..][0..count], child.surface.buffer[src_start..][0..count]);
+        var i = frame.surf.children.len;
+        while (i > 0) {
+            i -= 1;
+            const child = frame.surf.children[i];
+            if (child.origin.row != 0 or child.surface.size.height == 0) continue;
+            try stack.append(arena, .{
+                .surf = child.surface,
+                .col_off = frame.col_off + child.origin.col,
+                .clip_left = surf_left,
+                .clip_right = surf_right,
+            });
         }
     }
     return flat;
@@ -621,7 +666,7 @@ pub fn centerRowInTwoRows(
         surf.writeCell(col, 0, .{ .char = cell.char, .style = stripUnderline(cell.style) });
         col += 1;
     }
-    surf.images = source.images;
+    try surf.images.appendSlice(arena, source.images.items);
     return surf;
 }
 
@@ -871,4 +916,37 @@ test "centerRowInTwoRows centers text pairs via OSC 66, keeps rules full height,
     const last = surf.readCell(7, 0);
     try testing.expectEqualStrings("Z", last.char.grapheme);
     try testing.expect(last.scale.eql(.{}));
+}
+
+test "flattenRow copies nested grandchild cells and clipped images" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const owner: vxfw.Widget = .{ .userdata = undefined, .drawFn = undefined };
+
+    var leaf = try vxfw.Surface.init(arena, owner, .{ .width = 3, .height = 1 });
+    leaf.writeCell(0, 0, .{ .char = .{ .grapheme = "A", .width = 1 } });
+    leaf.writeCell(1, 0, .{ .char = .{ .grapheme = "B", .width = 1 } });
+    leaf.writeCell(2, 0, .{ .char = .{ .grapheme = "C", .width = 1 } });
+    try leaf.addImage(arena, vaxis.Image.init(42, 8, 16).entry(0, 0, 1, 1));
+    try leaf.addImage(arena, vaxis.Image.init(99, 8, 16).entry(2, 0, 1, 1));
+
+    var mid = try vxfw.Surface.init(arena, owner, .{ .width = 4, .height = 1 });
+    mid.children = try arena.dupe(vxfw.SubSurface, &.{.{
+        .origin = .{ .col = 1, .row = 0 },
+        .surface = leaf,
+    }});
+
+    var root_surf = try vxfw.Surface.init(arena, owner, .{ .width = 4, .height = 1 });
+    root_surf.children = try arena.dupe(vxfw.SubSurface, &.{.{
+        .origin = .{ .col = 1, .row = 0 },
+        .surface = mid,
+    }});
+
+    const flat = try flattenRow(arena, root_surf);
+    try testing.expectEqualStrings("A", flat.readCell(2, 0).char.grapheme);
+    try testing.expectEqualStrings("B", flat.readCell(3, 0).char.grapheme);
+    try testing.expectEqual(@as(?u32, 42), if (flat.imageAt(2, 0)) |img| img.img_id else null);
+    try testing.expectEqual(@as(?u32, null), if (flat.imageAt(4, 0)) |img| img.img_id else null);
+    try testing.expectEqual(@as(usize, 1), flat.images.items.len);
 }

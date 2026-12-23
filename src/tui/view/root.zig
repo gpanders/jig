@@ -3302,6 +3302,14 @@ test "a picture shows behind a popup's border and not over its title" {
             } else false;
             try testing.expect(segment);
         }
+        if (popup != .key_hints) {
+            for (frame.pieces) |piece| {
+                if (piece.z_index != 0) continue;
+                for (row + 1..row + 4) |inner_row| {
+                    try testing.expect(!pieceCovers(piece, col, inner_row));
+                }
+            }
+        }
     }
 }
 

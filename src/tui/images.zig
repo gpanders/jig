@@ -285,8 +285,8 @@ pub const default_defer_bytes: u64 = 512 * 1024;
 
 pub const SendOptions = struct {
     /// When non-null, missing images whose decoded RGBA size exceeds this
-    /// limit are deferred instead of transmitted on this frame, and their
-    /// cells are cleared so a later settle frame places them cleanly.
+    /// limit are deferred instead of transmitted on this frame and removed
+    /// from the screen's image list until a later settle frame transmits them.
     defer_above_bytes: ?u64 = null,
 };
 
@@ -398,7 +398,7 @@ pub const TestTerminal = struct {
         self.* = undefined;
     }
 
-    /// Shows the images `ids`, and returns the ones missing from the terminal.
+    /// Adds `ids` to the screen and returns those missing from the terminal.
     pub fn show(self: *TestTerminal, ids: []const u32) ![]const u32 {
         self.vx.screen.clear();
         for (ids, 0..) |id, col| try self.vx.screen.addImage(.{ .img_id = id, .col = @intCast(col) });

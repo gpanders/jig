@@ -35,10 +35,11 @@ pub const Placement = struct {
     id: u32,
     cols: u16,
     rows: u16,
-    /// Size of the uploaded image in pixels
+    /// Size of the uploaded image in pixels.
     px_w: u16,
     px_h: u16,
 
+    /// Builds a vaxis image-list entry at `(col, row)` using this placement's size.
     pub fn image(self: Placement, col: u16, row: u16) vaxis.ImageList.Entry {
         return vaxis.Image.init(self.id, self.px_w, self.px_h).entry(col, row, self.cols, self.rows);
     }
@@ -1070,32 +1071,41 @@ pub fn paintScrollbar(
     style: vaxis.Style,
     wide: bool,
 ) Allocator.Error!bool {
-    if (len == 0 or col >= surface.size.width) return false;
+    if (len == 0 or col >= surface.size.width or top >= surface.size.height) return false;
     const fg = styleForeground(style, palette);
     const single_name: []const u8 = if (wide) "scroll-wide-single" else "scroll-single";
     const top_name: []const u8 = if (wide) "scroll-wide-top" else "scroll-top";
     const mid_name: []const u8 = if (wide) "scroll-wide-mid" else "scroll-mid";
     const bot_name: []const u8 = if (wide) "scroll-wide-bottom" else "scroll-bottom";
-    var parts: std.ArrayList(vaxis.ImageList.Entry) = .empty;
-    const end = std.math.cast(u16, top + len) orelse return false;
     const first: u16 = @intCast(top);
-    if (len == 1) {
+    const visible_len: u16 = @intCast(@min(len, surface.size.height - top));
+    const end: u16 = first + visible_len;
+    var parts_buf: [3]vaxis.ImageList.Entry = undefined;
+    var parts_len: usize = 0;
+    if (visible_len == 1) {
         const placed = try cache.resolveBleed(single_name, 1, fg, palette, cell_size) orelse return false;
-        try parts.append(arena, placed.image(col, first));
+        parts_buf[0] = placed.image(col, first);
+        parts_len = 1;
     } else {
         const p_top = try cache.resolveBleed(top_name, 1, fg, palette, cell_size) orelse return false;
         const p_mid = try cache.resolveBleed(mid_name, 1, fg, palette, cell_size) orelse return false;
         const p_bot = try cache.resolveBleed(bot_name, 1, fg, palette, cell_size) orelse return false;
-        var middle = p_mid.image(col, first + 1);
-        middle.rows = end - first - 2;
-        try parts.append(arena, p_top.image(col, first));
-        if (middle.rows > 0) try parts.append(arena, middle);
-        try parts.append(arena, p_bot.image(col, end - 1));
+        parts_buf[0] = p_top.image(col, first);
+        parts_len = 1;
+        const mid_rows = visible_len - 2;
+        if (mid_rows > 0) {
+            var middle = p_mid.image(col, first + 1);
+            middle.rows = mid_rows;
+            parts_buf[parts_len] = middle;
+            parts_len += 1;
+        }
+        parts_buf[parts_len] = p_bot.image(col, end - 1);
+        parts_len += 1;
     }
-    for (top..@min(end, surface.size.height)) |row| {
+    for (first..end) |row| {
         surface.writeCell(col, @intCast(row), .{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
     }
-    for (parts.items) |part| try surface.addImage(arena, part);
+    for (parts_buf[0..parts_len]) |part| try surface.addImage(arena, part);
     return true;
 }
 
