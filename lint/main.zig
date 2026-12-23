@@ -13,6 +13,7 @@ const paths = @import("paths.zig");
 const platform = @import("platform.zig");
 const temp_dirs = @import("temp_dirs.zig");
 const test_io = @import("test_io.zig");
+const tripwires = @import("tripwires.zig");
 const unwraps = @import("unwraps.zig");
 const words = @import("words.zig");
 
@@ -27,6 +28,7 @@ const checkers = .{
     debug_prints,
     test_io,
     temp_dirs,
+    tripwires,
     ignores,
     unwraps,
     locks,

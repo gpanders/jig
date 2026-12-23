@@ -172,6 +172,9 @@
         .root = "src",
         .calls = .{ "builtJig", "Socket.listen", "UnixAddress.init", "unixAddress" },
     },
+    .tripwires = .{
+        .root = "src",
+    },
     .ignores = .{
         .root = "src",
         .data = "lint/ignores.zon",
