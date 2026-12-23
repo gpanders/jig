@@ -19,7 +19,9 @@
         <li>
           <a href={resolve("/docs/changes/[date]", { date: digest.date })}>{digest.date}</a>
           <span class="count">{digest.commits} {digest.commits === 1 ? "commit" : "commits"}</span>
-          <span class="subject">{digest.subject}</span>
+          {#if digest.summary}
+            <span class="summary">{digest.summary}</span>
+          {/if}
         </li>
       {/each}
     </ul>
@@ -38,13 +40,13 @@
   }
 
   .count,
-  .subject {
+  .summary {
     color: var(--muted);
     margin-left: 0.75rem;
   }
 
   @media (max-width: 600px) {
-    .subject {
+    .summary {
       display: block;
       margin-left: 0;
     }

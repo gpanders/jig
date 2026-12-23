@@ -4,6 +4,8 @@ import type { Facts } from "./map.ts";
 /** A commit on master. */
 export type Commit = { id: string; date: string; subject: string; body: string };
 
+export type HistoryCommit = Commit & { parents: string[] };
+
 export type Pair = { from: string; to: string };
 
 export type FactsDiff = {
@@ -24,7 +26,7 @@ export type Digest = {
 };
 
 /** One digest in the list of digests. */
-export type IndexEntry = { date: string; commits: number; subject: string };
+export type IndexEntry = { date: string; commits: number; summary?: string };
 
 /** The state that the next digest starts from. */
 export type Last = { commit: string; facts: Facts };
@@ -32,7 +34,7 @@ export type Last = { commit: string; facts: Facts };
 export const system = [
   "You summarize one day of changes to jig as a set of release notes, a coding agent harness written in Zig.",
   "Write for a maintainer who did not read the commits.",
-  "Start with an executive summary in plain prose, of at most three sentences and 60 words, that names the most important changes. Do not put a label or a heading in front of it.",
+  "Start with one plain-text sentence of at most 30 words that describes the most important changes. It appears in the Changes index. Do not use Markdown, links, or a heading in this sentence.",
   `Then use these sections, and leave out a section that has no items:
 
 ## Breaking Changes
@@ -65,10 +67,23 @@ Anything else.
   "Do not use em dashes.",
 ].join("\n");
 
-/** Returns the commits newer than `last`, newest first. Without `last` in the list, returns the newest `limit` commits. */
-export function newCommits(commits: Commit[], last: string | undefined, limit: number): Commit[] {
-  const end = last === undefined ? -1 : commits.findIndex((commit) => commit.id === last);
-  return commits.slice(0, end === -1 ? limit : Math.min(end, limit));
+/** Returns the deployed commits outside the previous tip’s ancestry, in log order. */
+export function newCommits(commits: HistoryCommit[], last: string | undefined): HistoryCommit[] {
+  if (last === undefined) return commits;
+  if (commits[0]?.id === last) return [];
+
+  const parents = new Map(commits.map((commit) => [commit.id, commit.parents]));
+  const seen = new Set<string>();
+  const pending = [last];
+  while (pending.length > 0) {
+    const id = pending.pop()!;
+    if (seen.has(id)) continue;
+    const ancestors = parents.get(id);
+    if (ancestors === undefined) throw new Error(`deployed history is missing commit ${id}`);
+    seen.add(id);
+    for (const parent of ancestors) pending.push(parent);
+  }
+  return commits.filter((commit) => !seen.has(commit.id));
 }
 
 const pairKey = (pair: Pair) => `${pair.from}\0${pair.to}`;
@@ -158,33 +173,60 @@ export function diffLines(diff: FactsDiff): string[] {
   return lines;
 }
 
-/** Builds the model input for one digest, at most `limit` characters. Commit bodies are cut first. */
-export function prompt(commits: Commit[], diff: FactsDiff, limit: number): string {
-  const structure = diffLines(diff);
-  const head = [
-    "Structure changes:",
-    ...(structure.length > 0 ? structure.map((line) => `- ${line}`) : ["- none"]),
-    "",
-    "Commits, newest first:",
-  ].join("\n");
-  const subjects = commits.map((commit) => `\n- ${shortId(commit)} ${commit.subject}`);
-  let budget = limit - head.length - subjects.reduce((total, subject) => total + subject.length, 0);
-  let text = head;
-  for (const [index, commit] of commits.entries()) {
-    text += subjects[index];
-    const body = commit.body.trim().replace(/\n/g, "\n  ");
-    if (body.length === 0 || budget <= 3) continue;
-    const kept = body.length + 3 <= budget ? body : body.slice(0, budget - 4) + "…";
-    text += `\n  ${kept}`;
-    budget -= kept.length + 3;
+export function* batchInputs(parts: Iterable<string>, limit: number): Generator<string> {
+  let batch = "";
+  for (const part of parts) {
+    if (part.length > limit) throw new Error("digest input exceeds the batch size");
+    if (batch.length + 2 + part.length > limit && batch) {
+      yield batch;
+      batch = "";
+    }
+    batch = batch ? `${batch}\n\n${part}` : part;
   }
-  return text.slice(0, limit);
+  if (batch) yield batch;
+}
+
+function* inputParts(label: string, text: string, limit: number): Generator<string> {
+  const length = limit - label.length;
+  if (length < 2) throw new Error("digest input limit is too small");
+  let start = 0;
+  do {
+    let end = Math.min(start + length, text.length);
+    if (end < text.length && /[\uDC00-\uDFFF]/.test(text[end])) end -= 1;
+    yield label + text.slice(start, end);
+    start = end;
+  } while (start < text.length);
+}
+
+function* digestParts(commits: Commit[], diff: FactsDiff, limit: number): Generator<string> {
+  for (const line of diffLines(diff)) yield* inputParts("Structure change: ", line, limit);
+  for (const commit of commits) {
+    const text = commit.body ? `${commit.subject}\n${commit.body}` : commit.subject;
+    yield* inputParts(`- ${shortId(commit)} `, text, limit);
+  }
+}
+
+/** Batches the complete commit messages and structure changes for the model. */
+export function prompts(commits: Commit[], diff: FactsDiff, limit: number): Generator<string> {
+  return batchInputs(digestParts(commits, diff, limit), limit);
+}
+
+const sentences = new Intl.Segmenter("en", { granularity: "sentence" });
+
+/** Returns the opening sentence of a digest. */
+export function digestSentence(summary: string): string {
+  const paragraph = summary.trim().split(/\r?\n\s*\r?\n/, 1)[0];
+  const sentence = sentences.segment(paragraph).containing(0)?.segment ?? "";
+  return sentence.replace(/\s+/g, " ").trim();
 }
 
 /** Returns the text of a model reply in the chat completions shape or the plain response shape. */
 export function replyText(output: Record<string, unknown>): string {
-  const choices = output.choices as { message?: { content?: unknown } }[] | undefined;
-  const text = choices?.[0]?.message?.content ?? output.response;
+  const choice = (output.choices as { message?: { content?: unknown }; finish_reason?: string }[] | undefined)?.[0];
+  if (choice?.finish_reason === "length" || choice?.finish_reason === "content_filter") {
+    throw new Error("incomplete digest model output");
+  }
+  const text = choice?.message?.content ?? output.response;
   if (typeof text !== "string" || text.trim().length === 0) throw new Error("no reply text in the model output");
   return text.trim();
 }

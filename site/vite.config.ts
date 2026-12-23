@@ -160,7 +160,7 @@ function commits(): Plugin {
     resolveId: (name) => (name === id ? resolved : undefined),
     load(name) {
       if (name !== resolved) return;
-      return `export default ${JSON.stringify(readCommits(resolve(".."), repo, commit, 200))};`;
+      return `export default ${JSON.stringify(readCommits(resolve(".."), repo, commit))};`;
     },
   };
 }

@@ -37,8 +37,8 @@ declare module "$markdown" {
 }
 
 declare module "$commits" {
-  import type { Commit } from "#lib/digest.ts";
-  const commits: Commit[];
+  import type { HistoryCommit } from "#lib/digest.ts";
+  const commits: HistoryCommit[];
   export default commits;
 }
 
@@ -72,6 +72,7 @@ declare module "cloudflare:workers" {
   export const env: {
     DIGESTS: {
       get<T>(key: string, type: "json"): Promise<T | null>;
+      get<T>(keys: string[], type: "json"): Promise<Map<string, T | null>>;
       put(key: string, value: string): Promise<void>;
       list(options: { prefix: string; cursor?: string }): Promise<
         { keys: { name: string }[] } & ({ list_complete: true } | { list_complete: false; cursor: string })

@@ -1,37 +1,41 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Commit } from "./src/lib/digest.ts";
+import type { HistoryCommit } from "./src/lib/digest.ts";
 
-const format = "--format=%H%x1f%cI%x1f%s%x1f%b";
+const format = "--format=%H%x00%P%x00%cI%x00%s%x00%b";
 
-/** Parses `git log -z` output in the commit format. */
-export function parseLog(log: string): Commit[] {
-  return log
-    .split("\0")
-    .filter((record) => record.trim().length > 0)
-    .map((record) => {
-      const [id, date, subject, body = ""] = record.split("\x1f");
-      return { id: id.trim(), date, subject, body: body.trim() };
-    });
+export function parseLog(log: string): HistoryCommit[] {
+  if (!log) return [];
+  const fields = log.split("\0");
+  if (fields.pop() !== "" || fields.length % 5 !== 0) throw new Error("invalid commit history");
+  const commits: HistoryCommit[] = [];
+  for (let i = 0; i < fields.length; i += 5) {
+    const [id, parents, date, subject, body] = fields.slice(i, i + 5);
+    commits.push({ id, parents: parents ? parents.split(" ") : [], date, subject, body: body.trim() });
+  }
+  return commits;
 }
 
 const git = (args: string[]) =>
   execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 64 << 20 });
 
-/**
- * Returns the newest `count` commits up to `tip`, newest first. Reads the
- * checkout at `dir`. When the checkout has no history, reads a partial clone
- * of `url` that holds only commits.
- */
-export function readCommits(dir: string, url: string, tip: string, count: number): Commit[] {
-  const log = (gitDir: string[]) => parseLog(git([...gitDir, "log", "-z", `-n${count}`, format, tip]));
+/** Reads the complete history up to the deployed tip. */
+export function readCommits(dir: string, url: string, tip: string): HistoryCommit[] {
+  const log = (gitDir: string[]) => parseLog(git([...gitDir, "log", "--topo-order", "-z", format, tip]));
+  const checkout = ["-C", dir];
   try {
-    return log(["-C", dir]);
+    if (git([...checkout, "rev-parse", "--is-shallow-repository"]).trim() === "false") return log(checkout);
   } catch {
-    const clone = join(mkdtempSync(join(tmpdir(), "jig-history-")), "jig.git");
+  }
+
+  const temp = mkdtempSync(join(tmpdir(), "jig-history-"));
+  try {
+    const clone = join(temp, "jig.git");
     git(["clone", "--quiet", "--bare", "--filter=tree:0", "--single-branch", "--branch", "master", url, clone]);
     return log(["--git-dir", clone]);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
   }
 }
