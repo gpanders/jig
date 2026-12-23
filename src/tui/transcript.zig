@@ -75,6 +75,7 @@ pub const ToolResult = struct {
     agent_line: []const u8 = "",
     action_hints: []const ActionHint = &.{},
     job_running: bool = false,
+    job_started_ms: ?i64 = null,
     job_status: ?protocol.Job.Status = null,
     job_code: ?u32 = null,
     markdown: bool = false,
@@ -152,6 +153,12 @@ pub const ToolResult = struct {
     };
 
     /// Returns whether this call displays as running, including while held after completion.
+    /// Returns when this call or its running background job started, in Unix milliseconds.
+    pub fn runningStartedMs(self: *const ToolResult) ?i64 {
+        if (self.job_running) return self.started_ms orelse self.job_started_ms;
+        return self.started_ms;
+    }
+
     pub fn showsRunning(self: *const ToolResult) bool {
         return self.state == .running or self.held == .running;
     }
@@ -1465,11 +1472,13 @@ pub const Transcript = struct {
         status: ?protocol.Job.Status,
         code: ?u32,
         result: ui_content.Body,
+        started_ms: ?i64,
         elapsed_ms: ?u64,
     ) void {
         if (call_id.len == 0) return;
         const tool = self.findToolResult(call_id) orelse return;
         tool.job_running = status == null;
+        tool.job_started_ms = if (status == null) started_ms else null;
         tool.job_status = status;
         tool.job_code = code;
         if (status != null) if (elapsed_ms) |ms| {
@@ -2145,14 +2154,15 @@ test "the transcript lists running calls and calls with a running background job
     transcript.apply(try makeResult(gpa, "a", "done", "", false));
     try expectRunning(&transcript, &.{ "b", "a/1" });
 
-    transcript.startJob("b", null, null, &.{}, null);
+    transcript.startJob("b", null, null, &.{}, 500, null);
+    try testing.expectEqual(@as(?i64, 500), transcript.findToolResult("b").?.runningStartedMs());
     transcript.apply(try makeResult(gpa, "b", "started", "", false));
     try expectRunning(&transcript, &.{ "b", "a/1" });
     transcript.endJob("b", .completed, 0, &.{}, 2350);
     try expectRunning(&transcript, &.{"a/1"});
     try testing.expectEqual(@as(?u64, 2350), transcript.findToolResult("b").?.elapsed_ms);
 
-    transcript.startJob("a", .exited, 0, &.{}, 4100);
+    transcript.startJob("a", .exited, 0, &.{}, 500, 4100);
     try testing.expectEqual(@as(?u64, 4100), transcript.findToolResult("a").?.elapsed_ms);
 
     transcript.clear();
@@ -2762,7 +2772,7 @@ test "syntax notice during job updates does not invalidate tool pointer" {
     const job_body_1: ui_content.Body = &.{.{
         .bundle = .{ .entries = &.{.{ .mime = ui_content.mime_plain, .value = .{ .text = "job-start-body" } }} },
     }};
-    transcript.startJob("call-2", .completed, 0, job_body_1, null);
+    transcript.startJob("call-2", .completed, 0, job_body_1, null, null);
     try testing.expectEqualStrings("job-start-body", transcript.findToolResult("call-2").?.expanded.text);
 
     transcript.items.shrinkAndFree(gpa, transcript.items.items.len);
@@ -3179,7 +3189,7 @@ test "a failed background job stays coalesced inside an active group" {
         transcript.apply(try makeCall(gpa, id));
         transcript.apply(try makeResult(gpa, id, "ok", "", false));
     }
-    transcript.startJob("c", null, null, &.{}, null);
+    transcript.startJob("c", null, null, &.{}, null, null);
     const running_job = try transcript.places(arena.allocator());
     try testing.expectEqual(2, running_job[0].group.?.last);
     try testing.expect(running_job[2].hidden);
@@ -3221,7 +3231,7 @@ test "tool visualState transitions through pending, running, background, and set
     try testing.expectEqual(ToolResult.VisualState.running, tool.visualState());
     try testing.expect(tool.revision != rev_before);
 
-    transcript.startJob("c1", null, null, &.{}, null);
+    transcript.startJob("c1", null, null, &.{}, null, null);
     try testing.expectEqual(ToolResult.VisualState.background, tool.visualState());
 
     transcript.apply(try makeResult(gpa, "c1", "started", "", false));

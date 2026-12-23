@@ -2953,6 +2953,14 @@ pub const Tui = struct {
             };
             pane.view.queued_hint = if (pane.feed.surface != null) "" else try self.formatQueuedHints(arena, pane.feed);
             pane.view.job_rows = try self.buildJobRows(arena, pane, now_ms, &changes_at);
+            for (pane.feed.transcript.runningTools()) |tool| {
+                if (!tool.job_running) continue;
+                if (tool.runningStartedMs()) |started| {
+                    const elapsed_s: i64 = @divFloor(@max(now_ms - started, 0), std.time.ms_per_s);
+                    const next_tick = started + (elapsed_s + 1) * std.time.ms_per_s;
+                    changes_at = if (changes_at) |prev| @min(prev, next_tick) else next_tick;
+                }
+            }
             pane.bar = try self.paneBar(arena, pane.feed, now_ms, &changes_at);
             pane.view.retry_text = if (self.restart_state != .none)
                 try formatRestartPending(arena, self.restart_state, self.restart_reason orelse "")
@@ -3931,6 +3939,7 @@ pub const Tui = struct {
                 job.status,
                 job.code,
                 job.result,
+                job.started_ms,
                 jobElapsedMs(job.started_ms, job.ended_ms),
             );
             if (job.status == null and (job.progress.len > 0 or job.display.text.len > 0)) {
@@ -4069,6 +4078,7 @@ pub const Tui = struct {
                 job.status,
                 job.code,
                 job.result,
+                job.started_ms,
                 jobElapsedMs(job.started_ms, job.ended_ms),
             );
             if (job.status == null and (job.progress.len > 0 or job.display.text.len > 0)) {

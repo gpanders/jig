@@ -236,8 +236,8 @@ fn keyOf(
             key.full = tool.full;
             key.state = tool.state;
             key.held = tool.held;
-            if (tool.showsRunning()) {
-                if (tool.started_ms) |started| {
+            if (tool.showsRunning() or tool.job_running) {
+                if (tool.runningStartedMs()) |started| {
                     key.seconds = @divFloor(now_ms - started, std.time.ms_per_s);
                 }
             }
@@ -2441,6 +2441,22 @@ test "running tool call relays once per second without extra work between" {
     item.now_ms = 11_000;
     const later = try item.widget().draw(context(arena, 30));
     try testing.expectEqualStrings("1", cellAt(later, 19, 0).?.char.grapheme);
+
+    const tool = owned.items.items[0].tool;
+    tool.state = .ok;
+    tool.started_ms = null;
+    tool.job_running = true;
+    tool.job_started_ms = 5_000;
+    const bg_first = try item.widget().draw(context(arena, 40));
+    try testing.expect(std.mem.find(u8, try rowOf(arena, bg_first, 0), "background \u{b7} 6s") != null);
+    item.now_ms = 11_900;
+    try testing.expectEqual(
+        bg_first.children[0].surface.children.ptr,
+        (try item.widget().draw(context(arena, 40))).children[0].surface.children.ptr,
+    );
+    item.now_ms = 12_000;
+    const bg_later = try item.widget().draw(context(arena, 40));
+    try testing.expect(std.mem.find(u8, try rowOf(arena, bg_later, 0), "background \u{b7} 7s") != null);
 }
 
 test "running call updates animated mark without re-laying out its body" {

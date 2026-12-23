@@ -1203,6 +1203,13 @@ const Header = struct {
                 try summary_segments.append(arena, .{ .text = " \u{b7} ", .style = theme.role(.muted) });
             }
             try summary_segments.append(arena, .{ .text = "background", .style = theme.role(.muted) });
+            if (tool.runningStartedMs()) |started_ms| if (self.now_ms - started_ms >= std.time.ms_per_s) {
+                try summary_segments.append(arena, .{ .text = " \u{b7} ", .style = theme.role(.muted) });
+                try summary_segments.append(arena, .{
+                    .text = try ui_status.formatElapsed(arena, self.now_ms - started_ms),
+                    .style = theme.role(.muted),
+                });
+            };
         } else if (tool.job_status) |status| {
             if (summary_segments.items.len > 0) {
                 try summary_segments.append(arena, .{ .text = " \u{b7} ", .style = theme.role(.muted) });
@@ -1530,6 +1537,16 @@ test "a collapsed call is one row: the mark of its state, the name, the call and
     try testing.expectEqual(default_theme.tool_running_name, cellAt(bg_surface, 2, 0).?.style);
     try testing.expectEqual(default_theme.tool_running, cellAt(bg_surface, 8, 0).?.style);
     try testing.expectEqual(default_theme.role(.muted), cellAt(bg_surface, 17, 0).?.style);
+
+    bg.tool.job_started_ms = 1_000;
+    bg.tool.summary = try .init(arena, &.{.{ .text = "job 50" }});
+    const bg_timed = try (try widget(arena, &bg.tool, default_theme, 301_000, .{})).draw(
+        context(arena).withConstraints(.{ .width = 60, .height = 0 }, .{ .width = 60, .height = null }),
+    );
+    try testing.expectEqualStrings(
+        "bash sleep 9  job 50 \u{b7} background \u{b7} 5m 00s",
+        try rowText(arena, bg_timed, 0),
+    );
 
     var bg_failed: TestTool = try .init(arena, .ok, "false", &.{}, "", false);
     bg_failed.tool.job_status = .exited;
