@@ -1254,7 +1254,12 @@ pub fn builtinSource(name: []const u8) ?[]const u8 {
 }
 
 fn svg24(comptime body: []const u8) []const u8 {
-    return "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" " ++
+    return svg24At(0, body);
+}
+
+/// `svg24` with the drawing moved left by `left` units.
+fn svg24At(comptime left: comptime_int, comptime body: []const u8) []const u8 {
+    return std.fmt.comptimePrint("<svg viewBox=\"{d} 0 24 24\" fill=\"none\" stroke=\"currentColor\" ", .{left}) ++
         "stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">" ++
         body ++ "</svg>";
 }
@@ -1380,7 +1385,7 @@ const builtins: std.StaticStringMap([]const u8) = .initComptime(.{
         ),
     },
     .{ "clock", svg24("<circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M12 7v5l3 2\"/>") },
-    .{ "search", svg24("<circle cx=\"11\" cy=\"11\" r=\"7\"/><path d=\"M20 20l-4.2-4.2\"/>") },
+    .{ "search", svg24At(6, "<circle cx=\"11\" cy=\"11\" r=\"7\"/><path d=\"M20 20l-4.2-4.2\"/>") },
     .{
         "globe",
         svg24(

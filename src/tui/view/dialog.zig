@@ -948,12 +948,11 @@ const Drawer = struct {
         const show_count = width > count_w + 8;
         const input_w: u16 = if (show_count) width - count_w - 2 else width;
 
-        const accent_style = self.theme.role(.accent);
         const search_icon: ?tui_icons.Placement = if (self.dialogs) |set|
             if (set.icons) |cache|
                 try cache.resolve(
                     "search",
-                    tui_icons.styleForeground(accent_style, set.palette),
+                    tui_icons.styleForeground(self.theme.role(.muted), set.palette),
                     set.palette,
                     self.ctx.cell_size,
                 )
@@ -963,22 +962,17 @@ const Drawer = struct {
             null;
         var segs: std.ArrayList(vaxis.Segment) = .empty;
         try segs.append(arena, .{
-            .text = if (search_icon != null) "   " else "\u{203a} ",
-            .style = accent_style,
+            .text = if (search_icon != null) "  " else "\u{203a} ",
+            .style = self.theme.role(.accent),
         });
         if (value.len == 0) {
             try segs.append(arena, .{ .text = "Type to filter\u{2026}", .style = self.theme.role(.muted) });
         } else {
             try segs.append(arena, .{ .text = value });
         }
-        var left_surface = try self.line(segs.items, input_w);
+        const left_surface = try self.line(segs.items, input_w);
         if (search_icon) |placed| {
-            if (left_surface.buffer.len >= placed.cols) {
-                left_surface.buffer[0].image = .{
-                    .img_id = placed.id,
-                    .options = .{ .size = .{ .rows = placed.rows, .cols = placed.cols } },
-                };
-            }
+            keycaps.applySpans(&left_surface.children[0].surface, 0, 0, input_w, &.{.{ .col = 0, .placed = placed }});
         }
         var surface = try self.blank(width, 1);
         var children: std.ArrayList(vxfw.SubSurface) = .empty;
@@ -996,7 +990,7 @@ const Drawer = struct {
         }
         surface.children = children.items;
         if (self.cursor) |shape| {
-            const prefix_w: u16 = if (search_icon != null) 3 else 2;
+            const prefix_w: u16 = 2;
             const raw_col = if (value.len == 0)
                 prefix_w
             else
@@ -2555,6 +2549,33 @@ test "modal picker uses top-anchored Option A layout, multi-token filter, right-
     _ = try set.drawModals(ctx, owner, &nord, .beam_blink, .{ .width = 100, .height = 30 });
     const outside = try set.handleModalClick(0, 0);
     try testing.expectEqual(dialogs.Answer.cancel, outside.answered.reply.answer);
+}
+
+test "a filter shows a search icon and lines up with the options" {
+    var icons: tui_icons.Icons = .init(testing.allocator);
+    defer icons.deinit();
+    var set: Dialogs = .init(testing.allocator);
+    defer set.deinit();
+    set.icons = &icons;
+    try set.show(try owned(fruit), .command_palette);
+    try testing.expectEqual(Outcome.handled, try press(&set, typed("e")));
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    vxfw.DrawContext.init(.wcwidth);
+    const owner: vxfw.Widget = .{ .userdata = &set, .drawFn = undefined };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena_state.allocator(),
+        .min = .{},
+        .max = .{ .width = 100, .height = 30 },
+        .cell_size = .{ .width = 16, .height = 32 },
+    };
+    const drawn = try set.drawModals(ctx, owner, &themes.default, .beam_blink, .{ .width = 100, .height = 30 });
+    const flat = try flattenSurface(ctx.arena, drawn[0].surface);
+
+    try testing.expect(flat.readCell(2, 1).image != null);
+    try testing.expectEqualStrings("e", flat.readCell(4, 1).char.grapheme);
+    try testing.expect(!std.mem.eql(u8, " ", flat.readCell(4, 3).char.grapheme));
 }
 
 test "a modal picker's footer shows icons for its keys" {
