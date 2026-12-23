@@ -26,6 +26,7 @@ const Memo = @import("Memo.zig");
 const mouse_view = @import("mouse.zig");
 const selections = @import("selection.zig");
 const cellAt = @import("testing.zig").cellAt;
+const imageAt = @import("testing.zig").imageAt;
 const view_text = @import("text.zig");
 const Column = view_text.Column;
 const segmentsOfBase = view_text.segmentsOfBase;
@@ -732,6 +733,7 @@ const Region = struct {
             const thumb = thumbOf(visible, height, scroll);
             const painted = if (self.icons) |cache|
                 try tui_icons.paintScrollbar(
+                    ctx.arena,
                     cache,
                     self.palette,
                     ctx.cell_size,
@@ -775,10 +777,7 @@ const Region = struct {
         if (bg.bg != .default) style.bg = bg.bg;
         @memset(cells, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
         if (placed) |icon| {
-            cells[0].image = .{
-                .img_id = icon.id,
-                .options = .{ .size = .{ .rows = icon.rows, .cols = icon.cols } },
-            };
+            try button.surface.addImage(ctx.arena, icon.image(0, 0));
         } else {
             cells[cells.len - 1].char.grapheme = "\u{29c9}";
         }
@@ -1286,24 +1285,25 @@ const Header = struct {
         );
         if (tool_icon) |placed| {
             if (row.buffer.len >= placed.cols) {
-                row.buffer[0].image = .{
-                    .img_id = placed.id,
-                    .options = .{ .size = .{ .rows = placed.rows, .cols = placed.cols } },
-                };
+                try row.addImage(arena, placed.image(0, 0));
             }
         }
         if (chevron_icon) |placed| {
             if (chevron_col + 1 < row.buffer.len) {
-                row.buffer[chevron_col + 1].image = .{
-                    .img_id = placed.id,
-                    .options = .{ .size = .{ .rows = placed.rows, .cols = placed.cols } },
-                };
+                try row.addImage(arena, placed.image(@intCast(chevron_col + 1), 0));
             }
         }
         if (drew_summary) {
             for (action_hits.items) |hit| {
                 if (hit.key_spans.len > 0) {
-                    keycaps.applySpans(&row, @intCast(summary_col + hit.offset), 0, width, hit.key_spans);
+                    try keycaps.applySpans(
+                        ctx.arena,
+                        &row,
+                        @intCast(summary_col + hit.offset),
+                        0,
+                        width,
+                        hit.key_spans,
+                    );
                 }
             }
         }
@@ -1540,20 +1540,20 @@ test "a collapsed call is one row: the mark of its state, the name, the call and
     icon_theme.tool_done_icon = .{ .fg = icon_fg };
     var with_icon: TestTool = try .init(arena, .ok, "f", &.{}, "", false);
     with_icon.tool.icon = "file";
-    const img_name = (cellAt(
+    const img_name = (imageAt(
         try (try widget(arena, &with_icon.tool, &custom_theme, 0, .{ .icons = &icons, .palette = &palette })).draw(
             context(arena).withConstraints(.{ .width = 30, .height = 0 }, .{ .width = 30, .height = null }),
         ),
         0,
         0,
-    ).?.image orelse return error.TestUnexpectedResult).img_id;
-    const img_icon = (cellAt(
+    ) orelse return error.TestUnexpectedResult).img_id;
+    const img_icon = (imageAt(
         try (try widget(arena, &with_icon.tool, &icon_theme, 0, .{ .icons = &icons, .palette = &palette })).draw(
             context(arena).withConstraints(.{ .width = 30, .height = 0 }, .{ .width = 30, .height = null }),
         ),
         0,
         0,
-    ).?.image orelse return error.TestUnexpectedResult).img_id;
+    ) orelse return error.TestUnexpectedResult).img_id;
     try testing.expect(img_name != img_icon);
 }
 
@@ -1653,12 +1653,12 @@ test "a running call renders stop and background icons and records action clicks
             "lua run task  alt+x Stop \u{b7} alt+b Background \u{b7} 3s",
         svg_row,
     );
-    const base_buf = drawn_svg.children[0].surface.buffer;
+    const base = drawn_svg.children[0].surface;
     const stop_col: usize = @intCast(drawn_svg.children[1].origin.col);
     const bg_col: usize = @intCast(drawn_svg.children[2].origin.col);
     if (keycaps.native_macos) {
-        try testing.expect(base_buf[stop_col].image != null);
-        try testing.expect(base_buf[bg_col].image != null);
+        try testing.expect(base.imageAt(stop_col, 0) != null);
+        try testing.expect(base.imageAt(bg_col, 0) != null);
     }
 }
 
@@ -1865,15 +1865,14 @@ test "an open call's copy button renders at 2-column icon width and animates whe
     var copy_col: ?u16 = null;
     var idle_id: ?u32 = null;
     for (0..40) |col| {
-        const cell = cellAt(before, @intCast(col), 2) orelse continue;
-        if (cell.image) |img| {
+        if (imageAt(before, @intCast(col), 2)) |img| {
             copy_col = @intCast(col);
             idle_id = img.img_id;
         }
     }
     const start_col = copy_col orelse return error.TestUnexpectedResult;
-    const idle_placement = cellAt(before, start_col, 2).?.image.?;
-    try testing.expectEqual(@as(?u16, CopyButton.icon_cols), idle_placement.options.size.?.cols);
+    const idle_placement = imageAt(before, start_col, 2).?;
+    try testing.expectEqual(@as(u16, CopyButton.icon_cols), idle_placement.cols);
     try testing.expect(!icons.isAnimatedImage(idle_id.?));
 
     var ev_ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = arena, .cmds = .empty };
@@ -1886,8 +1885,8 @@ test "an open call's copy button renders at 2-column icon width and animates whe
         .icons = &icons,
         .palette = &palette,
     })).draw(bounds);
-    const anim_placement = cellAt(after, start_col, 2).?.image.?;
-    try testing.expectEqual(@as(?u16, CopyButton.icon_cols), anim_placement.options.size.?.cols);
+    const anim_placement = imageAt(after, start_col, 2).?;
+    try testing.expectEqual(@as(u16, CopyButton.icon_cols), anim_placement.cols);
     try testing.expect(anim_placement.img_id != idle_id.?);
     try testing.expect(icons.isAnimatedImage(anim_placement.img_id));
 }
@@ -2189,14 +2188,11 @@ test "the pictures of a result draw with placeholders when the context asks for 
 
     const surface = try (try widget(arena, &shot.tool, default_theme, 0, .{})).draw(ctx);
 
-    var placeholders: usize = 0;
-    for (0..surface.size.height) |row| for (0..surface.size.width) |col| {
-        const cell = cellAt(surface, @intCast(col), @intCast(row)) orelse continue;
-        if (cell.image) |placement| if (placement.placeholder != null) {
-            placeholders += 1;
-        };
-    };
-    try testing.expectEqual(4, placeholders);
+    const picture = for (0..surface.size.height) |row| {
+        if (imageAt(surface, 2, @intCast(row))) |found| break found;
+    } else return error.TestUnexpectedResult;
+    try testing.expect(picture.placeholder);
+    try testing.expectEqual(4, picture.rows * picture.cols);
 }
 
 test "an open call shows the pictures of its result below its text" {
@@ -2209,18 +2205,16 @@ test "an open call shows the pictures of its result below its text" {
     shot.tool.pictures = &.{.{ .id = 3, .width = 20, .height = 40 }};
     const surface = try shot.draw(arena, 30);
 
-    var placed: std.ArrayList(struct { col: u16, row: u16 }) = .empty;
-    for (0..surface.size.height) |row| for (0..surface.size.width) |col| {
-        const cell = cellAt(surface, @intCast(col), @intCast(row)) orelse continue;
-        const placement = cell.image orelse continue;
-        try testing.expectEqual(3, placement.img_id);
-        try placed.append(arena, .{ .col = @intCast(col), .row = @intCast(row) });
-    };
-    try testing.expectEqual(2, placed.items.len);
-    const above = try rowText(arena, surface, placed.items[0].row - 1);
+    const row, const picture = for (0..surface.size.height) |row| {
+        const found = for (0..surface.size.width) |col| {
+            if (imageAt(surface, @intCast(col), @intCast(row))) |found| break found;
+        } else continue;
+        break .{ row, found };
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqual(3, picture.img_id);
+    try testing.expectEqual(2, picture.rows);
+    const above = try rowText(arena, surface, @intCast(row - 1));
     try testing.expectEqualStrings("shot.png: image/png", std.mem.trim(u8, above, " \u{2502}"));
-    try testing.expectEqual(placed.items[0].col, placed.items[1].col);
-    try testing.expectEqual(placed.items[0].row + 1, placed.items[1].row);
 }
 
 test "a failed call hides its error text until expanded" {
@@ -2399,9 +2393,7 @@ test "a finished call held as running withholds final summary, elapsed time, and
     try testing.expectEqual(@as(u16, 4), open_streaming.size.height);
     try testing.expect(std.mem.find(u8, try rowText(arena, open_streaming, 2), "live line") != null);
     for (0..open_streaming.size.height) |row| for (0..open_streaming.size.width) |col| {
-        if (cellAt(open_streaming, @intCast(col), @intCast(row))) |cell| {
-            try testing.expect(cell.image == null);
-        }
+        try testing.expectEqual(null, imageAt(open_streaming, @intCast(col), @intCast(row)));
     };
 
     held.tool.output = .empty;
@@ -2483,14 +2475,14 @@ test "compact tool headers use the icon when available" {
     const surf = try with_icon.draw(
         context(arena).withConstraints(.{ .width = 40, .height = 1 }, .{ .width = 40, .height = 1 }),
     );
-    try testing.expect(cellAt(surf, 0, 0).?.image != null);
+    try testing.expect(imageAt(surf, 0, 0) != null);
     try testing.expectEqualStrings("l", cellAt(surf, 3, 0).?.char.grapheme);
 
     const no_icon = try widget(arena, &tool, default_theme, 0, .{});
     const plain = try no_icon.draw(
         context(arena).withConstraints(.{ .width = 40, .height = 1 }, .{ .width = 40, .height = 1 }),
     );
-    try testing.expect(cellAt(plain, 0, 0).?.image == null);
+    try testing.expect(imageAt(plain, 0, 0) == null);
     try testing.expectEqualStrings("b", cellAt(plain, 0, 0).?.char.grapheme);
 }
 
@@ -2548,8 +2540,8 @@ test "diff lines tint the full box interior and keep an unbroken left border" {
     for (2..6) |r| {
         const left = cellAt(with_icons, 0, @intCast(r)).?;
         const right = cellAt(with_icons, width - 1, @intCast(r)).?;
-        try testing.expectEqual(@as(?vaxis.Image.Placement, null), left.image);
-        try testing.expectEqual(@as(?vaxis.Image.Placement, null), right.image);
+        try testing.expectEqual(null, imageAt(with_icons, 0, @intCast(r)));
+        try testing.expectEqual(null, imageAt(with_icons, width - 1, @intCast(r)));
         try testing.expectEqualStrings("\u{2502}", left.char.grapheme);
         try testing.expectEqualStrings("\u{2502}", right.char.grapheme);
     }

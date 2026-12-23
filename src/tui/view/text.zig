@@ -523,8 +523,8 @@ pub const center_two_row_scale: vaxis.Cell.Scale = .{
     .vertical_alignment = .center,
 };
 
-/// Flattens row 0 of `surface` and its direct children into a single cell slice.
-pub fn flattenRow(arena: std.mem.Allocator, surface: vxfw.Surface) std.mem.Allocator.Error![]vaxis.Cell {
+/// Flattens row 0 of `surface` and its direct children into a surface without children.
+pub fn flattenRow(arena: std.mem.Allocator, surface: vxfw.Surface) std.mem.Allocator.Error!vxfw.Surface {
     const width = surface.size.width;
     const out = try arena.alloc(vaxis.Cell, width);
     if (surface.buffer.len >= width) {
@@ -532,8 +532,20 @@ pub fn flattenRow(arena: std.mem.Allocator, surface: vxfw.Surface) std.mem.Alloc
     } else {
         @memset(out, .{ .char = .{ .grapheme = " ", .width = 1 } });
     }
+    var flat: vxfw.Surface = .{
+        .size = .{ .width = width, .height = 1 },
+        .widget = surface.widget,
+        .buffer = out,
+        .children = &.{},
+    };
+    try flat.images.appendSlice(arena, surface.images.items);
     for (surface.children) |child| {
         if (child.origin.row != 0 or child.surface.size.height == 0) continue;
+        for (child.surface.images.items) |image| {
+            var moved = image;
+            moved.col += child.origin.col;
+            try flat.addImage(arena, moved);
+        }
         const dst_start: usize = @intCast(@max(child.origin.col, 0));
         const src_start: usize = @intCast(@max(-child.origin.col, 0));
         if (dst_start >= width or src_start >= child.surface.size.width) continue;
@@ -542,17 +554,18 @@ pub fn flattenRow(arena: std.mem.Allocator, surface: vxfw.Surface) std.mem.Alloc
             @memcpy(out[dst_start..][0..count], child.surface.buffer[src_start..][0..count]);
         }
     }
-    return out;
+    return flat;
 }
 
-/// Expands a 1-row cell buffer into a 2-row surface whose text is vertically
+/// Expands a 1-row surface into a 2-row surface whose text is vertically
 /// centered via OSC 66 (`s=2:w=1:n=1:d=2:v=2`), keeping vertical rules full
-/// height and preserving kitty graphics placements.
+/// height and preserving images.
 pub fn centerRowInTwoRows(
     arena: std.mem.Allocator,
     widget: vxfw.Widget,
-    row_cells: []const vaxis.Cell,
+    source: vxfw.Surface,
 ) std.mem.Allocator.Error!vxfw.Surface {
+    const row_cells = source.buffer;
     const width: u16 = @intCast(row_cells.len);
     var surf = try vxfw.Surface.init(arena, widget, .{ .width = width, .height = 2 });
     for (row_cells, 0..) |cell, idx| {
@@ -563,12 +576,9 @@ pub fn centerRowInTwoRows(
     var col: u16 = 0;
     while (col < width) {
         const cell = row_cells[col];
-        if (cell.image) |placement| {
-            var placed = cell;
-            placed.style = stripUnderline(cell.style);
-            surf.writeCell(col, 0, placed);
-            const span: u16 = if (placement.options.size) |sz| if (sz.cols) |c| @max(c, 1) else 1 else 1;
-            col +|= span;
+        if (source.imageAt(col, 0)) |image| {
+            surf.writeCell(col, 0, .{ .char = cell.char, .style = stripUnderline(cell.style) });
+            col +|= @max(image.cols, 1);
             continue;
         }
         if (isVerticalBar(cell.char.grapheme)) {
@@ -596,7 +606,7 @@ pub fn centerRowInTwoRows(
             }
             continue;
         }
-        if (col + 1 < width and canPairScaled(cell, row_cells[col + 1])) {
+        if (col + 1 < width and source.imageAt(col + 1, 0) == null and canPairScaled(cell, row_cells[col + 1])) {
             const next = row_cells[col + 1];
             const second = if (next.char.grapheme.len == 0) " " else next.char.grapheme;
             const pair = try std.mem.concat(arena, u8, &.{ cell.char.grapheme, second });
@@ -611,6 +621,7 @@ pub fn centerRowInTwoRows(
         surf.writeCell(col, 0, .{ .char = cell.char, .style = stripUnderline(cell.style) });
         col += 1;
     }
+    surf.images = source.images;
     return surf;
 }
 
@@ -632,7 +643,7 @@ fn isVerticalBar(grapheme: []const u8) bool {
 }
 
 fn canPairScaled(first: vaxis.Cell, second: vaxis.Cell) bool {
-    if (second.image != null or isVerticalBar(second.char.grapheme) or second.char.width > 1) return false;
+    if (isVerticalBar(second.char.grapheme) or second.char.width > 1) return false;
     if (std.meta.eql(stripUnderline(first.style), stripUnderline(second.style))) return true;
     return isBlankGrapheme(second.char.grapheme) and std.meta.eql(first.style.bg, second.style.bg);
 }
@@ -820,7 +831,7 @@ test "centerRowInTwoRows centers text pairs via OSC 66, keeps rules full height,
     const fg: vaxis.Style = .{ .fg = .{ .index = 4 }, .bg = .{ .index = 0 } };
     const sep: vaxis.Style = .{ .fg = .{ .index = 8 }, .bg = .{ .index = 0 } };
 
-    const row = [_]vaxis.Cell{
+    var row = [_]vaxis.Cell{
         .{ .char = .{ .grapheme = "F", .width = 1 }, .style = fg },
         .{ .char = .{ .grapheme = "i", .width = 1 }, .style = fg },
         .{ .char = .{ .grapheme = "x", .width = 1 }, .style = fg },
@@ -830,7 +841,12 @@ test "centerRowInTwoRows centers text pairs via OSC 66, keeps rules full height,
         .{ .char = .{ .grapheme = " ", .width = 1 }, .style = fg },
         .{ .char = .{ .grapheme = "Z", .width = 1 }, .style = fg },
     };
-    const surf = try centerRowInTwoRows(arena, owner, &row);
+    const surf = try centerRowInTwoRows(arena, owner, .{
+        .size = .{ .width = row.len, .height = 1 },
+        .widget = owner,
+        .buffer = &row,
+        .children = &.{},
+    });
     try testing.expectEqual(@as(u16, 2), surf.size.height);
     try testing.expectEqual(@as(u16, row.len), surf.size.width);
 

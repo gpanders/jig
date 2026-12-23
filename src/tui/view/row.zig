@@ -110,7 +110,7 @@ pub fn row(
         const shown: u16 = @min(piece.width, width);
         if (shown > 0) {
             var drawn = try draw(ctx, piece.text, shown);
-            keycaps.applySpans(&drawn, 0, 0, shown, piece.spans);
+            try keycaps.applySpans(arena, &drawn, 0, 0, shown, piece.spans);
             children.appendAssumeCapacity(.{
                 .origin = .{ .row = 0, .col = @intCast(col) },
                 .surface = drawn,
@@ -348,23 +348,23 @@ test "status dot spans and context pill icons render via vector cache and fall b
         .{ .text = "\u{25be}" },
     };
     const surface = try row(ctx, owner, &themes.default, 30, &.{seg}, .{ .icons = &icons });
-    const buf = surface.children[0].surface.buffer;
-    const dot = buf[0].image orelse return error.TestUnexpectedResult;
-    const pill = buf[2].image orelse return error.TestUnexpectedResult;
-    const ring = buf[13].image orelse return error.TestUnexpectedResult;
-    const right = buf[15].image orelse return error.TestUnexpectedResult;
-    const down = buf[16].image orelse return error.TestUnexpectedResult;
+    const drawn = surface.children[0].surface;
+    const dot = drawn.imageAt(0, 0) orelse return error.TestUnexpectedResult;
+    const pill = drawn.imageAt(2, 0) orelse return error.TestUnexpectedResult;
+    const ring = drawn.imageAt(13, 0) orelse return error.TestUnexpectedResult;
+    const right = drawn.imageAt(15, 0) orelse return error.TestUnexpectedResult;
+    const down = drawn.imageAt(16, 0) orelse return error.TestUnexpectedResult;
     try testing.expect(dot.img_id != pill.img_id);
     try testing.expect(pill.img_id != ring.img_id);
     try testing.expect(right.img_id != down.img_id);
-    try testing.expectEqual(@as(?u16, tui_icons.pill_cols), pill.options.size.?.cols);
-    try testing.expectEqual(@as(?u16, tui_icons.icon_cols), ring.options.size.?.cols);
-    try testing.expectEqual(@as(?u16, 1), right.options.size.?.cols);
-    try testing.expectEqual(@as(?u16, 1), down.options.size.?.cols);
+    try testing.expectEqual(@as(u16, tui_icons.pill_cols), pill.cols);
+    try testing.expectEqual(@as(u16, tui_icons.icon_cols), ring.cols);
+    try testing.expectEqual(@as(u16, 1), right.cols);
+    try testing.expectEqual(@as(u16, 1), down.cols);
 
     const plain_surface = try row(ctx, owner, &themes.default, 30, &.{seg}, .{});
     const plain_buf = plain_surface.children[0].surface.buffer;
-    try testing.expect(plain_buf[2].image == null);
+    try testing.expect(plain_surface.children[0].surface.imageAt(2, 0) == null);
     try testing.expectEqualStrings("\u{2501}", plain_buf[2].char.grapheme);
     try testing.expectEqualStrings("\u{2501}", plain_buf[3].char.grapheme);
     try testing.expectEqualStrings("\u{2500}", plain_buf[4].char.grapheme);
@@ -392,8 +392,8 @@ test "default spinner span renders rotating and native-animated vector frames wh
     defer cycled.deinit();
     const first = try row(ctx, owner, &themes.default, 20, &.{working}, .{ .now_ms = 0, .icons = &cycled });
     const next = try row(ctx, owner, &themes.default, 20, &.{working}, .{ .now_ms = 83, .icons = &cycled });
-    const id0 = first.children[0].surface.buffer[0].image orelse return error.TestUnexpectedResult;
-    const id1 = next.children[0].surface.buffer[0].image orelse return error.TestUnexpectedResult;
+    const id0 = first.children[0].surface.imageAt(0, 0) orelse return error.TestUnexpectedResult;
+    const id1 = next.children[0].surface.imageAt(0, 0) orelse return error.TestUnexpectedResult;
     try testing.expect(id0.img_id != id1.img_id);
 
     var term: images.TestTerminal = undefined;
@@ -405,12 +405,12 @@ test "default spinner span renders rotating and native-animated vector frames wh
     native.native_animation = true;
     const n0 = try row(ctx, owner, &themes.default, 20, &.{working}, .{ .now_ms = 0, .icons = &native });
     const n1 = try row(ctx, owner, &themes.default, 20, &.{working}, .{ .now_ms = 83, .icons = &native });
-    const nid0 = n0.children[0].surface.buffer[0].image orelse return error.TestUnexpectedResult;
-    const nid1 = n1.children[0].surface.buffer[0].image orelse return error.TestUnexpectedResult;
+    const nid0 = n0.children[0].surface.imageAt(0, 0) orelse return error.TestUnexpectedResult;
+    const nid1 = n1.children[0].surface.imageAt(0, 0) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(nid0.img_id, nid1.img_id);
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try native.send(&term.vx, &out.writer, term.show(n0.children[0].surface.buffer), n0.children[0].surface.buffer);
+    try native.send(&term.vx, &out.writer, try term.show(&.{nid0.img_id}));
     try testing.expect(std.mem.find(u8, out.written(), "a=f,") != null);
     try testing.expect(std.mem.find(u8, out.written(), "a=a,") != null);
 }
@@ -448,7 +448,7 @@ test "pulsing dot uses native kitty animation when supported and unicode fallbac
         .icons = &fallback,
     });
     try testing.expectEqual(@as(usize, 0), fallback.entries.items.len);
-    try testing.expectEqual(@as(?vaxis.Image.Placement, null), f0.children[0].surface.buffer[0].image);
+    try testing.expectEqual(null, f0.children[0].surface.imageAt(0, 0));
     try testing.expectEqualStrings("\u{25cf}", f0.children[0].surface.buffer[0].char.grapheme);
     try testing.expect(!f0.children[0].surface.buffer[0].style.eql(f1.children[0].surface.buffer[0].style));
 
@@ -465,8 +465,8 @@ test "pulsing dot uses native kitty animation when supported and unicode fallbac
         .palette = &palette,
         .icons = &native,
     });
-    const nid0 = n0.children[0].surface.buffer[0].image orelse return error.TestUnexpectedResult;
-    const nid1 = n1.children[0].surface.buffer[0].image orelse return error.TestUnexpectedResult;
+    const nid0 = n0.children[0].surface.imageAt(0, 0) orelse return error.TestUnexpectedResult;
+    const nid1 = n1.children[0].surface.imageAt(0, 0) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(nid0.img_id, nid1.img_id);
     try testing.expectEqual(@as(usize, 1), native.entries.items.len);
 }
@@ -551,11 +551,11 @@ test "span icon places vector image before text when icons are enabled" {
 
     const plain_surf = (try row(ctx, owner, &theme, 40, &.{seg}, .{})).children[0].surface;
     try testing.expectEqualStrings("l", plain_surf.readCell(3, 0).char.grapheme);
-    try testing.expect(plain_surf.readCell(3, 0).image == null);
+    try testing.expect(plain_surf.imageAt(3, 0) == null);
 
     var icons: tui_icons.Icons = .init(testing.allocator);
     defer icons.deinit();
     const icon_surf = (try row(ctx, owner, &theme, 40, &.{seg}, .{ .icons = &icons })).children[0].surface;
-    try testing.expect(icon_surf.readCell(3, 0).image != null);
+    try testing.expect(icon_surf.imageAt(3, 0) != null);
     try testing.expectEqualStrings("l", icon_surf.readCell(6, 0).char.grapheme);
 }

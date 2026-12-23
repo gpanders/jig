@@ -729,6 +729,7 @@ pub const View = struct {
             else
                 self.theme.scrollbar;
             _ = try tui_icons.paintScrollbar(
+                ctx.arena,
                 cache,
                 self.builder.palette,
                 ctx.cell_size,
@@ -1141,21 +1142,15 @@ pub const View = struct {
         view_text.writeClipped(&box, ctx, 0, 0, pill_w, label, style);
         if (icon) |placed| {
             if (1 + placed.cols <= box.buffer.len) {
-                box.buffer[1].image = .{
-                    .img_id = placed.id,
-                    .options = .{ .size = .{ .rows = placed.rows, .cols = placed.cols } },
-                };
+                try box.addImage(ctx.arena, placed.image(1, 0));
             }
         }
         if (left_cap) |left| if (right_cap) |right| if (box.buffer.len >= 2) {
-            box.buffer[0] = .{
-                .char = .{ .grapheme = " ", .width = 1 },
-                .image = .{ .img_id = left.id, .options = .{ .z_index = 1, .size = .{ .rows = 1, .cols = 1 } } },
-            };
-            box.buffer[box.buffer.len - 1] = .{
-                .char = .{ .grapheme = " ", .width = 1 },
-                .image = .{ .img_id = right.id, .options = .{ .z_index = 1, .size = .{ .rows = 1, .cols = 1 } } },
-            };
+            box.transparent = true;
+            for ([_]tui_icons.Placement{ left, right }, [_]u16{ 0, pill_w - 1 }) |cap, col| {
+                box.buffer[col] = .{ .transparent = true };
+                try box.addImage(ctx.arena, cap.image(col, 0));
+            }
         };
         return .{
             .origin = .{ .row = @intCast(pill.row), .col = @intCast((text_width - pill_w) / 2) },
@@ -2151,7 +2146,7 @@ test "queued prompts render in full with queued gutter bars, dim italic text, an
     }
     try testing.expect(line + 6 < 16);
     try testing.expectStringStartsWith(try draw_state.fixture.row(line + 1, arena), "\u{2503} more ");
-    try testing.expect(draw_state.fixture.win.readCell(2, line + 3).?.image != null);
+    try testing.expect(draw_state.fixture.imageAt(2, line + 3) != null);
     try testing.expectStringStartsWith(try draw_state.fixture.row(line + 4, arena), "\u{2503} second ");
     try testing.expectEqualStrings("", std.mem.trim(u8, try draw_state.fixture.row(line + 5, arena), " "));
     try testing.expect(std.mem.find(u8, try draw_state.fixture.row(line + 6, arena), "alt+up edit") != null);
@@ -2509,8 +2504,7 @@ test "vector scrollbar paints rounded thumb cells when icons are enabled" {
     var first_id: ?u32 = null;
     var last_id: ?u32 = null;
     for (0..8) |r| {
-        const cell = draw_state.fixture.screen.readCell(19, @intCast(r)).?;
-        if (cell.image) |img| {
+        if (draw_state.fixture.imageAt(19, @intCast(r))) |img| {
             image_cells += 1;
             if (first_id == null) first_id = img.img_id;
             last_id = img.img_id;
@@ -3001,13 +2995,15 @@ test "not-tailing pill renders rounded vector endcaps when icons are enabled" {
     const left_cell = draw_state.fixture.screen.readCell(rect.col, rect.row).?;
     const arrow_cell = draw_state.fixture.screen.readCell(rect.col + 1, rect.row).?;
     const right_cell = draw_state.fixture.screen.readCell(rect.col + rect.width - 1, rect.row).?;
-    try testing.expect(left_cell.image != null);
-    try testing.expect(arrow_cell.image != null);
-    try testing.expect(right_cell.image != null);
+    try testing.expect(draw_state.fixture.imageAt(rect.col, rect.row) != null);
+    try testing.expect(draw_state.fixture.imageAt(rect.col + 1, rect.row) != null);
+    try testing.expect(draw_state.fixture.imageAt(rect.col + rect.width - 1, rect.row) != null);
     try testing.expect(!left_cell.style.reverse);
     try testing.expect(!right_cell.style.reverse);
     try testing.expect(arrow_cell.style.reverse);
-    try testing.expect(left_cell.image.?.img_id != right_cell.image.?.img_id);
+    const left_image = draw_state.fixture.imageAt(rect.col, rect.row).?;
+    const right_image = draw_state.fixture.imageAt(rect.col + rect.width - 1, rect.row).?;
+    try testing.expect(left_image.img_id != right_image.img_id);
 }
 
 test "a twenty line prompt draws eight rows and keeps the transcript height" {
@@ -3171,19 +3167,15 @@ test "a modal dialog clips an underlying displayed image around its bounds" {
     const bounds = set.modal_bounds.?;
     var saw_left = false;
     var saw_right = false;
-    for (0..30) |row_idx| {
-        const row: u16 = @intCast(row_idx);
-        const inside_rows = row >= bounds.row_start and row < bounds.row_end;
-        for (0..120) |col_idx| {
-            const col: u16 = @intCast(col_idx);
-            const placement = draw_state.fixture.screen.readCell(col, row).?.image orelse continue;
-            const span_cols = placement.options.size.?.cols.?;
-            if (inside_rows) {
-                try testing.expect(col + span_cols <= bounds.col_start or col >= bounds.col_end);
-                if (col + span_cols <= bounds.col_start) saw_left = true;
-                if (col >= bounds.col_end) saw_right = true;
-            }
-        }
+    const screen = &draw_state.fixture.screen;
+    const frame = try screen.images.frame(screen.buf, screen.width, false);
+    for (frame.pieces) |piece| {
+        if (piece.row + piece.rows <= bounds.row_start or piece.row >= bounds.row_end) continue;
+        const left = piece.col + piece.cols <= bounds.col_start;
+        const right = piece.col >= bounds.col_end;
+        try testing.expect(left or right);
+        saw_left = saw_left or left;
+        saw_right = saw_right or right;
     }
     try testing.expect(saw_left);
     try testing.expect(saw_right);
@@ -3219,10 +3211,17 @@ test "an image shows behind the rounded ends of a pill" {
     try draw_state.redraw();
 
     const pill = draw_state.view.pill orelse return error.TestUnexpectedResult;
-    const stacked = draw_state.fixture.screen.stacked;
-    try testing.expectEqual(@as(usize, 2), stacked.items().len);
-    try testing.expect(stacked.get(pill.row, pill.col) != null);
-    try testing.expect(stacked.get(pill.row, pill.col + pill.width - 1) != null);
+    const screen = &draw_state.fixture.screen;
+    const frame = try screen.images.frame(screen.buf, screen.width, false);
+    for ([_]usize{ pill.col, pill.col + pill.width - 1 }) |col| {
+        var count: usize = 0;
+        for (frame.pieces) |piece| count += @intFromBool(pieceCovers(piece, col, pill.row));
+        try testing.expectEqual(2, count);
+    }
+}
+
+fn pieceCovers(piece: vaxis.ImageList.Piece, col: usize, row: usize) bool {
+    return row >= piece.row and row < piece.row + piece.rows and col >= piece.col and col < piece.col + piece.cols;
 }
 
 test "a picture shows behind a popup's border and not over its title" {
@@ -3285,28 +3284,24 @@ test "a picture shows behind a popup's border and not over its title" {
         try draw_state.redraw();
 
         const screen = &draw_state.fixture.screen;
-        try testing.expect(screen.stacked.items().len > 0);
+        const frame = try screen.images.frame(screen.buf, screen.width, false);
+        var raised: usize = 0;
+        for (frame.pieces) |piece| raised += @intFromBool(piece.z_index > 0);
+        try testing.expect(raised > 0);
         const row, const col = for (0..30) |row| {
             const text = try draw_state.fixture.row(@intCast(row), arena);
             const at = std.mem.find(u8, text, "Title") orelse continue;
             break .{ row, try std.unicode.utf8CountCodepoints(text[0..at]) };
         } else return error.TestUnexpectedResult;
-        for (screen.stacked.items()) |entry| {
-            const area = entry.area();
-            const over_title = area.row <= row and row < area.row + area.rows and
-                area.col < col + "Title".len and col < area.col + area.cols;
-            try testing.expect(!over_title);
+        for (frame.pieces) |piece| for (col..col + "Title".len) |c| {
+            try testing.expect(!pieceCovers(piece, c, row));
+        };
+        for ([_]usize{ col - 3, col - 2 }) |border_col| {
+            const segment = for (frame.pieces) |piece| {
+                if (piece.cols == 1 and pieceCovers(piece, border_col, row)) break true;
+            } else false;
+            try testing.expect(segment);
         }
-        const has_left_segment = for (screen.stacked.items()) |entry| {
-            const area = entry.area();
-            if (area.row == row and area.col == col - 2 and area.cols == 1) break true;
-        } else false;
-        const has_left_corner = for (screen.stacked.items()) |entry| {
-            const area = entry.area();
-            if (area.row == row and area.col == col - 3 and area.cols == 1) break true;
-        } else false;
-        try testing.expect(has_left_segment);
-        try testing.expect(has_left_corner);
     }
 }
 
@@ -3571,9 +3566,9 @@ test "job strip buttons render SVG icons when enabled and fall back to glyphs wh
 
     const fallback_open = try draw_state.view.drawJobButton(ctx, 0, .open);
     const fallback_stop = try draw_state.view.drawJobButton(ctx, 0, .stop);
-    try testing.expectEqual(null, fallback_open.buffer[0].image);
+    try testing.expectEqual(null, fallback_open.imageAt(0, 0));
     try testing.expectEqualStrings("\u{2197}", fallback_open.buffer[1].char.grapheme);
-    try testing.expectEqual(null, fallback_stop.buffer[0].image);
+    try testing.expectEqual(null, fallback_stop.imageAt(0, 0));
     try testing.expectEqualStrings("\u{25a0}", fallback_stop.buffer[1].char.grapheme);
 
     var icons: tui_icons.Icons = .init(testing.allocator);
@@ -3582,7 +3577,7 @@ test "job strip buttons render SVG icons when enabled and fall back to glyphs wh
 
     const svg_open = try draw_state.view.drawJobButton(ctx, 0, .open);
     const svg_stop = try draw_state.view.drawJobButton(ctx, 0, .stop);
-    try testing.expect(svg_open.buffer[0].image != null);
-    try testing.expect(svg_stop.buffer[0].image != null);
-    try testing.expect(svg_open.buffer[0].image.?.img_id != svg_stop.buffer[0].image.?.img_id);
+    try testing.expect(svg_open.imageAt(0, 0) != null);
+    try testing.expect(svg_stop.imageAt(0, 0) != null);
+    try testing.expect(svg_open.imageAt(0, 0).?.img_id != svg_stop.imageAt(0, 0).?.img_id);
 }

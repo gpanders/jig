@@ -1057,7 +1057,7 @@ pub const Tui = struct {
             if (deferred) if (defer_ms) |delay_ms| {
                 try self.timers.arm(vxfw.Tick.in(self.io, delay_ms, self.imageSettleWidget()).tick);
             };
-            try self.icons.send(&self.vx, writer, missing, self.vx.screen.buf);
+            try self.icons.send(&self.vx, writer, missing);
         }
 
         const span = trace.begin("tui.render");
@@ -2618,7 +2618,7 @@ pub const Tui = struct {
         for (self.workspace.feeds.items) |feed| {
             const store = &feed.transcript.images;
             try images.freeCleared(store, &self.vx, writer, .next_render);
-            if (try images.send(store, self.gpa, &self.vx, writer, missing, self.vx.screen.buf, opts)) deferred = true;
+            if (try images.send(store, self.gpa, &self.vx, writer, missing, opts)) deferred = true;
         }
         return deferred;
     }
@@ -10602,14 +10602,12 @@ const GraphicsHarness = struct {
         const tui = self.harness.tui;
         tui.dirty = false;
         tui.urgent_frame = false;
-        @memset(tui.vx.screen.buf, .{});
-        for (ids, 0..) |id, i| {
-            tui.vx.screen.buf[i].image = .{
-                .img_id = id,
-                .options = .{ .size = .{ .rows = 1, .cols = 1 }, .placeholder = self.placeholders },
-                .placeholder = if (self.placeholders) .{ .row = 0, .col = 0 } else null,
-            };
-        }
+        tui.vx.screen.clear();
+        for (ids, 0..) |id, col| try tui.vx.screen.addImage(.{
+            .img_id = id,
+            .col = @intCast(col),
+            .placeholder = self.placeholders,
+        });
         try tui.renderFrame(&self.out.writer, 0);
     }
 

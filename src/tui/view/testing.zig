@@ -43,6 +43,19 @@ pub const Fixture = struct {
         return text.items;
     }
 
+    /// The last visible image whose top left is at a cell.
+    pub fn imageAt(self: *const Fixture, col: u16, line: u16) ?vaxis.ImageList.Entry {
+        const images = &self.screen.images;
+        var i = images.entries.items.len;
+        while (i > 0) {
+            i -= 1;
+            const image = images.entries.items[i];
+            if (image.col != col or image.row != line) continue;
+            if (images.isVisible(i, self.screen.buf, self.screen.width)) return image;
+        }
+        return null;
+    }
+
     pub fn style(self: *Fixture, col: u16, line: u16) vaxis.Style {
         return self.screen.readCell(col, line).?.style;
     }
@@ -70,6 +83,18 @@ pub fn cellAt(surface: vaxis.vxfw.Surface, col: u16, row: u16) ?vaxis.Cell {
         return null;
     }
     return surface.readCell(col, row);
+}
+
+/// The image whose top left is at a point of a surface tree, from the topmost child that has one.
+pub fn imageAt(surface: vaxis.vxfw.Surface, col: i32, row: i32) ?vaxis.ImageList.Entry {
+    var i = surface.children.len;
+    while (i > 0) {
+        i -= 1;
+        const child = surface.children[i];
+        if (imageAt(child.surface, col - child.origin.col, row - child.origin.row)) |image| return image;
+    }
+    if (col < 0 or row < 0) return null;
+    return surface.imageAt(@intCast(col), @intCast(row));
 }
 
 /// The text of `root` and its children, one line for each row.

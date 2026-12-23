@@ -513,7 +513,6 @@ const IconWarmBench = struct {
     icons: *ui_icons.Icons,
     vx: ?*vaxis.Vaxis = null,
     palette: ui_spinner.Palette = .{},
-    cells: []const vaxis.Cell = &.{},
     out: std.Io.Writer.Allocating,
 };
 
@@ -562,18 +561,16 @@ pub fn iconSendWarm(h: *Harness) !Result {
         &palette,
         .{ .width = 18, .height = 40 },
     )) orelse unreachable;
-    const cells = vx.screen.buf;
-    cells[10].image = .{ .img_id = placed.id, .options = .{} };
-    cells[500].image = .{ .img_id = placed.id, .options = .{} };
+    try vx.screen.addImage(placed.image(10, 0));
+    try vx.screen.addImage(placed.image(20, 3));
 
     var ctx: IconWarmBench = .{
         .icons = &icons,
         .vx = &vx,
-        .cells = cells,
         .out = .init(h.allocator()),
     };
     defer ctx.out.deinit();
-    try icons.send(&vx, &ctx.out.writer, vx.missingImages(), cells);
+    try icons.send(&vx, &ctx.out.writer, vx.missingImages());
     ctx.out.clearRetainingCapacity();
     return h.measure(&ctx, iconSendWarmRun);
 }
@@ -581,7 +578,7 @@ pub fn iconSendWarm(h: *Harness) !Result {
 fn iconSendWarmRun(ctx: *IconWarmBench) !void {
     ctx.out.clearRetainingCapacity();
     const vx = ctx.vx orelse unreachable;
-    try ctx.icons.send(vx, &ctx.out.writer, vx.missingImages(), ctx.cells);
+    try ctx.icons.send(vx, &ctx.out.writer, vx.missingImages());
     std.mem.doNotOptimizeAway(ctx.out.written().len);
 }
 

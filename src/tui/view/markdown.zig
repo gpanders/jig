@@ -19,6 +19,7 @@ const syntax = @import("../text/syntax.zig");
 const Memo = @import("Memo.zig");
 const selections = @import("selection.zig");
 const cellAt = @import("testing.zig").cellAt;
+const imageAt = @import("testing.zig").imageAt;
 const view_text = @import("text.zig");
 const themes = @import("theme.zig");
 const merge = @import("theme.zig").merge;
@@ -1372,12 +1373,12 @@ test "markdown task checkboxes render as vector icons while list bullets stay un
     });
     const b0 = cellAt(surface, 0, 0).?;
     const b1 = cellAt(surface, 2, 1).?;
-    try testing.expectEqual(@as(?vaxis.Image.Placement, null), b0.image);
-    try testing.expectEqual(@as(?vaxis.Image.Placement, null), b1.image);
+    try testing.expectEqual(null, imageAt(surface, 0, 0));
+    try testing.expectEqual(null, imageAt(surface, 2, 1));
     try testing.expectEqualStrings("\u{2022}", b0.char.grapheme);
     try testing.expectEqualStrings("\u{2013}", b1.char.grapheme);
-    const c0 = cellAt(surface, 0, 2).?.image orelse return error.TestUnexpectedResult;
-    const c1 = cellAt(surface, 0, 3).?.image orelse return error.TestUnexpectedResult;
+    const c0 = imageAt(surface, 0, 2) orelse return error.TestUnexpectedResult;
+    const c1 = imageAt(surface, 0, 3) orelse return error.TestUnexpectedResult;
     try testing.expect(c0.img_id != c1.img_id);
     try testing.expectStringStartsWith(try rowText(arena, surface, 2), "   todo");
     try testing.expectStringStartsWith(try rowText(arena, surface, 3), "   done");
@@ -1810,10 +1811,10 @@ test "blockquote bar and horizontal rule emit vector placements when icons are a
     )).draw(testContext(arena, 30));
 
     const quote_cell = cellAt(surface, 0, 0).?;
-    try testing.expectEqual(@as(?vaxis.Image.Placement, null), quote_cell.image);
+    try testing.expectEqual(null, imageAt(surface, 0, 0));
     try testing.expectEqualStrings("\u{2502}", quote_cell.char.grapheme);
 
     const rule_cell = cellAt(surface, 0, 2).?;
-    try testing.expectEqual(@as(?vaxis.Image.Placement, null), rule_cell.image);
+    try testing.expectEqual(null, imageAt(surface, 0, 2));
     try testing.expectEqualStrings("\u{2500}", rule_cell.char.grapheme);
 }

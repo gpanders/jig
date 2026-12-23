@@ -168,5 +168,5 @@ test "CopyButton.draw falls back to text when icons are unavailable" {
     });
     try testing.expectEqual(@as(u16, 4), surf.size.width);
     try testing.expectEqualStrings("C", surf.readCell(0, 0).char.grapheme);
-    try testing.expectEqual(@as(?vaxis.Image.Placement, null), surf.readCell(0, 0).image);
+    try testing.expectEqual(null, surf.imageAt(0, 0));
 }

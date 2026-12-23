@@ -248,10 +248,10 @@ pub fn draw(ctx: vxfw.DrawContext, width: u16, opts: DrawOptions) std.mem.Alloca
         );
     }
     if (icon_spans.items.len > 0) {
-        keycaps.applySpans(&surf, 0, 0, width, icon_spans.items);
+        try keycaps.applySpans(arena, &surf, 0, 0, width, icon_spans.items);
     }
     if (opts.scaled_text) {
-        surf = try view_text.centerRowInTwoRows(arena, opts.widget, surf.buffer);
+        surf = try view_text.centerRowInTwoRows(arena, opts.widget, surf);
     }
     return .{ .surface = surf, .layout = plan };
 }
@@ -1011,8 +1011,8 @@ test "tab bar places status dots at 1-column width matching pulsing dots" {
     });
     const r0 = drawn.layout.rects[0];
     const r1 = drawn.layout.rects[1];
-    const jobs_img = drawn.surface.readCell(r0.col + 1, 0).image.?;
-    const blocked_img = drawn.surface.readCell(r1.col + 1, 0).image.?;
-    try testing.expectEqual(@as(?u16, 1), jobs_img.options.size.?.cols);
-    try testing.expectEqual(@as(?u16, 1), blocked_img.options.size.?.cols);
+    const jobs_img = drawn.surface.imageAt(r0.col + 1, 0).?;
+    const blocked_img = drawn.surface.imageAt(r1.col + 1, 0).?;
+    try testing.expectEqual(@as(u16, 1), jobs_img.cols);
+    try testing.expectEqual(@as(u16, 1), blocked_img.cols);
 }

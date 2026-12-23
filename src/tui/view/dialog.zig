@@ -919,6 +919,7 @@ const Drawer = struct {
             }
             if (cache) |icons| {
                 _ = try tui_icons.paintScrollbar(
+                    self.ctx.arena,
                     icons,
                     palette,
                     self.ctx.cell_size,
@@ -965,8 +966,8 @@ const Drawer = struct {
             const placed = try icons.resolveBleed(name, 1, color, set.palette, self.ctx.cell_size) orelse return;
             surface.writeCell(col, @intCast(at), .{
                 .char = .{ .grapheme = " ", .width = 1 },
-                .image = .{ .img_id = placed.id, .options = .{ .size = .{ .rows = 1, .cols = 1 } } },
             });
+            try surface.addImage(self.ctx.arena, placed.image(col, @intCast(at)));
         };
     }
 
@@ -1012,7 +1013,14 @@ const Drawer = struct {
         }
         const left_surface = try self.line(segs.items, input_w);
         if (search_icon) |placed| {
-            keycaps.applySpans(&left_surface.children[0].surface, 0, 0, input_w, &.{.{ .col = 0, .placed = placed }});
+            try keycaps.applySpans(
+                self.ctx.arena,
+                &left_surface.children[0].surface,
+                0,
+                0,
+                input_w,
+                &.{.{ .col = 0, .placed = placed }},
+            );
         }
         var surface = try self.blank(width, 1);
         var children: std.ArrayList(vxfw.SubSurface) = .empty;
@@ -1165,7 +1173,7 @@ const Drawer = struct {
                 .{ .width = hint_w, .height = 1 },
                 .{ .width = hint_w, .height = 1 },
             ));
-            if (rendered_hint) |rh| keycaps.applySpans(&right_drawn, 0, 0, hint_w, rh.spans);
+            if (rendered_hint) |rh| try keycaps.applySpans(self.ctx.arena, &right_drawn, 0, 0, hint_w, rh.spans);
             if (selected) {
                 for (right_drawn.buffer) |*cell| {
                     if (has_bg) cell.style.bg = self.theme.selected.bg else cell.style.reverse = true;
@@ -1228,7 +1236,7 @@ const Drawer = struct {
         if (try keycaps.renderHintLine(arena, self.ctx, text, hint_icons, hint_style, hint_palette)) |rendered| {
             const seg = try arena.dupe(vaxis.Segment, &.{.{ .text = rendered.text, .style = hint_style }});
             const drawn = try self.line(seg, width);
-            keycaps.applySpans(&drawn.children[0].surface, 0, 0, width, rendered.spans);
+            try keycaps.applySpans(self.ctx.arena, &drawn.children[0].surface, 0, 0, width, rendered.spans);
             return drawn;
         }
         const seg = try arena.dupe(vaxis.Segment, &.{.{ .text = text, .style = hint_style }});
@@ -1281,6 +1289,8 @@ const Drawer = struct {
             try children.append(arena, .{ .origin = .{ .row = 0, .col = 2 }, .surface = drawn });
         }
         surface.children = children.items;
+        const palette: *const ui_spinner.Palette = if (self.dialogs) |set| set.palette else &.{};
+        border.fillBackground(surface, self.theme, palette);
         return surface;
     }
 
@@ -2594,7 +2604,7 @@ test "a filter shows a search icon and lines up with the options" {
     const drawn = try set.drawModals(ctx, owner, &themes.default, .beam_blink, .{ .width = 100, .height = 30 });
     const flat = try flattenSurface(ctx.arena, drawn[0].surface);
 
-    try testing.expect(flat.readCell(2, 1).image != null);
+    try testing.expect(flat.imageAt(2, 1) != null);
     try testing.expectEqualStrings("e", flat.readCell(4, 1).char.grapheme);
     try testing.expect(!std.mem.eql(u8, " ", flat.readCell(4, 3).char.grapheme));
 }
@@ -2631,8 +2641,8 @@ test "the selected option has rounded ends outside its text" {
         const right = flat.size.width - 4;
         for (3..3 + 3 * case.rows) |row| {
             const selected = row >= first_row and row < first_row + case.rows;
-            try testing.expectEqual(selected, flat.readCell(1, @intCast(row)).image != null);
-            try testing.expectEqual(selected, flat.readCell(right, @intCast(row)).image != null);
+            try testing.expectEqual(selected, flat.imageAt(1, @intCast(row)) != null);
+            try testing.expectEqual(selected, flat.imageAt(right, @intCast(row)) != null);
             try testing.expect(flat.readCell(right + 1, @intCast(row)).char.width > 0);
         }
         try testing.expectEqualStrings("\u{203a}", flat.readCell(2, first_row).char.grapheme);
@@ -2665,7 +2675,7 @@ test "a modal picker's footer shows icons for its keys" {
     const footer = flat.size.height - 2;
     var count: usize = 0;
     for (0..flat.size.width) |col| {
-        if (flat.readCell(@intCast(col), footer).image != null) count += 1;
+        if (flat.imageAt(@intCast(col), footer) != null) count += 1;
     }
     try testing.expectEqual(@as(usize, 2), count);
 }
@@ -2673,11 +2683,11 @@ test "a modal picker's footer shows icons for its keys" {
 fn flattenSurface(arena: Allocator, root: vxfw.Surface) !vxfw.Surface {
     var out = try vxfw.Surface.init(arena, root.widget, root.size);
     @memset(out.buffer, .{ .char = .{ .grapheme = " ", .width = 1 } });
-    blitSurface(&out, root, 0, 0);
+    try blitSurface(arena, &out, root, 0, 0);
     return out;
 }
 
-fn blitSurface(dst: *vxfw.Surface, src: vxfw.Surface, row_off: i32, col_off: i32) void {
+fn blitSurface(arena: Allocator, dst: *vxfw.Surface, src: vxfw.Surface, row_off: i32, col_off: i32) !void {
     if (src.buffer.len > 0) {
         for (0..src.size.height) |r| {
             const dr = row_off + @as(i32, @intCast(r));
@@ -2689,8 +2699,14 @@ fn blitSurface(dst: *vxfw.Surface, src: vxfw.Surface, row_off: i32, col_off: i32
             }
         }
     }
+    for (src.images.items) |image| {
+        var moved = image;
+        moved.row += row_off;
+        moved.col += col_off;
+        try dst.addImage(arena, moved);
+    }
     for (src.children) |child| {
-        blitSurface(dst, child.surface, row_off + child.origin.row, col_off + child.origin.col);
+        try blitSurface(arena, dst, child.surface, row_off + child.origin.row, col_off + child.origin.col);
     }
 }
 

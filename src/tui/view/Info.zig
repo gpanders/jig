@@ -387,6 +387,7 @@ fn drawFrame(
         try children.append(arena, .{ .origin = .{ .row = 0, .col = 2 }, .surface = drawn });
     }
     surface.children = children.items;
+    border.fillBackground(surface, theme, palette);
     return surface;
 }
 
@@ -581,10 +582,7 @@ fn placedImageId(surf: vxfw.Surface) ?u32 {
     for (surf.children) |child| {
         if (placedImageId(child.surface)) |id| return id;
     }
-    for (surf.buffer) |cell| {
-        if (cell.image) |img| return img.img_id;
-    }
-    return null;
+    return if (surf.images.items.len > 0) surf.images.items[0].img_id else null;
 }
 
 test "copy buttons render vector icons with a hover state when icons are enabled" {

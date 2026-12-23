@@ -458,11 +458,8 @@ fn drawPaneStatusMark(
             surf.writeCell(col, 0, .{
                 .char = .{ .grapheme = " ", .width = 1 },
                 .style = mark_style,
-                .image = .{
-                    .img_id = icon.id,
-                    .options = .{ .size = .{ .rows = icon.rows, .cols = icon.cols } },
-                },
             });
+            try surf.addImage(ctx.arena, icon.image(col, 0));
             return;
         }
     }
@@ -941,7 +938,7 @@ fn drawKeyHints(
             const row: u16 = @intCast(r_idx + 1);
             if (rendered_keys[idx]) |rk| {
                 view_text.writeClipped(&box, ctx, col_x, row, col_limit, rk.text, self.theme.focus);
-                keycaps.applySpans(&box, col_x, row, col_limit, rk.spans);
+                try keycaps.applySpans(arena, &box, col_x, row, col_limit, rk.spans);
             } else {
                 view_text.writeClipped(&box, ctx, col_x, row, col_limit, entry.key, self.theme.focus);
             }
@@ -951,6 +948,7 @@ fn drawKeyHints(
         }
         col_x = @min(col_x + grid.col_ws[c] + 3, inner_max);
     }
+    border.fillBackground(box, &self.theme, self.palette);
     return .{
         .origin = .{ .row = @intCast(max_rows - box_h), .col = @intCast(total_width - box_w) },
         .surface = box,
@@ -972,7 +970,7 @@ fn drawKeyHintsTitle(
     var title = try vxfw.Surface.init(arena, self.widget(), .{ .width = width, .height = 1 });
     @memset(title.buffer, .{ .char = .{ .grapheme = " ", .width = 1 } });
     view_text.writeClipped(&title, ctx, 1, 0, width - 1, title_text, self.theme.role(.hint));
-    if (title_rendered) |tr| keycaps.applySpans(&title, 1, 0, width - 1, tr.spans);
+    if (title_rendered) |tr| try keycaps.applySpans(arena, &title, 1, 0, width - 1, tr.spans);
     return arena.dupe(vxfw.SubSurface, &.{.{ .origin = .{ .row = 0, .col = 2 }, .surface = title }});
 }
 

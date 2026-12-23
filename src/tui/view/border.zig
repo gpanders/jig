@@ -39,6 +39,24 @@ pub fn draw(
     drawText(surface, theme.border, dividers);
 }
 
+/// Sets the popup's background color on the cells of `surface` and its children that have none.
+pub fn fillBackground(surface: vxfw.Surface, theme: *const Theme, palette: *const ui_spinner.Palette) void {
+    const color = background(theme, palette) orelse return;
+    setBackground(surface, .{ .rgb = color });
+}
+
+fn setBackground(surface: vxfw.Surface, color: vaxis.Color) void {
+    for (surface.buffer) |*cell| {
+        if (!cell.transparent and cell.style.bg == .default) cell.style.bg = color;
+    }
+    for (surface.children) |child| setBackground(child.surface, color);
+}
+
+fn background(theme: *const Theme, palette: *const ui_spinner.Palette) ?[3]u8 {
+    const normal = theme.role(.normal);
+    return if (normal.bg != .default) tui_icons.colorToRgb(normal.bg, palette) else palette.bg;
+}
+
 fn drawImages(
     ctx: vxfw.DrawContext,
     surface: *vxfw.Surface,
@@ -48,65 +66,61 @@ fn drawImages(
     dividers: []const u16,
 ) Allocator.Error!bool {
     if (!icons.enabled) return false;
-    const normal = theme.role(.normal);
-    const fill = if (normal.bg != .default)
-        tui_icons.colorToRgb(normal.bg, palette)
-    else
-        palette.bg orelse return false;
+    const fill = background(theme, palette) orelse return false;
     const line = tui_icons.colorToRgb(tui_icons.styleForeground(theme.border, palette), palette);
     const right = surface.size.width - 1;
     const bottom = surface.size.height - 1;
 
-    try writePart(surface, icons, .top_left, line, fill, ctx.cell_size, 0, 0, 1, 1);
-    try writePart(surface, icons, .top_right, line, fill, ctx.cell_size, 0, right, 1, 1);
-    try writePart(surface, icons, .bottom_left, line, fill, ctx.cell_size, bottom, 0, 1, 1);
-    try writePart(surface, icons, .bottom_right, line, fill, ctx.cell_size, bottom, right, 1, 1);
+    surface.transparent = true;
+    try writePart(ctx, surface, icons, .top_left, line, fill, 0, 0, 1, 1);
+    try writePart(ctx, surface, icons, .top_right, line, fill, 0, right, 1, 1);
+    try writePart(ctx, surface, icons, .bottom_left, line, fill, bottom, 0, 1, 1);
+    try writePart(ctx, surface, icons, .bottom_right, line, fill, bottom, right, 1, 1);
     if (right > 1) {
-        try writePart(surface, icons, .top, line, fill, ctx.cell_size, 0, 1, 1, right - 1);
-        try writePart(surface, icons, .bottom, line, fill, ctx.cell_size, bottom, 1, 1, right - 1);
+        try writePart(ctx, surface, icons, .top, line, fill, 0, 1, 1, right - 1);
+        try writePart(ctx, surface, icons, .bottom, line, fill, bottom, 1, 1, right - 1);
     }
 
     var row: u16 = 1;
     for (dividers) |divider| {
         if (divider > row) {
-            try writePart(surface, icons, .left, line, fill, ctx.cell_size, row, 0, divider - row, 1);
-            try writePart(surface, icons, .right, line, fill, ctx.cell_size, row, right, divider - row, 1);
+            try writePart(ctx, surface, icons, .left, line, fill, row, 0, divider - row, 1);
+            try writePart(ctx, surface, icons, .right, line, fill, row, right, divider - row, 1);
         }
-        try writePart(surface, icons, .divider_left, line, fill, ctx.cell_size, divider, 0, 1, 1);
-        try writePart(surface, icons, .divider_right, line, fill, ctx.cell_size, divider, right, 1, 1);
+        try writePart(ctx, surface, icons, .divider_left, line, fill, divider, 0, 1, 1);
+        try writePart(ctx, surface, icons, .divider_right, line, fill, divider, right, 1, 1);
         if (right > 1) {
-            try writePart(surface, icons, .divider, line, fill, ctx.cell_size, divider, 1, 1, right - 1);
+            try writePart(ctx, surface, icons, .divider, line, fill, divider, 1, 1, right - 1);
         }
         row = divider + 1;
     }
     if (bottom > row) {
-        try writePart(surface, icons, .left, line, fill, ctx.cell_size, row, 0, bottom - row, 1);
-        try writePart(surface, icons, .right, line, fill, ctx.cell_size, row, right, bottom - row, 1);
+        try writePart(ctx, surface, icons, .left, line, fill, row, 0, bottom - row, 1);
+        try writePart(ctx, surface, icons, .right, line, fill, row, right, bottom - row, 1);
     }
     return true;
 }
 
 fn writePart(
+    ctx: vxfw.DrawContext,
     surface: *vxfw.Surface,
     icons: *tui_icons.Icons,
     part: tui_icons.BorderPart,
     line: [3]u8,
     fill: [3]u8,
-    cell_size: vxfw.Size,
     row: u16,
     col: u16,
     rows: u16,
     cols: u16,
 ) Allocator.Error!void {
-    const icon = (try icons.resolveBorder(part, line, fill, cell_size)) orelse unreachable;
-    surface.writeCell(col, row, .{
-        .char = .{ .grapheme = " ", .width = 1 },
-        .image = .{ .img_id = icon.id, .options = .{
-            .z_index = 1,
-            .scale = .fill,
-            .size = .{ .rows = rows, .cols = cols },
-        } },
-    });
+    const icon = (try icons.resolveBorder(part, line, fill, ctx.cell_size)) orelse unreachable;
+    for (row..row + rows) |r| {
+        @memset(surface.buffer[r * surface.size.width + col ..][0..cols], .{ .transparent = true });
+    }
+    var image = icon.image(col, row);
+    image.rows = rows;
+    image.cols = cols;
+    try surface.addImage(ctx.arena, image);
 }
 
 fn drawText(surface: *vxfw.Surface, style: vaxis.Style, dividers: []const u16) void {
@@ -156,13 +170,11 @@ test "images cover each edge cell of a box and its dividers once" {
     try draw(testContext(arena_state.allocator()), &box, &themes.default, &palette, &icons, &.{2});
 
     var covered: [6][6]u8 = @splat(@splat(0));
-    for (0..6) |row| for (0..6) |col| {
-        const image = box.readCell(@intCast(col), @intCast(row)).image orelse continue;
-        const size = image.options.size.?;
-        for (row..row + size.rows.?) |r| for (col..col + size.cols.?) |c| {
-            covered[r][c] += 1;
+    for (box.images.items) |image| {
+        for (0..image.rows) |r| for (0..image.cols) |c| {
+            covered[@as(usize, @intCast(image.row)) + r][@as(usize, @intCast(image.col)) + c] += 1;
         };
-    };
+    }
     try testing.expectEqual([6][6]u8{
         .{ 1, 1, 1, 1, 1, 1 },
         .{ 1, 0, 0, 0, 0, 1 },
@@ -209,20 +221,16 @@ test "images cover a minimum 2x2 box and multiple dividers cleanly" {
     var small = try vxfw.Surface.init(arena, owner, .{ .width = 2, .height = 2 });
     @memset(small.buffer, .{ .char = .{ .grapheme = " ", .width = 1 } });
     try draw(testContext(arena), &small, &themes.default, &palette, &icons, &.{});
-    for (0..2) |r| for (0..2) |c| {
-        try testing.expect(small.readCell(@intCast(c), @intCast(r)).image != null);
-    };
+    try testing.expectEqual(4, small.images.items.len);
 
     var box = try testBox(arena);
     try draw(testContext(arena), &box, &themes.default, &palette, &icons, &.{ 1, 3 });
     var covered: [6][6]u8 = @splat(@splat(0));
-    for (0..6) |row| for (0..6) |col| {
-        const image = box.readCell(@intCast(col), @intCast(row)).image orelse continue;
-        const size = image.options.size.?;
-        for (row..row + size.rows.?) |r| for (col..col + size.cols.?) |c| {
-            covered[r][c] += 1;
+    for (box.images.items) |image| {
+        for (0..image.rows) |r| for (0..image.cols) |c| {
+            covered[@as(usize, @intCast(image.row)) + r][@as(usize, @intCast(image.col)) + c] += 1;
         };
-    };
+    }
     try testing.expectEqual([6][6]u8{
         .{ 1, 1, 1, 1, 1, 1 },
         .{ 1, 1, 1, 1, 1, 1 },

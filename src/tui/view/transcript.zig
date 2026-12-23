@@ -27,6 +27,7 @@ const Memo = @import("Memo.zig");
 const mouse_view = @import("mouse.zig");
 const row_view = @import("row.zig");
 const cellAt = @import("testing.zig").cellAt;
+const imageAt = @import("testing.zig").imageAt;
 const view_text = @import("text.zig");
 const view_theme = @import("theme.zig");
 const Theme = view_theme.Theme;
@@ -546,10 +547,7 @@ const Item = struct {
             var row = try rich.widget().draw(ctx);
             for (self.icons) |span| {
                 if (span.col + span.placed.cols <= row.buffer.len) {
-                    row.buffer[span.col].image = .{
-                        .img_id = span.placed.id,
-                        .options = .{ .size = .{ .rows = span.placed.rows, .cols = span.placed.cols } },
-                    };
+                    try row.addImage(ctx.arena, span.placed.image(@intCast(span.col), 0));
                 }
             }
             return row;
@@ -1354,15 +1352,15 @@ fn rowEndCol(surface: vxfw.Surface, row: u16) u16 {
         var col: u16 = 0;
         while (col < surface.size.width) : (col += 1) {
             const cell = surface.readCell(col, row);
-            if (cell.image) |placement| {
-                const img_cols: u16 = if (placement.options.size) |sz| sz.cols orelse 1 else 1;
-                end = @max(end, @min(col +| @max(img_cols, 1), surface.size.width));
-            }
             if (cell.char.grapheme.len > 0 and !std.mem.eql(u8, cell.char.grapheme, " ")) {
                 const width: u16 = @max(cell.char.width, 1);
                 end = @max(end, @min(col +| width, surface.size.width));
             }
         }
+    }
+    for (surface.images.items) |image| {
+        if (row < image.row or row >= image.row + image.rows) continue;
+        end = @max(end, @as(u16, @intCast(std.math.clamp(image.col + image.cols, 0, surface.size.width))));
     }
     for (surface.children) |child| {
         const rel_row = @as(i32, row) - child.origin.row;
@@ -1522,7 +1520,7 @@ test "a prompt draws its pictures below its text" {
     const surface = try prompt.widget().draw(context(arena, 10));
     try testing.expectEqual(@as(u16, 2), surface.size.height);
     try testing.expectEqualStrings("h", cellAt(surface, 2, 0).?.char.grapheme);
-    const placed = cellAt(surface, 2, 1).?.image orelse return error.TestExpectedImage;
+    const placed = imageAt(surface, 2, 1) orelse return error.TestExpectedImage;
     try testing.expectEqual(owned.items.items[0].user.pictures[0].?.id, placed.img_id);
 }
 
@@ -1548,7 +1546,7 @@ test "user prompt replaces image markers inline with rendered PNG pictures" {
     const prompt: Item = .{ .transcript = &owned, .index = 0, .separator = false };
     const surface = try prompt.widget().draw(context(arena, 40));
     try testing.expectEqual(@as(u16, 2), surface.size.height);
-    const placed = cellAt(surface, 2, 0).?.image orelse return error.TestExpectedImage;
+    const placed = imageAt(surface, 2, 0) orelse return error.TestExpectedImage;
     try testing.expectEqual(owned.items.items[0].user.pictures[0].?.id, placed.img_id);
     try testing.expectEqualStrings("c", cellAt(surface, 2, 1).?.char.grapheme);
 }
@@ -1577,7 +1575,7 @@ test "user prompt preserves blank lines around replaced image markers" {
     try testing.expectEqual(@as(u16, 5), surface.size.height);
     try testing.expectEqualStrings("b", cellAt(surface, 2, 0).?.char.grapheme);
     try testing.expectEqualStrings(" ", cellAt(surface, 2, 1).?.char.grapheme);
-    const placed = cellAt(surface, 2, 2).?.image orelse return error.TestExpectedImage;
+    const placed = imageAt(surface, 2, 2) orelse return error.TestExpectedImage;
     try testing.expectEqual(owned.items.items[0].user.pictures[0].?.id, placed.img_id);
     try testing.expectEqualStrings(" ", cellAt(surface, 2, 3).?.char.grapheme);
     try testing.expectEqualStrings("a", cellAt(surface, 2, 4).?.char.grapheme);
@@ -1610,7 +1608,7 @@ test "user prompt keeps undecoded non-PNG image marker while replacing PNG marke
     const surface = try prompt.widget().draw(context(arena, 40));
     try testing.expectEqual(@as(u16, 2), surface.size.height);
     try testing.expectEqualStrings("[", cellAt(surface, 2, 0).?.char.grapheme);
-    const placed = cellAt(surface, 2, 1).?.image orelse return error.TestExpectedImage;
+    const placed = imageAt(surface, 2, 1) orelse return error.TestExpectedImage;
     try testing.expectEqual(owned.items.items[0].user.pictures[1].?.id, placed.img_id);
 }
 
@@ -2495,26 +2493,23 @@ test "running tool pulse mark shares the native kitty animation with job rows an
 
     const fallback = try item.widget().draw(ctx);
     const fallback_cell = cellAt(fallback, 2, 0) orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(?vaxis.Image.Placement, null), fallback_cell.image);
+    try testing.expectEqual(null, imageAt(fallback, 2, 0));
     try testing.expectEqualStrings(Look.default.running.text, fallback_cell.char.grapheme);
 
     icons.native_animation = true;
     const n0 = try item.widget().draw(ctx);
     item.now_ms = 700;
     const n1 = try item.widget().draw(ctx);
-    const cell0 = cellAt(n0, 2, 0) orelse return error.TestUnexpectedResult;
-    const cell1 = cellAt(n1, 2, 0) orelse return error.TestUnexpectedResult;
-    const tool_img0 = cell0.image orelse return error.TestUnexpectedResult;
-    const tool_img1 = cell1.image orelse return error.TestUnexpectedResult;
+    const tool_img0 = imageAt(n0, 2, 0) orelse return error.TestUnexpectedResult;
+    const tool_img1 = imageAt(n1, 2, 0) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(tool_img0.img_id, tool_img1.img_id);
 
     owned.items.items[0].tool.state = .ok;
     owned.items.items[0].tool.job_running = true;
     const bg0 = try item.widget().draw(ctx);
-    const bg_cell = cellAt(bg0, 2, 0) orelse return error.TestUnexpectedResult;
-    const bg_img = bg_cell.image orelse return error.TestUnexpectedResult;
+    const bg_img = imageAt(bg0, 2, 0) orelse return error.TestUnexpectedResult;
     try testing.expect(bg_img.img_id != tool_img0.img_id);
-    try testing.expectEqual(@as(?u16, 1), bg_img.options.size.?.cols);
+    try testing.expectEqual(@as(u16, 1), bg_img.cols);
     owned.items.items[0].tool.state = .running;
     owned.items.items[0].tool.job_running = false;
 
@@ -2532,7 +2527,7 @@ test "running tool pulse mark shares the native kitty animation with job rows an
         .palette = &palette,
         .icons = &icons,
     });
-    const job_img = job_surf.children[0].surface.buffer[0].image orelse return error.TestUnexpectedResult;
+    const job_img = job_surf.children[0].surface.imageAt(0, 0) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(bg_img.img_id, job_img.img_id);
 }
 
@@ -2926,14 +2921,13 @@ test "display items draw open with pictures and collapse to one header row" {
         for (node.surf.buffer, 0..) |cell, idx| {
             const w: usize = @max(node.surf.size.width, 1);
             const r = node.row + @as(u16, @intCast(idx / w));
-            const c = node.col + @as(u16, @intCast(idx % w));
-            if (cell.image != null) {
-                pic_row = r;
-                pic_col = c;
-            }
             if (caption_row != null and r == caption_row.? and std.mem.eql(u8, cell.char.grapheme, "C")) {
                 caption_italic = cell.style.italic;
             }
+        }
+        for (node.surf.images.items) |image| {
+            pic_row = node.row + @as(u16, @intCast(image.row));
+            pic_col = node.col + @as(u16, @intCast(image.col));
         }
         for (node.surf.children) |child| {
             try stack.append(arena, .{
@@ -3241,9 +3235,7 @@ test "a group renders only the chevron icon" {
     const surface = try item.widget().draw(context(arena, 60));
     var image_cols: usize = 0;
     for (0..surface.size.width) |col| {
-        if (cellAt(surface, @intCast(col), 0)) |cell| {
-            if (cell.image != null) image_cols += 1;
-        }
+        if (imageAt(surface, @intCast(col), 0) != null) image_cols += 1;
     }
     try testing.expectEqual(@as(usize, 1), image_cols);
 }

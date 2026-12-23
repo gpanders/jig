@@ -119,22 +119,19 @@ pub fn renderHintLineExplicit(
 
 /// Writes `spans` onto `surface` at `(base_col, row)` within `limit_col`.
 pub fn applySpans(
+    arena: std.mem.Allocator,
     surface: *vxfw.Surface,
     base_col: u16,
     row: u16,
     limit_col: u16,
     spans: []const Span,
-) void {
+) std.mem.Allocator.Error!void {
     if (row >= surface.size.height) return;
     const max_col = @min(limit_col, surface.size.width);
-    const row_start = @as(usize, row) * @as(usize, surface.size.width);
     for (spans) |span| {
         const col = base_col +| span.col;
         if (col +| span.placed.cols > max_col) continue;
-        surface.buffer[row_start + col].image = .{
-            .img_id = span.placed.id,
-            .options = .{ .size = .{ .rows = span.placed.rows, .cols = span.placed.cols } },
-        };
+        try surface.addImage(arena, span.placed.image(col, row));
     }
 }
 
