@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const builtin_mod = @import("builtin");
 
 const Latch = @import("../base/Latch.zig");
 const Locked = @import("../base/locked.zig").Locked;
@@ -334,7 +335,36 @@ pub const Registry = struct {
         const notify: ?tools.Notify = if (ctx.runtime) |*rt| rt.asNotify() else null;
         if (self.checkCall(notify, arena, made)) |blocked| return blocked;
         if (ctx.call.abort.isSet()) return tools.plainResult(arena, "not run: aborted by user", true);
-        return execute(ctx, arena, name, found, args_json);
+        if (made.origin == .script and ctx.call.callback != null) {
+            return self.executeWithResultHook(notify, arena, ctx, name, found, args_json, made);
+        }
+        const result = execute(ctx, arena, name, found, args_json);
+        if (made.origin == .script) return self.changeResult(notify, arena, made, result);
+        return result;
+    }
+
+    fn executeWithResultHook(
+        self: *const Registry,
+        notify: ?tools.Notify,
+        arena: Allocator,
+        ctx: tools.Context,
+        name: []const u8,
+        found: ?*const Tool,
+        args_json: []const u8,
+        made: Call,
+    ) tools.Result {
+        const tool = found orelse return tools.fail(arena, "unknown tool: {s}", .{name});
+        const split = splitBackground(arena, tool, args_json) catch |err| return switch (err) {
+            error.InvalidBackground => tools.fail(arena, "invalid arguments for {s}: background must be a boolean", .{
+                tool.name,
+            }),
+            error.ForegroundOnly => tools.fail(arena, "{s} cannot run in the background", .{tool.name}),
+            error.OutOfMemory => tools.fail(arena, "out of memory", .{}),
+        };
+        if (split.background and split.chosen) {
+            return tools.fail(arena, "{s}: a call with a callback cannot run in the background", .{tool.name});
+        }
+        return Forward.runHooked(self, notify, made, ctx, arena, tool, split.args_json);
     }
 
     /// Runs the `tool_call` hooks. Returns the result of a blocked call, or
@@ -417,6 +447,18 @@ pub const Registry = struct {
         /// Runs `tool` and passes each value of its output to `Call.callback`.
         /// The call ends with the first value that the function returns.
         pub fn run(ctx: tools.Context, arena: Allocator, tool: *const Tool, args_json: []const u8) tools.Result {
+            return runHooked(null, null, null, ctx, arena, tool, args_json);
+        }
+
+        fn runHooked(
+            registry: ?*const Registry,
+            notify: ?tools.Notify,
+            made: ?Call,
+            ctx: tools.Context,
+            arena: Allocator,
+            tool: *const Tool,
+            args_json: []const u8,
+        ) tools.Result {
             const callback = ctx.call.callback orelse return tool.run(ctx, arena, args_json);
             var self: Forward = .{
                 .io = ctx.env.io,
@@ -428,7 +470,10 @@ pub const Registry = struct {
             var inner = ctx;
             inner.call.callback = .{ .ctx = &self, .call = pass };
             inner.call.output = .{ .ctx = &self, .send = send };
-            const result = tool.run(inner, arena, args_json);
+            var result = tool.run(inner, arena, args_json);
+            if (registry) |reg| {
+                if (made) |call_info| result = reg.changeResult(notify, arena, call_info, result);
+            }
             const before = self.read();
             if (before.done == null) {
                 const rest = unpassed(result, before.passed);
@@ -610,8 +655,8 @@ pub const Registry = struct {
         };
     }
 
-    /// `result` changed by the `tool_result` hooks. Only for a result that is
-    /// returned to the model.
+    /// Returns `result` after running `tool_result` hooks. Applies to `.model`
+    /// and `.script` calls, never `.extension` calls.
     pub fn changeResult(
         self: *const Registry,
         notify: ?tools.Notify,
@@ -619,6 +664,7 @@ pub const Registry = struct {
         made: Call,
         result: tools.Result,
     ) tools.Result {
+        std.debug.assert(made.origin != .extension);
         var current = result;
         for (self.hooks) |hook| {
             const edit = hook.tool_result orelse continue;
@@ -1251,8 +1297,8 @@ test "a tool that replaces read keeps its place, runs in its stead and can run t
     try testing.expect(registry.find("read").?.previous.?.previous.?.render_call != null);
 }
 
-/// Runs a call as the model's calls run: the `tool_result` hooks change its
-/// result. Tests only.
+/// Runs a call as a model call: `tool_call` runs with `.model`, then `execute`
+/// and `tool_result` run when allowed. Tests only.
 pub fn callAsModel(
     registry: *const Registry,
     ctx: tools.Context,
@@ -1260,16 +1306,20 @@ pub fn callAsModel(
     name: []const u8,
     args_json: []const u8,
 ) tools.Result {
-    const notify: ?tools.Notify = if (ctx.runtime) |*rt| rt.asNotify() else null;
-    const result = registry.call(ctx, arena, name, args_json);
-    return registry.changeResult(notify, arena, .{
+    if (!builtin_mod.is_test) @compileError("callAsModel is test only");
+    const made: Call = .{
         .name = name,
         .id = ctx.call.call_id,
         .origin = .model,
         .args_json = args_json,
         .run = ctx.env.metadata,
         .abort = ctx.call.abort,
-    }, result);
+    };
+    const notify: ?tools.Notify = if (ctx.runtime) |*rt| rt.asNotify() else null;
+    if (registry.checkCall(notify, arena, made)) |blocked| return blocked;
+    if (ctx.call.abort.isSet()) return tools.plainResult(arena, "not run: aborted by user", true);
+    const result = Registry.execute(ctx, arena, name, registry.find(name), args_json);
+    return registry.changeResult(notify, arena, made, result);
 }
 
 const TestHook = struct {

@@ -4049,7 +4049,7 @@ test "a lua script reads a bash call's output and exit code from its result" {
     try testing.expectEqualStrings("ok", ran.text);
 }
 
-test "nested calls of the lua tool run tool_call hooks but not tool_result hooks" {
+test "nested calls of the lua tool run tool_call and tool_result hooks" {
     var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
     const path = try dir.write("note.txt", "hello\n");
@@ -4067,6 +4067,7 @@ test "nested calls of the lua tool run tool_call hooks but not tool_result hooks
             result: *tools.Result,
         ) !void {
             if (!std.mem.eql(u8, made.name, "read")) return;
+            try testing.expectEqual(.script, made.origin);
             result.text = try arena.print("[hooked] {s}", .{result.text});
         }
     };
@@ -4088,7 +4089,7 @@ test "nested calls of the lua tool run tool_call hooks but not tool_result hooks
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{ .script = script }, .{});
     const result = registry.call(ctx, dir.arena(), "lua", args);
     try testing.expect(!result.is_error);
-    try testing.expectEqualStrings("write_err=blocked by policy\n1│ hello\n", result.text);
+    try testing.expectEqualStrings("write_err=blocked by policy\n[hooked] 1│ hello\n", result.text);
 }
 
 test "lua tool enforces sandbox policy on nested tool calls" {

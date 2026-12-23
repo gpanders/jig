@@ -359,7 +359,7 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 | `run_start` | Empty | None. |
 | `turn_start` | `prompt`, `tools`, `messages` | Change `prompt`, `tools`, or `messages`. |
 | `tool_call` | `id`, `origin`, `name`, `args` | Return a reason or a dialog. |
-| `tool_result` | `call`, `details`, `output`, `is_error` | Change `output` or `is_error`. |
+| `tool_result` | `call`, `details`, `output`, `is_error` | Change `output`, `details`, or `is_error`. |
 | `turn_end` | `usage` when available | None. |
 | `before_run_end` | Empty | Return a prompt to continue the run. |
 | `run_end` | Empty | None. |
@@ -367,7 +367,7 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 | `ui_attach` | `name`, `options` | Change `options`. |
 | `change_directory` | `old`, `new` | None. |
 
-Tool hooks expose `id` when available and `origin` (model, script or extension) on the call. `origin` is always `model` in the result hook. The result hook also receives `event.details` for structured output. A background launch reports the job ID. It does not confirm completion.
+Tool hooks expose `id` when available and `origin` (`model`, `script`, or `extension`) on the call. `tool_result` runs for `model` and `script` calls (not `extension` calls) and exposes `event.details` for structured output. A background launch reports the job ID. It does not confirm completion.
 
 ### `turn_start` and `turn_end`
 
@@ -459,7 +459,7 @@ end)
 
 ### `tool_result`
 
-Runs before a tool's result is returned to the model. It does not run for a result returned to another tool, such as a call through `ctx.tools` or from a Lua script. `event` contains `call` (as in `tool_call`), optional `details`, `output`, and `is_error`. A new `output` resets the tool's summary, result, and images. A change of `is_error` alone keeps them.
+Runs before a tool's result is returned to the model (`origin = "model"`) or to a model-authored `lua` script (`origin = "script"`). It does not run for calls made by extensions through `ctx.tools` (`origin = "extension"`). `event` contains `call` (as in `tool_call`), optional `details`, `output`, and `is_error`. Changing `event.output` without changing `event.details` resets `details`, summary, and images. Changing `event.details` keeps the updated structured result for Lua callers. A change to `is_error` alone keeps everything else.
 
 ```lua
 jig.on("tool_result", function(_, event)

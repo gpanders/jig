@@ -160,7 +160,7 @@ jig = {}
 ---@alias jig.Body jig.Segment|jig.Part[]
 
 ---@class jig.ToolMethods Tool helpers exposed via `ctx.tools`.
----@field execute fun(args: table?, callback: (fun(value: any): any)?): any, string? Runs the tool and returns its result and failure message. The result holds the tool's fields, or its text when it has none. Does not raise on tool failure. Calling a replaced tool runs it directly without re-running hooks. Calling a different tool runs through hooks without showing it in the UI. Raises an error inside `rendercall`, `renderresult`, and `renderprogress`. `callback` receives each value that the tool outputs, or each event of a tool for MCP events, until it returns a value other than nil. That value ends the call and is its result. Without `callback`, the output is dropped.
+---@field execute fun(args: table?, callback: (fun(value: any): any)?): any, string? Runs the tool and returns its result and failure message. The result holds the tool's fields, or its text when it has none. Does not raise on tool failure. Calling a replaced tool runs it directly without re-running hooks. Calling a different tool runs `tool_call` hooks (not `tool_result`) without showing it in the UI. Raises an error inside `rendercall`, `renderresult`, and `renderprogress`. `callback` receives each value that the tool outputs, or each event of a tool for MCP events, until it returns a value other than nil. That value ends the call and is its result. Without `callback`, the output is dropped.
 ---@field rendercall fun(args: table?): jig.Segment?, jig.Body? Returns the summary and body for `args` (a span list and a MIME-bundled part list for built-in tools, or the Lua renderer's return values for Lua tools). If the tool has no `rendercall`, returns the raw arguments.
 ---@field renderresult fun(result: { result: any, output: string }): jig.Segment?, jig.Body? Returns the summary and body for `result` (a span list and a MIME-bundled part list for built-in tools, or the Lua renderer's return values for Lua tools). If the tool has no `renderresult`, returns nil and a plain-text part list.
 ---@field renderprogress fun(info: { summary: string, progress: string }): jig.Segment? Formats live progress for a running call. Returns a span list or `nil`.
@@ -236,9 +236,9 @@ jig.tool.namespaces = {}
 ---@class jig.event.ToolCall: jig.Call
 
 ---@class jig.event.ToolResult
----@field details? table Structured tool output when available.
+---@field details? table Structured tool output when available. Editable to change the structured result returned to Lua callers.
 ---@field call jig.Call
----@field output string The output that the model reads. Replacing it resets the summary, the result and the images.
+---@field output string The output that the model reads. Replacing it without updating `details` resets `details`, summary, and images.
 ---@field is_error boolean
 
 ---@class jig.event.AgentSpawn

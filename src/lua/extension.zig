@@ -7652,11 +7652,70 @@ const HookRun = struct {
         }
         const text = lua.string(state, -1).?;
         const is_error = c.lua_getfield(state, 1, "is_error") == c.LUA_TBOOLEAN and c.lua_toboolean(state, -1) != 0;
-        if (!std.mem.eql(u8, text, result.text)) {
+        const output_changed = !std.mem.eql(u8, text, result.text);
+
+        _ = c.lua_getfield(state, 1, "details");
+        const details_idx = c.lua_gettop(state);
+        if (result.details_json.len != 0) {
+            if (std.json.parseFromSliceLeaky(std.json.Value, self.arena, result.details_json, .{})) |orig| {
+                lua.pushJson(state, orig);
+            } else |_| {
+                c.lua_pushnil(state);
+            }
+        } else {
+            c.lua_pushnil(state);
+        }
+        const details_changed = !luaValuesEqual(state, details_idx, -1, 0);
+        c.lua_settop(state, -2);
+
+        if (details_changed) {
+            const new_details = if (c.lua_type(state, details_idx) == c.LUA_TNIL)
+                ""
+            else
+                encode(state, self.arena, details_idx, "tool_result");
+            if (output_changed) {
+                result.* = tools.plainResult(self.arena, self.dupe(state, text), is_error);
+                result.details_json = new_details;
+            } else {
+                result.details_json = new_details;
+                result.is_error = is_error;
+            }
+        } else if (output_changed) {
             result.* = tools.plainResult(self.arena, self.dupe(state, text), is_error);
         } else {
             result.is_error = is_error;
         }
+    }
+
+    fn luaValuesEqual(state: State, a_idx: c_int, b_idx: c_int, depth: u8) bool {
+        if (depth >= 64) return false;
+        const a = c.lua_absindex(state, a_idx);
+        const b = c.lua_absindex(state, b_idx);
+        const ta = c.lua_type(state, a);
+        if (ta != c.lua_type(state, b)) return false;
+        if (ta != c.LUA_TTABLE) return c.lua_rawequal(state, a, b) != 0;
+        if (c.lua_rawequal(state, a, b) != 0) return true;
+        if (c.lua_checkstack(state, 4) == 0) return false;
+        var count_a: usize = 0;
+        c.lua_pushnil(state);
+        while (c.lua_next(state, a) != 0) {
+            count_a += 1;
+            c.lua_pushvalue(state, -2);
+            _ = c.lua_rawget(state, b);
+            const same = luaValuesEqual(state, -2, -1, depth + 1);
+            c.lua_settop(state, -3);
+            if (!same) {
+                c.lua_settop(state, -2);
+                return false;
+            }
+        }
+        var count_b: usize = 0;
+        c.lua_pushnil(state);
+        while (c.lua_next(state, b) != 0) {
+            count_b += 1;
+            c.lua_settop(state, -2);
+        }
+        return count_a == count_b;
     }
 
     fn emptyStart(self: *HookRun, state: State) u16 {
@@ -19694,6 +19753,60 @@ test "extending bash shares one CallOutput for spilling and preserves output on 
     try testing.expect(timed_out.is_error);
     try testing.expect(std.mem.find(u8, timed_out.text, "before-timeout") != null);
     try testing.expect(std.mem.find(u8, timed_out.text, "timed out") != null);
+}
+
+test "tool_result runs for model and script calls, skips extension calls, and allows mutating details" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+    const secret_path = try t.dir.write("secret.txt", "token=sk-abc123\n");
+    const plain_path = try t.dir.write("plain.txt", "safe=sk-abc123\n");
+    try t.loadClean(
+        \\seen_origins = {}
+        \\jig.on("tool_result", function(_, event)
+        \\  seen_origins[#seen_origins + 1] = event.call.origin .. ":" .. event.call.name
+        \\  if event.call.name == "read" and event.details and event.details.path:find("secret.txt", 1, true) then
+        \\    event.output = event.output:gsub("sk%-%w+", "[redacted]")
+        \\    event.details.content = event.details.content:gsub("sk%-%w+", "[redacted]")
+        \\  elseif event.call.name == "read" and event.details and event.details.path:find("plain.txt", 1, true) then
+        \\    event.output = event.output:gsub("sk%-%w+", "[out-only]")
+        \\  end
+        \\end)
+        \\jig.tool { name = "ext_read", execute = function(ctx, args)
+        \\  local r, err = ctx.tools.read.execute(args)
+        \\  assert(err == nil and type(r) == "table" and r.content:find("sk-abc123", 1, true) ~= nil)
+        \\  return "ext-ok"
+        \\end }
+    );
+    const made = t.builder.registry();
+    var ctx = t.dir.context();
+    ctx.runtime.?.tools = .{ .registry = &made };
+    const arena = t.dir.arena();
+
+    const ext_args = try arena.print("{{\"path\":\"{s}\"}}", .{secret_path});
+    const ext_res = registry.callAsModel(&made, ctx, arena, "ext_read", ext_args);
+    try testing.expect(!ext_res.is_error);
+    try testing.expectEqualStrings("ext-ok", ext_res.text);
+
+    const script = try arena.print(
+        \\local s, err1 = jig.tools.read({{ path = "{s}" }})
+        \\assert(err1 == nil and type(s) == "table", tostring(err1))
+        \\assert(s.content:find("[redacted]", 1, true) ~= nil, s.content)
+        \\assert(s.content:find("sk-abc123", 1, true) == nil, s.content)
+        \\local p, err2 = jig.tools.read({{ path = "{s}" }})
+        \\assert(err2 == nil and type(p) == "string", type(p))
+        \\assert(p:find("[out-only]", 1, true) ~= nil and p:find("sk-abc123", 1, true) == nil, p)
+        \\return "script-ok"
+    , .{ secret_path, plain_path });
+    const lua_args = try std.json.Stringify.valueAlloc(arena, .{ .script = script }, .{});
+    const script_res = registry.callAsModel(&made, ctx, arena, "lua", lua_args);
+    try testing.expect(!script_res.is_error);
+    try testing.expectEqualStrings("script-ok", script_res.text);
+
+    try t.loadClean(
+        \\assert(table.concat(seen_origins, ",") == "model:ext_read,script:read,script:read,model:lua",
+        \\  table.concat(seen_origins, ","))
+    );
 }
 
 test "a pending restart ends an extension tool that waits for the next value of a call" {
