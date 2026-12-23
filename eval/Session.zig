@@ -5,6 +5,40 @@ const Journal = @import("../src/session/Journal.zig");
 
 const Session = @This();
 
+test "load snapshots an exclusively locked live journal without blocking" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const path = try std.Io.Dir.path.join(arena, &.{ dir_path, "live.jsonl" });
+
+    var writer = try std.Io.Dir.cwd().createFile(testing.io, path, .{
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+    });
+    defer writer.close(testing.io);
+    try testing.expectError(
+        error.WouldBlock,
+        std.Io.Dir.cwd().openFile(testing.io, path, .{ .lock = .shared, .lock_nonblocking = true }),
+    );
+    try writer.writeStreamingAll(
+        testing.io,
+        "{\"type\":\"session\",\"version\":1,\"id\":\"live\",\"cwd\":\"/tmp\",\"time\":1}\n" ++
+            "{\"type\":\"assistant\",\"id\":0,\"parent\":null,\"time\":2," ++
+            "\"model\":\"m\",\"text\":\"ok\",\"calls\":[]}\n" ++
+            "{\"type\":\"user\",\"id\":1",
+    );
+
+    const session = try load(arena, testing.io, path);
+    try testing.expectEqualStrings("live", session.id);
+    try testing.expectEqual(1, session.turns.len);
+    try testing.expect(session.partial);
+}
+
 test "normalize distinguishes missing usage, zero tokens and background launches" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -120,14 +154,12 @@ pub fn isJournal(path: Str) bool {
 pub fn load(arena: Allocator, io: std.Io, path: Str) !Session {
     if (!isJournal(path)) return error.NotJournal;
     const gz = std.mem.endsWith(u8, path, ".jsonl.gz");
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{ .lock = .shared, .lock_nonblocking = true });
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
-    var buf: [8192]u8 = undefined;
-    var reader = file.reader(io, &buf);
     const raw = if (gz)
         try Journal.readGzipFile(arena, io, file)
     else
-        try reader.interface.allocRemaining(arena, .limited(1 << 30));
+        try Journal.readFileSnapshot(arena, io, file, 1 << 30);
     const journal = try Journal.read(arena, raw);
     var session = try normalize(arena, journal);
     session.partial = journal.valid_len != raw.len;

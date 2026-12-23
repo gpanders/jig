@@ -41,7 +41,7 @@ fn detect(arena: std.mem.Allocator, session: Session) ![]const Episode {
     return list.items;
 }
 
-test "ergonomics modules" {
+test {
     _ = Session;
     _ = Report;
     _ = trials;

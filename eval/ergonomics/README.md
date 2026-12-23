@@ -15,9 +15,10 @@ mise run eval ergonomics analyze --split=1796083200000 --json SESSION_DIR
 ```
 
 Pass files or directories. Directory searches include child sessions. Use disjoint
-inputs to avoid double counting. The reader takes a nonblocking shared lock.
-It skips locked and unreadable files. It also skips unsupported formats.
-A truncated final line counts as partial. Check the skipped and partial counts.
+inputs to avoid double counting. The reader snapshots journals without taking a
+file lock, so live sessions can be analyzed while open. It skips unreadable files
+and unsupported formats. A truncated final line counts as partial. Check the
+skipped and partial counts.
 
 ## Collection
 
