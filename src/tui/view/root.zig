@@ -313,8 +313,6 @@ pub const View = struct {
     focus: ?transcript_view.Focus = null,
     /// The press that went down cleared a selection.
     dismissed: bool = false,
-    /// The state that a drag with ctrl or alt held sets on each item it moves over.
-    folding: ?bool = null,
     /// The last press of the left button, which a quick press at the same
     /// place counts on from.
     last_press: ?struct { at_ms: i64, row: i16, col: i16, count: u2 } = null,
@@ -477,11 +475,7 @@ pub const View = struct {
     /// clicks.
     fn select(self: *View, ctx: *vxfw.EventContext, mouse: vaxis.Mouse) !void {
         if (mouse.button != .left) return;
-        if (self.pressed == null and self.folding == null and !self.dismissed and
-            self.inPill(mouse.row, mouse.col))
-        {
-            return;
-        }
+        if (self.pressed == null and !self.dismissed and self.inPill(mouse.row, mouse.col)) return;
         const area = self.bounds();
         if (area.rows == 0 or area.cols == 0) return;
         const point: selections.Point = .{
@@ -493,17 +487,6 @@ pub const View = struct {
         switch (mouse.type) {
             .press => {
                 const inside = mouse.row >= 0 and mouse.row < area.rows and mouse.col >= 0 and mouse.col < area.cols;
-                if (inside and (mouse.mods.ctrl or mouse.mods.alt)) if (spotAt(
-                    shown,
-                    point,
-                )) |spot| if (self.fold(spot, null)) |open| {
-                    self.folding = open;
-                    self.selection = null;
-                    self.pressed = null;
-                    self.dismissed = false;
-                    self.last_press = null;
-                    return ctx.consumeAndRedraw();
-                };
                 if (inside and try self.selectClicked(arena, shown, point, self.countPress(mouse))) {
                     self.dismissed = false;
                     self.pressed = null;
@@ -517,10 +500,6 @@ pub const View = struct {
                 self.pressed = if (inside) spotAt(shown, point) else null;
             },
             .drag => {
-                if (self.folding) |open| {
-                    if (spotAt(shown, point)) |spot| _ = self.fold(spot, open);
-                    return ctx.consumeAndRedraw();
-                }
                 self.last_press = null;
                 const anchor = self.pressed orelse return;
                 self.selection = .{ .anchor = anchor, .head = spotAt(shown, point) orelse return };
@@ -529,10 +508,6 @@ pub const View = struct {
                 ctx.consumeAndRedraw();
             },
             .release => {
-                if (self.folding != null) {
-                    self.folding = null;
-                    return ctx.consumeEvent();
-                }
                 self.pressed = null;
                 // A click that clears a selection does nothing else.
                 if (self.dismissed) {
@@ -554,29 +529,6 @@ pub const View = struct {
             },
             else => {},
         }
-    }
-
-    /// Opens or closes the item at `spot`: to `open`, or the other way when
-    /// it is null. The row of a group opens or closes the group. Returns the
-    /// new state, or null when the item does not open and close.
-    fn fold(self: *View, spot: Spot, open: ?bool) ?bool {
-        const transcript = self.builder.transcript;
-        const index = spot.item;
-        if (index >= transcript.items.items.len) return null;
-        if (self.builder.placeOf(index).group) |group| {
-            const summary = spot.row <= @intFromBool(self.builder.separates(index));
-            if (summary or !group.open) {
-                const want = open orelse !group.open;
-                if (want != group.open) transcript.toggleGroup(index);
-                return want;
-            }
-        }
-        const item = &transcript.items.items[index];
-        if (item.* == .user) return null;
-        const now = transcript_view.openState(item) orelse return null;
-        const want = open orelse !now;
-        if (want != now) transcript.toggleItem(index);
-        return want;
     }
 
     /// How many presses in a row `mouse` makes at one place: 1, 2 or 3.
@@ -2811,7 +2763,7 @@ test "the text regions of a drawn transcript come in the order of their rows" {
     try testing.expect(std.mem.find(u8, copiedText(&ctx, 0), "after") != null);
 }
 
-test "a selection in a scrolled tool call stays with its text while the call scrolls" {
+test "ctrl and alt drags select text in a scrolled tool call" {
     var draw_state: Draw = undefined;
     try draw_state.init(testing.io, 14, 30);
     defer draw_state.deinit();
@@ -2826,8 +2778,12 @@ test "a selection in a scrolled tool call stays with its text while the call scr
     defer clearCommands(&ctx);
     const root = draw_state.view.widget();
     // The row of the call, the top of the box, then "1", "2" and "3".
-    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 2, .col = 6, .button = .left, .mods = .{}, .type = .press } });
-    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 3, .col = 6, .button = .left, .mods = .{}, .type = .drag } });
+    var mouse: vaxis.Mouse = .{ .row = 2, .col = 6, .button = .left, .mods = .{ .ctrl = true }, .type = .press };
+    try root.captureEvent(&ctx, .{ .mouse = mouse });
+    mouse.row = 3;
+    mouse.type = .drag;
+    try root.captureEvent(&ctx, .{ .mouse = mouse });
+    try testing.expect(draw_state.transcript.items.items[0].tool.open);
     try draw_state.redraw();
     try testing.expect(draw_state.fixture.style(6, 2).reverse and draw_state.fixture.style(6, 3).reverse);
 
@@ -2837,7 +2793,8 @@ test "a selection in a scrolled tool call stays with its text while the call scr
     try testing.expect(draw_state.fixture.style(6, 2).reverse);
     try testing.expect(!draw_state.fixture.style(6, 3).reverse);
 
-    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 3, .col = 6, .button = .left, .mods = .{}, .type = .release } });
+    mouse.type = .release;
+    try root.captureEvent(&ctx, .{ .mouse = mouse });
     try testing.expectEqualStrings("1\n2", copiedText(&ctx, 0));
 
     // Dragging past the bottom of a scrolled last item maps through its box rather than raw height.
@@ -2846,10 +2803,15 @@ test "a selection in a scrolled tool call stays with its text while the call scr
     draw_state.transcript.items.items[0].tool.scroll = 3;
     try draw_state.redraw();
     clearCommands(&ctx);
-    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 2, .col = 6, .button = .left, .mods = .{}, .type = .press } });
-    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 7, .col = 6, .button = .left, .mods = .{}, .type = .drag } });
+    mouse = .{ .row = 2, .col = 6, .button = .left, .mods = .{ .alt = true }, .type = .press };
+    try root.captureEvent(&ctx, .{ .mouse = mouse });
+    mouse.row = 7;
+    mouse.type = .drag;
+    try root.captureEvent(&ctx, .{ .mouse = mouse });
     try draw_state.redraw();
-    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 7, .col = 6, .button = .left, .mods = .{}, .type = .release } });
+    mouse.type = .release;
+    try root.captureEvent(&ctx, .{ .mouse = mouse });
+    try testing.expect(draw_state.transcript.items.items[0].tool.open);
     try testing.expectEqualStrings("4\n5\n6", copiedText(&ctx, 0));
 }
 

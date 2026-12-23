@@ -113,7 +113,7 @@ pub const Builder = struct {
 
     /// Whether a blank row separates the item at `index` from the shown
     /// item above it. Tool calls in a row stay together.
-    pub fn separates(self: *const Builder, index: usize) bool {
+    fn separates(self: *const Builder, index: usize) bool {
         const items = self.transcript.items.items;
         var above = index;
         while (above > 0 and self.hides(above - 1)) above -= 1;
