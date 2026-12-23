@@ -7,6 +7,7 @@
   import type { Pane } from "./pane.svelte.ts";
   import { workspace } from "./stream.ts";
   import SurfaceView from "./SurfaceView.svelte";
+  import Toast from "./Toast.svelte";
   import Transcript from "./transcript/Transcript.svelte";
 
   let { pane, tab, header }: { pane: Pane; tab: Tab; header: boolean } = $props();
@@ -27,8 +28,10 @@
   {#if header || pane.surface != null}<PaneHeader />{/if}
   {#if pane.surface != null}
     <SurfaceView />
+    {#if workspace.focused === pane}<Toast />{/if}
   {:else}
     <Transcript />
+    {#if workspace.focused === pane}<Toast />{/if}
     <Dialogs {tab} />
     <Footer />
   {/if}

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import { linkifyParts } from "../src/links.ts";
 import { Connection } from "../src/connection.svelte.ts";
 import { Pane } from "../src/pane.svelte.ts";
@@ -8,6 +8,7 @@ import type { SessionEntry } from "$proxy";
 import { ATTACH_ID, Rpc } from "../src/rpc.ts";
 import { groupProgramState, reconcileStatusUnread, sessionProject } from "../src/sidebar/store.svelte.ts";
 import { app, readOptions, shortPath } from "../src/state.svelte.ts";
+import { showToast, toast } from "../src/toast.svelte.ts";
 
 function setup() {
   const sent: { method: string; params: unknown }[] = [];
@@ -391,9 +392,52 @@ test("connection tracks live state and only unsubscribes agents it subscribed to
   assert.equal(connection.live, false);
 });
 
+test("a toast shows until its time ends, and a later toast replaces it", () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    showToast("info", "one");
+    mock.timers.tick(1000);
+    showToast("err", "two");
+    mock.timers.tick(3999);
+    assert.deepEqual({ ...toast.current }, { kind: "err", text: "two" });
+    mock.timers.tick(1);
+    assert.equal(toast.current, null);
+    showToast("info", "three");
+    mock.timers.tick(1499);
+    assert.equal(toast.current?.text, "three");
+    mock.timers.tick(1);
+    assert.equal(toast.current, null);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("a request that the core has no room for shows a toast, and other errors stay in the transcript", () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const { connection, open, attach } = setup();
+    const pane = open("s/0");
+    attach();
+    const notices = () => pane.feed.transcript.items.filter((item) => item.kind === "notice");
+
+    connection.fail("prompt_send", { code: "busy" });
+    assert.deepEqual({ ...toast.current }, { kind: "err", text: "The agent is busy; try again" });
+    connection.fail("prompt_send", { code: "refused" });
+    assert.equal(toast.current?.text, "Too many queued prompts; try again later");
+    assert.equal(notices().length, 0);
+
+    connection.fail("agent_update", { code: "unknown_model", message: "no model x" });
+    assert.equal(notices().length, 1);
+    assert.equal(toast.current?.text, "Too many queued prompts; try again later");
+  } finally {
+    mock.timers.runAll();
+    mock.timers.reset();
+  }
+});
+
 test("Rpc.settle skips reporting when the done callback returns true", () => {
   const notes: string[] = [];
-  const rpc = new Rpc((text) => notes.push(text));
+  const rpc = new Rpc((method, error) => notes.push(`${method}: ${error.code} ${error.message}`));
 
   rpc.expectAttach((_, error) => error?.code === "incompatible");
   rpc.settle({ id: ATTACH_ID, error: { code: "incompatible", message: "version mismatch" } });

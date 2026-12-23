@@ -37,7 +37,7 @@ export class Rpc {
   client = "";
 
   /** `report` shows the error of a request. */
-  constructor(readonly report: (text: string) => void) {}
+  constructor(readonly report: (method: string, error: RpcError) => void) {}
 
   readonly request: Request = (method, ...[params, done]) => {
     const id = this.#nextId++;
@@ -63,7 +63,7 @@ export class Rpc {
     this.#pending.delete(response.id);
     const handled = entry.done?.(response.result, response.error);
     if (response.error && handled !== true) {
-      this.report(`${entry.method}: ${response.error.code} ${response.error.message ?? ""}`.trim());
+      this.report(entry.method, response.error);
     }
   }
 

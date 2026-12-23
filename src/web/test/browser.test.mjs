@@ -609,6 +609,25 @@ test("a running call's output follows its end until the user scrolls up", { skip
   await until(`!document.querySelector('.tool .actions button[aria-label="Stop"]')`);
 });
 
+test("an image that cannot be sent shows a toast in the focused pane and leaves the transcript alone", { skip }, async () => {
+  await load();
+  await evaluate(`(() => {
+    window.fades = [];
+    for (const name of ["introstart", "outrostart"]) {
+      document.addEventListener(name, (event) => event.target.matches(".toast") && window.fades.push(name), true);
+    }
+    const data = new DataTransfer();
+    data.items.add(new File(["x"], "broken.bmp", { type: "image/bmp" }));
+    composer(0).dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+    send(0, "look");
+  })()`);
+  await until(`paneAt(0).querySelector(".toast.err")?.innerText.includes("Image failed")`);
+  await until(`window.fades.join() === "introstart"`);
+  assert.equal(await evaluate(`paneText(0).includes("mage failed")`), false);
+  await until(`!document.querySelector(".toast")`);
+  await until(`window.fades.join() === "introstart,outrostart"`);
+});
+
 test("each section of an open call has a button that copies it", { skip }, async () => {
   await load();
   await evaluate(`Object.defineProperty(navigator, "clipboard", { value: { writeText: async (text) => { window.copiedText = text; } } })`);

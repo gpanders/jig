@@ -2,6 +2,7 @@ import type { Connection } from "./connection.svelte.ts";
 import type { Feed } from "./feed.svelte.ts";
 import { rootId } from "./ids.ts";
 import type { Image } from "$protocol";
+import { showToast } from "./toast.svelte.ts";
 
 export interface Attachment {
   id: number;
@@ -135,14 +136,14 @@ export class Pane {
       if (this.agent !== agent || this.connection !== connection) return;
       const failed = this.attachments.find((item) => item.error);
       if (failed) {
-        this.feed.transcript.note("err", `image failed: ${failed.error}`);
+        showToast("err", `Image failed: ${failed.error}`);
         return;
       }
       const request = connection.request;
       const rawText = this.prompt;
       const images = this.attachments.flatMap((item) => (item.image ? [item.image] : []));
       if (images.length > MAX_PROMPT_IMAGES) {
-        this.feed.transcript.note("err", `too many images on one prompt (max ${MAX_PROMPT_IMAGES})`);
+        showToast("err", `Too many images on one prompt (max ${MAX_PROMPT_IMAGES})`);
         return;
       }
       if (!rawText.trim() && images.length === 0) {

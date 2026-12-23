@@ -5,10 +5,11 @@ import { type AgentRun, idleRun } from "./live.ts";
 import type { Pane } from "./pane.svelte.ts";
 import { Folds } from "./parts.svelte.ts";
 import type { Agent, AgentSnapshot, Attached, Dialog, Job, Level, RestartPending, Session, SessionChoice, Surface, SurfaceView } from "$protocol";
-import type { Notification, Request } from "./rpc.ts";
+import type { Notification, Request, RpcError } from "./rpc.ts";
 import { isPageHidden, sendBrowserNotification } from "./notifications.ts";
 import { expandProject, listSessions, sessionProject, sidebar } from "./sidebar/store.svelte.ts";
 import { app, readOptions } from "./state.svelte.ts";
+import { showToast } from "./toast.svelte.ts";
 import { accepts, REPLAY_PAGE } from "./transcript/model.svelte.ts";
 
 /** The panes that show a connection's agents, and the focused one among them. */
@@ -274,6 +275,13 @@ export class Connection {
     const feed = this.#fallback();
     if (feed) feed.transcript.note(level, text);
     else console.warn(text);
+  }
+
+  /** Shows the error of a request. */
+  fail(method: string, { code, message }: RpcError) {
+    if (code === "busy") showToast("err", "The agent is busy; try again");
+    else if (code === "refused") showToast("err", "Too many queued prompts; try again later");
+    else this.note("err", `${method}: ${code} ${message ?? ""}`.trim());
   }
 
   #fallback() {

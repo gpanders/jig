@@ -6,6 +6,7 @@ import { ATTACH_ID, Rpc } from "./rpc.ts";
 import type { Notification, Response, RpcError } from "./rpc.ts";
 import { listSessions, markRead, markUnread, narrow, sidebar, unloadSessionApi } from "./sidebar/store.svelte.ts";
 import { app, defaults, token } from "./state.svelte.ts";
+import { showToast } from "./toast.svelte.ts";
 import { REPLAY_PAGE } from "./transcript/model.svelte.ts";
 import { Workspace } from "./workspace.svelte.ts";
 
@@ -278,7 +279,7 @@ export function reloadAll(
     if (error && error.code !== "detached") return;
     if (result && ("cancelled" in result || "reloaded" in result)) {
       connection.restartPending = { none: {} };
-      if ("reloaded" in result) connection.note("info", "Reloaded configuration and extensions.");
+      if ("reloaded" in result) showToast("info", "Reloaded configuration and extensions");
       return;
     }
     if (result && "pending" in result) {
@@ -309,7 +310,7 @@ class Stream {
   #closed = false;
 
   constructor(readonly id: string, host: PaneHost) {
-    this.rpc = new Rpc((text) => this.connection.note("err", text));
+    this.rpc = new Rpc((method, error) => this.connection.fail(method, error));
     this.connection = new Connection(this.rpc.request, host);
     this.connection.connecting = id;
     if (id) this.#connect();
