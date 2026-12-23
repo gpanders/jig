@@ -127,6 +127,7 @@ table.insert(event.options.keys, {
 ```
 
 See [Compaction](configuration.md#compaction).
+- `mcp.refresh` (unbound): available when MCP servers are configured. Refreshes tool catalogs and reconnects failed servers without restarting the core. Accepts `{ server = "<name>" }` to target one server, or omits `server` to refresh all configured servers.
 
 ### Tool actions
 
@@ -155,7 +156,7 @@ jig.on("ui_attach", function(_, event)
 end)
 ```
 
-- `name` must be non-empty, cannot have empty `.` segments, and cannot reuse built-in core action names (`interrupt`, `stop`, `recall`, `send_now`, `compact`).
+- `name` must be non-empty, cannot have empty `.` segments, and cannot reuse built-in core action names (`interrupt`, `stop`, `recall`, `send_now`, `compact`, `mcp.refresh`).
 - `label` is shown in the command palette. `label` is optional when `visibility` is `"lua"`. `description` is optional.
 - `visibility` is optional: `"both"` (default), `"user"`, or `"lua"`.
   - `"both"` exposes the action to UIs (command palette and keybindings), `ctx.actions`, and allowlisted surfaces.

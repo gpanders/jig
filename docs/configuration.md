@@ -241,6 +241,13 @@ Configure Model Context Protocol (MCP) servers in `jig.mcp`. Jig supports HTTP a
 
 Each MCP server needs a unique tool namespace. After replacing unsupported characters with underscores, the server name must fit in 61 bytes. It cannot end in an underscore or contain two consecutive underscores. If the name conflicts with a registered tool or namespace, Jig skips that server and reports a notice. Rename its key in `jig.mcp` to resolve the conflict. If two server names normalize to the same namespace, the first in alphabetical order wins.
 
+Jig refreshes MCP tool catalogs without restarting the core in four ways:
+
+- Servers that emit `notifications/tools/list_changed` on stdio or an active HTTP response stream trigger a background refresh for that server.
+- An in-place reload refreshes all configured MCP servers in the background.
+- The built-in `mcp.refresh` action refreshes all configured servers or one selected server and reconnects failed servers.
+- Lua scripts in the `lua` tool can call `jig.catalog.refresh(prefix?)` to refresh MCP servers and update `jig.catalog` and `jig.tools` within the same script.
+
 By default, the `lua` tool lists each MCP namespace and its tool count. Set `collapse = false` on an HTTP or stdio server to include each callable tool's Lua signature. This setting leaves visibility unchanged.
 
 ### HTTP servers and OAuth 2.1

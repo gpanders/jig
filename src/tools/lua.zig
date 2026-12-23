@@ -227,7 +227,11 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "result?: table }}?\n" ++
             "function jig.catalog.describe(name) end\n" ++
             "---@return jig.CatalogEntry[]\n" ++
-            "function jig.catalog.list(prefix) end\n",
+            "function jig.catalog.list(prefix) end\n" ++
+            "---@param prefix? string\n" ++
+            "---@return {{ added: integer, removed: integer, total: integer, changed: boolean }}? result, " ++
+            "string? err\n" ++
+            "function jig.catalog.refresh(prefix) end\n",
         .{ mem_text, limits.calls, limits.model_calls, store_text, out_text, limits.output_lines },
     );
 
@@ -1298,20 +1302,10 @@ const Runner = struct {
         lua.c.lua_pushcclosure(state, luaPost, 1);
         lua.c.lua_setfield(state, -2, "post");
 
-        pushWatchFunction(state, self);
-        lua.c.lua_createtable(state, 0, @intCast(self.offered_tools.len));
-        for (self.offered_tools) |tool| {
-            lua.c.lua_pushlightuserdata(state, self);
-            lua.pushString(state, tool.target.name);
-            lua.c.lua_pushvalue(state, -4);
-            lua.c.lua_pushcclosure(state, luaToolCall, 3);
-            lua.setTool(state, tool.name);
-        }
-        lua.c.lua_rotate(state, -2, 1);
-        lua.c.lua_settop(state, -2);
+        self.pushToolsTable(state);
         lua.c.lua_setfield(state, -2, "tools");
 
-        lua.c.lua_createtable(state, 0, 3);
+        lua.c.lua_createtable(state, 0, 4);
         lua.c.lua_pushlightuserdata(state, self);
         lua.c.lua_pushcclosure(state, luaCatalogSearch, 1);
         lua.c.lua_setfield(state, -2, "search");
@@ -1321,6 +1315,9 @@ const Runner = struct {
         lua.c.lua_pushlightuserdata(state, self);
         lua.c.lua_pushcclosure(state, luaCatalogList, 1);
         lua.c.lua_setfield(state, -2, "list");
+        lua.c.lua_pushlightuserdata(state, self);
+        lua.c.lua_pushcclosure(state, luaCatalogRefresh, 1);
+        lua.c.lua_setfield(state, -2, "refresh");
         lua.c.lua_setfield(state, -2, "catalog");
 
         const parallel_src =
@@ -2394,6 +2391,96 @@ const Runner = struct {
         else
             try formatResultType(arena, tool.target.result_json);
         return arena.print("({s}, callback?: fun(value: {s}): any)", .{ param_info.type_text, value_type });
+    }
+
+    fn pushToolsTable(self: *Runner, state: lua.State) void {
+        pushWatchFunction(state, self);
+        lua.c.lua_createtable(state, 0, @intCast(self.offered_tools.len));
+        for (self.offered_tools) |tool| {
+            lua.c.lua_pushlightuserdata(state, self);
+            lua.pushString(state, tool.target.name);
+            lua.c.lua_pushvalue(state, -4);
+            lua.c.lua_pushcclosure(state, luaToolCall, 3);
+            lua.setTool(state, tool.name);
+        }
+        lua.c.lua_rotate(state, -2, 1);
+        lua.c.lua_settop(state, -2);
+    }
+
+    fn luaCatalogRefresh(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw orelse return 0;
+        const self = fromUpvalue(state);
+        if (lua.c.lua_checkstack(state, 8) == 0) return lua.raise(state, "not enough stack space", .{});
+        const has_prefix = lua.c.lua_gettop(state) >= 1 and lua.c.lua_type(state, 1) != lua.c.LUA_TNIL;
+        const prefix_opt: ?[]const u8 = if (has_prefix) blk: {
+            if (lua.c.lua_type(state, 1) != lua.c.LUA_TSTRING) {
+                return lua.raise(state, "jig.catalog.refresh expects an optional string prefix", .{});
+            }
+            const raw_prefix = lua.string(state, 1) orelse
+                return lua.raise(state, "jig.catalog.refresh expects an optional string prefix", .{});
+            const trimmed = std.mem.trimEnd(u8, raw_prefix, ".");
+            break :blk if (trimmed.len > 0) trimmed else null;
+        } else null;
+
+        const available = (if (self.ctx.runtime) |rt| rt.tools else null) orelse {
+            lua.push(state, .{
+                .added = @as(usize, 0),
+                .removed = @as(usize, 0),
+                .total = self.offered_tools.len,
+                .changed = false,
+            });
+            return 1;
+        };
+        const dyn = available.registry.dynamic orelse {
+            lua.push(state, .{
+                .added = @as(usize, 0),
+                .removed = @as(usize, 0),
+                .total = self.offered_tools.len,
+                .changed = false,
+            });
+            return 1;
+        };
+        const refresh_fn = dyn.refresh orelse {
+            lua.push(state, .{
+                .added = @as(usize, 0),
+                .removed = @as(usize, 0),
+                .total = self.offered_tools.len,
+                .changed = false,
+            });
+            return 1;
+        };
+
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+        const scratch_alloc = self.scratch.allocator();
+        const result = refresh_fn(dyn.ctx, scratch_alloc, prefix_opt, self.ctx.call.abort) catch |err| {
+            if (err == error.OutOfMemory) return lua.outOfMemory(state);
+            const msg: []const u8 = switch (err) {
+                error.UnknownServer => "unknown MCP server",
+                error.AuthRequired => "MCP server requires login",
+                error.Aborted, error.Canceled => "aborted",
+                else => @errorName(err),
+            };
+            lua.c.lua_pushnil(state);
+            lua.pushString(state, msg);
+            return 2;
+        };
+
+        self.offered_tools = collectOfferedTools(self.arena, self.backing_gpa, self.ctx) catch
+            return lua.outOfMemory(state);
+        _ = lua.c.lua_getglobal(state, "jig");
+        if (lua.c.lua_istable(state, -1)) {
+            self.pushToolsTable(state);
+            lua.c.lua_setfield(state, -2, "tools");
+        }
+        lua.c.lua_pop(state, 1);
+
+        lua.push(state, .{
+            .added = result.added,
+            .removed = result.removed,
+            .total = result.total,
+            .changed = result.changed,
+        });
+        return 1;
     }
 
     fn luaCatalogList(raw: ?lua.State) callconv(.c) c_int {
@@ -4740,6 +4827,7 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
         desc,
         "---@return jig.CatalogEntry[]\nfunction jig.catalog.list(prefix) end",
     ) != null);
+    try testing.expect(std.mem.find(u8, desc, "function jig.catalog.refresh(prefix) end") != null);
     try testing.expect(std.mem.find(u8, desc, "---@return jig.CatalogEntry[]\nfunction jig.catalog.search") != null);
     try testing.expect(std.mem.find(u8, desc, "result?: table }?\nfunction jig.catalog.describe") != null);
     try testing.expect(std.mem.find(u8, desc, "---@type { id?: string, session?: string,") != null);
@@ -4825,7 +4913,7 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
         "- jig.tools.alpha (1 tool)\n- jig.tools[\"cf-portal\"] (1 tool)\n- jig.tools.portal (300 tools)",
     ) != null);
     try testing.expect(std.mem.find(u8, many_desc, "portal.tool_0") == null);
-    try testing.expect(many_desc.len < 4600);
+    try testing.expect(many_desc.len < 4800);
 }
 
 test "lua tool description lists lua-eligible built-in tools and stays compact" {
@@ -4886,7 +4974,7 @@ test "lua tool description lists lua-eligible built-in tools and stays compact" 
     try testing.expect(std.mem.find(u8, custom_desc, "---@alias jig.result.dash-one") == null);
     try testing.expect(std.mem.find(u8, custom_desc, "---@alias jig.result.dash-two") == null);
     try testing.expect(std.mem.find(u8, desc, "Additional tools") == null);
-    try testing.expect(desc.len < 6400);
+    try testing.expect(desc.len < 6600);
 }
 
 test "catalog discovers, describes, lists, and filters lua-only tools" {
@@ -5119,6 +5207,118 @@ test "catalog discovers, describes, lists, and filters lua-only tools" {
             try testing.expect(std.mem.find(u8, case_res.text, "hint:") == null);
         }
     }
+}
+
+test "jig.catalog.refresh updates offered tools and jig.tools within the same script" {
+    const Dyn = struct {
+        const Self = @This();
+        refreshed: bool = false,
+        last_name_buf: [32]u8 = undefined,
+        last_name_len: usize = 0,
+        last_has_name: bool = false,
+        first: tools.Tool = .{
+            .name = "gw__alpha",
+            .description = "Initial tool",
+            .parameters_json = "{\"type\":\"object\"}",
+            .visibility = .lua,
+            .execute = struct {
+                fn run(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+                    return tools.plainResult(arena, "alpha-ok", false);
+                }
+            }.run,
+        },
+        second: tools.Tool = .{
+            .name = "gw__beta",
+            .description = "Added after refresh",
+            .parameters_json = "{\"type\":\"object\"}",
+            .visibility = .lua,
+            .execute = struct {
+                fn run(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+                    return tools.plainResult(arena, "beta-ok", false);
+                }
+            }.run,
+        },
+
+        fn list(ctx_raw: *anyopaque, arena: Allocator) Allocator.Error![]const *const tools.Tool {
+            const self: *Self = @ptrCast(@alignCast(ctx_raw));
+            if (self.refreshed) {
+                const items = try arena.alloc(*const tools.Tool, 2);
+                items[0] = &self.first;
+                items[1] = &self.second;
+                return items;
+            }
+            const items = try arena.alloc(*const tools.Tool, 1);
+            items[0] = &self.first;
+            return items;
+        }
+
+        fn settle(_: *anyopaque, _: *Latch, _: std.Io.Duration) void {}
+
+        fn refresh(
+            ctx_raw: *anyopaque,
+            _: Allocator,
+            name: ?[]const u8,
+            _: ?*Latch,
+        ) anyerror!registry_mod.Dynamic.RefreshResult {
+            const self: *Self = @ptrCast(@alignCast(ctx_raw));
+            if (name) |n| {
+                if (std.mem.eql(u8, n, "missing")) return error.UnknownServer;
+                @memcpy(self.last_name_buf[0..n.len], n);
+                self.last_name_len = n.len;
+                self.last_has_name = true;
+            } else {
+                self.last_has_name = false;
+                self.last_name_len = 0;
+            }
+            if (self.refreshed) return .{ .added = 0, .removed = 0, .total = 2, .changed = false };
+            self.refreshed = true;
+            return .{ .added = 1, .removed = 0, .total = 2, .changed = true };
+        }
+    };
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var builder: Registry.Builder = try .init(arena);
+    var registry = builder.registry();
+    var dyn: Dyn = .{};
+    registry.dynamic = .{
+        .ctx = &dyn,
+        .list = Dyn.list,
+        .settle = Dyn.settle,
+        .refresh = Dyn.refresh,
+    };
+
+    var abort: Latch = .{};
+    const ctx: tools.Context = .{
+        .env = .{ .io = testing.io, .environ = .empty },
+        .call = .{ .abort = &abort },
+        .runtime = .{ .tools = .{ .registry = &registry } },
+    };
+
+    const script =
+        \\assert(#jig.catalog.list("gw.") == 1)
+        \\assert(jig.catalog.describe("gw.beta") == nil)
+        \\assert(jig.tools.gw.beta == nil)
+        \\local bad, berr = jig.catalog.refresh("missing")
+        \\assert(bad == nil and berr == "unknown MCP server")
+        \\local res, err = jig.catalog.refresh("gw.")
+        \\assert(err == nil)
+        \\assert(res.added == 1 and res.removed == 0 and res.total == 2 and res.changed == true)
+        \\assert(#jig.catalog.list("gw.") == 2)
+        \\assert(jig.catalog.describe("gw.beta") ~= nil)
+        \\local out, cerr = jig.tools.gw.beta({})
+        \\assert(cerr == nil and out == "beta-ok")
+        \\assert(not pcall(jig.catalog.refresh, 123))
+        \\return out
+    ;
+    const args = try std.json.Stringify.valueAlloc(arena, .{ .script = script }, .{});
+    const res = registry.call(ctx, arena, "lua", args);
+    try testing.expect(!res.is_error);
+    try testing.expectEqualStrings("beta-ok", res.text);
+    try testing.expect(dyn.last_has_name);
+    try testing.expectEqualStrings("gw", dyn.last_name_buf[0..dyn.last_name_len]);
 }
 
 test "lua signatures show nullable types, unions, nested objects, and large objects" {
