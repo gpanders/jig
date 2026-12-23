@@ -651,6 +651,7 @@ pub const Tui = struct {
         self.palette.rgb = self.vx.caps.rgb;
         self.screen.palette = &self.palette;
         if (self.palette.rgb) self.queryPalette(writer);
+        try self.syncTerminalColors(writer);
         self.signal_resize = !self.vx.state.in_band_resize;
         if (self.signal_resize) {
             try self.loop.installResizeHandler();
@@ -713,6 +714,27 @@ pub const Tui = struct {
             try writer.flush();
         }
         if (self.vx.caps.clipboard) try self.vx.setClipboardPasteEvents(writer, true);
+        try self.syncTerminalColors(writer);
+    }
+
+    fn syncTerminalColors(self: *Tui, writer: *std.Io.Writer) !void {
+        const normal = self.screen.look.theme.role(.normal);
+        switch (normal.fg) {
+            .rgb => |rgb| try self.vx.setTerminalForegroundColor(writer, rgb),
+            else => if (self.vx.state.changed_default_fg) {
+                try writer.writeAll(vaxis.ctlseqs.osc10_reset);
+                try writer.flush();
+                self.vx.state.changed_default_fg = false;
+            },
+        }
+        switch (normal.bg) {
+            .rgb => |rgb| try self.vx.setTerminalBackgroundColor(writer, rgb),
+            else => if (self.vx.state.changed_default_bg) {
+                try writer.writeAll(vaxis.ctlseqs.osc11_reset);
+                try writer.flush();
+                self.vx.state.changed_default_bg = false;
+            },
+        }
     }
 
     fn resumeTerminal(self: *Tui) !void {
@@ -3650,6 +3672,7 @@ pub const Tui = struct {
         };
         const next_look: tui_options.Look = .of(options);
         if (!next_look.eql(self.screen.look)) {
+            const prev_normal = self.screen.look.theme.role(.normal);
             var next_look_arena: std.heap.ArenaAllocator = .init(self.gpa);
             errdefer next_look_arena.deinit();
             const cloned = try next_look.clone(next_look_arena.allocator());
@@ -3657,6 +3680,10 @@ pub const Tui = struct {
             self.screen.setLook(cloned);
             self.look_arena.deinit();
             self.look_arena = next_look_arena;
+            const next_normal = self.screen.look.theme.role(.normal);
+            if (self.opened and !std.meta.eql(prev_normal, next_normal)) {
+                try self.syncTerminalColors(self.tty.writer());
+            }
         }
         if (options.thinking != self.options.thinking) {
             self.workspace.setThinking(options.thinking);
@@ -13746,6 +13773,71 @@ test "reenterTerminalModes restores modes without querying even when the event q
     try tui.reenterTerminalModes(&out.writer);
     try testing.expect(std.mem.find(u8, out.written(), vaxis.ctlseqs.in_band_resize_set) == null);
     try testing.expect(!tui.vx.state.in_band_resize);
+}
+
+test "syncTerminalColors applies RGB normal colors via OSC 10/11 and restores defaults on change or reset" {
+    const tui = try Tui.init(testing.allocator, testing.io);
+    defer tui.deinit();
+    var env_map: std.process.Environ.Map = .init(testing.allocator);
+    defer env_map.deinit();
+    tui.vx = try vaxis.init(testing.io, testing.allocator, &env_map, .{});
+    defer {
+        var discard: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer discard.deinit();
+        tui.vx.deinit(testing.allocator, &discard.writer);
+    }
+    tui.vx.setPasteAllocator(testing.allocator);
+
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+
+    try tui.syncTerminalColors(&out.writer);
+    try testing.expectEqualStrings("", out.written());
+    try testing.expect(!tui.vx.state.changed_default_fg);
+    try testing.expect(!tui.vx.state.changed_default_bg);
+
+    try tui.useOptions("{\"theme\":{\"roles\":{\"normal\":{\"fg\":\"#d8dee9\",\"bg\":\"#2e3440\"}}}}");
+    try tui.syncTerminalColors(&out.writer);
+    try testing.expect(std.mem.find(u8, out.written(), "\x1b]10;rgb:d8d8/dede/e9e9\x1b\\") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "\x1b]11;rgb:2e2e/3434/4040\x1b\\") != null);
+    try testing.expect(tui.vx.state.changed_default_fg);
+    try testing.expect(tui.vx.state.changed_default_bg);
+
+    out.clearRetainingCapacity();
+    try tui.useOptions("{\"theme\":{\"roles\":{\"normal\":{\"fg\":\"#eceff4\"}}}}");
+    try tui.syncTerminalColors(&out.writer);
+    try testing.expect(std.mem.find(u8, out.written(), "\x1b]10;rgb:ecec/efef/f4f4\x1b\\") != null);
+    try testing.expect(std.mem.find(u8, out.written(), vaxis.ctlseqs.osc11_reset) != null);
+    try testing.expect(tui.vx.state.changed_default_fg);
+    try testing.expect(!tui.vx.state.changed_default_bg);
+
+    out.clearRetainingCapacity();
+    try tui.useOptions("{\"theme\":{\"roles\":{\"normal\":{\"fg\":7,\"bg\":0}}}}");
+    try tui.syncTerminalColors(&out.writer);
+    try testing.expect(std.mem.find(u8, out.written(), vaxis.ctlseqs.osc10_reset) != null);
+    try testing.expect(std.mem.find(u8, out.written(), vaxis.ctlseqs.osc11_reset) == null);
+    try testing.expect(!tui.vx.state.changed_default_fg);
+    try testing.expect(!tui.vx.state.changed_default_bg);
+
+    out.clearRetainingCapacity();
+    try tui.syncTerminalColors(&out.writer);
+    try testing.expectEqualStrings("", out.written());
+
+    try tui.useOptions("{\"theme\":{\"roles\":{\"normal\":{\"fg\":\"#d8dee9\",\"bg\":\"#2e3440\"}}}}");
+    try tui.syncTerminalColors(&out.writer);
+    out.clearRetainingCapacity();
+    try tui.vx.resetState(&out.writer);
+    try testing.expect(std.mem.find(u8, out.written(), vaxis.ctlseqs.osc10_reset) != null);
+    try testing.expect(std.mem.find(u8, out.written(), vaxis.ctlseqs.osc11_reset) != null);
+    try testing.expect(!tui.vx.state.changed_default_fg);
+    try testing.expect(!tui.vx.state.changed_default_bg);
+
+    out.clearRetainingCapacity();
+    try tui.reenterTerminalModes(&out.writer);
+    try testing.expect(std.mem.find(u8, out.written(), "\x1b]10;rgb:d8d8/dede/e9e9\x1b\\") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "\x1b]11;rgb:2e2e/3434/4040\x1b\\") != null);
+    try testing.expect(tui.vx.state.changed_default_fg);
+    try testing.expect(tui.vx.state.changed_default_bg);
 }
 
 test "the wheel scrolls the transcript" {

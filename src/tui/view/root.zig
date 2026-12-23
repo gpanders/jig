@@ -3868,24 +3868,30 @@ test "custom theme applies canvas bg/fg and colors chrome, transcript, selection
     };
     try draw_state.redraw();
 
-    const bg: vaxis.Color = .{ .rgb = .{ 0x2e, 0x34, 0x40 } };
-    const fg: vaxis.Color = .{ .rgb = .{ 0xd8, 0xde, 0xe9 } };
     const border: vaxis.Color = .{ .rgb = .{ 0x5e, 0x81, 0xac } };
     const footer: vaxis.Color = .{ .rgb = .{ 0x81, 0xa1, 0xc1 } };
     const err_fg: vaxis.Color = .{ .rgb = .{ 0xbf, 0x61, 0x6a } };
     const sel_bg: vaxis.Color = .{ .rgb = .{ 0x43, 0x4c, 0x5e } };
 
-    // Canvas background and foreground apply to empty cells and plain text.
-    try testing.expectEqual(bg, draw_state.fixture.style(0, 5).bg);
-    try testing.expectEqual(fg, draw_state.fixture.style(8, 0).fg);
-    try testing.expectEqual(bg, draw_state.fixture.style(8, 0).bg);
-    // Selection applies custom bg without forcing reverse video.
+    try testing.expectEqual(vaxis.Color.default, draw_state.fixture.style(0, 5).bg);
+    try testing.expectEqual(vaxis.Color.default, draw_state.fixture.style(8, 0).fg);
+    try testing.expectEqual(vaxis.Color.default, draw_state.fixture.style(8, 0).bg);
     try testing.expectEqual(sel_bg, draw_state.fixture.style(2, 0).bg);
     try testing.expect(!draw_state.fixture.style(2, 0).reverse);
-    // Notice, editor border, and footer use the active theme, not themes.default.
     try testing.expectEqual(err_fg, draw_state.fixture.style(2, 2).fg);
     try testing.expectEqual(border, draw_state.fixture.style(0, 8).fg);
     try testing.expectEqual(footer, draw_state.fixture.style(0, 11).fg);
+
+    const indexed = try tui_options.read(
+        arena,
+        "{\"theme\":{\"roles\":{\"normal\":{\"fg\":7,\"bg\":0}}}}",
+        &problem,
+    );
+    draw_state.setLook(.of(indexed));
+    try draw_state.redraw();
+    try testing.expectEqual(vaxis.Color{ .index = 0 }, draw_state.fixture.style(0, 5).bg);
+    try testing.expectEqual(vaxis.Color{ .index = 7 }, draw_state.fixture.style(8, 0).fg);
+    try testing.expectEqual(vaxis.Color{ .index = 0 }, draw_state.fixture.style(8, 0).bg);
 }
 
 test "job strip buttons render SVG icons when enabled and fall back to glyphs when disabled" {

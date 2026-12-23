@@ -273,7 +273,10 @@ pub fn render(self: *Screen, win: vaxis.Window, panes: []const Pane) !void {
         if (!placed) pane.view.sweep();
     }
     const normal = self.theme.role(.normal);
-    win.replaceDefaultColors(normal.fg, normal.bg);
+    win.replaceDefaultColors(
+        if (normal.fg == .index) normal.fg else .default,
+        if (normal.bg == .index) normal.bg else .default,
+    );
     self.last = surface;
 }
 

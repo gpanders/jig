@@ -242,7 +242,7 @@ end)
 
 A theme table has four optional groups:
 
-- `roles`: `normal`, `muted`, `accent`, `added`, `removed`, `warning`, `error`, `hint`. Setting `fg` or `bg` on `normal` paints the TUI canvas foreground and background; leaving them unset uses the terminal default.
+- `roles`: `normal`, `muted`, `accent`, `added`, `removed`, `warning`, `error`, `hint`. Setting `fg` or `bg` on `normal` sets the TUI canvas foreground and background (RGB colors use OSC 10/11 and restore the terminal defaults on exit or suspend; palette indexes paint cells directly); leaving them unset uses the terminal default.
 - `syntax`: `keyword`, `string`, `comment`, `number`, `type`, `function`, `operator`, `punctuation`.
 - `markdown`: `heading`, `code`, `code_block`, `link`, `emphasis`, `strong`, `strike`.
 - `ui`: `user`, `user_mark`, `agent_marks`, `assistant_mark`, `thinking`, `caption`, `queued`, `decoration`, `running`, `done`, `failed`, `tool_running`, `tool_running_name`, `tool_running_icon`, `tool_done`, `tool_done_name`, `tool_done_icon`, `tool_failed`, `tool_failed_name`, `tool_failed_icon`, `tool_group`, `tool_group_running`, `tool_group_failed`, `aside`, `notice_error`, `notice_warning`, `notice_info`, `border`, `editor_border`, `editor_border_unfocused`, `spinner`, `footer`, `tab_bar`, `tab_active`, `tab_inactive`, `tab_accent`, `scrollbar`, `scrollbar_drag`, `focus`, `selection`, `selected`, `match`.
