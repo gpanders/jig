@@ -442,7 +442,7 @@ fn scanLastCwd(arena: Allocator, io: Io, dir: Io.Dir, name: []const u8) Allocato
             _ = reader.interface().discardDelimiterInclusive('\n') catch break;
             continue;
         }
-        const kind = kindPrefix(line.written()) orelse continue;
+        const kind = Journal.recordType(line.written()) orelse continue;
         if (!std.mem.eql(u8, kind, "cwd")) continue;
         if (Journal.parseLine(struct { cwd: []const u8 }, arena, line.written())) |parsed| {
             if (parsed.cwd.len > 0) last = try arena.dupe(u8, parsed.cwd);
@@ -717,7 +717,7 @@ fn searchFile(
             continue;
         }
 
-        const kind = kindPrefix(raw) orelse continue;
+        const kind = Journal.recordType(raw) orelse continue;
         const is_title = std.mem.eql(u8, kind, "title");
         const is_post = std.mem.eql(u8, kind, "post");
         const is_event = std.mem.eql(u8, kind, "event");
@@ -1054,7 +1054,7 @@ fn summarizeFileWithStat(
         } else {
             _ = reader.discardDelimiterInclusive('\n') catch break;
         }
-        const kind = kindPrefix(line.written()) orelse continue;
+        const kind = Journal.recordType(line.written()) orelse continue;
         if (std.mem.eql(u8, kind, "user")) {
             has_message = true;
             if (preview.len == 0) {
@@ -1117,14 +1117,6 @@ fn summarizeFileWithStat(
         .vars = vars_json,
         .locked = isLocked(io, dir, name),
     };
-}
-
-fn kindPrefix(line: []const u8) ?[]const u8 {
-    const start = "{\"type\":\"";
-    if (!std.mem.startsWith(u8, line, start)) return null;
-    const end = std.mem.findAnyPos(u8, line, start.len, "\"\\") orelse return null;
-    if (line[end] != '"') return null;
-    return line[start.len..end];
 }
 
 /// Extracts and JSON-unescapes a string field from a possibly truncated JSON
@@ -1626,6 +1618,32 @@ test "list reads the latest title record and clears it on an empty title" {
     try testing.expectEqualStrings("second prompt", items[1].preview);
     try testing.expectEqualStrings("", items[2].title);
     try testing.expectEqualStrings("untitled prompt", items[2].preview);
+}
+
+test "list reads records with their fields in another order" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, "proj");
+    const state = try Io.Dir.path.join(arena, &.{ base, "state" });
+    const proj = try Io.Dir.path.join(arena, &.{ base, "proj" });
+    const dir = try openDir(io, state, proj);
+    defer dir.close(io);
+    const sid = "20260102T010000-00000001";
+    try dir.writeFile(io, .{ .sub_path = sid ++ Journal.extension, .data = "{\"id\":\"" ++ sid ++
+        "\",\"version\":1,\"type\":\"session\",\"cwd\":\"/\",\"time\":0}\n" ++
+        "{\"text\":\"a prompt\",\"time\":1,\"parent\":null,\"id\":0,\"type\":\"user\"}\n" ++
+        "{\"id\":1,\"parent\":0,\"time\":2,\"title\":\"a title\",\"type\":\"title\"}\n" });
+
+    const items = try list(testing.allocator, io, state, proj);
+    defer freeSummaries(testing.allocator, items);
+    try testing.expectEqual(1, items.len);
+    try testing.expectEqualStrings("a title", items[0].title);
+    try testing.expectEqualStrings("a prompt", items[0].preview);
 }
 
 test "findSessionCwd locates a saved session across project directories" {

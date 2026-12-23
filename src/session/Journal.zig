@@ -1245,31 +1245,42 @@ fn scanLineMeta(arena: Allocator, line: []const u8) ParseError!LineMeta {
     return .{ .tag = recordTag(raw.type), .id = raw.id, .parent = raw.parent };
 }
 
+/// Returns null when `line` is cut before one of the fields, or a field needs a full parse.
 fn scanPrefixMeta(line: []const u8) ?LineMeta {
-    const type_prefix = "{\"type\":\"";
-    if (!std.mem.startsWith(u8, line, type_prefix)) return null;
-    const kind_end = std.mem.findAnyPos(u8, line, type_prefix.len, "\"\\") orelse return null;
-    if (line[kind_end] != '"') return null;
-    const tag = recordTag(line[type_prefix.len..kind_end]);
+    var fields: JsonFields = JsonFields.init(line) catch return null;
+    var kind: ?[]const u8 = null;
+    var id: ?u32 = null;
+    var parent: ??u32 = null;
+    while (fields.next() catch return null) |field| {
+        switch (std.meta.stringToEnum(std.meta.FieldEnum(LineMeta), field.name) orelse .tag) {
+            .tag => if (std.mem.eql(u8, field.name, "type")) {
+                kind = plainString(field.value) orelse return null;
+            },
+            .id => id = std.fmt.parseInt(u32, field.value, 10) catch return null,
+            .parent => parent = if (std.mem.eql(u8, field.value, "null"))
+                @as(?u32, null)
+            else
+                std.fmt.parseInt(u32, field.value, 10) catch return null,
+        }
+        return .{ .tag = recordTag(kind orelse continue), .id = id orelse continue, .parent = parent orelse continue };
+    }
+    return null;
+}
 
-    const id_prefix = ",\"id\":";
-    const after_kind = line[kind_end + 1 ..];
-    if (!std.mem.startsWith(u8, after_kind, id_prefix)) return null;
-    const id_rest = after_kind[id_prefix.len..];
-    const id_end = std.mem.findScalar(u8, id_rest, ',') orelse return null;
-    const id = std.fmt.parseInt(u32, id_rest[0..id_end], 10) catch return null;
+/// Returns the type of the record in `line`, which can be cut after the type.
+/// Returns null when `line` has no type or the type has an escape.
+pub fn recordType(line: []const u8) ?[]const u8 {
+    var fields: JsonFields = JsonFields.init(line) catch return null;
+    while (fields.next() catch return null) |field| {
+        if (std.mem.eql(u8, field.name, "type")) return plainString(field.value);
+    }
+    return null;
+}
 
-    const parent_prefix = ",\"parent\":";
-    const after_id = id_rest[id_end..];
-    if (!std.mem.startsWith(u8, after_id, parent_prefix)) return null;
-    const parent_rest = after_id[parent_prefix.len..];
-    const parent_end = std.mem.findAny(u8, parent_rest, ",}") orelse return null;
-    const parent_str = parent_rest[0..parent_end];
-    const parent: ?u32 = if (std.mem.eql(u8, parent_str, "null"))
-        null
-    else
-        std.fmt.parseInt(u32, parent_str, 10) catch return null;
-    return .{ .tag = tag, .id = id, .parent = parent };
+/// Returns the content of a JSON string without escapes, or null for another value.
+fn plainString(value: []const u8) ?[]const u8 {
+    if (value.len < 2 or value[0] != '"' or std.mem.findScalar(u8, value, '\\') != null) return null;
+    return value[1 .. value.len - 1];
 }
 
 /// Reads the text of a session file. `arena` owns the result. Drops a last
@@ -2968,16 +2979,8 @@ fn parseBranched(
     };
 }
 
-/// The type of a record. A record starts with its type, so most lines need
-/// no parse to find it.
 fn kindOf(arena: Allocator, line: []const u8) ParseError![]const u8 {
-    const start = "{\"type\":\"";
-    if (std.mem.startsWith(u8, line, start)) {
-        if (std.mem.findAnyPos(u8, line, start.len, "\"\\")) |end| {
-            if (line[end] == '"') return line[start.len..end];
-        }
-    }
-    return (try parseLine(struct { type: []const u8 }, arena, line)).type;
+    return recordType(line) orelse (try parseLine(struct { type: []const u8 }, arena, line)).type;
 }
 
 pub fn parseLine(comptime T: type, arena: Allocator, line: []const u8) ParseError!T {
