@@ -134,6 +134,14 @@ test("dialog_opened and finished runs send browser notifications only while the 
   assert.equal(sent[0].title, "Fix deploy");
   assert.equal(sent[0].body, "Approve deploy");
 
+  conn.connecting = "s1";
+  conn.handle({
+    method: "dialog_opened",
+    params: { id: 3, agent: "", activity: "Pick one", questions: [] },
+  });
+  assert.equal(sent[1].title, "Fix deploy");
+  sent.pop();
+
   conn.handle({
     method: "agent_updated",
     params: {

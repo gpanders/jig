@@ -407,7 +407,7 @@ export class Connection {
     if (this.dialogs.some((open) => open.id === dialog.id)) return;
     this.dialogs.push(dialog);
     if (!isPageHidden()) return;
-    const target = dialog.agent ?? this.root;
+    const target = dialog.agent || this.root;
     const body = dialog.activity || dialog.questions[0]?.text.text || "Waiting for your input";
     sendBrowserNotification(this.#titleFor(target), body, {
       tag: `dialog:${this.root}:${dialog.id}`,
