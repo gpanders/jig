@@ -13,6 +13,7 @@ const dialogs = @import("../../protocol/dialog.zig");
 const editors = @import("../editor.zig");
 const tui_icons = @import("../icons.zig");
 const ui_spinner = @import("../spinner.zig");
+const border = @import("border.zig");
 const keycaps = @import("keycaps.zig");
 const surfaceText = @import("testing.zig").surfaceText;
 const view_text = @import("text.zig");
@@ -1234,6 +1235,12 @@ const Drawer = struct {
         return self.line(seg, width);
     }
 
+    fn drawBorder(self: *Drawer, surface: *vxfw.Surface, dividers: []const u16) Allocator.Error!void {
+        const icons = if (self.dialogs) |set| set.icons else null;
+        const palette: *const ui_spinner.Palette = if (self.dialogs) |set| set.palette else &.{};
+        try border.draw(self.ctx, surface, self.theme, palette, icons, dividers);
+    }
+
     fn boxSections(
         self: *Drawer,
         title: []const u8,
@@ -1249,28 +1256,19 @@ const Drawer = struct {
         }
         const total_rows = inner_rows + 2;
         var surface = try self.blank(width, total_rows);
-        view_text.drawBorder(&surface, .{ "╭", "╮", "╰", "╯" }, self.theme.border);
+        const dividers = try arena.alloc(u16, sections.len -| 1);
+        var divider: u16 = 1;
+        for (dividers, sections[0..dividers.len]) |*at, section| {
+            divider += section.size.height;
+            at.* = divider;
+            divider += 1;
+        }
+        try self.drawBorder(&surface, dividers);
 
         var children: std.ArrayList(vxfw.SubSurface) = .empty;
         var row: u16 = 1;
         for (sections, 0..) |section, idx| {
-            if (idx > 0) {
-                surface.writeCell(0, row, .{
-                    .char = .{ .grapheme = "\u{251c}", .width = 1 },
-                    .style = self.theme.border,
-                });
-                for (1..width - 1) |c| {
-                    surface.writeCell(@intCast(c), row, .{
-                        .char = .{ .grapheme = "\u{2500}", .width = 1 },
-                        .style = self.theme.border,
-                    });
-                }
-                surface.writeCell(width - 1, row, .{
-                    .char = .{ .grapheme = "\u{2524}", .width = 1 },
-                    .style = self.theme.border,
-                });
-                row += 1;
-            }
+            if (idx > 0) row += 1;
             const col = (width - section.size.width) / 2;
             try children.append(arena, .{ .origin = .{ .row = row, .col = col }, .surface = section });
             row += section.size.height;
@@ -1829,7 +1827,7 @@ const Drawer = struct {
         const arena = self.ctx.arena;
         const rows = child.size.height + 2;
         var surface = try self.blank(width, rows);
-        view_text.drawBorder(&surface, .{ "╭", "╮", "╰", "╯" }, self.theme.border);
+        try self.drawBorder(&surface, &.{});
         var children: std.ArrayList(vxfw.SubSurface) = .empty;
         try children.append(arena, .{ .origin = .{ .row = 1, .col = 2 }, .surface = child });
         if (title.len > 0 and width > 6) {

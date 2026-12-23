@@ -75,6 +75,69 @@ const Key = struct {
     }
 };
 
+pub const BorderPart = enum {
+    top_left,
+    top_right,
+    bottom_left,
+    bottom_right,
+    top,
+    bottom,
+    left,
+    right,
+    divider,
+    divider_left,
+    divider_right,
+};
+
+fn borderPixels(
+    gpa: Allocator,
+    part: BorderPart,
+    line: [3]u8,
+    fill: [3]u8,
+    cell: vxfw.Size,
+) Allocator.Error![]u8 {
+    const pixels = try gpa.alloc(u8, @as(usize, cell.width) * cell.height * 4);
+    const w: f32 = @floatFromInt(cell.width);
+    const h: f32 = @floatFromInt(cell.height);
+    const thickness = @max(1, @round(h / 16));
+    const mid_x = @floor((w - thickness) / 2) + thickness / 2;
+    const mid_y = @floor((h - thickness) / 2) + thickness / 2;
+    const flip_x = part == .top_right or part == .bottom_right or part == .right or part == .divider_right;
+    const flip_y = part == .bottom_left or part == .bottom_right or part == .bottom;
+    const radius = @min(w, h) / 2;
+    for (0..cell.height) |row| for (0..cell.width) |col| {
+        const px = @as(f32, @floatFromInt(col)) + 0.5;
+        const py = @as(f32, @floatFromInt(row)) + 0.5;
+        const x = if (flip_x) mid_x - px else px - mid_x;
+        const y = if (flip_y) mid_y - py else py - mid_y;
+        const inside = switch (part) {
+            .top_left, .top_right, .bottom_left, .bottom_right => if (x < radius and y < radius)
+                radius - std.math.hypot(radius - x, radius - y)
+            else
+                @min(x, y),
+            .top, .bottom => y,
+            .left, .right, .divider_left, .divider_right => x,
+            .divider => std.math.floatMax(f32),
+        };
+        const fill_alpha = std.math.clamp(inside + 0.5, 0, 1);
+        const line_distance = switch (part) {
+            .divider => @abs(y),
+            .divider_left, .divider_right => if (x > 0) @min(@abs(x), @abs(y)) else @abs(x),
+            else => @abs(inside),
+        };
+        const line_alpha = std.math.clamp(thickness / 2 - line_distance + 0.5, 0, 1);
+        const alpha = line_alpha + fill_alpha * (1 - line_alpha);
+        const out = pixels[(row * cell.width + col) * 4 ..][0..4];
+        for (out[0..3], line, fill) |*channel, l, f| {
+            const mixed = @as(f32, @floatFromInt(l)) * line_alpha +
+                @as(f32, @floatFromInt(f)) * fill_alpha * (1 - line_alpha);
+            channel.* = if (alpha > 0) @intFromFloat(@round(mixed / alpha)) else 0;
+        }
+        out[3] = @intFromFloat(@round(alpha * 255));
+    };
+    return pixels;
+}
+
 const EntryKind = enum {
     static,
     spinner,
@@ -361,6 +424,56 @@ pub const Icons = struct {
             .rgba = raster.pixels,
         });
         return .{ .id = id, .cols = cols, .rows = rows };
+    }
+
+    /// Returns one cell of a box border. The line has the `line` color. The inside of the box has the
+    /// `fill` color, and the outside is transparent.
+    pub fn resolveBorder(
+        self: *Icons,
+        part: BorderPart,
+        line: [3]u8,
+        fill: [3]u8,
+        cell_size: vxfw.Size,
+    ) Allocator.Error!?Placement {
+        if (!self.enabled) return null;
+        const cell = effectiveCell(cell_size);
+        if (self.entries.items.len > 0 and
+            (self.cell_size.width != cell.width or self.cell_size.height != cell.height))
+        {
+            self.clearEntries();
+        }
+        self.cell_size = cell;
+        for (self.entries.items) |entry| {
+            if (entry.kind == .static and
+                entry.key.matchesTransition(@tagName(part), line, "border", fill, cell.width, cell.height))
+            {
+                return .{ .id = entry.id, .cols = 1, .rows = 1 };
+            }
+        }
+        if (self.entries.items.len >= max_entries) self.clearEntries();
+
+        const pixels = try borderPixels(self.gpa, part, line, fill, cell);
+        errdefer self.gpa.free(pixels);
+        const name = try self.gpa.dupe(u8, @tagName(part));
+        errdefer self.gpa.free(name);
+        const to_name = try self.gpa.dupe(u8, "border");
+        errdefer self.gpa.free(to_name);
+        const id = try self.ids.next(self.gpa);
+        try self.appendEntry(.{
+            .id = id,
+            .key = .{
+                .name = name,
+                .rgb = line,
+                .to_name = to_name,
+                .to_rgb = fill,
+                .width = cell.width,
+                .height = cell.height,
+            },
+            .px_w = cell.width,
+            .px_h = cell.height,
+            .rgba = pixels,
+        });
+        return .{ .id = id, .cols = 1, .rows = 1 };
     }
 
     fn rasterizeFrameSeries(
@@ -2040,4 +2153,31 @@ test "Icons.deinit releases active and retired image ids in vaxis" {
     }
     const cells = [_]vaxis.Cell{.{ .image = .{ .img_id = id, .options = .{} } }};
     try testing.expectEqual(@as(usize, 0), fixture.show(&cells).len);
+}
+
+test "a border cell is transparent outside the box and has the fill color inside" {
+    var icons: Icons = .init(testing.allocator);
+    defer icons.deinit();
+    const line = [3]u8{ 200, 100, 50 };
+    const fill = [3]u8{ 10, 20, 30 };
+    const cell: vxfw.Size = .{ .width = 10, .height = 20 };
+    const last = cell.width - 1;
+    for ([_]struct { BorderPart, u16, u16 }{
+        .{ .left, 0, last },
+        .{ .right, last, 0 },
+        .{ .divider_left, 0, last },
+        .{ .divider_right, last, 0 },
+    }) |case| {
+        const part, const outside, const inside = case;
+        const placed = (try icons.resolveBorder(part, line, fill, cell)).?;
+        const pixels = for (icons.entries.items) |entry| {
+            if (entry.id == placed.id) break entry.rgba;
+        } else return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(u8, 0), pixels[outside * 4 + 3]);
+        try testing.expectEqualSlices(u8, &(fill ++ [1]u8{255}), pixels[inside * 4 ..][0..4]);
+        const middle = 4 * 4;
+        try testing.expectEqualSlices(u8, &(line ++ [1]u8{255}), pixels[middle..][0..4]);
+        const again = (try icons.resolveBorder(part, line, fill, cell)).?;
+        try testing.expectEqual(placed.id, again.id);
+    }
 }

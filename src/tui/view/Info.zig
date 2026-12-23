@@ -9,9 +9,9 @@ const vxfw = vaxis.vxfw;
 
 const ui_icons = @import("../icons.zig");
 const ui_spinner = @import("../spinner.zig");
+const border = @import("border.zig");
 const CopyButton = @import("copy_button.zig");
 const surfaceText = @import("testing.zig").surfaceText;
-const view_text = @import("text.zig");
 const themes = @import("theme.zig");
 const Theme = themes.Theme;
 
@@ -200,7 +200,6 @@ pub fn draw(
     var body: std.ArrayList(vxfw.SubSurface) = .empty;
     var hits: std.ArrayList(Button) = .empty;
     const copies = self.hasCopies();
-    const use_icons = icons != null;
     var row = try self.drawFields(ctx, owner, theme, palette, icons, inner, body_max, copies, &body, &hits);
     row = try self.drawTables(ctx, theme, inner, body_max, row, &body);
 
@@ -214,7 +213,8 @@ pub fn draw(
         height,
         body_height,
         copies,
-        use_icons,
+        palette,
+        icons,
         body.items,
     );
 
@@ -358,23 +358,16 @@ fn drawFrame(
     height: u16,
     body_height: u16,
     copies: bool,
-    use_icons: bool,
+    palette: *const ui_spinner.Palette,
+    icons: ?*ui_icons.Icons,
     body: []const vxfw.SubSurface,
 ) Allocator.Error!vxfw.Surface {
     const arena = ctx.arena;
     const inner = width - 4;
     var surface = try vxfw.Surface.init(arena, owner, .{ .width = width, .height = height });
     @memset(surface.buffer, .{ .char = .{ .grapheme = " ", .width = 1 } });
-    view_text.drawBorder(&surface, .{ "╭", "╮", "╰", "╯" }, theme.border);
     const rule = body_height + 1;
-    surface.writeCell(0, rule, .{ .char = .{ .grapheme = "\u{251c}", .width = 1 }, .style = theme.border });
-    for (1..width - 1) |col| {
-        surface.writeCell(@intCast(col), rule, .{
-            .char = .{ .grapheme = "\u{2500}", .width = 1 },
-            .style = theme.border,
-        });
-    }
-    surface.writeCell(width - 1, rule, .{ .char = .{ .grapheme = "\u{2524}", .width = 1 }, .style = theme.border });
+    try border.draw(ctx, &surface, theme, palette, icons, &.{rule});
 
     var children: std.ArrayList(vxfw.SubSurface) = .empty;
     for (body) |child| {
@@ -384,7 +377,7 @@ fn drawFrame(
             .surface = child.surface,
         });
     }
-    const footer_text = if (copies) (if (use_icons) hint_copy_icon else hint_copy) else hint_close;
+    const footer_text = if (copies) (if (icons != null) hint_copy_icon else hint_copy) else hint_close;
     const footer = try line(ctx, &.{.{ .text = footer_text, .style = theme.role(.hint) }}, inner);
     try children.append(arena, .{ .origin = .{ .row = rule + 1, .col = 2 }, .surface = footer });
     if (self.title.len > 0) {

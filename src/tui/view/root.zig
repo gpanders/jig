@@ -15,6 +15,7 @@ const tui_icons = @import("../icons.zig");
 const images = @import("../images.zig");
 const tui_options = @import("../options.zig");
 const Look = tui_options.Look;
+const ui_spinner = @import("../spinner.zig");
 const transcripts = @import("../transcript.zig");
 const dialog_view = @import("dialog.zig");
 const gutters = @import("gutter.zig");
@@ -3218,11 +3219,85 @@ test "an image shows behind the rounded ends of a pill" {
     try draw_state.redraw();
 
     const pill = draw_state.view.pill orelse return error.TestUnexpectedResult;
-    const start = @as(usize, pill.row) * draw_state.fixture.screen.width + pill.col;
     const stacked = draw_state.fixture.screen.stacked;
     try testing.expectEqual(@as(usize, 2), stacked.items().len);
-    try testing.expect(stacked.get(start) != null);
-    try testing.expect(stacked.get(start + pill.width - 1) != null);
+    try testing.expect(stacked.get(pill.row, pill.col) != null);
+    try testing.expect(stacked.get(pill.row, pill.col + pill.width - 1) != null);
+}
+
+test "a picture shows behind the border of a popup and not over its title" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 30, 120);
+    defer draw_state.deinit();
+    var icons: tui_icons.Icons = .init(testing.allocator);
+    defer icons.deinit();
+    draw_state.screen.icons = &icons;
+    const palette: ui_spinner.Palette = .{ .bg = .{ 1, 2, 3 } };
+    draw_state.screen.palette = &palette;
+
+    var header: [24]u8 = undefined;
+    @memcpy(header[0..8], "\x89PNG\r\n\x1a\n");
+    std.mem.writeInt(u32, header[8..12], 13, .big);
+    @memcpy(header[12..16], "IHDR");
+    std.mem.writeInt(u32, header[16..20], 1000, .big);
+    std.mem.writeInt(u32, header[20..24], 400, .big);
+    var encoded: [32]u8 = undefined;
+    const png_b64 = std.base64.standard.Encoder.encode(&encoded, &header);
+    const img = try content.imagePart(arena, images.mime_png, png_b64, "Wide preview");
+    const parts = try content.dupeBody(testing.allocator, &.{img});
+    draw_state.transcript.apply(.{ .display = .{ .parts = parts, .time = 1 } });
+
+    var set: dialog_view.Dialogs = .init(testing.allocator);
+    defer set.deinit();
+    set.icons = &icons;
+    set.palette = &palette;
+    var info: Info = .init(testing.allocator);
+    defer info.deinit();
+    const Popup = enum { dialog, info, key_hints };
+    for (std.enums.values(Popup)) |popup| {
+        switch (popup) {
+            .dialog => {
+                draw_state.screen.dialogs = &set;
+                try set.show(try (dialog_view.Dialog{
+                    .id = 2,
+                    .questions = &.{.{ .header = "Title", .options = &.{.{ .label = "One" }} }},
+                }).dupe(testing.allocator), .command_palette);
+            },
+            .info => {
+                draw_state.screen.dialogs = null;
+                draw_state.screen.info = &info;
+                try info.show("Title", &.{.{ .label = "Name:", .value = "One" }}, &.{});
+            },
+            .key_hints => {
+                draw_state.screen.info = null;
+                draw_state.screen.key_hints_prefix = "Title";
+                draw_state.screen.key_hints = &.{
+                    .{ .key = "a", .label = "The first long label" },
+                    .{ .key = "b", .label = "The second long label" },
+                    .{ .key = "c", .label = "The third long label" },
+                };
+            },
+        }
+        try draw_state.redraw();
+
+        const screen = &draw_state.fixture.screen;
+        try testing.expect(screen.stacked.items().len > 0);
+        const row, const col = for (0..30) |row| {
+            const text = try draw_state.fixture.row(@intCast(row), arena);
+            const at = std.mem.find(u8, text, "Title") orelse continue;
+            break .{ row, try std.unicode.utf8CountCodepoints(text[0..at]) };
+        } else return error.TestUnexpectedResult;
+        for (screen.stacked.items()) |entry| {
+            const area = entry.area();
+            const over_title = area.row <= row and row < area.row + area.rows and
+                area.col < col + "Title".len and col < area.col + area.cols;
+            try testing.expect(!over_title);
+        }
+    }
 }
 
 test "a screen with more than 65535 cells draws" {

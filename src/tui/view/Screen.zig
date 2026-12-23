@@ -13,6 +13,7 @@ const tui_options = @import("../options.zig");
 const Look = tui_options.Look;
 const ui_spinner = @import("../spinner.zig");
 const transcripts = @import("../transcript.zig");
+const border = @import("border.zig");
 const dialog_view = @import("dialog.zig");
 const Info = @import("Info.zig");
 const keycaps = @import("keycaps.zig");
@@ -926,9 +927,14 @@ fn drawKeyHints(
     const box_h: u16 = @intCast(grid.rows + 2);
     var box = try vxfw.Surface.init(arena, self.widget(), .{ .width = box_w, .height = box_h });
     @memset(box.buffer, .{ .char = .{ .grapheme = " ", .width = 1 } });
-    writePopupBorders(&box, ctx, title_text, self.theme.border, self.theme.role(.hint));
-    if (title_rendered) |tr| {
-        if (box_w > 4) keycaps.applySpans(&box, 2, 0, box_w - 2, tr.spans);
+    try border.draw(ctx, &box, &self.theme, self.palette, self.icons, &.{});
+    if (title_text.len > 0 and box_w > 4) {
+        const width = @min(title_w + 2, box_w - 2);
+        var title = try vxfw.Surface.init(arena, self.widget(), .{ .width = width, .height = 1 });
+        @memset(title.buffer, .{ .char = .{ .grapheme = " ", .width = 1 } });
+        view_text.writeClipped(&title, ctx, 1, 0, width - 1, title_text, self.theme.role(.hint));
+        if (title_rendered) |tr| keycaps.applySpans(&title, 1, 0, width - 1, tr.spans);
+        box.children = try arena.dupe(vxfw.SubSurface, &.{.{ .origin = .{ .row = 0, .col = 1 }, .surface = title }});
     }
     const inner_max = box_w - 2;
     var col_x: u16 = 2;
@@ -955,33 +961,6 @@ fn drawKeyHints(
         .surface = box,
         .z_index = 1,
     };
-}
-
-fn writePopupBorders(
-    box: *vxfw.Surface,
-    ctx: vxfw.DrawContext,
-    title: []const u8,
-    style: vaxis.Style,
-    title_style: vaxis.Style,
-) void {
-    const w = box.size.width;
-    view_text.drawBorder(box, .{ "┌", "┐", "└", "┘" }, style);
-    if (title.len > 0 and w > 4) {
-        box.writeCell(1, 0, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
-        var col: u16 = 2;
-        var iter = ctx.graphemeIterator(title);
-        while (iter.next()) |grapheme| {
-            const bytes = grapheme.bytes(title);
-            const gw: u16 = @intCast(@max(ctx.stringWidth(bytes), 1));
-            if (col + gw + 1 >= w) break;
-            box.writeCell(col, 0, .{
-                .char = .{ .grapheme = bytes, .width = @intCast(gw) },
-                .style = title_style,
-            });
-            col += gw;
-        }
-        if (col < w - 1) box.writeCell(col, 0, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
-    }
 }
 
 /// Redraws while spinners show. Each spinner picks its frame from the time

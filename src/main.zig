@@ -790,6 +790,7 @@ test {
     _ = @import("tui/chrome.zig");
     _ = @import("tui/view/row.zig");
     _ = @import("tui/view/tab_bar.zig");
+    _ = @import("tui/view/border.zig");
     _ = @import("tui/view/dialog.zig");
     _ = @import("tui/view/Info.zig");
     _ = @import("tui/view/root.zig");
