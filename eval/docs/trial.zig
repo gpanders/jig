@@ -64,11 +64,11 @@ test "a trial keeps the agent's journal, its work, and the result of the check" 
     const out = try a.print("{s}/out", .{root});
     const plan = try parse(1, &.{ "--model=fake", "--reviewer=fake", try helpers.builtJig(a, io) });
     const result = try one(a, io, &env, plan, .client, out, 0);
+    if (result.failure) |failure| try std.testing.expectEqualStrings("", failure);
     const reviewed = try review(a, io, &env, plan, .client, out, 0);
     try std.testing.expectEqualStrings("BadReview", reviewed.failure.?);
     try std.testing.expectEqual(null, reviewed.review);
     try Dir.cwd().access(io, try a.print("{s}/{s}", .{ out, review_name }), .{});
-    try std.testing.expectEqual(null, result.failure);
     try std.testing.expect(!result.success);
     const sessions = try a.print("{s}/.local/state/jig/sessions", .{root});
     var kept = try Dir.cwd().openDir(io, sessions, .{ .iterate = true });
