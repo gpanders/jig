@@ -1462,7 +1462,7 @@ const builtins: std.StaticStringMap([]const u8) = .initComptime(.{
         "<svg viewBox=\"0 0 24 24\" fill=\"currentColor\">" ++
             "<rect x=\"4.5\" y=\"4.5\" width=\"15\" height=\"15\" rx=\"2.5\"/></svg>",
     },
-    .{ "background", "M7 7L17 17M17 7V17H7" },
+    .{ "background", "M9 6L15 12L9 18L3 12ZM15 6L21 12L15 18" },
     .{ "open", "M14 4H20V10M10 14L20 4M19 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5" },
     .{ "terminal", "M4 17L10 11L4 5M12 19H20" },
     .{

@@ -81,7 +81,7 @@
 
   function actionIcon(name: string): "stop" | "background" | null {
     if (name === "tool.stop") return "stop";
-    if (name === "tool.background") return "background";
+    if (name === "tool.background" && resolveIcon("background", app.options.icons)) return "background";
     return null;
   }
 </script>
@@ -148,10 +148,7 @@
               <rect x="5" y="5" width="14" height="14" rx="2.5" fill="currentColor" />
             </svg>
           {:else if icon === "background"}
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="3" y="3" width="11" height="11" rx="2" />
-              <path d="M14 10h5a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-7a2 2 0 0 1-2-2v-5" />
-            </svg>
+            <Icon name="background" />
           {:else}
             {action.label}
           {/if}
@@ -217,7 +214,7 @@
   .actions :global(time) { margin-left: 4px; padding-left: 0; }
   .actions > button:not(.icon-button) { font-size: var(--smaller); padding: 0 7px; }
   .row-action { padding: 3px; }
-  .row-action svg { width: 11px; height: 11px; }
+  .row-action :global(svg) { width: 11px; height: 11px; }
   .row-action.stop:hover { color: var(--error); }
   .toggle[aria-expanded="true"] .call { white-space: normal; overflow-wrap: anywhere; }
   .body {

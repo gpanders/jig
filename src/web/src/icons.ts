@@ -47,7 +47,7 @@ export const BUILTIN_ICONS: Readonly<Record<string, string>> = {
   maximize: "M14 4H20V10M20 4L13.5 10.5M10 20H4V14M4 20L10.5 13.5",
   minimize: "M4 14H10V20M10 14L4 20M20 10H14V4M14 10L20 4",
   stop: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="4.5" y="4.5" width="15" height="15" rx="2.5"/></svg>',
-  background: "M7 7L17 17M17 7V17H7",
+  background: "M9 6L15 12L9 18L3 12ZM15 6L21 12L15 18",
   open: "M14 4H20V10M10 14L20 4M19 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5",
   terminal: "M4 17L10 11L4 5M12 19H20",
   file: svg24(
