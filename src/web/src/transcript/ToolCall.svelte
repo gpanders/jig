@@ -183,7 +183,7 @@
   .toggle {
     border: 0;
     border-radius: 0;
-    padding: 4px 0;
+    padding: 2px 0;
     color: var(--muted);
     text-align: left;
     display: flex;
@@ -223,5 +223,5 @@
     gap: 6px;
   }
   .card { border: 1px solid var(--line); border-radius: 8px; overflow: clip; }
-  .children { display: flex; flex-direction: column; gap: 4px; }
+  .children { display: flex; flex-direction: column; gap: 2px; }
 </style>

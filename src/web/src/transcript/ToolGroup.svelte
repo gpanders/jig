@@ -68,7 +68,7 @@
   .toggle {
     border: 0;
     border-radius: 0;
-    padding: 4px 0;
+    padding: 2px 0;
     color: var(--muted);
     text-align: left;
     display: flex;
@@ -80,5 +80,5 @@
   .running { color: var(--accent); }
   .failed { color: var(--error); }
   .calls { margin-left: 16px; }
-  .calls, .flat { display: flex; flex-direction: column; gap: 4px; }
+  .calls, .flat { display: flex; flex-direction: column; gap: 2px; }
 </style>
