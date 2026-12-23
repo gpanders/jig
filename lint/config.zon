@@ -152,6 +152,10 @@
         },
     },
     .test_io = .{ .root = "src" },
+    .temp_dirs = .{
+        .root = "src",
+        .calls = .{ "builtJig", "Socket.listen", "UnixAddress.init", "unixAddress" },
+    },
     .ignores = .{
         .root = "src",
         .data = "lint/ignores.zon",
