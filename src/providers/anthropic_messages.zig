@@ -43,23 +43,66 @@ const stop_reasons: std.StaticStringMap(provider.Finish) = .initComptime(.{
 
 /// Writes the JSON body of a streaming Messages request with the full history.
 pub fn writeBody(scratch: Allocator, writer: *std.Io.Writer, request: provider.Request) chaining.Error!void {
-    return writeRequest(scratch, writer, request, .{});
+    const prepared_tools: PreparedTools = try .init(scratch, request);
+    const plan = try planThinking(scratch, request, prepared_tools, null);
+    return writeRequest(scratch, writer, request, prepared_tools, plan.keep, .{});
 }
 
-/// Writes the JSON body of a streaming Messages request. With threads enabled,
-/// continues the thread of the latest matching reply by sending only newer
-/// messages; otherwise starts a fresh thread.
+/// Writes the JSON body of a streaming Messages request. Tracks the content
+/// prefix digest so replayed thinking blocks whose prefix changed are omitted,
+/// and with threads enabled continues the latest matching thread reply.
 pub fn writeChainedBody(
     scratch: Allocator,
     writer: *std.Io.Writer,
     request: provider.Request,
     chain: *Chain,
 ) chaining.Error!void {
-    if (request.warm or !(request.model.anthropic.threads orelse false)) return writeBody(scratch, writer, request);
+    const prepared_tools: PreparedTools = try .init(scratch, request);
+    const plan = try planThinking(scratch, request, prepared_tools, chain.drop_thinking_from);
+    chain.prefix = plan.prefix;
+    if (request.warm or !(request.model.anthropic.threads orelse false)) {
+        return writeRequest(scratch, writer, request, prepared_tools, plan.keep, .{});
+    }
     const fixed = fixedDigest(request);
-    const start = try chaining.find(scratch, request, chain, link_kind, &fixed, writeHashed);
-    return writeRequest(scratch, writer, request, .{ .on = true, .previous = chain.previous, .start = start });
+    var start = try chaining.findWith(scratch, request, chain, link_kind, &fixed, plan.keep, writeHashed);
+    if (chain.previous.len > 0) for (request.messages[start..]) |message| {
+        if (message == .assistant and hasThreadLink(message.assistant, request.model)) {
+            chain.previous = "";
+            start = 0;
+            break;
+        }
+    };
+    return writeRequest(
+        scratch,
+        writer,
+        request,
+        prepared_tools,
+        plan.keep,
+        .{ .on = true, .previous = chain.previous, .start = start },
+    );
 }
+
+fn hasThreadLink(assistant: provider.Assistant, model: *const models.Entry) bool {
+    if (http.stateItems(assistant, model).len == 0) return false;
+    const state = assistant.state orelse return false;
+    return chaining.linkOf(state.json, link_kind) != null;
+}
+
+const PreparedTools = struct {
+    eager: bool,
+    selected: ?[]const ?[]const u8,
+
+    fn init(scratch: Allocator, request: provider.Request) Allocator.Error!PreparedTools {
+        const strict_tools = request.model.anthropic.strict_tools orelse true;
+        const eager = request.model.anthropic.eager_input_streaming orelse true;
+        const selected = if (strict_tools) blk: {
+            const raw_schemas = try scratch.alloc([]const u8, request.tools.count());
+            for (request.tools.values(), raw_schemas) |tool, *dst| dst.* = tool.parameters_json;
+            break :blk try strict.selectAnthropic(scratch, raw_schemas);
+        } else null;
+        return .{ .eager = eager, .selected = selected };
+    }
+};
 
 /// The request of a message thread.
 const Thread = struct {
@@ -70,10 +113,14 @@ const Thread = struct {
     start: usize = 0,
 };
 
+const Role = enum { user, assistant };
+
 fn writeRequest(
     scratch: Allocator,
     writer: *std.Io.Writer,
     request: provider.Request,
+    prepared_tools: PreparedTools,
+    keep_thinking: []const bool,
     thread: Thread,
 ) chaining.Error!void {
     var json: std.json.Stringify = .{ .writer = writer };
@@ -105,31 +152,30 @@ fn writeRequest(
         } else {
             try json.write(.{ .type = "create" });
         }
-        // The server applies it to the last block of each request.
         try json.objectField("cache_control");
         try json.write(ephemeral);
     }
     const continues = thread.previous.len > 0;
-    // Breakpoints after the system prompt, the newest reply and the last block cache the prompt as it grows.
     if (request.system.len > 0 and !continues) {
         try json.objectField("system");
         try json.write(.{.{ .type = "text", .text = request.system, .cache_control = ephemeral }});
     }
 
     const messages = request.messages[thread.start..];
+    const kept = keep_thinking[thread.start..];
     var last: ?usize = null;
     var newest_reply: ?usize = null;
     if (!thread.on) for (messages, 0..) |message, at| {
-        if (!hasContent(message, request.model)) continue;
+        if (!hasContent(scratch, message, request.model, kept[at])) continue;
         last = at;
         if (message == .assistant) newest_reply = at;
     };
     try json.objectField("messages");
     try json.beginArray();
-    var role: ?enum { user, assistant } = null;
+    var role: ?Role = null;
     for (messages, 0..) |message, at| {
-        if (!hasContent(message, request.model)) continue;
-        const wanted: @TypeOf(role) = if (message == .assistant) .assistant else .user;
+        if (!hasContent(scratch, message, request.model, kept[at])) continue;
+        const wanted: Role = if (message == .assistant) .assistant else .user;
         if (role != wanted) {
             if (role != null) {
                 try json.endArray();
@@ -138,11 +184,18 @@ fn writeRequest(
             role = wanted;
             try json.beginObject();
             try json.objectField("role");
-            try json.write(@tagName(wanted.?));
+            try json.write(@tagName(wanted));
             try json.objectField("content");
             try json.beginArray();
         }
-        try writeBlocks(&json, message, request.model, (!request.warm and at == last) or at == newest_reply);
+        try writeBlocks(
+            scratch,
+            &json,
+            message,
+            request.model,
+            kept[at],
+            (!request.warm and at == last) or at == newest_reply,
+        );
     }
     if (role != null) {
         try json.endArray();
@@ -151,23 +204,20 @@ fn writeRequest(
     try json.endArray();
 
     if (!continues) {
-        try writeTools(scratch, &json, request);
+        try writeTools(&json, request, prepared_tools);
     }
     try json.endObject();
 }
 
-fn writeTools(scratch: Allocator, json: *std.json.Stringify, request: provider.Request) chaining.Error!void {
-    const strict_tools = request.model.anthropic.strict_tools orelse true;
-    const eager = request.model.anthropic.eager_input_streaming orelse true;
-    const selected = if (strict_tools) blk: {
-        const raw_schemas = try scratch.alloc([]const u8, request.tools.count());
-        for (request.tools.values(), raw_schemas) |tool, *dst| dst.* = tool.parameters_json;
-        break :blk try strict.selectAnthropic(scratch, raw_schemas);
-    } else null;
+fn writeTools(
+    json: *std.json.Stringify,
+    request: provider.Request,
+    prepared: PreparedTools,
+) std.Io.Writer.Error!void {
     try json.objectField("tools");
     try json.beginArray();
     for (request.tools.keys(), request.tools.values(), 0..) |name, tool, index| {
-        const strict_json = if (selected) |sel| sel[index] else null;
+        const strict_json = if (prepared.selected) |sel| sel[index] else null;
         try json.beginObject();
         try json.objectField("name");
         try json.write(name);
@@ -177,7 +227,7 @@ fn writeTools(scratch: Allocator, json: *std.json.Stringify, request: provider.R
             try json.objectField("strict");
             try json.write(true);
         }
-        if (eager) {
+        if (prepared.eager) {
             try json.objectField("eager_input_streaming");
             try json.write(true);
         }
@@ -231,12 +281,14 @@ fn fixedDigest(request: provider.Request) [2 * Sha256.digest_length]u8 {
 }
 
 fn writeHashed(
-    _: Allocator,
+    keep_thinking: []const bool,
+    scratch: Allocator,
     json: *std.json.Stringify,
     message: provider.Message,
+    at: usize,
     model: *const models.Entry,
-) std.Io.Writer.Error!void {
-    return writeBlocks(json, message, model, false);
+) chaining.Error!void {
+    return writeBlocks(scratch, json, message, model, keep_thinking[at], false);
 }
 
 /// Whether an error response refuses the `previous_message_id` of a request
@@ -253,6 +305,29 @@ pub fn rejectsPrevious(status: std.http.Status, value: std.json.Value) bool {
     return false;
 }
 
+/// Returns the 0-based emitted message index when an HTTP 400 error rejects a
+/// replayed thinking block signature, or null otherwise.
+pub fn rejectsThinking(status: std.http.Status, value: std.json.Value) ?usize {
+    if (status != .bad_request) return null;
+    const text = switch (field(field(value, "error"), "message") orelse return null) {
+        .string => |s| s,
+        else => return null,
+    };
+    const is_binding = std.mem.find(u8, text, "bound to a different conversation") != null or
+        std.mem.find(u8, text, "Invalid `signature` in `thinking` block") != null;
+    if (!is_binding) return null;
+    return parseMessageIndex(text) orelse 0;
+}
+
+fn parseMessageIndex(text: []const u8) ?usize {
+    const marker = "messages.";
+    const start = (std.mem.find(u8, text, marker) orelse return null) + marker.len;
+    var end = start;
+    while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
+    if (end == start or end >= text.len or text[end] != '.') return null;
+    return std.fmt.parseInt(usize, text[start..end], 10) catch null;
+}
+
 fn field(value: ?std.json.Value, name: []const u8) ?std.json.Value {
     return switch (value orelse return null) {
         .object => |object| object.get(name),
@@ -260,34 +335,356 @@ fn field(value: ?std.json.Value, name: []const u8) ?std.json.Value {
     };
 }
 
-/// The thinking blocks that a reply keeps in its state.
-fn blocksOf(assistant: provider.Assistant, model: *const models.Entry) []const u8 {
-    const items = http.stateItems(assistant, model);
-    if (items.len == 0) return "";
-    const link = chaining.linkOf(assistant.state.?.json, link_kind) orelse return items;
-    return link.before;
+const StateItem = union(enum) {
+    thinking: []const u8,
+    text: TextRange,
+    tool_use: []const u8,
+    prefix: []const u8,
+    thread,
+
+    const TextRange = struct {
+        start: usize,
+        len: usize,
+    };
+};
+
+const StateItems = struct {
+    scratch: Allocator,
+    json: []const u8,
+    started: bool = false,
+    scanner: std.json.Scanner = undefined,
+
+    const RawItem = struct {
+        type: ?[]const u8 = null,
+        start: ?usize = null,
+        len: ?usize = null,
+        id: ?[]const u8 = null,
+        digest: ?[]const u8 = null,
+    };
+
+    fn init(scratch: Allocator, json: []const u8) StateItems {
+        return .{ .scratch = scratch, .json = json };
+    }
+
+    fn deinit(self: *StateItems) void {
+        if (self.started) self.scanner.deinit();
+        self.* = undefined;
+    }
+
+    fn next(self: *StateItems) ?StateItem {
+        if (!self.started) {
+            self.started = true;
+            self.scanner = .initCompleteInput(self.scratch, self.json);
+            if ((self.scanner.next() catch return null) != .array_begin) return null;
+        }
+        while (true) {
+            switch (self.scanner.peekNextTokenType() catch return null) {
+                .array_end => return null,
+                .object_begin => {},
+                else => return null,
+            }
+            const start = self.scanner.cursor;
+            self.scanner.skipValue() catch return null;
+            const raw = self.json[start..self.scanner.cursor];
+            const parsed = std.json.parseFromSliceLeaky(RawItem, self.scratch, raw, .{
+                .ignore_unknown_fields = true,
+            }) catch return null;
+            const kind = parsed.type orelse continue;
+            if (std.mem.eql(u8, kind, "thinking") or std.mem.eql(u8, kind, "redacted_thinking")) {
+                return .{ .thinking = raw };
+            }
+            if (std.mem.eql(u8, kind, "text")) {
+                const text_start = parsed.start orelse continue;
+                const text_len = parsed.len orelse continue;
+                if (text_len > 0) return .{ .text = .{ .start = text_start, .len = text_len } };
+                continue;
+            }
+            if (std.mem.eql(u8, kind, "tool_use")) {
+                if (parsed.id) |id| return .{ .tool_use = id };
+                continue;
+            }
+            if (std.mem.eql(u8, kind, "prefix")) {
+                if (parsed.digest) |digest| return .{ .prefix = digest };
+                continue;
+            }
+            if (std.mem.eql(u8, kind, "thread")) return .thread;
+        }
+    }
+};
+
+const ThinkingInfo = struct {
+    has_thinking: bool = false,
+    prefix: ?[]const u8 = null,
+};
+
+fn thinkingInfo(scratch: Allocator, assistant: provider.Assistant, model: *const models.Entry) ThinkingInfo {
+    if (http.stateItems(assistant, model).len == 0) return .{};
+    const state = assistant.state orelse return .{};
+    var items: StateItems = .init(scratch, state.json);
+    defer items.deinit();
+    var info: ThinkingInfo = .{};
+    while (items.next()) |item| switch (item) {
+        .thinking => info.has_thinking = true,
+        .prefix => |digest| info.prefix = digest,
+        else => {},
+    };
+    return info;
+}
+
+const ThinkingPlan = struct {
+    keep: []const bool,
+    prefix: [Sha256.digest_length]u8,
+};
+
+const EvalResult = struct {
+    prefix: [Sha256.digest_length]u8,
+    digested_matched: usize,
+    digested_mismatched_after_undigested: bool,
+};
+
+fn basePrefix(
+    request: provider.Request,
+    prepared_tools: PreparedTools,
+) std.Io.Writer.Error!Sha256 {
+    var seed: Sha256 = .init(.{});
+    chaining.hashPart(&seed, request.system);
+    var buffer: [1024]u8 = undefined;
+    var hashing: std.Io.Writer.Hashing(Sha256) = .initHasher(seed, &buffer);
+    var json: std.json.Stringify = .{ .writer = &hashing.writer };
+    try json.beginObject();
+    try writeTools(&json, request, prepared_tools);
+    try json.endObject();
+    try hashing.writer.flush();
+    return hashing.hasher;
+}
+
+fn hashHex(hash: Sha256) [2 * Sha256.digest_length]u8 {
+    var copy = hash;
+    var digest: [Sha256.digest_length]u8 = undefined;
+    copy.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn nextEmittedIndex(current_role: ?Role, current_index: usize, wanted: Role) usize {
+    const role = current_role orelse return 0;
+    return if (role == wanted) current_index else current_index + 1;
+}
+
+fn evalPrefix(
+    scratch: Allocator,
+    request: provider.Request,
+    base: Sha256,
+    drop_from: ?usize,
+    undigested_drop_from: ?usize,
+    undigested_indices: ?*std.ArrayList(usize),
+    keep_out: []bool,
+) chaining.Error!EvalResult {
+    var buffer: [1024]u8 = undefined;
+    var hashing: std.Io.Writer.Hashing(Sha256) = .initHasher(base, &buffer);
+    var emitted_role: ?Role = null;
+    var emitted_index: usize = 0;
+    var undigested_seen = false;
+    var digested_matched: usize = 0;
+    var digested_mismatched_after_undigested = false;
+    for (request.messages, 0..) |message, at| {
+        var keep = true;
+        if (message == .assistant) {
+            const info = thinkingInfo(scratch, message.assistant, request.model);
+            if (info.has_thinking) {
+                try hashing.writer.flush();
+                const msg_idx = nextEmittedIndex(emitted_role, emitted_index, .assistant);
+                if (info.prefix) |stored| {
+                    const current = hashHex(hashing.hasher);
+                    const explicitly_dropped = if (drop_from) |from| msg_idx == from else false;
+                    keep = !explicitly_dropped and std.mem.eql(u8, &current, stored);
+                    if (keep) {
+                        digested_matched += 1;
+                    } else if (undigested_seen) {
+                        digested_mismatched_after_undigested = true;
+                    }
+                } else {
+                    undigested_seen = true;
+                    if (undigested_indices) |list| try list.append(scratch, msg_idx);
+                    const cutoff = if (drop_from) |from|
+                        if (undigested_drop_from) |u| @min(from, u) else from
+                    else
+                        undigested_drop_from;
+                    keep = if (cutoff) |from| msg_idx < from else true;
+                }
+            }
+        }
+        keep_out[at] = keep;
+        if (!hasContent(scratch, message, request.model, keep)) continue;
+        const wanted: Role = if (message == .assistant) .assistant else .user;
+        if (emitted_role != wanted) {
+            try hashing.writer.flush();
+            if (emitted_role != null) emitted_index += 1;
+            emitted_role = wanted;
+            chaining.hashPart(&hashing.hasher, @tagName(wanted));
+        }
+        var json: std.json.Stringify = .{ .writer = &hashing.writer };
+        try json.beginArray();
+        try writeBlocks(scratch, &json, message, request.model, keep, false);
+        try json.endArray();
+    }
+    try hashing.writer.flush();
+    var digest: [Sha256.digest_length]u8 = undefined;
+    hashing.hasher.final(&digest);
+    return .{
+        .prefix = digest,
+        .digested_matched = digested_matched,
+        .digested_mismatched_after_undigested = digested_mismatched_after_undigested,
+    };
+}
+
+fn planThinking(
+    scratch: Allocator,
+    request: provider.Request,
+    prepared_tools: PreparedTools,
+    drop_from: ?usize,
+) chaining.Error!ThinkingPlan {
+    const base = try basePrefix(request, prepared_tools);
+    const keep = try scratch.alloc(bool, request.messages.len);
+    var undigested: std.ArrayList(usize) = .empty;
+    const first = try evalPrefix(scratch, request, base, drop_from, null, &undigested, keep);
+    if (drop_from == null and first.digested_mismatched_after_undigested) {
+        const alt = try scratch.alloc(bool, request.messages.len);
+        var idx = undigested.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            const candidate = try evalPrefix(scratch, request, base, null, undigested.items[idx], null, alt);
+            if (candidate.digested_matched > first.digested_matched) {
+                return .{ .keep = alt, .prefix = candidate.prefix };
+            }
+        }
+    }
+    return .{ .keep = keep, .prefix = first.prefix };
 }
 
 const ephemeral = .{ .type = "ephemeral" };
 
-fn hasContent(message: provider.Message, model: *const models.Entry) bool {
+fn hasContent(scratch: Allocator, message: provider.Message, model: *const models.Entry, keep_thinking: bool) bool {
     return switch (message) {
         .user => |prompt| prompt.text.len > 0 or prompt.images.len > 0,
-        .assistant => |assistant| assistant.text.len > 0 or assistant.tool_calls.len > 0 or blocksOf(
-            assistant,
-            model,
-        ).len > 0,
+        .assistant => |assistant| assistant.text.len > 0 or assistant.tool_calls.len > 0 or
+            (keep_thinking and thinkingInfo(scratch, assistant, model).has_thinking),
         .tool_result, .post, .summary => true,
     };
 }
 
+fn validTextRanges(items: []const StateItem, text: []const u8) usize {
+    var count: usize = 0;
+    var cursor: usize = 0;
+    for (items) |item| switch (item) {
+        .text => |range| {
+            if (range.start != cursor or range.len == 0 or range.len > text.len - cursor) return 0;
+            cursor += range.len;
+            count += 1;
+        },
+        else => {},
+    };
+    return if (count > 0 and cursor == text.len) count else 0;
+}
+
+fn writeToolUse(json: *std.json.Stringify, call: provider.ToolCall, cache: bool) std.Io.Writer.Error!void {
+    try json.beginObject();
+    try json.objectField("type");
+    try json.write("tool_use");
+    try json.objectField("id");
+    try writeId(json, call.id);
+    try json.objectField("name");
+    try json.write(call.name);
+    try json.objectField("input");
+    try json.print("{s}", .{http.argsObject(call.args_json)});
+    try cacheControl(json, cache);
+    try json.endObject();
+}
+
+fn writeAssistant(
+    scratch: Allocator,
+    json: *std.json.Stringify,
+    assistant: provider.Assistant,
+    model: *const models.Entry,
+    keep_thinking: bool,
+    cache: bool,
+) chaining.Error!void {
+    if (http.stateItems(assistant, model).len == 0) {
+        if (assistant.text.len > 0) {
+            try writeText(json, &.{assistant.text}, cache and assistant.tool_calls.len == 0);
+        }
+        for (assistant.tool_calls, 1..) |call, count| {
+            try writeToolUse(json, call, cache and count == assistant.tool_calls.len);
+        }
+        return;
+    }
+    const state = assistant.state orelse return;
+    var parsed_items: std.ArrayList(StateItem) = .empty;
+    var iter: StateItems = .init(scratch, state.json);
+    defer iter.deinit();
+    while (iter.next()) |item| try parsed_items.append(scratch, item);
+
+    const text_blocks = validTextRanges(parsed_items.items, assistant.text);
+    const use_text_markers = text_blocks > 0;
+    const total_text_blocks: usize = if (use_text_markers)
+        text_blocks
+    else
+        @intFromBool(assistant.text.len > 0);
+    const total_cacheable = total_text_blocks + assistant.tool_calls.len;
+    var cacheable_written: usize = 0;
+    var text_written = assistant.text.len == 0;
+    var calls_written: usize = 0;
+
+    for (parsed_items.items) |item| switch (item) {
+        .thinking => |raw| if (keep_thinking) {
+            try json.beginWriteRaw();
+            try json.writer.writeAll(raw);
+            json.endWriteRaw();
+        },
+        .text => |range| if (use_text_markers) {
+            cacheable_written += 1;
+            try writeText(
+                json,
+                &.{assistant.text[range.start..][0..range.len]},
+                cache and cacheable_written == total_cacheable,
+            );
+            text_written = true;
+        } else if (!text_written) {
+            cacheable_written += 1;
+            try writeText(json, &.{assistant.text}, cache and cacheable_written == total_cacheable);
+            text_written = true;
+        },
+        .tool_use => |id| if (calls_written < assistant.tool_calls.len and
+            std.mem.eql(u8, assistant.tool_calls[calls_written].id, id))
+        {
+            cacheable_written += 1;
+            try writeToolUse(
+                json,
+                assistant.tool_calls[calls_written],
+                cache and cacheable_written == total_cacheable,
+            );
+            calls_written += 1;
+        },
+        .prefix, .thread => {},
+    };
+    if (!text_written) {
+        cacheable_written += 1;
+        try writeText(json, &.{assistant.text}, cache and cacheable_written == total_cacheable);
+    }
+    for (assistant.tool_calls[calls_written..]) |call| {
+        cacheable_written += 1;
+        try writeToolUse(json, call, cache and cacheable_written == total_cacheable);
+    }
+}
+
 /// Writes the content blocks of `message`. With `cache`, its last block is a cache breakpoint.
 fn writeBlocks(
+    scratch: Allocator,
     json: *std.json.Stringify,
     message: provider.Message,
     model: *const models.Entry,
+    keep_thinking: bool,
     cache: bool,
-) std.Io.Writer.Error!void {
+) chaining.Error!void {
     switch (message) {
         .user => |prompt| {
             const sends = prompt.sendsImages(model);
@@ -310,7 +707,6 @@ fn writeBlocks(
             try json.objectField("content");
             if (provider.sendsImages(result, model)) {
                 try json.beginArray();
-                // An empty text block is an error.
                 if (result.text.len > 0) try json.write(.{ .type = "text", .text = result.text });
                 for (result.images) |image| try json.write(.{
                     .type = "image",
@@ -323,30 +719,7 @@ fn writeBlocks(
             try cacheControl(json, cache);
             try json.endObject();
         },
-        .assistant => |assistant| {
-            const blocks = blocksOf(assistant, model);
-            if (blocks.len > 0) {
-                try json.beginWriteRaw();
-                try json.writer.writeAll(blocks);
-                json.endWriteRaw();
-            }
-            if (assistant.text.len > 0) {
-                try writeText(json, &.{assistant.text}, cache and assistant.tool_calls.len == 0);
-            }
-            for (assistant.tool_calls, 1..) |call, count| {
-                try json.beginObject();
-                try json.objectField("type");
-                try json.write("tool_use");
-                try json.objectField("id");
-                try writeId(json, call.id);
-                try json.objectField("name");
-                try json.write(call.name);
-                try json.objectField("input");
-                try json.print("{s}", .{http.argsObject(call.args_json)});
-                try cacheControl(json, cache and count == assistant.tool_calls.len);
-                try json.endObject();
-            }
-        },
+        .assistant => |assistant| try writeAssistant(scratch, json, assistant, model, keep_thinking, cache),
     }
 }
 
@@ -438,6 +811,8 @@ pub const Parser = struct {
     id: std.ArrayList(u8) = .empty,
     /// A hash of the text that the sink got.
     text: Sha256 = .init(.{}),
+    /// Total bytes emitted to the sink across text blocks.
+    text_len: usize = 0,
 
     const Block = struct {
         kind: enum { text, thinking, redacted_thinking, tool_use, other },
@@ -446,6 +821,8 @@ pub const Parser = struct {
         /// The thinking, the redacted data or the tool input.
         content: std.ArrayList(u8) = .empty,
         signature: std.ArrayList(u8) = .empty,
+        text_start: usize = 0,
+        text_len: usize = 0,
         started: bool = false,
     };
 
@@ -511,7 +888,10 @@ pub const Parser = struct {
                 try block.name.appendSlice(self.gpa, start.name);
                 try block.signature.appendSlice(self.gpa, start.signature);
                 switch (block.kind) {
-                    .text => self.addText(start.text, out),
+                    .text => {
+                        block.text_start = self.text_len;
+                        self.addText(block, start.text, out);
+                    },
                     .thinking => if (start.thinking.len > 0) {
                         try block.content.appendSlice(self.gpa, start.thinking);
                         out.thinkingDelta(start.thinking);
@@ -533,7 +913,7 @@ pub const Parser = struct {
                 defer self.blocks.unlockPointers();
                 const block = &self.blocks.items[event.index];
                 if (std.mem.eql(u8, delta.type, "text_delta")) {
-                    self.addText(delta.text, out);
+                    self.addText(block, delta.text, out);
                 } else if (std.mem.eql(u8, delta.type, "thinking_delta")) {
                     try block.content.appendSlice(self.gpa, delta.thinking);
                     if (delta.thinking.len > 0) out.thinkingDelta(delta.thinking);
@@ -565,9 +945,11 @@ pub const Parser = struct {
         return false;
     }
 
-    fn addText(self: *Parser, text: []const u8, out: provider.StreamSink) void {
+    fn addText(self: *Parser, block: *Block, text: []const u8, out: provider.StreamSink) void {
         if (text.len == 0) return;
         self.text.update(text);
+        self.text_len += text.len;
+        block.text_len += text.len;
         out.textDelta(text);
     }
 
@@ -602,13 +984,41 @@ pub const Parser = struct {
         return digest;
     }
 
+    fn validToolBlock(arena: Allocator, block: Block, finish: provider.Finish) Allocator.Error!bool {
+        if (block.content.items.len == 0 or finish != .length) return true;
+        return std.json.validate(arena, block.content.items);
+    }
+
     /// Hands the usage, the thinking blocks as state and the tool calls to
     /// the sink and returns how the reply ended.
     pub fn end(self: *Parser, out: provider.StreamSink) provider.StreamError!provider.Finish {
-        // A reply that ended badly was billed too.
         self.usage.report(out);
         if (!self.stopped) return self.diagnostics.failRetryable("the stream ended before the reply finished", .{});
         const finish = self.finish orelse return self.diagnostics.fail("the reply ended without a stop reason", .{});
+        const arena = self.arena.allocator();
+
+        var has_thinking = false;
+        var needs_order = false;
+        var seen_text: usize = 0;
+        var seen_tool = false;
+        for (self.blocks.items) |block| switch (block.kind) {
+            .thinking => if (block.signature.items.len > 0) {
+                has_thinking = true;
+                if (seen_text > 0 or seen_tool) needs_order = true;
+            },
+            .redacted_thinking => {
+                has_thinking = true;
+                if (seen_text > 0 or seen_tool) needs_order = true;
+            },
+            .text => if (block.text_len > 0) {
+                seen_text += 1;
+                if (seen_text > 1 or seen_tool) needs_order = true;
+            },
+            .tool_use => if (try validToolBlock(arena, block, finish)) {
+                seen_tool = true;
+            },
+            .other => {},
+        };
 
         var state: std.Io.Writer.Allocating = .init(self.gpa);
         defer state.deinit();
@@ -617,16 +1027,26 @@ pub const Parser = struct {
         json.beginArray() catch return error.OutOfMemory;
         for (self.blocks.items) |block| {
             const written = switch (block.kind) {
-                // The API rejects thinking without its signature, which a cut-off reply lacks.
                 .thinking => if (block.signature.items.len == 0) continue else json.write(
                     .{ .type = "thinking", .thinking = block.content.items, .signature = block.signature.items },
                 ),
                 .redacted_thinking => json.write(.{ .type = "redacted_thinking", .data = block.content.items }),
-                else => continue,
+                .text => if (!needs_order or block.text_len == 0) continue else json.write(
+                    .{ .type = "text", .start = block.text_start, .len = block.text_len },
+                ),
+                .tool_use => if (!needs_order or !(try validToolBlock(arena, block, finish))) continue else json.write(
+                    .{ .type = "tool_use", .id = block.id.items },
+                ),
+                .other => continue,
             };
             written catch return error.OutOfMemory;
             kept = true;
         }
+        if (has_thinking) if (self.chain) |chain| if (chain.prefix) |digest| {
+            const hex = std.fmt.bytesToHex(digest, .lower);
+            json.write(.{ .type = "prefix", .digest = &hex }) catch return error.OutOfMemory;
+            kept = true;
+        };
         if (self.linkOf(finish, state.written()[1..])) |link| {
             var buffer: [256]u8 = undefined;
             if (chaining.writeLink(&buffer, link_kind, self.id.items, link)) |item| {
@@ -641,7 +1061,6 @@ pub const Parser = struct {
 
         self.blocks.lockPointers();
         defer self.blocks.unlockPointers();
-        const arena = self.arena.allocator();
         for (self.blocks.items) |block| {
             if (block.kind != .tool_use) continue;
             if (block.content.items.len > 0 and !(try std.json.validate(arena, block.content.items))) {
@@ -1589,4 +2008,290 @@ test "warm request keeps breakpoint on newest reply and omits tail breakpoint an
     try expectJson("{\"type\":\"ephemeral\"}", reply_block.get("cache_control").?);
     const ping_block = wire_messages[2].object.get("content").?.array.items[0].object;
     try testing.expectEqual(@as(?std.json.Value, null), ping_block.get("cache_control"));
+}
+
+test "interleaved thinking, text, and tool_use blocks replay in exact stream order" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    try testing.expectEqual(provider.Finish.tool_calls, try http.replay(Parser, &recorder,
+        \\data: {"type":"message_start","message":{"id":"msg_1"}}
+        \\
+        \\data: {"type":"content_block_start","index":0,
+        \\data: "content_block":{"type":"thinking","thinking":"","signature":"sig1"}}
+        \\
+        \\data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":"First. "}}
+        \\
+        \\data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"call_1","name":"read"}}
+        \\
+        \\data: {"type":"content_block_delta","index":2,
+        \\data: "delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a\"}"}}
+        \\
+        \\data: {"type":"content_block_start","index":3,
+        \\data: "content_block":{"type":"thinking","thinking":"next","signature":"sig2"}}
+        \\
+        \\data: {"type":"content_block_start","index":4,"content_block":{"type":"text","text":"Second."}}
+        \\
+        \\data: {"type":"content_block_start","index":5,"content_block":{"type":"tool_use","id":"call_2","name":"read"}}
+        \\
+        \\data: {"type":"content_block_delta","index":5,
+        \\data: "delta":{"type":"input_json_delta","partial_json":"{\"path\":\"b\"}"}}
+        \\
+        \\data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}
+        \\
+        \\data: {"type":"message_stop"}
+        \\
+        \\
+    ));
+    var state = recorder.state.?;
+    state.model = "fake/claude";
+    const messages = [_]provider.Message{
+        .{ .user = .{ .text = "go" } },
+        .{ .assistant = .{ .text = recorder.text.items, .tool_calls = recorder.calls.items, .state = state } },
+        .{ .tool_result = .{ .call_id = "call_1", .text = "A" } },
+        .{ .tool_result = .{ .call_id = "call_2", .text = "B" } },
+    };
+    const body = try http.bodyOf(
+        @This(),
+        arena,
+        .{ .system = "", .messages = &messages, .tools = .empty, .model = &test_model },
+    );
+    try expectJson(
+        "{\"role\":\"assistant\",\"content\":[" ++
+            "{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"sig1\"}," ++
+            "{\"type\":\"text\",\"text\":\"First. \"}," ++
+            "{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"read\",\"input\":{\"path\":\"a\"}}," ++
+            "{\"type\":\"thinking\",\"thinking\":\"next\",\"signature\":\"sig2\"}," ++
+            "{\"type\":\"text\",\"text\":\"Second.\"}," ++
+            "{\"type\":\"tool_use\",\"id\":\"call_2\",\"name\":\"read\",\"input\":{\"path\":\"b\"}," ++
+            "\"cache_control\":{\"type\":\"ephemeral\"}}]}",
+        body.get("messages").?.array.items[1],
+    );
+}
+
+test "thinking blocks whose prefix changed are omitted while unchanged earlier and later blocks stay" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tool_defs = try tools.definitionsOf(arena, &tools.builtin);
+
+    var threaded = test_model;
+    threaded.anthropic = .{ .threads = true };
+
+    var c1: Chain = .{};
+    c1.identify(test_url, &test_headers);
+    const turn1 = [_]provider.Message{.{ .user = .{ .text = "start" } }};
+    _ = try chainedBody(arena, .{
+        .system = "sys-v1",
+        .messages = &turn1,
+        .tools = tool_defs,
+        .model = &threaded,
+        .level = .high,
+    }, &c1);
+    var r1: Recorder = .{ .gpa = testing.allocator };
+    defer r1.deinit();
+    const s1 = (try chainedReply(&r1, &c1,
+        \\data: {"type":"message_start","message":{"id":"msg_1"}}
+        \\
+        \\data: {"type":"content_block_start","index":0,
+        \\data: "content_block":{"type":"thinking","thinking":"","signature":"sig1"}}
+        \\
+        \\data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call_1","name":"read"}}
+        \\
+        \\data: {"type":"content_block_delta","index":1,
+        \\data: "delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a\"}"}}
+        \\
+        \\data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}
+        \\
+        \\data: {"type":"message_stop"}
+        \\
+        \\
+    )).?;
+
+    var c2: Chain = .{};
+    c2.identify(test_url, &test_headers);
+    const turn2 = [_]provider.Message{
+        turn1[0],
+        .{ .assistant = .{ .text = "", .tool_calls = r1.calls.items, .state = s1 } },
+        .{ .tool_result = .{ .call_id = "call_1", .text = "A" } },
+        .{ .post = .{ .name = "progress.nudge", .text = "share an update" } },
+    };
+    _ = try chainedBody(arena, .{
+        .system = "sys-v1",
+        .messages = &turn2,
+        .tools = tool_defs,
+        .model = &threaded,
+        .level = .high,
+    }, &c2);
+    var r2: Recorder = .{ .gpa = testing.allocator };
+    defer r2.deinit();
+    const s2 = (try chainedReply(&r2, &c2,
+        \\data: {"type":"message_start","message":{"id":"msg_2"}}
+        \\
+        \\data: {"type":"content_block_start","index":0,
+        \\data: "content_block":{"type":"thinking","thinking":"","signature":"sig2"}}
+        \\
+        \\data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call_2","name":"read"}}
+        \\
+        \\data: {"type":"content_block_delta","index":1,
+        \\data: "delta":{"type":"input_json_delta","partial_json":"{\"path\":\"b\"}"}}
+        \\
+        \\data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}
+        \\
+        \\data: {"type":"message_stop"}
+        \\
+        \\
+    )).?;
+
+    var c3: Chain = .{};
+    c3.identify(test_url, &test_headers);
+    const turn3 = [_]provider.Message{
+        turn1[0],
+        turn2[1],
+        turn2[2],
+        .{ .assistant = .{ .text = "", .tool_calls = r2.calls.items, .state = s2 } },
+        .{ .tool_result = .{ .call_id = "call_2", .text = "B" } },
+    };
+    const b3 = try chainedBody(arena, .{
+        .system = "sys-v1",
+        .messages = &turn3,
+        .tools = tool_defs,
+        .model = &threaded,
+        .level = .high,
+    }, &c3);
+    try expectJson("{\"type\":\"create\"}", b3.get("thread").?);
+    const m3 = b3.get("messages").?.array.items;
+    try testing.expectEqual(@as(usize, 5), m3.len);
+    try expectJson(
+        "{\"role\":\"assistant\",\"content\":[" ++
+            "{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"sig1\"}," ++
+            "{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"read\",\"input\":{\"path\":\"a\"}}]}",
+        m3[1],
+    );
+    try expectJson(
+        "{\"role\":\"assistant\",\"content\":[" ++
+            "{\"type\":\"tool_use\",\"id\":\"call_2\",\"name\":\"read\",\"input\":{\"path\":\"b\"}}]}",
+        m3[3],
+    );
+
+    var r3: Recorder = .{ .gpa = testing.allocator };
+    defer r3.deinit();
+    const s3 = (try chainedReply(&r3, &c3,
+        \\data: {"type":"message_start","message":{"id":"msg_3"}}
+        \\
+        \\data: {"type":"content_block_start","index":0,
+        \\data: "content_block":{"type":"thinking","thinking":"","signature":"sig3"}}
+        \\
+        \\data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":"done"}}
+        \\
+        \\data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
+        \\
+        \\data: {"type":"message_stop"}
+        \\
+        \\
+    )).?;
+
+    const turn4 = turn3 ++ [_]provider.Message{
+        .{ .assistant = .{ .text = "done", .tool_calls = &.{}, .state = s3 } },
+        .{ .user = .{ .text = "more" } },
+    };
+    var c4_full: Chain = .{ .allowed = false };
+    c4_full.identify(test_url, &test_headers);
+    const b4 = try chainedBody(arena, .{
+        .system = "sys-v1",
+        .messages = &turn4,
+        .tools = tool_defs,
+        .model = &threaded,
+        .level = .low,
+    }, &c4_full);
+    const m4 = b4.get("messages").?.array.items;
+    try testing.expectEqualStrings(
+        "thinking",
+        m4[1].object.get("content").?.array.items[0].object.get("type").?.string,
+    );
+    try testing.expectEqualStrings(
+        "tool_use",
+        m4[3].object.get("content").?.array.items[0].object.get("type").?.string,
+    );
+    try testing.expectEqualStrings(
+        "thinking",
+        m4[5].object.get("content").?.array.items[0].object.get("type").?.string,
+    );
+
+    var c5: Chain = .{};
+    c5.identify(test_url, &test_headers);
+    const b5 = try chainedBody(arena, .{
+        .system = "sys-v2",
+        .messages = &turn4,
+        .tools = tool_defs,
+        .model = &threaded,
+        .level = .high,
+    }, &c5);
+    const m5 = b5.get("messages").?.array.items;
+    for ([_]usize{ 1, 3, 5 }) |idx| {
+        const first_type = m5[idx].object.get("content").?.array.items[0].object.get("type").?.string;
+        try testing.expect(!std.mem.eql(u8, first_type, "thinking"));
+    }
+
+    const thinking_only = [_]provider.Message{
+        turn1[0],
+        .{ .assistant = .{ .text = "", .tool_calls = &.{}, .state = s1 } },
+        .{ .user = .{ .text = "after" } },
+    };
+    const b6 = try http.bodyOf(@This(), arena, .{
+        .system = "sys-v2",
+        .messages = &thinking_only,
+        .tools = tool_defs,
+        .model = &test_model,
+    });
+    try expectJson(
+        "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"start\"}," ++
+            "{\"type\":\"text\",\"text\":\"after\",\"cache_control\":{\"type\":\"ephemeral\"}}]}]",
+        b6.get("messages").?,
+    );
+}
+
+test "rejectsThinking matches binding errors and extracts message index" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cases = [_]struct { std.http.Status, []const u8, ?usize }{
+        .{
+            .bad_request,
+            "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\"," ++
+                "\"message\":\"messages.3.content.0: Invalid `signature` in `thinking` block. " ++
+                "The block is bound to a different conversation.\"}}",
+            3,
+        },
+        .{
+            .bad_request,
+            "{\"error\":{\"message\":\"messages.12.content.1: Invalid `signature` in `thinking` block.\"}}",
+            12,
+        },
+        .{
+            .bad_request,
+            "{\"error\":{\"message\":\"Invalid `signature` in `thinking` block. " ++
+                "The block is bound to a different conversation.\"}}",
+            0,
+        },
+        .{
+            .bad_request,
+            "{\"error\":{\"message\":\"tools.18.custom.name: String should match pattern\"}}",
+            null,
+        },
+        .{
+            .internal_server_error,
+            "{\"error\":{\"message\":\"messages.3.content.0: Invalid `signature` in `thinking` block.\"}}",
+            null,
+        },
+    };
+    for (cases) |case| {
+        try testing.expectEqual(
+            case[2],
+            rejectsThinking(case[0], try std.json.parseFromSliceLeaky(std.json.Value, arena, case[1], .{})),
+        );
+    }
 }

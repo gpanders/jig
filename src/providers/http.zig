@@ -140,14 +140,28 @@ pub const Http = struct {
                     api,
                 )) return self.receiveAs(api, request, out, abort, diagnostics, progress, {}) else {
                     var chain: chaining.Chain = .{};
-                    return self.receiveAs(api, request, out, abort, diagnostics, progress, &chain) catch |err| {
-                        if (err != error.Provider or !chain.rejected) return err;
-                        // The server refused the stored reply before it generated anything,
-                        // so the full history goes once.
-                        chain.allowed = false;
-                        diagnostics.* = .{};
-                        return self.receiveAs(api, request, out, abort, diagnostics, progress, &chain);
-                    };
+                    while (true) {
+                        return self.receiveAs(api, request, out, abort, diagnostics, progress, &chain) catch |err| {
+                            if (err == error.Provider and chain.rejected and chain.allowed) {
+                                chain.allowed = false;
+                                chain.rejected = false;
+                                diagnostics.* = .{};
+                                continue;
+                            }
+                            if (err == error.Provider) if (chain.thinking_rejected) |from| {
+                                const next = if (chain.drop_thinking_from) |prev| @min(prev, from) else from;
+                                const narrowed = if (chain.drop_thinking_from) |prev| next < prev else true;
+                                if (narrowed) {
+                                    chain.drop_thinking_from = next;
+                                    chain.thinking_rejected = null;
+                                    chain.allowed = false;
+                                    diagnostics.* = .{};
+                                    continue;
+                                }
+                            };
+                            return err;
+                        };
+                    }
                 }
             },
         };
@@ -311,6 +325,7 @@ pub const Http = struct {
         diagnostics: *Diagnostics,
         chain: ?*chaining.Chain,
         rejects_previous: ?*const fn (std.http.Status, std.json.Value) bool,
+        rejects_thinking: ?*const fn (std.http.Status, std.json.Value) ?usize,
     ) provider.StreamError {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
@@ -320,8 +335,13 @@ pub const Http = struct {
             &error_buffer,
         ) catch return logSendError(model_name, bodyError(req, response), diagnostics, self.io, meta.started)];
         const value = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch null;
-        if (chain) |c| if (rejects_previous) |rejects| if (value) |parsed| {
-            c.rejected = c.previous.len > 0 and rejects(meta.status, parsed);
+        if (chain) |c| if (value) |parsed| {
+            if (rejects_previous) |rejects| {
+                c.rejected = c.previous.len > 0 and rejects(meta.status, parsed);
+            }
+            if (!c.rejected) if (rejects_thinking) |rejects| {
+                c.thinking_rejected = rejects(meta.status, parsed);
+            };
         };
         const message = if (value) |parsed|
             errorMessage(arena, parsed) catch return error.OutOfMemory
@@ -470,6 +490,7 @@ pub const Http = struct {
                 diagnostics,
                 if (comptime chains(api)) chain else null,
                 if (comptime chains(api)) api.rejectsPrevious else null,
+                if (comptime chains(api) and @hasDecl(api, "rejectsThinking")) api.rejectsThinking else null,
             );
         }
 
@@ -2604,6 +2625,206 @@ test "a thread that the server cannot continue is created again, with the beta h
     try testing.expect(std.mem.find(u8, requests.items[2], "\"thread\":{\"type\":\"create\"}") != null);
     try testing.expect(std.mem.find(u8, requests.items[2], "hello") != null);
     try testing.expectEqual(null, std.mem.find(u8, requests.items[3], "\"thread\""));
+}
+
+test "rejected Anthropic thinking signature retries without invalid thinking and remembers on later turns" {
+    const mismatch = rejection(
+        "400 Bad Request",
+        "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\"," ++
+            "\"message\":\"messages.3.content.0: Invalid `signature` in `thinking` block. " ++
+            "The block is bound to a different conversation.\"}}",
+    );
+    const reply_ok = stream_head ++
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_3\"}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0," ++
+        "\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"sig3\"}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":1," ++
+        "\"content_block\":{\"type\":\"text\",\"text\":\"recovered\"}}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+    const follow_ok = stream_head ++
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_4\"}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0," ++
+        "\"content_block\":{\"type\":\"text\",\"text\":\"next\"}}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+    var server = try listen(testing.io);
+    defer server.deinit(testing.io);
+    var requests: std.ArrayList([]u8) = .empty;
+    defer {
+        for (requests.items) |request| testing.allocator.free(request);
+        requests.deinit(testing.allocator);
+    }
+    var task = try testing.io.concurrent(
+        serveKept,
+        .{ testing.io, &server, &.{ mismatch, reply_ok, follow_ok }, &requests },
+    );
+    defer task.cancel(testing.io) catch {};
+    var url_buffer: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/messages", .{server.socket.address.getPort()});
+    var client: Http = try .init(testing.allocator, testing.io, .{ .url = url, .token = "secret" });
+    defer client.deinit();
+    var model = test_model;
+    model.shape = .anthropic_messages;
+    var abort: Latch = .{};
+    var diagnostics: Diagnostics = .{};
+
+    const legacy_1: provider.State = .{
+        .shape = .anthropic_messages,
+        .model = "fake/model",
+        .json = "[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"sig1\"}]",
+    };
+    const legacy_2: provider.State = .{
+        .shape = .anthropic_messages,
+        .model = "fake/model",
+        .json = "[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"sig2\"}]",
+    };
+    const history = [_]provider.Message{
+        .{ .user = .{ .text = "one" } },
+        .{ .assistant = .{ .text = "a1", .tool_calls = &.{}, .state = legacy_1 } },
+        .{ .user = .{ .text = "two" } },
+        .{ .assistant = .{ .text = "a2", .tool_calls = &.{}, .state = legacy_2 } },
+        .{ .user = .{ .text = "three" } },
+    };
+
+    var first: Recorder = .{ .gpa = testing.allocator };
+    defer first.deinit();
+    try testing.expectEqual(
+        provider.Finish.stop,
+        try client.asProvider().stream(
+            .{ .system = "sys", .messages = &history, .tools = .empty, .model = &model },
+            first.sink(),
+            &abort,
+            &diagnostics,
+        ),
+    );
+    try testing.expectEqualStrings("recovered", first.text.items);
+
+    var state3 = first.state.?;
+    state3.model = "fake/model";
+    const next_history = history ++ [_]provider.Message{
+        .{ .assistant = .{ .text = "recovered", .tool_calls = &.{}, .state = state3 } },
+        .{ .user = .{ .text = "four" } },
+    };
+    var second: Recorder = .{ .gpa = testing.allocator };
+    defer second.deinit();
+    try testing.expectEqual(
+        provider.Finish.stop,
+        try client.asProvider().stream(
+            .{ .system = "sys", .messages = &next_history, .tools = .empty, .model = &model },
+            second.sink(),
+            &abort,
+            &diagnostics,
+        ),
+    );
+    try testing.expectEqualStrings("next", second.text.items);
+
+    task.cancel(testing.io) catch |err| if (err != error.Canceled) return err;
+    try testing.expectEqual(@as(usize, 3), requests.items.len);
+    try testing.expect(std.mem.find(u8, requests.items[0], "\"signature\":\"sig1\"") != null);
+    try testing.expect(std.mem.find(u8, requests.items[0], "\"signature\":\"sig2\"") != null);
+    try testing.expect(std.mem.find(u8, requests.items[1], "\"signature\":\"sig1\"") != null);
+    try testing.expectEqual(@as(?usize, null), std.mem.find(u8, requests.items[1], "\"signature\":\"sig2\""));
+    try testing.expect(std.mem.find(u8, requests.items[2], "\"signature\":\"sig1\"") != null);
+    try testing.expectEqual(@as(?usize, null), std.mem.find(u8, requests.items[2], "\"signature\":\"sig2\""));
+    try testing.expect(std.mem.find(u8, requests.items[2], "\"signature\":\"sig3\"") != null);
+}
+
+test "rejected thread continuation followed by rejected thinking signature retries full history without invalid block" {
+    const created = stream_head ++
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\"}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0," ++
+        "\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"sig1\"}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":1," ++
+        "\"content_block\":{\"type\":\"text\",\"text\":\"hi\"}}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+    const already_continued = rejection(
+        "400 Bad Request",
+        "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"continued\"," ++
+            "\"details\":{\"error_code\":\"thread_already_continued\"}}}",
+    );
+    const bad_sig = rejection(
+        "400 Bad Request",
+        "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\"," ++
+            "\"message\":\"messages.3.content.0: Invalid `signature` in `thinking` block. " ++
+            "The block is bound to a different conversation.\"}}",
+    );
+    const recovered = stream_head ++
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_3\"}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0," ++
+        "\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+    var server = try listen(testing.io);
+    defer server.deinit(testing.io);
+    var requests: std.ArrayList([]u8) = .empty;
+    defer {
+        for (requests.items) |request| testing.allocator.free(request);
+        requests.deinit(testing.allocator);
+    }
+    var task = try testing.io.concurrent(
+        serveKept,
+        .{ testing.io, &server, &.{ created, already_continued, bad_sig, recovered }, &requests },
+    );
+    defer task.cancel(testing.io) catch {};
+    var url_buffer: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/messages", .{server.socket.address.getPort()});
+    var client: Http = try .init(testing.allocator, testing.io, .{ .url = url, .token = "secret" });
+    defer client.deinit();
+    var model = test_model;
+    model.shape = .anthropic_messages;
+    model.anthropic = .{ .threads = true };
+    var abort: Latch = .{};
+    var diagnostics: Diagnostics = .{};
+
+    var r1: Recorder = .{ .gpa = testing.allocator };
+    defer r1.deinit();
+    const first_prompt = [_]provider.Message{.{ .user = .{ .text = "one" } }};
+    try testing.expectEqual(
+        provider.Finish.stop,
+        try client.asProvider().stream(
+            .{ .system = "", .messages = &first_prompt, .tools = .empty, .model = &model },
+            r1.sink(),
+            &abort,
+            &diagnostics,
+        ),
+    );
+    var state1 = r1.state.?;
+    state1.model = "fake/model";
+    const legacy_2: provider.State = .{
+        .shape = .anthropic_messages,
+        .model = "fake/model",
+        .json = "[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"sig2\"}]",
+    };
+    const history = [_]provider.Message{
+        first_prompt[0],
+        .{ .assistant = .{ .text = "hi", .tool_calls = &.{}, .state = state1 } },
+        .{ .user = .{ .text = "two" } },
+        .{ .assistant = .{ .text = "mid", .tool_calls = &.{}, .state = legacy_2 } },
+        .{ .user = .{ .text = "three" } },
+    };
+    var r2: Recorder = .{ .gpa = testing.allocator };
+    defer r2.deinit();
+    try testing.expectEqual(
+        provider.Finish.stop,
+        try client.asProvider().stream(
+            .{ .system = "", .messages = &history, .tools = .empty, .model = &model },
+            r2.sink(),
+            &abort,
+            &diagnostics,
+        ),
+    );
+    try testing.expectEqualStrings("ok", r2.text.items);
+
+    task.cancel(testing.io) catch |err| if (err != error.Canceled) return err;
+    try testing.expectEqual(@as(usize, 4), requests.items.len);
+    try testing.expect(std.mem.find(u8, requests.items[1], "\"type\":\"continue\"") != null);
+    try testing.expect(std.mem.find(u8, requests.items[2], "\"type\":\"create\"") != null);
+    try testing.expect(std.mem.find(u8, requests.items[2], "\"signature\":\"sig2\"") != null);
+    try testing.expect(std.mem.find(u8, requests.items[3], "\"type\":\"create\"") != null);
+    try testing.expect(std.mem.find(u8, requests.items[3], "\"signature\":\"sig1\"") != null);
+    try testing.expectEqual(@as(?usize, null), std.mem.find(u8, requests.items[3], "\"signature\":\"sig2\""));
 }
 
 test "rejected continuation retries full history once" {

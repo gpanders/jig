@@ -28,7 +28,7 @@
         .{ .path = "prompt/agents.zig", .unwraps = 3 },
         .{ .path = "protocol/status.zig", .unwraps = 1 },
         .{ .path = "protocol/wire.zig", .unwraps = 1 },
-        .{ .path = "providers/anthropic_messages.zig", .unwraps = 2 },
+        .{ .path = "providers/anthropic_messages.zig", .unwraps = 0 },
         .{ .path = "providers/auth.zig", .unwraps = 7 },
         .{ .path = "providers/catalog.zig", .unwraps = 3 },
         .{ .path = "providers/chain.zig", .unwraps = 1 },

@@ -27,6 +27,13 @@ pub const Chain = struct {
     input: Sha256 = .init(.{}),
     /// Set when the server rejected `previous` without generating a reply.
     rejected: bool = false,
+    /// Content prefix digest (`system`, `tools`, and messages before the reply)
+    /// for providers that bind thinking signatures to the conversation prefix.
+    prefix: ?[Sha256.digest_length]u8 = null,
+    /// Emitted message index from which replayed thinking blocks are omitted.
+    drop_thinking_from: ?usize = null,
+    /// Set when the server rejected a replayed thinking block signature.
+    thinking_rejected: ?usize = null,
 
     /// Sets the account to that of a request to `url` with `headers`.
     pub fn identify(self: *Chain, url: []const u8, headers: []const std.http.Header) void {
@@ -115,6 +122,19 @@ pub fn find(
     fixed: []const u8,
     comptime writeMessage: anytype,
 ) Error!usize {
+    return findWith(scratch, request, chain, kind, fixed, {}, writeMessage);
+}
+
+/// Like `find`, passing `ctx` and the message index to `writeMessage`.
+pub fn findWith(
+    scratch: Allocator,
+    request: provider.Request,
+    chain: *Chain,
+    kind: []const u8,
+    fixed: []const u8,
+    ctx: anytype,
+    comptime writeMessage: anytype,
+) Error!usize {
     var buffer: [1024]u8 = undefined;
     var hashing: std.Io.Writer.Hashing(Sha256) = .initHasher(.init(.{}), &buffer);
     hashPart(&hashing.hasher, &chain.account);
@@ -138,7 +158,11 @@ pub fn find(
         };
         var json: std.json.Stringify = .{ .writer = &hashing.writer };
         try json.beginArray();
-        try writeMessage(scratch, &json, message, request.model);
+        if (@TypeOf(ctx) == void) {
+            try writeMessage(scratch, &json, message, request.model);
+        } else {
+            try writeMessage(ctx, scratch, &json, message, at, request.model);
+        }
         try json.endArray();
     }
     try hashing.writer.flush();
