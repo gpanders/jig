@@ -293,8 +293,8 @@ pub const View = struct {
     unseen_below: bool = false,
     /// Bounds of the overlaid not-tailing pill from the last frame, if shown.
     pill: ?PillRect = null,
-    /// The text of a toast that shows as a pill over the transcript.
-    toast: ?[]const u8 = null,
+    /// A toast that shows as a pill over the transcript.
+    toast: ?Toast = null,
     /// The toast's pill from the last draw, placed in the view. The screen
     /// draws it above overlays. Valid until the next frame resets the arena.
     toast_pill: ?vxfw.SubSurface = null,
@@ -787,15 +787,15 @@ pub const View = struct {
                 try children.append(ctx.arena, pill);
             }
         }
-        if (self.toast) |text| if (list_rows > 0) {
+        if (self.toast) |toast| if (list_rows > 0) {
             const below: u16 = if (self.pill != null) 1 else 0;
             if (list_rows > below) {
                 self.toast_pill = try self.drawPill(ctx, .{
                     .owner = self.toastWidget(),
                     .total_width = size.width,
                     .row = list_rows - 1 - below,
-                    .text = text,
-                    .style = self.theme.selected,
+                    .text = toast.text,
+                    .style = self.toastStyle(toast.kind),
                 });
             }
         };
@@ -990,6 +990,16 @@ pub const View = struct {
         self.toBottom();
     }
 
+    fn toastStyle(self: *const View, kind: protocol.Notice.Kind) vaxis.Style {
+        var style = self.theme.selected;
+        switch (kind) {
+            .info => {},
+            .warning => style.fg = self.theme.notice_warning.fg,
+            .err => style.fg = self.theme.notice_error.fg,
+        }
+        return style;
+    }
+
     fn toastWidget(self: *View) vxfw.Widget {
         return .{ .userdata = self, .drawFn = drawToast };
     }
@@ -1111,6 +1121,12 @@ pub const View = struct {
         };
         return placed;
     }
+
+    /// A short message that shows for a limited time.
+    pub const Toast = struct {
+        kind: protocol.Notice.Kind = .info,
+        text: []const u8,
+    };
 
     const Pill = struct {
         owner: vxfw.Widget,
@@ -3092,7 +3108,7 @@ test "a toast shows as a pill above the follow pill, or in its place" {
     try draw_state.init(testing.io, 10, 36);
     defer draw_state.deinit();
     for (&[_][]const u8{ "one", "two", "three", "four", "five", "six" }) |msg| draw_state.assistant(msg);
-    draw_state.screen.toast = "Copied";
+    draw_state.screen.toast = .{ .text = "Copied" };
 
     draw_state.view.scrollUp(3);
     try draw_state.redraw();
@@ -3121,6 +3137,28 @@ test "a toast shows as a pill above the follow pill, or in its place" {
     draw_state.screen.toast = null;
     try draw_state.redraw();
     try testing.expect(std.mem.find(u8, try draw_state.fixture.row(pill.row, arena), "Copied") == null);
+}
+
+test "a toast has the color of its kind" {
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 10, 36);
+    defer draw_state.deinit();
+    draw_state.assistant("hello");
+    const theme = &draw_state.view.theme;
+    for ([_]struct { protocol.Notice.Kind, vaxis.Color }{
+        .{ .info, theme.selected.fg },
+        .{ .warning, theme.notice_warning.fg },
+        .{ .err, theme.notice_error.fg },
+    }) |case| {
+        const kind, const fg = case;
+        draw_state.screen.toast = .{ .kind = kind, .text = "Text" };
+        try draw_state.redraw();
+        const toast = draw_state.view.toast_pill orelse return error.TestUnexpectedResult;
+        const col: u16 = @intCast(toast.origin.col + 1);
+        const style = draw_state.fixture.style(col, @intCast(toast.origin.row));
+        try testing.expectEqual(fg, style.fg);
+        try testing.expectEqual(theme.selected.reverse, style.reverse);
+    }
 }
 
 test "not-tailing pill renders rounded vector endcaps when icons are enabled" {
@@ -3564,7 +3602,7 @@ test "selection highlight does not paint over popups or pills" {
     try testing.expectEqual(canvas_bg, draw_state.fixture.style(hint_col, hint_row).bg);
     draw_state.screen.key_hints = &.{};
 
-    draw_state.screen.toast = "Copied";
+    draw_state.screen.toast = .{ .text = "Copied" };
     try draw_state.redraw();
     const toast_row, const toast_col = for (0..24) |row| {
         const text = try draw_state.fixture.row(@intCast(row), arena);

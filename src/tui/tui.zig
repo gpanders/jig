@@ -294,8 +294,8 @@ pub const Tui = struct {
     /// The dialogs that the core and the TUI opened.
     dialogs: Dialogs,
     info: Info,
-    /// The text of the toast that shows over the focused transcript.
-    toast: ?[]const u8 = null,
+    /// The toast that shows over the focused transcript.
+    toast: ?View.Toast = null,
     toast_buffer: [toast_buffer_len]u8 = undefined,
     icons: ui_icons.Icons,
     retired_images: std.ArrayList(u32) = .empty,
@@ -761,7 +761,8 @@ pub const Tui = struct {
     };
 
     const split_double_click_ms: i64 = 400;
-    const toast_ms: i64 = 1500;
+    const toast_info_ms: i64 = 1500;
+    const toast_problem_ms: i64 = 4000;
     const toast_buffer_len = 128;
 
     /// Ends the hover, drag and double click of every split. Drops the last
@@ -853,7 +854,7 @@ pub const Tui = struct {
                 .info => {
                     if (self.session != null and target.feed.surface == null) {
                         if (!self.canRequest()) {
-                            try self.notify(busy);
+                            try self.showToast(.err, busy, .{});
                         } else {
                             const agent = try self.gpa.dupe(u8, self.agentOf(target.feed));
                             const req: protocol.Request.Method = .{
@@ -861,7 +862,7 @@ pub const Tui = struct {
                             };
                             if (!self.request(req, null)) {
                                 self.gpa.free(agent);
-                                try self.notify(busy);
+                                try self.showToast(.err, busy, .{});
                             }
                         }
                     }
@@ -1543,7 +1544,7 @@ pub const Tui = struct {
             .clipboard_error => |err| try self.handleClipboardError(err),
             .clipboard_write => |status| {
                 if (self.opened) try self.vx.handleClipboardWrite(self.tty.writer(), status);
-                if (status == .done) try self.showToast("Copied to clipboard", .{});
+                if (status == .done) try self.showToast(.info, "Copied to clipboard", .{});
             },
             .color_report => |report| {
                 self.palette.record(report);
@@ -1912,9 +1913,9 @@ pub const Tui = struct {
                         self.clearPending();
                         return error.IncompatibleCore;
                     },
-                    .refused => try self.notify("Too many queued prompts; try again later"),
+                    .refused => try self.showToast(.err, "Too many queued prompts; try again later", .{}),
                     .no_model => try self.notify("No model can be used yet"),
-                    .busy => try self.notify(busy),
+                    .busy => try self.showToast(.err, busy, .{}),
                     // The core sent a notice with the reason.
                     .restart_failed,
                     .action_failed,
@@ -1966,7 +1967,7 @@ pub const Tui = struct {
                         .reloaded => {
                             self.clearRestartPending();
                             self.restart_id = null;
-                            try self.note(self.pane.feed, .info, "Reloaded configuration and extensions.");
+                            try self.showToast(.info, "Reloaded configuration and extensions", .{});
                             return false;
                         },
                         .restarting => {
@@ -2439,7 +2440,7 @@ pub const Tui = struct {
             self.height,
         ) orelse {
             try open_pane_tw.check(.notify_refused);
-            return self.notify("The screen has no room for another pane there");
+            return self.showToast(.err, "The screen has no room for another pane there", .{});
         };
         self.clearSplitState();
         self.screen.last = null;
@@ -2854,7 +2855,7 @@ pub const Tui = struct {
                 defer vxfw.freeClipboardCopy(self.ctx.alloc, copy);
                 if (self.opened) try self.vx.copyToSystemClipboard(self.tty.writer(), self.gpa, copy);
                 const has_reply = copy == .mime and self.vx.caps.clipboard;
-                if (!has_reply) try self.showToast("Copied to clipboard", .{});
+                if (!has_reply) try self.showToast(.info, "Copied to clipboard", .{});
             },
             else => {},
         };
@@ -2873,7 +2874,7 @@ pub const Tui = struct {
             return;
         }
         if (!self.canRequest()) {
-            return self.notify(busy);
+            return self.showToast(.err, busy, .{});
         }
         const sent = send: {
             const prompt = try self.pane.editor.expand();
@@ -2886,7 +2887,7 @@ pub const Tui = struct {
                 owned.deinit(self.gpa, attached);
                 self.gpa.free(agent);
                 self.gpa.free(prompt);
-                try self.notify("Too many images on one prompt (max 8)");
+                try self.showToast(.err, "Too many images on one prompt (max 8)", .{});
                 return;
             }
             const kept_images: []const content.Image = try self.pane.editor.images(self.gpa);
@@ -2913,7 +2914,7 @@ pub const Tui = struct {
         };
         if (!sent) {
             try submit_tw.check(.notify_busy);
-            try self.notify(busy);
+            try self.showToast(.err, busy, .{});
         }
     }
 
@@ -3650,10 +3651,6 @@ pub const Tui = struct {
         return self.note(self.pane.feed, .err, text);
     }
 
-    fn notifyInfo(self: *Tui, text: []const u8) !void {
-        return self.note(self.pane.feed, .info, text);
-    }
-
     fn notifyFmt(self: *Tui, comptime fmt: []const u8, args: anytype) !void {
         const msg = try self.gpa.print(fmt, args);
         defer self.gpa.free(msg);
@@ -3883,7 +3880,7 @@ pub const Tui = struct {
         if (std.mem.eql(u8, found.name, "jobs")) {
             if (self.pane.feed.surface != null) return;
             if (self.feedJobsCount(self.pane.feed) == 0) {
-                try self.notifyInfo("No background jobs");
+                try self.showToast(.info, "No background jobs", .{});
                 return;
             }
             self.jobs_selected = 0;
@@ -4556,7 +4553,7 @@ pub const Tui = struct {
             try self.loadEarlier(pane.feed);
             return;
         }
-        try self.notify("Job call is not in this transcript");
+        try self.showToast(.err, "Job call is not in this transcript", .{});
     }
 
     fn focusOpenedCall(self: *Tui, pane: *Pane, idx: usize) !void {
@@ -4592,7 +4589,7 @@ pub const Tui = struct {
             return;
         }
         feed.clearPendingOpenCall(self.gpa);
-        try self.note(feed, .err, "Job call is not in this transcript");
+        try self.showToast(.err, "Job call is not in this transcript", .{});
     }
 
     fn jobStop(self: *Tui) !void {
@@ -4603,7 +4600,7 @@ pub const Tui = struct {
     fn stopJob(self: *Tui, id: []const u8) !void {
         const job = self.findJobById(id) orelse return;
         if (job.status != null) {
-            try self.notifyInfo("Job already ended");
+            try self.showToast(.info, "Job already ended", .{});
             return;
         }
         try self.tryRequest(.{ .job_stop = try self.gpa.dupe(u8, job.id) });
@@ -4820,13 +4817,13 @@ pub const Tui = struct {
         switch (answered.source) {
             .core => {
                 if (!self.canRequest()) {
-                    try self.notify(busy);
+                    try self.showToast(.err, busy, .{});
                     return .handled;
                 }
                 const copy = try answered.reply.dupe(self.gpa);
                 if (!self.request(.{ .dialog_reply = copy }, null)) {
                     copy.deinit(self.gpa);
-                    try self.notify(busy);
+                    try self.showToast(.err, busy, .{});
                     return .handled;
                 }
                 self.dialogs.pop();
@@ -5262,7 +5259,7 @@ pub const Tui = struct {
             self.width,
             self.height,
         ) orelse {
-            try self.note(self.pane.feed, .warning, "Not enough space for another pane");
+            try self.showToast(.warning, "Not enough space for another pane", .{});
             return;
         };
         if (self.findSurface(surface_id)) |surf| {
@@ -5511,7 +5508,7 @@ pub const Tui = struct {
             if (param.dynamic) {
                 if (!self.canRequest()) {
                     self.clearActionFlow();
-                    try self.notify(busy);
+                    try self.showToast(.err, busy, .{});
                     return;
                 }
                 const target_name = switch (flow.target) {
@@ -5543,7 +5540,7 @@ pub const Tui = struct {
                     self.gpa.free(owned_param);
                     self.gpa.free(owned_args);
                     self.clearActionFlow();
-                    try self.notify(busy);
+                    try self.showToast(.err, busy, .{});
                     return;
                 }
                 flow.pending_options_id = req_id;
@@ -5766,7 +5763,7 @@ pub const Tui = struct {
                     .{ .ignore_unknown_fields = true },
                 ) catch return;
                 if (!self.canRequest()) {
-                    try self.notify(busy);
+                    try self.showToast(.err, busy, .{});
                     return;
                 }
                 const title = try self.gpa.dupe(u8, parsed.title);
@@ -5775,7 +5772,7 @@ pub const Tui = struct {
                 if (!self.request(.{ .agent_update = .{ .agent = agent, .title = title } }, null)) {
                     self.gpa.free(agent);
                     self.gpa.free(title);
-                    try self.notify(busy);
+                    try self.showToast(.err, busy, .{});
                 }
             },
             else => {},
@@ -5998,13 +5995,13 @@ pub const Tui = struct {
             return;
         }
         if (!self.canRequest()) {
-            try self.notify(busy);
+            try self.showToast(.err, busy, .{});
             return;
         }
         const id = try self.gpa.dupe(u8, surface_id);
         if (!self.request(.{ .surface_remove = id }, null)) {
             self.gpa.free(id);
-            try self.notify(busy);
+            try self.showToast(.err, busy, .{});
         }
     }
 
@@ -6349,7 +6346,7 @@ pub const Tui = struct {
         };
         if (!sent) {
             try run_action_tw.check(.notify_busy);
-            try self.notify(busy);
+            try self.showToast(.err, busy, .{});
         }
     }
 
@@ -6702,21 +6699,24 @@ pub const Tui = struct {
 
     fn copyText(self: *Tui, text: []const u8, name: []const u8) !void {
         if (self.opened) try self.vx.copyToSystemClipboard(self.tty.writer(), null, .{ .text = text });
-        try self.showToast("Copied {s}", .{name});
+        try self.showToast(.info, "Copied {s}", .{name});
     }
 
-    /// Shows a short message as a pill over the focused transcript for
-    /// `toast_ms`. A later toast replaces it. A message longer than the
-    /// buffer does not show.
-    fn showToast(self: *Tui, comptime fmt: []const u8, args: anytype) !void {
+    /// Shows a short message as a pill over the focused transcript. A warning
+    /// or an error shows longer than info. A later toast replaces it. A
+    /// message longer than the buffer does not show.
+    fn showToast(self: *Tui, kind: protocol.Notice.Kind, comptime fmt: []const u8, args: anytype) !void {
         var buffer: [toast_buffer_len]u8 = undefined;
         const text = std.mem.print(&buffer, fmt, args) catch |err| switch (err) {
             error.NoSpaceLeft => return,
         };
         @memcpy(self.toast_buffer[0..text.len], text);
-        self.toast = self.toast_buffer[0..text.len];
+        self.toast = .{ .kind = kind, .text = self.toast_buffer[0..text.len] };
         self.dirty = true;
-        try self.armTimer(toast_ms, onToastTick);
+        try self.armTimer(switch (kind) {
+            .info => toast_info_ms,
+            .warning, .err => toast_problem_ms,
+        }, onToastTick);
     }
 
     fn formatBytes(buf: *[32]u8, bytes: u64) []const u8 {
@@ -6871,7 +6871,7 @@ pub const Tui = struct {
     fn tryRequest(self: *Tui, method: protocol.Request.Method) !void {
         if (!self.canRequest() or !self.request(method, null)) {
             (protocol.Request{ .id = 0, .method = method }).deinit(self.gpa);
-            try self.notify(busy);
+            try self.showToast(.err, busy, .{});
         }
     }
 
@@ -6898,7 +6898,7 @@ pub const Tui = struct {
         if (self.canRequest() and self.request(.{ .agent_update = .{ .agent = agent, .model = model } }, null)) return;
         self.gpa.free(agent);
         self.gpa.free(model);
-        try self.notify(busy);
+        try self.showToast(.err, busy, .{});
     }
 
     /// Selects `level` for the focused pane's agent.
@@ -6907,7 +6907,7 @@ pub const Tui = struct {
         const agent = try self.gpa.dupe(u8, self.agentOf(self.pane.feed));
         if (self.canRequest() and self.request(.{ .agent_update = .{ .agent = agent, .level = level } }, null)) return;
         self.gpa.free(agent);
-        try self.notify(busy);
+        try self.showToast(.err, busy, .{});
     }
 
     /// Cycles to the next supported thinking level, wrapping to the first.
@@ -6981,11 +6981,7 @@ pub const Tui = struct {
     fn pasteImage(self: *Tui) !void {
         if (self.pane.feed.surface != null) return;
         if (!self.opened or !self.vx.caps.clipboard) {
-            return self.note(
-                self.pane.feed,
-                .warning,
-                "The terminal does not support the Kitty clipboard protocol",
-            );
+            return self.showToast(.warning, "The terminal does not support the Kitty clipboard protocol", .{});
         }
         try self.vx.requestSystemClipboard(
             self.tty.writer(),
@@ -7100,15 +7096,15 @@ pub const Tui = struct {
         switch (term) {
             .exited => |code| {
                 if (code == 0) return true;
-                try self.note(self.pane.feed, .warning, try arena.print("Editor exited with status {d}", .{code}));
+                try self.showToast(.warning, "Editor exited with status {d}", .{code});
                 return false;
             },
             .signal => |sig| {
-                try self.note(self.pane.feed, .warning, try arena.print("Editor ended by signal {t}", .{sig}));
+                try self.showToast(.warning, "Editor ended by signal {t}", .{sig});
                 return false;
             },
             else => {
-                try self.note(self.pane.feed, .warning, "Editor did not exit cleanly");
+                try self.showToast(.warning, "Editor did not exit cleanly", .{});
                 return false;
             },
         }
@@ -7208,13 +7204,13 @@ pub const Tui = struct {
             .session_info => {
                 if (self.session == null) return .handled;
                 if (!self.canRequest()) {
-                    try self.notify(busy);
+                    try self.showToast(.err, busy, .{});
                     return .handled;
                 }
                 const agent = try self.gpa.dupe(u8, self.agentOf(self.pane.feed));
                 if (!self.request(.{ .status = .{ .agent = agent, .details = true, .usage = true } }, null)) {
                     self.gpa.free(agent);
-                    try self.notify(busy);
+                    try self.showToast(.err, busy, .{});
                 }
             },
             .open_pane => try self.openPaneAction(args),
@@ -7486,13 +7482,11 @@ pub const Tui = struct {
         for (contents.items) |item| {
             if (!content.isSupportedImageType(item.mime)) continue;
             if (item.data.len > content.max_image_bytes) {
-                try self.note(self.pane.feed, .warning, "Pasted image is larger than 5 MB");
-                self.dirty = true;
+                try self.showToast(.warning, "Pasted image is larger than 5 MB", .{});
                 return;
             }
             const image = try clipboard.encode(self.gpa, item.data) orelse {
-                try self.note(self.pane.feed, .warning, "The clipboard holds no supported image");
-                self.dirty = true;
+                try self.showToast(.warning, "The clipboard holds no supported image", .{});
                 return;
             };
             defer self.gpa.free(image.media_type);
@@ -7513,8 +7507,7 @@ pub const Tui = struct {
             .too_large => "Pasted clipboard content is too large",
             .unknown => "Could not read the clipboard",
         };
-        try self.note(self.pane.feed, .warning, message);
-        self.dirty = true;
+        try self.showToast(.warning, "{s}", .{message});
     }
 
     fn focusedPaneWidth(self: *const Tui) u16 {
@@ -7861,17 +7854,39 @@ test "a copy shows a toast until its timer ends" {
 
     try tui.ctx.copyToClipboard("text");
     try tui.runCommands();
-    try testing.expectEqualStrings("Copied to clipboard", tui.toast orelse return error.TestUnexpectedResult);
+    try testing.expectEqualStrings("Copied to clipboard", (tui.toast orelse return error.TestUnexpectedResult).text);
     try tui.onToastTick(&ctx);
     try testing.expectEqual(null, tui.toast);
 
     try tui.copyText("value", "session id");
-    try testing.expectEqualStrings("Copied session id", tui.toast orelse return error.TestUnexpectedResult);
+    try testing.expectEqualStrings("Copied session id", (tui.toast orelse return error.TestUnexpectedResult).text);
     const long: [200]u8 = @splat('x');
-    try tui.showToast("{s}", .{&long});
-    try testing.expectEqualStrings("Copied session id", tui.toast orelse return error.TestUnexpectedResult);
-    try tui.showToast("Copied {s}", .{"ID"});
-    try testing.expectEqualStrings("Copied ID", tui.toast orelse return error.TestUnexpectedResult);
+    try tui.showToast(.info, "{s}", .{&long});
+    try testing.expectEqualStrings("Copied session id", (tui.toast orelse return error.TestUnexpectedResult).text);
+    try tui.showToast(.info, "Copied {s}", .{"ID"});
+    try testing.expectEqualStrings("Copied ID", (tui.toast orelse return error.TestUnexpectedResult).text);
+}
+
+test "a warning or error toast shows longer than an info toast" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    for ([_]struct { protocol.Notice.Kind, i64 }{ .{ .err, 4000 }, .{ .info, 1500 }, .{ .warning, 4000 } }) |case| {
+        const kind, const wait_ms = case;
+        const before: std.Io.Timestamp = .now(testing.io, .awake);
+        try tui.showToast(kind, "Text", .{});
+        const after: std.Io.Timestamp = .now(testing.io, .awake);
+        const widget = tui.timerWidget(Tui.onToastTick);
+        const guard = tui.timers.armed.lock(testing.io);
+        defer guard.unlock(testing.io);
+        const deadline = for (guard.value.items) |armed| {
+            if (sameTimer(armed.widget, widget)) break armed.deadline;
+        } else return error.TestUnexpectedResult;
+        try testing.expect(deadline.nanoseconds >= before.addDuration(.fromMilliseconds(wait_ms)).nanoseconds);
+        try testing.expect(deadline.nanoseconds <= after.addDuration(.fromMilliseconds(wait_ms)).nanoseconds);
+    }
 }
 
 test "a copy that the terminal reports on shows a toast only after it succeeds" {
@@ -7891,7 +7906,7 @@ test "a copy that the terminal reports on shows a toast only after it succeeds" 
     try tui.ctx.copyItems(&items);
     try tui.runCommands();
     try testing.expect(try tui.handle(.{ .clipboard_write = .done }));
-    try testing.expectEqualStrings("Copied to clipboard", tui.toast orelse return error.TestUnexpectedResult);
+    try testing.expectEqualStrings("Copied to clipboard", (tui.toast orelse return error.TestUnexpectedResult).text);
 }
 
 test "a clipboard reply pastes its text, or else its image" {
@@ -7924,9 +7939,7 @@ test "a clipboard reply pastes its text, or else its image" {
     try testing.expectEqualStrings("iVBORw0KGgo=", tui.pane.editor.pastes.items[0].content);
 
     try readTerminal(tui, &.{"\x1b]5522;type=read:status=EPERM\x1b\\"});
-    const last = tui.pane.feed.transcript.items.items[tui.pane.feed.transcript.items.items.len - 1];
-    try testing.expectEqual(protocol.Notice.Kind.warning, last.notice.kind);
-    try testing.expectEqualStrings("Clipboard read was denied by the terminal", last.notice.text());
+    try harness.expectToast(.warning, "Clipboard read was denied by the terminal");
 }
 
 /// A widget that re-arms itself, like the spinner does.
@@ -8099,6 +8112,13 @@ const Harness = struct {
         } });
         try self.respond(.ok);
         try self.respond(.ok);
+    }
+
+    fn expectToast(self: *const Harness, kind: protocol.Notice.Kind, text: []const u8) !void {
+        const toast = self.tui.toast orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(text, toast.text);
+        try testing.expectEqual(kind, toast.kind);
+        for (self.tui.pane.feed.transcript.items.items) |item| try testing.expect(item != .notice);
     }
 
     fn setSession(self: *Harness, id: []const u8, cwd: []const u8) !void {
@@ -9409,7 +9429,7 @@ test "a click focuses the pane under the pointer and the wheel scrolls it in pla
     try testing.expectEqual(root, tui.pane);
 }
 
-test "a split that leaves a pane too small is refused with a notice" {
+test "a split that leaves a pane too small is refused with a toast" {
     var harness: Harness = undefined;
     try splitHarness(testing.io, &harness);
     defer harness.deinit();
@@ -9421,8 +9441,7 @@ test "a split that leaves a pane too small is refused with a notice" {
     try harness.key('v');
     try testing.expectEqual(1, tui.workspace.panes.items.len);
     try testing.expectEqual(root, tui.pane);
-    const items = root.feed.transcript.items.items;
-    try testing.expectEqualStrings("The screen has no room for another pane there", items[items.len - 1].notice.text());
+    try harness.expectToast(.err, "The screen has no room for another pane there");
 }
 
 test "opening a pane leaves every pane open or freed once after an error" {
@@ -10032,8 +10051,7 @@ test "a core dialog stays open when the core is busy so the user can retry" {
     tui.core = refusing;
     try harness.key(vaxis.Key.enter);
     try testing.expect(!tui.dialogs.isEmpty());
-    const notices = tui.pane.feed.transcript.items.items;
-    try testing.expectEqualStrings(Tui.busy, notices[notices.len - 1].notice.text());
+    try harness.expectToast(.err, Tui.busy);
 
     tui.core = harness.sent.sink();
     try harness.key(vaxis.Key.enter);
@@ -11634,7 +11652,7 @@ test "a refused prompt goes back to a pane on the agent it was sent to" {
     try testing.expectEqualStrings("go", root.editor.slice());
 }
 
-test "a prompt that the core has no room or no model for goes back to the editor with a notice" {
+test "a prompt that the core has no room or no model for goes back to the editor with a message" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
@@ -11644,10 +11662,7 @@ test "a prompt that the core has no room or no model for goes back to the editor
     try tui.pane.editor.insert("go");
     try harness.key(vaxis.Key.enter);
     try testing.expectEqualStrings("go", tui.pane.editor.slice());
-    try testing.expectEqualStrings(
-        "The agent is busy; try again",
-        tui.pane.feed.transcript.items.items[0].notice.text(),
-    );
+    try harness.expectToast(.err, Tui.busy);
 
     tui.core = harness.sent.sink();
     try harness.key(vaxis.Key.enter);
@@ -11655,10 +11670,7 @@ test "a prompt that the core has no room or no model for goes back to the editor
     try tui.pane.editor.insert("draft");
     try harness.respond(.{ .err = .refused });
     try testing.expectEqualStrings("go\n\ndraft", tui.pane.editor.slice());
-    try testing.expectEqualStrings(
-        "Too many queued prompts; try again later",
-        tui.pane.feed.transcript.items.items[1].notice.text(),
-    );
+    try harness.expectToast(.err, "Too many queued prompts; try again later");
     try testing.expectEqual(@as(usize, 0), tui.pane.feed.queued.items.len);
 
     tui.pane.editor.clear();
@@ -11666,7 +11678,7 @@ test "a prompt that the core has no room or no model for goes back to the editor
     try harness.key(vaxis.Key.enter);
     try harness.respond(.{ .err = .no_model });
     try testing.expectEqualStrings("again", tui.pane.editor.slice());
-    try testing.expectEqualStrings("No model can be used yet", tui.pane.feed.transcript.items.items[2].notice.text());
+    try testing.expectEqualStrings("No model can be used yet", tui.pane.feed.transcript.items.items[0].notice.text());
 }
 
 test "an interrupt puts the returned prompts before the draft in the editor" {
@@ -11693,10 +11705,7 @@ test "an interrupt puts the returned prompts before the draft in the editor" {
 
     tui.core = refusing;
     try harness.key(vaxis.Key.escape);
-    try testing.expectEqualStrings(
-        "The agent is busy; try again",
-        tui.pane.feed.transcript.items.items[0].notice.text(),
-    );
+    try harness.expectToast(.err, Tui.busy);
 }
 
 test "the footer option takes the place of the footer of the TUI, and unknown options are ignored" {
@@ -11819,14 +11828,7 @@ test "full inbox refuses interrupt while preserving prompt and detach slot" {
     try testing.expectEqualStrings("last", tui.pane.editor.slice());
     try testing.expectEqual(protocol.inbox_capacity - 1, harness.sent.count(.prompt_send));
     try testing.expectEqual(0, harness.sent.count(.action_run));
-    try testing.expectEqualStrings(
-        "The agent is busy; try again",
-        tui.pane.feed.transcript.items.items[0].notice.text(),
-    );
-    try testing.expectEqualStrings(
-        "The agent is busy; try again",
-        tui.pane.feed.transcript.items.items[1].notice.text(),
-    );
+    try harness.expectToast(.err, Tui.busy);
 
     try tui.loop.postEvent(.{ .core = .{ .message = .{
         .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } },
@@ -12178,14 +12180,13 @@ test "refused restart reports reason without exiting TUI" {
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
-    const items = &tui.pane.feed.transcript.items;
 
     try testing.expect(try tui.handle(restart_key));
     try tui.pane.editor.insert("later");
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
     try testing.expectEqual(0, harness.sent.count(.prompt_send));
     try harness.respond(.{ .err = .busy });
-    try testing.expectEqualStrings("The agent is busy; try again", items.items[items.items.len - 1].notice.text());
+    try testing.expectEqualStrings(Tui.busy, (tui.toast orelse return error.TestUnexpectedResult).text);
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
     try testing.expectEqual(1, harness.sent.count(.prompt_send));
     try testing.expect(tui.outcome != .restart);
@@ -15309,9 +15310,9 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
         .call_id = try testing.allocator.dupe(u8, "c1"),
         .text = try testing.allocator.dupe(u8, "listening on :8080\n"),
     } });
-    try testing.expectEqualStrings("No background jobs", tui.pane.feed.transcript.items.items[0].notice.text());
-    try testing.expect(tui.pane.feed.transcript.items.items[1].tool.job_running);
-    try testing.expectEqualStrings("listening on :8080\n", tui.pane.feed.transcript.items.items[1].tool.output.items);
+    try testing.expectEqualStrings("No background jobs", (tui.toast orelse return error.TestUnexpectedResult).text);
+    try testing.expect(tui.pane.feed.transcript.items.items[0].tool.job_running);
+    try testing.expectEqualStrings("listening on :8080\n", tui.pane.feed.transcript.items.items[0].tool.output.items);
 
     // Add a second job and end it immediately; jobs mode shows running first, then ended, with no debounce.
     try harness.apply(.{ .job_started = try makeJob(testing.allocator, "s1/2", "c2", "bash", "quick check", now_ms) });
@@ -15348,8 +15349,8 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
     try testing.expect(!tui.hasActiveMode("jobs"));
     try testing.expect(tui.hasActiveMode("transcript"));
-    try testing.expect(tui.pane.feed.transcript.items.items[1].tool.open);
-    try testing.expectEqual(@as(?usize, 1), if (tui.pane.view.focus) |f| f.index else null);
+    try testing.expect(tui.pane.feed.transcript.items.items[0].tool.open);
+    try testing.expectEqual(@as(?usize, 0), if (tui.pane.view.focus) |f| f.index else null);
 
     // Ending job 1 settles the call row status.
     try harness.apply(.{ .job_ended = .{
@@ -15357,7 +15358,7 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
         .status = .stopped,
         .ended_ms = now_ms + 1000,
     } });
-    const call = tui.pane.feed.transcript.items.items[1].tool;
+    const call = tui.pane.feed.transcript.items.items[0].tool;
     try testing.expect(!call.job_running);
     try testing.expectEqual(@as(?protocol.Job.Status, .stopped), call.job_status);
 
@@ -15894,8 +15895,7 @@ test "openJob loads earlier replay pages until the job's tool call is found and 
     try harness.apply(.{ .replay_started = .{ .prepend = true } });
     try harness.apply(.{ .replay_ended = .{ .cursor = null } });
     try testing.expectEqual(@as(?[]u8, null), tui.pane.feed.pending_open_call);
-    const last = tui.pane.feed.transcript.items.items[tui.pane.feed.transcript.items.items.len - 1];
-    try testing.expectEqualStrings("Job call is not in this transcript", last.notice.text());
+    try harness.expectToast(.err, "Job call is not in this transcript");
 }
 
 test "prepend replay during an active run preserves running state and active tool grouping" {
@@ -16232,7 +16232,7 @@ test "tui.session_info requests the agent's status and shows its details with co
         .type = .press,
     } }));
     try testing.expect(tui.info.isOpen());
-    try testing.expectEqualStrings("Copied session ID", tui.toast orelse return error.TestUnexpectedResult);
+    try testing.expectEqualStrings("Copied session ID", (tui.toast orelse return error.TestUnexpectedResult).text);
 
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.escape } }));
     try testing.expect(!tui.info.isOpen());

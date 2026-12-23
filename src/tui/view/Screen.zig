@@ -37,8 +37,8 @@ footer_rows: []const []const row_view.Segment = &.{},
 /// The open dialogs.
 dialogs: ?*dialog_view.Dialogs = null,
 info: ?*Info = null,
-/// The text of the toast that shows over the focused pane's transcript.
-toast: ?[]const u8 = null,
+/// The toast that shows over the focused pane's transcript.
+toast: ?View.Toast = null,
 icons: ?*ui_icons.Icons = null,
 /// Whether pictures draw with Unicode image placeholders.
 placeholders: bool = false,
