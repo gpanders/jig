@@ -1541,8 +1541,9 @@ pub const Tui = struct {
                 try self.handleClipboardTypes(types);
             },
             .clipboard_error => |err| try self.handleClipboardError(err),
-            .clipboard_write => |status| if (self.opened) {
-                try self.vx.handleClipboardWrite(self.tty.writer(), status);
+            .clipboard_write => |status| {
+                if (self.opened) try self.vx.handleClipboardWrite(self.tty.writer(), status);
+                if (status == .done) try self.showToast("Copied to clipboard", .{});
             },
             .color_report => |report| {
                 self.palette.record(report);
@@ -2852,7 +2853,8 @@ pub const Tui = struct {
             .copy_to_clipboard => |copy| {
                 defer vxfw.freeClipboardCopy(self.ctx.alloc, copy);
                 if (self.opened) try self.vx.copyToSystemClipboard(self.tty.writer(), self.gpa, copy);
-                try self.showToast("Copied to clipboard", .{});
+                const has_reply = copy == .mime and self.vx.caps.clipboard;
+                if (!has_reply) try self.showToast("Copied to clipboard", .{});
             },
             else => {},
         };
@@ -7870,6 +7872,26 @@ test "a copy shows a toast until its timer ends" {
     try testing.expectEqualStrings("Copied session id", tui.toast orelse return error.TestUnexpectedResult);
     try tui.showToast("Copied {s}", .{"ID"});
     try testing.expectEqualStrings("Copied ID", tui.toast orelse return error.TestUnexpectedResult);
+}
+
+test "a copy that the terminal reports on shows a toast only after it succeeds" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    tui.vx.caps.clipboard = true;
+    const items = [_]vaxis.clipboard.Item{.{ .mime = "text/plain", .data = "text" }};
+
+    try tui.ctx.copyItems(&items);
+    try tui.runCommands();
+    try testing.expectEqual(null, tui.toast);
+    try testing.expect(try tui.handle(.{ .clipboard_write = .denied }));
+    try testing.expectEqual(null, tui.toast);
+
+    try tui.ctx.copyItems(&items);
+    try tui.runCommands();
+    try testing.expect(try tui.handle(.{ .clipboard_write = .done }));
+    try testing.expectEqualStrings("Copied to clipboard", tui.toast orelse return error.TestUnexpectedResult);
 }
 
 test "a clipboard reply pastes its text, or else its image" {
