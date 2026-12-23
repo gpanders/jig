@@ -279,8 +279,8 @@ The [changed-files example](../examples/hooks/changed-files.lua) adds a note for
 
 `ctx.tools` maps tool names to `{ execute, rendercall, renderresult }`. Tools excluded from the current scope (for example, in a restricted child agent) are `nil`.
 
-- `ctx.tools[name].execute(args?)` runs the tool and returns `result, err, text` without raising. `result` holds the fields listed in the table above, or the tool's text when it has none. Wrap it in `assert(...)` if you want failures to raise. The call runs through hooks and is hidden in the UI. Maximum nesting depth is 16. Calling `execute` from a render function or after the tool call ends raises an error.
-- `ctx.tools[name].execute(args, callback)` calls the function `callback` for each value that the tool delivers while it runs, until the function returns a value other than `nil`. That value becomes the call's result. The function can wait and call other tools. An error in it ends the call and is raised. Only tools that deliver values accept a function, such as the tools for [MCP events](configuration.md#events). `tool_result` hooks receive the call's result and not each value.
+- `ctx.tools[name].execute(args?)` runs the tool and returns `result, err, text` without raising. `result` holds the fields listed in the table above, or the tool's text when it has none. Wrap it in `assert(...)` if you want failures to raise. `tool_call` hooks run for the call, but `tool_result` hooks do not. The call is hidden in the UI. Maximum nesting depth is 16. Calling `execute` from a render function or after the tool call ends raises an error.
+- `ctx.tools[name].execute(args, callback)` calls the function `callback` for each value that the tool delivers while it runs, until the function returns a value other than `nil`. That value becomes the call's result. The function can wait and call other tools. An error in it ends the call and is raised. Only tools that deliver values accept a function, such as the tools for [MCP events](configuration.md#events).
 - If a tool returns the unmodified result of its last `ctx.tools` call (such as `return ctx.tools.read.execute(args)`), any images from that result are forwarded.
 - `ctx.tools[name].rendercall(args?)` and `ctx.tools[name].renderresult({ result = result, text = text })` return the tool's formatted call or result (a span list for `summary` and a MIME-bundled part list for `body` on built-in tools, or the underlying function's return values for Lua tools).
 
@@ -352,7 +352,7 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 | `ui_attach` | `name`, `options` | Change `options`. |
 | `change_directory` | `old`, `new` | None. |
 
-Tool hooks expose `id` when available and `origin` (model, script or extension) on the call. The result hook also receives `event.details` for structured output. A background launch reports the job ID. It does not confirm completion.
+Tool hooks expose `id` when available and `origin` (model, script or extension) on the call. `origin` is always `model` in the result hook. The result hook also receives `event.details` for structured output. A background launch reports the job ID. It does not confirm completion.
 
 ### `turn_start` and `turn_end`
 
@@ -444,7 +444,7 @@ end)
 
 ### `tool_result`
 
-Runs after a tool finishes. `event` contains `call` (as in `tool_call`), optional `details`, `text` and `is_error`. A new `text` resets the tool's summary, result, and images. A change of `is_error` alone keeps them.
+Runs before a tool's result is returned to the model. It does not run for a result returned to another tool, such as a call through `ctx.tools` or from a Lua script. `event` contains `call` (as in `tool_call`), optional `details`, `text` and `is_error`. A new `text` resets the tool's summary, result, and images. A change of `is_error` alone keeps them.
 
 ```lua
 jig.on("tool_result", function(_, event)

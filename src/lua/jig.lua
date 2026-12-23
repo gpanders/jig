@@ -294,7 +294,8 @@ function jig.converter(converter) end
 ---`tool_call` can return a string reason to block the call, or a dialog
 ---handle to wait for user input. A cancelled dialog or failing callback blocks
 ---the call.
----`tool_result` can change `event.text` and `event.is_error`.
+---`tool_result` can change `event.text` and `event.is_error`. It runs for
+---results returned to the model, not for results returned to other tools.
 ---A failing `tool_call` hook blocks the call. A failing `tool_result` hook
 ---withholds the result. Both omit the error message from their notice.
 ---After an interrupt, Jig stops long `tool_result` hooks and withholds the

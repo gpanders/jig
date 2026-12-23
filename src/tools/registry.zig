@@ -133,6 +133,8 @@ pub const Hook = struct {
         arena: Allocator,
         call: Call,
     ) anyerror!?[]const u8 = null,
+    /// Changes a result before it is returned to the model. Does not run for
+    /// a result returned to another tool.
     tool_result: ?*const fn (
         ctx: ?*anyopaque,
         arena: Allocator,
@@ -287,8 +289,8 @@ pub const Registry = struct {
         more.settle(more.ctx, abort, timeout);
     }
 
-    /// Executes tool `name` through hooks. Allocates into `arena` and returns
-    /// slices backed by it.
+    /// Executes tool `name` after its `tool_call` hooks, for a caller other
+    /// than the model. Allocates into `arena` and returns slices backed by it.
     pub fn call(
         self: *const Registry,
         ctx: tools.Context,
@@ -299,7 +301,7 @@ pub const Registry = struct {
         return self.run(ctx, arena, name, self.find(name), args_json);
     }
 
-    /// Executes `tool` through hooks directly without looking it up by name.
+    /// Executes `tool` as `call` does, without looking it up by name.
     pub fn callTool(
         self: *const Registry,
         ctx: tools.Context,
@@ -329,8 +331,7 @@ pub const Registry = struct {
         const notify: ?tools.Notify = if (ctx.runtime) |*rt| rt.asNotify() else null;
         if (self.checkCall(notify, arena, made)) |blocked| return blocked;
         if (ctx.call.abort.isSet()) return tools.plainResult(arena, "not run: aborted by user", true);
-        const result = execute(ctx, arena, name, found, args_json);
-        return self.changeResult(notify, arena, made, result);
+        return execute(ctx, arena, name, found, args_json);
     }
 
     /// Runs the `tool_call` hooks. Returns the result of a blocked call, or
@@ -524,7 +525,8 @@ pub const Registry = struct {
         };
     }
 
-    /// `result` changed by the `tool_result` hooks.
+    /// `result` changed by the `tool_result` hooks. Only for a result that is
+    /// returned to the model.
     pub fn changeResult(
         self: *const Registry,
         notify: ?tools.Notify,
@@ -1159,6 +1161,27 @@ test "a tool that replaces read keeps its place, runs in its stead and can run t
     try testing.expect(registry.find("read").?.previous.?.previous.?.render_call != null);
 }
 
+/// Runs a call as the model's calls run: the `tool_result` hooks change its
+/// result. Tests only.
+pub fn callAsModel(
+    registry: *const Registry,
+    ctx: tools.Context,
+    arena: Allocator,
+    name: []const u8,
+    args_json: []const u8,
+) tools.Result {
+    const notify: ?tools.Notify = if (ctx.runtime) |*rt| rt.asNotify() else null;
+    const result = registry.call(ctx, arena, name, args_json);
+    return registry.changeResult(notify, arena, .{
+        .name = name,
+        .id = ctx.call.call_id,
+        .origin = .model,
+        .args_json = args_json,
+        .run = ctx.env.metadata,
+        .abort = ctx.call.abort,
+    }, result);
+}
+
 const TestHook = struct {
     blocked: usize = 0,
     turn_ended: usize = 0,
@@ -1360,8 +1383,9 @@ test "a hook changes the prompt of a request, blocks a call, changes a result an
 
     try testing.expectEqualStrings(
         "shout said: shout!{}",
-        registry.call(dir.context(), dir.arena(), "shout", "{}").text,
+        callAsModel(&registry, dir.context(), dir.arena(), "shout", "{}").text,
     );
+    try testing.expectEqualStrings("shout!{}", registry.call(dir.context(), dir.arena(), "shout", "{}").text);
 
     registry.runEnd(.{}, null);
     try testing.expectEqual(1, state.ended);
@@ -1393,7 +1417,7 @@ test "hooks run in registration order while failing request/end hooks emit notic
 
     try testing.expectEqualStrings(
         "shout said: shout said: shout!{}",
-        registry.call(ctx, dir.arena(), "shout", "{}").text,
+        callAsModel(&registry, ctx, dir.arena(), "shout", "{}").text,
     );
 
     // The first hook that blocks ends the search.
@@ -1442,7 +1466,7 @@ test "failing tool_call hook blocks call while failing tool_result withholds res
     try redacted.register(counted.tool());
     try redacted.hook(BrokenHook.redact);
     try redacted.hook(later.hook());
-    const withheld = redacted.registry().call(ctx, dir.arena(), "count", "{}");
+    const withheld = callAsModel(&redacted.registry(), ctx, dir.arena(), "count", "{}");
     try testing.expect(withheld.is_error);
     // Neither the raw result nor what the hook left half done gets out, and the tool ran once.
     try testing.expectEqualStrings("the result is withheld: the hook redact failed in tool_result", withheld.text);

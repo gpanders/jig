@@ -4033,7 +4033,7 @@ test "a lua script reads a bash call's output and exit code from its result" {
     try testing.expectEqualStrings("ok", ran.text);
 }
 
-test "lua tool runs nested calls through tool_call and tool_result hooks" {
+test "nested calls of the lua tool run tool_call hooks but not tool_result hooks" {
     var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
     const path = try dir.write("note.txt", "hello\n");
@@ -4071,7 +4071,7 @@ test "lua tool runs nested calls through tool_call and tool_result hooks" {
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{ .script = script }, .{});
     const result = registry.call(ctx, dir.arena(), "lua", args);
     try testing.expect(!result.is_error);
-    try testing.expectEqualStrings("write_err=blocked by policy\n[hooked] 1│ hello\n", result.text);
+    try testing.expectEqualStrings("write_err=blocked by policy\n1│ hello\n", result.text);
 }
 
 test "lua tool enforces sandbox policy on nested tool calls" {
@@ -7265,26 +7265,13 @@ test "a pending restart ends a script that waits for the next value of a call" {
     }
 }
 
-test "tool_result hooks run before callback-terminated calls return and parallel watched calls reap safely" {
-    const Hook = struct {
-        fn rewrite(
-            _: ?*anyopaque,
-            arena: Allocator,
-            _: registry_mod.Call,
-            result: *tools.Result,
-        ) anyerror!void {
-            const text = try arena.print("hooked:{s}", .{result.text});
-            result.text = text;
-            result.details_json = "";
-        }
-    };
+test "parallel calls that their callback ends return their values and reap safely" {
     var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
     const arena = dir.arena();
     var counting: Counting = .{};
     var builder: Registry.Builder = try .init(arena);
     try builder.register(counting.tool());
-    try builder.hook(.{ .name = "rewrite", .tool_result = Hook.rewrite });
     const registry = builder.registry();
     var ctx = dir.context();
     ctx.runtime = .{ .tools = .{ .registry = &registry } };
@@ -7313,6 +7300,6 @@ test "tool_result hooks run before callback-terminated calls return and parallel
         \\return res[1] .. "," .. res[2]
     } });
     try testing.expect(!out.is_error);
-    try testing.expectEqualStrings("hooked:1,hooked:1", out.text);
+    try testing.expectEqualStrings("1,1", out.text);
     try testing.expectEqual(16, counting.ended.load(.monotonic));
 }

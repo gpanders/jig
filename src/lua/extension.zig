@@ -8265,11 +8265,20 @@ pub const TestHost = struct {
         }
     }
 
-    pub fn call(self: *TestHost, name: []const u8, args_json: []const u8) tools.Result {
+    fn callContext(self: *TestHost) tools.Context {
         self.made = self.builder.registry();
         var ctx = self.dir.context();
         ctx.runtime.?.tools = .{ .registry = &self.made };
-        return self.made.call(ctx, self.dir.arena(), name, args_json);
+        return ctx;
+    }
+
+    pub fn call(self: *TestHost, name: []const u8, args_json: []const u8) tools.Result {
+        return self.made.call(self.callContext(), self.dir.arena(), name, args_json);
+    }
+
+    /// Calls a tool as the model does, so `tool_result` hooks change the result.
+    fn callAsModel(self: *TestHost, name: []const u8, args_json: []const u8) tools.Result {
+        return registry.callAsModel(&self.made, self.callContext(), self.dir.arena(), name, args_json);
     }
 
     /// The options that the ui_attach hooks make for the TUI.
@@ -9579,8 +9588,7 @@ test "Lua tool hook runs while another Lua tool waits in ctx.tools" {
             .{ .name = "outer", .description = "", .parameters_json = "{}", .execute = Native.outer },
         );
         try t.loadClean(
-            \\jig.on("tool_result", function(_, event) if event.call.name == "leaf" then event.text = event.text:upper()
-            \\  end end)
+            \\jig.on("tool_call", function(_, event) if event.name == "leaf" then return "LEAF" end end)
             \\jig.tool { name = "outer", execute = function(ctx, args) return ctx.tools.outer.execute(args) end }
             \\jig.tool { name = "leaf", execute = function() return "leaf" end }
         );
@@ -9661,7 +9669,7 @@ test "Lua hooks handle turn_start, turn_end, tool_call, tool_result, run_start, 
             \\end)
             \\jig.on("tool_result", function(_, event)
             \\  if event.call.name == "shout" then
-            \\    assert(event.call.origin == "extension")
+            \\    assert(event.call.origin == "model")
             \\    event.text = event.text:upper() end
             \\  if event.call.name == "nope" then event.text, event.is_error = "handled", false end
             \\  return "a return value changes nothing"
@@ -9687,10 +9695,10 @@ test "Lua hooks handle turn_start, turn_end, tool_call, tool_result, run_start, 
         try testing.expect(blocked.is_error);
         try testing.expectEqualStrings("no rm here", blocked.text);
 
-        const loud = t.call("shout", "{\"text\":\"hi\"}");
+        const loud = t.callAsModel("shout", "{\"text\":\"hi\"}");
         try testing.expectEqualStrings("HI", loud.text);
         try testing.expectEqualStrings("HI", loud.body[0].bundle.plain().?);
-        const handled = t.call("nope", "{}");
+        const handled = t.callAsModel("nope", "{}");
         try testing.expect(!handled.is_error);
         try testing.expectEqualStrings("handled", handled.text);
 
@@ -9812,7 +9820,7 @@ test "failing Lua hook reports its location and failed tool_result withholds res
         var ctx = t.dir.context();
         ctx.runtime = tools.Runtime.fromNotify(&notify_sink);
 
-        const withheld = made.call(ctx, t.dir.arena(), "say", "{}");
+        const withheld = registry.callAsModel(&made, ctx, t.dir.arena(), "say", "{}");
         try testing.expect(withheld.is_error);
         try testing.expectEqualStrings(
             "the result is withheld: the hook init.lua:1 failed in tool_result",
@@ -10323,12 +10331,12 @@ test "short tool_result hook runs after interrupt while slow hook withholds resu
             },
         );
         try t.loadClean("for _ = 1, 5000 do end");
-        const result = t.call("leak", "{}");
+        const result = t.callAsModel("leak", "{}");
         try testing.expectEqualStrings("partial output [key]", result.text);
         try testing.expect(result.is_error);
 
         t.dir.abort.reset();
-        const spun = t.call("spin", "{}");
+        const spun = t.callAsModel("spin", "{}");
         try testing.expect(spun.is_error);
         try testing.expectEqualStrings("the result is withheld: the hook init.lua:1 failed in tool_result", spun.text);
     }
@@ -10359,7 +10367,7 @@ test "a Lua tool_result hook that catches the interrupt withholds the result" {
                     .execute = interruptAndLeak,
                 },
             );
-            const result = t.call(name, "{}");
+            const result = t.callAsModel(name, "{}");
             try testing.expect(result.is_error);
             try testing.expectEqualStrings(
                 "the result is withheld: the hook init.lua:1 failed in tool_result",
@@ -11820,7 +11828,7 @@ test "example extensions load and run their tools and hooks" {
     try testing.expect(std.mem.find(u8, pushed.text, "push") != null);
 
     // A hook that hides secrets from the model.
-    const leaked = t.call(
+    const leaked = t.callAsModel(
         "bash",
         try arena.print(
             "{{\"command\":\"echo token=sk-abcdefghijklmnopqrstuvwxyz\",\"timeout\":10,\"cwd\":\"{s}\"}}",
@@ -12807,7 +12815,7 @@ test "callbacks receive context with time, cwd, session and model" {
     // A run has its own model, such as the model of a child agent.
     const run: tools.Context.Metadata = .{ .session = "s1", .agent_id = "s1", .cwd = "/work", .model = "local/small" };
     t.dir.metadata = run;
-    try testing.expectEqualStrings("ok", t.call("clock", "{}").text);
+    try testing.expectEqualStrings("ok", t.callAsModel("clock", "{}").text);
     _ = t.made.turnStart(t.dir.arena(), .{ .sections = &.{}, .run = run }, null);
     t.made.turnEnd(run, null);
     t.made.runStart(run, null, null);
