@@ -253,7 +253,10 @@ pub const View = struct {
     layout_cache: LayoutCache = .{},
     /// Transcript scroll view paired with its scrollbar.
     bars: vxfw.ScrollBars = .{
-        .scroll_view = .{ .children = .{ .slice = &.{} } },
+        .scroll_view = .{
+            .children = .{ .slice = &.{} },
+            .wheel_scroll = .{ .amount = 1, .max_multiplier = 3 },
+        },
         .draw_horizontal_scrollbar = false,
         .vertical_scrollbar_thumb = .{
             .char = .{ .grapheme = scrollbar_thumb, .width = 1 },

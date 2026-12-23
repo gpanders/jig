@@ -1454,7 +1454,8 @@ pub const Tui = struct {
                         self.urgent_frame = true;
                     }
                 } else if (self.info.isOpen()) {} else {
-                    const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
+                    const now_ts = std.Io.Clock.awake.now(self.io);
+                    const now = now_ts.toMilliseconds();
                     const pane = try self.paneAt(mouse) orelse self.pane;
                     const going = if (self.wheel) |wheel|
                         wheel.pane == pane and now - wheel.at_ms <= Wheel.gap_ms
@@ -1463,11 +1464,14 @@ pub const Tui = struct {
                     const call = if (going) self.wheel.?.call else try self.wheelCall(mouse, null);
                     if (call) |index| {
                         if (going) _ = try self.wheelCall(mouse, index);
-                    } else if (button == .wheel_up) {
-                        pane.view.scrollUp(3);
-                        try self.maybeLoadEarlier(pane);
                     } else {
-                        pane.view.scrollDown(3);
+                        const rows = pane.view.bars.scroll_view.wheel_scroll.step(button, now_ts);
+                        if (button == .wheel_up) {
+                            pane.view.scrollUp(rows);
+                            try self.maybeLoadEarlier(pane);
+                        } else {
+                            pane.view.scrollDown(rows);
+                        }
                     }
                     self.wheel = .{ .pane = pane, .call = call, .at_ms = now };
                     self.dirty = true;
@@ -13850,13 +13854,24 @@ test "the wheel scrolls the transcript" {
     );
     try testing.expect(tui.dirty);
     try tui.draw(screen.win);
-    try testing.expectStringStartsWith(try screen.row(0, arena), "  5 ");
+    try testing.expectStringStartsWith(try screen.row(0, arena), "  7 ");
 
     try testing.expect(
         try tui.handle(.{ .mouse = .{ .col = 2, .row = 1, .button = .wheel_down, .mods = .{}, .type = .press } }),
     );
     try tui.draw(screen.win);
     try testing.expectStringStartsWith(try screen.row(0, arena), "  8 ");
+
+    tui.pane.view.bars.scroll_view.wheel_scroll.vertical = .{
+        .button = .wheel_up,
+        .burst_start = std.Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(60)),
+        .gap_ms = 10,
+    };
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .col = 2, .row = 1, .button = .wheel_up, .mods = .{}, .type = .press } }),
+    );
+    try tui.draw(screen.win);
+    try testing.expectStringStartsWith(try screen.row(0, arena), "  5 ");
 }
 
 test "a turn of the wheel scrolls what it started on: an open call that can move, or else the transcript" {
@@ -13903,8 +13918,8 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
         },
         // From its top, the transcript moves for the rest of the turn.
         &.{
-            .{ .wheel_up, "  12 ", "" },
-            .{ .wheel_up, "  9 ", "" },
+            .{ .wheel_up, "  14 ", "" },
+            .{ .wheel_up, "  13 ", "" },
         },
     };
     for (turns) |turn| {
@@ -13927,7 +13942,7 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
         try tui.handle(.{ .mouse = .{ .col = 6, .row = 4, .button = .wheel_down, .mods = .{}, .type = .press } }),
     );
     try tui.draw(screen.win);
-    try testing.expectStringStartsWith(try screen.row(0, arena), "  12 ");
+    try testing.expectStringStartsWith(try screen.row(0, arena), "  14 ");
     try testing.expectEqual(@as(u32, 6), tui.pane.feed.transcript.items.items[1].tool.scroll);
 
     // A running call follows the end of its output. A turn up stops that, and a
