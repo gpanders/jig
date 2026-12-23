@@ -1083,7 +1083,7 @@ pub const Core = struct {
         };
         if (self.currentVars()) |vars| vars.setChanged(.{ .ctx = self, .notify = published });
         self.surfaces.setChanged(.{ .ctx = self, .notify = surfacesChanged });
-        self.flushPersistedVars();
+        self.root.flushVars();
         if (options.last_request) |last| {
             const total = last.usage.total();
             const index = models.indexOf(options.models, last.model);
@@ -2787,18 +2787,6 @@ pub const Core = struct {
     pub fn published(ctx: *anyopaque) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
         self.events.putUncancelable(self.io, .published) catch unreachable;
-    }
-
-    /// Writes pending persisted variable changes to the root session journal.
-    pub fn flushPersistedVars(self: *Core) void {
-        const vars = self.currentVars() orelse return;
-        const journal = self.root.journal orelse return;
-        const pending = vars.persistedChanges(self.gpa) catch return;
-        defer Vars.PersistedChange.deinitSlice(self.gpa, pending);
-        for (pending) |item| {
-            // ziglint-ignore: Z026
-            journal.setVar(item.name, item.json) catch {};
-        }
     }
 
     /// Returns the actions that `agent` can run now, including extension

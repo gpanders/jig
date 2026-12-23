@@ -28,6 +28,7 @@ const Core = @import("core.zig").Core;
 const PartialObject = @import("partial_json.zig").PartialObject;
 const Place = @import("Place.zig");
 const Run = @import("Run.zig");
+const Vars = @import("Vars.zig");
 
 const log = logging.Scoped(.session);
 const Block = protocol.Block;
@@ -416,6 +417,18 @@ pub fn flushTitle(self: *Session) void {
     const file = self.journal orelse return;
     if (self.unrecorded.load(.acquire)) return;
     self.keep(file.setTitle(text));
+}
+
+/// Writes pending persisted variables to `journal`. Called only by the task
+/// that currently owns this session.
+pub fn flushVars(self: *Session) void {
+    if (!self.isRoot()) return;
+    const vars = self.core.currentVars() orelse return;
+    const file = self.recorder() orelse return;
+    const gpa = self.core.gpa;
+    const pending = vars.persistedChanges(gpa) catch return;
+    defer Vars.PersistedChange.deinitSlice(gpa, pending);
+    for (pending) |item| self.keep(file.setVar(item.name, item.json));
 }
 
 /// First unused entry id for a session initialized with `history` and `journal`.

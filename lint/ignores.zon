@@ -11,7 +11,7 @@
         .{ .path = "base/tripwire.zig", .bare = 1 },
         .{ .path = "core/Loop.zig", .bare = 6 },
         .{ .path = "core/Session.zig", .bare = 4 },
-        .{ .path = "core/core.zig", .bare = 11 },
+        .{ .path = "core/core.zig", .bare = 10 },
         .{ .path = "lua/extension.zig", .bare = 15 },
         .{ .path = "lua/library.zig", .bare = 2 },
         .{ .path = "main.zig", .bare = 2 },

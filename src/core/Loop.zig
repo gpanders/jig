@@ -1793,7 +1793,7 @@ pub fn main(core: *Core, root: *Session) void {
             },
             .job_safe_wait => self.maybeSignalRestartYield(),
             .published => if (core.currentVars()) |vars| {
-                core.flushPersistedVars();
+                self.flushVars(self.rootAgent());
                 self.syncIdleCompress(self.rootAgent());
                 if (vars.changes(core.gpa) catch null) |text| self.send(.{ .vars = .{ .text = text } });
             },
@@ -3693,7 +3693,7 @@ fn finishReload(self: *Loop, event: Core.ReloadReady) void {
         set(next_caller.ctx, .{ .ctx = core, .notify = Core.actionsChanged });
     };
     next_vars.setChanged(.{ .ctx = core, .notify = Core.published });
-    core.flushPersistedVars();
+    self.flushVars(self.rootAgent());
     core.setSettings(ready.compaction, ready.limits, ready.lua);
     self.disarmCacheWarm();
     switch (self.rootAgent().session.state) {
@@ -4206,6 +4206,15 @@ fn refreshTitle(self: *Loop, agent: *Node) void {
     agent.title = latest;
     switch (agent.session.state) {
         .owned => |session| session.flushTitle(),
+        .borrowed => {},
+    }
+}
+
+/// Writes `agent`'s pending persisted variables, unless a worker holds its
+/// session. `restore` writes them then.
+fn flushVars(_: *Loop, agent: *Node) void {
+    switch (agent.session.state) {
+        .owned => |session| session.flushVars(),
         .borrowed => {},
     }
 }
@@ -5951,6 +5960,7 @@ fn restore(returned: Returned) void {
     returned.session.value.out = returned.agent.directSink();
     returned.agent.session.release(returned.session);
     returned.session.value.flushTitle();
+    returned.session.value.flushVars();
     returned.agent.flushRecords();
     _ = ensureFreshPlace(returned.agent);
 }
