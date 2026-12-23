@@ -109,7 +109,7 @@ pub const Terminal = struct {
         out: *Io.Writer,
         default: ?[]const u8,
         secret: bool,
-        comptime fmt: []const u8, // ziglint-ignore: Z023 -- the format follows the allocator, as in std
+        comptime fmt: []const u8,
         args: anytype,
     ) ![]const u8 {
         if (secret) self.setEcho(false);
@@ -739,7 +739,7 @@ fn resolveOne(
 fn absent(
     arena: Allocator,
     provider: []const u8,
-    comptime format: []const u8, // ziglint-ignore: Z023 -- the format follows the allocator, as in std
+    comptime format: []const u8,
     args: anytype,
 ) Allocator.Error!config.Credential {
     var credential = try problem(arena, provider, format, args);
@@ -750,7 +750,7 @@ fn absent(
 fn problem(
     arena: Allocator,
     provider: []const u8,
-    comptime format: []const u8, // ziglint-ignore: Z023 -- the format follows the allocator, as in std
+    comptime format: []const u8,
     args: anytype,
 ) Allocator.Error!config.Credential {
     return .{ .provider = provider, .problem = try arena.print(format, args) };

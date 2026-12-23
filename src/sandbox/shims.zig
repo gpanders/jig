@@ -252,7 +252,7 @@ pub const Policies = struct {
 
 fn denied(
     arena: Allocator,
-    comptime format: []const u8, // ziglint-ignore: Z023 -- the format follows the allocator, as in std
+    comptime format: []const u8,
     args: anytype,
 ) Allocator.Error!runtime.Checked {
     return .{ .deny = try arena.print(format, args) };

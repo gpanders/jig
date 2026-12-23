@@ -135,7 +135,7 @@ pub fn fetch(
 fn fail(
     arena: Allocator,
     reason: *[]const u8,
-    comptime format: []const u8, // ziglint-ignore: Z023 -- the format follows the allocator, as in std
+    comptime format: []const u8,
     args: anytype,
 ) FetchError {
     reason.* = try arena.print(format, args);

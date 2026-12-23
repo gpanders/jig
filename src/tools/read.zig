@@ -262,7 +262,7 @@ fn countLines(in: *std.Io.Reader) error{ReadFailed}!?usize {
 fn fail(
     detail: tools.Detail,
     arena: std.mem.Allocator,
-    comptime fmt: []const u8, // ziglint-ignore: Z023 -- the format follows the allocator, as in std
+    comptime fmt: []const u8,
     args: anytype,
 ) error{ReadFailed} {
     if (detail.slot) |slot| {
