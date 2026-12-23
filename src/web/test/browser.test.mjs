@@ -96,10 +96,17 @@ const helpers = `
   window.paneText = (index) => paneAt(index)?.querySelector(".list")?.innerText ?? "";
   window.paneAll = (index) => paneAt(index)?.innerText ?? "";
   window.altClick = (element) => element.dispatchEvent(new MouseEvent("click", { bubbles: true, altKey: true }));
-  window.send = (index, text) => {
-    const box = paneAt(index).querySelector("textarea");
+  window.composer = (index) => paneAt(index).querySelector("textarea");
+  window.draft = (index, text) => {
+    const box = composer(index);
+    box.focus();
     box.value = text;
     box.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  window.send = (index, text) => {
+    if (text !== undefined) draft(index, text);
+    const box = composer(index);
+    box.focus();
     box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
   };
   window.streams = new Set();
@@ -300,8 +307,12 @@ test("each pane's prompt box submits to its own agent", { skip }, async () => {
   await until(`document.querySelector(".session.agent")`);
   await evaluate(`altClick(document.querySelector(".session.agent"))`);
   await until(`document.querySelectorAll(".pane").length === 2 && paneText(1).includes("slow")`);
-  await evaluate(`send(1, "to the child")`);
-  await evaluate(`send(0, "to the root")`);
+  await evaluate(`draft(1, "to the child")`);
+  await evaluate(`draft(0, "to the root")`);
+  await evaluate(`send(1)`);
+  await until(`composer(1).value === "" && paneAll(1).includes("to the child")`);
+  assert.equal(await evaluate(`composer(0).value`), "to the root");
+  await evaluate(`send(0)`);
   await until(`paneAll(1).includes("to the child") && paneAll(0).includes("to the root")`);
   assert.ok(!(await evaluate(`paneAll(0).includes("to the child")`)));
   assert.ok(!(await evaluate(`paneAll(1).includes("to the root")`)));

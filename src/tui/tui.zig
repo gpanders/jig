@@ -8374,13 +8374,23 @@ test "a draft stays in its pane when the focus moves" {
     try harness.setSession("s", "/tmp");
     const root = tui.pane;
 
+    try root.editor.insert("root draft");
     try tui.openPane("s/1", .vertical);
     const child = tui.pane;
     try child.editor.insert("draft");
     try tui.focusPane(root);
-    try testing.expectEqualStrings("", tui.pane.editor.slice());
+    try testing.expectEqualStrings("root draft", tui.pane.editor.slice());
     try tui.focusPane(child);
     try testing.expectEqualStrings("draft", tui.pane.editor.slice());
+    try harness.key(vaxis.Key.enter);
+    try testing.expectEqualStrings("s/1", lastMethod(&harness).prompt_send.agent);
+    try testing.expectEqualStrings("", child.editor.slice());
+    try tui.closePane(child);
+    try testing.expectEqual(root, tui.pane);
+    try testing.expectEqualStrings("root draft", root.editor.slice());
+    try harness.key(vaxis.Key.enter);
+    try testing.expectEqualStrings("s", lastMethod(&harness).prompt_send.agent);
+    try harness.expectSubmitted(&.{ "draft", "root draft" });
 }
 
 test "alt+enter submits with interrupt when editor has text, and triggers send_now when empty" {

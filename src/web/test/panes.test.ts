@@ -231,15 +231,25 @@ test("the root's messages reach a pane on it under either of its ids", () => {
   assert.deepEqual(texts(main), ["hi"]);
 });
 
-test("a submit from a pane names its agent", async () => {
-  const { sent, open, attach } = setup();
-  open("s");
-  const child = open("s/1");
-  attach();
-  child.prompt = "hello";
-  await child.submit(false);
-  assert.deepEqual(sent.at(-1), { method: "prompt_send", params: { agent: "s/1", text: "hello" } });
-  assert.equal(child.prompt, "");
+test("submitting a draft leaves other panes alone even when they share the agent", async () => {
+  for (const index of [0, 1, 2]) {
+    const { sent, dones, open, attach } = setup();
+    const agents = ["s", "s/1", "s/1"];
+    const panes = agents.map(open);
+    attach();
+    const drafts = ["root", "first", "second"];
+    panes.forEach((pane, i) => { pane.prompt = drafts[i]; });
+    const target = panes[index];
+    await target.submit(false);
+    assert.deepEqual(sent.filter((call) => call.method === "prompt_send"), [
+      { method: "prompt_send", params: { agent: agents[index], text: drafts[index] } },
+    ]);
+    assert.deepEqual(panes.map((pane) => pane.prompt), drafts.map((text, i) => i === index ? "" : text));
+    target.prompt = "next";
+    dones.at(-1)?.(undefined, { code: "invalid" });
+    drafts[index] += "\n\nnext";
+    assert.deepEqual(panes.map((pane) => pane.prompt), drafts);
+  }
 });
 
 test("a prompt sends its images and shows them in the transcript", async () => {
