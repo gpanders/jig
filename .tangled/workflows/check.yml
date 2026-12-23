@@ -8,6 +8,7 @@ when:
 dependencies:
   - extrepo
   - ca-certificates
+  - git
   - libatomic1
   - python3-minimal
 cache: true
