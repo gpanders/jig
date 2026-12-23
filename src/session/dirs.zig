@@ -76,8 +76,23 @@ pub fn openDir(io: Io, root_path: []const u8, cwd: []const u8) !Io.Dir {
     _ = try Io.Dir.cwd().createDirPathStatus(io, path, Journal.private_dir);
     const dir = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
     errdefer dir.close(io);
-    try dir.writeFile(io, .{ .sub_path = "path", .data = real });
+    try writePath(io, dir, real);
     return dir;
+}
+
+const max_path_writes = 10;
+
+/// Writes the project path `real` to the file "path" in `dir`. macOS can
+/// report FileNotFound when other processes change `dir` at the same time, so
+/// it tries again up to `max_path_writes` times.
+fn writePath(io: Io, dir: Io.Dir, real: []const u8) !void {
+    var writes: usize = 1;
+    while (true) : (writes += 1) {
+        return dir.writeFile(io, .{ .sub_path = "path", .data = real }) catch |err| {
+            if (err != error.FileNotFound or writes == max_path_writes) return err;
+            continue;
+        };
+    }
 }
 
 pub fn openDirExisting(io: Io, root_path: []const u8, cwd: []const u8) !Io.Dir {
@@ -1422,6 +1437,55 @@ test "a session directory is named after its project's path" {
         defer dir.close(io);
         _ = try dir.statFile(io, "marker", .{});
     }
+}
+
+/// An Io that fails to create a file named "path" with FileNotFound until
+/// `failures` reaches zero.
+const MissingPathIo = struct {
+    var vtable: Io.VTable = undefined;
+    var inner: *const Io.VTable = undefined;
+    var failures: usize = 0;
+
+    fn io(base: Io, count: usize) Io {
+        inner = base.vtable;
+        vtable = base.vtable.*;
+        vtable.dirCreateFile = dirCreateFile;
+        failures = count;
+        return .{ .userdata = base.userdata, .vtable = &vtable };
+    }
+
+    fn dirCreateFile(
+        userdata: ?*anyopaque,
+        dir: Io.Dir,
+        sub_path: []const u8,
+        options: Io.Dir.CreateFileOptions,
+    ) Io.File.OpenError!Io.File {
+        if (failures > 0 and std.mem.eql(u8, sub_path, "path")) {
+            failures -= 1;
+            return error.FileNotFound;
+        }
+        return inner.dirCreateFile(userdata, dir, sub_path, options);
+    }
+};
+
+test "a session directory opens when creating its path file fails at first" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buffer[0..try tmp.dir.realPath(testing.io, &buffer)];
+    const sessions = try Io.Dir.path.join(arena, &.{ base, "state" });
+
+    const dir = try openDir(MissingPathIo.io(testing.io, 3), sessions, base);
+    defer dir.close(testing.io);
+    try testing.expectEqualStrings(base, try dir.readFileAlloc(testing.io, "path", arena, .limited(4096)));
+
+    try testing.expectError(
+        error.FileNotFound,
+        openDir(MissingPathIo.io(testing.io, std.math.maxInt(usize)), sessions, base),
+    );
 }
 
 test "list scans cwd or all project dirs with previews, counts, lock state and sort order" {
