@@ -199,9 +199,7 @@ fn evalSlice(
             if (parseVarName(src, i)) |parsed| {
                 has_var = true;
                 i = parsed.end;
-                var resolved = try resolveVar(arena, parsed.name, status);
-                if (parsed.filter) |filter| resolved = try applyFilter(arena, filter, resolved, status);
-                switch (resolved) {
+                switch (try resolveVar(arena, parsed.name, status)) {
                     .empty => {},
                     .text => |value| {
                         truthy = true;
@@ -287,18 +285,15 @@ fn appendSpans(
     }
 }
 
-const ParsedVar = struct { name: []const u8, filter: ?[]const u8 = null, end: usize };
+const ParsedVar = struct { name: []const u8, end: usize };
 
 fn parseVarName(src: []const u8, dollar: usize) ?ParsedVar {
     if (dollar + 1 >= src.len) return null;
     if (src[dollar + 1] == '{') {
         const close = std.mem.findScalarPos(u8, src, dollar + 2, '}') orelse return null;
-        const inner = src[dollar + 2 .. close];
-        const bar = std.mem.findScalar(u8, inner, '|');
-        const name = inner[0 .. bar orelse inner.len];
+        const name = src[dollar + 2 .. close];
         if (!isValidVarName(name)) return null;
-        const filter = if (bar) |at| inner[at + 1 ..] else null;
-        return .{ .name = name, .filter = filter, .end = close + 1 };
+        return .{ .name = name, .end = close + 1 };
     }
     const first = src[dollar + 1];
     if (!std.ascii.isAlphabetic(first) and first != '_') return null;
@@ -393,31 +388,6 @@ fn resolvePublished(arena: Allocator, json: []const u8) Allocator.Error!VarValue
             return if (segment.len > 0) .{ .spans = segment } else .empty;
         },
     }
-}
-
-/// `elapsed` shows a time in Unix milliseconds as the duration since then.
-/// `tokens` shows a count of tokens in short form.
-fn applyFilter(arena: Allocator, filter: []const u8, value: VarValue, status: Status) Allocator.Error!VarValue {
-    const text = switch (value) {
-        .text => |text| text,
-        else => return .empty,
-    };
-    const number = std.fmt.parseInt(i64, text, 10) catch return .empty;
-    if (std.mem.eql(u8, filter, "elapsed")) {
-        const ms = status.now_ms - number;
-        if (status.changes_at) |at| {
-            const next = status.now_ms + std.time.ms_per_s - @mod(ms, std.time.ms_per_s);
-            at.* = @min(at.* orelse next, next);
-        }
-        return .{ .text = try ui_status.formatElapsed(arena, ms) };
-    }
-    if (std.mem.eql(u8, filter, "tokens")) {
-        if (number < 0) return .empty;
-        var out: std.Io.Writer.Allocating = .init(arena);
-        writeTokens(&out.writer, @intCast(number)) catch return error.OutOfMemory;
-        return .{ .text = out.written() };
-    }
-    return .empty;
 }
 
 fn resolveUsageVar(arena: Allocator, field: []const u8, status: Status) Allocator.Error!VarValue {
@@ -747,39 +717,6 @@ test "a template inserts a published value by its name" {
     try testing.expectEqual(2, spans.items.len);
     try testing.expectEqual(content.Role.warning, spans.items[1].style.role);
     try testing.expect(spans.items[1].style.bold);
-}
-
-test "a filter shows a time as the duration since then or a number as tokens" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var changes_at: ?i64 = null;
-    var status = sample;
-    status.now_ms = 200_500;
-    status.run_started_ms = 75_000;
-    status.changes_at = &changes_at;
-    try status.vars.put(arena, "count", "12345");
-    try status.vars.put(arena, "name", "\"abc\"");
-
-    const cases = [_]struct { []const u8, []const u8 }{
-        .{ "${run.started|elapsed}", "2m 05s" },
-        .{ "${var.count|tokens}", "12k" },
-        .{ "(${var.name|tokens})(${var.missing|elapsed})(${model|unknown})", "" },
-    };
-    for (cases) |case| {
-        var spans: std.ArrayList(Span) = .empty;
-        try expandText(arena, case[0], .{}, status, &spans);
-        try testing.expectEqualStrings(case[1], try row_view.plain(arena, spans.items));
-    }
-    try testing.expectEqual(201_000, changes_at);
-
-    changes_at = null;
-    status.run_started_ms = null;
-    var spans: std.ArrayList(Span) = .empty;
-    try expandText(arena, "(${run.started|elapsed})", .{}, status, &spans);
-    try testing.expectEqualStrings("", try row_view.plain(arena, spans.items));
-    try testing.expectEqual(null, changes_at);
 }
 
 test "template variable jobs hides when zero and formats the running count" {

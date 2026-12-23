@@ -2918,8 +2918,7 @@ pub const Tui = struct {
         self.resetChrome();
         const arena = self.chrome_arena.allocator();
         var changes_at: ?i64 = null;
-        var status = try self.feedStatus(arena, self.pane.feed);
-        status.changes_at = &changes_at;
+        const status = try self.feedStatus(arena, self.pane.feed);
         const footer_rows = self.options.footer orelse tui_options.default_footer;
         const made = try arena.alloc(chrome.Row, footer_rows.len);
         for (footer_rows, made) |row, *segments| segments.* = try chrome.expandRow(arena, row, status);
@@ -2927,8 +2926,7 @@ pub const Tui = struct {
         for (self.workspace.feeds.items) |feed| try self.syncToolActionHints(feed);
         const editor = self.options.editor orelse tui_options.default_editor;
         for (self.workspace.panes.items) |pane| {
-            var shown = if (pane.feed == self.pane.feed) status else try self.feedStatus(arena, pane.feed);
-            shown.changes_at = &changes_at;
+            const shown = if (pane.feed == self.pane.feed) status else try self.feedStatus(arena, pane.feed);
             pane.view.borders = .{
                 try chrome.expandRow(arena, editor.top, shown),
                 try chrome.expandRow(arena, editor.bottom, shown),
@@ -10163,7 +10161,7 @@ test "action hints show inline on running tools, queued prompts, and background 
     try testing.expect(harness.tui.pane.view.job_rows[0].kind.job.stoppable);
 }
 
-test "a footer that shows the time since the run started counts up each second" {
+test "a running job's time counts up each second" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var sim: helpers.Sim = undefined;
@@ -10173,21 +10171,19 @@ test "a footer that shows the time since the run started counts up each second" 
     var harness: Harness = undefined;
     try harness.init(io);
     defer harness.deinit();
-    try harness.tui.timers.start(&harness.tui.loop.queue);
+    const tui = harness.tui;
+    try tui.timers.start(&tui.loop.queue);
+    try harness.setSession("s1", "/tmp");
+    tui.jobs_delay_ms = 0;
 
-    try harness.setOptions("{\"footer\":[[\"${run.started|elapsed}\"]]}");
     const now = std.Io.Clock.real.now(io).toMilliseconds();
-    try harness.runAgent(harness.tui.rootId(), now - 800, "");
-    try testing.expectEqualStrings(
-        "0s",
-        try row_view.plain(arena_state.allocator(), harness.tui.screen.footer_rows[0][0]),
-    );
+    try harness.apply(.{ .job_started = try makeJob(testing.allocator, "s1/1", "c1", "bash", "build", now - 800) });
+    const arena = arena_state.allocator();
+    const before = try row_view.plain(arena, tui.pane.view.job_rows[0].segments[1]);
+    try testing.expect(std.mem.find(u8, before, "0s") != null);
     try harness.applyUntilTick();
-    try testing.expectEqual(200, std.Io.Clock.real.now(io).toMilliseconds() - now);
-    try testing.expectEqualStrings(
-        "1s",
-        try row_view.plain(arena_state.allocator(), harness.tui.screen.footer_rows[0][0]),
-    );
+    const after = try row_view.plain(arena, tui.pane.view.job_rows[0].segments[1]);
+    try testing.expect(std.mem.find(u8, after, "1s") != null);
 }
 
 test "spinners redraw at the fastest active interval and stop when none show" {

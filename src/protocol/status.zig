@@ -28,9 +28,6 @@ pub const Status = struct {
     now_ms: i64 = 0,
     /// When the run started, in Unix milliseconds. Null while idle.
     run_started_ms: ?i64 = null,
-    /// When set, receives the earliest time, in Unix milliseconds, at which
-    /// a value shown from this state changes by itself.
-    changes_at: ?*?i64 = null,
     /// Pending key prefix typed so far (such as `ctrl+s`), or empty.
     keys: []const u8 = "",
     /// Active mode stack, space-separated with top last (such as `transcript`), or empty.

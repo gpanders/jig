@@ -1179,8 +1179,7 @@ test "examples/tui set the footer with cache hit rate and add run time to the ed
     const editor = options.editor.?;
     var running = sample_status;
     running.activity = .{ .text = "Working" };
-    running.now_ms = 1_083_500;
-    running.run_started_ms = 1_000_000;
+    try running.agent_vars.put(arena, "elapsed", "\"1m 23s\"");
     const expanded_top = try tui_chrome.expandRow(arena, editor.top, running);
     try testing.expectEqualStrings("  Working 1m 23s ", try tui_row.plain(arena, expanded_top[0]));
     try testing.expect(expanded_top[0][1].animation == .frames);
