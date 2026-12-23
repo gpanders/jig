@@ -152,6 +152,22 @@
         },
     },
     .test_io = .{ .root = "src" },
+    .debug_prints = .{
+        .root = "src",
+        .baseline = .{
+            .{ .path = "app/child.zig", .uses = 1 },
+            .{ .path = "core/core.zig", .uses = 1 },
+            .{ .path = "lua/extension.zig", .uses = 2 },
+            .{ .path = "main.zig", .uses = 3 },
+            .{ .path = "providers/auth.zig", .uses = 1 },
+            .{ .path = "providers/testing.zig", .uses = 2 },
+            .{ .path = "session/crash_test.zig", .uses = 2 },
+            .{ .path = "test_runner.zig", .uses = 16 },
+            .{ .path = "tools/mcp.zig", .uses = 1 },
+            .{ .path = "tui/text/markdown.zig", .uses = 1 },
+            .{ .path = "tui/view/root.zig", .uses = 1 },
+        },
+    },
     .temp_dirs = .{
         .root = "src",
         .calls = .{ "builtJig", "Socket.listen", "UnixAddress.init", "unixAddress" },
