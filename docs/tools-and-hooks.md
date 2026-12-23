@@ -366,6 +366,7 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 | `agent_quiescent` | Empty | None. |
 | `ui_attach` | `name`, `options` | Change `options`. |
 | `change_directory` | `old`, `new` | None. |
+| `surface_view` | `id`, `views` | None. |
 
 Tool hooks expose `id` when available and `origin` (`model`, `script`, or `extension`) on the call. `tool_result` runs for `model` and `script` calls (not `extension` calls) and exposes `event.details` for structured output. A background launch reports the job ID. It does not confirm completion.
 
@@ -514,6 +515,20 @@ jig.on("change_directory", function(ctx, event)
 end)
 ```
 
+### `surface_view`
+
+Runs after the active UI views of a live surface change (when a UI opens, resizes, or closes a pane displaying the surface, or disconnects). `event.id` holds the surface identifier. `event.views` is a list of `{ ui, cols?, rows?, width?, height? }` entries across attached UIs, or an empty list when no UI displays the surface.
+
+```lua
+jig.on("surface_view", function(_, event)
+  if event.id ~= "nvim" then return end
+  local first = event.views[1]
+  if first and first.cols and first.rows then
+    resize_nvim(first.cols, first.rows)
+  end
+end)
+```
+
 ### Converters (`jig.converter`)
 
 Register MIME-to-MIME converters during `init.lua` with `jig.converter`. Jig runs matching converters in registration order when the `display` tool emits an artifact whose MIME type is not already `image/png`, `text/markdown`, or `text/plain` and a converter targets `image/png` or `text/markdown`.
@@ -576,7 +591,7 @@ A hook has 10 seconds of Lua execution time. Time spent waiting on yielding call
 - An interrupt stops only the hooks about that agent's calls and runs. An interrupt of the root does not stop a child agent's hooks.
 - `turn_end`, `run_end`, and `agent_quiescent` still run to completion within the hook time limit after an agent interrupt. Core shutdown does not start new `agent_quiescent` hooks and waits up to 2 seconds for running ones before aborting them.
 - `pcall`, `xpcall` and `coroutine.resume` do not catch an interrupt.
-- Errors in `agent_spawn`, `agent_quiescent`, `turn_start`, `turn_end`, `run_start`, `before_run_end`, `run_end`, `ui_attach`, `change_directory`, converters, and extension events make no change.
+- Errors in `agent_spawn`, `agent_quiescent`, `turn_start`, `turn_end`, `run_start`, `before_run_end`, `run_end`, `ui_attach`, `change_directory`, `surface_view`, converters, and extension events make no change.
 
 ## Notices
 

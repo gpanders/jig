@@ -262,6 +262,10 @@ jig.tool.namespaces = {}
 ---@field old string The directory it left, an absolute path.
 ---@field new string The directory it moved to, an absolute path.
 
+---@class jig.event.SurfaceView Updated active UI views for a live surface.
+---@field id string Surface identifier.
+---@field views jig.SurfaceView[] Active UI views displaying the surface.
+
 ---@class jig.ConverterInput Input passed to a registered converter's `execute` callback.
 ---@field mime string Source MIME type (for example `"text/html"` or `"image/svg+xml"`).
 ---@field data string Raw source bytes.
@@ -330,8 +334,9 @@ function jig.converter(converter) end
 ---@overload fun(event: "run_end", hook: fun(ctx: jig.Context, event: jig.event.RunEnd))
 ---@overload fun(event: "ui_attach", hook: fun(ctx: jig.Context, event: jig.event.UiAttach))
 ---@overload fun(event: "change_directory", hook: fun(ctx: jig.Context, event: jig.event.ChangeDirectory))
+---@overload fun(event: "surface_view", hook: fun(ctx: jig.Context, event: jig.event.SurfaceView))
 ---@overload fun(event: string, hook: fun(ctx: jig.Context, event: table))
----@param event "turn_start"|"turn_end"|"tool_call"|"tool_result"|"agent_spawn"|"agent_quiescent"|"run_start"|"before_run_end"|"run_end"|"ui_attach"|"change_directory"|string
+---@param event "turn_start"|"turn_end"|"tool_call"|"tool_result"|"agent_spawn"|"agent_quiescent"|"run_start"|"before_run_end"|"run_end"|"ui_attach"|"change_directory"|"surface_view"|string
 ---@param hook function
 function jig.on(event, hook) end
 
@@ -710,6 +715,13 @@ jig.ui.surfaces = {}
 ---@class jig.SurfaceOptions Options for `jig.ui.surfaces.set`.
 ---@field persist? boolean Keep the surface across session resume. Defaults to false.
 
+---@class jig.SurfaceView One active UI view displaying a surface.
+---@field ui string Name of the attached UI (such as `"tui"` or `"web"`).
+---@field cols? integer Character columns available to the surface body.
+---@field rows? integer Character rows available to the surface body.
+---@field width? integer Pixel width available to the surface body.
+---@field height? integer Pixel height available to the surface body.
+
 ---@class jig.Surface Current state of a surface returned by `get` and `list`.
 ---@field id string Surface identifier.
 ---@field agent string Agent id that created or last updated the surface, or `""` for extension Lua.
@@ -718,6 +730,7 @@ jig.ui.surfaces = {}
 ---@field data? any Decoded JSON data payload, or nil when absent.
 ---@field actions string[] Allowed session action names.
 ---@field version integer Monotonic revision number starting at 1.
+---@field views jig.SurfaceView[] Active UI views displaying the surface.
 
 ---Creates, updates, or removes a named surface. Passing `nil` for `surface` removes it.
 ---@param id string

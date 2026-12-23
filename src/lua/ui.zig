@@ -6,7 +6,6 @@ const Allocator = std.mem.Allocator;
 
 const content = @import("../protocol/content.zig");
 const dialogs = @import("../protocol/dialog.zig");
-const protocol = @import("../protocol/protocol.zig");
 const tools = @import("../tools/tools.zig");
 const lua = @import("lua.zig");
 const c = lua.c;
@@ -109,9 +108,36 @@ pub fn checkSurfaceId(state: State, index: c_int, comptime who: []const u8) []co
     return id;
 }
 
-/// Pushes a `protocol.Surface` onto the Lua stack as a `jig.Surface` table.
-pub fn pushSurface(state: State, arena: Allocator, surf: protocol.Surface) void {
-    c.lua_createtable(state, 0, 7);
+/// Pushes a slice of `tools.Runtime.SurfaceViewer` entries as a Lua array.
+pub fn pushSurfaceViews(state: State, views: []const tools.Runtime.SurfaceViewer) void {
+    c.lua_createtable(state, @intCast(views.len), 0);
+    for (views, 1..) |view, i| {
+        c.lua_createtable(state, 0, 5);
+        setString(state, "ui", view.ui);
+        if (view.cols) |cols| {
+            c.lua_pushinteger(state, @intCast(cols));
+            c.lua_setfield(state, -2, "cols");
+        }
+        if (view.rows) |rows| {
+            c.lua_pushinteger(state, @intCast(rows));
+            c.lua_setfield(state, -2, "rows");
+        }
+        if (view.width) |width| {
+            c.lua_pushinteger(state, @intCast(width));
+            c.lua_setfield(state, -2, "width");
+        }
+        if (view.height) |height| {
+            c.lua_pushinteger(state, @intCast(height));
+            c.lua_setfield(state, -2, "height");
+        }
+        c.lua_rawseti(state, -2, @intCast(i));
+    }
+}
+
+/// Pushes a `tools.Runtime.Surface` onto the Lua stack as a `jig.Surface` table.
+pub fn pushSurface(state: State, arena: Allocator, entry: tools.Runtime.Surface) void {
+    const surf = entry.surface;
+    c.lua_createtable(state, 0, 8);
     setString(state, "id", surf.id);
     setString(state, "agent", surf.agent);
     setString(state, "title", surf.title);
@@ -137,10 +163,13 @@ pub fn pushSurface(state: State, arena: Allocator, surf: protocol.Surface) void 
 
     c.lua_pushinteger(state, @intCast(surf.version));
     c.lua_setfield(state, -2, "version");
+
+    pushSurfaceViews(state, entry.views);
+    c.lua_setfield(state, -2, "views");
 }
 
-/// Pushes a slice of `protocol.Surface` values as a Lua array in creation order.
-pub fn pushSurfaceList(state: State, arena: Allocator, list: []const protocol.Surface) void {
+/// Pushes a slice of `tools.Runtime.Surface` values as a Lua array in creation order.
+pub fn pushSurfaceList(state: State, arena: Allocator, list: []const tools.Runtime.Surface) void {
     c.lua_createtable(state, @intCast(list.len), 0);
     for (list, 1..) |surf, i| {
         pushSurface(state, arena, surf);

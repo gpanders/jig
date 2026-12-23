@@ -762,6 +762,14 @@ test "every request is one line and reads back as the same request" {
         .{ .id = 24, .method = .{ .status = .{ .agent = "20260102T030405-0123abcd" } } },
         .{ .id = 23, .method = .{ .job_stop = "s/1" } },
         .{ .id = 25, .method = .{ .surface_remove = "walkthrough" } },
+        .{ .id = 26, .method = .{ .surface_view = .{
+            .surface = "nvim",
+            .views = &.{
+                .{ .cols = 118, .rows = 68 },
+                .{ .cols = 80, .rows = 40, .width = 640, .height = 720 },
+            },
+        } } },
+        .{ .id = 27, .method = .{ .surface_view = .{ .surface = "nvim", .views = &.{} } } },
         .{ .id = std.math.maxInt(protocol.RequestId), .method = .{ .interrupt = "" } },
     };
     const MethodTag = std.meta.Tag(Request.Method);

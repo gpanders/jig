@@ -39,6 +39,7 @@ const DirectoryChange = @import("../tools/registry.zig").DirectoryChange;
 const Hook = @import("../tools/registry.zig").Hook;
 const Prompt = @import("../tools/registry.zig").Prompt;
 const Registry = @import("../tools/registry.zig").Registry;
+const SurfaceViewChange = @import("../tools/registry.zig").SurfaceViewChange;
 const Ui = @import("../tools/registry.zig").Ui;
 const tools = @import("../tools/tools.zig");
 const Jobs = tools.Jobs;
@@ -413,6 +414,8 @@ pub const Core = struct {
         moved: []const u8,
         /// A worker with nothing to hand back ended.
         worked,
+        /// A `surface_view` hook worker finished.
+        surface_view_done,
         /// A handler of a dialog handled its reply.
         delivered,
         /// Tests read the run state of an agent.
@@ -2431,6 +2434,7 @@ pub const Core = struct {
             .actions_changed,
             .published,
             .surfaces_changed,
+            .surface_view_done,
             .resume_run,
             .started,
             .jobs_changed,
@@ -2646,14 +2650,21 @@ pub const Core = struct {
         return self.surfaces.removeQuiet(id, time);
     }
 
-    /// Returns an owned copy of surface `id`, or null when absent.
-    pub fn getSurface(self: *Core, gpa: std.mem.Allocator, id: []const u8) std.mem.Allocator.Error!?protocol.Surface {
-        return self.surfaces.get(gpa, id);
+    /// Returns an owned copy of surface `id` with active UI views, or null when absent.
+    pub fn getSurface(
+        self: *Core,
+        gpa: std.mem.Allocator,
+        id: []const u8,
+    ) std.mem.Allocator.Error!?tools.Runtime.Surface {
+        return self.surfaces.getWithViews(gpa, id);
     }
 
-    /// Returns owned copies of all active surfaces in creation order.
-    pub fn listSurfaces(self: *Core, gpa: std.mem.Allocator) std.mem.Allocator.Error![]const protocol.Surface {
-        return self.surfaces.list(gpa);
+    /// Returns owned copies of all active surfaces with active UI views in creation order.
+    pub fn listSurfaces(
+        self: *Core,
+        gpa: std.mem.Allocator,
+    ) std.mem.Allocator.Error![]const tools.Runtime.Surface {
+        return self.surfaces.listWithViews(gpa);
     }
 
     fn writeSurfaceDataFile(self: *Core, arena: std.mem.Allocator, data: []const u8) ![]const u8 {
@@ -26776,7 +26787,7 @@ test "non-persisted surfaces skip disk, persisted surfaces reuse body artifacts,
         try ui_log.waitFor(.surface_updated, 4);
         const reborn = (try harness.core.getSurface(testing.allocator, "dash")).?;
         defer reborn.deinit(testing.allocator);
-        try testing.expectEqual(@as(u64, 1), reborn.version);
+        try testing.expectEqual(@as(u64, 1), reborn.surface.version);
     }
 
     var jname_buf: [64]u8 = undefined;
@@ -27389,7 +27400,7 @@ test "concurrent jig.ui.surfaces and background dialog wait drain safely across 
     worker.await(io);
 
     try testing.expectError(error.Unavailable, retained.surfacesSet("after", null));
-    try testing.expectEqual(@as(?protocol.Surface, null), try retained.surfacesGet(arena, "bg"));
+    try testing.expectEqual(@as(?tools.Runtime.Surface, null), try retained.surfacesGet(arena, "bg"));
     try testing.expectEqual(@as(usize, 0), (try retained.surfacesList(arena)).len);
     var local_abort: Latch = .{};
     try testing.expectEqual(@as(u32, 0), try retained.dialogOpen(.{ .id = 0, .questions = &.{} }));
@@ -29014,6 +29025,178 @@ test "surface_remove request removes surfaces, broadcasts removal, persists, and
         const loaded = try reopened.open(testing.allocator, io, tmp.dir, sid, null);
         defer loaded.deinit(testing.allocator);
         try testing.expectEqual(@as(usize, 0), loaded.surfaces.len);
+    }
+}
+
+test "surface_view request validates input, tracks attached UI views, and fires hooks" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        const HookLog = struct {
+            const Self = @This();
+            io: std.Io,
+            state: Locked(struct {
+                calls: usize = 0,
+                last_len: usize = 0,
+                last_cols: ?u32 = null,
+                last_rows: ?u32 = null,
+                last_width: ?u32 = null,
+                last_ui_len: usize = 0,
+                last_ui_buf: [32]u8 = undefined,
+            }) = .init(.{}),
+            changed: std.Io.Event = .unset,
+
+            fn onView(
+                ctx: ?*anyopaque,
+                _: tools.Context.Metadata,
+                change: SurfaceViewChange,
+                _: ?*const Latch,
+                _: *Diagnostics,
+            ) anyerror!void {
+                const self: *Self = @ptrCast(@alignCast(ctx.?));
+                {
+                    const guard = self.state.lock(self.io);
+                    defer guard.unlock(self.io);
+                    guard.value.calls += 1;
+                    guard.value.last_len = change.views.len;
+                    if (change.views.len > 0) {
+                        const first = change.views[0];
+                        guard.value.last_cols = first.cols;
+                        guard.value.last_rows = first.rows;
+                        guard.value.last_width = first.width;
+                        const n = @min(first.ui.len, guard.value.last_ui_buf.len);
+                        @memcpy(guard.value.last_ui_buf[0..n], first.ui[0..n]);
+                        guard.value.last_ui_len = n;
+                    } else {
+                        guard.value.last_cols = null;
+                        guard.value.last_rows = null;
+                        guard.value.last_width = null;
+                        guard.value.last_ui_len = 0;
+                    }
+                }
+                self.changed.set(self.io);
+            }
+
+            fn waitCalls(self: *Self, expected: usize) !void {
+                for (0..200) |_| {
+                    {
+                        const guard = self.state.lock(self.io);
+                        defer guard.unlock(self.io);
+                        if (guard.value.calls >= expected) return;
+                    }
+                    self.changed.waitUncancelable(self.io);
+                    self.changed.reset();
+                }
+                return error.Timeout;
+            }
+        };
+
+        var hook_log: HookLog = .{ .io = io };
+        var second: EventLog = .{ .io = io };
+        defer second.deinit();
+        var unattached: EventLog = .{ .io = io };
+        defer unattached.deinit();
+
+        var harness: Harness = undefined;
+        var options = testOptions(&.{});
+        var hooks = [_]Hook{.{
+            .name = "watch-views",
+            .ctx = &hook_log,
+            .surface_view = HookLog.onView,
+        }};
+        var reg: Registry = .{ .tools = .empty, .hooks = &hooks };
+        options.registry = &reg;
+        try harness.initOptions(io, &.{}, options);
+        defer harness.deinit();
+        harness.log.skip = protocol_testing.isActionState;
+
+        try harness.sendFrom(second.deliveries(), .{ .attach = .{
+            .version = protocol.version,
+            .name = try testing.allocator.dupe(u8, "web"),
+        } });
+        try second.waitFor(.response, 1);
+
+        try harness.sendFrom(unattached.deliveries(), .{ .surface_view = .{
+            .surface = try testing.allocator.dupe(u8, "nvim"),
+            .views = try testing.allocator.dupe(protocol.SurfaceView, &.{.{ .cols = 80, .rows = 24 }}),
+        } });
+        try unattached.waitFor(.response, 1);
+        try testing.expectEqual(
+            protocol.Response.Error.Code.not_attached,
+            unattached.events.items[0].response.outcome.err.code,
+        );
+
+        const parts = [_]protocol.Part{.{
+            .bundle = .{ .entries = &.{.{ .mime = "text/plain", .value = .{ .text = "hi" } }} },
+        }};
+        try harness.core.setSurface(.{ .id = "nvim", .title = "Neovim", .parts = &parts });
+        try harness.log.waitFor(.surface_updated, 1);
+
+        try testing.expectEqual(.invalid, try harness.roundTrip(.{ .surface_view = .{
+            .surface = try testing.allocator.dupe(u8, ""),
+            .views = try testing.allocator.dupe(protocol.SurfaceView, &.{}),
+        } }));
+        try testing.expectEqual(.invalid, try harness.roundTrip(.{ .surface_view = .{
+            .surface = try testing.allocator.dupe(u8, "nvim"),
+            .views = try testing.allocator.dupe(protocol.SurfaceView, &.{.{ .cols = 80 }}),
+        } }));
+        try testing.expectEqual(.invalid, try harness.roundTrip(.{ .surface_view = .{
+            .surface = try testing.allocator.dupe(u8, "nvim"),
+            .views = try testing.allocator.dupe(protocol.SurfaceView, &.{.{}}),
+        } }));
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .surface_view = .{
+            .surface = try testing.allocator.dupe(u8, "missing"),
+            .views = try testing.allocator.dupe(protocol.SurfaceView, &.{.{ .cols = 80, .rows = 24 }}),
+        } }));
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .surface_view = .{
+            .surface = try testing.allocator.dupe(u8, "nvim"),
+            .views = try testing.allocator.dupe(protocol.SurfaceView, &.{.{ .cols = 118, .rows = 68 }}),
+        } }));
+        try hook_log.waitCalls(1);
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .surface_view = .{
+            .surface = try testing.allocator.dupe(u8, "nvim"),
+            .views = try testing.allocator.dupe(protocol.SurfaceView, &.{.{ .cols = 118, .rows = 68 }}),
+        } }));
+
+        try harness.sendFrom(second.deliveries(), .{ .surface_view = .{
+            .surface = try testing.allocator.dupe(u8, "nvim"),
+            .views = try testing.allocator.dupe(
+                protocol.SurfaceView,
+                &.{.{ .cols = 90, .rows = 40, .width = 720, .height = 640 }},
+            ),
+        } });
+        try second.waitFor(.response, 2);
+        try hook_log.waitCalls(2);
+
+        const snap = (try harness.core.getSurface(testing.allocator, "nvim")).?;
+        defer snap.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 2), snap.views.len);
+        try testing.expectEqual(@as(?u32, 118), snap.views[0].cols);
+        try testing.expectEqualStrings("web", snap.views[1].ui);
+        try testing.expectEqual(@as(?u32, 720), snap.views[1].width);
+
+        try harness.sendFrom(second.deliveries(), .detach);
+        try second.waitFor(.response, 3);
+        try hook_log.waitCalls(3);
+
+        const after_detach = (try harness.core.getSurface(testing.allocator, "nvim")).?;
+        defer after_detach.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 1), after_detach.views.len);
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .surface_view = .{
+            .surface = try testing.allocator.dupe(u8, "nvim"),
+            .views = try testing.allocator.dupe(protocol.SurfaceView, &.{}),
+        } }));
+        try hook_log.waitCalls(4);
+
+        const guard = hook_log.state.lock(io);
+        defer guard.unlock(io);
+        try testing.expectEqual(@as(usize, 4), guard.value.calls);
+        try testing.expectEqual(@as(usize, 0), guard.value.last_len);
     }
 }
 

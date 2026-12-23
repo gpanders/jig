@@ -22,6 +22,7 @@ const provider = @import("../providers/provider.zig");
 const session_dirs = @import("../session/dirs.zig");
 const Journal = @import("../session/Journal.zig");
 const DirectoryChange = @import("../tools/registry.zig").DirectoryChange;
+const SurfaceViewChange = @import("../tools/registry.zig").SurfaceViewChange;
 const tools = @import("../tools/tools.zig");
 const Agent = @import("Agent.zig");
 const cache = @import("cache.zig");
@@ -88,6 +89,12 @@ change_dir_abort: Latch = .{},
 /// Separate latch for `agent_quiescent` hooks, set only after the shutdown grace
 /// period expires.
 quiescent_abort: Latch = .{},
+/// Surface ids whose `surface_view` hooks need to run next (deduplicated).
+surface_view_dirty: std.ArrayList([]const u8) = .empty,
+/// Whether a `surface_view` hook worker is currently running.
+surface_view_busy: bool = false,
+/// Abort latch for `surface_view` hooks, tripped on core shutdown.
+surface_view_abort: Latch = .{},
 /// The functions of actions that run.
 functions: u32 = 0,
 /// The replies that handlers of dialogs, other than those of the core, have
@@ -1574,6 +1581,10 @@ pub fn main(core: *Core, root: *Session) void {
     self.flushSurfaces();
     defer self.restarting_marks.deinit(core.gpa);
     defer {
+        for (self.surface_view_dirty.items) |id| core.gpa.free(id);
+        self.surface_view_dirty.deinit(core.gpa);
+    }
+    defer {
         self.clients.custom_actions = &.{};
         actions.freeScopedList(core.gpa, self.custom_actions);
     }
@@ -1767,6 +1778,11 @@ pub fn main(core: *Core, root: *Session) void {
                 self.moving = null;
                 _ = ensureFreshPlace(moved);
                 self.wakeHeld();
+            },
+            .surface_view_done => {
+                self.workers.ended();
+                self.surface_view_busy = false;
+                self.pumpSurfaceViewHooks();
             },
             .quiescent_hooks_ran => {
                 self.quiescent_workers.ended();
@@ -1986,6 +2002,7 @@ fn shouldContinue(self: *Loop) bool {
 
 fn drop(self: *Loop, serial: u32) void {
     self.clients.drop(self.core.gpa, serial);
+    self.clearClientSurfaceViews(serial);
     if (self.clients.uis.items.len == 0) self.disarmCacheWarm();
     var all = self.tree.iterate();
     while (all.next()) |agent| {
@@ -3426,7 +3443,12 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
     };
 
     switch (request.method) {
-        .action_run, .action_options, .dialog_reply, .action_reply => if (!self.clients.isAttached(incoming.from)) {
+        .action_run,
+        .action_options,
+        .dialog_reply,
+        .action_reply,
+        .surface_view,
+        => if (!self.clients.isAttached(incoming.from)) {
             request.deinit(self.core.gpa);
             return self.fail(reply, .not_attached);
         },
@@ -3464,6 +3486,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
         .stop => {
             self.answer(reply, .stop);
             self.clients.removeUi(self.core.gpa, reply.to.serial);
+            self.clearClientSurfaceViews(reply.to.serial);
             self.syncAttachedUis();
             self.clients.unsubscribe(self.core.gpa, reply.to.serial, null);
             self.stop();
@@ -3554,6 +3577,25 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
                 self.syncIdleCompress(self.rootAgent());
             }
             self.answer(reply, .surface_remove);
+        },
+        .surface_view => |req| {
+            defer self.core.gpa.free(req.surface);
+            defer self.core.gpa.free(req.views);
+            if (req.surface.len == 0 or req.views.len > protocol.max_surface_views) {
+                return self.fail(reply, .invalid);
+            }
+            for (req.views) |v| {
+                if (!v.valid()) return self.fail(reply, .invalid);
+            }
+            const ui_name = self.clients.uiName(reply.to.serial) orelse return self.fail(reply, .not_attached);
+            const changed = self.core.surfaces.setClientViews(
+                reply.to.serial,
+                ui_name,
+                req.surface,
+                req.views,
+            ) catch return self.fail(reply, .busy);
+            self.answer(reply, .surface_view);
+            if (changed) self.queueSurfaceViewHook(req.surface);
         },
         .sandbox_run => {
             request.deinit(self.core.gpa);
@@ -4765,6 +4807,7 @@ fn detach(self: *Loop, reply: Reply) void {
     const gpa = self.core.gpa;
     if (self.clients.pendingIndex(reply.to.serial)) |index| self.clients.dropAttach(gpa, index);
     self.clients.removeUi(gpa, reply.to.serial);
+    self.clearClientSurfaceViews(reply.to.serial);
     if (self.clients.uis.items.len == 0) self.disarmCacheWarm();
     self.syncAttachedUis();
     self.clients.unsubscribe(gpa, reply.to.serial, null);
@@ -6364,6 +6407,7 @@ fn stop(self: *Loop) void {
     self.failUiActions(true);
     self.disarmCacheWarm();
     self.change_dir_abort.set(core.io);
+    self.surface_view_abort.set(core.io);
     if (!self.quiescent_workers.idle()) self.armQuiescentGrace();
     self.abortAll();
     if (core.caller) |caller| caller.stop(caller.ctx);
@@ -6608,6 +6652,92 @@ fn chooseErrorCode(err: Core.ChooseError) protocol.Response.Error.Code {
 fn workChangeDirectory(core: *Core, session: *Session, change: DirectoryChange, abort: *const Latch) void {
     core.currentRegistry().changeDirectory(session.metadata(), change, abort, session.notifier());
     core.events.putUncancelable(core.io, .worked) catch unreachable;
+}
+
+fn clearClientSurfaceViews(self: *Loop, serial: u32) void {
+    const gpa = self.core.gpa;
+    const affected = self.core.surfaces.removeClientViews(gpa, serial) catch return;
+    defer {
+        for (affected) |id| gpa.free(id);
+        gpa.free(affected);
+    }
+    for (affected) |id| self.queueSurfaceViewHook(id);
+}
+
+fn queueSurfaceViewHook(self: *Loop, id: []const u8) void {
+    const core = self.core;
+    if (self.ending or self.tree.stopping) return;
+    if (!core.currentRegistry().hasSurfaceView()) return;
+    for (self.surface_view_dirty.items) |queued| {
+        if (std.mem.eql(u8, queued, id)) {
+            self.pumpSurfaceViewHooks();
+            return;
+        }
+    }
+    const copy = core.gpa.dupe(u8, id) catch return;
+    self.surface_view_dirty.append(core.gpa, copy) catch {
+        core.gpa.free(copy);
+        return;
+    };
+    self.pumpSurfaceViewHooks();
+}
+
+fn pumpSurfaceViewHooks(self: *Loop) void {
+    const core = self.core;
+    if (self.surface_view_busy or self.ending or self.tree.stopping) return;
+    if (!core.currentRegistry().hasSurfaceView()) {
+        for (self.surface_view_dirty.items) |id| core.gpa.free(id);
+        self.surface_view_dirty.clearRetainingCapacity();
+        return;
+    }
+    while (self.surface_view_dirty.items.len > 0) {
+        const id = self.surface_view_dirty.orderedRemove(0);
+        const views = (core.surfaces.viewsOf(core.gpa, id) catch {
+            core.gpa.free(id);
+            return;
+        }) orelse {
+            core.gpa.free(id);
+            continue;
+        };
+        const notify: ?tools.Notify = switch (self.rootAgent().session.state) {
+            .owned => |session| session.notifier(),
+            .borrowed => null,
+        };
+        self.surface_view_abort.reset();
+        self.surface_view_busy = true;
+        self.workers.start(core.io, workSurfaceView, .{
+            core,
+            id,
+            views,
+            notify,
+            &self.surface_view_abort,
+        }) catch {
+            self.surface_view_busy = false;
+            core.gpa.free(id);
+            tools.Runtime.SurfaceViewer.deinitSlice(core.gpa, views);
+            return;
+        };
+        return;
+    }
+}
+
+fn workSurfaceView(
+    core: *Core,
+    id: []const u8,
+    views: []const tools.Runtime.SurfaceViewer,
+    notify: ?tools.Notify,
+    abort: *const Latch,
+) void {
+    defer core.events.putUncancelable(core.io, .surface_view_done) catch unreachable;
+    defer core.gpa.free(id);
+    defer tools.Runtime.SurfaceViewer.deinitSlice(core.gpa, views);
+    var arena_state: std.heap.ArenaAllocator = .init(core.gpa);
+    defer arena_state.deinit();
+    const entered = core.enterSessionSnapshot(arena_state.allocator(), core.id) catch return;
+    const seen = entered orelse return;
+    defer core.leave(seen.place);
+    const change: SurfaceViewChange = .{ .id = id, .views = views };
+    core.currentRegistry().surfaceView(seen.metadata, change, abort, notify);
 }
 
 fn send(self: *Loop, message: protocol.Message) void {

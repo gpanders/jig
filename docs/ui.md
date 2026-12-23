@@ -155,7 +155,7 @@ Named surfaces are side views displayed alongside agent transcripts in attached 
 - `jig.ui.surfaces.set(id, surface?, opts?)`: creates or updates surface `id`, or removes it when `surface` is `nil`.
   - `surface` is `{ title?, body, data?, actions? }`. `body` accepts plain text, styled spans, or a list of [parts](#parts). `data` is an optional JSON-encodable payload delivered incrementally to interactive HTML/SVG views via `window.jig.onUpdate` without reloading the iframe. `actions` is an allowlist of session action names callable via `window.jig.action` (actions registered with `visibility = "user"` are rejected).
   - `opts` accepts `{ persist = true }` to save the surface in the session journal across restarts. Without `persist = true`, the surface stays in memory for live UIs and does not write journal records or artifacts.
-- `jig.ui.surfaces.get(id)`: returns `{ id, agent, title, body, data?, actions, version }` or `nil`.
+- `jig.ui.surfaces.get(id)`: returns `{ id, agent, title, body, data?, actions, version, views }` or `nil`. Each entry in `views` is `{ ui, cols?, rows?, width?, height? }` for an active UI pane displaying the surface.
 - `jig.ui.surfaces.list()`: returns all live surfaces in creation order.
 
 ```lua
@@ -165,4 +165,4 @@ jig.ui.surfaces.set("status", {
 })
 ```
 
-Removing a surface (via `jig.ui.surfaces.set(id, nil)` or the `surface_remove` request from a UI) emits `surface_removed` so attached UIs close panes viewing it. Persisted and non-persisted surfaces each retain up to 64 live entries with separate LRU eviction.
+Removing a surface (via `jig.ui.surfaces.set(id, nil)` or the `surface_remove` request from a UI) emits `surface_removed` so attached UIs close panes viewing it. Attached UIs report active surface pane dimensions with the `surface_view` request, which updates `views` and triggers [`surface_view`](tools-and-hooks.md#surface_view) hooks. Persisted and non-persisted surfaces each retain up to 64 live entries with separate LRU eviction.

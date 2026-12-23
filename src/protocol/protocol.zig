@@ -93,6 +93,42 @@ pub const Display = struct {
     time: i64,
 };
 
+/// Maximum active views one client may report for a single surface.
+pub const max_surface_views = 32;
+
+/// Dimensions of one active UI view displaying a surface.
+pub const SurfaceView = struct {
+    /// Character columns available to the surface body.
+    cols: ?u32 = null,
+    /// Character rows available to the surface body.
+    rows: ?u32 = null,
+    /// Pixel width available to the surface body.
+    width: ?u32 = null,
+    /// Pixel height available to the surface body.
+    height: ?u32 = null,
+
+    pub fn valid(self: SurfaceView) bool {
+        const has_cells = self.cols != null or self.rows != null;
+        const has_pixels = self.width != null or self.height != null;
+        if (!has_cells and !has_pixels) return false;
+        if (has_cells) {
+            const cols = self.cols orelse return false;
+            const rows = self.rows orelse return false;
+            if (cols == 0 or rows == 0) return false;
+        }
+        if (has_pixels) {
+            const width = self.width orelse return false;
+            const height = self.height orelse return false;
+            if (width == 0 or height == 0) return false;
+        }
+        return true;
+    }
+
+    pub fn eql(a: SurfaceView, b: SurfaceView) bool {
+        return a.cols == b.cols and a.rows == b.rows and a.width == b.width and a.height == b.height;
+    }
+};
+
 /// Updatable content surface owned by the session.
 pub const Surface = struct {
     /// Stable identifier within the session (e.g. "walkthrough", "arch-diagram").
@@ -549,6 +585,8 @@ pub const Response = struct {
         job_stop,
         /// The surface is absent.
         surface_remove,
+        /// The client's views for the surface were recorded.
+        surface_view,
         /// The core processed the dialog reply.
         dialog_reply,
         /// The core processed the UI action reply.
@@ -586,8 +624,8 @@ pub const Response = struct {
             incompatible,
             /// To `attach`: the client detached before the attach was done.
             detached,
-            /// To `action_run`, `action_options`, `dialog_reply` and `action_reply`: the
-            /// sender is not attached.
+            /// To `action_run`, `action_options`, `dialog_reply`, `action_reply`, and
+            /// `surface_view`: the sender is not attached.
             not_attached,
             /// To `prompt_send`: the core had no room for the prompt.
             refused,
@@ -620,7 +658,9 @@ pub const Response = struct {
             /// The method is not offered here.
             unsupported,
             /// The params do not fit the method. To `agent_update`: `cwd`
-            /// is not a directory. To `surface_remove`: `id` is empty.
+            /// is not a directory. To `surface_remove`: `id` is empty. To
+            /// `surface_view`: `surface` is empty, too many views, or a view has
+            /// invalid dimensions.
             invalid,
             /// The client could not read the result. The core never sends it.
             unreadable,
@@ -1322,6 +1362,15 @@ pub const Request = struct {
         /// `surface_removed` to attached clients and journals the removal for
         /// persisted surfaces. Idempotent when no surface has it.
         surface_remove: []const u8,
+        /// Reports the calling attached UI's active views of `surface`.
+        /// Replaces any earlier views reported by this connection for
+        /// `surface`. Pass an empty `views` slice when no view displays it.
+        surface_view: struct {
+            /// Target surface id.
+            surface: []const u8,
+            /// Active views displaying this surface on this client.
+            views: []const SurfaceView = &.{},
+        },
         /// The user answered or cancelled an open dialog.
         dialog_reply: dialogs.Reply,
         /// Completes the UI action with this id. Omit `outcome` or set it to

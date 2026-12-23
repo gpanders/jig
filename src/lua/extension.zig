@@ -519,11 +519,11 @@ pub const Host = struct {
             ctx: *anyopaque,
             arena: Allocator,
             id: []const u8,
-        ) Allocator.Error!?protocol.Surface = null,
+        ) Allocator.Error!?tools.Runtime.Surface = null,
         surfaces_list: ?*const fn (
             ctx: *anyopaque,
             arena: Allocator,
-        ) Allocator.Error![]const protocol.Surface = null,
+        ) Allocator.Error![]const tools.Runtime.Surface = null,
         fill_usage: ?*const fn (
             ctx: *anyopaque,
             arena: Allocator,
@@ -766,11 +766,11 @@ pub const Host = struct {
             }
         }
 
-        fn surfacesGet(ctx: *anyopaque, arena: Allocator, id: []const u8) Allocator.Error!?protocol.Surface {
+        fn surfacesGet(ctx: *anyopaque, arena: Allocator, id: []const u8) Allocator.Error!?tools.Runtime.Surface {
             return coreOf(ctx).getSurface(arena, id);
         }
 
-        fn surfacesList(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const protocol.Surface {
+        fn surfacesList(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const tools.Runtime.Surface {
             return coreOf(ctx).listSurfaces(arena);
         }
 
@@ -6641,6 +6641,7 @@ const HookEvent = enum(c_int) {
     run_end,
     ui_attach,
     change_directory,
+    surface_view,
     agent_spawn,
     agent_quiescent,
 
@@ -6729,6 +6730,7 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
         .run_end => hook.run_end = runEnd,
         .ui_attach => hook.ui_attach = attachUi,
         .change_directory => hook.change_directory = changedDirectory,
+        .surface_view => hook.surface_view = surfaceViewed,
         .agent_spawn => hook.agent_spawn = runStart,
         .agent_quiescent => hook.agent_quiescent = agentQuiescent,
     }
@@ -7320,6 +7322,7 @@ const HookRun = struct {
     result: ?*tools.Result = null,
     ui: ?*registry.Ui = null,
     change_directory: ?registry.DirectoryChange = null,
+    surface_view: ?registry.SurfaceViewChange = null,
     converter_input: ?registry.Converter.Input = null,
     converter_output: ?registry.Converter.Output = null,
     reason: ?[]const u8 = null,
@@ -7701,6 +7704,16 @@ const HookRun = struct {
         c.lua_createtable(state, 0, 2);
         setString(state, "old", change.old);
         setString(state, "new", change.new);
+        return 2;
+    }
+
+    fn surfaceViewStart(self: *HookRun, state: State) u16 {
+        const change = self.surface_view orelse unreachable;
+        self.function(state);
+        c.lua_createtable(state, 0, 2);
+        setString(state, "id", change.id);
+        lua_ui.pushSurfaceViews(state, change.views);
+        c.lua_setfield(state, -2, "views");
         return 2;
     }
 
@@ -8133,6 +8146,25 @@ fn changedDirectory(
         .change_directory = change,
     };
     try run.run(HookRun.changeDirectoryStart, HookRun.emptyFinish);
+}
+
+fn surfaceViewed(
+    ctx: ?*anyopaque,
+    about: tools.Context.Metadata,
+    change: registry.SurfaceViewChange,
+    abort: ?*const Latch,
+    diagnostics: *registry.Diagnostics,
+) anyerror!void {
+    const raw = ctx orelse unreachable;
+    var run: HookRun = .{
+        .hook = @ptrCast(@alignCast(raw)),
+        .diagnostics = diagnostics,
+        .about = about,
+        .run_abort = abort,
+        .blocks_agent = false,
+        .surface_view = change,
+    };
+    try run.run(HookRun.surfaceViewStart, HookRun.emptyFinish);
 }
 
 fn convertWithLua(
@@ -13792,13 +13824,13 @@ test "jig.ui.surfaces sets, gets, lists, removes, and validates options in exten
                 _ = try s.remove(id, 1000);
             }
         }
-        fn get(ctx: *anyopaque, arena: Allocator, id: []const u8) Allocator.Error!?protocol.Surface {
+        fn get(ctx: *anyopaque, arena: Allocator, id: []const u8) Allocator.Error!?tools.Runtime.Surface {
             const s: *Surfaces = @ptrCast(@alignCast(ctx));
-            return s.get(arena, id);
+            return s.getWithViews(arena, id);
         }
-        fn list(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const protocol.Surface {
+        fn list(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const tools.Runtime.Surface {
             const s: *Surfaces = @ptrCast(@alignCast(ctx));
-            return s.list(arena);
+            return s.listWithViews(arena);
         }
     };
     t.host.core.ctx = &store;
@@ -13817,6 +13849,7 @@ test "jig.ui.surfaces sets, gets, lists, removes, and validates options in exten
         \\})
         \\local s1 = jig.ui.surfaces.get("nvim")
         \\assert(s1.id == "nvim" and s1.agent == "" and s1.title == "Neovim" and s1.version == 1)
+        \\assert(#s1.views == 0)
         \\assert(s1.data.cursor[2] == 2 and s1.actions[1] == "nvim.key")
         \\assert(s1.body[1].bundle["application/vnd.jig.segments+json"].text == "row1\naccent")
         \\jig.ui.surfaces.set("notes", { body = "plain" }, { persist = true })
@@ -13906,6 +13939,51 @@ test "jig.ui.surfaces sets, gets, lists, removes, and validates options in exten
         try t.load(case[0]);
         try testing.expectStringEndsWith(t.lastNotice(), case[1]);
     }
+}
+
+test "a surface_view hook gets surface id and active UI views" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+
+    try t.loadClean(
+        \\seen = {}
+        \\jig.on("surface_view", function(_, event)
+        \\  seen[#seen + 1] = event
+        \\end)
+        \\jig.on("surface_view", function() error("broken", 0) end)
+    );
+    t.made = t.builder.registry();
+    try testing.expect(t.made.hasSurfaceView());
+
+    const views = [_]tools.Runtime.SurfaceViewer{
+        .{ .ui = "tui", .cols = 118, .rows = 68 },
+        .{ .ui = "web", .width = 720, .height = 640 },
+    };
+    var seen_notices: usize = 0;
+    const Counter = struct {
+        fn send(ctx: *anyopaque, _: tools.Notify.Level, _: []const u8) void {
+            const n: *usize = @ptrCast(@alignCast(ctx));
+            n.* += 1;
+        }
+    };
+    t.made.surfaceView(
+        .{ .agent_id = "s", .cwd = "/work" },
+        .{ .id = "nvim", .views = &views },
+        null,
+        .{ .ctx = &seen_notices, .send = Counter.send },
+    );
+    try testing.expectEqual(@as(usize, 1), seen_notices);
+
+    try t.host.vm.run(
+        \\assert(#seen == 1)
+        \\assert(seen[1].id == "nvim")
+        \\assert(#seen[1].views == 2)
+        \\assert(seen[1].views[1].ui == "tui" and seen[1].views[1].cols == 118 and seen[1].views[1].rows == 68)
+        \\assert(seen[1].views[1].width == nil and seen[1].views[1].height == nil)
+        \\assert(seen[1].views[2].ui == "web" and seen[1].views[2].width == 720 and seen[1].views[2].height == 640)
+        \\assert(seen[1].views[2].cols == nil and seen[1].views[2].rows == nil)
+    , "=test");
 }
 
 test "an action that fails gives a notice" {

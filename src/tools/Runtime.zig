@@ -31,6 +31,35 @@ pub const SurfaceSpec = struct {
     persist: bool = false,
 };
 
+/// One active UI view of a surface, tagged with the attached UI name.
+pub const SurfaceViewer = struct {
+    ui: []const u8 = "",
+    cols: ?u32 = null,
+    rows: ?u32 = null,
+    width: ?u32 = null,
+    height: ?u32 = null,
+
+    pub fn deinit(self: SurfaceViewer, gpa: Allocator) void {
+        if (self.ui.len > 0) gpa.free(self.ui);
+    }
+
+    pub fn deinitSlice(gpa: Allocator, views: []const SurfaceViewer) void {
+        for (views) |view| view.deinit(gpa);
+        if (views.len > 0) gpa.free(views);
+    }
+};
+
+/// Surface snapshot with its currently active UI views.
+pub const Surface = struct {
+    surface: protocol.Surface,
+    views: []const SurfaceViewer = &.{},
+
+    pub fn deinit(self: Surface, gpa: Allocator) void {
+        self.surface.deinit(gpa);
+        SurfaceViewer.deinitSlice(gpa, self.views);
+    }
+};
+
 var noop_state: u8 = 0;
 const noop_vtable: VTable = .{};
 
@@ -125,11 +154,11 @@ pub const VTable = struct {
         ptr: *anyopaque,
         arena: Allocator,
         id: []const u8,
-    ) Allocator.Error!?protocol.Surface = null,
+    ) Allocator.Error!?Surface = null,
     surfaces_list: ?*const fn (
         ptr: *anyopaque,
         arena: Allocator,
-    ) Allocator.Error![]const protocol.Surface = null,
+    ) Allocator.Error![]const Surface = null,
     dialog_open: ?*const fn (
         ptr: *anyopaque,
         agent_id: []const u8,
@@ -386,12 +415,12 @@ pub fn surfacesSet(self: Runtime, id: []const u8, spec: ?SurfaceSpec) anyerror!v
     return func(self.ptr, self.agent_id, id, spec);
 }
 
-pub fn surfacesGet(self: Runtime, arena: Allocator, id: []const u8) Allocator.Error!?protocol.Surface {
+pub fn surfacesGet(self: Runtime, arena: Allocator, id: []const u8) Allocator.Error!?Surface {
     const func = self.vtable.surfaces_get orelse return null;
     return func(self.ptr, arena, id);
 }
 
-pub fn surfacesList(self: Runtime, arena: Allocator) Allocator.Error![]const protocol.Surface {
+pub fn surfacesList(self: Runtime, arena: Allocator) Allocator.Error![]const Surface {
     const func = self.vtable.surfaces_list orelse return &.{};
     return func(self.ptr, arena);
 }

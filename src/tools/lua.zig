@@ -192,8 +192,10 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "file?: {{ path: string, start?: integer, highlights?: table[] }}, bundle: table<string, any> }}\n" ++
             "---@alias jig.Body string|jig.Segment|jig.Part[]\n" ++
             "---@alias jig.SurfaceSpec {{ title?: string, body: jig.Body, data?: any, actions?: string[] }}\n" ++
+            "---@alias jig.SurfaceView {{ ui: string, cols?: integer, rows?: integer, " ++
+            "width?: integer, height?: integer }}\n" ++
             "---@alias jig.Surface {{ id: string, agent: string, title: string, body: jig.Part[], " ++
-            "data?: any, actions: string[], version: integer }}\n" ++
+            "data?: any, actions: string[], version: integer, views: jig.SurfaceView[] }}\n" ++
             "---@param id string\n" ++
             "---@param surface jig.SurfaceSpec?\n" ++
             "---@param opts? {{ persist?: boolean }}\n" ++
@@ -4823,7 +4825,7 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
         "- jig.tools.alpha (1 tool)\n- jig.tools[\"cf-portal\"] (1 tool)\n- jig.tools.portal (300 tools)",
     ) != null);
     try testing.expect(std.mem.find(u8, many_desc, "portal.tool_0") == null);
-    try testing.expect(many_desc.len < 4450);
+    try testing.expect(many_desc.len < 4600);
 }
 
 test "lua tool description lists lua-eligible built-in tools and stays compact" {
@@ -6899,18 +6901,18 @@ test "lua script manages surfaces via jig.ui.surfaces and opens dialogs via jig.
             try self.persisted.append(self.gpa, s.persist);
         }
 
-        fn getSurface(ptr: *anyopaque, alloc: Allocator, id: []const u8) Allocator.Error!?protocol.Surface {
+        fn getSurface(ptr: *anyopaque, alloc: Allocator, id: []const u8) Allocator.Error!?tools.Runtime.Surface {
             const self: *Self = @ptrCast(@alignCast(ptr));
             for (self.list.items) |surf| {
-                if (std.mem.eql(u8, surf.id, id)) return try surf.dupe(alloc);
+                if (std.mem.eql(u8, surf.id, id)) return .{ .surface = try surf.dupe(alloc) };
             }
             return null;
         }
 
-        fn listSurfaces(ptr: *anyopaque, alloc: Allocator) Allocator.Error![]const protocol.Surface {
+        fn listSurfaces(ptr: *anyopaque, alloc: Allocator) Allocator.Error![]const tools.Runtime.Surface {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            const out = try alloc.alloc(protocol.Surface, self.list.items.len);
-            for (self.list.items, 0..) |surf, i| out[i] = try surf.dupe(alloc);
+            const out = try alloc.alloc(tools.Runtime.Surface, self.list.items.len);
+            for (self.list.items, 0..) |surf, i| out[i] = .{ .surface = try surf.dupe(alloc) };
             return out;
         }
 

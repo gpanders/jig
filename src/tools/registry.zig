@@ -58,6 +58,12 @@ pub const DirectoryChange = struct {
     new: []const u8,
 };
 
+/// Updated active UI views for a live surface.
+pub const SurfaceViewChange = struct {
+    id: []const u8,
+    views: []const tools.Runtime.SurfaceViewer,
+};
+
 pub const Ui = struct {
     name: []const u8,
     options_json: []const u8,
@@ -190,6 +196,14 @@ pub const Hook = struct {
         ctx: ?*anyopaque,
         run: tools.Context.Metadata,
         change: DirectoryChange,
+        abort: ?*const Latch,
+        diagnostics: *Diagnostics,
+    ) anyerror!void = null,
+    /// Runs after a live surface's active UI views change.
+    surface_view: ?*const fn (
+        ctx: ?*anyopaque,
+        run: tools.Context.Metadata,
+        change: SurfaceViewChange,
         abort: ?*const Latch,
         diagnostics: *Diagnostics,
     ) anyerror!void = null,
@@ -916,6 +930,20 @@ pub const Registry = struct {
         notify: ?tools.Notify,
     ) void {
         self.dispatchVoid("change_directory", .{ about, change, abort }, notify);
+    }
+
+    pub fn hasSurfaceView(self: *const Registry) bool {
+        return self.has("surface_view");
+    }
+
+    pub fn surfaceView(
+        self: *const Registry,
+        about: tools.Context.Metadata,
+        change: SurfaceViewChange,
+        abort: ?*const Latch,
+        notify: ?tools.Notify,
+    ) void {
+        self.dispatchVoid("surface_view", .{ about, change, abort }, notify);
     }
 
     /// Renders string arguments whose JSON Schema declares `contentMediaType`

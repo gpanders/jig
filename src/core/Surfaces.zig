@@ -10,6 +10,7 @@ const Locked = @import("../base/locked.zig").Locked;
 const content = @import("../protocol/content.zig");
 const protocol = @import("../protocol/protocol.zig");
 const Journal = @import("../session/Journal.zig");
+const Runtime = @import("../tools/Runtime.zig");
 
 const Surfaces = @This();
 
@@ -114,6 +115,19 @@ const Entry = struct {
     }
 };
 
+const ClientViews = struct {
+    surface_id: []const u8,
+    client: u32,
+    ui: []const u8,
+    views: []const protocol.SurfaceView,
+
+    fn deinit(self: ClientViews, gpa: Allocator) void {
+        gpa.free(self.surface_id);
+        if (self.ui.len > 0) gpa.free(self.ui);
+        if (self.views.len > 0) gpa.free(self.views);
+    }
+};
+
 gpa: Allocator,
 io: Io,
 state: Locked(State) = .init(.{}),
@@ -121,9 +135,55 @@ state: Locked(State) = .init(.{}),
 const State = struct {
     entries: std.ArrayList(Entry) = .empty,
     pending: std.ArrayList(Change) = .empty,
+    view_sets: std.ArrayList(ClientViews) = .empty,
     seq: u64 = 0,
     notified: bool = false,
     changed: ?Changed = null,
+
+    fn pruneViewsForSurface(self: *State, gpa: Allocator, surface_id: []const u8) void {
+        var i: usize = 0;
+        while (i < self.view_sets.items.len) {
+            if (std.mem.eql(u8, self.view_sets.items[i].surface_id, surface_id)) {
+                self.view_sets.items[i].deinit(gpa);
+                _ = self.view_sets.orderedRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn collectViews(
+        self: *const State,
+        gpa: Allocator,
+        surface_id: []const u8,
+    ) Allocator.Error![]const Runtime.SurfaceViewer {
+        var count: usize = 0;
+        for (self.view_sets.items) |set| {
+            if (std.mem.eql(u8, set.surface_id, surface_id)) count += set.views.len;
+        }
+        if (count == 0) return &.{};
+        const out = try gpa.alloc(Runtime.SurfaceViewer, count);
+        var made: usize = 0;
+        errdefer {
+            Runtime.SurfaceViewer.deinitSlice(gpa, out[0..made]);
+            gpa.free(out);
+        }
+        for (self.view_sets.items) |set| {
+            if (!std.mem.eql(u8, set.surface_id, surface_id)) continue;
+            for (set.views) |v| {
+                const ui_copy: []const u8 = if (set.ui.len > 0) try gpa.dupe(u8, set.ui) else "";
+                out[made] = .{
+                    .ui = ui_copy,
+                    .cols = v.cols,
+                    .rows = v.rows,
+                    .width = v.width,
+                    .height = v.height,
+                };
+                made += 1;
+            }
+        }
+        return out;
+    }
 
     fn takeNotify(self: *State) ?Changed {
         if (self.notified) return null;
@@ -177,6 +237,8 @@ pub fn deinit(self: *Surfaces) void {
     self.state.inner.entries.deinit(self.gpa);
     for (self.state.inner.pending.items) |change| change.deinit(self.gpa);
     self.state.inner.pending.deinit(self.gpa);
+    for (self.state.inner.view_sets.items) |set| set.deinit(self.gpa);
+    self.state.inner.view_sets.deinit(self.gpa);
     self.* = undefined;
 }
 
@@ -279,6 +341,7 @@ fn commitSetLocked(self: *Surfaces, state: *State, input: CommitInput) CommitErr
     state.seq += 1;
     new_entry.updated_seq = state.seq;
     if (victim_idx) |v| {
+        state.pruneViewsForSurface(self.gpa, state.entries.items[v].surface.id);
         state.entries.items[v].deinit(self.gpa);
         _ = state.entries.orderedRemove(v);
         if (existing_idx) |idx| {
@@ -320,6 +383,7 @@ fn removeInternal(self: *Surfaces, id: []const u8, time: i64, notify: bool) Allo
         errdefer self.gpa.free(id_copy);
         try state.pending.ensureUnusedCapacity(self.gpa, 1);
         const was_persisted = state.entries.items[idx].persist;
+        state.pruneViewsForSurface(self.gpa, id);
         state.entries.items[idx].deinit(self.gpa);
         _ = state.entries.orderedRemove(idx);
         state.pending.appendAssumeCapacity(.{ .remove = .{
@@ -359,6 +423,154 @@ pub fn list(self: *Surfaces, gpa: Allocator) Allocator.Error![]const protocol.Su
         made += 1;
     }
     return out;
+}
+
+/// Replaces `client`'s active views for `surface_id`. Returns whether the
+/// stored views for `surface_id` changed. Ignores unknown surfaces.
+pub fn setClientViews(
+    self: *Surfaces,
+    client: u32,
+    ui: []const u8,
+    surface_id: []const u8,
+    views: []const protocol.SurfaceView,
+) Allocator.Error!bool {
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    const state = guard.value;
+    if (state.findIndex(surface_id) == null) return false;
+
+    var existing_idx: ?usize = null;
+    for (state.view_sets.items, 0..) |set, idx| {
+        if (set.client == client and std.mem.eql(u8, set.surface_id, surface_id)) {
+            existing_idx = idx;
+            break;
+        }
+    }
+
+    if (views.len == 0) {
+        const idx = existing_idx orelse return false;
+        state.view_sets.items[idx].deinit(self.gpa);
+        _ = state.view_sets.orderedRemove(idx);
+        return true;
+    }
+
+    if (existing_idx) |idx| {
+        const current = state.view_sets.items[idx];
+        if (std.mem.eql(u8, current.ui, ui) and equalViews(current.views, views)) {
+            return false;
+        }
+    }
+
+    const id_copy = try self.gpa.dupe(u8, surface_id);
+    errdefer self.gpa.free(id_copy);
+    const ui_copy: []const u8 = if (ui.len > 0) try self.gpa.dupe(u8, ui) else "";
+    errdefer if (ui_copy.len > 0) self.gpa.free(ui_copy);
+    const views_copy = try self.gpa.dupe(protocol.SurfaceView, views);
+    errdefer self.gpa.free(views_copy);
+
+    const replacement: ClientViews = .{
+        .surface_id = id_copy,
+        .client = client,
+        .ui = ui_copy,
+        .views = views_copy,
+    };
+    if (existing_idx) |idx| {
+        state.view_sets.items[idx].deinit(self.gpa);
+        state.view_sets.items[idx] = replacement;
+    } else {
+        try state.view_sets.append(self.gpa, replacement);
+    }
+    return true;
+}
+
+/// Clears all active views owned by `client` and returns duped ids of the
+/// live surfaces whose views changed.
+pub fn removeClientViews(
+    self: *Surfaces,
+    gpa: Allocator,
+    client: u32,
+) Allocator.Error![]const []const u8 {
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    const state = guard.value;
+
+    var affected: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (affected.items) |id| gpa.free(id);
+        affected.deinit(gpa);
+    }
+
+    var i: usize = 0;
+    while (i < state.view_sets.items.len) {
+        if (state.view_sets.items[i].client != client) {
+            i += 1;
+            continue;
+        }
+        const surface_id = state.view_sets.items[i].surface_id;
+        if (state.findIndex(surface_id) != null) {
+            const copy = try gpa.dupe(u8, surface_id);
+            errdefer gpa.free(copy);
+            try affected.append(gpa, copy);
+        }
+        state.view_sets.items[i].deinit(self.gpa);
+        _ = state.view_sets.orderedRemove(i);
+    }
+    return try affected.toOwnedSlice(gpa);
+}
+
+/// Returns active views for live surface `id`, or null when the surface is absent.
+pub fn viewsOf(
+    self: *Surfaces,
+    gpa: Allocator,
+    id: []const u8,
+) Allocator.Error!?[]const Runtime.SurfaceViewer {
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    const state = guard.value;
+    if (state.findIndex(id) == null) return null;
+    return try state.collectViews(gpa, id);
+}
+
+/// Returns an owned copy of surface `id` with its active UI views, or null when absent.
+pub fn getWithViews(self: *Surfaces, gpa: Allocator, id: []const u8) Allocator.Error!?Runtime.Surface {
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    const state = guard.value;
+    const idx = state.findIndex(id) orelse return null;
+    const surf = try state.entries.items[idx].surface.dupe(gpa);
+    errdefer surf.deinit(gpa);
+    const views = try state.collectViews(gpa, id);
+    return .{ .surface = surf, .views = views };
+}
+
+/// Returns owned copies of all active surfaces with their active UI views in creation order.
+pub fn listWithViews(self: *Surfaces, gpa: Allocator) Allocator.Error![]const Runtime.Surface {
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    const state = guard.value;
+    if (state.entries.items.len == 0) return &.{};
+    const out = try gpa.alloc(Runtime.Surface, state.entries.items.len);
+    var made: usize = 0;
+    errdefer {
+        for (out[0..made]) |item| item.deinit(gpa);
+        gpa.free(out);
+    }
+    for (state.entries.items) |entry| {
+        const surf = try entry.surface.dupe(gpa);
+        errdefer surf.deinit(gpa);
+        const views = try state.collectViews(gpa, entry.surface.id);
+        out[made] = .{ .surface = surf, .views = views };
+        made += 1;
+    }
+    return out;
+}
+
+fn equalViews(a: []const protocol.SurfaceView, b: []const protocol.SurfaceView) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |lhs, rhs| {
+        if (!lhs.eql(rhs)) return false;
+    }
+    return true;
 }
 
 /// Returns owned copies of all active surfaces with parts negotiated for `accept`.
@@ -561,4 +773,60 @@ test "body artifact reuse and persist transitions behave cleanly" {
     try testing.expectEqualStrings("a1.html", drained.items[1].update.journal.upsert.parts[0].artifacts[0].file);
     try testing.expectEqualStrings("a3.json", drained.items[1].update.journal.upsert.data_file);
     try testing.expect(drained.items[2].update.journal == .remove);
+}
+
+test "surface views track clients, deduplicate updates, and prune on remove and disconnect" {
+    const testing = std.testing;
+    var store: Surfaces = .init(testing.allocator, testing.io);
+    defer store.deinit();
+
+    try testing.expect(!(try store.setClientViews(1, "tui", "missing", &.{.{ .cols = 80, .rows = 24 }})));
+    try testing.expect((try store.viewsOf(testing.allocator, "missing")) == null);
+
+    try store.commitSet(.{ .id = "nvim", .title = "Neovim", .time = 100, .persist = false });
+    try testing.expect(try store.setClientViews(1, "tui", "nvim", &.{.{ .cols = 118, .rows = 68 }}));
+    try testing.expect(!(try store.setClientViews(1, "tui", "nvim", &.{.{ .cols = 118, .rows = 68 }})));
+    try testing.expect(try store.setClientViews(
+        2,
+        "web",
+        "nvim",
+        &.{.{ .cols = 90, .rows = 40, .width = 720, .height = 640 }},
+    ));
+
+    const snap = (try store.getWithViews(testing.allocator, "nvim")).?;
+    defer snap.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), snap.views.len);
+    try testing.expectEqualStrings("tui", snap.views[0].ui);
+    try testing.expectEqual(@as(?u32, 118), snap.views[0].cols);
+    try testing.expectEqual(@as(?u32, 68), snap.views[0].rows);
+    try testing.expectEqualStrings("web", snap.views[1].ui);
+    try testing.expectEqual(@as(?u32, 720), snap.views[1].width);
+    try testing.expectEqual(@as(?u32, 640), snap.views[1].height);
+
+    const affected = try store.removeClientViews(testing.allocator, 1);
+    defer {
+        for (affected) |id| testing.allocator.free(id);
+        testing.allocator.free(affected);
+    }
+    try testing.expectEqual(@as(usize, 1), affected.len);
+    try testing.expectEqualStrings("nvim", affected[0]);
+
+    const after_disconnect = (try store.viewsOf(testing.allocator, "nvim")).?;
+    defer Runtime.SurfaceViewer.deinitSlice(testing.allocator, after_disconnect);
+    try testing.expectEqual(@as(usize, 1), after_disconnect.len);
+    try testing.expectEqualStrings("web", after_disconnect[0].ui);
+
+    try testing.expect(try store.setClientViews(2, "web", "nvim", &.{}));
+    try testing.expect(!(try store.setClientViews(2, "web", "nvim", &.{})));
+    const empty_views = (try store.viewsOf(testing.allocator, "nvim")).?;
+    defer Runtime.SurfaceViewer.deinitSlice(testing.allocator, empty_views);
+    try testing.expectEqual(@as(usize, 0), empty_views.len);
+
+    try testing.expect(try store.setClientViews(2, "web", "nvim", &.{.{ .width = 400, .height = 300 }}));
+    try testing.expect(try store.remove("nvim", 200));
+    try testing.expect((try store.viewsOf(testing.allocator, "nvim")) == null);
+    try store.commitSet(.{ .id = "nvim", .title = "Neovim", .time = 300, .persist = false });
+    const recreated = (try store.viewsOf(testing.allocator, "nvim")).?;
+    defer Runtime.SurfaceViewer.deinitSlice(testing.allocator, recreated);
+    try testing.expectEqual(@as(usize, 0), recreated.len);
 }

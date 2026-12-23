@@ -315,14 +315,14 @@ fn surfacesSetFn(
     }
 }
 
-fn surfacesGetFn(ptr: *anyopaque, arena: Allocator, id: []const u8) Allocator.Error!?protocol.Surface {
+fn surfacesGetFn(ptr: *anyopaque, arena: Allocator, id: []const u8) Allocator.Error!?tools.Runtime.Surface {
     const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
     const core = self.enter() orelse return null;
     defer self.leave();
     return core.getSurface(arena, id);
 }
 
-fn surfacesListFn(ptr: *anyopaque, arena: Allocator) Allocator.Error![]const protocol.Surface {
+fn surfacesListFn(ptr: *anyopaque, arena: Allocator) Allocator.Error![]const tools.Runtime.Surface {
     const self: *RuntimeGate = @ptrCast(@alignCast(ptr));
     const core = self.enter() orelse return &.{};
     defer self.leave();
