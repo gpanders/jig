@@ -1466,6 +1466,8 @@ const builtins: std.StaticStringMap([]const u8) = .initComptime(.{
     .{ "check", "M4.5 12.5L9.5 17.5L19.5 6.5" },
     .{ "close", "M6 6L18 18M18 6L6 18" },
     .{ "plus", "M12 5V19M5 12H19" },
+    .{ "trash", "M4 7H20M9 7V4H15V7M6 7L7 20H17L18 7M10 11V16M14 11V16" },
+    .{ "switch", "M7 15L12 20L17 15M7 9L12 4L17 9" },
     .{ "maximize", "M14 4H20V10M20 4L13.5 10.5M10 20H4V14M4 20L10.5 13.5" },
     .{ "minimize", "M4 14H10V20M10 14L4 20M20 10H14V4M14 10L20 4" },
     .{

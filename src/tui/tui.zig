@@ -861,6 +861,17 @@ pub const Tui = struct {
                         }
                     }
                 },
+                .switch_surface => if (target.feed.surface != null) {
+                    if (target != self.pane) try self.focusPane(target);
+                    try self.openSurfacePicker(.pick_surface, null);
+                    self.dirty = true;
+                    self.urgent_frame = true;
+                },
+                .remove_surface => if (target.feed.surface) |id| {
+                    try self.confirmRemoveSurface(id);
+                    self.dirty = true;
+                    self.urgent_frame = true;
+                },
                 .zoom => {
                     const tab = self.currentTab();
                     if (tab.layout.count() > 1) {
@@ -4988,6 +4999,7 @@ pub const Tui = struct {
             }
         }
         self.closeActionFlowIf(.pick_surface);
+        self.closeActionFlowIf(.remove_surface);
         while (self.workspace.firstPaneOnSurface(remove)) |pane| {
             self.clearSplitState();
             switch (try self.workspace.closeAnyPane(gpa, pane)) {
@@ -5559,6 +5571,16 @@ pub const Tui = struct {
                 ) catch return;
                 if (parsed.id) |id| try self.showSurface(id, split);
             },
+            .remove_surface => {
+                const Args = struct { id: ?[]const u8 = null };
+                const parsed = std.json.parseFromSliceLeaky(
+                    Args,
+                    arena,
+                    json,
+                    .{ .ignore_unknown_fields = true },
+                ) catch return;
+                if (parsed.id) |id| try self.removeSurface(id);
+            },
             .rename_session => {
                 const Args = struct { title: []const u8 = "" };
                 const parsed = std.json.parseFromSliceLeaky(
@@ -5764,11 +5786,69 @@ pub const Tui = struct {
             return true;
         }
         if (self.surfaces.items.len == 0) return false;
-        try self.openSurfacePicker(parsed.split);
+        try self.openSurfacePicker(.pick_surface, parsed.split);
         return true;
     }
 
-    fn openSurfacePicker(self: *Tui, split: ?Split) !void {
+    /// Removes the surface in `args`. Without one, asks about the focused
+    /// pane's surface, or which surface to remove when the pane shows none.
+    fn removeSurfaceAction(self: *Tui, args: []const u8) !bool {
+        const Args = struct { id: ?[]const u8 = null };
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const json = if (args.len == 0) "{}" else args;
+        const parsed = std.json.parseFromSliceLeaky(Args, arena_state.allocator(), json, .{
+            .ignore_unknown_fields = true,
+        }) catch {
+            try self.notify("remove_surface takes { id? }");
+            return true;
+        };
+        if (parsed.id) |id| {
+            try self.removeSurface(id);
+            return true;
+        }
+        if (self.surfaces.items.len == 0) return false;
+        if (self.pane.feed.surface) |id| {
+            try self.confirmRemoveSurface(id);
+        } else {
+            try self.openSurfacePicker(.remove_surface, null);
+        }
+        return true;
+    }
+
+    fn removeSurface(self: *Tui, surface_id: []const u8) !void {
+        if (self.findSurface(surface_id) == null) {
+            try self.notify("Unknown surface");
+            return;
+        }
+        if (!self.canRequest()) {
+            try self.notify(busy);
+            return;
+        }
+        const id = try self.gpa.dupe(u8, surface_id);
+        if (!self.request(.{ .surface_remove = id }, null)) {
+            self.gpa.free(id);
+            try self.notify(busy);
+        }
+    }
+
+    fn confirmRemoveSurface(self: *Tui, surface_id: []const u8) !void {
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const title = if (self.findSurface(surface_id)) |surf| surf.title else "";
+        const param: actions.Param = .{
+            .name = "id",
+            .label = try arena.print("Remove {s}?", .{if (title.len > 0) title else surface_id}),
+            .kind = .choice,
+            .options = &.{
+                .{ .label = "Remove", .value = .{ .text = try std.json.Stringify.valueAlloc(arena, surface_id, .{}) } },
+            },
+        };
+        try self.startTuiParamFlow(.remove_surface, null, &.{param}, "", null);
+    }
+
+    fn openSurfacePicker(self: *Tui, action: UiAction, split: ?Split) !void {
         var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch_state.deinit();
         const arena = scratch_state.allocator();
@@ -5810,11 +5890,11 @@ pub const Tui = struct {
 
         const param: actions.Param = .{
             .name = "id",
-            .label = "Switch surface",
+            .label = if (action == .remove_surface) "Remove surface" else "Switch surface",
             .kind = .choice,
             .options = opts.items,
         };
-        try self.startTuiParamFlow(.pick_surface, split, &.{param}, "", hints.items);
+        try self.startTuiParamFlow(action, split, &.{param}, "", hints.items);
     }
 
     fn shortAgentId(arena: std.mem.Allocator, session_id: []const u8, id: []const u8) ![]const u8 {
@@ -6964,6 +7044,7 @@ pub const Tui = struct {
             .open_pane => try self.openPaneAction(args),
             .pick_agent => if (!try self.pickAgentAction(args)) return .passed,
             .pick_surface => if (!try self.pickSurfaceAction(args)) return .passed,
+            .remove_surface => if (!try self.removeSurfaceAction(args)) return .passed,
             .close_pane => if (self.workspace.panes.items.len > 1) try self.closePane(self.pane) else return .passed,
             .close_other_panes => {
                 const tree = &self.currentTab().layout;
@@ -7319,6 +7400,8 @@ pub const Tui = struct {
                 .focused = pane == self.pane,
                 .can_split = pane.feed.surface == null,
                 .can_info = pane.feed.surface == null and self.session != null,
+                .can_switch_surface = pane.feed.surface != null and self.surfaces.items.len > 1,
+                .can_remove_surface = pane.feed.surface != null,
                 .can_zoom = self.currentTab().layout.count() > 1,
                 .zoomed = self.currentTab().zoomed,
                 .can_close = self.workspace.panes.items.len > 1,
@@ -16221,6 +16304,182 @@ test "tui.pick_surface opens surface picker and switches surface pane in place" 
     try readTerminal(tui, &.{"\x1b[115;5u\x1b[57441;2u\x1b[115:83;2u"});
     try testing.expectEqual(dialog_view.Source.action_param, tui.dialogs.focused().?.source);
     try testing.expectEqualStrings("", tui.pane.editor.slice());
+}
+
+test "remove_surface asks about the focused surface and then removes it" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setSession("s1", "/tmp");
+    try testing.expectEqual(KeyResult.passed, try tui.runUiAction("remove_surface", ""));
+
+    try harness.apply(.{ .surface_updated = try testSurface("dash", "Dashboard") });
+    try harness.apply(.{ .surface_updated = try testSurface("log", "Log") });
+    try tui.showSurface("dash", null);
+    const before = harness.sent.requests.items.len;
+
+    try testing.expectEqual(KeyResult.handled, try tui.runUiAction("remove_surface", ""));
+    try testing.expectEqualStrings("Remove Dashboard?", tui.action_flow.?.params[0].label);
+    try harness.key(vaxis.Key.escape);
+    try testing.expectEqual(before, harness.sent.requests.items.len);
+
+    try testing.expectEqual(KeyResult.handled, try tui.runUiAction("remove_surface", ""));
+    try harness.key(vaxis.Key.enter);
+    try testing.expectEqual(before + 1, harness.sent.requests.items.len);
+    try testing.expectEqualStrings("dash", harness.sent.requests.items[before].method.surface_remove);
+}
+
+test "remove_surface lists the surfaces when the focused pane shows an agent" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setSession("s1", "/tmp");
+    try harness.apply(.{ .surface_updated = try testSurface("dash", "Dashboard") });
+    try harness.apply(.{ .surface_updated = try testSurface("log", "Log") });
+    try testing.expect(tui.pane.feed.surface == null);
+    const before = harness.sent.requests.items.len;
+
+    try testing.expectEqual(KeyResult.handled, try tui.runUiAction("remove_surface", ""));
+    try testing.expectEqual(2, tui.action_flow.?.current_options.len);
+    try harness.key(vaxis.Key.down);
+    try harness.key(vaxis.Key.enter);
+    try testing.expectEqualStrings("dash", harness.sent.requests.items[before].method.surface_remove);
+}
+
+test "a surface's pane bar has buttons to switch and remove the surface" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setSession("s1", "/tmp");
+    tui.width = 120;
+    tui.height = 24;
+    var screen: Fixture = undefined;
+    try screen.init(24, 120);
+    defer screen.deinit();
+
+    try harness.apply(.{ .surface_updated = try testSurface("dash", "Dashboard") });
+    try tui.draw(screen.win);
+    try testing.expect(paneButton(tui, .switch_surface) == null);
+    try testing.expect(paneButton(tui, .remove_surface) != null);
+
+    try harness.apply(.{ .surface_updated = try testSurface("log", "Log") });
+    try tui.draw(screen.win);
+    try clickButton(tui, paneButton(tui, .switch_surface).?);
+    try testing.expectEqualStrings("Switch surface", tui.action_flow.?.params[0].label);
+    try harness.key(vaxis.Key.escape);
+
+    try tui.draw(screen.win);
+    try clickButton(tui, paneButton(tui, .remove_surface).?);
+    try testing.expectEqualStrings("Remove Log?", tui.action_flow.?.params[0].label);
+
+    try harness.apply(.{ .surface_removed = try testing.allocator.dupe(u8, "log") });
+    try testing.expect(tui.action_flow == null);
+    try testing.expect(tui.dialogs.focused() == null);
+}
+
+test "a click on a removed surface's switch button opens no picker" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setSession("s1", "/tmp");
+    tui.width = 120;
+    tui.height = 24;
+    var screen: Fixture = undefined;
+    try screen.init(24, 120);
+    defer screen.deinit();
+    try harness.apply(.{ .surface_updated = try testSurface("dash", "Dashboard") });
+    try harness.apply(.{ .surface_updated = try testSurface("log", "Log") });
+    try tui.draw(screen.win);
+    const button = paneButton(tui, .switch_surface).?;
+    try tui.closePane(tui.workspace.panes.items[0]);
+
+    try harness.apply(.{ .surface_removed = try testing.allocator.dupe(u8, "dash") });
+    try harness.apply(.{ .surface_removed = try testing.allocator.dupe(u8, "log") });
+    tui.screen.pane_buttons = &.{.{
+        .pane_index = 0,
+        .action = .switch_surface,
+        .row = button.row,
+        .col = button.col,
+        .width = button.width,
+    }};
+    defer tui.screen.pane_buttons = &.{};
+    _ = try tui.handle(.{ .mouse = .{
+        .col = @intCast(button.col),
+        .row = @intCast(button.row),
+        .button = .left,
+        .type = .press,
+        .mods = .{},
+    } });
+    try testing.expect(tui.action_flow == null);
+}
+
+test "a surface's pane-bar buttons stay inside the pane and apart at every width" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setSession("s1", "/tmp");
+    try harness.apply(.{ .surface_updated = try testSurface("dash", "Dashboard") });
+    try harness.apply(.{ .surface_updated = try testSurface("log", "Log") });
+
+    var width: u16 = 12;
+    while (width <= 80) : (width += 4) {
+        var screen: Fixture = undefined;
+        try screen.init(24, width);
+        defer screen.deinit();
+        tui.width = width;
+        tui.height = 24;
+        try tui.draw(screen.win);
+        const buttons = tui.screen.pane_buttons;
+        for (buttons, 0..) |a, i| {
+            try testing.expect(a.col + a.width <= width);
+            for (buttons[i + 1 ..]) |b| {
+                if (a.row != b.row) continue;
+                try testing.expect(a.col + a.width <= b.col or b.col + b.width <= a.col);
+            }
+        }
+        tui.screen.pane_buttons = &.{};
+    }
+}
+
+fn testSurface(id: []const u8, title: []const u8) !protocol.Surface {
+    const parts = try content.dupeBody(testing.allocator, &.{.{
+        .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "body" } }} },
+    }});
+    return .{
+        .id = try testing.allocator.dupe(u8, id),
+        .agent = try testing.allocator.dupe(u8, "s1"),
+        .title = try testing.allocator.dupe(u8, title),
+        .parts = parts,
+        .version = 1,
+        .updated_ms = 1000,
+    };
+}
+
+fn paneButton(tui: *const Tui, action: Screen.PaneAction) ?Screen.PaneButton {
+    for (tui.screen.pane_buttons) |button| if (button.action == action) return button;
+    return null;
+}
+
+/// Moves the mouse over `button`, clicks it and checks that the click requests a frame.
+fn clickButton(tui: *Tui, button: Screen.PaneButton) !void {
+    var mouse: vaxis.Mouse = .{
+        .col = @intCast(button.col),
+        .row = @intCast(button.row),
+        .button = .none,
+        .type = .motion,
+        .mods = .{},
+    };
+    try testing.expect(try tui.handle(.{ .mouse = mouse }));
+    tui.dirty = false;
+    mouse.button = .left;
+    mouse.type = .press;
+    try testing.expect(try tui.handle(.{ .mouse = mouse }));
+    try testing.expect(tui.dirty);
 }
 
 test "surface panes do not show background jobs strip" {

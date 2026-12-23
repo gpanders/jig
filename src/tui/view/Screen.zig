@@ -76,6 +76,8 @@ pub const PaneAction = enum {
     split_vertical,
     split_horizontal,
     info,
+    switch_surface,
+    remove_surface,
     zoom,
     close,
 };
@@ -144,6 +146,11 @@ pub const Pane = struct {
     can_split: bool = false,
     /// Whether the pane bar shows a session-info button.
     can_info: bool = false,
+    /// Whether the pane bar shows a button after its first segment that opens
+    /// the surface picker.
+    can_switch_surface: bool = false,
+    /// Whether the pane bar shows a button that removes the pane's surface.
+    can_remove_surface: bool = false,
     /// Whether the pane bar shows a zoom/unzoom toggle and whether it is zoomed.
     can_zoom: bool = false,
     zoomed: bool = false,
@@ -502,6 +509,7 @@ fn drawPaneBar(
     const style: vaxis.Style = .{ .bg = colors.bg, .fg = colors.fg, .dim = colors.dim };
     const icon_w: u16 = ui_icons.icon_cols;
     const base_count: u16 = @as(u16, @intFromBool(pane.can_info)) +
+        @as(u16, @intFromBool(pane.can_remove_surface)) +
         @as(u16, @intFromBool(pane.can_zoom)) +
         @as(u16, @intFromBool(pane.can_close));
     const show_mark = pane.bar_state != .surface and rect.width >= 10;
@@ -526,16 +534,53 @@ fn drawPaneBar(
     }
 
     var bar_children: std.ArrayList(vxfw.SubSurface) = .empty;
-    if (text_w > 0) {
-        const text_surf = try row_view.row(ctx, self.widget(), &self.theme, text_w, bar, .{
-            .fill = " ",
-            .pad = 0,
-            .now_ms = pane.view.builder.now_ms,
-            .palette = self.palette,
-            .icons = self.icons,
-            .style = style,
+    const frame: row_view.Frame = .{
+        .fill = " ",
+        .pad = 0,
+        .now_ms = pane.view.builder.now_ms,
+        .palette = self.palette,
+        .icons = self.icons,
+        .style = style,
+    };
+    const switch_w: u16 = 1 + icon_w + 1;
+    var text_col = prefix_w;
+    var rest = bar;
+    if (pane.can_switch_surface and bar.len > 0 and text_w > switch_w) {
+        var name_w: usize = 0;
+        for (bar[0]) |span| name_w += ctx.stringWidth(span.text);
+        const shown_w: u16 = @intCast(@min(name_w, text_w - switch_w));
+        if (shown_w > 0) {
+            const name = try row_view.row(ctx, self.widget(), &self.theme, shown_w, bar[0..1], frame);
+            try bar_children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = text_col }, .surface = name });
+        }
+        const col = text_col + shown_w + 1;
+        const button = try self.drawPaneControl(
+            ctx,
+            pane_index,
+            .switch_surface,
+            "switch",
+            "\u{25be}",
+            bar_rows,
+            colors,
+        );
+        try bar_children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = col }, .surface = button });
+        try buttons.append(ctx.arena, .{
+            .pane_index = pane_index,
+            .action = .switch_surface,
+            .row = rect.y,
+            .rows = bar_rows,
+            .col = rect.x + col,
+            .width = icon_w,
         });
-        try bar_children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = prefix_w }, .surface = text_surf });
+        text_col = col + icon_w + 1;
+        const after = try ctx.arena.dupe(row_view.Segment, bar);
+        after[0] = &.{};
+        rest = after;
+    }
+    const rest_w = prefix_w + text_w - text_col;
+    if (rest_w > 0) {
+        const text_surf = try row_view.row(ctx, self.widget(), &self.theme, rest_w, rest, frame);
+        try bar_children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = text_col }, .surface = text_surf });
     }
     if (show_controls) {
         if (show_sep) {
@@ -571,7 +616,7 @@ fn appendPaneControls(
 ) std.mem.Allocator.Error!void {
     const btn_w: u16 = ui_icons.icon_cols;
     var col: u16 = rect.width - 1;
-    const has_left = show_splits or pane.can_info;
+    const has_left = show_splits or pane.can_info or pane.can_remove_surface;
     if (pane.can_close) {
         col -= btn_w;
         const btn = try self.drawPaneControl(ctx, pane_index, .close, "close", "\u{00d7}", bar_rows, colors);
@@ -601,6 +646,20 @@ fn appendPaneControls(
             .width = btn_w,
         });
         if (has_left) col -= 1;
+    }
+    if (pane.can_remove_surface) {
+        col -= btn_w;
+        const btn = try self.drawPaneControl(ctx, pane_index, .remove_surface, "trash", "\u{1f5d1}", bar_rows, colors);
+        try bar_children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = col }, .surface = btn });
+        try buttons.append(ctx.arena, .{
+            .pane_index = pane_index,
+            .action = .remove_surface,
+            .row = rect.y,
+            .rows = bar_rows,
+            .col = rect.x + col,
+            .width = btn_w,
+        });
+        if (pane.can_info or show_splits) col -= 1;
     }
     if (pane.can_info) {
         col -= btn_w;
@@ -674,7 +733,7 @@ fn drawPaneControl(
         false;
     const cell_style: vaxis.Style = if (hovered) .{
         .bg = colors.hover_bg,
-        .fg = if (action == .close) self.theme.role(.removed).fg else .default,
+        .fg = if (action == .close or action == .remove_surface) self.theme.role(.removed).fg else .default,
     } else .{
         .bg = colors.bg,
         .fg = self.theme.role(.muted).fg,

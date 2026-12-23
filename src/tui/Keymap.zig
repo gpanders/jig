@@ -139,6 +139,7 @@ pub const UiAction = enum {
     open_pane,
     pick_agent,
     pick_surface,
+    remove_surface,
     close_pane,
     close_other_panes,
     focus_pane,
@@ -247,6 +248,12 @@ pub const tui_actions = [_]TuiActionSpec{
         .action = .pick_surface,
         .label = "Switch surface",
         .description = "Show another surface",
+        .when = .has_surfaces,
+    },
+    .{
+        .action = .remove_surface,
+        .label = "Remove surface",
+        .description = "Remove a surface and close its panes",
         .when = .has_surfaces,
     },
     .{

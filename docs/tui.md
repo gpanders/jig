@@ -202,7 +202,7 @@ More examples:
 
 ## Panes
 
-Each pane shows one agent's transcript and prompt box, or one persistent surface. Use `tui.open_pane` to open splits or tabs, `tui.pick_agent` to switch a pane's agent, and `tui.pick_surface` to switch or open a surface (see [Keys and actions](keys.md#ui-actions)).
+Each pane shows one agent's transcript and prompt box, or one persistent surface. Use `tui.open_pane` to open splits or tabs, `tui.pick_agent` to switch a pane's agent, and `tui.pick_surface` to switch or open a surface (see [Keys and actions](keys.md#ui-actions)). When the bar row of a surface is wide enough, it has a trash can button that removes the surface. While the session has more than one surface, it also has a button after the title that opens the surface picker.
 
 While more than one pane is open, a bar row sits above each pane. The left side shows the agent's title (falling back to its name or ID). The right side shows the agent's name, state, and run elapsed time. The state is one of these:
 
