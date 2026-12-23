@@ -1694,9 +1694,13 @@ pub const Tui = struct {
                         const label = self.askerLabel(dialog.agent);
                         try self.dialogs.show(try dialog_view.Dialog.take(self.gpa, dialog), .core);
                         try self.dialogs.setLabel(.core, id, label);
+                        try self.syncAllAgentLines();
                         if (had_pending) try self.showChrome();
                     },
-                    .dialog_closed => |id| self.dialogs.close(.core, id),
+                    .dialog_closed => |id| {
+                        self.dialogs.close(.core, id);
+                        try self.syncAllAgentLines();
+                    },
                     .surface_updated => |surf| try self.onSurfaceUpdate(surf),
                     .surface_removed => |rem| try self.onSurfaceRemove(rem),
                     .agent_started, .agent_updated => |snapshot| try self.useAgent(snapshot),
@@ -3994,6 +3998,10 @@ pub const Tui = struct {
         for (self.agents.items) |agent| {
             if (std.mem.eql(u8, agent.parent, parent)) try self.showAgentLine(agent);
         }
+    }
+
+    fn syncAllAgentLines(self: *Tui) !void {
+        for (self.agents.items) |agent| try self.showAgentLine(agent);
     }
 
     fn showAgentLine(self: *Tui, agent: protocol.Agent) !void {
@@ -8642,6 +8650,21 @@ fn typeFilter(tui: *Tui, text: []const u8) !void {
 }
 
 const palette_key: Event = .{ .key_press = .{ .codepoint = 'p', .mods = .{ .ctrl = true, .shift = true } } };
+
+test "an agent call row shows the agent's own dialog while it is open" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try startAgentCall(&harness, "Reading", 0);
+    const call = tui.pane.feed.transcript.items.items[0].tool;
+    try testing.expectEqualStrings("Reading", call.agent_line);
+
+    try harness.apply(try dialogOpen(.{ .id = 1, .agent = "s/1", .activity = "Approve plan", .questions = &.{} }));
+    try testing.expectEqualStrings("Approve plan", call.agent_line);
+    try harness.apply(.{ .dialog_closed = 1 });
+    try testing.expectEqualStrings("Reading", call.agent_line);
+}
 
 test "a dialog without an agent marks no agent as waiting" {
     var harness: Harness = undefined;
