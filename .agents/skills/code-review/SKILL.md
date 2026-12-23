@@ -29,7 +29,7 @@ Load the `tiger-style` skill and check:
 
 ## Lens 2: Complexity and over-engineering
 
-Hunt for code that can be deleted, inlined, or simplified. Report each finding as `<file>:L<line>: <tag> <what>. <replacement>.`
+Hunt for code that can be deleted, inlined, or simplified. Report each finding with its location, one of the below tags, and a suggested replacement.
 
 Tags:
 
@@ -38,13 +38,15 @@ Tags:
 - `native:` code duplicating behavior the platform, OS, or dependency already handles.
 - `yagni:` abstraction with one implementation, flag or option with one value, or wrapper layer with one caller.
 - `shrink:` same behavior in fewer lines with clearer control flow.
+- `special-case:` ad hoc branch or bridge shim checking a concrete variant (such as tool kind, built-in vs extension, root vs child, or `details_json.len`) to work around a missing shared primitive or interface. Unify behind one general interface or composable primitive instead.
 
-Prefer unified general concepts over special cases. If two code paths handle similar cases (for example root vs child agents, or built-in vs extension tools), flag the duplication. End this section with an estimate of lines removable if findings are applied, or state that there is nothing to cut.
+Reject ad hoc special cases and bridge shims outright. Whenever two code paths handle the same concept (for example native tools vs Lua tools, root vs child agents, or direct calls vs nested calls), identify the shared interface or composable primitive that unifies them. End this section with an estimate of lines removable if findings are applied, or state that there is nothing to cut.
 
 ## Lens 3: Design review
 
 Evaluate the design itself, not only the implementation, against `AGENTS.md` and the architecture guide in `site/content/`:
 
+- **General primitives, no special cases**: Reject ad hoc special cases, type-tag workarounds, or bridge shims that paper over missing abstractions (such as branching on native vs Lua tools, root vs child agents, or empty fields instead of sharing one primitive like `CallOutput` or `Locked`). Treat every special case as a design defect and propose the unified interface or composable primitive that removes it.
 - **Core design goals**: small resource footprint, cross-platform interfaces, extensibility through Lua, and a UI-agnostic core that depends only on the protocol (works cleanly for TUI, web UI, and headless clients).
 - **Protocol and wire format**: minimal, orthogonal requests, responses, and messages. Keep `protocol.version` at 1 while jig is v0. Do not add v0 backward-compatibility paths. Check the generated core and proxy declarations in `src/web/generated/` against their wire formats.
 - **Architecture and module boundaries**: check layer rules in `lint/config.zon`, ownership boundaries (`Core`, `Loop`, `Session`, `Jobs`, `extension.Host`, `app/serve`), and parity across the agent tree.
