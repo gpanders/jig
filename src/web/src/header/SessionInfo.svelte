@@ -220,7 +220,7 @@
 
         {#if details.model}
           <dt>Model</dt>
-          <dd class="mono">{details.model}{#if details.level} · {details.level}{/if}</dd>
+          <dd class="mono">{details.model}{#if details.level}{" · "}{details.level}{/if}</dd>
         {/if}
 
         {#if report && report.context_window > 0}

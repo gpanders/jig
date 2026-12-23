@@ -41,7 +41,7 @@
           <div class="group">
             <div class="row">
               <button type="button" class="toggle" aria-expanded={open} onclick={() => setOpen(segment.calls, !open)}>
-                <span>{segment.calls.length} tool calls{#if running} · <span class="running">{running} running in background</span>{/if}{#if failed} · <span class="failed">{failed} failed</span>{/if}</span>
+                <span>{segment.calls.length} tool calls{#if running}{" · "}<span class="running">{running} running in background</span>{/if}{#if failed}{" · "}<span class="failed">{failed} failed</span>{/if}</span>
                 <Icon name={open ? "chevron-down" : "chevron-right"} class="chevron" />
               </button>
               <Stamp time={segment.calls[0].time} />
