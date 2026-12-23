@@ -3410,8 +3410,7 @@ pub const Tui = struct {
         self.screen.icons = if (self.opened and self.vx.caps.kitty_graphics) &self.icons else null;
         const placeholders = self.opened and
             self.vx.caps.kitty_graphics and
-            (self.vx.screen.image_placeholders or
-                (self.vx.caps.kitty_graphics_features.placeholders and self.vx.caps.rgb));
+            self.vx.screen.image_placeholders;
         if (placeholders != self.screen.placeholders) {
             self.screen.placeholders = placeholders;
             self.clearMemos();
@@ -10513,7 +10512,11 @@ test "cached rows are laid out again when pictures switch to placeholders" {
 
     tui.vx.caps.kitty_graphics_features = .{ .placeholders = true };
     tui.syncGraphicsCaps();
+    try testing.expect(!tui.screen.placeholders);
 
+    tui.vx.screen.image_placeholders = true;
+    tui.syncGraphicsCaps();
+    try testing.expect(tui.screen.placeholders);
     try testing.expectEqual(0, memo.entries.count());
 }
 
