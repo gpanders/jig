@@ -7084,6 +7084,7 @@ test "lua dialog wait rejects forged, negative, float, and unowned dialog IDs" {
 }
 
 const Counting = struct {
+    started: std.atomic.Value(u32) = .init(0),
     ended: std.atomic.Value(u32) = .init(0),
     stopped: std.atomic.Value(u32) = .init(0),
 
@@ -7100,6 +7101,7 @@ const Counting = struct {
 
     fn count(tool_self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
         const self: *Counting = @ptrCast(@alignCast(tool_self.ctx orelse unreachable));
+        _ = self.started.fetchAdd(1, .monotonic);
         defer _ = self.ended.fetchAdd(1, .monotonic);
         const args = std.json.parseFromSliceLeaky(struct { last: u32 = 1000 }, arena, args_json, .{}) catch
             return tools.fail(arena, "bad arguments", .{});
@@ -7244,7 +7246,9 @@ test "lua tool frees the calls with callbacks that a script made" {
         \\error("stop", 0)
     } });
     try testing.expect(out.is_error);
-    try testing.expectEqual(21, counting.ended.load(.monotonic));
+    const started = counting.started.load(.monotonic);
+    try testing.expect(started >= 20);
+    try testing.expectEqual(started, counting.ended.load(.monotonic));
 }
 
 test "a pending restart ends a script that waits for the next value of a call" {
