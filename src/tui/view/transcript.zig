@@ -504,31 +504,81 @@ const Item = struct {
         user: *const transcripts.User,
         mark_style: vaxis.Style,
         width: u16,
+        cell_size: vxfw.Size,
     ) std.mem.Allocator.Error!vxfw.Widget {
         const full_label = try arena.print("From agent {s}", .{protocol.agentNumber(user.from)});
         const room = width -| gutters.width;
-        const label_room = room -| 4;
+        const chevron_icon: ?tui_icons.Placement = if (self.icons) |cache|
+            try cache.resolveCols(
+                if (user.open) "chevron-down" else "chevron-right",
+                1,
+                tui_icons.styleForeground(self.theme.decoration, self.palette),
+                self.palette,
+                cell_size,
+            )
+        else
+            null;
+        const open_style = self.theme.role(.muted);
+        const open_icon: ?tui_icons.Placement = if (self.icons) |cache|
+            try cache.resolve(
+                "open",
+                tui_icons.styleForeground(open_style, self.palette),
+                self.palette,
+                cell_size,
+            )
+        else
+            null;
+        const open_cols: u16 = if (open_icon) |placed| placed.cols else 1;
+        const label_room = room -| (3 + open_cols);
         const label = if (full_label.len <= label_room)
             full_label
         else if (label_room > 0)
             try arena.print("{s}…", .{full_label[0 .. label_room - 1]})
         else
             "";
+        const label_cols: usize = if (full_label.len <= label_room) full_label.len else label_room;
         var style = mark_style;
         style.ul_style = .off;
+        var col: usize = label_cols;
+        var icon_spans: std.ArrayList(IconSpan) = try .initCapacity(arena, 2);
+        if (label_room > 0) col += 1;
+        if (chevron_icon) |placed| icon_spans.appendAssumeCapacity(.{ .col = col, .placed = placed });
+        col += 1;
+        const has_open_gap = room >= open_cols + 2;
+        if (has_open_gap) col += 1;
+        const has_open = room >= open_cols + 1;
+        if (has_open) if (open_icon) |placed| {
+            icon_spans.appendAssumeCapacity(.{ .col = col, .placed = placed });
+        };
+        const open_text: []const u8 = if (!has_open)
+            ""
+        else if (open_icon) |placed|
+            if (placed.cols == 2) "  " else " "
+        else
+            "↗";
         const segments = try arena.dupe(vaxis.Segment, &.{
             .{ .text = label, .style = style },
             .{ .text = if (label_room > 0) " " else "" },
-            .{ .text = if (user.open) "▾" else "▸", .style = self.theme.decoration },
-            .{ .text = if (room >= 3) " " else "" },
-            .{ .text = if (room >= 2) "↗" else "", .style = self.theme.role(.muted) },
+            .{
+                .text = if (chevron_icon != null) " " else if (user.open) "▾" else "▸",
+                .style = self.theme.decoration,
+            },
+            .{ .text = if (has_open_gap) " " else "" },
+            .{ .text = open_text, .style = open_style },
         });
-        const line = try arena.create(vxfw.RichText);
-        line.* = .{ .text = segments, .softwrap = false, .overflow = .clip, .width_basis = .parent };
-        if (!user.open) return line.widget();
+        const header: vxfw.Widget = if (icon_spans.items.len > 0) blk: {
+            const icon_row = try arena.create(IconRow);
+            icon_row.* = .{ .segments = segments, .icons = icon_spans.items };
+            break :blk icon_row.widget();
+        } else blk: {
+            const line = try arena.create(vxfw.RichText);
+            line.* = .{ .text = segments, .softwrap = false, .overflow = .clip, .width_basis = .parent };
+            break :blk line.widget();
+        };
+        if (!user.open) return header;
 
         const stacked = try arena.create(Stacked);
-        stacked.* = .{ .top = line.widget(), .bottom = try self.userContentWidget(arena, user), .gap = 1 };
+        stacked.* = .{ .top = header, .bottom = try self.userContentWidget(arena, user), .gap = 1 };
         return stacked.widget();
     }
 
@@ -737,7 +787,7 @@ const Item = struct {
         }
         var plain = self.*;
         plain.highlight = false;
-        const content = try plain.contentWidget(ctx.arena, text_width, null) orelse return .{};
+        const content = try plain.contentWidget(ctx.arena, text_width, null, ctx.cell_size) orelse return .{};
         const inner = try content.measure(ctx.withConstraints(
             .{ .width = text_width, .height = 0 },
             .{ .width = text_width, .height = null },
@@ -954,7 +1004,8 @@ const Item = struct {
     ) std.mem.Allocator.Error!vxfw.Surface {
         const span = trace.begin("tui.layout");
         defer span.end();
-        const content = try self.contentWidget(ctx.arena, width, scope) orelse return vxfw.Surface.empty(self.widget());
+        const content = try self.contentWidget(ctx.arena, width, scope, ctx.cell_size) orelse
+            return vxfw.Surface.empty(self.widget());
         const surface = try content.draw(ctx.withConstraints(
             .{ .width = width, .height = 0 },
             .{ .width = width, .height = null },
@@ -967,13 +1018,27 @@ const Item = struct {
             const start = if (agent_message) gutters.width else (@as(u16, self.visualDepth()) + 1) * gutters.width;
             const end = rowEndCol(surface, 0);
             const room = width -| start;
-            const has_sender = agent_message and room >= 2 and end > start;
-            const toggle_end = if (has_sender) end -| (if (room >= 3) @as(u16, 2) else 1) else end;
+            const open_cols: u16 = if (agent_message) blk: {
+                if (self.icons) |cache| {
+                    if (try cache.resolve(
+                        "open",
+                        tui_icons.styleForeground(self.theme.role(.muted), self.palette),
+                        self.palette,
+                        ctx.cell_size,
+                    )) |placed| break :blk placed.cols;
+                }
+                break :blk 1;
+            } else 1;
+            const has_sender = agent_message and room >= open_cols + 1 and end >= start + open_cols;
+            const toggle_end = if (has_sender)
+                end -| (if (room >= open_cols + 2) open_cols + 1 else open_cols)
+            else
+                end;
             if (try self.headerHit(ctx.arena, start, toggle_end, top, .toggle_item)) |hit| {
                 children.appendAssumeCapacity(hit);
             }
             if (has_sender) {
-                if (try self.headerHit(ctx.arena, end - 1, end, top, .open_sender)) |hit| {
+                if (try self.headerHit(ctx.arena, end - open_cols, end, top, .open_sender)) |hit| {
                     children.appendAssumeCapacity(hit);
                 }
             }
@@ -1006,13 +1071,14 @@ const Item = struct {
         arena: std.mem.Allocator,
         width: u16,
         scope: ?Memo.Scope,
+        cell_size: vxfw.Size,
     ) std.mem.Allocator.Error!?vxfw.Widget {
         const place: view_tool.Place = .{ .transcript = self.transcript, .index = self.index };
         switch (self.transcript.items.items[self.index]) {
             .user => |*user| {
                 const mark = self.senderMark(user.from);
                 const body = if (user.from.len > 0)
-                    try self.agentMessage(arena, user, mark.style, width)
+                    try self.agentMessage(arena, user, mark.style, width, cell_size)
                 else
                     try self.userContentWidget(arena, user);
                 return if (gutters.isBar(mark.glyph) and mark.icon == null)
@@ -1824,6 +1890,63 @@ test "agent message disclosure and sender have separate hit targets" {
     try sender_hit.click(&event);
     try testing.expectEqual(@as(?usize, 0), owned.opened);
     try testing.expectEqual(@as(?bool, true), openState(&owned.items.items[0]));
+}
+
+test "agent message header renders vector chevron and open icons with matching hit targets" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+    var owned: transcripts.Transcript = .init(testing.allocator);
+    defer owned.deinit();
+    owned.apply(.{ .post = .{
+        .text = try testing.allocator.dupe(u8, "hello"),
+        .origin = .agent,
+        .from_agent = try testing.allocator.dupe(u8, "s"),
+        .time = 1,
+    } });
+    var icons: tui_icons.Icons = .init(testing.allocator);
+    defer icons.deinit();
+    const item: Item = .{ .transcript = &owned, .index = 0, .separator = false, .icons = &icons };
+    const ctx = context(arena, 40);
+
+    const collapsed = try item.widget().draw(ctx);
+    const chevron_right = (try icons.resolveCols(
+        "chevron-right",
+        1,
+        tui_icons.styleForeground(item.theme.decoration, item.palette),
+        item.palette,
+        ctx.cell_size,
+    )).?;
+    const open_icon = (try icons.resolve(
+        "open",
+        tui_icons.styleForeground(item.theme.role(.muted), item.palette),
+        item.palette,
+        ctx.cell_size,
+    )).?;
+    const row = try rowOf(arena, collapsed, 0);
+    try testing.expect(std.mem.find(u8, row, "▸") == null);
+    try testing.expect(std.mem.find(u8, row, "↗") == null);
+    try testing.expectEqual(chevron_right.id, imageAt(collapsed, 15, 0).?.img_id);
+    try testing.expectEqual(open_icon.id, imageAt(collapsed, 17, 0).?.img_id);
+    const toggle = collapsed.children[0];
+    const sender = collapsed.children[1];
+    try testing.expectEqual(@as(i17, 2), toggle.origin.col);
+    try testing.expectEqual(@as(u16, 14), toggle.surface.size.width);
+    try testing.expectEqual(@as(i17, 17), sender.origin.col);
+    try testing.expectEqual(open_icon.cols, sender.surface.size.width);
+
+    owned.items.items[0].user.open = true;
+    const expanded = try item.widget().draw(ctx);
+    const chevron_down = (try icons.resolveCols(
+        "chevron-down",
+        1,
+        tui_icons.styleForeground(item.theme.decoration, item.palette),
+        item.palette,
+        ctx.cell_size,
+    )).?;
+    try testing.expectEqual(chevron_down.id, imageAt(expanded, 15, 0).?.img_id);
+    try testing.expectEqual(open_icon.id, imageAt(expanded, 17, 0).?.img_id);
 }
 
 test "tool calls in a row have no blank row between them" {
