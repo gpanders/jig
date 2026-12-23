@@ -131,7 +131,7 @@ export class Connection {
   run(agent: string): AgentRun {
     const key = rootId(agent);
     const waiting =
-      this.dialogs.find((dialog) => (dialog.agent ? rootId(dialog.agent) : this.root) === key)?.activity ?? null;
+      this.dialogs.find((dialog) => dialog.agent && rootId(dialog.agent) === key)?.activity ?? null;
     const run = this.runs.get(key) ?? idleRun;
     return waiting === run.waiting ? run : { ...run, waiting };
   }

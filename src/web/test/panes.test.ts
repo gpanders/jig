@@ -211,6 +211,18 @@ test("a dialog names the agent that asks when the session has child agents", () 
   assert.equal(connection.asker("s/1"), "child");
 });
 
+test("a dialog marks only the agent that owns it as waiting", () => {
+  const { connection, attach } = setup();
+  attach();
+  connection.handle({ method: "dialog_opened", params: { id: 1, agent: "", activity: "Pick one", questions: [] } });
+  assert.equal(connection.run("s").waiting, null);
+  assert.equal(connection.run("s/1").waiting, null);
+
+  connection.handle({ method: "dialog_opened", params: { id: 2, agent: "s/1", activity: "Approve plan", questions: [] } });
+  assert.equal(connection.run("s").waiting, null);
+  assert.equal(connection.run("s/1").waiting, "Approve plan");
+});
+
 test("the root's messages reach a pane on it under either of its ids", () => {
   const { connection, open, attach } = setup();
   const main = open("s");

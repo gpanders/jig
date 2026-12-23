@@ -46,8 +46,8 @@ pub const Question = struct {
 pub const Dialog = struct {
     /// Monotonic dialog ID, never reused.
     id: u32,
-    /// The id of the agent that asks. Empty when no agent asks, and then
-    /// the dialog holds up every agent.
+    /// The ID of the agent that waits for the answer. Empty when no agent
+    /// waits.
     agent: []const u8 = "",
     /// What the asking agent shows while it waits for the answer, such as
     /// "Waiting for permission". The core always sets it.

@@ -5076,13 +5076,13 @@ pub const Tui = struct {
         try self.focusPane(opened);
     }
 
-    /// The activity of the oldest open dialog of the core that holds up the
-    /// agent `id`, or null when none does.
+    /// The activity of the oldest open core dialog that the agent `id` waits
+    /// for, or null when there is none.
     fn waitingOn(self: *const Tui, id: []const u8) ?[]const u8 {
         for (self.dialogs.open.items) |shown| {
             if (shown.source != .core) continue;
             const asker = shown.dialog.agent;
-            if (asker.len == 0 or std.mem.eql(u8, protocol.bareId(asker), id)) return shown.dialog.activity;
+            if (asker.len > 0 and std.mem.eql(u8, protocol.bareId(asker), id)) return shown.dialog.activity;
         }
         return null;
     }
@@ -8642,6 +8642,19 @@ fn typeFilter(tui: *Tui, text: []const u8) !void {
 }
 
 const palette_key: Event = .{ .key_press = .{ .codepoint = 'p', .mods = .{ .ctrl = true, .shift = true } } };
+
+test "a dialog without an agent marks no agent as waiting" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try startAgentCall(&harness, "Reading", 0);
+
+    try harness.apply(try dialogOpen(.{ .id = 1, .activity = "Pick one", .questions = &.{} }));
+    try testing.expectEqualStrings("Reading", tui.pane.feed.transcript.items.items[0].tool.agent_line);
+    try testing.expectEqual(null, tui.waitingOn("s"));
+    try testing.expectEqual(null, tui.waitingOn("s/1"));
+}
 
 test "Switch agent lists agents and switches the focused pane's feed" {
     var harness: Harness = undefined;
@@ -12403,6 +12416,7 @@ test "the TUI reports program status for working, blocked, error, done, and inte
     try harness.init(testing.io);
     defer harness.deinit();
     const tui = harness.tui;
+    try harness.setSession("s", "/tmp");
     try testing.expectEqual(ProgramStatus.State.idle, tui.programStatus().state);
 
     try harness.updateAgent(tui.rootId(), .{ .ended = .{
@@ -12432,7 +12446,12 @@ test "the TUI reports program status for working, blocked, error, done, and inte
     try harness.key(vaxis.Key.escape);
 
     try harness.apply(.{
-        .dialog_opened = .{ .id = 1, .activity = try dupe("Waiting for review"), .questions = &.{} },
+        .dialog_opened = .{
+            .id = 1,
+            .agent = try dupe(tui.rootId()),
+            .activity = try dupe("Waiting for review"),
+            .questions = &.{},
+        },
     });
     try testing.expect(Tui.sameStatus(tui.programStatus(), .{ .state = .blocked, .msg = "Waiting for review" }));
     try harness.apply(.{ .dialog_closed = 1 });

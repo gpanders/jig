@@ -1503,11 +1503,11 @@ const Dialogs = struct {
         return open.handler;
     }
 
-    /// Whether an open dialog holds up the agent `id`.
+    /// Whether the agent `id` waits for an open dialog.
     fn holds(self: *const Dialogs, id: []const u8) bool {
         for (self.open.items) |open| {
             const asker = open.dialog.agent;
-            if (asker.len == 0 or std.mem.eql(u8, protocol.bareId(asker), id)) return true;
+            if (asker.len > 0 and std.mem.eql(u8, protocol.bareId(asker), id)) return true;
         }
         return false;
     }

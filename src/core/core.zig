@@ -13327,11 +13327,13 @@ test "the session waits while a dialog is open, and its status holds the oldest 
         try harness.log.waitFor(.dialog_opened, 2);
         var probe: EventLog = .{ .io = io };
         defer probe.deinit();
-        try harness.sendFrom(probe.deliveries(), .{ .status = .{} });
+        try harness.sendFrom(probe.deliveries(), .{ .status = .{ .details = true } });
         try probe.waitFor(.response, 1);
-        const status = probe.events.items[0].response.outcome.result.status.session;
+        const result = probe.events.items[0].response.outcome.result.status;
+        const status = result.session;
         try testing.expectEqual(.waiting, status.state);
         try testing.expectEqualStrings("Waiting for input", status.activity);
+        try testing.expectEqual(0, result.details.?.active_agents);
 
         try testing.expectEqual(.ok, try harness.roundTrip(try replying(.{ .id = second, .answer = pick(0) })));
         try harness.log.waitFor(.dialog_closed, 1);
