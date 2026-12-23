@@ -3,6 +3,7 @@ const Io = std.Io;
 
 const catches = @import("catches.zig");
 const comments = @import("comments.zig");
+const cwd = @import("cwd.zig");
 const Finding = @import("Finding.zig");
 const ignores = @import("ignores.zig");
 const imports = @import("imports.zig");
@@ -20,6 +21,7 @@ const checkers = .{
     catches,
     paths,
     platform,
+    cwd,
     test_io,
     ignores,
     unwraps,

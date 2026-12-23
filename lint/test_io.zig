@@ -22,15 +22,6 @@ pub fn check(arena: Allocator, io: Io, config: Config, findings: *std.ArrayList(
     }
 }
 
-const Span = struct {
-    first: Ast.TokenIndex,
-    last: Ast.TokenIndex,
-
-    fn holds(self: Span, token: Ast.TokenIndex) bool {
-        return self.first <= token and token <= self.last;
-    }
-};
-
 fn checkFile(arena: Allocator, config: Config, path: []const u8, ast: Ast, findings: *std.ArrayList(Finding)) !void {
     const tags = ast.tokens.items(.tag);
     var aliases: std.ArrayList([]const u8) = .empty;
@@ -41,18 +32,8 @@ fn checkFile(arena: Allocator, config: Config, path: []const u8, ast: Ast, findi
         try aliases.append(arena, ast.tokenSlice(@intCast(index + 1)));
     }
 
-    var tests: std.ArrayList(Span) = .empty;
-    var functions: std.ArrayList(Span) = .empty;
-    for (ast.nodes.items(.tag), 0..) |tag, index| {
-        const spans = switch (tag) {
-            .test_decl => &tests,
-            .fn_decl => &functions,
-            else => continue,
-        };
-        const node: Ast.Node.Index = @fromBackingInt(@intCast(index));
-        try spans.append(arena, .{ .first = ast.firstToken(node), .last = ast.lastToken(node) });
-    }
-
+    const tests = try Source.testSpans(arena, ast);
+    const functions = try Source.spansOf(arena, ast, .fn_decl);
     for (0..tags.len) |index| {
         const token: Ast.TokenIndex = @intCast(index);
         const field = if (isStdTesting(ast, token))
@@ -63,7 +44,7 @@ fn checkFile(arena: Allocator, config: Config, path: []const u8, ast: Ast, findi
             continue;
         if (field >= tags.len or tags[field] != .identifier or !std.mem.eql(u8, ast.tokenSlice(field), "io")) continue;
         if (tags[field - 1] != .period) continue;
-        if (within(tests.items, token) and !within(functions.items, token)) continue;
+        if (Source.within(tests, token) and !Source.within(functions, token)) continue;
         try findings.append(arena, .{
             .code = "J009",
             .path = try arena.print("{s}/{s}", .{ config.root, path }),
@@ -89,14 +70,6 @@ fn isAlias(ast: Ast, aliases: []const []const u8, token: Ast.TokenIndex) bool {
     if (token > 0 and tags[token - 1] == .period) return false;
     for (aliases) |alias| {
         if (std.mem.eql(u8, alias, ast.tokenSlice(token))) return true;
-    }
-
-    return false;
-}
-
-fn within(spans: []const Span, token: Ast.TokenIndex) bool {
-    for (spans) |span| {
-        if (span.holds(token)) return true;
     }
 
     return false;

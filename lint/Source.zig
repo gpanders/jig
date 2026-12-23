@@ -29,3 +29,33 @@ pub fn all(arena: Allocator, io: Io, root: []const u8) ![]const Source {
 
     return sources.items;
 }
+
+pub const Span = struct {
+    first: Ast.TokenIndex,
+    last: Ast.TokenIndex,
+};
+
+/// The tokens of each test declaration in `ast`.
+pub fn testSpans(arena: Allocator, ast: Ast) ![]const Span {
+    return spansOf(arena, ast, .test_decl);
+}
+
+/// The tokens of each node in `ast` that has the tag `tag`.
+pub fn spansOf(arena: Allocator, ast: Ast, tag: Ast.Node.Tag) ![]const Span {
+    var spans: std.ArrayList(Span) = .empty;
+    for (ast.nodes.items(.tag), 0..) |found, index| {
+        if (found != tag) continue;
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(index));
+        try spans.append(arena, .{ .first = ast.firstToken(node), .last = ast.lastToken(node) });
+    }
+
+    return spans.items;
+}
+
+pub fn within(spans: []const Span, token: Ast.TokenIndex) bool {
+    for (spans) |span| {
+        if (span.first <= token and token <= span.last) return true;
+    }
+
+    return false;
+}
