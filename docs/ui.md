@@ -141,7 +141,7 @@ A tool's rendered body, a surface's `body`, and other rich content can be a list
 }
 ```
 
-- `title` accepts [styled text](#styled-text). Text without a role uses the `muted` role.
+- `title` accepts [styled text](#styled-text). Text without a role uses the `normal` role in a part that folds and the `muted` role in other parts.
 - `fold` lets the user open and close the part under its title. Its value, `"collapsed"` or `"expanded"`, sets how the part first shows. A part with `fold` requires a `title`.
 - `parts` lists the parts under this part. They show after its `bundle`. Closing a part hides its `bundle` and its `parts`. Each hidden part stays open or closed. Parts nest at most 16 levels deep.
 - `id` identifies a part among its siblings. It defaults to the part's position. Set it when the list can change order or length.

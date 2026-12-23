@@ -164,12 +164,13 @@ pub fn renderFolded(
         if (wrote_any) try out.append(arena, .{ .text = "\n" }, null);
         const after_sep = out.spans.items.len;
         if (part.heading()) |title| {
+            const plain: Role = if (node.foldable) .normal else .muted;
             for (title.runs) |run| {
                 var style = run.style;
-                if (style.role == .normal) style.role = .muted;
+                if (style.role == .normal) style.role = plain;
                 try out.append(arena, .{ .text = title.slice(run), .style = style }, null);
             }
-            if (title.runs.len == 0) try out.append(arena, .{ .text = title.text, .style = .{ .role = .muted } }, null);
+            if (title.runs.len == 0) try out.append(arena, .{ .text = title.text, .style = .{ .role = plain } }, null);
             try sections.append(arena, .{
                 .kind = .title,
                 .key = node.key,
@@ -842,6 +843,21 @@ fn isContinuation(byte: u8) bool {
 }
 
 const testing = std.testing;
+
+test "body.render mutes a title unless the part folds" {
+    const span: content.Style = .{ .role = .added };
+    const title: Block = .{
+        .text = "a +1",
+        .runs = &.{ .{ .start = 0, .len = 2 }, .{ .start = 2, .len = 2, .style = span } },
+    };
+    const bundle: content.Bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "x" } }} };
+    for ([_]?content.Part.Fold{ null, .expanded }, [_]Role{ .muted, .normal }) |fold, role| {
+        const rendered = try render(testing.allocator, null, &.{.{ .title = title, .fold = fold, .bundle = bundle }});
+        defer rendered.deinit(testing.allocator);
+        try testing.expectEqual(role, rendered.block.runs[0].style.role);
+        try testing.expectEqual(Role.added, rendered.block.runs[1].style.role);
+    }
+}
 
 test "body.render formats code lines with right-aligned muted prefixes and trailing note" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
