@@ -477,9 +477,10 @@ test("incoming agent messages disclose their Markdown and open the sender separa
       await evaluate(`${open}.click()`);
       await until(`paneAt(1).querySelector("#transcript")`);
       assert.equal(await evaluate(`${toggle}.getAttribute("aria-expanded")`), "true");
+    } else {
+      await evaluate(`${toggle}.click()`);
+      await until(`!${first}.querySelector("strong")`);
     }
-    await evaluate(`${toggle}.click()`);
-    await until(`!${first}.querySelector("strong")`);
   }
 });
 

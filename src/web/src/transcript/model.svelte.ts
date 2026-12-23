@@ -784,6 +784,7 @@ export class Transcript {
       const removed = this.items.slice(base + matched);
       const skipped = nextItems.slice(0, matched);
       const added = nextItems.slice(matched);
+      restoreAgentMessageExpansion(removed, added);
       collectTools(removed, (tool) => {
         tool.dispose();
         this.tools.delete(tool.call.id);
@@ -805,6 +806,7 @@ export class Transcript {
       return;
     }
 
+    restoreAgentMessageExpansion(this.items, nextItems);
     for (const tool of this.tools.values()) tool.dispose();
     this.tools.clear();
     for (const [id, tool] of nextTools) this.tools.set(id, tool);
@@ -816,6 +818,25 @@ export class Transcript {
     this.#chunks = chunks.slice(0, first);
     this.#cursor = next;
     this.#countOlder();
+  }
+}
+
+function restoreAgentMessageExpansion(previous: Item[], incoming: Item[]) {
+  const byTime = new Map<number, User[]>();
+  for (const item of previous) {
+    if (item.kind !== "user" || !item.from) continue;
+    const messages = byTime.get(item.time);
+    if (messages) messages.push(item);
+    else byTime.set(item.time, [item]);
+  }
+  for (const item of incoming) {
+    if (item.kind !== "user" || !item.from) continue;
+    const messages = byTime.get(item.time);
+    if (!messages) continue;
+    const index = messages.findIndex((message) => sameItem(message, item));
+    if (index < 0) continue;
+    item.open = messages[index].open;
+    messages.splice(index, 1);
   }
 }
 
@@ -902,7 +923,8 @@ function sameItem(a: Item, b: Item): boolean {
   switch (a.kind) {
     case "user": {
       const other = b as User;
-      return a.text === other.text && a.from === other.from && Math.abs(a.time - other.time) < 60_000 && sameJson(a.images, other.images);
+      const sameTime = a.from ? a.time === other.time : Math.abs(a.time - other.time) < 60_000;
+      return a.text === other.text && a.from === other.from && sameTime && sameJson(a.images, other.images);
     }
     case "divider":
       return a.text === (b as Divider).text;

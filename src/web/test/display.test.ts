@@ -405,6 +405,66 @@ test("Transcript refresh replay carries open state on updated tool calls and swa
   transcript.dispose();
 });
 
+test("refresh replay retains expansion for agent messages in rebuilt items", () => {
+  const prompt: TranscriptMessage = { method: "user_message", params: { text: "run", time: 1000, images: [] } };
+  const post = { origin: "agent", name: "", from_agent: "s/1", text: "status update", time: 1002 } as const;
+  const messages: TranscriptMessage[] = [
+    { method: "reply", params: { text: "working", thinking: "", time: 1001 } },
+    { method: "post", params: post },
+    { method: "post", params: post },
+  ];
+  const replay = (transcript: Transcript, entries: readonly TranscriptMessage[]) => {
+    transcript.handle({ method: "replay_started", params: { prepend: false } });
+    for (const entry of entries) transcript.handle(entry);
+    transcript.handle({ method: "replay_ended", params: { cursor: null } });
+  };
+
+  for (const replaceAll of [false, true]) {
+    const transcript = new Transcript(host);
+    replay(transcript, [prompt, ...messages]);
+    const previous = transcript.items[3];
+    assert.ok(previous.kind === "user" && previous.from === "s/1");
+    previous.open = true;
+
+    const updated: TranscriptMessage[] = [
+      { method: "user_message", params: { text: replaceAll ? "retry" : "run", time: 1000, images: [] } },
+      { method: "reply", params: { text: "finished", thinking: "", time: 1001 } },
+      { method: "post", params: post },
+      { method: "post", params: post },
+      { method: "post", params: { ...post, time: 1003 } },
+    ];
+    replay(transcript, updated);
+    const rebuilt = transcript.items.filter((item) => item.kind === "user" && item.from);
+    assert.notEqual(rebuilt[1], previous);
+    assert.deepEqual(rebuilt.map((item) => item.kind === "user" && item.open), [false, true, false]);
+
+    const fresh = new Transcript(host);
+    replay(fresh, updated);
+    const freshPosts = fresh.items.filter((item) => item.kind === "user" && item.from);
+    assert.deepEqual(freshPosts.map((item) => item.kind === "user" && item.open), [false, false, false]);
+    transcript.dispose();
+    fresh.dispose();
+  }
+});
+
+test("refresh replay treats repeated agent text at a new time as a new message", () => {
+  const transcript = new Transcript(host);
+  const post = { origin: "agent", name: "", from_agent: "s/1", text: "status update", time: 1000 } as const;
+  transcript.handle({ method: "post", params: post });
+  const previous = transcript.items[0];
+  assert.ok(previous.kind === "user");
+  previous.open = true;
+
+  transcript.handle({ method: "replay_started", params: { prepend: false } });
+  transcript.handle({ method: "post", params: { ...post, time: 1001 } });
+  transcript.handle({ method: "replay_ended", params: { cursor: null } });
+  const replacement = transcript.items[0];
+  assert.ok(replacement.kind === "user");
+  assert.equal(replacement.time, 1001);
+  assert.equal(replacement.open, false);
+  transcript.dispose();
+});
+
 test("Transcript refresh replay matches live-streamed items against replayed journal records", () => {
   const transcript = new Transcript({ running: () => false });
   const empty = { text: "", spans: [] };
