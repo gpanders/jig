@@ -343,6 +343,8 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 | `turn_end` | `usage` when available | None. |
 | `tool_call` | `id`, `origin`, `name`, `args` | Return a reason or a dialog. |
 | `tool_result` | `call`, `details`, `text`, `is_error` | Change `text` or `is_error`. |
+| `agent_spawn` | Empty | None. |
+| `agent_quiescent` | Empty | None. |
 | `run_start` | Empty | None. |
 | `before_run_end` | Empty | Return a prompt to continue the run. |
 | `run_end` | Empty | None. |
@@ -449,6 +451,21 @@ jig.on("tool_result", function(_, event)
 end)
 ```
 
+### `agent_spawn` and `agent_quiescent`
+
+These hooks run for every agent, child agents too. `ctx.agent.parent` is `nil` for the root agent. `event` is empty.
+
+- `agent_spawn` runs once for each new agent, when its first run starts and before `run_start`. It does not run when a session is resumed, unless the agent has no reply yet. If the hook starts another agent, check `ctx.agent.parent` so that the new agent does not start one too.
+- `agent_quiescent` runs each time an agent becomes [quiescent](configuration.md#child-agents): its run ended, its background jobs ended, and no input would start a run. An agent that ends a run while a job still runs is not quiescent, so only `run_end` runs then. Agents below it can still run.
+
+An agent does not wait for its `agent_quiescent` hooks. A new prompt can start a run while they run. A hook that wakes the agent, for example with `ctx.post`, makes it become quiescent again later, so the hook runs again. Such a hook needs a condition that ends the loop.
+
+```lua
+jig.on("agent_quiescent", function(ctx)
+  jig.notify("agent " .. ctx.agent.id .. " has no work left")
+end)
+```
+
 ### `run_start`, `before_run_end` and `run_end`
 
 These hooks run for the runs of every agent, child agents too. `ctx.agent` names the agent of the run. A run starts when Jig sends a prompt or a post to an idle agent's model, or when a manual compaction starts. It ends when the agent is idle again. A prompt or post that waits when the model replies continues the run. `event` is empty.
@@ -541,9 +558,9 @@ A hook has 10 seconds of Lua execution time. Time spent waiting on yielding call
 - Both omit the Lua error message from the notice.
 - If the user interrupts a run while `tool_result` hooks run, short hooks finish. Long hooks stop and withhold the result.
 - An interrupt stops only the hooks about that agent's calls and runs. An interrupt of the root does not stop a child agent's hooks.
-- `turn_end` and `run_end` still run to completion within the hook time limit after an interrupt.
+- `turn_end`, `run_end`, and `agent_quiescent` still run to completion within the hook time limit after an interrupt.
 - `pcall`, `xpcall` and `coroutine.resume` do not catch an interrupt.
-- Errors in `turn_start`, `turn_end`, `run_start`, `before_run_end`, `run_end`, `ui_attach`, `change_directory`, converters, and extension events make no change.
+- Errors in `agent_spawn`, `agent_quiescent`, `turn_start`, `turn_end`, `run_start`, `before_run_end`, `run_end`, `ui_attach`, `change_directory`, converters, and extension events make no change.
 
 ## Notices
 

@@ -6428,6 +6428,8 @@ const events = [_][:0]const u8{
     "run_end",
     "ui_attach",
     "change_directory",
+    "agent_spawn",
+    "agent_quiescent",
 };
 
 var custom_events_key: u8 = 0;
@@ -6495,8 +6497,9 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
         1,
         null,
         &[_:null][*c]const u8{
-            events[0], events[1], events[2], events[3], events[4],
-            events[5], events[6], events[7], events[8],
+            events[0],  events[1], events[2], events[3], events[4],
+            events[5],  events[6], events[7], events[8], events[9],
+            events[10],
         },
     );
 
@@ -6515,7 +6518,9 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
         5 => hook.before_run_end = beforeRunEnd,
         6 => hook.run_end = runEnd,
         7 => hook.ui_attach = attachUi,
-        else => hook.change_directory = changedDirectory,
+        8 => hook.change_directory = changedDirectory,
+        9 => hook.agent_spawn = runStart,
+        else => hook.agent_quiescent = agentQuiescent,
     }
     builder.hook(hook) catch outOfMemory(state);
     return 0;
@@ -7100,6 +7105,8 @@ const HookRun = struct {
     /// Teardown hooks bypass abort latches so cleanup finishes
     /// within the hook time budget after an interrupt.
     interruptible: bool = true,
+    /// Whether the agent waits for the hook to end.
+    blocks_agent: bool = true,
     result: ?*tools.Result = null,
     ui: ?*registry.Ui = null,
     change_directory: ?registry.DirectoryChange = null,
@@ -7528,6 +7535,7 @@ const HookRun = struct {
         var work: Host.Job = undefined;
         work.init(host, .hook, self.abort());
         defer work.deinit();
+        work.blocks_agent = self.blocks_agent;
         host.runWith(&work, Steps, self) catch |err| {
             if (self.diagnostics) |d| d.set(work.message());
             if (work.request.stopped) |stop| return switch (stop) {
@@ -7810,11 +7818,30 @@ fn runEnd(
     about: tools.Context.Metadata,
     diagnostics: *registry.Diagnostics,
 ) anyerror!void {
+    try observe(ctx, about, diagnostics, true);
+}
+
+fn agentQuiescent(
+    ctx: ?*anyopaque,
+    about: tools.Context.Metadata,
+    diagnostics: *registry.Diagnostics,
+) anyerror!void {
+    try observe(ctx, about, diagnostics, false);
+}
+
+/// Runs a hook with an empty event to its end, also after an interrupt.
+fn observe(
+    ctx: ?*anyopaque,
+    about: tools.Context.Metadata,
+    diagnostics: *registry.Diagnostics,
+    blocks_agent: bool,
+) anyerror!void {
     var run: HookRun = .{
         .hook = @ptrCast(@alignCast(ctx.?)),
         .diagnostics = diagnostics,
         .about = about,
         .interruptible = false,
+        .blocks_agent = blocks_agent,
     };
     try run.run(HookRun.emptyStart, HookRun.emptyFinish);
 }
@@ -9489,6 +9516,33 @@ const Notices = struct {
         self.* = undefined;
     }
 };
+
+test "Lua agent_spawn and agent_quiescent hooks get the agent" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        try t.loadClean(
+            \\seen = {}
+            \\for _, name in ipairs({ "agent_spawn", "agent_quiescent" }) do
+            \\  jig.on(name, function(ctx, event)
+            \\    assert(next(event) == nil)
+            \\    seen[#seen + 1] = name .. " " .. ctx.agent.id
+            \\  end)
+            \\end
+            \\jig.tool { name = "seen", execute = function() return table.concat(seen, ", ") end }
+        );
+        const made = t.builder.registry();
+        const def: agents.Definition = .{ .name = "default", .description = "" };
+        const run: tools.Context.Metadata = .{ .session = "s1", .agent = &def, .agent_id = "s1/2" };
+        made.agentSpawn(run, null, null);
+        made.agentQuiescent(run, null);
+        try testing.expectEqualStrings("agent_spawn s1/2, agent_quiescent s1/2", t.call("seen", "{}").text);
+    }
+}
 
 test "Lua hooks handle turn_start, turn_end, tool_call, tool_result, run_start, before_run_end and run_end events" {
     var seeds = helpers.Sim.seeds();
@@ -14896,6 +14950,30 @@ test "only a stop of the calling agent ends the wait of a tool_call hook for its
         }
         try testing.expectEqualDeep(@as([]const u32, &.{2}), fake.closed.items);
         t.dir.abort.reset();
+    }
+}
+
+test "a dialog opened by an agent_quiescent hook names no waiting agent" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var fake: FakeDialoger = .{ .io = io };
+        defer fake.deinit();
+        t.host.core = fake.coreHooks();
+        try t.loadClean(
+            \\local function ask() jig.ui.dialog { items = { { text = "Act?", options = { "Yes" } } } } end
+            \\jig.on("run_end", ask)
+            \\jig.on("agent_quiescent", ask)
+        );
+        const made = t.builder.registry();
+        made.runEnd(.{ .agent_id = "s1/2" }, null);
+        try testing.expectEqualStrings("s1/2", fake.last().agent);
+        made.agentQuiescent(.{ .agent_id = "s1/2" }, null);
+        try testing.expectEqualStrings("", fake.last().agent);
     }
 }
 

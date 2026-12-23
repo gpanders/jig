@@ -234,6 +234,10 @@ jig.tool.namespaces = {}
 ---@field text string Replacing `text` resets the summary, the result and the images.
 ---@field is_error boolean
 
+---@class jig.event.AgentSpawn
+
+---@class jig.event.AgentQuiescent
+
 ---@class jig.event.RunStart
 
 ---@class jig.event.BeforeRunEnd
@@ -289,6 +293,10 @@ function jig.converter(converter) end
 ---withholds the result. Both omit the error message from their notice.
 ---After an interrupt, Jig stops long `tool_result` hooks and withholds the
 ---result. Errors in other hooks make no change.
+---`agent_spawn` runs once for each new agent, before the `run_start` hooks of
+---its first run. `agent_quiescent` runs each time an agent becomes quiescent:
+---its run and background jobs ended and no input would start a run. The agent
+---does not wait for it.
 ---`run_start` runs when a run of any agent or a manual compaction starts,
 ---before its first request. `run_end` runs when the run ends and the agent is
 ---idle, including after an interrupt. A prompt or event that waits when the
@@ -302,13 +310,15 @@ function jig.converter(converter) end
 ---@overload fun(event: "turn_end", hook: fun(ctx: jig.Context, event: jig.event.TurnEnd))
 ---@overload fun(event: "tool_call", hook: fun(ctx: jig.Context, event: jig.event.ToolCall): (string|jig.Dialog)?)
 ---@overload fun(event: "tool_result", hook: fun(ctx: jig.Context, event: jig.event.ToolResult))
+---@overload fun(event: "agent_spawn", hook: fun(ctx: jig.Context, event: jig.event.AgentSpawn))
+---@overload fun(event: "agent_quiescent", hook: fun(ctx: jig.Context, event: jig.event.AgentQuiescent))
 ---@overload fun(event: "run_start", hook: fun(ctx: jig.Context, event: jig.event.RunStart))
 ---@overload fun(event: "before_run_end", hook: fun(ctx: jig.Context, event: jig.event.BeforeRunEnd): string?)
 ---@overload fun(event: "run_end", hook: fun(ctx: jig.Context, event: jig.event.RunEnd))
 ---@overload fun(event: "ui_attach", hook: fun(ctx: jig.Context, event: jig.event.UiAttach))
 ---@overload fun(event: "change_directory", hook: fun(ctx: jig.Context, event: jig.event.ChangeDirectory))
 ---@overload fun(event: string, hook: fun(ctx: jig.Context, event: table))
----@param event "turn_start"|"turn_end"|"tool_call"|"tool_result"|"run_start"|"before_run_end"|"run_end"|"ui_attach"|"change_directory"|string
+---@param event "turn_start"|"turn_end"|"tool_call"|"tool_result"|"agent_spawn"|"agent_quiescent"|"run_start"|"before_run_end"|"run_end"|"ui_attach"|"change_directory"|string
 ---@param hook function
 function jig.on(event, hook) end
 

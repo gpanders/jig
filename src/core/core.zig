@@ -398,6 +398,8 @@ pub const Core = struct {
         ui_reloaded: UiReloaded,
         /// The ui_attach hooks ran. The loop owns it.
         attached: Attached,
+        /// The `agent_quiescent` hooks ran.
+        quiescent_hooks_ran,
         /// The loop ends once its work ended.
         end,
         /// The function of an action ended.
@@ -1869,7 +1871,8 @@ pub const Core = struct {
         builder.free(builder.ctx, place);
     }
 
-    const EnteredSnapshot = struct {
+    /// An agent's metadata, and its place, which the caller must `leave`.
+    pub const EnteredSnapshot = struct {
         place: *Place,
         depth: u32,
         metadata: tools.Context.Metadata,
@@ -1884,7 +1887,9 @@ pub const Core = struct {
         return place;
     }
 
-    fn enterSessionSnapshot(
+    /// Enters the place of the agent `agent` and copies its metadata into
+    /// `arena`. Null when the session has no such agent.
+    pub fn enterSessionSnapshot(
         self: *Core,
         arena: std.mem.Allocator,
         agent: []const u8,
@@ -2381,7 +2386,7 @@ pub const Core = struct {
             },
             .dialog_closed, .catalog, .models => {},
             .action_ended => |ended| ended.outcome.deinit(self.gpa),
-            .delivered, .stale, .marked, .worked, .warm_fired, .idle_compress_fired => {},
+            .delivered, .stale, .marked, .worked, .quiescent_hooks_ran, .warm_fired, .idle_compress_fired => {},
             .warm_pinged => |res| res.deinit(self.gpa),
             .moved => |id| self.gpa.free(id),
             .disconnected => |closed| closed.forgotten.set(self.io),
@@ -18746,6 +18751,188 @@ fn stopRequest(io: std.Io, unload: Core.Unload) !void {
     try harness.waitQuiescent(UnloadDir.sid);
     try testing.expectEqual(0, jobs.running());
     try testing.expectEqual(4, harness.script.count());
+}
+
+/// Records the hooks that ran, as "<hook> <agent id>" lines.
+const LifecycleHooks = struct {
+    io: std.Io,
+    log: Locked(std.ArrayList(u8)) = .init(.empty),
+    /// Holds up `agent_quiescent` until it is set.
+    gate: ?*std.Io.Event = null,
+
+    fn deinit(self: *LifecycleHooks) void {
+        self.log.inner.deinit(testing.allocator);
+        self.* = undefined;
+    }
+
+    fn hook(self: *LifecycleHooks) Hook {
+        return .{
+            .name = "lifecycle",
+            .ctx = self,
+            .agent_spawn = spawned,
+            .run_start = started,
+            .run_end = ended,
+            .agent_quiescent = quiesced,
+        };
+    }
+
+    fn add(ctx: ?*anyopaque, name: []const u8, run: tools.Context.Metadata) !void {
+        const self: *LifecycleHooks = @ptrCast(@alignCast(ctx orelse return));
+        const guard = self.log.lock(self.io);
+        defer guard.unlock(self.io);
+        try guard.value.print(testing.allocator, "{s} {s}\n", .{ name, run.agent_id orelse "" });
+    }
+
+    fn spawned(ctx: ?*anyopaque, run: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
+        try add(ctx, "spawn", run);
+    }
+
+    fn started(ctx: ?*anyopaque, run: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
+        try add(ctx, "start", run);
+    }
+
+    fn ended(ctx: ?*anyopaque, run: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
+        try add(ctx, "end", run);
+    }
+
+    fn quiesced(ctx: ?*anyopaque, run: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
+        const self: *LifecycleHooks = @ptrCast(@alignCast(ctx orelse return));
+        if (self.gate) |gate| gate.waitUncancelable(self.io);
+        try add(ctx, "quiescent", run);
+    }
+
+    /// Waits until the hooks of `agent` ran as `wanted` lists them.
+    fn expect(self: *LifecycleHooks, agent: []const u8, wanted: []const u8) !void {
+        var seen: std.ArrayList(u8) = .empty;
+        defer seen.deinit(testing.allocator);
+        for (0..2000) |_| {
+            seen.clearRetainingCapacity();
+            {
+                const guard = self.log.lock(self.io);
+                defer guard.unlock(self.io);
+                var lines = std.mem.tokenizeScalar(u8, guard.value.items, '\n');
+                while (lines.next()) |line| {
+                    const space = std.mem.findScalar(u8, line, ' ') orelse continue;
+                    if (!std.mem.eql(u8, line[space + 1 ..], agent)) continue;
+                    if (seen.items.len > 0) try seen.append(testing.allocator, ' ');
+                    try seen.appendSlice(testing.allocator, line[0..space]);
+                }
+            }
+            if (seen.items.len >= wanted.len) break;
+            try std.Io.sleep(self.io, .fromMilliseconds(1), .awake);
+        }
+        try testing.expectEqualStrings(wanted, seen.items);
+    }
+};
+
+test "agent_spawn runs before an agent's first run, and agent_quiescent once its runs and jobs ended" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var hooks: LifecycleHooks = .{ .io = io };
+        defer hooks.deinit();
+        var kinds: tools.agent.Agents = .{};
+        var registry = try agentRegistry(arena, &kinds);
+        registry.hooks = &.{hooks.hook()};
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{
+            .{
+                .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"first\"}")},
+                .finish = .tool_calls,
+                .prompt = "go",
+            },
+            .{ .text = &.{"waiting"}, .prompt = "go" },
+            .{ .text = &.{"found"}, .hold = true, .prompt = "first" },
+            .{ .text = &.{"noted"}, .prompt = "go" },
+            .{ .text = &.{"again"}, .prompt = "go" },
+        }, options);
+        defer harness.deinit();
+
+        try harness.submit("go");
+        try harness.log.waitForRunEnds(1);
+        try hooks.expect("s", "spawn start end");
+        harness.script.release();
+        try hooks.expect("s/1", "spawn start end quiescent");
+        try hooks.expect("s", "spawn start end start end quiescent");
+
+        try harness.submit("more");
+        try hooks.expect("s", "spawn start end start end quiescent start end quiescent");
+    }
+}
+
+test "agent_spawn does not run for the agent of a resumed session" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        var tmp: helpers.TempDir = try .init(io);
+        defer tmp.cleanup();
+        const sid = "20260102T030405-0123abcd";
+        for ([_][]const u8{ "spawn start end quiescent", "start end quiescent" }, 0..) |wanted, index| {
+            var hooks: LifecycleHooks = .{ .io = io };
+            defer hooks.deinit();
+            var registry: Registry = try .builtin(arena_state.allocator());
+            registry.hooks = &.{hooks.hook()};
+            var options = testOptions(&.{});
+            options.registry = &registry;
+            options.session_id = sid;
+            options.session_dir = tmp.dir;
+            const journal = try testing.allocator.create(Journal);
+            options.journal = journal;
+            if (index == 0) {
+                try journal.create(io, tmp.dir, sid, "/work");
+            } else {
+                var opened = try journal.open(testing.allocator, io, tmp.dir, sid, null);
+                defer opened.deinit(testing.allocator);
+                options.history = opened.history;
+                options.posts = opened.posts;
+                opened.history = .empty;
+            }
+            var harness: Harness = undefined;
+            try harness.initOptions(io, &.{.{ .text = &.{"done"} }}, options);
+            defer harness.deinit();
+            try harness.submit("go");
+            try hooks.expect(sid, wanted);
+        }
+    }
+}
+
+test "an agent runs again while its agent_quiescent hooks still run" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        var gate: std.Io.Event = .unset;
+        var hooks: LifecycleHooks = .{ .io = io, .gate = &gate };
+        defer hooks.deinit();
+        var registry: Registry = try .builtin(arena_state.allocator());
+        registry.hooks = &.{hooks.hook()};
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{ .{ .text = &.{"one"} }, .{ .text = &.{"two"} } }, options);
+        defer harness.deinit();
+        defer gate.set(io);
+
+        try harness.submit("go");
+        try harness.log.waitForRunEnds(1);
+        try testing.expect(harness.inspect(harness.core.id).quiescent);
+        try harness.submit("more");
+        try harness.log.waitForRunEnds(2);
+        try hooks.expect("s", "spawn start end start end");
+        gate.set(io);
+        try hooks.expect("s", "spawn start end start end quiescent quiescent");
+    }
 }
 
 test "stop is available on a quiescent agent while an agent below it is busy" {

@@ -1159,6 +1159,8 @@ pub const Node = struct {
     active_ms: i64 = 0,
     calls: u32 = 0,
     compacting: bool = false,
+    /// Whether it started a run in this core.
+    started: bool = false,
     /// Whether this agent should resume after a restart exec.
     resume_on_restart: bool = false,
     /// Whether jobs of this agent are being resumed on startup.
@@ -1748,6 +1750,7 @@ pub fn main(core: *Core, root: *Session) void {
                 _ = ensureFreshPlace(moved);
                 self.wakeHeld();
             },
+            .quiescent_hooks_ran => self.workers.ended(),
             .stale => |serial| self.resync(serial),
             .marked => |serial| if (self.removeRestartMark(serial) and self.restarting_marks.items.len == 0) {
                 self.restarting_requester = null;
@@ -5720,6 +5723,7 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
             _ = ensureFreshPlace(agent);
             self.finishWork(agent);
             if (agent.parent() != null) self.unload_pending = true;
+            self.runQuiescentHooks(agent);
         },
         .run => |run_cmd| {
             if (self.executeRun(agent, run_cmd, commands[index + 1 ..])) |event| return event;
@@ -5728,14 +5732,28 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
     return null;
 }
 
+/// Runs the `agent_quiescent` hooks on a worker. `agent` does not wait for
+/// them.
+fn runQuiescentHooks(self: *Loop, agent: *Node) void {
+    const core = self.core;
+    if (!core.currentRegistry().hasAgentQuiescent()) return;
+    self.workers.start(core.io, workQuiescent, .{ core, agent.id, agent.session.require().notifier() }) catch {
+        self.sendNoticeTo(agent, .err, "Cannot run the agent_quiescent hooks");
+    };
+}
+
 fn runHooks(self: *Loop, agent: *Node, hooks: Agent.Hooks) ?Agent.Event {
     const core = self.core;
     switch (hooks) {
         .start => {
-            if (!core.currentRegistry().hasRunStart()) return .{ .hooks_ran = .start };
-            _ = ensureFreshPlace(agent);
             const session = agent.session.require();
-            const args = .{ core, agent, session.notifier(), session.metadata() };
+            const is_new = !agent.started and !session.hasReply();
+            agent.started = true;
+            const registry = core.currentRegistry();
+            const spawned = is_new and registry.hasAgentSpawn();
+            if (!spawned and !registry.hasRunStart()) return .{ .hooks_ran = .start };
+            _ = ensureFreshPlace(agent);
+            const args = .{ core, agent, session.notifier(), session.metadata(), spawned };
             self.workers.start(core.io, workStart, args) catch return .{ .hooks_ran = .start };
             return null;
         },
@@ -5957,9 +5975,21 @@ fn workBatch(agent: *Node, ref: Borrowed(*Session).Ref) void {
     core.events.putUncancelable(core.io, .{ .batch = returned }) catch unreachable;
 }
 
-fn workStart(core: *Core, agent: *Node, notify: tools.Notify, run: tools.Context.Metadata) void {
+fn workStart(core: *Core, agent: *Node, notify: tools.Notify, run: tools.Context.Metadata, spawned: bool) void {
+    if (spawned) core.currentRegistry().agentSpawn(run, agent.abort, notify);
     core.currentRegistry().runStart(run, agent.abort, notify);
     core.events.putUncancelable(core.io, .{ .started = agent }) catch unreachable;
+}
+
+fn workQuiescent(core: *Core, agent_id: []const u8, notify: tools.Notify) void {
+    defer core.events.putUncancelable(core.io, .quiescent_hooks_ran) catch unreachable;
+    var arena_state: std.heap.ArenaAllocator = .init(core.gpa);
+    defer arena_state.deinit();
+    const entered = core.enterSessionSnapshot(arena_state.allocator(), agent_id) catch
+        return notify.send(notify.ctx, .err, "out of memory; the agent_quiescent hooks did not run");
+    const seen = entered orelse return;
+    defer core.leave(seen.place);
+    core.currentRegistry().agentQuiescent(seen.metadata, notify);
 }
 
 fn workBeforeEnd(core: *Core, agent: *Node, notify: tools.Notify, run: tools.Context.Metadata) void {

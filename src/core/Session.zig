@@ -701,6 +701,15 @@ pub fn recordSurfaceRemove(self: *Session, surface_id: []const u8, time: i64) vo
         null);
 }
 
+/// Whether the history holds a reply of the model, or a summary of one.
+pub fn hasReply(self: *const Session) bool {
+    for (self.history.items(.message)) |message| switch (message) {
+        .assistant, .summary => return true,
+        .user, .tool_result, .post => {},
+    };
+    return false;
+}
+
 fn hasCompacted(self: *const Session) bool {
     return self.history.len > 0 and self.history.items(.message)[0] == .summary;
 }
