@@ -19,8 +19,8 @@
         <li>
           <a href={resolve("/docs/changes/[date]", { date: digest.date })}>{digest.date}</a>
           <span class="count">{digest.commits} {digest.commits === 1 ? "commit" : "commits"}</span>
-          {#if digest.summary}
-            <span class="summary">{digest.summary}</span>
+          {#if digest.headline}
+            <span class="headline" title={digest.headline}>{digest.headline}</span>
           {/if}
         </li>
       {/each}
@@ -30,25 +30,29 @@
 
 <style>
   .digests {
-    list-style: none;
+    display: grid;
+    grid-template-columns: max-content max-content minmax(0, 1fr);
+    gap: 0.6rem 0.75rem;
     padding: 0;
+    list-style: none;
     line-height: 1.6;
   }
 
   .digests li {
-    margin-bottom: 0.6rem;
+    display: grid;
+    grid-column: 1 / -1;
+    grid-template-columns: subgrid;
+    max-width: none;
   }
 
   .count,
-  .summary {
+  .headline {
     color: var(--muted);
-    margin-left: 0.75rem;
   }
 
-  @media (max-width: 600px) {
-    .summary {
-      display: block;
-      margin-left: 0;
-    }
+  .headline {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 </style>

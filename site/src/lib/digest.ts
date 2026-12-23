@@ -26,7 +26,7 @@ export type Digest = {
 };
 
 /** One digest in the list of digests. */
-export type IndexEntry = { date: string; commits: number; summary?: string };
+export type IndexEntry = { date: string; commits: number; headline?: string; summary?: string };
 
 /** The state that the next digest starts from. */
 export type Last = { commit: string; facts: Facts };
@@ -34,7 +34,8 @@ export type Last = { commit: string; facts: Facts };
 export const system = [
   "You summarize one day of changes to jig as a set of release notes, a coding agent harness written in Zig.",
   "Write for a maintainer who did not read the commits.",
-  "Start with one plain-text sentence of at most 30 words that describes the most important changes. It appears in the Changes index. Do not use Markdown, links, or a heading in this sentence.",
+  "Start with a line in the format Headline: <headline>. Use up to 12 words to name the most important changes for the Changes index. Use plain text without Markdown, links, or a final period.",
+  "After a blank line, write a short overview in plain prose for the daily digest.",
   `Then use these sections, and leave out a section that has no items:
 
 ## Breaking Changes
@@ -209,15 +210,6 @@ function* digestParts(commits: Commit[], diff: FactsDiff, limit: number): Genera
 /** Batches the complete commit messages and structure changes for the model. */
 export function prompts(commits: Commit[], diff: FactsDiff, limit: number): Generator<string> {
   return batchInputs(digestParts(commits, diff, limit), limit);
-}
-
-const sentences = new Intl.Segmenter("en", { granularity: "sentence" });
-
-/** Returns the opening sentence of a digest. */
-export function digestSentence(summary: string): string {
-  const paragraph = summary.trim().split(/\r?\n\s*\r?\n/, 1)[0];
-  const sentence = sentences.segment(paragraph).containing(0)?.segment ?? "";
-  return sentence.replace(/\s+/g, " ").trim();
 }
 
 /** Returns the text of a model reply in the chat completions shape or the plain response shape. */

@@ -224,9 +224,10 @@ function workflow(commits: HistoryCommit[], reply: (call: number) => Record<stri
 
 test("the workflow summarizes every batch, stores the full range, then advances the cursor", async () => {
   const commits = history(73, "x".repeat(8000));
-  const summary = "Jig improved test coverage and startup time.";
+  const headline = "Faster startup and broader test coverage";
+  const summary = "The startup fixes reduce work before the first frame.\n\n## Fixes\n\n- Fix startup.";
   const { run, date, messages, kv, writes } = workflow([...commits, last], (call) => ({
-    response: call <= 3 ? `Batch summary ${call}.` : `${summary}\n\n## Fixes\n\n- Fix startup.`,
+    response: call <= 3 ? `Batch summary ${call}.` : `Headline: **${headline}**\n\n${summary}`,
   }));
   assert.deepEqual(await run(), { date, commits: commits.length });
   const inputs = messages.slice(0, -1);
@@ -235,10 +236,11 @@ test("the workflow summarizes every batch, stores the full range, then advances 
   for (const n of [1, 2, 3]) assert.ok(messages.at(-1)?.includes(`Batch summary ${n}.`));
   assert.deepEqual(writes, [`digest:${date}`, "index", "last"]);
   const stored = JSON.parse(kv.get(`digest:${date}`)!);
+  assert.equal(stored.summary, summary);
   assert.equal(stored.from, last.id);
   assert.equal(stored.to, commits[0].id);
   assert.deepEqual(stored.commits.map(({ id }: { id: string }) => id), commits.map(({ id }) => id));
-  assert.deepEqual(JSON.parse(kv.get("index")!), [{ date, commits: commits.length, summary }]);
+  assert.deepEqual(JSON.parse(kv.get("index")!), [{ date, commits: commits.length, headline }]);
   assert.equal(JSON.parse(kv.get("last")!).commit, commits[0].id);
 });
 
@@ -267,11 +269,12 @@ test("an incomplete batch, incomplete merge, or failed digest write leaves the c
   }
 });
 
-test("the Changes index uses the opening sentence for existing digests", async () => {
+test("the Changes index displays headlines and converts older Markdown excerpts to text", async () => {
   const entries = [
-    { date: "2026-12-23", commits: 31, summary: "Jig improved startup." },
+    { date: "2026-12-23", commits: 31, headline: "Faster startup" },
     { date: "2026-12-22", commits: 30, subject: "Fix a typo" },
     { date: "2026-12-21", commits: 30, subject: "Update Zig" },
+    { date: "2026-12-20", commits: 25, summary: "**Replay** uses `Core.spawn`." },
   ];
   Object.assign(env, {
     DIGESTS: {
@@ -279,7 +282,7 @@ test("the Changes index uses the opening sentence for existing digests", async (
         if (keys === "index") return entries;
         assert.deepEqual(keys, ["digest:2026-12-22", "digest:2026-12-21"]);
         return new Map([
-          ["digest:2026-12-22", { summary: "Jig now supports remote sessions. It also fixes replay." }],
+          ["digest:2026-12-22", { summary: "Jig adds `ctx.vars` to [**remote sessions**](https://example.com). It also fixes replay." }],
           ["digest:2026-12-21", null],
         ]);
       },
@@ -288,8 +291,9 @@ test("the Changes index uses the opening sentence for existing digests", async (
   assert.deepEqual(await load(), {
     digests: [
       entries[0],
-      { date: "2026-12-22", commits: 30, summary: "Jig now supports remote sessions." },
-      { date: "2026-12-21", commits: 30, summary: undefined },
+      { date: "2026-12-22", commits: 30, headline: "Jig adds ctx.vars to remote sessions." },
+      { date: "2026-12-21", commits: 30, headline: undefined },
+      { date: "2026-12-20", commits: 25, headline: "Replay uses Core.spawn." },
     ],
   });
 });

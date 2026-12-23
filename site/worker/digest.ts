@@ -2,7 +2,6 @@ import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloud
 import {
   batchInputs,
   diffFacts,
-  digestSentence,
   newCommits,
   prompts,
   replyText,
@@ -14,6 +13,7 @@ import {
   type Last,
 } from "../src/lib/digest.ts";
 import type { Facts } from "../src/lib/map.ts";
+import { splitDigest } from "../src/lib/summary.ts";
 
 const model = "@cf/deepseek-ai/deepseek-v4.1-flash-1017";
 const maxInput = 240_000;
@@ -69,13 +69,13 @@ export class Digest extends WorkflowEntrypoint<Env, { date: string }> {
         ));
       }
     }
-    const [summary] = summaries;
+    const { headline, summary } = splitDigest(summaries[0]);
 
     await step.do("store", async () => {
       const digest: Stored = { date, from: last?.commit, to: commits[0].id, commits, summary };
       await this.env.DIGESTS.put(`digest:${date}`, JSON.stringify(digest));
       const index = (await this.env.DIGESTS.get<IndexEntry[]>("index", "json")) ?? [];
-      const entry: IndexEntry = { date, commits: commits.length, summary: digestSentence(summary) };
+      const entry: IndexEntry = { date, commits: commits.length, headline };
       const kept = [entry, ...index.filter((item) => item.date !== date)].slice(0, maxIndex);
       await this.env.DIGESTS.put("index", JSON.stringify(kept));
       await this.env.DIGESTS.put("last", JSON.stringify({ commit: commits[0].id, facts } satisfies Last));
