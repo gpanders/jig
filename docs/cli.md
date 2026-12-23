@@ -104,10 +104,10 @@ A run that calls tools has several `assistant` turns: one for each reply. `tail`
 
 | Condition | True when |
 | --- | --- |
-| `quiescent` | The agent and its child agents are idle, no background job runs, and no dialog is open. The default of `wait`. |
+| `quiescent` | The agent and every agent below it are quiescent: they are idle and have no background jobs. The default of `wait`. |
 | `idle` | The agent is idle. Its child agents and jobs can still run. |
 | `dialog` | A dialog is open. |
 | `failed` | The agent's last run failed. |
-| `any` | A dialog is open, the agent's last run failed, or no agent or job runs. The default of `send --wait`. |
+| `any` | A dialog is open, the agent's last run failed, or the agent and every agent below it are quiescent. The default of `send --wait`. |
 
 `send --wait` ignores the state from before the prompt. `wait` returns at once if the condition is already true. Set `--timeout` in a script, because both commands wait without a limit by default.

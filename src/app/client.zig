@@ -710,7 +710,8 @@ pub const Tracker = struct {
     arena: Allocator,
     target: []const u8,
     agents: std.ArrayList(TrackedAgent) = .empty,
-    running_jobs: std.StringHashMapUnmanaged(void) = .empty,
+    /// The agent of each running job, by the job's ID.
+    running_jobs: std.StringHashMapUnmanaged([]const u8) = .empty,
     open_dialogs: std.AutoHashMapUnmanaged(u32, void) = .empty,
     reply_buf: std.ArrayList(u8) = .empty,
     saw_target_transition: bool = false,
@@ -728,13 +729,18 @@ pub const Tracker = struct {
         }
         for (attached.snapshot.jobs) |job| {
             if (job.status == null) {
-                try self.running_jobs.put(arena, try arena.dupe(u8, job.id), {});
+                try self.putJob(job);
             }
         }
         for (attached.snapshot.dialogs) |dialog| {
             try self.open_dialogs.put(arena, dialog.id, {});
         }
         return self;
+    }
+
+    fn putJob(self: *Tracker, job: protocol.Job) Allocator.Error!void {
+        const agent = try self.arena.dupe(u8, protocol.bareId(job.agent));
+        try self.running_jobs.put(self.arena, try self.arena.dupe(u8, job.id), agent);
     }
 
     fn upsertSnapshot(self: *Tracker, snap: protocol.AgentSnapshot, track_transition: bool) Allocator.Error!void {
@@ -781,7 +787,7 @@ pub const Tracker = struct {
             .agent_updated => |snap| try self.upsertSnapshot(snap, true),
             .job_started => |job| {
                 if (job.status == null) {
-                    try self.running_jobs.put(self.arena, try self.arena.dupe(u8, job.id), {});
+                    try self.putJob(job);
                 } else {
                     _ = self.running_jobs.remove(job.id);
                 }
@@ -824,7 +830,7 @@ pub const Tracker = struct {
     pub fn check(self: *const Tracker, condition: WaitCondition, require_transition: bool) ?WaitOutcome {
         if (self.resyncing) return null;
         const running_subtree = self.runningInSubtree();
-        const jobs = self.running_jobs.count();
+        const jobs = self.jobsInSubtree();
         const dialogs = self.open_dialogs.count();
         const target_agent = self.findAgentConst(self.target);
         const target_running = if (target_agent) |a| a.running else false;
@@ -835,7 +841,7 @@ pub const Tracker = struct {
             .dialog => if (dialogs > 0) .dialog else null,
             .failed => if (target_failed and (!require_transition or self.saw_target_transition)) .failed else null,
             .idle => if (!target_running and (!require_transition or self.saw_target_transition)) .idle else null,
-            .quiescent => if (running_subtree == 0 and jobs == 0 and dialogs == 0 and
+            .quiescent => if (running_subtree == 0 and jobs == 0 and
                 (!require_transition or self.saw_target_transition)) .quiescent else null,
             .any => blk: {
                 if (dialogs > 0) break :blk .dialog;
@@ -877,6 +883,13 @@ pub const Tracker = struct {
         for (self.agents.items) |agent| {
             if (agent.running and self.inSubtree(agent.id)) count += 1;
         }
+        return count;
+    }
+
+    fn jobsInSubtree(self: *const Tracker) usize {
+        var count: usize = 0;
+        var owners = self.running_jobs.valueIterator();
+        while (owners.next()) |owner| count += @intFromBool(self.inSubtree(owner.*));
         return count;
     }
 
@@ -1301,6 +1314,7 @@ test "Tracker tracks subtree quiescence, running jobs, dialogs, failures, and re
         .questions = &.{},
     } } });
     try testing.expectEqual(WaitReason.dialog, tracker.check(.any, false).?.reason);
+    try testing.expectEqual(WaitReason.quiescent, tracker.check(.quiescent, false).?.reason);
 
     try tracker.apply(.{ .message = .{ .dialog_closed = 7 } });
     try tracker.apply(.{ .message = .{ .agent_updated = .{
@@ -1310,6 +1324,32 @@ test "Tracker tracks subtree quiescence, running jobs, dialogs, failures, and re
     const fail_out = tracker.check(.failed, false).?;
     try testing.expectEqual(WaitReason.failed, fail_out.reason);
     try testing.expectEqualStrings("boom", fail_out.last_error.?);
+}
+
+test "a job holds up only a wait on its agent or an agent above it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const ids = [_][3][]const u8{ .{ "s1", "", "root" }, .{ "s1/1", "s1", "one" }, .{ "s1/2", "s1", "two" } };
+    var agents: [ids.len]protocol.AgentSnapshot = undefined;
+    for (ids, &agents) |id, *agent| agent.* = .{
+        .agent = .{ .id = id[0], .parent = id[1], .call_id = "", .name = id[2], .title = "", .cwd = "/tmp" },
+        .state = .{},
+    };
+    const attached: protocol.Attached = .{ .snapshot = .{
+        .session = .{ .id = "s1", .cwd = "/tmp", .model = "" },
+        .agents = &agents,
+        .jobs = &.{.{ .id = "s1/2/1", .agent = "s1/2", .tool = "bash", .started_ms = 1 }},
+    } };
+
+    for ([_][]const u8{ "s1", "s1/1", "s1/2" }, [_]usize{ 1, 0, 1 }) |target, jobs| {
+        var tracker: Tracker = try .init(arena, attached, target);
+        const outcome = tracker.check(.quiescent, false);
+        try testing.expectEqual(jobs == 0, outcome != null);
+        try testing.expectEqual(jobs == 0, tracker.check(.any, false) != null);
+        try testing.expectEqual(jobs, tracker.check(.idle, false).?.running_jobs);
+    }
 }
 
 test "after a resync, Tracker matches only once the target's replay ends, with the replayed reply" {

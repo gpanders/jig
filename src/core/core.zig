@@ -26525,6 +26525,7 @@ test "lua tool jig.ui.surfaces and jig.ui.dialog work end-to-end" {
         if (ev == .dialog_opened) dialog_id = ev.dialog_opened.id;
     }
     try testing.expect(dialog_id > 0);
+    try testing.expect(!harness.inspect(core.id).quiescent);
     try testing.expect(core.surfaces.allowsAction("dash", "dash.go"));
 
     const picks = try testing.allocator.alloc([]const dialogs.Choice, 1);
@@ -26589,6 +26590,7 @@ test "concurrent jig.ui.surfaces and background dialog wait drain safely across 
     try harness.run("start bg dialog");
     try ui_log.waitFor(.surface_updated, 1);
     try ui_log.waitFor(.dialog_opened, 1);
+    try testing.expect(!harness.inspect(core.id).quiescent);
 
     const Worker = struct {
         fn run(rt: tools.Runtime, started: *std.Io.Event, run_io: std.Io) void {
