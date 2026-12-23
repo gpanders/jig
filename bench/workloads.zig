@@ -40,15 +40,19 @@ const message_count = 30;
 const message_bytes = 512;
 
 pub fn journalOpen1(h: *Harness) !Result {
-    return journalOpen(h, 1 << 20);
+    return journalOpen(h, 1 << 20, null);
 }
 
 pub fn journalOpen8(h: *Harness) !Result {
-    return journalOpen(h, 8 << 20);
+    return journalOpen(h, 8 << 20, null);
 }
 
 pub fn journalOpen32(h: *Harness) !Result {
-    return journalOpen(h, 32 << 20);
+    return journalOpen(h, 32 << 20, null);
+}
+
+pub fn journalOpenCompacted32(h: *Harness) !Result {
+    return journalOpen(h, 32 << 20, 4 << 20);
 }
 
 const Open = struct {
@@ -56,10 +60,10 @@ const Open = struct {
     dir: std.Io.Dir,
 };
 
-fn journalOpen(h: *Harness, bytes: usize) !Result {
+fn journalOpen(h: *Harness, bytes: usize, compact_every: ?usize) !Result {
     const dir = try openFixtureDir(h);
     defer removeFixtureDir(h, dir);
-    try writeSession(h, dir, bytes);
+    try writeSession(h, dir, bytes, compact_every);
     var ctx: Open = .{ .h = h, .dir = dir };
     return h.measure(&ctx, openRun);
 }
@@ -78,7 +82,7 @@ pub fn journalIndex8(h: *Harness) !Result {
 fn journalIndex(h: *Harness, bytes: usize) !Result {
     const dir = try openFixtureDir(h);
     defer removeFixtureDir(h, dir);
-    try writeSession(h, dir, bytes);
+    try writeSession(h, dir, bytes, null);
     var ctx: Open = .{ .h = h, .dir = dir };
     return h.measure(&ctx, indexRun);
 }
@@ -338,8 +342,9 @@ pub fn promptRender(h: *Harness) !Result {
     return h.measure(&ctx, Render.run);
 }
 
-/// Writes a session of at least `bytes` bytes into `dir`.
-fn writeSession(h: *Harness, dir: std.Io.Dir, bytes: usize) !void {
+/// Writes a session with `bytes` bytes of tool results. Compacts it after each
+/// `compact_every` bytes of them.
+fn writeSession(h: *Harness, dir: std.Io.Dir, bytes: usize, compact_every: ?usize) !void {
     var file: Journal = undefined;
     try file.create(h.io, dir, session_id, "/work");
     defer file.close();
@@ -349,8 +354,13 @@ fn writeSession(h: *Harness, dir: std.Io.Dir, bytes: usize) !void {
     for (text, 0..) |*byte, index| byte.* = if (index % 64 == 63) '\n' else 'x';
 
     var written: usize = 0;
+    var compacted: usize = 0;
     var turn: u32 = 0;
     while (written < bytes) : (turn += 1) {
+        if (compact_every) |every| if (written - compacted >= every) {
+            _ = try file.compaction("a summary", 3, 100_000, 2_000, model, null);
+            compacted = written;
+        };
         var id_buffer: [16]u8 = undefined;
         const call_id = try std.mem.print(&id_buffer, "call-{d}", .{turn});
         _ = try file.user(.{ .text = "a question about the code" }, 0);

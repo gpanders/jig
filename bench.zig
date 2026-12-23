@@ -37,6 +37,7 @@ const families = [_]Family{
             .{ .name = "journal.open 1 MB", .run = workloads.journalOpen1 },
             .{ .name = "journal.open 8 MB", .run = workloads.journalOpen8 },
             .{ .name = "journal.open 32 MB", .run = workloads.journalOpen32 },
+            .{ .name = "journal.open 32 MB compacted", .run = workloads.journalOpenCompacted32 },
         },
     },
     .{

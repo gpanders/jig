@@ -693,6 +693,7 @@ pub fn main(init: std.process.Init) !void {
 
 test {
     _ = @import("base/borrowed.zig");
+    _ = @import("base/JsonFields.zig");
     _ = @import("base/Latch.zig");
     _ = @import("base/locked.zig");
     _ = @import("base/ref_counted.zig");

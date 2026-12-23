@@ -11,6 +11,7 @@ const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
 
 const CountingAllocator = @import("../base/CountingAllocator.zig");
+const JsonFields = @import("../base/JsonFields.zig");
 const Locked = @import("../base/locked.zig").Locked;
 const deep = @import("../base/owned.zig");
 const trace = @import("../base/trace.zig");
@@ -2012,6 +2013,125 @@ const HistoryStub = struct {
     parent: ?u32,
 };
 
+/// The fields of a message record that a load needs even when a later
+/// compaction drops the message.
+const HistoryHead = struct {
+    id: u32,
+    parent: ?u32,
+    time: i64 = 0,
+    parent_call_id: ?[]const u8 = null,
+
+    fn parse(arena: Allocator, line: []const u8) ParseError!HistoryHead {
+        var object: std.ArrayList(u8) = .empty;
+        var fields: JsonFields = try .init(line);
+        while (try fields.next()) |field| {
+            if (std.meta.stringToEnum(std.meta.FieldEnum(HistoryHead), field.name) == null) continue;
+            try object.append(arena, if (object.items.len == 0) '{' else ',');
+            try object.appendSlice(arena, field.source);
+        }
+        if (object.items.len == 0) return error.Invalid;
+        try object.append(arena, '}');
+        return parseLine(HistoryHead, arena, object.items);
+    }
+};
+
+/// The session text that a load reads again for the messages it keeps.
+const Lines = union(enum) {
+    text: []const u8,
+    file: struct { io: Io, file: Io.File },
+
+    const Span = struct { offset: u64, len: usize };
+
+    fn read(self: Lines, arena: Allocator, span: Span) (ParseError || error{ReadFailed})![]const u8 {
+        switch (self) {
+            .text => |text| return text[@intCast(span.offset)..][0..span.len],
+            .file => |source| {
+                const line = try arena.alloc(u8, span.len);
+                const len = source.file.readPositionalAll(source.io, line, span.offset) catch return error.ReadFailed;
+                return if (len == line.len) line else error.ReadFailed;
+            },
+        }
+    }
+};
+
+/// The message records of a history that are not parsed yet, by record id.
+const UnparsedMessages = struct {
+    spans: std.array_hash_map.Auto(u32, Lines.Span) = .empty,
+
+    fn deinit(self: *UnparsedMessages, gpa: Allocator) void {
+        self.spans.deinit(gpa);
+        self.* = undefined;
+    }
+
+    /// Appends `placeholder` to `history` for the record at `span`.
+    fn append(
+        self: *UnparsedMessages,
+        gpa: Allocator,
+        history: *History,
+        id: u32,
+        span: Lines.Span,
+        placeholder: Message,
+    ) Allocator.Error!void {
+        try history.ensureUnusedCapacity(gpa, 1);
+        try self.spans.putNoClobber(gpa, id, span);
+        history.appendAssumeCapacity(.{ .id = id, .message = placeholder });
+    }
+
+    /// Replaces each placeholder in `history` with the message of its record.
+    fn parseInto(
+        self: *const UnparsedMessages,
+        gpa: Allocator,
+        history: *History,
+        lines: Lines,
+        source: ?ArtifactSource,
+        damage: ?*Damage,
+    ) (ParseError || error{ReadFailed})!void {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        for (history.items(.id), history.items(.message)) |id, *message| {
+            const span = self.spans.get(id) orelse continue;
+            defer _ = arena_state.reset(.retain_capacity);
+            errdefer if (damage) |found| {
+                found.line = lineOf(id);
+            };
+            const arena = arena_state.allocator();
+            message.* = try parseMessage(gpa, arena, source, message.*, try lines.read(arena, span));
+        }
+    }
+
+    fn parseMessage(
+        gpa: Allocator,
+        arena: Allocator,
+        source: ?ArtifactSource,
+        placeholder: Message,
+        line: []const u8,
+    ) ParseError!Message {
+        switch (placeholder) {
+            .assistant => {
+                const raw = try parseLine(HistoryAssistant, arena, line);
+                const calls = try arena.alloc(provider.ToolCall, raw.calls.len);
+                for (calls, raw.calls) |*dst, src| dst.* = .{ .id = src.id, .name = src.name, .args_json = src.args };
+                return deep.dupe(gpa, Message{ .assistant = .{
+                    .text = raw.text,
+                    .thinking = raw.thinking,
+                    .tool_calls = calls,
+                    .state = raw.state,
+                } });
+            },
+            .tool_result => {
+                const raw = try parseLine(HistoryToolResult, arena, line);
+                const model = try projectToolResultForModel(arena, source, raw.parts, raw.artifacts);
+                return deep.dupe(gpa, Message{ .tool_result = .{
+                    .call_id = raw.call_id,
+                    .text = model.text,
+                    .images = model.images,
+                } });
+            },
+            else => unreachable,
+        }
+    }
+};
+
 fn readLines(
     comptime include_views: bool,
     arena: Allocator,
@@ -2224,7 +2344,8 @@ pub fn parse(gpa: Allocator, text: []const u8) ParseError!Loaded {
 
 fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: bool) ParseError!Loaded {
     var reader: Io.Reader = .fixed(text);
-    const result = parseLinearReader(gpa, &reader, damage, load_meta, null) catch |err| switch (err) {
+    const lines: Lines = .{ .text = text };
+    const result = parseLinearReader(gpa, &reader, lines, damage, load_meta, null) catch |err| switch (err) {
         error.Branched => return parseBranched(gpa, text, damage, load_meta, null),
         error.ReadFailed => unreachable,
         error.Invalid, error.UnsupportedVersion, error.OutOfMemory => |parse_err| return parse_err,
@@ -2310,6 +2431,7 @@ fn checkLinearOrder(node_count: u32, id: u32, parent: ?u32) (ParseError || error
 fn parseLinearReader(
     gpa: Allocator,
     reader: *Io.Reader,
+    lines: Lines,
     damage: ?*Damage,
     load_meta: bool,
     source: ?ArtifactSource,
@@ -2328,6 +2450,8 @@ fn parseLinearReader(
 
     var history: History = .empty;
     errdefer deinitHistory(gpa, &history);
+    var unparsed: UnparsedMessages = .{};
+    defer unparsed.deinit(gpa);
     var chosen_model: ?[]u8 = null;
     errdefer if (chosen_model) |m| gpa.free(m);
     var chosen_level: protocol.Level = .off;
@@ -2355,8 +2479,7 @@ fn parseLinearReader(
     }
 
     var trailing_assistant: ?usize = null;
-    var trailing_answered: usize = 0;
-    var trailing_bad_line: ?usize = null;
+    var trailing_start: usize = 0;
 
     var line_number: usize = 0;
     var node_count: u32 = 0;
@@ -2373,6 +2496,7 @@ fn parseLinearReader(
                 break;
             },
         };
+        const span: Lines.Span = .{ .offset = valid_len, .len = line.len };
         valid_len += line.len + 1;
         line_number += 1;
         defer _ = line_arena_state.reset(.retain_capacity);
@@ -2426,71 +2550,43 @@ fn parseLinearReader(
                 deep.deinit(gpa, restart_jobs);
                 restart_jobs = &.{};
                 trailing_assistant = null;
-                trailing_answered = 0;
-                trailing_bad_line = null;
+                trailing_start = history.len;
             },
             .assistant => {
-                const raw = parseLine(HistoryAssistant, arena, line) catch |err| {
+                const head = HistoryHead.parse(arena, line) catch |err| {
                     if (damage) |found| found.line = line_number;
                     return err;
                 };
-                checkLinearOrder(node_count, raw.id, raw.parent) catch |err| {
+                checkLinearOrder(node_count, head.id, head.parent) catch |err| {
                     if (err != error.Branched) if (damage) |found| {
                         found.line = line_number;
                     };
                     return err;
                 };
-                const calls = try arena.alloc(provider.ToolCall, raw.calls.len);
-                for (calls, raw.calls) |*dst, src| dst.* = .{
-                    .id = src.id,
-                    .name = src.name,
-                    .args_json = src.args,
-                };
-                try appendOwned(gpa, &history, raw.id, .{ .assistant = .{
-                    .text = raw.text,
-                    .thinking = raw.thinking,
-                    .tool_calls = calls,
-                    .state = raw.state,
-                } });
-                last_time_ms = @max(last_time_ms, raw.time);
+                const placeholder: Message = .{ .assistant = .{ .text = "", .tool_calls = &.{} } };
+                try unparsed.append(gpa, &history, head.id, span, placeholder);
+                last_time_ms = @max(last_time_ms, head.time);
                 resume_run = false;
                 deep.deinit(gpa, restart_jobs);
                 restart_jobs = &.{};
                 trailing_assistant = history.len - 1;
-                trailing_answered = 0;
-                trailing_bad_line = null;
+                trailing_start = history.len;
             },
             .tool_result => {
-                const raw = parseLine(HistoryToolResult, arena, line) catch |err| {
+                const head = HistoryHead.parse(arena, line) catch |err| {
                     if (damage) |found| found.line = line_number;
                     return err;
                 };
-                checkLinearOrder(node_count, raw.id, raw.parent) catch |err| {
+                checkLinearOrder(node_count, head.id, head.parent) catch |err| {
                     if (err != error.Branched) if (damage) |found| {
                         found.line = line_number;
                     };
                     return err;
                 };
-                if (raw.parent_call_id == null) {
-                    if (trailing_bad_line == null) {
-                        const calls: []const provider.ToolCall = if (trailing_assistant) |idx|
-                            history.items(.message)[idx].assistant.tool_calls
-                        else
-                            &.{};
-                        if (trailing_answered >= calls.len or
-                            !std.mem.eql(u8, calls[trailing_answered].id, raw.call_id))
-                        {
-                            trailing_bad_line = lineOf(raw.id);
-                        }
-                    }
-                    trailing_answered += 1;
-                    const model = try projectToolResultForModel(arena, source, raw.parts, raw.artifacts);
-                    try appendOwned(gpa, &history, raw.id, .{ .tool_result = .{
-                        .call_id = raw.call_id,
-                        .text = model.text,
-                        .images = model.images,
-                    } });
-                    last_time_ms = @max(last_time_ms, raw.time);
+                if (head.parent_call_id == null) {
+                    const placeholder: Message = .{ .tool_result = .{ .call_id = "", .text = "" } };
+                    try unparsed.append(gpa, &history, head.id, span, placeholder);
+                    last_time_ms = @max(last_time_ms, head.time);
                     resume_run = false;
                     deep.deinit(gpa, restart_jobs);
                     restart_jobs = &.{};
@@ -2552,8 +2648,7 @@ fn parseLinearReader(
                 deep.deinit(gpa, restart_jobs);
                 restart_jobs = &.{};
                 trailing_assistant = null;
-                trailing_answered = 0;
-                trailing_bad_line = null;
+                trailing_start = history.len;
             },
             .selection => {
                 const record = parseLine(Selection, arena, line) catch |err| {
@@ -2649,8 +2744,7 @@ fn parseLinearReader(
                     deep.deinit(gpa, restart_jobs);
                     restart_jobs = &.{};
                     trailing_assistant = null;
-                    trailing_answered = 0;
-                    trailing_bad_line = null;
+                    trailing_start = history.len;
                 }
             },
             .restart => {
@@ -2677,8 +2771,15 @@ fn parseLinearReader(
         if (damage) |found| found.line = line_number + 1;
         return error.Invalid;
     };
-    if (trailing_bad_line) |bad| {
-        if (damage) |found| found.line = bad;
+    try unparsed.parseInto(gpa, &history, lines, source, damage);
+    const messages = history.items(.message);
+    const calls: []const provider.ToolCall = if (trailing_assistant) |index|
+        messages[index].assistant.tool_calls
+    else
+        &.{};
+    for (messages[trailing_start..], history.items(.id)[trailing_start..], 0..) |message, result_id, index| {
+        if (index < calls.len and std.mem.eql(u8, calls[index].id, message.tool_result.call_id)) continue;
+        if (damage) |found| found.line = lineOf(result_id);
         return error.Invalid;
     }
 
@@ -3873,7 +3974,9 @@ fn openPath(
     var buffer: [65536]u8 = undefined;
     var reader = file.reader(io, &buffer);
     const source: ArtifactSource = .{ .io = io, .dir = dir, .session_id = session_id };
-    const linear = parseLinearReader(gpa, &reader.interface, damage, load_meta, source) catch |err| switch (err) {
+    const lines: Lines = .{ .file = .{ .io = io, .file = file } };
+    const loading = parseLinearReader(gpa, &reader.interface, lines, damage, load_meta, source);
+    const linear = loading catch |err| switch (err) {
         error.Branched => blk: {
             try reader.seekTo(0);
             const text = try reader.interface.allocRemaining(gpa, .limited(1 << 30));
@@ -5501,6 +5604,55 @@ test "compaction replaces earlier messages with summary and subsequent ones repl
     defer loaded.deinit(testing.allocator);
     try testing.expectEqualSlices(u32, &.{5}, loaded.history.items(.id));
     try expectHistory(&.{.{ .summary = "about all" }}, loaded.history.items(.message));
+}
+
+test "a session opens when a compaction dropped its damaged messages, but not when it kept them" {
+    const header = "{\"type\":\"session\",\"version\":1,\"id\":\"" ++ test_id ++ "\",\"cwd\":\"/\",\"time\":0}\n";
+    const prompt = "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":1,\"text\":\"one\"}\n";
+    const reply = "{\"type\":\"assistant\",\"id\":1,\"parent\":0,\"time\":2,\"model\":\"m\",\"text\":\"\"," ++
+        "\"calls\":[{\"id\":\"c1\",\"name\":\"bash\",\"args\":\"{}\"}]}\n";
+    const damaged_reply = "{\"type\":\"assistant\",\"id\":1,\"parent\":0,\"time\":2,\"model\":\"m\",\"text\":7}\n";
+    const damaged_result = "{\"type\":\"tool_result\",\"id\":2,\"parent\":1,\"time\":3,\"call_id\":\"c1\"," ++
+        "\"is_error\":false,\"parts\":7}\n";
+    const compaction_start = "{\"type\":\"compaction\",\"id\":3,\"parent\":2,\"time\":4,\"summary\":\"s\",\"kept\":";
+    const compaction_end = ",\"tokens_before\":1,\"tokens_after\":1,\"model\":\"m\"}\n";
+
+    const dropped = try parse(
+        testing.allocator,
+        header ++ prompt ++ damaged_reply ++ damaged_result ++ compaction_start ++ "0" ++ compaction_end,
+    );
+    defer dropped.deinit(testing.allocator);
+    try expectHistory(&.{.{ .summary = "s" }}, dropped.history.items(.message));
+    try testing.expectEqual(3, dropped.last_time_ms);
+
+    const kept = header ++ prompt ++ reply ++ damaged_result ++ compaction_start ++ "1" ++ compaction_end;
+    var damage: Damage = .{};
+    try testing.expectError(error.Invalid, parseLines(testing.allocator, kept, &damage, true));
+    try testing.expectEqual(4, damage.line);
+}
+
+test "message records load the same with their fields in another order" {
+    const text = "{\"type\":\"session\",\"version\":1,\"id\":\"" ++ test_id ++ "\",\"cwd\":\"/\",\"time\":0}\n" ++
+        "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":1,\"text\":\"one\"}\n" ++
+        "{\"type\":\"assistant\",\"text\":\"a \\\"}],{\\\\\"," ++
+        "\"model\":\"m\",\"calls\":[{\"id\":\"c1\",\"name\":\"bash\"," ++
+        "\"args\":\"{}\"}],\"time\":2,\"parent\":0,\"id\":1}\n" ++
+        "{\"type\":\"tool_result\",\"id\":2,\"parent\":1,\"time\":3,\"call_id\":\"n1\"," ++
+        "\"is_error\":false,\"parts\":[],\"parent_call_id\":\"c1\"}\n" ++
+        "{\"type\":\"tool_result\",\"is_error\":false,\"parts\":[],\"call_id\":\"c1\"," ++
+        "\"time\":4,\"parent\":2,\"id\":3}\n";
+    const loaded = try parse(testing.allocator, text);
+    defer loaded.deinit(testing.allocator);
+    try testing.expectEqualSlices(u32, &.{ 0, 1, 3 }, loaded.history.items(.id));
+    try expectHistory(&.{
+        .{ .user = .{ .text = "one" } },
+        .{ .assistant = .{
+            .text = "a \"}],{\\",
+            .tool_calls = &.{.{ .id = "c1", .name = "bash", .args_json = "{}" }},
+        } },
+        .{ .tool_result = .{ .call_id = "c1", .text = "" } },
+    }, loaded.history.items(.message));
+    try testing.expectEqual(4, loaded.last_time_ms);
 }
 
 test "a compaction that keeps more messages than the conversation has is not valid" {
