@@ -1996,7 +1996,8 @@ pub const Tui = struct {
         return false;
     }
 
-    /// Asks `core` to send its messages to `sink()`.
+    /// Asks `core` to send its messages to `sink()`. When the core is gone,
+    /// `endSink()` receives the reason.
     pub fn attach(self: *Tui, core: protocol.Sink(protocol.Request, .blocking)) !void {
         self.core = core;
         self.core_answered = false;
@@ -2035,7 +2036,6 @@ pub const Tui = struct {
         } });
         if (!self.request(method, null)) {
             (protocol.Request{ .id = 0, .method = method }).deinit(self.gpa);
-            return error.CoreStopped;
         }
         self.clearTranscript();
         self.attached = true;
@@ -11665,6 +11665,22 @@ test "a core that ends before it answers the attach has failed" {
     try testing.expect(!try tui.handle(.{ .core_ended = try dupe("") }));
 
     try testing.expectEqual(Tui.Outcome.core_failed, tui.outcome);
+}
+
+test "a core that ends before it takes the attach request has failed with its reason" {
+    const Refusing = struct {
+        fn send(_: *anyopaque, _: protocol.Request) bool {
+            return false;
+        }
+    };
+    const tui = try Tui.init(testing.allocator, testing.io);
+    defer tui.deinit();
+    try testing.expect(tui.endSink().send(try dupe("cannot continue session s")));
+
+    const outcome = try tui.run(.{ .ctx = tui, .sendFn = Refusing.send });
+
+    try testing.expectEqual(Tui.Outcome.core_failed, outcome);
+    try testing.expectEqualStrings("cannot continue session s", tui.end_reason.?);
 }
 
 test "detach stops waiting when the core ends" {
