@@ -58,12 +58,12 @@ jig = {}
 ---@field stop fun(options?: jig.StopOptions): string?, string? Stops `options.agent` (defaulting to this context's agent), every busy agent below it, and their jobs, returning the result text (including any returned queued prompts), or nil and an error string.
 ---@field jobs jig.Jobs Read-only access to background jobs started by the calling agent.
 ---@field after? fun(seconds: number, fn: fun(ctx: jig.Context)): jig.Timer Schedules `fn(ctx)` once after `seconds` with a context for this agent. Present only when `ctx.agent` is set.
----@field vars? jig.AgentVars Variables of this context's agent. Nil when the context has no agent.
+---@field vars? jig.AgentVars This context's agent variables. Nil when the context has no agent.
 ---@field actions? table<string, jig.Action|table<string, jig.Action>> Read-only core and extension actions available to this agent: `interrupt` while a run is active, `stop` while the agent or an agent below it runs or has running jobs, `recall` while the user's prompts are queued, `send_now` while prompts are queued during an active run, `compact` while idle with a usable model, and actions registered with `jig.action`. Nil when the context has no agent.
 ---@field calls? jig.RunningCall[] Read-only list of this agent's running calls, in the order they started. Nil when the context has no agent.
 ---@field emit fun(namespace: string, name: string, event?: table): table Emits an extension event (`namespace .. "." .. name`) with this context and returns `event`.
 
----@class jig.AgentVars Variables of one agent. UIs show them in place of session variables with the same name.
+---@class jig.AgentVars One agent's variables. UIs show them in place of session variables with the same name.
 ---@field get fun(name: string): any Returns the agent's value of `name`, or nil when unset. Does not return session variables.
 ---@field set fun(name: string, value: any, opts?: jig.VarOptions) Sets `name` to a JSON-encodable `value`, or removes it when `value` is nil. Pass `{ persist = true }` in `opts` to save the value in the agent's journal.
 ---@field list fun(): table<string, any> Returns all of the agent's variables keyed by name.

@@ -438,7 +438,12 @@ fn recordVars(self: *Session, scope: Journal.Var.Scope, vars: *Vars) void {
     const gpa = self.core.gpa;
     const pending = vars.persistedChanges(gpa) catch return;
     defer Vars.PersistedChange.deinitSlice(gpa, pending);
-    for (pending) |item| self.keep(file.setVar(scope, item.name, item.json));
+    for (pending) |item| {
+        file.setVar(scope, item.name, item.json) catch |err| {
+            self.keep(err);
+            break;
+        };
+    }
 }
 
 /// First unused entry id for a session initialized with `history` and `journal`.

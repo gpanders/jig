@@ -2917,6 +2917,7 @@ pub const Tui = struct {
         std.debug.assert(self.pane == self.workspace.pane);
         self.resetChrome();
         const arena = self.chrome_arena.allocator();
+        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
         var changes_at: ?i64 = null;
         const status = try self.feedStatus(arena, self.pane.feed);
         const footer_rows = self.options.footer orelse tui_options.default_footer;
@@ -2932,12 +2933,12 @@ pub const Tui = struct {
                 try chrome.expandRow(arena, editor.bottom, shown),
             };
             pane.view.queued_hint = if (pane.feed.surface != null) "" else try self.formatQueuedHints(arena, pane.feed);
-            pane.view.job_rows = try self.buildJobRows(arena, pane, status.now_ms, &changes_at);
-            pane.bar = try self.paneBar(arena, pane.feed, status.now_ms, &changes_at);
+            pane.view.job_rows = try self.buildJobRows(arena, pane, now_ms, &changes_at);
+            pane.bar = try self.paneBar(arena, pane.feed, now_ms, &changes_at);
             pane.view.retry_text = if (self.restart_state != .none)
                 try formatRestartPending(arena, self.restart_state, self.restart_reason orelse "")
             else if (self.feedRun(pane.feed).retry) |retry|
-                try formatRetry(arena, retry, status.now_ms, &changes_at)
+                try formatRetry(arena, retry, now_ms, &changes_at)
             else
                 null;
         }
@@ -2950,7 +2951,7 @@ pub const Tui = struct {
                 "keys";
             self.screen.key_hints = try self.keymap.collectHints(arena, self.hintContext());
         }
-        if (changes_at) |at| try self.armTimer(at - status.now_ms, onClockTick);
+        if (changes_at) |at| try self.armTimer(at - now_ms, onClockTick);
         try self.animate();
         if (self.opened) {
             // ziglint-ignore: Z026
@@ -3226,8 +3227,6 @@ pub const Tui = struct {
             .home = self.home,
             .vars = self.vars,
             .agent_vars = feed.vars,
-            .now_ms = std.Io.Clock.real.now(self.io).toMilliseconds(),
-            .run_started_ms = self.feedRun(feed).started_ms,
             .keys = pending_text,
             .mode = mode_text,
         };

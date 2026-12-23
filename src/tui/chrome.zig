@@ -349,10 +349,6 @@ fn resolveVar(arena: Allocator, name: []const u8, status: Status) Allocator.Erro
         const progress = act.progress orelse return .empty;
         return .{ .text = try arena.print("{d}", .{progress}) };
     }
-    if (std.mem.eql(u8, name, "run.started")) {
-        const started = status.run_started_ms orelse return .empty;
-        return .{ .text = try arena.print("{d}", .{started}) };
-    }
     if (std.mem.eql(u8, name, "keys")) {
         return if (status.keys.len > 0) .{ .text = status.keys } else .empty;
     }
@@ -697,6 +693,11 @@ test "a template inserts a published value by its name" {
     try status.vars.put(arena, "nothing", "null");
     try status.vars.put(arena, "template", "\"$model\"");
     try status.vars.put(arena, "styled", "[\"ok\",[\"!\",{\"role\":\"warning\"}]]");
+    try status.vars.put(arena, "override", "\"session\"");
+    try status.vars.put(arena, "hidden", "\"session\"");
+    try status.agent_vars.put(arena, "override", "\"agent\"");
+    try status.agent_vars.put(arena, "hidden", "\"\"");
+    try status.agent_vars.put(arena, "only_agent", "\"local\"");
 
     const cases = [_]struct { []const u8, []const u8 }{
         .{ "$var.branch", "main" },
@@ -705,6 +706,7 @@ test "a template inserts a published value by its name" {
         .{ "($var.missing)($var.nothing)($var.empty)", "" },
         .{ "$var.template", "$model" },
         .{ "[$var.styled]", "[ok!]" },
+        .{ "$var.override ($var.hidden) $var.only_agent", "agent  local" },
     };
     for (cases) |case| {
         var spans: std.ArrayList(Span) = .empty;

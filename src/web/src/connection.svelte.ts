@@ -202,8 +202,9 @@ export class Connection {
     this.surfaces = new SvelteMap((snapshot.surfaces ?? []).map((surface) => [surface.id, surface]));
     this.runs.clear();
     for (const agent of snapshot.agents) this.#useAgent(agent);
-    for (const feed of this.feeds.values()) feed.selection = this.#selectionOf(feed.agent);
     for (const feed of this.feeds.values()) {
+      feed.selection = this.#selectionOf(feed.agent);
+      feed.vars = null;
       const running = this.runs.get(feed.agent)?.started_ms != null;
       if (feed.running !== running) feed.setRunning(running);
     }
@@ -274,6 +275,7 @@ export class Connection {
         this.jobs.clear();
         this.runs.clear();
         if (this.session) this.session = { ...this.session, vars: null };
+        for (const feed of this.feeds.values()) feed.vars = null;
         break;
       case "session_updated":
         if (this.session) this.session = { ...this.session, cwd: message.params.cwd };
@@ -356,13 +358,11 @@ export class Connection {
       }
       case "job_removed": this.jobs.delete(message.params); break;
       case "vars":
-        if (this.session) this.session = { ...this.session, vars: message.params };
+        if (this.session) this.session = { ...this.session, vars: mergeVars(this.session.vars, message.params) };
         listSessions();
         break;
       case "action_run": this.request("action_reply", { id: message.params.id, outcome: { error: "unknown action" } }); break;
-      case "action_cancel":
-      case "agent_vars":
-        break;
+      case "action_cancel": break;
       default: console.warn("unknown message", message);
     }
   }
@@ -390,10 +390,19 @@ export class Connection {
         }
         break;
       case "usage": feed.usage = message.params; break;
+      case "agent_vars": feed.vars = mergeVars(feed.vars, message.params); break;
       case "actions": feed.available = new SvelteMap(message.params.map((action) => [action.name, action])); break;
       default: return false;
     }
     return true;
+  }
+
+  /** Effective published variables for `agent`, with agent variables taking precedence over session variables. */
+  varsFor(agent: string): Record<string, unknown> {
+    const sessionVars = asRecord(this.session?.vars);
+    const agentVars = this.feed(agent)?.vars;
+    if (!sessionVars && !agentVars) return {};
+    return { ...sessionVars, ...agentVars };
   }
 
   // Returned prompts go back to the focused pane's prompt box when it shows the agent.
@@ -439,4 +448,19 @@ export class Connection {
 function firstLine(text: string): string {
   const end = text.indexOf("\n");
   return end < 0 ? text : text.slice(0, end);
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+function mergeVars(current: unknown, patch: unknown): Record<string, unknown> | null {
+  const incoming = asRecord(patch);
+  if (!incoming) return asRecord(current);
+  const next: Record<string, unknown> = { ...asRecord(current) };
+  for (const [key, value] of Object.entries(incoming)) {
+    if (value === null) delete next[key];
+    else next[key] = value;
+  }
+  return Object.keys(next).length > 0 ? next : null;
 }

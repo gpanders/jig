@@ -13,19 +13,22 @@ jig.on("run_start", function(ctx)
   local id = ctx.agent.id
   local started = ctx.now
   local function tick(c)
-    c.vars.set("elapsed", format(math.floor(c.now - started)))
+    c.vars.set("elapsed", format(math.max(0, math.floor(c.now - started))))
     timers[id] = c.after(1, tick)
   end
   if timers[id] then timers[id]:cancel() end
   tick(ctx)
 end)
 
-jig.on("run_end", function(ctx)
+local function clear(ctx)
   local id = ctx.agent.id
   if timers[id] then timers[id]:cancel() end
   timers[id] = nil
   ctx.vars.set("elapsed", nil)
-end)
+end
+
+jig.on("run_end", clear)
+jig.on("agent_quiescent", clear)
 
 jig.on("ui_attach", function(_, ui)
   if ui.name ~= "tui" then return end

@@ -29,7 +29,7 @@ activity: ui_status.ActivityDisplay = .{},
 failure: ?[]u8 = null,
 /// The agent's usage, as the core sent it last.
 usage: ?protocol.Message = null,
-/// The values that the core published for the agent.
+/// Values published by the core for this agent.
 vars: Vars = .empty,
 /// The actions of the core that the agent can run now, as the core sent
 /// them last.

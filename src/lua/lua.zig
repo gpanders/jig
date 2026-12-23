@@ -597,6 +597,11 @@ pub fn pushNull(state: State) void {
     c.lua_pushlightuserdata(state, null);
 }
 
+/// Whether the value at `index` is the `jig.json.null` sentinel.
+pub fn isNull(state: State, index: c_int) bool {
+    return c.lua_type(state, index) == c.LUA_TLIGHTUSERDATA and c.lua_touserdata(state, index) == null;
+}
+
 const json_depth_max = 64;
 
 /// Pushes JSON `value` onto the Lua stack, marking arrays. Null fields in

@@ -24,10 +24,6 @@ pub const Status = struct {
     models: []const ModelUse = &.{},
     context: ?Context = null,
     activity: ?Activity = null,
-    /// When the state was taken, in Unix milliseconds.
-    now_ms: i64 = 0,
-    /// When the run started, in Unix milliseconds. Null while idle.
-    run_started_ms: ?i64 = null,
     /// Pending key prefix typed so far (such as `ctrl+s`), or empty.
     keys: []const u8 = "",
     /// Active mode stack, space-separated with top last (such as `transcript`), or empty.

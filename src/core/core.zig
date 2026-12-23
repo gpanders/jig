@@ -1488,7 +1488,7 @@ pub const Core = struct {
             try session.vars.set(name, json, persist);
             break :blk id_copy;
         };
-        self.events.putUncancelable(self.io, .{ .agent_published = id }) catch unreachable;
+        _ = self.postEvent(.{ .agent_published = id });
     }
 
     /// Returns a copy of `agent`'s variable `name` as JSON text, or null when
@@ -5382,6 +5382,12 @@ test "agent variables reach the agent's subscribers, stay per agent, and persist
             try late.waitFor(.agent_vars, 1);
             try testing.expectEqualStrings("{\"phase\":\"child\",\"ticket\":\"T-1\"}", lastAgentVars(&late));
             try testing.expect(try harness.waitUnloaded(child_id, true));
+
+            const ui_conn = try harness.link(harness.log.deliveries());
+            try core.events.putUncancelable(io, .{ .stale = ui_conn.serial });
+            try harness.log.waitFor(.resync, 1);
+            try harness.log.waitFor(.agent_vars, 3);
+            try testing.expectEqualStrings("{\"phase\":\"root\",\"ticket\":\"T-0\"}", lastAgentVars(&harness.log));
         }
 
         var root_file: Journal = undefined;
@@ -5405,6 +5411,58 @@ test "agent variables reach the agent's subscribers, stay per agent, and persist
         defer resumed.deinit();
         try testing.expectEqualStrings("{\"ticket\":\"T-0\"}", try resumed.core.agentVars(arena, root_id));
         try testing.expectEqualStrings("{\"ticket\":\"T-1\"}", try resumed.core.agentVars(arena, child_id));
+    }
+}
+
+test "persisted vars written while borrowed flush on restore and shutdown, and setAgentVar ignores shutdown" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var options = testOptions(&.{});
+        var store: UnloadDir = try .init(io, &options, .immediately);
+        defer store.deinit();
+        const root_id = UnloadDir.sid;
+
+        {
+            const journal = try testing.allocator.create(Journal);
+            try journal.create(io, store.sessions, root_id, "/work");
+            options.journal = journal;
+
+            var harness: Harness = undefined;
+            try harness.initOptions(io, &.{
+                .{ .text = &.{"one"}, .wait_for_abort = true },
+                .{ .text = &.{"two"}, .wait_for_abort = true },
+            }, options);
+            defer harness.deinit();
+
+            const core = harness.core;
+            try harness.submit("first");
+            try harness.script.waitForStep(0);
+            try core.setAgentVar(root_id, "borrowed_keep", "\"yes\"", true);
+            try core.setAgentVar(root_id, "removed", "\"temp\"", true);
+            try core.setAgentVar(root_id, "removed", null, true);
+            try testing.expectEqual(.ok, try harness.roundTrip(.{ .action_run = .{
+                .agent = try testing.allocator.dupe(u8, root_id),
+                .name = try testing.allocator.dupe(u8, "interrupt"),
+            } }));
+            try harness.waitIdle(root_id);
+
+            try harness.submit("second");
+            try harness.script.waitForStep(1);
+            try core.setAgentVar(root_id, "on_shutdown", "\"saved\"", true);
+            core.stop();
+            try core.setAgentVar(root_id, "after_stop", "\"ignored\"", false);
+        }
+
+        var root_file: Journal = undefined;
+        const loaded = try root_file.open(testing.allocator, io, store.sessions, root_id, null);
+        defer loaded.deinit(testing.allocator);
+        defer root_file.close();
+        try testing.expectEqualStrings(
+            "{\"borrowed_keep\":\"yes\",\"on_shutdown\":\"saved\"}",
+            loaded.agent_vars,
+        );
     }
 }
 

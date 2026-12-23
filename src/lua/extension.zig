@@ -3677,7 +3677,7 @@ const ctx_meta = "jig.ctx";
 /// The key of the agent id in a ctx table.
 var ctx_agent_key: u8 = 0;
 
-/// `ctx.fs`, `ctx.exec`, `ctx.emit`, `ctx.actions` and `ctx.calls`, made on first use.
+/// `ctx.fs`, `ctx.exec`, `ctx.emit`, `ctx.vars`, `ctx.actions`, and `ctx.calls`, made on first use.
 fn ctxIndex(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     if (c.lua_type(state, 2) != c.LUA_TSTRING) return 0;
@@ -8307,10 +8307,13 @@ fn varsGet(state_or_null: ?State) callconv(.c) c_int {
 
 fn checkVarName(state: State, who: []const u8) []const u8 {
     if (c.lua_type(state, 1) != c.LUA_TSTRING) lua.raise(state, "{s}: name must be a string", .{who});
-    return lua.string(state, 1).?;
+    const name = lua.string(state, 1).?;
+    if (!std.unicode.utf8ValidateSlice(name)) lua.raise(state, "{s}: name must be valid UTF-8", .{who});
+    return name;
 }
 
 fn checkVarValue(state: State, host: *Host, who: []const u8) ?[]const u8 {
+    if (lua.isNull(state, 2)) return null;
     return switch (c.lua_type(state, 2)) {
         c.LUA_TNIL, c.LUA_TNONE => null,
         else => encode(state, host.jobArena(), 2, who),
@@ -17886,10 +17889,17 @@ test "ctx.vars reads and writes only the variables of the context's agent" {
         \\  ctx.vars.set("phase", { ctx.agent.id, 1 })
         \\  ctx.vars.set("gone", 1)
         \\  ctx.vars.set("gone", nil)
+        \\  ctx.vars.set("nulled", 1)
+        \\  ctx.vars.set("nulled", jig.json.null)
+        \\  assert(ctx.vars.get("nulled") == nil)
         \\  assert(ctx.vars.get("phase")[2] == 1)
-        \\  assert(ctx.vars.list().phase[2] == 1 and ctx.vars.list().gone == nil)
+        \\  assert(ctx.vars.list().phase[2] == 1 and ctx.vars.list().gone == nil and ctx.vars.list().nulled == nil)
         \\  assert(not pcall(ctx.vars.set, "phase", 1, { keep = true }))
         \\  assert(not pcall(ctx.vars.get, 1))
+        \\  assert(not pcall(ctx.vars.set, "\xff", 1))
+        \\  assert(not pcall(jig.vars.set, "\xff", 1))
+        \\  assert(not pcall(ctx.vars.get, "\xff"))
+        \\  assert(not pcall(jig.vars.get, "\xff"))
         \\  ctx.vars.set("checked", true)
         \\end)
         \\jig.on("run_end", function(ctx)

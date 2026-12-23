@@ -1944,6 +1944,7 @@ pub fn main(core: *Core, root: *Session) void {
     };
     self.workers.await(core.io);
     self.quiescent_workers.await(core.io);
+    self.flushAllVars();
     self.flushSurfaces();
     assert(!self.anyRuns());
     var all = self.tree.iterate();
@@ -4029,6 +4030,7 @@ fn restart(self: *Loop) void {
     const kept = if (self.core.recorded() and has_file) self.core.id else "";
     if (kept.len > 0) {
         self.flushPendingForRestart();
+        self.flushAllVars();
         self.recordRestartJournals();
     }
     self.disarmCacheWarm();
@@ -4263,6 +4265,11 @@ fn syncVars(self: *Loop, agent: *Node) void {
 /// Writes `agent`'s pending persisted variables, unless a worker holds its
 /// session. `restore` writes them then. Loads an unloaded session to write to
 /// its file.
+fn flushAllVars(self: *Loop) void {
+    var all = self.tree.iterate();
+    while (all.next()) |agent| self.flushVars(agent);
+}
+
 fn flushVars(self: *Loop, agent: *Node) void {
     const session = switch (agent.session.state) {
         .owned => |session| session,

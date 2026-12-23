@@ -462,14 +462,30 @@ test("linkifyParts and MIME-bundled notices handle markdown, segments, and plain
   assert.equal(notice.text, md);
 });
 
-test("resync clears session vars until a fresh vars update arrives", () => {
-  const { connection, attach } = setup();
+test("resync clears session and agent vars, and updates merge deltas with agent precedence", () => {
+  const { connection, attach, open } = setup();
+  open("s");
   attach();
-  connection.handle({ method: "vars", params: { branch: "main" } });
-  assert.deepEqual(connection.session?.vars, { branch: "main" });
+  connection.handle({ method: "vars", params: { branch: "main", phase: "session" } });
+  connection.handle({ method: "vars", params: { ticket: "T-1" } });
+  assert.deepEqual(connection.session?.vars, { branch: "main", phase: "session", ticket: "T-1" });
+
+  connection.handle({ agent: "s", method: "agent_vars", params: { phase: "root", step: 1 } });
+  connection.handle({ agent: "s", method: "agent_vars", params: { step: 2 } });
+  assert.deepEqual(connection.feed("s")?.vars, { phase: "root", step: 2 });
+  assert.deepEqual(connection.varsFor("s"), { branch: "main", phase: "root", ticket: "T-1", step: 2 });
+
+  connection.handle({ agent: "s", method: "agent_vars", params: { phase: null } });
+  assert.deepEqual(connection.feed("s")?.vars, { step: 2 });
+  assert.deepEqual(connection.varsFor("s"), { branch: "main", phase: "session", ticket: "T-1", step: 2 });
+
+  connection.handle({ method: "vars", params: { branch: null, ticket: null, phase: null } });
+  assert.equal(connection.session?.vars, null);
 
   connection.handle({ method: "resync" });
   assert.equal(connection.session?.vars, null);
+  assert.equal(connection.feed("s")?.vars, null);
+  assert.deepEqual(connection.varsFor("s"), {});
 
   connection.handle({ method: "vars", params: { branch: "next" } });
   assert.deepEqual(connection.session?.vars, { branch: "next" });

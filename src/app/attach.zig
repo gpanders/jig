@@ -5,7 +5,9 @@ const vaxis = @import("vaxis");
 const Locked = @import("../base/locked.zig").Locked;
 const logging = @import("../base/log.zig");
 const Core = @import("../core/core.zig").Core;
+const Vars = @import("../core/Vars.zig");
 const extension = @import("../lua/extension.zig");
+const agents = @import("../prompt/agents.zig");
 const content = @import("../protocol/content.zig");
 const ui_options = @import("../protocol/options.zig");
 const protocol = @import("../protocol/protocol.zig");
@@ -17,6 +19,7 @@ const session_list = @import("../session/list.zig");
 const helpers = @import("../testing.zig");
 const Registry = @import("../tools/registry.zig").Registry;
 const Ui = @import("../tools/registry.zig").Ui;
+const tools = @import("../tools/tools.zig");
 const tui_chrome = @import("../tui/chrome.zig");
 const tui_options = @import("../tui/options.zig");
 const tui = @import("../tui/tui.zig");
@@ -1189,6 +1192,99 @@ test "examples/tui set the footer with cache hit rate and add run time to the ed
         try tui_chrome.expandRow(arena, tui_options.default_editor.top, sample_status),
         idle,
     );
+}
+
+test "examples/tui/editor.lua formats elapsed time on ticks and clears on run_end and agent_quiescent" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        const AgentVars = struct {
+            const Self = @This();
+            vars: Vars,
+            def: agents.Definition = .{ .name = "default", .description = "" },
+
+            fn set(
+                ctx: *anyopaque,
+                _: []const u8,
+                name: []const u8,
+                json: ?[]const u8,
+                persist: bool,
+            ) std.mem.Allocator.Error!void {
+                const self: *Self = @ptrCast(@alignCast(ctx));
+                try self.vars.set(name, json, persist);
+            }
+
+            fn metadata(
+                ctx: *anyopaque,
+                arena: std.mem.Allocator,
+                id: []const u8,
+            ) std.mem.Allocator.Error!?tools.Context.Metadata {
+                const self: *Self = @ptrCast(@alignCast(ctx));
+                return .{
+                    .agent_id = try arena.dupe(u8, id),
+                    .agent = &self.def,
+                };
+            }
+        };
+        var state: AgentVars = .{ .vars = .init(testing.allocator, io) };
+        defer state.vars.deinit();
+        var clock: std.atomic.Value(i64) = .init(10_000);
+        var t: extension.TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        t.host.now_ms = &clock;
+        t.host.core = .{
+            .ctx = &state,
+            .set_agent_var = AgentVars.set,
+            .agent_metadata = AgentVars.metadata,
+        };
+        try t.host.setModuleDirs(&.{"examples"});
+        try t.loadClean("require(\"tui.editor\")");
+        t.host.startTimers();
+        defer _ = t.host.stopTimers(null);
+
+        const made = t.builder.registry();
+        const def: agents.Definition = .{ .name = "default", .description = "" };
+        const run: tools.Context.Metadata = .{ .agent_id = "s1", .agent = &def };
+        made.runStart(run, null, null);
+        {
+            const got = (try state.vars.get(testing.allocator, "elapsed")).?;
+            defer testing.allocator.free(got);
+            try testing.expectEqualStrings("\"0s\"", got);
+        }
+
+        const cases = [_]struct { ms: i64, want: []const u8 }{
+            .{ .ms = 5_000, .want = "\"0s\"" },
+            .{ .ms = 93_000, .want = "\"1m 23s\"" },
+            .{ .ms = 3_670_000, .want = "\"1h 01m\"" },
+        };
+        for (cases) |case| {
+            clock.store(case.ms, .release);
+            try std.Io.sleep(io, .fromSeconds(1), .awake);
+            for (0..100) |_| {
+                const got = try state.vars.get(testing.allocator, "elapsed");
+                if (got) |text| {
+                    defer testing.allocator.free(text);
+                    if (std.mem.eql(u8, text, case.want)) break;
+                }
+                try std.Io.sleep(io, .fromMilliseconds(10), .awake);
+            }
+            const got = (try state.vars.get(testing.allocator, "elapsed")).?;
+            defer testing.allocator.free(got);
+            try testing.expectEqualStrings(case.want, got);
+        }
+
+        made.runEnd(run, null);
+        try testing.expectEqual(null, try state.vars.get(testing.allocator, "elapsed"));
+
+        clock.store(20_000, .release);
+        made.runStart(run, null, null);
+        const again = (try state.vars.get(testing.allocator, "elapsed")).?;
+        testing.allocator.free(again);
+        made.agentQuiescent(run, null, null);
+        try testing.expectEqual(null, try state.vars.get(testing.allocator, "elapsed"));
+    }
 }
 
 test "ui_attach hooks can assign a required theme module or tweak single theme slots" {

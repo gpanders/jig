@@ -1491,6 +1491,7 @@ const Runner = struct {
         const self = fromUpvalue(state);
         if (lua.c.lua_type(state, 1) != lua.c.LUA_TSTRING) lua.raise(state, "jig.vars.get: name must be a string", .{});
         const name = lua.string(state, 1).?;
+        if (!std.unicode.utf8ValidateSlice(name)) lua.raise(state, "jig.vars.get: name must be valid UTF-8", .{});
         const rt = self.ctx.runtime orelse {
             lua.c.lua_pushnil(state);
             return 1;
@@ -1510,10 +1511,11 @@ const Runner = struct {
         const self = fromUpvalue(state);
         if (lua.c.lua_type(state, 1) != lua.c.LUA_TSTRING) lua.raise(state, "jig.vars.set: name must be a string", .{});
         const name = lua.string(state, 1).?;
+        if (!std.unicode.utf8ValidateSlice(name)) lua.raise(state, "jig.vars.set: name must be valid UTF-8", .{});
         _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         const arena = self.scratch.allocator();
         const val_kind = lua.c.lua_type(state, 2);
-        const json: ?[]const u8 = if (val_kind == lua.c.LUA_TNIL or val_kind == lua.c.LUA_TNONE)
+        const json: ?[]const u8 = if (val_kind == lua.c.LUA_TNIL or val_kind == lua.c.LUA_TNONE or lua.isNull(state, 2))
             null
         else blk: {
             var problem: []const u8 = "";
@@ -6795,8 +6797,13 @@ test "lua script reads, writes, persists, and lists session vars via jig.vars" {
         \\assert(all.ticket == "CC-42" and all.step == 2)
         \\jig.vars.set("step", nil)
         \\assert(jig.vars.get("step") == nil)
+        \\jig.vars.set("nulled", 1)
+        \\jig.vars.set("nulled", jig.json.null)
+        \\assert(jig.vars.get("nulled") == nil)
         \\local ok = pcall(jig.vars.set, "bad", 1, { unknown = true })
         \\assert(not ok)
+        \\assert(not pcall(jig.vars.set, "\xff", 1))
+        \\assert(not pcall(jig.vars.get, "\xff"))
         \\return "ok"
         },
     });
