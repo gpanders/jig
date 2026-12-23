@@ -1287,6 +1287,7 @@ const Connection = struct {
                 .{ .kind = .{ .oauth = stored } },
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled => return error.Canceled,
                 else => self.notify(.err, "MCP server {s}: could not save credentials to {s}", .{ self.name, path }),
             };
         };
@@ -6020,6 +6021,67 @@ test "MCP servers that need a login prompt at the same time and stop while a log
     const began = Io.Clock.awake.now(testing.io);
     servers.stop();
     try testing.expect(began.untilNow(testing.io, .awake).nanoseconds < 4 * std.time.ns_per_s);
+}
+
+test "a stop ends an MCP login that waits for the credentials file" {
+    var fake: FakeServer = undefined;
+    try fake.start(testing.io);
+    defer fake.deinit();
+    fake.required_token = "acc-1";
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const auth_path = try Io.Dir.path.join(arena, &.{ root, "auth.json" });
+
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    var notices: Notices = .{ .io = testing.io };
+    defer notices.deinit();
+    const servers = try Servers.init(
+        testing.allocator,
+        testing.io,
+        &.{.{ .name = "work", .transport = .{ .http = .{ .url = fake.url() } } }},
+        &env,
+        .{ .auth_path = auth_path, .login_timeout = .fromSeconds(8) },
+    );
+    defer servers.deinit();
+    var held: ?auth.FileLock = try .acquire(testing.allocator, testing.io, auth_path);
+    defer if (held) |*file_lock| file_lock.release(testing.io);
+    servers.start(notices.notify());
+
+    const prompt = try notices.waitForSubstring("MCP server work requires login: ", 0);
+    const auth_url = prompt[std.mem.find(u8, prompt, "http://").?..];
+    const redirect = try extractQueryParam(arena, auth_url, "redirect_uri");
+    const state = try extractQueryParam(arena, auth_url, "state");
+    try hitCallbackUrl(
+        testing.io,
+        try arena.print("{s}?code=ok&state={s}&iss={s}", .{ redirect, state, fake.baseUrl() }),
+    );
+    const deadline = Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(5));
+    while (try servers.connections[0].cachedBearer(arena) == null) {
+        if (Io.Clock.awake.now(testing.io).nanoseconds >= deadline.nanoseconds) return error.Timeout;
+        try testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+
+    const Stop = struct {
+        fn run(io: Io, target: *Servers, stopped: *Io.Event) void {
+            target.stop();
+            stopped.set(io);
+        }
+    };
+    var stopped: Io.Event = .unset;
+    var stopping = try testing.io.concurrent(Stop.run, .{ testing.io, servers, &stopped });
+    const ended = stopped.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(4), .clock = .awake } });
+    held.?.release(testing.io);
+    held = null;
+    stopping.await(testing.io);
+    try ended;
+    try testing.expectEqual(1, notices.count());
 }
 
 test "MCP OAuth serializes concurrent refreshes across sessions and adopts disk tokens after refresh_failed" {

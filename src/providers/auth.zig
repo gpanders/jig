@@ -172,7 +172,7 @@ pub const FileLock = struct {
 
     pub fn acquire(gpa: Allocator, io: Io, path: []const u8) !FileLock {
         // lint-ignore: J012 -- RAII guard transfers lock ownership to FileLock.release
-        const guard = file_lock.lock(io);
+        const guard = try file_lock.lockCancelable(io);
         errdefer guard.unlock(io);
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
