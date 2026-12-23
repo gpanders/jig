@@ -545,8 +545,9 @@ const ActionButton = struct {
 
 /// Draws an expanded body inside a box. Bodies taller than `rows` scroll from
 /// `scroll` with a right-border scrollbar unless expanded to full height. When
-/// `call` fits in half of `rows`, it stays pinned at the top while only the
-/// result scrolls.
+/// both `call` and `result` are present, a horizontal divider separates them
+/// and `call` takes at most the rows left after reserving up to half of `rows`
+/// for `result`.
 const Region = struct {
     body: Body,
     rows: u16,
@@ -640,12 +641,26 @@ const Region = struct {
         if (height == 0) return vxfw.Surface.empty(plain);
         self.max = 0;
         const cap: u16 = if (self.rows == 0) max_box_height else self.rows;
-        const header = above > 0 and result.size.height > 0 and above <= cap / 2;
-        const shown = if (header) result else try stack(ctx.arena, inner, call, result);
-        const limit = if (header) cap - above else cap;
-        self.taller = self.rows > 0 and shown.size.height > limit;
-        const visible = if (self.full) shown.size.height else @min(shown.size.height, limit);
-        return self.boxed(ctx, width, if (header) call else null, shown, visible, if (header) 0 else above);
+        if (above > 0 and result.size.height > 0) {
+            const call_max: u16 = cap -| @min(result.size.height, cap / 2);
+            const call_visible: u16 = if (self.full) above else @min(above, call_max);
+            const result_limit: u16 = cap -| call_visible;
+            self.taller = self.rows > 0 and (above > call_max or result.size.height > result_limit);
+            const result_visible: u16 = if (self.full) result.size.height else @min(result.size.height, result_limit);
+            return self.boxed(
+                ctx,
+                width,
+                .{ .surface = call, .visible = call_visible },
+                result,
+                result_visible,
+                .output,
+            );
+        }
+        const shown = if (above > 0) call else result;
+        const body_kind: transcripts.ToolResult.Part = if (above > 0) .call else .output;
+        self.taller = self.rows > 0 and shown.size.height > cap;
+        const visible: u16 = if (self.full) shown.size.height else @min(shown.size.height, cap);
+        return self.boxed(ctx, width, null, shown, visible, body_kind);
     }
 
     fn layoutPart(
@@ -682,17 +697,21 @@ const Region = struct {
         );
     }
 
-    /// Box with pinned `head` section above `visible` scrolled rows of `body`.
-    /// The right border marks the visible rows. The output starts at the row
-    /// `output_row` of `body`.
+    const Head = struct {
+        surface: vxfw.Surface,
+        visible: u16,
+    };
+
+    /// Box with an optional `head` section above `visible` scrolled rows of `body`.
+    /// The right border marks the visible rows of `body`.
     fn boxed(
         self: *Region,
         ctx: vxfw.DrawContext,
         width: u16,
-        head: ?vxfw.Surface,
+        head: ?Head,
         body: vxfw.Surface,
         requested_visible: u16,
-        output_row: u16,
+        body_kind: transcripts.ToolResult.Part,
     ) std.mem.Allocator.Error!vxfw.Surface {
         const style = self.theme.decoration;
         const strip_col = width - 1 - strip_columns;
@@ -701,11 +720,34 @@ const Region = struct {
         children.appendAssumeCapacity(.{ .origin = .{ .row = 0, .col = 0 }, .surface = top_line });
         var row: u16 = 1;
         if (head) |part| {
-            try sides(ctx.arena, &children, width, row, part.size.height, style);
-            children.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = 2 }, .surface = part });
-            if (try self.copyButton(ctx, .call, row, strip_col, .{})) |button| children.appendAssumeCapacity(button);
-            row += part.size.height;
+            const head_visible = @min(part.visible, max_box_height -| 3);
+            try sides(ctx.arena, &children, width, row, head_visible, style);
+            if (head_visible < part.surface.size.height) {
+                const clipped_head = try ctx.arena.dupe(vxfw.SubSurface, &.{
+                    .{ .origin = .{ .row = 0, .col = 1 }, .surface = part.surface },
+                });
+                children.appendAssumeCapacity(.{
+                    .origin = .{ .row = row, .col = 1 },
+                    .surface = selections.clip(.{ .width = width - 2, .height = head_visible }, clipped_head),
+                });
+            } else {
+                children.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = 2 }, .surface = part.surface });
+            }
+            if (head_visible > 0) {
+                if (try self.copyButton(ctx, .call, row, strip_col, .{})) |button| {
+                    children.appendAssumeCapacity(button);
+                }
+            }
+            row += head_visible;
             const mid_line = try line(ctx.arena, width, .{ "\u{251c}", "\u{2500}", "\u{2524}" }, style);
+            if (head_visible < part.surface.size.height) {
+                const hidden = part.surface.size.height - head_visible;
+                const label = try ctx.arena.print(" {d} more {s} ", .{
+                    hidden,
+                    if (hidden == 1) "line" else "lines",
+                });
+                if (label.len < width -| 4) writeOn(mid_line, 2, label, self.theme.role(.muted));
+            }
             children.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = 0 }, .surface = mid_line });
             row += 1;
         }
@@ -741,13 +783,9 @@ const Region = struct {
         });
         children.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = strip_col }, .surface = strip });
         children.appendAssumeCapacity(.{ .origin = .{ .row = row, .col = width - 1 }, .surface = bar });
-        const output_at = output_row -| scroll;
-        if (output_at > 0) {
-            if (try self.copyButton(ctx, .call, row, strip_col, .{})) |button| children.appendAssumeCapacity(button);
-        }
-        if (output_at < visible and self.body.tool.shownOutput().len > 0) {
-            const bg = strip.buffer[@as(usize, output_at) * strip_columns].style.bg;
-            if (try self.copyButton(ctx, .output, row + output_at, strip_col, .{ .bg = bg })) |button| {
+        if (visible > 0 and (body_kind == .call or self.body.tool.shownOutput().len > 0)) {
+            const bg = if (body_kind == .output) strip.buffer[0].style.bg else .default;
+            if (try self.copyButton(ctx, body_kind, row, strip_col, .{ .bg = bg })) |button| {
                 children.appendAssumeCapacity(button);
             }
         }
@@ -977,40 +1015,6 @@ pub fn expandable(tool: *const transcripts.ToolResult) bool {
         longCall(tool) or tool.streams() or
         (tool.held != .running and (tool.expanded.runs.len > 0 or tool.source.len > 0));
 }
-
-fn stack(
-    arena: std.mem.Allocator,
-    width: u16,
-    top: vxfw.Surface,
-    bottom: vxfw.Surface,
-) std.mem.Allocator.Error!vxfw.Surface {
-    const drawn = try arena.create(Drawn);
-    const height: u16 = @intCast(@min(@as(u32, top.size.height) + bottom.size.height, Region.max_box_height));
-    drawn.* = .{ .surface = .{
-        .size = .{ .width = width, .height = height },
-        .widget = drawn.widget(),
-        .buffer = &.{},
-        .children = try arena.dupe(vxfw.SubSurface, &.{
-            .{ .origin = .{ .row = 0, .col = 0 }, .surface = top },
-            .{ .origin = .{ .row = top.size.height, .col = 0 }, .surface = bottom },
-        }),
-    } };
-    return drawn.surface;
-}
-
-/// A surface drawn before, as a widget.
-const Drawn = struct {
-    surface: vxfw.Surface,
-
-    fn widget(self: *const Drawn) vxfw.Widget {
-        return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
-    }
-
-    fn typeErasedDrawFn(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-        const self: *const Drawn = @ptrCast(@alignCast(ptr));
-        return self.surface;
-    }
-};
 
 /// Single-line tool call header: name, truncated first line of arguments and
 /// trailing summary.
@@ -1793,7 +1797,7 @@ test "each part of an open call has a copy button inside the box that text wraps
     try testing.expectEqualStrings("text/markdown", rich[1].mime);
 }
 
-test "the output's copy button stays in view while the call and the output scroll together" {
+test "copy buttons for call and output stay pinned in their sections while output scrolls" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1814,20 +1818,14 @@ test "the output's copy button stays in view while the call and the output scrol
         .{ .width = 30, .height = 1 },
         .{ .width = 30, .height = null },
     );
-    const cases = [_]struct { u32, [2]?u16 }{
-        .{ 0, .{ 2, 5 } },
-        .{ 1, .{ 2, 4 } },
-        .{ 3, .{ 2, null } },
-        .{ 5, .{ 2, null } },
-    };
-    for (cases) |case| {
-        tool.scroll = case[0];
+    for ([_]u32{ 0, 1, 3, 5 }) |scroll| {
+        tool.scroll = scroll;
         const surface = try (try widget(arena, tool, &themes.default, 0, .{ .place = place, .rows = 4 })).draw(bounds);
         var from: u16 = 0;
-        for (case[1]) |want| {
+        for ([_]u16{ 2, 5 }) |want| {
             const found = findGlyph(surface, from, "\u{29c9}");
-            try testing.expectEqual(want, if (found) |at| at.row else null);
-            from = (want orelse break) + 1;
+            try testing.expectEqual(@as(?u16, want), if (found) |at| at.row else null);
+            from = want + 1;
         }
     }
 }
@@ -2226,17 +2224,35 @@ test "the call of a body in a box keeps its part of the box while the result scr
         );
     }
 
-    // A call that takes more than half of the rows scrolls with the result.
-    long.tool.call_expanded = try .init(arena, &.{.{ .text = "a\nb\nc\nd" }});
+    long.tool.call_expanded = try .init(arena, &.{.{ .text = "a\nb\nc\nd\ne\nf\ng" }});
     long.tool.scroll = 0;
-    const tall = try long.draw(arena, 20);
-    try testing.expectEqual(@as(u16, 9), tall.size.height);
+    const tall = try long.draw(arena, 24);
+    try testing.expectEqual(@as(u16, 10), tall.size.height);
     try testing.expectEqualStrings(
-        "  \u{256d}────────────────\u{256e}",
+        "  \u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}" ++
+            "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e}",
         try rowText(arena, tall, 1),
     );
     try testing.expectEqualStrings("  \u{2502} a", (try rowText(arena, tall, 2))[0..7]);
+    try testing.expectEqualStrings("  \u{2502} c", (try rowText(arena, tall, 4))[0..7]);
+    try testing.expectEqualStrings(
+        "  \u{251c}\u{2500} 4 more lines \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2524}",
+        try rowText(arena, tall, 5),
+    );
     try testing.expectEqualStrings("  \u{2502} 1", (try rowText(arena, tall, 6))[0..7]);
+    try testing.expectEqualStrings("  \u{2502} 3", (try rowText(arena, tall, 8))[0..7]);
+
+    long.tool.full = true;
+    const expanded = try long.draw(arena, 24);
+    try testing.expectEqual(@as(u16, 21), expanded.size.height);
+    try testing.expectEqualStrings("  \u{2502} g", (try rowText(arena, expanded, 8))[0..7]);
+    try testing.expectEqualStrings(
+        "  \u{251c}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}" ++
+            "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2524}",
+        try rowText(arena, expanded, 9),
+    );
+    try testing.expectEqualStrings("  \u{2502} 1", (try rowText(arena, expanded, 10))[0..7]);
+    try testing.expectEqualStrings("  \u{2502} 10", (try rowText(arena, expanded, 19))[0..8]);
 }
 
 test "the pictures of a result draw with placeholders when the context asks for them" {
