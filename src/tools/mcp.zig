@@ -137,8 +137,6 @@ pub const Servers = struct {
     signals: Signals = .os,
     /// Guards the state of each connection.
     lock: Locked(void) = .init({}),
-    /// Serializes interactive OAuth login flows so only one prompts at a time.
-    auth_lock: Locked(void) = .init({}),
     connecting: Io.Group = .init,
     /// Set once no server is connecting.
     settled: Latch = .{},
@@ -1243,8 +1241,6 @@ const Connection = struct {
         diagnostics: *Diagnostics,
     ) oauth.Error!void {
         const url = self.url orelse return diagnostics.failWith(error.OAuth, "missing server URL", .{});
-        const auth_guard = self.owner.auth_lock.lock(self.owner.io);
-        defer auth_guard.unlock(self.owner.io);
         var flow = try oauth.startLogin(
             self.owner.gpa,
             self.owner.io,
@@ -5978,6 +5974,52 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
             refreshed_again.text,
         );
     }
+}
+
+test "MCP servers that need a login prompt at the same time and stop while a login is pending" {
+    var work: FakeServer = undefined;
+    try work.start(testing.io);
+    defer work.deinit();
+    work.required_token = "acc-1";
+    var docs: FakeServer = undefined;
+    try docs.start(testing.io);
+    defer docs.deinit();
+    docs.required_token = "acc-1";
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    var notices: Notices = .{ .io = testing.io };
+    defer notices.deinit();
+    const servers = try Servers.init(
+        testing.allocator,
+        testing.io,
+        &.{
+            .{ .name = "work", .transport = .{ .http = .{ .url = work.url() } } },
+            .{ .name = "docs", .transport = .{ .http = .{ .url = docs.url() } } },
+        },
+        &env,
+        .{ .login_timeout = .fromSeconds(8) },
+    );
+    defer servers.deinit();
+    servers.start(notices.notify());
+
+    _ = try notices.waitForSubstring("MCP server work requires login: ", 0);
+    const prompt = try notices.waitForSubstring("MCP server docs requires login: ", 0);
+    const auth_url = prompt[std.mem.find(u8, prompt, "http://").?..];
+    const redirect = try extractQueryParam(arena, auth_url, "redirect_uri");
+    const state = try extractQueryParam(arena, auth_url, "state");
+    try hitCallbackUrl(
+        testing.io,
+        try arena.print("{s}?code=ok&state={s}&iss={s}", .{ redirect, state, docs.baseUrl() }),
+    );
+    _ = try notices.waitForSubstring("MCP server docs connected", 0);
+
+    const began = Io.Clock.awake.now(testing.io);
+    servers.stop();
+    try testing.expect(began.untilNow(testing.io, .awake).nanoseconds < 4 * std.time.ns_per_s);
 }
 
 test "MCP OAuth serializes concurrent refreshes across sessions and adopts disk tokens after refresh_failed" {
