@@ -583,7 +583,7 @@ jig.compaction = { auto = true, reserve = 16384, keep_recent = 20000 }
 ---@field client_secret? string OAuth client secret. Expands `${NAME}`.
 ---@field scopes? string[] OAuth scopes to request instead of server-advertised defaults.
 
----@class jig.McpServer Model Context Protocol server over HTTP or stdio. Tools are named `<server>.<tool>`. Each event type is a tool named `<server>.wait_<event>`.
+---@class jig.McpServer Model Context Protocol server over HTTP or stdio. Tools are named `<server>.<tool>`. Each event type is a tool named `<server>.watch_<event>`.
 ---@field url? string HTTP/HTTPS endpoint URL. Mutually exclusive with `command`. Expands `${NAME}`.
 ---@field headers? table<string, string> Extra HTTP headers for HTTP servers. Values expand `${NAME}`. An explicit `Authorization` header disables OAuth.
 ---@field oauth? jig.McpOAuth OAuth 2.1 overrides for HTTP servers.

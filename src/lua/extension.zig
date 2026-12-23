@@ -19343,7 +19343,7 @@ test "examples/tools/watch_pipeline.lua returns the status when the pipeline has
                 .ctx = @ptrCast(@constCast(now)),
             });
             try t.builder.register(.{
-                .name = "ci__wait_pipeline_changed",
+                .name = "ci__watch_pipeline_changed",
                 .description = "",
                 .parameters_json = "{}",
                 .callback = true,

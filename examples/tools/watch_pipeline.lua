@@ -15,7 +15,7 @@ jig.tool {
   },
   execute = function(ctx, args)
     local ci = ctx.tools.ci
-    local status, err = ci.wait_pipeline_changed.execute({ id = args.id }, function(event)
+    local status, err = ci.watch_pipeline_changed.execute({ id = args.id }, function(event)
       local pipeline = event.data
       if event.type == "active" then
         pipeline = assert(ci.pipeline.execute { id = args.id })

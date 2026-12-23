@@ -1823,7 +1823,7 @@ const Connection = struct {
             const source: EventSource = .{ .connection = self, .name = event, .arguments = .null };
             if (source.mode() == null) continue;
             if (!self.isEventKept(event)) continue;
-            const remote_name = try scratch.print("wait_{s}", .{event});
+            const remote_name = try scratch.print("watch_{s}", .{event});
             const tool = try self.eventTool(arena, item, try toolName(arena, self.name, remote_name));
             if ((try names.getOrPut(scratch, tool.name)).found_existing) {
                 self.notify(
@@ -5111,7 +5111,7 @@ test "each MCP event type is a tool that runs in the background by default" {
     fake.events = described_event;
     const servers = try connected(testing.io, &fake, null, .{});
     defer servers.deinit();
-    try expectToolNames(servers, "work__search\nwork__s__che\nwork__wait_work_done\n");
+    try expectToolNames(servers, "work__search\nwork__s__che\nwork__watch_work_done\n");
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -5138,7 +5138,7 @@ test "an MCP event tool returns the next event, or that events may be lost since
     defer servers.deinit();
     var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
-    const tool = servers.dynamic().lookup.?(servers, "work__wait_work_done", .exact).?;
+    const tool = servers.dynamic().lookup.?(servers, "work__watch_work_done", .exact).?;
 
     const found = tool.run(dir.context(), dir.arena(), "{\"q\":\"cats\"}");
     const event =
@@ -5181,7 +5181,7 @@ test "an MCP event tool passes each item to the callback until the callback ends
     defer recorder.items.deinit();
     var context = dir.context();
     context.call.callback = .{ .ctx = &recorder, .call = Recorder.call };
-    const tool = servers.dynamic().lookup.?(servers, "work__wait_work_done", .exact).?;
+    const tool = servers.dynamic().lookup.?(servers, "work__watch_work_done", .exact).?;
     const ended = tool.run(context, dir.arena(), "{\"q\":\"cats\"}");
     try testing.expect(!ended.is_error);
     try testing.expectEqualStrings("{\"seen\":true}", ended.details_json);
@@ -5208,7 +5208,7 @@ test "a job that waits for an MCP event saves its position and ends when stopped
     defer jobs.deinit();
     dir.jobs = &jobs;
 
-    const started = dir.registry.call(dir.context(), dir.arena(), "work__wait_work_quiet", "{\"q\":\"cats\"}");
+    const started = dir.registry.call(dir.context(), dir.arena(), "work__watch_work_quiet", "{\"q\":\"cats\"}");
     try testing.expectEqualStrings("{\"job\":1}", started.details_json);
     const saved = "{\"arguments\":{\"q\":\"cats\"},\"position\":{\"cursor\":\"0\"}}";
     const deadline = (Io.Timeout{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }).toDeadline(testing.io);
@@ -5260,13 +5260,13 @@ test "a job that has received an MCP event returns it again after a restart" {
     ended.jobs = &jobs;
     jobs.listen(.{ .ctx = &ended, .send = Ended.send });
     dir.jobs = &jobs;
-    _ = dir.registry.call(dir.context(), dir.arena(), "work__wait_work_done", "{\"q\":\"cats\"}");
+    _ = dir.registry.call(dir.context(), dir.arena(), "work__watch_work_done", "{\"q\":\"cats\"}");
     try ended.done.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
 
     const event =
         \\{"type":"event","eventId":"1","name":"work.done","timestamp":"t","data":{"q":"cats","header":"","cursor":""}}
     ;
-    const tool = servers.dynamic().lookup.?(servers, "work__wait_work_done", .exact).?;
+    const tool = servers.dynamic().lookup.?(servers, "work__watch_work_done", .exact).?;
     const again = tool.resumeFrom(dir.context(), dir.arena(), ended.state);
     try testing.expectEqualStrings(event, again.details_json);
 }
@@ -5287,7 +5287,7 @@ test "a pending restart ends a foreground wait for an MCP event" {
     context.call.restart = &restart;
     var setter = try testing.io.concurrent(setAfter, .{ testing.io, &pending, .fromMilliseconds(20) });
     defer setter.cancel(testing.io);
-    const tool = servers.dynamic().lookup.?(servers, "work__wait_work_quiet", .exact).?;
+    const tool = servers.dynamic().lookup.?(servers, "work__watch_work_quiet", .exact).?;
     const ended = tool.run(context, dir.arena(), "{}");
     try testing.expect(ended.is_error);
     try testing.expect(restart.didYield());
@@ -5315,10 +5315,10 @@ test "MCP event tools obey the server events list independently of tools and avo
     defer servers.deinit();
     servers.start(notices.notify());
     settled(servers);
-    try expectToolNames(servers, "work__search\nwork__wait_a_b\n");
+    try expectToolNames(servers, "work__search\nwork__watch_a_b\n");
     try testing.expectEqual(1, notices.count());
     try testing.expectEqualStrings(
-        "MCP server work: the event a_b is not available because another tool has the name work__wait_a_b",
+        "MCP server work: the event a_b is not available because another tool has the name work__watch_a_b",
         notices.texts.inner.items[0],
     );
 
@@ -5341,7 +5341,7 @@ test "MCP event tools obey the server events list independently of tools and avo
     defer default_events.deinit();
     default_events.start(null);
     settled(default_events);
-    try expectToolNames(default_events, "work__search\nwork__wait_a_b\nwork__wait_c\n");
+    try expectToolNames(default_events, "work__search\nwork__watch_a_b\nwork__watch_c\n");
 }
 
 test "an MCP event type that jig cannot follow is left out with a notice" {
@@ -6429,7 +6429,7 @@ test "a stdio MCP server delivers each event to the stream that requested it" {
         const servers = try StdioPlay.connect(&sim.sim, io, .modern, &env, &notices);
         defer servers.deinit();
         try testing.expectEqual(0, notices.count());
-        try expectToolNames(servers, "work__echo\nwork__wait_work_done\n");
+        try expectToolNames(servers, "work__echo\nwork__watch_work_done\n");
 
         const expected: []const []const u8 = &.{ "active", doneEvent("1", "cats") };
         var cats = try io.concurrent(expectStdioEvents, .{ io, servers, "cats", expected });
@@ -6484,8 +6484,8 @@ test "jig sends initialize to a stdio MCP server that refuses or ignores server/
     const cases = [_]struct { kind: StdioPlay.Kind, tools: []const u8, starts: u32, seconds: i64 }{
         .{ .kind = .strict, .tools = "work__echo\n", .starts = 2, .seconds = 0 },
         .{ .kind = .silent, .tools = "work__echo\n", .starts = 1, .seconds = 2 },
-        .{ .kind = .slow, .tools = "work__echo\nwork__wait_work_done\n", .starts = 1, .seconds = 11 },
-        .{ .kind = .slow_dual, .tools = "work__echo\nwork__wait_work_done\n", .starts = 1, .seconds = 5 },
+        .{ .kind = .slow, .tools = "work__echo\nwork__watch_work_done\n", .starts = 1, .seconds = 11 },
+        .{ .kind = .slow_dual, .tools = "work__echo\nwork__watch_work_done\n", .starts = 1, .seconds = 5 },
     };
     for (cases) |case| {
         var seeds = helpers.Sim.seeds();

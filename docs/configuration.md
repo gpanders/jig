@@ -288,14 +288,14 @@ If a stdio server exits during a session, Jig shows any buffered standard error 
 
 ### Events
 
-An MCP server can offer events, such as "a pipeline finished". Jig adds one tool for each event type that a server lists. The tool's name is `wait_` followed by the event's name, so server `ci`'s `pipeline.finished` event becomes the tool `ci.wait_pipeline_finished`. The event's input schema defines the tool's parameters. Use the server setting `events` to filter exposed event types by raw event name, such as `events = { "pipeline.finished" }`.
+An MCP server can offer events, such as "a pipeline finished". Jig adds one tool for each event type that a server lists. The tool's name is `watch_` followed by the event's name, so server `ci`'s `pipeline.finished` event becomes the tool `ci.watch_pipeline_finished`. The event's input schema defines the tool's parameters. Use the server setting `events` to filter exposed event types by raw event name, such as `events = { "pipeline.finished" }`.
 
 A call waits for the next event and returns it. It runs as a [background job](tools-and-hooks.md#background-calls) unless `background` is false. The agent receives the result when the event arrives, and you can stop the job like any other. An agent with a job that still waits has not finished, so a parent agent waits for it too.
 
 A script or an extension can pass a function after the arguments. The call then stays open, and Jig calls the function for each item:
 
 ```lua
-local status, err = jig.tools.ci.wait_pipeline_finished({ id = 42 }, function(event)
+local status, err = jig.tools.ci.watch_pipeline_finished({ id = 42 }, function(event)
   if event.type == "active" then
     local pipeline = assert(jig.tools.ci.pipeline({ id = 42 }))
     if pipeline.status ~= "running" then return pipeline.status end
