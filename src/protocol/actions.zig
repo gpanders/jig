@@ -361,6 +361,8 @@ pub const Caller = struct {
     lookup_param: ?*const fn (ctx: *anyopaque, name: []const u8, param: []const u8) ?i32 = null,
     /// Registers or clears the callback invoked when extension actions change.
     set_changed: ?*const fn (ctx: *anyopaque, changed: ?Changed) void = null,
+    /// Whether no background extension timer callbacks are currently running.
+    idle: ?*const fn (ctx: *anyopaque) bool = null,
 };
 
 /// Validates that `args_json` supplies every required parameter in `params`.

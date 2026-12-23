@@ -2185,7 +2185,13 @@ pub const Host = struct {
             .lookup = lookupCustomAction,
             .lookup_param = lookupCustomActionParam,
             .set_changed = setActionsChanged,
+            .idle = timersIdleCallback,
         };
+    }
+
+    fn timersIdleCallback(ctx: *anyopaque) bool {
+        const self: *Host = @ptrCast(@alignCast(ctx));
+        return self.timersIdle();
     }
 
     fn setActionsChanged(ctx: *anyopaque, changed: ?actions.Caller.Changed) void {

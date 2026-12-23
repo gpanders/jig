@@ -1004,6 +1004,7 @@ pub const Reloader = struct {
             _ = h.stopTimers(.zero);
         }
         self.active_gen = gen;
+        if (self.servers) |servers| servers.refreshAllAsync();
         const core = self.core.?;
         {
             const guard = core.places.lock(self.io);

@@ -140,6 +140,7 @@ pub const Servers = struct {
     connecting: Io.Group = .init,
     /// Set once no server is connecting.
     settled: Latch = .{},
+    has_retired: std.atomic.Value(bool) = .init(false),
     notify: ?tools.Notify = null,
 
     pub const Options = struct {
@@ -242,7 +243,158 @@ pub const Servers = struct {
 
     /// The tools of the servers, for a registry.
     pub fn dynamic(self: *Servers) registry.Dynamic {
-        return .{ .ctx = self, .list = list, .settle = settle, .lookup = lookup };
+        return .{
+            .ctx = self,
+            .list = list,
+            .settle = settle,
+            .lookup = lookup,
+            .refresh = refreshDynamic,
+            .refresh_async = refreshAsyncDynamic,
+            .sources = sourcesDynamic,
+            .reclaim = reclaimDynamic,
+        };
+    }
+
+    /// Triggers a non-blocking background refresh for every configured server.
+    pub fn refreshAllAsync(self: *Servers) void {
+        for (self.connections) |*connection| {
+            connection.scheduleRefresh();
+        }
+    }
+
+    /// Refreshes one named server, or every server in parallel when `name` is null.
+    pub fn refresh(
+        self: *Servers,
+        arena: Allocator,
+        name: ?[]const u8,
+        abort: ?*Latch,
+    ) !registry.Dynamic.RefreshResult {
+        if (name) |target_name| {
+            const trimmed = std.mem.trimEnd(u8, target_name, "._");
+            if (trimmed.len > 0) {
+                for (self.connections) |*connection| {
+                    if (std.mem.eql(u8, connection.name, trimmed) or std.mem.eql(u8, connection.prefix, trimmed)) {
+                        return connection.refresh(abort, true);
+                    }
+                }
+                return error.UnknownServer;
+            }
+        }
+        if (self.connections.len == 0) return .{};
+        if (self.connections.len == 1) {
+            return self.connections[0].refresh(abort, true);
+        }
+        const Slot = struct {
+            result: registry.Dynamic.RefreshResult = .{},
+            err: ?anyerror = null,
+        };
+        const slots = try arena.alloc(Slot, self.connections.len);
+        for (slots) |*slot| slot.* = .{};
+        var group: Io.Group = .init;
+        defer group.cancel(self.io);
+        for (self.connections, slots) |*connection, *slot| {
+            group.concurrent(self.io, struct {
+                fn run(conn: *Connection, out: *Slot, cancel_latch: ?*Latch) void {
+                    out.result = conn.refresh(cancel_latch, true) catch |err| {
+                        out.err = err;
+                        return;
+                    };
+                }
+            }.run, .{ connection, slot, abort }) catch {
+                slot.result = connection.refresh(abort, true) catch |err| blk: {
+                    slot.err = err;
+                    break :blk .{};
+                };
+            };
+        }
+        group.await(self.io) catch return error.Canceled;
+        var total: registry.Dynamic.RefreshResult = .{};
+        var first_err: ?anyerror = null;
+        var any_ok = false;
+        for (slots) |slot| {
+            if (slot.err) |err| {
+                if (err == error.OutOfMemory or err == error.Canceled or err == error.Aborted) return err;
+                if (first_err == null) first_err = err;
+                continue;
+            }
+            any_ok = true;
+            total.added += slot.result.added;
+            total.removed += slot.result.removed;
+            total.total += slot.result.total;
+            total.changed = total.changed or slot.result.changed;
+        }
+        if (!any_ok) if (first_err) |err| return err;
+        return total;
+    }
+
+    /// Frees retired tool catalog snapshots once no caller holds pointers into them.
+    pub fn reclaimRetired(self: *Servers) void {
+        if (!self.has_retired.load(.acquire)) return;
+        var to_free: ?*Catalog = null;
+        {
+            const guard = self.lock.lock(self.io);
+            defer guard.unlock(self.io);
+            for (self.connections) |*connection| {
+                var head = connection.retired_catalogs;
+                connection.retired_catalogs = null;
+                while (head) |node| {
+                    const next = node.next;
+                    node.next = to_free;
+                    to_free = node;
+                    head = next;
+                }
+            }
+            self.has_retired.store(false, .release);
+        }
+        while (to_free) |node| {
+            const next = node.next;
+            node.deinit(self.gpa);
+            to_free = next;
+        }
+    }
+
+    fn refreshDynamic(
+        ctx: *anyopaque,
+        arena: Allocator,
+        name: ?[]const u8,
+        abort: ?*Latch,
+    ) anyerror!registry.Dynamic.RefreshResult {
+        const self: *Servers = @ptrCast(@alignCast(ctx));
+        return self.refresh(arena, name, abort);
+    }
+
+    fn refreshAsyncDynamic(ctx: *anyopaque) void {
+        const self: *Servers = @ptrCast(@alignCast(ctx));
+        self.refreshAllAsync();
+    }
+
+    fn sourcesDynamic(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const registry.Dynamic.SourceInfo {
+        const self: *Servers = @ptrCast(@alignCast(ctx));
+        const guard = self.lock.lock(self.io);
+        defer guard.unlock(self.io);
+        const out = try arena.alloc(registry.Dynamic.SourceInfo, self.connections.len);
+        for (self.connections, out) |*connection, *dst| {
+            const count: usize = if (connection.catalog) |cat| cat.tools.len else 0;
+            const detail = switch (connection.state) {
+                .ready => if (count == 1)
+                    try arena.dupe(u8, "1 tool")
+                else
+                    try arena.print("{d} tools", .{count}),
+                .connecting => "connecting",
+                .authorizing => "authorizing",
+                .failed => "failed",
+            };
+            dst.* = .{
+                .name = try arena.dupe(u8, connection.name),
+                .detail = detail,
+            };
+        }
+        return out;
+    }
+
+    fn reclaimDynamic(ctx: *anyopaque) void {
+        const self: *Servers = @ptrCast(@alignCast(ctx));
+        self.reclaimRetired();
     }
 
     fn lookup(ctx: *anyopaque, name: []const u8, match: registry.Dynamic.Match) ?*const Tool {
@@ -250,10 +402,12 @@ pub const Servers = struct {
         const guard = self.lock.lock(self.io);
         defer guard.unlock(self.io);
         for (self.connections) |*connection| {
-            if (connection.state != .ready or connection.tools.len == 0) continue;
+            if (connection.state != .ready) continue;
+            const catalog = connection.catalog orelse continue;
+            if (catalog.tools.len == 0) continue;
             switch (match) {
-                .exact => if (connection.by_name.get(name)) |tool| return tool,
-                .namespace => if (std.mem.eql(u8, connection.prefix, name)) return &connection.tools[0],
+                .exact => if (catalog.by_name.get(name)) |tool| return tool,
+                .namespace => if (std.mem.eql(u8, connection.prefix, name)) return &catalog.tools[0],
             }
         }
         return null;
@@ -266,7 +420,8 @@ pub const Servers = struct {
         var found: std.ArrayList(*const Tool) = .empty;
         for (self.connections) |*connection| {
             if (connection.state != .ready) continue;
-            for (connection.tools) |*tool| try found.append(arena, tool);
+            const catalog = connection.catalog orelse continue;
+            for (catalog.tools) |*tool| try found.append(arena, tool);
         }
         return found.items;
     }
@@ -332,6 +487,7 @@ fn setAfter(io: Io, latch: *Latch, delay: Io.Duration) void {
 
 const StdioClient = struct {
     owner: *Servers,
+    connection: *Connection,
     name: []const u8,
     command: []const []const u8,
     env: std.process.Environ.Map,
@@ -585,6 +741,10 @@ const StdioClient = struct {
 
     /// Passes a notification to the stream that its subscription ID identifies.
     fn passNotification(self: *StdioClient, message: std.json.Value) void {
+        if (Connection.isToolsListChanged(message)) {
+            self.connection.scheduleRefresh();
+            return;
+        }
         var value = message;
         for ([_][]const u8{ "params", "_meta", "io.modelcontextprotocol/subscriptionId" }) |key| {
             if (value != .object) return;
@@ -858,9 +1018,63 @@ const StdioClient = struct {
     }
 };
 
+const Catalog = struct {
+    arena_state: std.heap.ArenaAllocator,
+    tools: []Tool = &.{},
+    remotes: []Remote = &.{},
+    by_name: std.StringHashMapUnmanaged(*const Tool) = .empty,
+    digest: u64 = 0,
+    next: ?*Catalog = null,
+
+    fn deinit(self: *Catalog, gpa: Allocator) void {
+        self.arena_state.deinit();
+        self.* = undefined;
+        gpa.destroy(self);
+    }
+
+    fn computeDigest(items: []const Tool) u64 {
+        var hasher: std.hash.Wyhash = .init(0);
+        hashU64(&hasher, items.len);
+        for (items) |tool| {
+            hashBytes(&hasher, tool.name);
+            hashBytes(&hasher, tool.description);
+            hashBytes(&hasher, tool.parameters_json);
+            hashBytes(&hasher, tool.result_json);
+            hashBytes(&hasher, tool.namespace_description orelse "");
+            hashBytes(&hasher, tool.icon orelse "");
+            hashU64(&hasher, @backingInt(tool.visibility));
+            hashU64(&hasher, @intFromBool(tool.background));
+            hashU64(&hasher, @intFromBool(tool.collapse));
+            hashU64(&hasher, @intFromBool(tool.callback));
+            hashBytes(&hasher, tool.annotations.title orelse "");
+            hashOptBool(&hasher, tool.annotations.read_only);
+            hashOptBool(&hasher, tool.annotations.destructive);
+            hashOptBool(&hasher, tool.annotations.idempotent);
+            hashOptBool(&hasher, tool.annotations.open_world);
+        }
+        return hasher.final();
+    }
+
+    fn hashU64(hasher: *std.hash.Wyhash, value: u64) void {
+        var bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &bytes, value, .little);
+        hasher.update(&bytes);
+    }
+
+    fn hashBytes(hasher: *std.hash.Wyhash, bytes: []const u8) void {
+        hashU64(hasher, bytes.len);
+        hasher.update(bytes);
+    }
+
+    fn hashOptBool(hasher: *std.hash.Wyhash, value: ?bool) void {
+        const tag: u64 = if (value) |v| (if (v) 2 else 1) else 0;
+        hashU64(hasher, tag);
+    }
+};
+
 const Connection = struct {
     owner: *Servers,
-    /// Owns the expanded config, the session and the tools.
+    /// Owns the expanded config and negotiated metadata.
     arena_state: std.heap.ArenaAllocator,
     name: []const u8,
     url: ?[]const u8 = null,
@@ -885,13 +1099,19 @@ const Connection = struct {
     session: Locked(?[]const u8) = .init(null),
     /// Held while a new session starts after the server lost the old one.
     renew_lock: Locked(void) = .init({}),
+    /// Serializes catalog refreshes and reconnect attempts on this connection.
+    refresh_lock: Locked(void) = .init({}),
+    pending_refresh: std.atomic.Value(bool) = .init(false),
+    refresh_running: std.atomic.Value(bool) = .init(false),
     /// Backed by its own arena.
     auth: Locked(TokenState) = .init(.{}),
     protocol: Protocol = .{ .session = session_version },
-    tools: []Tool = &.{},
-    by_name: std.StringHashMapUnmanaged(*const Tool) = .empty,
+    events_supported: bool = false,
+    /// Active tool catalog snapshot, guarded by `Servers.lock`.
+    catalog: ?*Catalog = null,
+    /// Retired tool catalog snapshots awaiting safe-point reclamation, guarded by `Servers.lock`.
+    retired_catalogs: ?*Catalog = null,
     prefix: []const u8,
-    remotes: []Remote = &.{},
     events: Locked(EventTypes) = .init(.{}),
     next_id: std.atomic.Value(u64) = .init(1),
 
@@ -1071,6 +1291,7 @@ const Connection = struct {
         const cloned_env = try env.clone(arena);
         self.stdio = .{
             .owner = self.owner,
+            .connection = self,
             .name = self.name,
             .command = argv,
             .env = cloned_env,
@@ -1082,6 +1303,13 @@ const Connection = struct {
 
     fn deinit(self: *Connection) void {
         if (self.stdio) |*st| st.deinit();
+        if (self.catalog) |cat| cat.deinit(self.owner.gpa);
+        var retired = self.retired_catalogs;
+        while (retired) |cat| {
+            const next = cat.next;
+            cat.deinit(self.owner.gpa);
+            retired = next;
+        }
         if (self.session.inner) |session| self.owner.gpa.free(session);
         if (self.auth.inner.token) |*tok| tok.deinit();
         self.events.inner.deinit();
@@ -1137,7 +1365,7 @@ const Connection = struct {
             var scratch: std.heap.ArenaAllocator = .init(self.owner.gpa);
             defer scratch.deinit();
             var ignored: ?oauth.Challenge = null;
-            self.handshake(&diagnostics, scratch.allocator(), &ignored) catch |err| switch (err) {
+            _ = self.handshake(&diagnostics, scratch.allocator(), &ignored) catch |err| switch (err) {
                 error.Canceled => return,
                 else => return self.fail(if (diagnostics.len > 0) diagnostics.message() else @errorName(err)),
             };
@@ -1147,7 +1375,7 @@ const Connection = struct {
         var challenge_arena: std.heap.ArenaAllocator = .init(self.owner.gpa);
         defer challenge_arena.deinit();
         var challenge: ?oauth.Challenge = null;
-        self.handshake(&diagnostics, challenge_arena.allocator(), &challenge) catch |err| switch (err) {
+        _ = self.handshake(&diagnostics, challenge_arena.allocator(), &challenge) catch |err| switch (err) {
             error.Canceled => return,
             error.Unauthorized => {
                 if (!self.has_static_auth) return self.authorizeAndConnect(challenge);
@@ -1198,7 +1426,7 @@ const Connection = struct {
         var scratch: std.heap.ArenaAllocator = .init(self.owner.gpa);
         defer scratch.deinit();
         var ignored: ?oauth.Challenge = null;
-        self.handshake(&diagnostics, scratch.allocator(), &ignored) catch |err| switch (err) {
+        _ = self.handshake(&diagnostics, scratch.allocator(), &ignored) catch |err| switch (err) {
             error.Canceled => return,
             else => return self.fail(if (diagnostics.len > 0) diagnostics.message() else @errorName(err)),
         };
@@ -1227,10 +1455,18 @@ const Connection = struct {
             .session => self.initializeSession(scratch, null, &diagnostics, scratch, &ignored),
             .stateless => self.rpcInner(scratch, "server/discover", Empty{}, .{}, &diagnostics, scratch, &ignored),
         };
-        _ = opened catch |err| switch (err) {
+        const started = opened catch |err| switch (err) {
             error.Canceled => return,
             else => return self.fail(if (diagnostics.len > 0) diagnostics.message() else @errorName(err)),
         };
+        if (self.protocol == .stateless) {
+            self.events_supported = supportsEvents(started);
+        }
+        const catalog = self.fetchCatalog(scratch, .{}, &diagnostics, scratch, &ignored) catch |err| switch (err) {
+            error.Canceled => return,
+            else => return self.fail(if (diagnostics.len > 0) diagnostics.message() else @errorName(err)),
+        };
+        _ = self.installCatalog(catalog);
         self.enter(.ready);
         self.notify(.info, "MCP server {s} reconnected", .{self.name});
     }
@@ -1670,7 +1906,7 @@ const Connection = struct {
         diagnostics: *Diagnostics,
         challenge_arena: Allocator,
         challenge_out: *?oauth.Challenge,
-    ) !void {
+    ) !registry.Dynamic.RefreshResult {
         const arena = self.arena_state.allocator();
         var scratch_state: std.heap.ArenaAllocator = .init(self.owner.gpa);
         defer scratch_state.deinit();
@@ -1687,16 +1923,34 @@ const Connection = struct {
             };
         }
 
+        self.events_supported = self.protocol == .stateless and supportsEvents(started);
+        const catalog = try self.fetchCatalog(scratch, .{}, diagnostics, challenge_arena, challenge_out);
+        return self.installCatalog(catalog);
+    }
+
+    fn fetchCatalog(
+        self: *Connection,
+        scratch: Allocator,
+        options: RequestOptions,
+        diagnostics: *Diagnostics,
+        challenge_arena: Allocator,
+        challenge_out: *?oauth.Challenge,
+    ) !*Catalog {
+        const cat = try self.owner.gpa.create(Catalog);
+        cat.* = .{ .arena_state = .init(self.owner.gpa) };
+        errdefer cat.deinit(self.owner.gpa);
+        const arena = cat.arena_state.allocator();
+
         var found: std.ArrayList(Tool) = .empty;
         var remotes: std.ArrayList(Remote) = .empty;
-        for (try self.listAll("tools", scratch, .{}, diagnostics, challenge_arena, challenge_out)) |item| {
+        for (try self.listAll("tools", scratch, options, diagnostics, challenge_arena, challenge_out)) |item| {
             const tool = try self.toolOf(arena, item) orelse continue;
             try found.append(arena, tool.tool);
             try remotes.append(arena, tool.remote);
         }
         const want_events = if (self.keep_events) |kept| kept.len > 0 else true;
-        if (self.protocol == .stateless and supportsEvents(started) and want_events) {
-            if (self.listEvents(scratch, .{}, diagnostics, challenge_arena, challenge_out)) |listed| {
+        if (self.protocol == .stateless and self.events_supported and want_events) {
+            if (self.listEvents(scratch, options, diagnostics, challenge_arena, challenge_out)) |listed| {
                 try self.addEventTools(arena, scratch, listed, &found, &remotes);
             } else |err| switch (err) {
                 error.Http, error.MissingScope => self.notify(
@@ -1707,15 +1961,226 @@ const Connection = struct {
                 else => return err,
             }
         }
-        self.tools = found.items;
-        self.remotes = remotes.items;
-        self.by_name = .empty;
-        try self.by_name.ensureTotalCapacity(arena, @intCast(self.tools.len));
-        for (self.tools, self.remotes) |*tool, *remote| {
+        cat.tools = found.items;
+        cat.remotes = remotes.items;
+        cat.by_name = .empty;
+        try cat.by_name.ensureTotalCapacity(arena, @intCast(cat.tools.len));
+        for (cat.tools, cat.remotes) |*tool, *remote| {
             tool.ctx = remote;
-            const entry = self.by_name.getOrPutAssumeCapacity(tool.name);
+            const entry = cat.by_name.getOrPutAssumeCapacity(tool.name);
             if (!entry.found_existing) entry.value_ptr.* = tool;
         }
+        cat.digest = Catalog.computeDigest(cat.tools);
+        return cat;
+    }
+
+    fn installCatalog(self: *Connection, next: *Catalog) registry.Dynamic.RefreshResult {
+        const owner = self.owner;
+        var discard_next = false;
+        const result: registry.Dynamic.RefreshResult = blk: {
+            const guard = owner.lock.lock(owner.io);
+            defer guard.unlock(owner.io);
+            const prev = self.catalog;
+            if (prev) |old| {
+                if (old.digest == next.digest and old.tools.len == next.tools.len) {
+                    discard_next = true;
+                    break :blk .{ .total = old.tools.len, .changed = false };
+                }
+                var added: usize = 0;
+                for (next.tools) |tool| {
+                    if (!old.by_name.contains(tool.name)) added += 1;
+                }
+                var removed: usize = 0;
+                for (old.tools) |tool| {
+                    if (!next.by_name.contains(tool.name)) removed += 1;
+                }
+                old.next = self.retired_catalogs;
+                self.retired_catalogs = old;
+                owner.has_retired.store(true, .release);
+                self.catalog = next;
+                break :blk .{
+                    .added = added,
+                    .removed = removed,
+                    .total = next.tools.len,
+                    .changed = true,
+                };
+            }
+            self.catalog = next;
+            break :blk .{
+                .added = next.tools.len,
+                .removed = 0,
+                .total = next.tools.len,
+                .changed = next.tools.len > 0,
+            };
+        };
+        if (discard_next) next.deinit(owner.gpa);
+        return result;
+    }
+
+    fn isToolsListChanged(message: std.json.Value) bool {
+        if (message != .object) return false;
+        if (message.object.get("id") != null) return false;
+        const method = message.object.get("method") orelse return false;
+        return method == .string and std.mem.eql(u8, method.string, "notifications/tools/list_changed");
+    }
+
+    fn scheduleRefresh(self: *Connection) void {
+        self.pending_refresh.store(true, .release);
+        if (self.refresh_running.swap(true, .acq_rel)) return;
+        self.owner.connecting.concurrent(self.owner.io, Connection.runScheduledRefresh, .{self}) catch {
+            self.refresh_running.store(false, .release);
+            self.pending_refresh.store(false, .release);
+        };
+    }
+
+    fn runScheduledRefresh(self: *Connection) void {
+        while (true) {
+            _ = self.refresh(null, true) catch |err| switch (err) {
+                error.Canceled, error.Aborted => {
+                    self.pending_refresh.store(false, .release);
+                    self.refresh_running.store(false, .release);
+                    return;
+                },
+                else => {},
+            };
+            self.refresh_running.store(false, .release);
+            if (!self.pending_refresh.load(.acquire)) return;
+            if (self.refresh_running.swap(true, .acq_rel)) return;
+        }
+    }
+
+    fn refresh(self: *Connection, abort: ?*Latch, emit_notice: bool) !registry.Dynamic.RefreshResult {
+        const io = self.owner.io;
+        const refresh_guard = try self.refresh_lock.lockCancelable(io);
+        defer refresh_guard.unlock(io);
+
+        var combined: registry.Dynamic.RefreshResult = .{};
+        while (true) {
+            self.pending_refresh.store(false, .release);
+            const state_now = blk: {
+                const guard = self.owner.lock.lock(io);
+                defer guard.unlock(io);
+                break :blk self.state;
+            };
+            const step = switch (state_now) {
+                .connecting, .authorizing => blk: {
+                    const guard = self.owner.lock.lock(io);
+                    defer guard.unlock(io);
+                    const total = if (self.catalog) |cat| cat.tools.len else 0;
+                    break :blk registry.Dynamic.RefreshResult{ .total = total, .changed = false };
+                },
+                .failed => try self.reconnectFailed(abort),
+                .ready => try self.refreshReady(abort),
+            };
+            combined.added += step.added;
+            combined.removed += step.removed;
+            combined.total = step.total;
+            combined.changed = combined.changed or step.changed;
+            if (!self.pending_refresh.load(.acquire)) break;
+        }
+        if (emit_notice and combined.changed) {
+            self.notify(
+                .info,
+                "MCP server {s}: refreshed tools (+{d}, -{d}; {d} total)",
+                .{ self.name, combined.added, combined.removed, combined.total },
+            );
+        }
+        return combined;
+    }
+
+    fn reconnectFailed(self: *Connection, abort: ?*Latch) !registry.Dynamic.RefreshResult {
+        if (self.problem) |why| {
+            self.notify(.err, "the MCP server {s} cannot be used: {s}", .{ self.name, why });
+            return error.Unavailable;
+        }
+        var diagnostics: Diagnostics = .{};
+        if (self.stdio) |*st| {
+            st.consecutive_failures = 0;
+            st.terminateCurrent();
+            st.spawn(&diagnostics) catch |err| {
+                if (err != error.Canceled) {
+                    const msg = if (diagnostics.len > 0) diagnostics.message() else @errorName(err);
+                    self.notify(.err, "MCP server {s}: refresh failed ({s})", .{ self.name, msg });
+                }
+                return err;
+            };
+            var scratch_state: std.heap.ArenaAllocator = .init(self.owner.gpa);
+            defer scratch_state.deinit();
+            var ignored: ?oauth.Challenge = null;
+            const res = self.handshake(&diagnostics, scratch_state.allocator(), &ignored) catch |err| {
+                if (err != error.Canceled) {
+                    const msg = if (diagnostics.len > 0) diagnostics.message() else @errorName(err);
+                    self.notify(.err, "MCP server {s}: refresh failed ({s})", .{ self.name, msg });
+                }
+                return err;
+            };
+            self.enter(.ready);
+            return res;
+        }
+        _ = abort;
+        if (!self.has_static_auth) self.loadStoredToken();
+        var challenge_arena: std.heap.ArenaAllocator = .init(self.owner.gpa);
+        defer challenge_arena.deinit();
+        var challenge: ?oauth.Challenge = null;
+        const res = self.handshake(&diagnostics, challenge_arena.allocator(), &challenge) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.Unauthorized => {
+                if (!self.has_static_auth) {
+                    const should_start = blk: {
+                        const guard = self.owner.lock.lock(self.owner.io);
+                        defer guard.unlock(self.owner.io);
+                        if (self.state == .authorizing) break :blk false;
+                        self.state = .authorizing;
+                        break :blk true;
+                    };
+                    if (should_start) {
+                        self.owner.connecting.concurrent(
+                            self.owner.io,
+                            Connection.authorizeAndConnect,
+                            .{ self, null },
+                        ) catch {
+                            self.fail("cannot start login task");
+                        };
+                    }
+                    return error.AuthRequired;
+                }
+                const msg = if (diagnostics.len > 0) diagnostics.message() else "unauthorized";
+                self.notify(.err, "MCP server {s}: refresh failed ({s})", .{ self.name, msg });
+                return err;
+            },
+            else => {
+                const msg = if (diagnostics.len > 0) diagnostics.message() else @errorName(err);
+                self.notify(.err, "MCP server {s}: refresh failed ({s})", .{ self.name, msg });
+                return err;
+            },
+        };
+        self.enter(.ready);
+        return res;
+    }
+
+    fn refreshReady(self: *Connection, abort: ?*Latch) !registry.Dynamic.RefreshResult {
+        var diagnostics: Diagnostics = .{};
+        if (self.stdio) |*st| {
+            st.consecutive_failures = 0;
+            try self.ensureRunning(abort, &diagnostics);
+        }
+        var scratch_state: std.heap.ArenaAllocator = .init(self.owner.gpa);
+        defer scratch_state.deinit();
+        var challenge: ?oauth.Challenge = null;
+        const catalog = self.fetchCatalog(
+            scratch_state.allocator(),
+            .{ .abort = abort, .mid_session = true },
+            &diagnostics,
+            scratch_state.allocator(),
+            &challenge,
+        ) catch |err| {
+            if (err != error.Canceled and err != error.Aborted and err != error.AuthRequired) {
+                const msg = if (diagnostics.len > 0) diagnostics.message() else @errorName(err);
+                self.notify(.err, "MCP server {s}: refresh failed ({s})", .{ self.name, msg });
+            }
+            return err;
+        };
+        return self.installCatalog(catalog);
     }
 
     /// The items of all pages of `<kind>/list`.
@@ -2700,6 +3165,7 @@ const Connection = struct {
         }
         while (try exchange.next(arena, diagnostics)) |received| {
             if (isResponseTo(received, wanted)) return received;
+            if (isToolsListChanged(received)) self.scheduleRefresh();
         }
         return null;
     }
@@ -2719,6 +3185,11 @@ const Connection = struct {
         while (try exchange.next(scratch.allocator(), diagnostics)) |received| {
             if (isResponseTo(received, wanted)) {
                 return parseMessage(arena, try std.json.Stringify.valueAlloc(arena, received, .{}));
+            }
+            if (isToolsListChanged(received)) {
+                self.scheduleRefresh();
+                _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+                continue;
             }
             if (try receiver.receive(receiver.ctx, received) == .stop) return null;
             _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
@@ -4116,6 +4587,12 @@ const FakeServer = struct {
     events: ?[]const u8 = null,
     /// Answer 403 to `events/list` because a scope is missing.
     events_forbidden: bool = false,
+    /// Guarded by `lock`. Custom JSON `tools` array for `tools/list` when set.
+    tools_json: ?[]const u8 = null,
+    /// Guarded by `lock`. Emit `notifications/tools/list_changed` on `tools/call` SSE response.
+    emit_list_changed: bool = false,
+    /// Guarded by `lock`. Return HTTP 503 to simulate a down server.
+    down: bool = false,
     base_buf: [64]u8 = undefined,
     base_len: usize = 0,
 
@@ -4274,6 +4751,25 @@ const FakeServer = struct {
                 try request.respond("", .{ .status = .accepted });
                 continue;
             };
+            const is_down = blk: {
+                const guard = self.lock.lock(self.io);
+                defer guard.unlock(self.io);
+                break :blk self.down;
+            };
+            if (is_down) {
+                try request.respond("unavailable", .{ .status = .service_unavailable });
+                continue;
+            }
+            const custom_tools = blk: {
+                const guard = self.lock.lock(self.io);
+                defer guard.unlock(self.io);
+                break :blk self.tools_json;
+            };
+            const notify_changed = blk: {
+                const guard = self.lock.lock(self.io);
+                defer guard.unlock(self.io);
+                break :blk self.emit_list_changed;
+            };
             if (std.mem.eql(u8, method, "initialize")) {
                 const inst_field = if (self.instructions) |inst|
                     try arena.print(",\"instructions\":{f}", .{std.json.fmt(inst, .{})})
@@ -4290,7 +4786,9 @@ const FakeServer = struct {
                     .{ .name = "mcp-session-id", .value = live.? },
                 } });
             } else if (std.mem.eql(u8, method, "tools/list")) {
-                const page = if (self.repeat_cursor)
+                const page = if (custom_tools) |custom|
+                    try arena.print("{{\"tools\":{s}}}", .{custom})
+                else if (self.repeat_cursor)
                     "{\"tools\":[{\"name\":\"search\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"loop\"}"
                 else if (message.object.get("params").?.object.get("cursor") == null)
                     "{\"tools\":[{\"name\":\"search\",\"description\":\"Finds things.\"," ++
@@ -4347,7 +4845,19 @@ const FakeServer = struct {
                             "\"structuredContent\":{{\"q\":\"{s}\"}},\"isError\":{}}}}}",
                         .{ id, q, q, std.mem.eql(u8, q, "bad") },
                     );
-                try request.respond(call_body, .{ .extra_headers = resp_headers });
+                if (notify_changed) {
+                    const sse_call = try arena.print(
+                        "event: message\n" ++
+                            "data: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}}\n\n" ++
+                            "data: {s}\n\n",
+                        .{call_body},
+                    );
+                    try request.respond(sse_call, .{
+                        .extra_headers = &.{.{ .name = "content-type", .value = "text/event-stream" }},
+                    });
+                } else {
+                    try request.respond(call_body, .{ .extra_headers = resp_headers });
+                }
             } else {
                 const err_body = try arena.print(
                     "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32601,\"message\":\"no such method\"}}}}",
@@ -6379,10 +6889,13 @@ const StdioPlay = struct {
         silent,
         /// Refuses both `server/discover` and `initialize` with Method not found.
         reject_both,
+        /// Emits `notifications/tools/list_changed` after `tools/call` and adds a tool.
+        list_changed,
     };
 
     var kind: Kind = .modern;
     var starts: u32 = 0;
+    var tools_listed: u32 = 0;
     var log: std.ArrayList(u8) = .empty;
 
     const program: helpers.Sim.Program = .{ .name = "play", .main = main };
@@ -6444,6 +6957,16 @@ const StdioPlay = struct {
                 }
                 continue;
             }
+            if (std.mem.eql(u8, method, "tools/call") and kind == .list_changed) {
+                try out.print(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{d}," ++
+                        "\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}]}}}}\n",
+                    .{id},
+                );
+                try out.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n");
+                try out.flush();
+                continue;
+            }
             const known = try answer(arena, method);
             if (known) |text| {
                 try out.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},{s}}}\n", .{ id, text });
@@ -6462,6 +6985,12 @@ const StdioPlay = struct {
         }
         const legacy = kind == .strict or kind == .silent;
         if (std.mem.eql(u8, method, "tools/list")) {
+            tools_listed += 1;
+            if (kind == .list_changed and tools_listed >= 2) {
+                return "\"result\":{\"tools\":[{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"," ++
+                    "\"properties\":{\"q\":{\"type\":\"string\"}}}}," ++
+                    "{\"name\":\"second\",\"inputSchema\":{\"type\":\"object\"}}]}";
+            }
             return "\"result\":{\"tools\":[{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"," ++
                 "\"properties\":{\"q\":{\"type\":\"string\",\"x-mcp-header\":\"\"}}}}]}";
         }
@@ -6504,6 +7033,7 @@ const StdioPlay = struct {
     fn connect(sim: anytype, io: Io, wanted: Kind, env: *std.process.Environ.Map, notices: *Notices) !*Servers {
         kind = wanted;
         starts = 0;
+        tools_listed = 0;
         log.clearRetainingCapacity();
         sim.installPrograms(&.{program});
         const servers = try Servers.init(testing.allocator, io, &.{.{
@@ -7506,5 +8036,214 @@ test "a failed allocation ends the MCP subscription and leaks nothing" {
             }
         }
         try testing.expect(failing.has_induced_failure);
+    }
+}
+
+test "MCP refresh updates tools live, deduplicates unchanged catalogs, and reclaims retired snapshots" {
+    const io = testing.io;
+    var server: FakeServer = undefined;
+    try server.start(io);
+    defer server.deinit();
+    {
+        const guard = server.lock.lock(io);
+        defer guard.unlock(io);
+        server.tools_json = "[{\"name\":\"alpha\",\"inputSchema\":{\"type\":\"object\"}}," ++
+            "{\"name\":\"beta\",\"inputSchema\":{\"type\":\"object\"}}]";
+    }
+
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    var notices: Notices = .{ .io = io };
+    defer notices.deinit();
+
+    const servers = try Servers.init(testing.allocator, io, &.{.{
+        .name = "gw",
+        .transport = .{ .http = .{ .url = server.url() } },
+    }}, &env, .{});
+    defer servers.deinit();
+    servers.start(notices.notify());
+    var abort: Latch = .{};
+    servers.dynamic().settle(servers, &abort, .fromSeconds(10));
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const before_alpha = servers.dynamic().lookup.?(servers, "gw__alpha", .exact).?;
+    try testing.expectEqualStrings("gw__alpha", before_alpha.name);
+    try testing.expectEqual(@as(usize, 2), (try servers.dynamic().list(servers, arena)).len);
+
+    const refresh = servers.dynamic().refresh.?;
+    const reclaim = servers.dynamic().reclaim.?;
+
+    const noop = try refresh(servers, arena, "gw", &abort);
+    try testing.expect(!noop.changed);
+    try testing.expectEqual(@as(usize, 0), noop.added);
+    try testing.expectEqual(@as(usize, 0), noop.removed);
+    try testing.expectEqual(@as(usize, 2), noop.total);
+    try testing.expect(!servers.has_retired.load(.acquire));
+
+    {
+        const guard = server.lock.lock(io);
+        defer guard.unlock(io);
+        server.tools_json = "[{\"name\":\"alpha\",\"inputSchema\":{\"type\":\"object\"}}," ++
+            "{\"name\":\"gamma\",\"inputSchema\":{\"type\":\"object\"}}," ++
+            "{\"name\":\"delta\",\"inputSchema\":{\"type\":\"object\"}}]";
+    }
+
+    const updated = try refresh(servers, arena, "gw", &abort);
+    try testing.expect(updated.changed);
+    try testing.expectEqual(@as(usize, 2), updated.added);
+    try testing.expectEqual(@as(usize, 1), updated.removed);
+    try testing.expectEqual(@as(usize, 3), updated.total);
+    try testing.expect(servers.has_retired.load(.acquire));
+
+    try testing.expectEqualStrings("gw__alpha", before_alpha.name);
+    try testing.expect(servers.dynamic().lookup.?(servers, "gw__beta", .exact) == null);
+    try testing.expect(servers.dynamic().lookup.?(servers, "gw__gamma", .exact) != null);
+    try testing.expect(servers.dynamic().lookup.?(servers, "gw__delta", .exact) != null);
+
+    reclaim(servers);
+    try testing.expect(!servers.has_retired.load(.acquire));
+}
+
+test "MCP refresh reconnects a failed server and exposes its tools" {
+    const io = testing.io;
+    var server: FakeServer = undefined;
+    try server.start(io);
+    defer server.deinit();
+    {
+        const guard = server.lock.lock(io);
+        defer guard.unlock(io);
+        server.down = true;
+        server.tools_json = "[{\"name\":\"recovered\",\"inputSchema\":{\"type\":\"object\"}}]";
+    }
+
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    var notices: Notices = .{ .io = io };
+    defer notices.deinit();
+
+    const servers = try Servers.init(testing.allocator, io, &.{.{
+        .name = "gw",
+        .transport = .{ .http = .{ .url = server.url() } },
+    }}, &env, .{});
+    defer servers.deinit();
+    servers.start(notices.notify());
+    var abort: Latch = .{};
+    servers.dynamic().settle(servers, &abort, .fromSeconds(10));
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqual(@as(usize, 0), (try servers.dynamic().list(servers, arena)).len);
+
+    {
+        const guard = server.lock.lock(io);
+        defer guard.unlock(io);
+        server.down = false;
+    }
+
+    const res = try servers.dynamic().refresh.?(servers, arena, null, &abort);
+    try testing.expect(res.changed);
+    try testing.expectEqual(@as(usize, 1), res.added);
+    try testing.expectEqual(@as(usize, 1), res.total);
+    try testing.expect(servers.dynamic().lookup.?(servers, "gw__recovered", .exact) != null);
+}
+
+test "MCP HTTP SSE notifications/tools/list_changed refreshes tools in background" {
+    const io = testing.io;
+    var server: FakeServer = undefined;
+    try server.start(io);
+    defer server.deinit();
+    {
+        const guard = server.lock.lock(io);
+        defer guard.unlock(io);
+        server.tools_json = "[{\"name\":\"search\",\"inputSchema\":{\"type\":\"object\"," ++
+            "\"properties\":{\"q\":{\"type\":\"string\"}}}}]";
+    }
+
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    var notices: Notices = .{ .io = io };
+    defer notices.deinit();
+
+    const servers = try Servers.init(testing.allocator, io, &.{.{
+        .name = "gw",
+        .transport = .{ .http = .{ .url = server.url() } },
+    }}, &env, .{});
+    defer servers.deinit();
+    servers.start(notices.notify());
+    var abort: Latch = .{};
+    servers.dynamic().settle(servers, &abort, .fromSeconds(10));
+
+    {
+        const guard = server.lock.lock(io);
+        defer guard.unlock(io);
+        server.emit_list_changed = true;
+        server.tools_json = "[{\"name\":\"search\",\"inputSchema\":{\"type\":\"object\"," ++
+            "\"properties\":{\"q\":{\"type\":\"string\"}}}}," ++
+            "{\"name\":\"added\",\"inputSchema\":{\"type\":\"object\"}}]";
+    }
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const search = servers.dynamic().lookup.?(servers, "gw__search", .exact).?;
+    const tool_ctx: tools.Context = .{
+        .env = .{ .io = io, .environ = .empty },
+        .call = .{ .abort = &abort },
+    };
+    const call_res = search.execute(search, tool_ctx, arena, "{\"q\":\"hi\"}");
+    try testing.expect(!call_res.is_error);
+
+    var found = false;
+    for (0..100) |_| {
+        if (servers.dynamic().lookup.?(servers, "gw__added", .exact) != null) {
+            found = true;
+            break;
+        }
+        try Io.sleep(io, .fromMilliseconds(20), .awake);
+    }
+    try testing.expect(found);
+}
+
+test "MCP stdio notification notifications/tools/list_changed refreshes tools in background" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var env: std.process.Environ.Map = .init(testing.allocator);
+        defer env.deinit();
+        var notices: Notices = .{ .io = io };
+        defer notices.deinit();
+        const servers = try StdioPlay.connect(&sim.sim, io, .list_changed, &env, &notices);
+        defer servers.deinit();
+
+        try testing.expect(servers.dynamic().lookup.?(servers, "work__echo", .exact) != null);
+        try testing.expect(servers.dynamic().lookup.?(servers, "work__second", .exact) == null);
+
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        var abort: Latch = .{};
+        const echo = servers.dynamic().lookup.?(servers, "work__echo", .exact).?;
+        const tool_ctx: tools.Context = .{
+            .env = .{ .io = io, .environ = .empty },
+            .call = .{ .abort = &abort },
+        };
+        const call_res = echo.execute(echo, tool_ctx, arena_state.allocator(), "{\"q\":\"hi\"}");
+        try testing.expect(!call_res.is_error);
+
+        var found = false;
+        for (0..100) |_| {
+            if (servers.dynamic().lookup.?(servers, "work__second", .exact) != null) {
+                found = true;
+                break;
+            }
+            try Io.sleep(io, .fromMilliseconds(20), .awake);
+        }
+        try testing.expect(found);
+        servers.reclaimRetired();
+        try testing.expect(!servers.has_retired.load(.acquire));
     }
 }

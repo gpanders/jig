@@ -13,15 +13,40 @@ const tools = @import("tools.zig");
 const Tool = tools.Tool;
 
 /// Dynamic tool provider (e.g. MCP servers). Returned tools must live as long
-/// as the registry.
+/// as the registry or until `reclaim` runs at a quiescent safe point.
 pub const Dynamic = struct {
     pub const Match = enum { exact, namespace };
+
+    pub const RefreshResult = struct {
+        added: usize = 0,
+        removed: usize = 0,
+        total: usize = 0,
+        changed: bool = false,
+    };
+
+    pub const SourceInfo = struct {
+        name: []const u8,
+        detail: []const u8 = "",
+    };
 
     lookup: ?*const fn (*anyopaque, []const u8, Match) ?*const Tool = null,
     ctx: *anyopaque,
     list: *const fn (ctx: *anyopaque, arena: Allocator) Allocator.Error![]const *const Tool,
     /// Waits for pending dynamic tools until ready, `timeout` expires, or `abort` is set.
     settle: *const fn (ctx: *anyopaque, abort: *Latch, timeout: std.Io.Duration) void,
+    /// Refreshes one named source, or all sources when `name` is null.
+    refresh: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        name: ?[]const u8,
+        abort: ?*Latch,
+    ) anyerror!RefreshResult = null,
+    /// Triggers a non-blocking background refresh of all dynamic sources.
+    refresh_async: ?*const fn (ctx: *anyopaque) void = null,
+    /// Lists configured dynamic sources and their current status details.
+    sources: ?*const fn (ctx: *anyopaque, arena: Allocator) Allocator.Error![]const SourceInfo = null,
+    /// Frees retired tool snapshots when no caller holds pointers into them.
+    reclaim: ?*const fn (ctx: *anyopaque) void = null,
 };
 
 pub const Call = struct {

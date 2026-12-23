@@ -3827,7 +3827,17 @@ fn ensureFreshPlace(agent: *Node) bool {
 }
 
 fn maybeReclaimReload(self: *Loop) void {
-    if (!self.has_retired_reload or !self.atSafePointWith(true) or !self.quiescent_workers.idle()) return;
+    if (!self.atSafePointWith(true) or !self.quiescent_workers.idle()) return;
+    const caller_idle = if (self.core.caller) |caller|
+        if (caller.idle) |is_idle| is_idle(caller.ctx) else true
+    else
+        true;
+    if (caller_idle) {
+        if (self.core.currentRegistry().dynamic) |dyn| {
+            if (dyn.reclaim) |reclaim_dyn| reclaim_dyn(dyn.ctx);
+        }
+    }
+    if (!self.has_retired_reload) return;
     const reload = self.core.reload orelse {
         self.has_retired_reload = false;
         return;
