@@ -3,21 +3,23 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 
+const Baseline = @import("Baseline.zig");
 const Finding = @import("Finding.zig");
 const Source = @import("Source.zig");
 
 pub const name = "platform";
 
-pub const Count = struct {
-    path: []const u8,
-    uses: u32,
+const baseline: Baseline = .{
+    .code = "J008",
+    .subject = "platform APIs",
+    .fix = "use a cross-platform std API, or move the call behind a platform interface (AGENTS.md design goal 2)",
 };
 
 pub const Config = struct {
     root: []const u8,
     /// Dotted names of platform APIs, such as `std.posix`.
     paths: []const []const u8,
-    baseline: []const Count = &.{},
+    baseline: []const Baseline.Count = &.{},
 };
 
 pub fn check(arena: Allocator, io: Io, config: Config, findings: *std.ArrayList(Finding)) !void {
@@ -37,37 +39,16 @@ fn checkFile(arena: Allocator, config: Config, path: []const u8, ast: Ast, findi
         if (end < tags.len and tags[end] == .semicolon) try aliases.append(arena, ast.tokenSlice(@intCast(index + 1)));
     }
 
-    var uses: u32 = 0;
-    var first: ?Ast.TokenIndex = null;
+    var uses: std.ArrayList(Ast.TokenIndex) = .empty;
     for (tags, 0..) |tag, index| {
         const token: Ast.TokenIndex = @intCast(index);
         const used = pathEnd(config, ast, token) != null or
             (tag == .identifier and index + 1 < tags.len and tags[index + 1] == .period and
                 (index == 0 or tags[index - 1] != .period) and isAlias(aliases.items, ast.tokenSlice(token)));
-        if (!used) continue;
-        uses += 1;
-        if (first == null) first = token;
+        if (used) try uses.append(arena, token);
     }
 
-    const allowed = for (config.baseline) |entry| {
-        if (std.mem.eql(u8, entry.path, path)) break entry.uses;
-    } else 0;
-    if (uses == allowed) return;
-
-    const fix = if (uses > allowed)
-        "use a cross-platform std API, or move the call behind a platform interface (AGENTS.md design goal 2)"
-    else
-        "lower it in lint/config.zon";
-    try findings.append(arena, .{
-        .code = "J008",
-        .path = try arena.print("{s}/{s}", .{ config.root, path }),
-        .line = if (first) |token| ast.tokenLocation(0, token).line + 1 else 1,
-        .message = try arena.print("{d} uses of platform APIs, the baseline allows {d}: {s}", .{
-            uses,
-            allowed,
-            fix,
-        }),
-    });
+    try baseline.check(arena, config.baseline, config.root, path, ast, uses.items, findings);
 }
 
 /// The token after a platform API path that starts at `token`, or null.

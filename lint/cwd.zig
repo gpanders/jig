@@ -7,21 +7,24 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 
+const Baseline = @import("Baseline.zig");
 const Finding = @import("Finding.zig");
 const Source = @import("Source.zig");
 
 pub const name = "cwd";
 
-const Count = struct {
-    path: []const u8,
-    uses: u32,
+const baseline: Baseline = .{
+    .code = "J013",
+    .subject = "the process's working directory",
+    .fix = "resolve paths against the agent's working directory, " ++
+        "or raise the baseline when the path is always absolute",
 };
 
 pub const Config = struct {
     root: []const u8,
     /// Files, and directories with a trailing slash, that are not checked.
     skip: []const []const u8 = &.{},
-    baseline: []const Count = &.{},
+    baseline: []const Baseline.Count = &.{},
 };
 
 pub fn check(arena: Allocator, io: Io, config: Config, findings: *std.ArrayList(Finding)) !void {
@@ -42,34 +45,13 @@ fn isSkipped(config: Config, path: []const u8) bool {
 
 fn checkFile(arena: Allocator, config: Config, path: []const u8, ast: Ast, findings: *std.ArrayList(Finding)) !void {
     const tests = try Source.testSpans(arena, ast);
-    var uses: u32 = 0;
-    var first: ?Ast.TokenIndex = null;
+    var uses: std.ArrayList(Ast.TokenIndex) = .empty;
     for (0..ast.tokens.len) |index| {
         const token: Ast.TokenIndex = @intCast(index);
-        if (!isUse(ast, token) or Source.within(tests, token)) continue;
-        uses += 1;
-        if (first == null) first = token;
+        if (isUse(ast, token) and !Source.within(tests, token)) try uses.append(arena, token);
     }
 
-    const allowed = for (config.baseline) |entry| {
-        if (std.mem.eql(u8, entry.path, path)) break entry.uses;
-    } else 0;
-    if (uses == allowed) return;
-
-    const fix = if (uses > allowed)
-        "resolve paths against the agent's working directory, or raise the baseline when the path is always absolute"
-    else
-        "lower it in lint/config.zon";
-    try findings.append(arena, .{
-        .code = "J013",
-        .path = try arena.print("{s}/{s}", .{ config.root, path }),
-        .line = if (first) |token| ast.tokenLocation(0, token).line + 1 else 1,
-        .message = try arena.print("{d} uses of the process's working directory, the baseline allows {d}: {s}", .{
-            uses,
-            allowed,
-            fix,
-        }),
-    });
+    try baseline.check(arena, config.baseline, config.root, path, ast, uses.items, findings);
 }
 
 const process_calls = [_][]const u8{ "currentPath", "currentPathAlloc", "setCurrentDir", "setCurrentPath" };
