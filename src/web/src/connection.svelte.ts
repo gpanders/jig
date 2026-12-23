@@ -4,7 +4,7 @@ import { rootId } from "./ids.ts";
 import { type AgentRun, idleRun } from "./live.ts";
 import type { Pane } from "./pane.svelte.ts";
 import { Folds } from "./parts.svelte.ts";
-import type { Agent, AgentSnapshot, Attached, Dialog, Job, Level, RestartPending, Session, SessionChoice, Surface } from "$protocol";
+import type { Agent, AgentSnapshot, Attached, Dialog, Job, Level, RestartPending, Session, SessionChoice, Surface, SurfaceView } from "$protocol";
 import type { Notification, Request } from "./rpc.ts";
 import { isPageHidden, sendBrowserNotification } from "./notifications.ts";
 import { expandProject, listSessions, sessionProject, sidebar } from "./sidebar/store.svelte.ts";
@@ -35,6 +35,8 @@ export class Connection {
   jobs = $state(new SvelteMap<string, Job>());
   surfaces = $state(new SvelteMap<string, Surface>());
   readonly #folds = new Map<string, Folds>();
+  readonly #surfaceViews = new Map<string, Map<number, SurfaceView>>();
+  readonly #reportedViews = new Map<string, SurfaceView[]>();
   dialogs = $state<Dialog[]>([]);
   /** The run state of each agent that is running or that ended a run, by agent ID. */
   runs = $state(new SvelteMap<string, AgentRun>());
@@ -178,12 +180,42 @@ export class Connection {
   reset(preserve = false) {
     this.#live = false;
     this.#subscribed.clear();
+    this.#reportedViews.clear();
     this.restartPending = { none: {} };
     this.dialogs = [];
     if (!preserve) {
       this.surfaces.clear();
+      this.#surfaceViews.clear();
       for (const feed of this.feeds.values()) feed.clear();
     }
+  }
+
+  /** Reports or clears `paneId`'s active viewport dimensions for `surfaceId`. */
+  setSurfaceView(paneId: number, surfaceId: string, view: SurfaceView | null) {
+    let byPane = this.#surfaceViews.get(surfaceId);
+    if (view == null) {
+      if (!byPane || !byPane.delete(paneId)) return;
+      if (byPane.size === 0) this.#surfaceViews.delete(surfaceId);
+    } else {
+      if (!byPane) this.#surfaceViews.set(surfaceId, (byPane = new Map()));
+      byPane.set(paneId, view);
+    }
+    this.#syncSurfaceViews(surfaceId);
+  }
+
+  #syncSurfaceViews(surfaceId: string) {
+    if (!this.#live) return;
+    const byPane = this.#surfaceViews.get(surfaceId);
+    const views = byPane ? [...byPane.values()].slice(0, 32) : [];
+    const prev = this.#reportedViews.get(surfaceId);
+    if (views.length === 0) {
+      if (!prev || prev.length === 0) return;
+      this.#reportedViews.delete(surfaceId);
+    } else {
+      if (prev && sameSurfaceViews(prev, views)) return;
+      this.#reportedViews.set(surfaceId, views);
+    }
+    this.request("surface_view", { surface: surfaceId, views }, () => true);
   }
 
   /** The folds of the parts of the surface `id`. */
@@ -233,6 +265,8 @@ export class Connection {
       if (feed.agent !== root) this.#subscribe(feed);
     }
     if (!this.feeds.has(root)) this.request("unsubscribe", root);
+    this.#reportedViews.clear();
+    for (const surfaceId of this.#surfaceViews.keys()) this.#syncSurfaceViews(surfaceId);
   }
 
   /** Shows a line in the focused pane on this session, or in another pane on it. */
@@ -285,6 +319,8 @@ export class Connection {
         this.runs.clear();
         if (this.session) this.session = { ...this.session, vars: null };
         for (const feed of this.feeds.values()) feed.vars = null;
+        this.#reportedViews.clear();
+        for (const surfaceId of this.#surfaceViews.keys()) this.#syncSurfaceViews(surfaceId);
         break;
       case "session_updated":
         if (this.session) this.session = { ...this.session, cwd: message.params.cwd };
@@ -313,6 +349,7 @@ export class Connection {
       case "surface_removed": {
         this.surfaces.delete(message.params);
         this.#folds.delete(message.params);
+        this.#reportedViews.delete(message.params);
         this.host.onSurfaceRemove?.(message.params);
         break;
       }
@@ -459,6 +496,23 @@ export class Connection {
 function firstLine(text: string): string {
   const end = text.indexOf("\n");
   return end < 0 ? text : text.slice(0, end);
+}
+
+function sameSurfaceViews(a: SurfaceView[], b: SurfaceView[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const lhs = a[i];
+    const rhs = b[i];
+    if (
+      (lhs.cols ?? null) !== (rhs.cols ?? null) ||
+      (lhs.rows ?? null) !== (rhs.rows ?? null) ||
+      (lhs.width ?? null) !== (rhs.width ?? null) ||
+      (lhs.height ?? null) !== (rhs.height ?? null)
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {

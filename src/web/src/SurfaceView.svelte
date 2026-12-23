@@ -1,7 +1,7 @@
 <script lang="ts">
   import Block from "./Block.svelte";
   import { usePane } from "./context.ts";
-  import type { Part } from "$protocol";
+  import type { Part, SurfaceView as SurfaceViewport } from "$protocol";
   import Parts from "./Parts.svelte";
   import { partTree } from "./parts.svelte.ts";
   import { surfacePartView } from "./render.ts";
@@ -9,6 +9,7 @@
   import Markdown from "./transcript/Markdown.svelte";
 
   const pane = usePane();
+  let container = $state<HTMLDivElement | null>(null);
   const surface = $derived(pane.surface != null ? pane.connection.surfaces.get(pane.surface) ?? null : null);
   const nodes = $derived(surface ? partTree(surface.parts) : []);
   const hasData = $derived(surface != null && surface.data !== undefined && surface.data !== null);
@@ -16,6 +17,95 @@
     if (surface?.parts.length !== 1 || nodes[0].foldable) return false;
     const { view } = surfacePartView(surface.parts[0]);
     return view != null && "frame" in view;
+  });
+  const surfaceVersion = $derived(surface?.version ?? 0);
+
+  let measureCanvas: HTMLCanvasElement | null = null;
+
+  function measureCharWidth(style: CSSStyleDeclaration): number {
+    const fontSize = parseFloat(style.fontSize) || 13;
+    if (typeof document !== "undefined") {
+      measureCanvas ??= document.createElement("canvas");
+      const ctx = measureCanvas.getContext("2d");
+      if (ctx) {
+        ctx.font = style.font || `${style.fontSize} ${style.fontFamily}`;
+        const w = ctx.measureText("00000000").width / 8;
+        if (w > 0) return w;
+      }
+    }
+    return fontSize * 0.6;
+  }
+
+  function measureViewport(el: HTMLElement): SurfaceViewport | null {
+    const style = getComputedStyle(el);
+    const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+    const padY = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+    const innerW = Math.floor(el.clientWidth - padX);
+    const innerH = Math.floor(el.clientHeight - padY);
+    if (innerW <= 0 || innerH <= 0) return null;
+
+    const view: SurfaceViewport = { width: innerW, height: innerH };
+    const pre = el.querySelector<HTMLElement>(".surface-code");
+    if (pre) {
+      const ps = getComputedStyle(pre);
+      const prePadX =
+        (parseFloat(ps.paddingLeft) || 0) +
+        (parseFloat(ps.paddingRight) || 0) +
+        (parseFloat(ps.borderLeftWidth) || 0) +
+        (parseFloat(ps.borderRightWidth) || 0);
+      const prePadY =
+        (parseFloat(ps.paddingTop) || 0) +
+        (parseFloat(ps.paddingBottom) || 0) +
+        (parseFloat(ps.borderTopWidth) || 0) +
+        (parseFloat(ps.borderBottomWidth) || 0);
+      const charW = measureCharWidth(ps);
+      const lineH = parseFloat(ps.lineHeight) || (parseFloat(ps.fontSize) || 13) * 1.55;
+      const cols = Math.floor((innerW - prePadX) / charW);
+      const rows = Math.floor((innerH - prePadY) / lineH);
+      if (cols > 0 && rows > 0) {
+        view.cols = cols;
+        view.rows = rows;
+      }
+    }
+    return view;
+  }
+
+  $effect(() => {
+    const el = container;
+    const surfaceId = pane.surface;
+    const paneId = pane.id;
+    const connection = pane.connection;
+    if (!el || !surfaceId) return;
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const report = () => {
+      connection.setSurfaceView(paneId, surfaceId, measureViewport(el));
+    };
+    report();
+
+    if (typeof ResizeObserver === "undefined") {
+      return () => connection.setSurfaceView(paneId, surfaceId, null);
+    }
+    const observer = new ResizeObserver(() => {
+      clearTimeout(timer);
+      timer = setTimeout(report, 80);
+    });
+    observer.observe(el);
+    return () => {
+      clearTimeout(timer);
+      observer.disconnect();
+      connection.setSurfaceView(paneId, surfaceId, null);
+    };
+  });
+
+  $effect(() => {
+    const el = container;
+    const surfaceId = pane.surface;
+    const paneId = pane.id;
+    const connection = pane.connection;
+    void surfaceVersion;
+    if (!el || !surfaceId) return;
+    connection.setSurfaceView(paneId, surfaceId, measureViewport(el));
   });
 
   function invokeAction(name: string, args: unknown): Promise<unknown> {
@@ -38,7 +128,7 @@
   }
 </script>
 
-<div class="surface-view" class:frame-fill={singleFrame}>
+<div class="surface-view" class:frame-fill={singleFrame} bind:this={container}>
   {#if !surface}
     <div class="empty">Waiting for surface "{pane.surface}"…</div>
   {:else if nodes.length === 0}

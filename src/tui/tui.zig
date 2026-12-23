@@ -33,6 +33,7 @@ const syntax = @import("text/syntax.zig");
 const transcripts = @import("transcript.zig");
 const dialog_view = @import("view/dialog.zig");
 const Dialogs = dialog_view.Dialogs;
+const gutters = @import("view/gutter.zig");
 const Info = @import("view/Info.zig");
 const View = @import("view/root.zig").View;
 const row_view = @import("view/row.zig");
@@ -251,6 +252,8 @@ pub const Tui = struct {
     pending_alerts: std.ArrayList(protocol.Notice.Alert) = .empty,
     /// Persistent surfaces in the current session, in creation order.
     surfaces: std.ArrayList(protocol.Surface) = .empty,
+    /// Surface views last sent to the core, keyed by surface id.
+    reported_surface_views: std.ArrayList(ReportedSurfaceViews) = .empty,
     /// The shape of the mouse pointer, which the next frame sends.
     mouse_shape: vaxis.Mouse.Shape = .default,
     /// Active wheel scroll target, held until wheel events pause.
@@ -599,6 +602,8 @@ pub const Tui = struct {
         self.pending_alerts.deinit(self.gpa);
         self.clearSurfaces();
         self.surfaces.deinit(self.gpa);
+        self.clearReportedSurfaceViews();
+        self.reported_surface_views.deinit(self.gpa);
         if (self.window_title) |title| self.gpa.free(title);
         self.clearAgents();
         self.agents.deinit(self.gpa);
@@ -1747,6 +1752,7 @@ pub const Tui = struct {
                         self.clearTranscript();
                         self.clearJobs();
                         self.clearVars();
+                        self.clearReportedSurfaceViews();
                     },
                     .tool_call => |call| {
                         self.screen.last = null;
@@ -3801,6 +3807,16 @@ pub const Tui = struct {
 
     /// Target scrolled by the mouse wheel: an open call or the transcript if
     /// `call` is null.
+    const ReportedSurfaceViews = struct {
+        id: []const u8,
+        views: []const protocol.SurfaceView,
+
+        fn deinit(self: ReportedSurfaceViews, gpa: std.mem.Allocator) void {
+            gpa.free(self.id);
+            if (self.views.len > 0) gpa.free(self.views);
+        }
+    };
+
     const Wheel = struct {
         pane: *Pane,
         call: ?usize,
@@ -4919,6 +4935,152 @@ pub const Tui = struct {
     fn clearSurfaces(self: *Tui) void {
         for (self.surfaces.items) |surf| surf.deinit(self.gpa);
         self.surfaces.clearRetainingCapacity();
+        self.clearReportedSurfaceViews();
+    }
+
+    fn clearReportedSurfaceViews(self: *Tui) void {
+        for (self.reported_surface_views.items) |entry| entry.deinit(self.gpa);
+        self.reported_surface_views.clearRetainingCapacity();
+    }
+
+    fn dropReportedSurfaceViews(self: *Tui, surface_id: []const u8) void {
+        for (self.reported_surface_views.items, 0..) |entry, idx| {
+            if (std.mem.eql(u8, entry.id, surface_id)) {
+                entry.deinit(self.gpa);
+                _ = self.reported_surface_views.orderedRemove(idx);
+                return;
+            }
+        }
+    }
+
+    fn surfaceViewForRect(
+        self: *const Tui,
+        rect: layout.Rect,
+        win_width: u16,
+        win_height: u16,
+    ) ?protocol.SurfaceView {
+        const bar_rows: u16 = if (rect.height > 0) @min(rect.height, self.screen.barRows()) else 0;
+        const cols: u16 = rect.width -| (1 + gutters.width);
+        const rows: u16 = (rect.height -| bar_rows) -| 2;
+        if (cols == 0 or rows == 0) return null;
+        var view: protocol.SurfaceView = .{ .cols = cols, .rows = rows };
+        if (self.vx.screen.width_pix > 0 and self.vx.screen.height_pix > 0 and win_width > 0 and win_height > 0) {
+            const cell_w: u32 = self.vx.screen.width_pix / win_width;
+            const cell_h: u32 = self.vx.screen.height_pix / win_height;
+            if (cell_w > 0 and cell_h > 0) {
+                view.width = @as(u32, cols) * cell_w;
+                view.height = @as(u32, rows) * cell_h;
+            }
+        }
+        return view;
+    }
+
+    fn equalSurfaceViews(a: []const protocol.SurfaceView, b: []const protocol.SurfaceView) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |lhs, rhs| {
+            if (!lhs.eql(rhs)) return false;
+        }
+        return true;
+    }
+
+    fn sendSurfaceView(
+        self: *Tui,
+        surface_id: []const u8,
+        views: []const protocol.SurfaceView,
+    ) !bool {
+        if (!self.hasRoom()) return false;
+        const id_copy = try self.gpa.dupe(u8, surface_id);
+        errdefer self.gpa.free(id_copy);
+        const views_copy: []const protocol.SurfaceView = if (views.len > 0)
+            try self.gpa.dupe(protocol.SurfaceView, views)
+        else
+            &.{};
+        errdefer if (views_copy.len > 0) self.gpa.free(views_copy);
+        if (!self.request(.{ .surface_view = .{ .surface = id_copy, .views = views_copy } }, null)) {
+            self.gpa.free(id_copy);
+            if (views_copy.len > 0) self.gpa.free(views_copy);
+            return false;
+        }
+        return true;
+    }
+
+    fn syncSurfaceViews(
+        self: *Tui,
+        arena: std.mem.Allocator,
+        placed: []const layout.Tree(*Pane).Placed,
+        win_width: u16,
+        win_height: u16,
+    ) !void {
+        if (!self.attached or self.session == null) return;
+        const Group = struct {
+            id: []const u8,
+            views: std.ArrayList(protocol.SurfaceView) = .empty,
+        };
+        var desired: std.ArrayList(Group) = .empty;
+        for (placed) |entry| {
+            const sid = entry.leaf.feed.surface orelse continue;
+            const view = self.surfaceViewForRect(entry.rect, win_width, win_height) orelse continue;
+            var found: ?*Group = null;
+            for (desired.items) |*existing| {
+                if (std.mem.eql(u8, existing.id, sid)) {
+                    found = existing;
+                    break;
+                }
+            }
+            const target_group = found orelse blk: {
+                try desired.append(arena, .{ .id = sid });
+                break :blk &desired.items[desired.items.len - 1];
+            };
+            if (target_group.views.items.len < protocol.max_surface_views) {
+                try target_group.views.append(arena, view);
+            }
+        }
+
+        var i: usize = 0;
+        while (i < self.reported_surface_views.items.len) {
+            const id = self.reported_surface_views.items[i].id;
+            var still_open = false;
+            for (desired.items) |group| {
+                if (std.mem.eql(u8, group.id, id)) {
+                    still_open = true;
+                    break;
+                }
+            }
+            if (still_open) {
+                i += 1;
+                continue;
+            }
+            if (!try self.sendSurfaceView(id, &.{})) return;
+            self.reported_surface_views.items[i].deinit(self.gpa);
+            _ = self.reported_surface_views.orderedRemove(i);
+        }
+
+        for (desired.items) |group| {
+            var existing_idx: ?usize = null;
+            for (self.reported_surface_views.items, 0..) |entry, idx| {
+                if (std.mem.eql(u8, entry.id, group.id)) {
+                    existing_idx = idx;
+                    break;
+                }
+            }
+            if (existing_idx) |idx| {
+                if (equalSurfaceViews(self.reported_surface_views.items[idx].views, group.views.items)) {
+                    continue;
+                }
+            }
+            if (!try self.sendSurfaceView(group.id, group.views.items)) return;
+            const id_copy = try self.gpa.dupe(u8, group.id);
+            errdefer self.gpa.free(id_copy);
+            const views_copy = try self.gpa.dupe(protocol.SurfaceView, group.views.items);
+            errdefer self.gpa.free(views_copy);
+            const updated: ReportedSurfaceViews = .{ .id = id_copy, .views = views_copy };
+            if (existing_idx) |idx| {
+                self.reported_surface_views.items[idx].deinit(self.gpa);
+                self.reported_surface_views.items[idx] = updated;
+            } else {
+                try self.reported_surface_views.append(self.gpa, updated);
+            }
+        }
     }
 
     fn findSurface(self: *const Tui, surface_id: []const u8) ?*const protocol.Surface {
@@ -4992,6 +5154,7 @@ pub const Tui = struct {
     fn onSurfaceRemove(self: *Tui, remove: []const u8) !void {
         const gpa = self.gpa;
         defer gpa.free(remove);
+        self.dropReportedSurfaceViews(remove);
         for (self.surfaces.items, 0..) |surf, idx| {
             if (std.mem.eql(u8, surf.id, remove)) {
                 surf.deinit(gpa);
@@ -7422,6 +7585,7 @@ pub const Tui = struct {
         self.screen.tabs = if (self.workspace.tabs.items.len > 1) try self.tabBar(arena) else &.{};
         defer self.screen.tabs = &.{};
         try self.screen.render(win, panes);
+        try self.syncSurfaceViews(arena, placed, win.width, win.height);
         if (self.icons.generation != icon_gen_before) {
             self.dirty = true;
             self.urgent_frame = true;
@@ -16575,6 +16739,83 @@ test "surface_removed drops surface, closes panes across tabs, and falls back to
     for (harness.sent.requests.items[before_sent..]) |req| {
         try testing.expect(req.method != .unsubscribe);
     }
+}
+
+test "TUI reports surface_view sizes on open, resize, close, and resync" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    tui.width = 120;
+    tui.height = 40;
+    try harness.setSession("s1", "/tmp");
+
+    var vx_screen = try vaxis.Screen.init(testing.allocator, .{
+        .rows = 40,
+        .cols = 120,
+        .x_pixel = 1200,
+        .y_pixel = 800,
+    });
+    defer vx_screen.deinit(testing.allocator);
+    tui.vx.screen = vx_screen;
+    defer tui.vx.screen = .{};
+
+    const parts = try content.dupeBody(testing.allocator, &.{.{
+        .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "nvim grid" } }} },
+    }});
+    try harness.apply(.{ .surface_updated = .{
+        .id = try testing.allocator.dupe(u8, "nvim"),
+        .agent = try testing.allocator.dupe(u8, "s1"),
+        .title = try testing.allocator.dupe(u8, "Neovim"),
+        .parts = parts,
+        .version = 1,
+    } });
+
+    const before_render = harness.sent.count(.surface_view);
+    try tui.render(tui.vx.window());
+    try testing.expectEqual(before_render + 1, harness.sent.count(.surface_view));
+    const first = harness.sent.requests.items[harness.sent.requests.items.len - 1].method.surface_view;
+    try testing.expectEqualStrings("nvim", first.surface);
+    try testing.expectEqual(@as(usize, 1), first.views.len);
+    const first_cols = first.views[0].cols.?;
+    const first_rows = first.views[0].rows.?;
+    try testing.expect(first_cols > 0 and first_rows > 0);
+    try testing.expectEqual(@as(?u32, first_cols * 10), first.views[0].width);
+    try testing.expectEqual(@as(?u32, first_rows * 20), first.views[0].height);
+
+    try tui.render(tui.vx.window());
+    try testing.expectEqual(before_render + 1, harness.sent.count(.surface_view));
+
+    vx_screen.deinit(testing.allocator);
+    vx_screen = try vaxis.Screen.init(testing.allocator, .{
+        .rows = 50,
+        .cols = 160,
+        .x_pixel = 0,
+        .y_pixel = 0,
+    });
+    tui.vx.screen = vx_screen;
+    tui.width = 160;
+    tui.height = 50;
+    try tui.render(tui.vx.window());
+    try testing.expectEqual(before_render + 2, harness.sent.count(.surface_view));
+    const resized = harness.sent.requests.items[harness.sent.requests.items.len - 1].method.surface_view;
+    try testing.expect(resized.views[0].cols.? > first_cols);
+    try testing.expect(resized.views[0].rows.? > first_rows);
+    try testing.expectEqual(@as(?u32, null), resized.views[0].width);
+    try testing.expectEqual(@as(?u32, null), resized.views[0].height);
+
+    try harness.apply(.resync);
+    try tui.render(tui.vx.window());
+    try testing.expectEqual(before_render + 3, harness.sent.count(.surface_view));
+
+    const surf_pane = tui.workspace.firstPaneOnSurface("nvim").?;
+    try tui.focusPane(surf_pane);
+    try testing.expectEqual(KeyResult.handled, try tui.runUiAction("close_pane", ""));
+    try tui.render(tui.vx.window());
+    try testing.expectEqual(before_render + 4, harness.sent.count(.surface_view));
+    const closed = harness.sent.requests.items[harness.sent.requests.items.len - 1].method.surface_view;
+    try testing.expectEqualStrings("nvim", closed.surface);
+    try testing.expectEqual(@as(usize, 0), closed.views.len);
 }
 
 /// Sends a mouse event, then draws the next frame.

@@ -249,3 +249,60 @@ test("surface_removed removes surface, closes panes, and returns last pane to ro
   assert.equal(soloPane.surface, null);
   assert.equal(soloPane.agent, "s1");
 });
+
+test("Connection.setSurfaceView aggregates panes, deduplicates, and replays on attach and resync", () => {
+  const workspace = makeWorkspace();
+  const sent: Array<{ method: string; params: unknown }> = [];
+  const conn = workspace.connection("s1");
+  const origRequest = conn.request.bind(conn);
+  conn.request = ((method: string, params: unknown, onDone?: unknown) => {
+    sent.push({ method, params });
+    return origRequest(method as never, params as never, onDone as never);
+  }) as typeof conn.request;
+
+  // Before attach, views queue locally and flush once attached.
+  conn.setSurfaceView(1, "nvim", { width: 640, height: 480, cols: 80, rows: 30 });
+  assert.equal(sent.length, 0);
+
+  conn.attached({
+    options: {},
+    snapshot: {
+      session: { id: "s1", model: "fake/mock", cwd: "/work", models: [] },
+      agents: [],
+      jobs: [],
+      dialogs: [],
+      surfaces: [surfaceMsg({ id: "nvim", title: "Neovim", version: 1 }).params],
+    },
+  } as never);
+  const viewCalls = () => sent.filter((entry) => entry.method === "surface_view");
+  assert.equal(viewCalls().length, 1);
+  assert.deepEqual(viewCalls()[0].params, {
+    surface: "nvim",
+    views: [{ width: 640, height: 480, cols: 80, rows: 30 }],
+  });
+
+  // Identical update is deduplicated.
+  conn.setSurfaceView(1, "nvim", { width: 640, height: 480, cols: 80, rows: 30 });
+  assert.equal(viewCalls().length, 1);
+
+  // Second pane aggregates both views.
+  conn.setSurfaceView(2, "nvim", { width: 400, height: 300 });
+  assert.equal(viewCalls().length, 2);
+  assert.deepEqual(viewCalls()[1].params, {
+    surface: "nvim",
+    views: [
+      { width: 640, height: 480, cols: 80, rows: 30 },
+      { width: 400, height: 300 },
+    ],
+  });
+
+  // Resync re-sends current views.
+  conn.handle({ method: "resync" } as never);
+  assert.equal(viewCalls().length, 3);
+
+  // Closing both panes sends an empty list once.
+  conn.setSurfaceView(1, "nvim", null);
+  conn.setSurfaceView(2, "nvim", null);
+  assert.equal(viewCalls().length, 5);
+  assert.deepEqual(viewCalls()[4].params, { surface: "nvim", views: [] });
+});

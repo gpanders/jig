@@ -983,6 +983,38 @@ test("live HTML surface updates JSON data without iframe reload and enforces all
   await until(`!document.querySelector(".surface-view")`);
 });
 
+test("surface pane reports viewport pixels and monospace cols/rows via surface_view", { skip }, async () => {
+  await load();
+  await evaluate(
+    `send(0, ${JSON.stringify('lua jig.ui.surfaces.set("grid-view", { title = "Grid", body = "line 1\\nline 2" })')})`,
+  );
+  await until(`document.querySelector(".surface-view .surface-code") && paneText(0).includes("done")`);
+
+  await evaluate(
+    `send(0, ${JSON.stringify('lua local s = jig.ui.surfaces.get("grid-view"); print("VIEWS:" .. jig.json.encode(s and s.views or {}))')})`,
+  );
+  await until(`document.querySelectorAll(".tool .toggle").length >= 2 && paneText(0).split("done").length >= 3`);
+  await evaluate(`[...document.querySelectorAll(".tool .toggle")].at(-1).click()`);
+  await until(`paneText(0).includes("VIEWS:") && paneText(0).includes('"ui":"web"')`);
+  const beforeClose = await evaluate(`paneText(0)`);
+  const match = beforeClose.match(/VIEWS:(\[[^\n]*\])/);
+  assert.ok(match, beforeClose);
+  const views = JSON.parse(match[1]);
+  assert.equal(views.length, 1);
+  assert.equal(views[0].ui, "web");
+  assert.ok(views[0].width > 0 && views[0].height > 0);
+  assert.ok(views[0].cols > 0 && views[0].rows > 0);
+
+  await evaluate(`[...document.querySelectorAll('button[aria-label="Close pane"]')].at(-1)?.click()`);
+  await until(`!document.querySelector(".surface-view")`);
+  await evaluate(
+    `send(0, ${JSON.stringify('lua local s = jig.ui.surfaces.get("grid-view"); print("AFTER_CLOSE:" .. #(s and s.views or {}))')})`,
+  );
+  await until(`document.querySelectorAll(".tool .toggle").length >= 3 && paneText(0).split("done").length >= 4`);
+  await evaluate(`[...document.querySelectorAll(".tool .toggle")].at(-1).click()`);
+  await until(`paneText(0).includes("AFTER_CLOSE:0")`);
+});
+
 test("split dividers resize panes with mouse drag, persist across reload, and equalize on double-click", { skip }, async () => {
   await load();
   await until(`document.querySelector('header button[aria-label="Split right"]')`);
