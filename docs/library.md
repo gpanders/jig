@@ -68,6 +68,7 @@ jig.exec({ "git", "status", "--short" }, { cwd = "sub" })
 jig.exec({ "wc", "-l" }, { stdin = "a\nb\n" })
 jig.exec({ "make" }, { env = { CC = "clang", CFLAGS = false }, timeout = 120, stdout = false })
 jig.exec({ "/bin/sh", "-c", "ls | wc -l" })
+jig.exec({ "make" }, { stdout = function(text) size = size + #text end })
 ```
 
 - `argv` is the program and its arguments. Jig does not use a shell. To run a shell command, run the shell.
@@ -77,9 +78,10 @@ jig.exec({ "/bin/sh", "-c", "ls | wc -l" })
 - `env` changes Jig's environment for the command. Set a key to `false` to unset it. `clear_env = true` starts from an empty environment.
 - `stdin` is written to standard input. Standard input is empty when omitted.
 - `stdout = false` or `stderr = false` discards that output.
+- `stdout` or `stderr` can be a function. It receives each chunk of output as a string while the command runs. A chunk can end in the middle of a line. That field of the result is an empty string, and the 64 MiB limit does not apply to that stream. The command waits when the function is slow. An error in the function ends the command and is raised.
 - An unknown option shows a warning.
 - The command runs in its own process group. On timeout (default 30 seconds), Jig sends SIGTERM to the process group, then SIGKILL 2 seconds later. The result has `timed_out = true` and the output read so far.
-- `exec` returns `nil, err` if the command cannot start, is interrupted, or writes more than 64 MiB to `stdout` or `stderr`.
+- `exec` returns `nil, err` if the command cannot start, is interrupted, or writes more than 64 MiB to a stream that no function receives.
 - When called from a tool, hook, sandbox command callback, action, dialog callback, or `init.lua`, `exec` yields so other Lua code keeps running. When called from a Lua coroutine, all Lua execution blocks until the command exits. Keep those commands short.
 
 ## Time

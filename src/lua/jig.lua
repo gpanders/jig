@@ -1089,14 +1089,15 @@ function jig.store.clear() end
 ---@field clear_env? boolean
 ---@field stdin? string
 ---@field timeout? number
----@field stdout? false
----@field stderr? false
+---@field stdout? false|fun(text: string) `false` discards the output. A function receives each chunk while the command runs, and the result's field is empty.
+---@field stderr? false|fun(text: string) As `stdout`.
 
 ---Runs the program `argv[1]` with the arguments in `argv` and waits for it to
 ---exit. Runs in its own process group. On timeout, the group receives SIGTERM,
 ---then SIGKILL 2 seconds later. Yields so other Lua code keeps running except
 ---in Lua coroutines. Returns nil and an error if the command cannot start, is
----interrupted, or exceeds 64 MiB on stdout or stderr.
+---interrupted, or exceeds 64 MiB on a stream that no function receives. Raises
+---the error of a function that receives output, after it ends the command.
 ---@param argv string[]
 ---@param options? jig.ExecOptions
 ---@return jig.ExecResult?, string?

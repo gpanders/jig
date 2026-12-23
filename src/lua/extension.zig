@@ -246,6 +246,20 @@ pub const Host = struct {
         /// Whether `agent` waits for the job to end.
         blocks_agent: bool = true,
         arg: *anyopaque = undefined,
+        owned: ?*Owned = null,
+
+        /// Background work that the job started. `end` stops the work and
+        /// waits for it before the job's memory is freed.
+        pub const Owned = struct {
+            end: *const fn (work: *Owned, io: Io) void,
+            next: ?*Owned = null,
+        };
+
+        pub fn own(self: *Job, work: *Owned) void {
+            assert(work.next == null);
+            work.next = self.owned;
+            self.owned = work;
+        }
 
         pub fn init(self: *Job, host: *Host, kind: LuaActor.Kind, abort: ?*const Latch) void {
             self.* = .{
@@ -264,6 +278,11 @@ pub const Host = struct {
         }
 
         pub fn deinit(self: *Job) void {
+            while (self.owned) |work| {
+                self.owned = work.next;
+                work.end(work, self.host.io);
+            }
+
             self.scratch.deinit();
             self.* = undefined;
         }
@@ -275,7 +294,8 @@ pub const Host = struct {
         fn finishNothing(_: *anyopaque, _: State, _: c_int) void {}
     };
 
-    fn job(self: *const Host) ?*Job {
+    /// The job that runs, or null while the host ends.
+    pub fn job(self: *const Host) ?*Job {
         if (self.stage == .ending) return null;
         const request = self.lua_actor.running orelse return null;
         return @fieldParentPtr("request", request);
