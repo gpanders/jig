@@ -1,39 +1,32 @@
 [tools]
 zig = "0.17"
-"github:baskingspot/bs" = "latest"
 zls = "0.17"
 node = "26"
 pnpm = "12"
 
 [tasks]
-# bs builds a debug-mode binary, which measures the wrong thing.
 bench = "zig build bench"
 eval = "zig build eval --"
 fuzz = "zig build test --fuzz -Dfuzz"
-lint-fix = "bs build lint-fix"
-lint-approve = "bs build lint-approve"
-protocol = "zig build protocol"
-review-facts = "bs build review-facts"
-# bs does not support WebAssembly targets.
-wasm = "zig build wasm"
+lint-fix = "zig build lint-fix"
+lint-approve = "zig build lint-approve"
 evidence = "scripts/evidence.sh"
 
 [tasks.build]
 depends = ["web-deps"]
-run = "bs build"
+run = "zig build"
 
 [tasks.test]
 depends = ["web-deps"]
-run = "bs build test --test-timeout 60s"
+run = "zig build test --test-timeout 60s"
 
-# bs has no ThreadSanitizer.
 [tasks.test-tsan]
 depends = ["web-deps"]
 run = "zig build test -Dtsan --test-timeout 120s"
 
 [tasks.lint]
-depends = ["web-deps", "site-deps", "protocol", "review-facts"]
-run = ["bs build lint", "pnpm --dir src/web run check", "pnpm --dir site run check"]
+depends = ["web-deps", "site-data"]
+run = ["zig build lint", "pnpm --dir src/web run check", "pnpm --dir site run check"]
 
 [tasks.web-deps]
 dir = "src/web"
@@ -54,11 +47,11 @@ run = "zig fmt --check build.zig bench.zig eval.zig src bench eval lint test"
 depends = ["test", "test-site", "lint", "fmt-check"]
 
 [tasks.web]
-run = "bs build run -- web"
+run = "zig build run -- web"
 
 [tasks.test-web]
 depends = ["web-deps"]
-run = ["bs build test --test-timeout 60s -Dtest-filter=web:", "pnpm --dir src/web run test"]
+run = ["zig build test --test-timeout 60s -Dtest-filter=web:", "pnpm --dir src/web run test"]
 
 [tasks.site-deps]
 dir = "site"
@@ -66,9 +59,14 @@ run = "pnpm install --frozen-lockfile"
 sources = ["pnpm-lock.yaml"]
 outputs = ["node_modules/.pnpm/lock.yaml"]
 
+# Generates the files that the review site imports.
+[tasks.site-data]
+depends = ["site-deps"]
+run = "zig build protocol review-facts wasm"
+
 # Builds the review site and serves it as its Worker does.
 [tasks.site]
-depends = ["site-deps", "protocol", "review-facts", "wasm"]
+depends = ["site-data"]
 dir = "site"
 run = ["pnpm run build", "pnpm exec wrangler dev"]
 
@@ -77,7 +75,7 @@ dir = "site"
 run = "node protocol/record.ts"
 
 [tasks.test-site]
-depends = ["site-deps", "protocol", "review-facts", "wasm"]
+depends = ["site-data"]
 run = "pnpm --dir site run test"
 
 # Runs each benchmark under Cachegrind and writes the counts for JIG_COMMIT to zig-out/bench.json.
@@ -90,6 +88,6 @@ run = [
 ]
 
 [tasks.site-deploy]
-depends = ["site-deps", "protocol", "review-facts", "wasm"]
+depends = ["site-data"]
 dir = "site"
 run = ["pnpm run build", "pnpm exec wrangler deploy"]

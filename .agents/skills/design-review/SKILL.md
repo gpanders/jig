@@ -39,7 +39,7 @@ correct and finds design problems in new code.
    ```sh
    mise run lint
    mise run test-site
-   mise run review-facts && pnpm --dir site run build
+   mise run site-data && pnpm --dir site run build
    ```
 
    The build fails when a code reference or a section reference does not

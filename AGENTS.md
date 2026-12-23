@@ -43,7 +43,7 @@ The web UI in `src/web` is a Svelte and TypeScript app built with Vite. See [Cha
 
 ## Lint
 
-Normal builds (`zig build` and `bs build`) run `ziglint` and the checks in `lint/` automatically. Run `mise run lint` before you commit to run `bs build lint` plus the web UI and site checks. Each finding reports what is wrong. Run `mise run lint-fix` to apply `ziglint`'s automatic fixes and report the remaining findings. `mise run check` also runs the tests and `zig fmt --check`.
+`zig build` runs `ziglint` and the checks in `lint/` automatically. Run `mise run lint` before you commit to run `zig build lint` plus the web UI and site checks. Each finding reports what is wrong. Run `mise run lint-fix` to apply `ziglint`'s automatic fixes and report the remaining findings. `mise run check` also runs the tests and `zig fmt --check`.
 
 ## Testing
 
@@ -66,7 +66,7 @@ Normal builds (`zig build` and `bs build`) run `ziglint` and the checks in `lint
 ## Benchmarks
 
 - `mise run bench` runs every benchmark in `bench/`. Run some of them with `-Dfilter="<text>"`.
-- A benchmark is a release build unless you pass `-Doptimize` or `--release`. It prints the CPU time of one iteration and what one iteration allocated. The task uses `zig build` because `bs` builds a debug-mode binary.
+- A benchmark is a release build unless you pass `-Doptimize` or `--release`. It prints the CPU time of one iteration and what one iteration allocated.
 - Each benchmark belongs to a family in `bench.zig`. Add a short, plain description for each new family. The site shows it above the family's charts.
 - `zig build bench -- --jig PATH` also runs the program benchmarks (`bench/program.zig`) on the `jig` executable at PATH. They start a core on the fake model and measure wall time, CPU time and peak memory. Build the executable with `zig build -Doptimize=ReleaseSafe -Dfake-model --prefix zig-out/release`. The `fake-model` option is on by default only in Debug builds.
 - `zig build bench -- --json` prints each result as a line of JSON. `--once` runs each benchmark once without timing, for Cachegrind. On Linux, `mise run bench-record` builds a `ReleaseSafe` `jig` executable, runs each benchmark and program benchmark under Cachegrind, and writes the counts and executable size as a JSON record to `zig-out/bench.json`. The site's benchmarks page plots these records. CI stores a record for each commit on master.
