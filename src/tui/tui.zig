@@ -297,6 +297,9 @@ pub const Tui = struct {
     /// The toast that shows over the focused transcript.
     toast: ?View.Toast = null,
     toast_buffer: [toast_buffer_len]u8 = undefined,
+    toast_step: u8 = toast_fade_steps,
+    toast_leaving: bool = false,
+    toast_due: std.Io.Timestamp = .{ .nanoseconds = 0 },
     icons: ui_icons.Icons,
     retired_images: std.ArrayList(u32) = .empty,
     /// Where the TUI sends its requests. `attach` sets it.
@@ -764,6 +767,8 @@ pub const Tui = struct {
     const toast_info_ms: i64 = 1500;
     const toast_problem_ms: i64 = 4000;
     const toast_buffer_len = 128;
+    const toast_fade_steps = 4;
+    const toast_fade_step_ms: i64 = 40;
 
     /// Ends the hover, drag and double click of every split. Drops the last
     /// frame, which can hold splits that no longer show.
@@ -1256,9 +1261,43 @@ pub const Tui = struct {
     }
 
     fn onToastTick(self: *Tui, ctx: *vxfw.EventContext) anyerror!void {
-        self.toast = null;
+        const now: std.Io.Timestamp = .now(self.io, .awake);
+        if (now.nanoseconds < self.toast_due.nanoseconds) return;
         self.dirty = true;
         ctx.redraw = true;
+        const shown = self.toast orelse return;
+        if (!self.toast_leaving and self.toast_step < toast_fade_steps) {
+            self.toast_step += 1;
+        } else {
+            self.toast_leaving = true;
+            self.toast_step = if (self.toastFades()) self.toast_step - 1 else 0;
+        }
+        if (self.toast_step == 0) {
+            self.toast = null;
+            return;
+        }
+        try self.placeToast(shown.kind, shown.text);
+    }
+
+    fn toastFades(self: *const Tui) bool {
+        return self.palette.rgb and self.palette.bg != null and self.palette.fg != null;
+    }
+
+    /// Shows the toast at its current step and arms the timer for the next one.
+    fn placeToast(self: *Tui, kind: protocol.Notice.Kind, text: []const u8) !void {
+        std.debug.assert(self.toast_step > 0);
+        std.debug.assert(self.toast_step <= toast_fade_steps);
+        self.toast = .{
+            .kind = kind,
+            .text = text,
+            .opacity = @as(f64, @floatFromInt(self.toast_step)) / toast_fade_steps,
+        };
+        const wait_ms = if (self.toast_step < toast_fade_steps) toast_fade_step_ms else switch (kind) {
+            .info => toast_info_ms,
+            .warning, .err => toast_problem_ms,
+        };
+        self.toast_due = std.Io.Timestamp.now(self.io, .awake).addDuration(.fromMilliseconds(wait_ms));
+        try self.armTimer(wait_ms, onToastTick);
     }
 
     fn drawNothing(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -6711,12 +6750,10 @@ pub const Tui = struct {
             error.NoSpaceLeft => return,
         };
         @memcpy(self.toast_buffer[0..text.len], text);
-        self.toast = .{ .kind = kind, .text = self.toast_buffer[0..text.len] };
+        self.toast_step = if (self.toast == null and self.toastFades()) 1 else toast_fade_steps;
+        self.toast_leaving = false;
         self.dirty = true;
-        try self.armTimer(switch (kind) {
-            .info => toast_info_ms,
-            .warning, .err => toast_problem_ms,
-        }, onToastTick);
+        try self.placeToast(kind, self.toast_buffer[0..text.len]);
     }
 
     fn formatBytes(buf: *[32]u8, bytes: u64) []const u8 {
@@ -7855,7 +7892,7 @@ test "a copy shows a toast until its timer ends" {
     try tui.ctx.copyToClipboard("text");
     try tui.runCommands();
     try testing.expectEqualStrings("Copied to clipboard", (tui.toast orelse return error.TestUnexpectedResult).text);
-    try tui.onToastTick(&ctx);
+    try endToastWait(tui, &ctx);
     try testing.expectEqual(null, tui.toast);
 
     try tui.copyText("value", "session id");
@@ -7865,6 +7902,53 @@ test "a copy shows a toast until its timer ends" {
     try testing.expectEqualStrings("Copied session id", (tui.toast orelse return error.TestUnexpectedResult).text);
     try tui.showToast(.info, "Copied {s}", .{"ID"});
     try testing.expectEqualStrings("Copied ID", (tui.toast orelse return error.TestUnexpectedResult).text);
+}
+
+fn endToastWait(tui: *Tui, ctx: *vxfw.EventContext) !void {
+    tui.toast_due = .{ .nanoseconds = 0 };
+    try tui.onToastTick(ctx);
+}
+
+test "a timer that fires for a replaced toast leaves the new toast alone" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .cmds = .empty };
+
+    for ([_]bool{ false, true }) |fades| {
+        tui.palette = .{ .rgb = fades, .bg = .{ 0, 0, 0 }, .fg = .{ 200, 200, 200 } };
+        try tui.showToast(.err, "one", .{});
+        try tui.showToast(.err, "two", .{});
+        try tui.onToastTick(&ctx);
+        const shown = tui.toast orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings("two", shown.text);
+        try testing.expectEqual(1, shown.opacity);
+    }
+}
+
+test "a toast fades in and out when the terminal's colors are known" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    tui.palette = .{ .rgb = true, .bg = .{ 0, 0, 0 }, .fg = .{ 200, 200, 200 } };
+    var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .cmds = .empty };
+
+    try tui.showToast(.info, "one", .{});
+    for ([_]f64{ 0.25, 0.5, 0.75, 1, 0.75, 0.5, 0.25 }) |opacity| {
+        try testing.expectEqual(opacity, (tui.toast orelse return error.TestUnexpectedResult).opacity);
+        try endToastWait(tui, &ctx);
+    }
+    try testing.expectEqual(null, tui.toast);
+
+    try tui.showToast(.info, "two", .{});
+    try tui.showToast(.info, "three", .{});
+    const shown = tui.toast orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("three", shown.text);
+    try testing.expectEqual(1, shown.opacity);
+    try endToastWait(tui, &ctx);
+    try testing.expectEqual(0.75, (tui.toast orelse return error.TestUnexpectedResult).opacity);
 }
 
 test "a warning or error toast shows longer than an info toast" {

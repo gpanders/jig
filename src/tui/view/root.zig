@@ -795,7 +795,7 @@ pub const View = struct {
                     .total_width = size.width,
                     .row = list_rows - 1 - below,
                     .text = toast.text,
-                    .style = self.toastStyle(toast.kind),
+                    .style = self.toastStyle(toast),
                 });
             }
         };
@@ -990,13 +990,22 @@ pub const View = struct {
         self.toBottom();
     }
 
-    fn toastStyle(self: *const View, kind: protocol.Notice.Kind) vaxis.Style {
+    fn toastStyle(self: *const View, toast: Toast) vaxis.Style {
         var style = self.theme.selected;
-        switch (kind) {
+        switch (toast.kind) {
             .info => {},
             .warning => style.fg = self.theme.notice_warning.fg,
             .err => style.fg = self.theme.notice_error.fg,
         }
+        if (toast.opacity >= 1) return style;
+        const palette = self.builder.palette;
+        const base = palette.bg orelse return style;
+        const fg = tui_icons.colorToRgb(tui_icons.styleForeground(style, palette), palette);
+        const bg = tui_icons.colorToRgb(tui_icons.styleBackground(style, palette), palette);
+        style.fg = .{ .rgb = ui_spinner.blend(base, fg, toast.opacity) };
+        style.bg = .{ .rgb = ui_spinner.blend(base, bg, toast.opacity) };
+        style.reverse = false;
+        style.dim = false;
         return style;
     }
 
@@ -1126,6 +1135,8 @@ pub const View = struct {
     pub const Toast = struct {
         kind: protocol.Notice.Kind = .info,
         text: []const u8,
+        /// From 0, the color of the background, to 1, the full colors.
+        opacity: f64 = 1,
     };
 
     const Pill = struct {
@@ -3158,6 +3169,28 @@ test "a toast has the color of its kind" {
         const style = draw_state.fixture.style(col, @intCast(toast.origin.row));
         try testing.expectEqual(fg, style.fg);
         try testing.expectEqual(theme.selected.reverse, style.reverse);
+    }
+}
+
+test "a toast blends into the background while it fades" {
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 10, 36);
+    defer draw_state.deinit();
+    draw_state.assistant("hello");
+    const palette: ui_spinner.Palette = .{ .rgb = true, .bg = .{ 0, 0, 0 }, .fg = .{ 200, 200, 200 } };
+    draw_state.screen.palette = &palette;
+    draw_state.view.theme.selected = .{ .fg = .{ .rgb = .{ 200, 100, 0 } }, .bg = .{ .rgb = .{ 40, 80, 120 } } };
+    for ([_]struct { f64, [3]u8, [3]u8 }{
+        .{ 0.5, .{ 100, 50, 0 }, .{ 20, 40, 60 } },
+        .{ 1, .{ 200, 100, 0 }, .{ 40, 80, 120 } },
+    }) |case| {
+        const opacity, const fg, const bg = case;
+        draw_state.screen.toast = .{ .text = "Text", .opacity = opacity };
+        try draw_state.redraw();
+        const toast = draw_state.view.toast_pill orelse return error.TestUnexpectedResult;
+        const style = draw_state.fixture.style(@intCast(toast.origin.col + 1), @intCast(toast.origin.row));
+        try testing.expectEqual(vaxis.Color{ .rgb = fg }, style.fg);
+        try testing.expectEqual(vaxis.Color{ .rgb = bg }, style.bg);
     }
 }
 
