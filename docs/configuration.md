@@ -402,6 +402,16 @@ The model starts a child agent with the `agent__spawn` tool. The call returns at
 
 Agents send each other messages with the `agent__message` tool. `to` is an agent number or a list of numbers. The root is 0. The recipient's model gets the message in `<message from-agent="N">` tags, where N is the sender's number. The tags are not a security boundary, because a message's text can contain tags of its own. A message to a running agent waits for its next request. With `interrupt = true`, the message ends the recipient's current turn so the recipient reads it at once. An agent may interrupt only agents below it. A message to a quiescent agent runs it again with its history. A message to an agent below the sender continues in the background as a job of the sender. The job ends when the recipient becomes quiescent. The job's result is the recipient's last reply. When a job of the sender already waits for a busy recipient, the message joins that job. A message to any other agent makes no job. A post from Lua's `ctx.post` makes no job. After the user interrupts or stops an agent, the agent is held until the user prompts it again. A message to a held agent opens no job, and the agent reads it with that prompt. The message goes to every recipient or to none. The result has one line for each recipient.
 
+An agent is quiescent when it has no run, no running background jobs, and no input that would start a run. A tree is quiescent when every agent in it is quiescent.
+
+A job belongs to the agent that gets its result. While a job waits for a child agent, its owner is not quiescent. An agent can also run with no job that waits for it. The agents above it can then be quiescent while it runs:
+
+| How the agent starts to run | Who gets its last reply | Job |
+| --- | --- | --- |
+| `agent__spawn`, or `agent__message` to an agent below the sender | The calling agent | Yes |
+| The user prompts it | The user, in its transcript | No |
+| `ctx.spawn` or `ctx.post` | Lua code that calls `ctx.wait` | No |
+
 Every agent primitive is exposed across the model tools, Lua `ctx`, and attached UIs:
 
 | Primitive | Model tool | Lua `ctx` | User / UI |

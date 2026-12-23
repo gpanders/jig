@@ -4286,7 +4286,7 @@ pub const Core = struct {
     }
 
     /// Spawns a child agent under `caller_id` with initial `prompt`, returning
-    /// its `{ agent, number, job }` or an error.
+    /// its `{ agent, number }` or an error. It opens no job.
     pub fn spawnFrom(
         self: *Core,
         arena: std.mem.Allocator,
