@@ -12,7 +12,7 @@ jig.on("tool_result", function(_, event)
   local count = 0
   for _, pattern in ipairs(patterns) do
     local found
-    event.text, found = event.text:gsub(pattern, "[redacted]")
+    event.output, found = event.output:gsub(pattern, "[redacted]")
     count = count + found
   end
   if count > 0 then

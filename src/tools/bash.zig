@@ -56,6 +56,9 @@ pub const Details = struct {
 pub const Output = struct {
     /// The text for the model.
     text: []const u8,
+    /// The part of `text` that was not shown while the command ran. Null when
+    /// nothing was shown.
+    rest: ?[]const u8 = null,
     is_error: bool = false,
     details: Details = .{ .exit_code = null, .elapsed_ms = 0, .killed = .none },
     /// The job that the call started, read or stopped.
@@ -224,12 +227,16 @@ const Tail = struct {
         const unshown = tail.buffer[tail.pending..tail.length];
         const end = (std.mem.findScalarLast(u8, unshown, '\n') orelse return) + 1;
         var scratch: std.heap.FixedBufferAllocator = .init(tail.scratch);
-        const cleaned = dropOverwritten(
-            scratch.allocator(),
-            stripEscapes(scratch.allocator(), unshown[0..end]) catch unreachable,
-        ) catch unreachable;
+        const cleaned = clean(scratch.allocator(), unshown[0..end]) catch unreachable;
         if (cleaned.len > 0) context.show(cleaned);
         tail.pending += end;
+    }
+
+    /// The partial line that is not shown yet, then `notes`.
+    fn rest(tail: *const Tail, arena: std.mem.Allocator, notes: []const u8) std.mem.Allocator.Error![]const u8 {
+        const partial = try clean(arena, tail.buffer[tail.pending..tail.length]);
+        const gap = if (partial.len > 0) "\n" else "";
+        return std.mem.concat(arena, u8, &.{ partial, gap, notes });
     }
 };
 
@@ -241,8 +248,13 @@ fn waitForStop(io: std.Io, abort: *Latch, stopped: ?*const Latch, timeout: std.I
     return .aborted;
 }
 
+/// `text` as a terminal shows it, without escape sequences.
+pub fn clean(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
+    return dropOverwritten(arena, try stripEscapes(arena, text));
+}
+
 /// Removes terminal escape sequences: CSI, OSC and the other ESC sequences.
-fn stripEscapes(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+fn stripEscapes(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
     if (std.mem.findScalar(u8, text, 0x1b) == null) {
         return text;
     }
@@ -287,7 +299,7 @@ fn stripEscapes(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
 }
 
 /// Keeps the text after the last carriage return of each line, as a terminal shows it.
-fn dropOverwritten(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+fn dropOverwritten(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
     if (std.mem.findScalar(u8, text, '\r') == null) {
         return text;
     }
@@ -305,7 +317,8 @@ fn dropOverwritten(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
     return out.items;
 }
 
-fn lastLines(text: []const u8, max: usize) []const u8 {
+/// The last `max` lines of `text`.
+pub fn lastLines(text: []const u8, max: usize) []const u8 {
     var end = text.len;
     for (0..max) |_| end = std.mem.findScalarLast(u8, text[0..end], '\n') orelse return text;
     return text[end + 1 ..];
@@ -405,6 +418,8 @@ pub const Shaped = struct {
     text: []const u8,
     /// The part of `text` that is output.
     output: []const u8,
+    /// The part of `text` after the output.
+    notes: []const u8,
     /// How many bytes of output came before `output` and are left out.
     omitted: u64,
 };
@@ -426,36 +441,50 @@ pub fn shape(
     }
     const kept = lastLines(data, tools.max_output_lines);
     const omitted = total - kept.len - @intFromBool(newline);
-    const output = try dropOverwritten(arena, try stripEscapes(arena, kept));
+    const output = try clean(arena, kept);
     var text: std.ArrayList(u8) = .empty;
-    if (omitted > 0) {
-        try text.print(arena, "[{d} earlier bytes omitted", .{omitted});
-        if (kept.len < data.len) {
-            try text.print(arena, ", last {d} lines kept", .{tools.max_output_lines});
-        }
-        if (spilled) |file| {
-            if (file.failure) |failure| {
-                try text.print(arena, "; the output file failed: {s}", .{failure});
-            } else if (file.bytes < file.total) {
-                try text.print(arena, "; the first {s} of {s} is in {s}", .{
-                    try tools.sizeText(arena, file.bytes),
-                    try tools.sizeText(arena, file.total),
-                    file.path,
-                });
-            } else {
-                try text.print(arena, "; all output is in {s}", .{file.path});
-            }
-        }
-        try text.appendSlice(arena, "]\n");
-    }
+    if (omitted > 0) try writeOmitted(arena, &text, omitted, kept.len < data.len, spilled);
     const start = text.items.len;
     if (output.len > 0) {
         try text.print(arena, "{s}\n", .{output});
     }
     const end = if (output.len > 0) start + output.len + @intFromBool(newline) else start;
+    const notes = text.items.len;
     for (denied) |line| try text.print(arena, "[{s}]\n", .{line});
     try text.appendSlice(arena, status);
-    return .{ .text = text.items, .output = text.items[start..end], .omitted = omitted };
+    return .{
+        .text = text.items,
+        .output = text.items[start..end],
+        .notes = text.items[notes..],
+        .omitted = omitted,
+    };
+}
+
+/// Appends the note for output that was cut to `text`. It names the file
+/// that keeps all of the output.
+pub fn writeOmitted(
+    arena: std.mem.Allocator,
+    text: *std.ArrayList(u8),
+    omitted: u64,
+    lines_cut: bool,
+    spilled: ?Spilled,
+) std.mem.Allocator.Error!void {
+    try text.print(arena, "[{d} earlier bytes omitted", .{omitted});
+    if (lines_cut) try text.print(arena, ", last {d} lines kept", .{tools.max_output_lines});
+    if (spilled) |file| {
+        if (file.failure) |failure| {
+            try text.print(arena, "; the output file failed: {s}", .{failure});
+        } else if (file.bytes < file.total) {
+            try text.print(arena, "; the first {s} of {s} is in {s}", .{
+                try tools.sizeText(arena, file.bytes),
+                try tools.sizeText(arena, file.total),
+                file.path,
+            });
+        } else {
+            try text.print(arena, "; all output is in {s}", .{file.path});
+        }
+    }
+    try text.appendSlice(arena, "]\n");
 }
 
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
@@ -1058,6 +1087,7 @@ fn runCommand(
 
     return .{
         .text = shaped.text,
+        .rest = if (tail.context != null) try tail.rest(arena, shaped.notes) else null,
         .is_error = killed != .none,
         .output = shaped.output,
         .omitted = shaped.omitted,
@@ -1851,8 +1881,8 @@ test "bash result reports sandbox denials and which command is allowed" {
     );
 
     // Each call gets only its own denials.
-    const clean = bash(&dir, "echo ok", 20);
-    try testing.expect(std.mem.find(u8, clean.text, "sandbox denied") == null);
+    const clean_result = bash(&dir, "echo ok", 20);
+    try testing.expect(std.mem.find(u8, clean_result.text, "sandbox denied") == null);
 }
 
 test "explain formats process-exec denials as running" {

@@ -139,6 +139,7 @@ jig = {}
 ---@class jig.ToolContext: jig.RenderContext
 ---@field background boolean Whether this tool call is running as a background job.
 ---@field progress fun(text: string?) Reports live one-line progress for this running tool call. Passing `nil` or `""` clears it. Raises an error if called after the step returns.
+---@field output fun(value: any) Adds `value` to the call's output, which the model reads and UIs show while the call runs. A string is added unchanged, without a newline. Any other JSON-encodable value is added as JSON. Raises an error if called after the step returns.
 ---@field continue fun(state: any): table Returns a value for the step to return so that the tool's `continue` runs next with `state`. `state` must encode as JSON. Does not end the step. Raises an error when the tool has no `continue`.
 
 ---@class jig.Part One part of a MIME-bundled tool body.
@@ -159,9 +160,9 @@ jig = {}
 ---@alias jig.Body jig.Segment|jig.Part[]
 
 ---@class jig.ToolMethods Tool helpers exposed via `ctx.tools`.
----@field execute fun(args: table?, callback: (fun(value: table): any)?): any, string?, string? Runs the tool and returns its result, failure message and model text. The result holds the tool's fields, or its text when it has none. Does not raise on tool failure. Calling a replaced tool runs it directly without re-running hooks. Calling a different tool runs through hooks without showing it in the UI. Raises an error inside `rendercall`, `renderresult`, and `renderprogress`. Tools for MCP events accept `callback`, which is called for each event until it returns a value other than nil. That value is the result.
+---@field execute fun(args: table?, callback: (fun(value: any): any)?): any, string? Runs the tool and returns its result and failure message. The result holds the tool's fields, or its text when it has none. Does not raise on tool failure. Calling a replaced tool runs it directly without re-running hooks. Calling a different tool runs through hooks without showing it in the UI. Raises an error inside `rendercall`, `renderresult`, and `renderprogress`. `callback` receives each value that the tool outputs, or each event of a tool for MCP events, until it returns a value other than nil. That value ends the call and is its result. Without `callback`, the output is dropped.
 ---@field rendercall fun(args: table?): jig.Segment?, jig.Body? Returns the summary and body for `args` (a span list and a MIME-bundled part list for built-in tools, or the Lua renderer's return values for Lua tools). If the tool has no `rendercall`, returns the raw arguments.
----@field renderresult fun(result: { result: any, text: string }): jig.Segment?, jig.Body? Returns the summary and body for `result` (a span list and a MIME-bundled part list for built-in tools, or the Lua renderer's return values for Lua tools). If the tool has no `renderresult`, returns nil and a plain-text part list.
+---@field renderresult fun(result: { result: any, output: string }): jig.Segment?, jig.Body? Returns the summary and body for `result` (a span list and a MIME-bundled part list for built-in tools, or the Lua renderer's return values for Lua tools). If the tool has no `renderresult`, returns nil and a plain-text part list.
 ---@field renderprogress fun(info: { summary: string, progress: string }): jig.Segment? Formats live progress for a running call. Returns a span list or `nil`.
 
 ---@alias jig.ToolVisibility "both"|"direct"|"lua"|"deferred"
@@ -184,10 +185,10 @@ jig = {}
 ---@field result? table JSON Schema for `execute`'s result, emitted in the tool's Lua stubs.
 ---@field visibility? jig.ToolVisibility Where the tool is offered: `"both"` (default), `"direct"` (model only), `"lua"` (inside `lua` only), or `"deferred"` (hidden until discovered).
 ---@field background? boolean Whether calls can run as background jobs. `true` (default) adds a `background` boolean parameter unless `parameters` declares one. `false` runs every call in the foreground.
----@field execute? fun(ctx: jig.ToolContext, args: table): any, string?, string? Required unless `extends` is set. Returns the result for Lua callers and `renderresult` (a string or any `jig.json.encode`-able value), an optional failure message (sent to the model in place of the text), and the text for the model. Without the text, the model receives the result: a string unchanged, other values encoded as JSON. Raising an error produces a failed result with a traceback. Returning `ctx.continue(state)` runs `continue` next.
----@field continue? fun(ctx: jig.ToolContext, state: any): any, string?, string? Runs the next step of a call with the state of `ctx.continue`. Returns the same values as `execute`. When Jig restarts during a background call's continue step, the new core runs the step again from its state, so the step must be safe to run again.
+---@field execute? fun(ctx: jig.ToolContext, args: table): any, string? Required unless `extends` is set. Returns the result for Lua callers and `renderresult` (a string or any `jig.json.encode`-able value), and an optional failure message, which is added after the output. The model receives the output that `ctx.output` wrote. A call that wrote none outputs its result: a string unchanged, other values encoded as JSON. Raising an error produces a failed result with a traceback. Returning `ctx.continue(state)` runs `continue` next.
+---@field continue? fun(ctx: jig.ToolContext, state: any): any, string? Runs the next step of a call with the state of `ctx.continue`. Returns the same values as `execute`. When Jig restarts during a background call's continue step, the new core runs the step again from its state, so the step must be safe to run again.
 ---@field rendercall? fun(ctx: jig.CallRenderContext, args: table): jig.Segment?, jig.Body? Formats a tool call for UIs. Returns a one-line summary of the call and a body. Returning nil for the summary hides the call, its result and any child agent calls it starts. While `ctx.partial` is true, `args` holds only decoded top-level partial fields, `body` is ignored, and errors fall back silently to an empty summary. When `extends` is set and `rendercall` is omitted, inherits the extended tool's `rendercall`; otherwise shows raw arguments.
----@field renderresult? fun(ctx: jig.RenderContext, result: { result: any, text: string }): jig.Segment?, jig.Body? Formats a tool result for UIs. Returns a one-line summary of the result and a body. A plain string summary uses the muted role. Runs even when `execute` returns `nil, err`, so check the type of `result.result` before indexing it. When `extends` is set and `renderresult` is omitted, inherits the extended tool's `renderresult`. Otherwise, the body is the result text.
+---@field renderresult? fun(ctx: jig.RenderContext, result: { result: any, output: string }): jig.Segment?, jig.Body? Formats a tool result for UIs. Returns a one-line summary of the result and a body. A plain string summary uses the muted role. Runs even when `execute` returns `nil, err`, so check the type of `result.result` before indexing it. When `extends` is set and `renderresult` is omitted, inherits the extended tool's `renderresult`. Otherwise, the body is the output.
 ---@field renderprogress? fun(ctx: jig.RenderContext, info: { summary: string, progress: string }): jig.Segment? Formats live progress for a running call. Receives `{ summary, progress }` and returns a one-line segment or `nil` for default UI rendering. Inherited when `extends` is set and `renderprogress` is omitted.
 
 ---@class jig.ToolNamespace
@@ -237,7 +238,7 @@ jig.tool.namespaces = {}
 ---@class jig.event.ToolResult
 ---@field details? table Structured tool output when available.
 ---@field call jig.Call
----@field text string Replacing `text` resets the summary, the result and the images.
+---@field output string The output that the model reads. Replacing it resets the summary, the result and the images.
 ---@field is_error boolean
 
 ---@class jig.event.AgentSpawn
@@ -294,7 +295,7 @@ function jig.converter(converter) end
 ---`tool_call` can return a string reason to block the call, or a dialog
 ---handle to wait for user input. A cancelled dialog or failing callback blocks
 ---the call.
----`tool_result` can change `event.text` and `event.is_error`. It runs for
+---`tool_result` can change `event.output` and `event.is_error`. It runs for
 ---results returned to the model, not for results returned to other tools.
 ---A failing `tool_call` hook blocks the call. A failing `tool_result` hook
 ---withholds the result. Both omit the error message from their notice.

@@ -7454,7 +7454,8 @@ test "lua tool nested calls emit parent tool_call events, replay from journal, a
         defer dir.deinit();
         const file_path = try dir.write("hello.txt", "from nested read\n");
         const script = try arena.print(
-            \\local _, err, text = jig.tools.read{{ path = "{s}" }}
+            \\local text
+            \\local _, err = jig.tools.read({{ path = "{s}" }}, function(out) text = out end)
             \\assert(err == nil, tostring(err))
             \\print(text:match("^[^\n]+"))
         , .{file_path});
@@ -17103,14 +17104,15 @@ test "a lua script with background = false runs agent__spawn and agent__message 
         options.session_dir = sessions_dir;
 
         const lua_script =
-            \\local info1, err1, reply1 = jig.tools.agent.spawn({
+            \\local reply1, reply2
+            \\local info1, err1 = jig.tools.agent.spawn({
             \\  title = "step one", prompt = "first", background = false,
-            \\})
+            \\}, function(text) reply1 = text end)
             \\assert(err1 == nil, tostring(err1))
             \\assert(info1.number == 1 and info1.job == nil)
-            \\local _, err2, reply2 = jig.tools.agent.message({
+            \\local _, err2 = jig.tools.agent.message({
             \\  to = info1.number, text = "second", background = false,
-            \\})
+            \\}, function(text) reply2 = text end)
             \\assert(err2 == nil, tostring(err2))
             \\return reply1 .. "|" .. reply2
         ;
@@ -17161,12 +17163,12 @@ test "a lua script call of agent__spawn starts a parent-owned job that wakes the
         options.registry = &registry;
 
         const lua_script =
-            \\local info, err, text = jig.tools.agent.spawn({
+            \\local info, err = jig.tools.agent.spawn({
             \\  title = "bg task", prompt = "look",
             \\})
             \\assert(err == nil, tostring(err))
             \\assert(info and info.job == 1)
-            \\return text
+            \\return "started"
         ;
         const lua_args = try std.json.Stringify.valueAlloc(arena, .{ .script = lua_script }, .{});
 

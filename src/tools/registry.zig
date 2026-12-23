@@ -5,6 +5,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const Latch = @import("../base/Latch.zig");
+const Locked = @import("../base/locked.zig").Locked;
 const system_prompt = @import("../prompt/prompt.zig");
 const provider = @import("../providers/provider.zig");
 const tools = @import("tools.zig");
@@ -375,11 +376,10 @@ pub const Registry = struct {
         };
         const run_args = split.args_json;
         if (ctx.call.callback != null) {
-            if (!tool.callback) return tools.fail(arena, "{s} does not accept a callback", .{tool.name});
             if (split.background and split.chosen) {
                 return tools.fail(arena, "{s}: a call with a callback cannot run in the background", .{tool.name});
             }
-            return tool.run(ctx, arena, run_args);
+            return Forward.run(ctx, arena, tool, run_args);
         }
         if (split.background) {
             if (tool.@"continue" != null) return continueInBackground(ctx, arena, tool, run_args);
@@ -396,6 +396,88 @@ pub const Registry = struct {
         }
         return tool.run(ctx, arena, run_args);
     }
+
+    /// Passes the output of one call to the function of its caller.
+    pub const Forward = struct {
+        io: std.Io,
+        gpa: Allocator,
+        callback: tools.Callback,
+        abort: *Latch,
+        state: Locked(State) = .init(.{}),
+
+        const State = struct {
+            passed: bool = false,
+            /// The JSON value that the function returned to end the call,
+            /// owned by `gpa`.
+            done: ?[]const u8 = null,
+        };
+
+        /// Runs `tool` and passes each value of its output to `Call.callback`.
+        /// The call ends with the first value that the function returns.
+        pub fn run(ctx: tools.Context, arena: Allocator, tool: *const Tool, args_json: []const u8) tools.Result {
+            const callback = ctx.call.callback orelse return tool.run(ctx, arena, args_json);
+            var self: Forward = .{
+                .io = ctx.env.io,
+                .gpa = ctx.env.gpa orelse arena,
+                .callback = callback,
+                .abort = ctx.call.abort,
+            };
+            defer if (self.state.inner.done) |json| self.gpa.free(json);
+            var inner = ctx;
+            inner.call.callback = .{ .ctx = &self, .call = pass };
+            inner.call.output = .{ .ctx = &self, .send = send };
+            const result = tool.run(inner, arena, args_json);
+            const before = self.read();
+            if (before.done == null) {
+                const rest = unpassed(result, before.passed);
+                if (rest.len > 0) inner.call.show(rest);
+            }
+            const json = self.read().done orelse return result;
+            return ended(arena, arena.dupe(u8, json) catch return tools.fail(arena, "out of memory", .{}));
+        }
+
+        fn read(self: *Forward) State {
+            const guard = self.state.lock(self.io);
+            defer guard.unlock(self.io);
+            return guard.value.*;
+        }
+
+        /// The output of `result` that the function has not received.
+        fn unpassed(result: tools.Result, passed: bool) []const u8 {
+            if (!result.is_error) return result.rest orelse if (passed) "" else result.text;
+            const problem = result.problem orelse return "";
+            return std.mem.cutSuffix(u8, result.rest orelse return "", problem) orelse "";
+        }
+
+        fn ended(arena: Allocator, json: []const u8) tools.Result {
+            const value = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}) catch
+                return tools.fail(arena, "out of memory", .{});
+            if (value == .string) return tools.plainResult(arena, value.string, false);
+            var result = tools.plainResult(arena, json, false);
+            result.details_json = json;
+            return result;
+        }
+
+        fn send(ctx: *anyopaque, _: []const u8, text: []const u8) void {
+            const self: *Forward = @ptrCast(@alignCast(ctx));
+            const json = std.json.Stringify.valueAlloc(self.gpa, text, .{}) catch return;
+            defer self.gpa.free(json);
+            _ = pass(ctx, json);
+        }
+
+        fn pass(ctx: *anyopaque, json: []const u8) tools.Callback.Answer {
+            const self: *Forward = @ptrCast(@alignCast(ctx));
+            const guard = self.state.lock(self.io);
+            defer guard.unlock(self.io);
+            if (guard.value.done) |done| return .{ .done = done };
+            guard.value.passed = true;
+            const answer = self.callback.call(self.callback.ctx, json);
+            if (answer != .done) return answer;
+            guard.value.done = self.gpa.dupe(u8, answer.done) catch return .aborted;
+            self.abort.set(self.io);
+            return answer;
+        }
+    };
 
     const Split = struct {
         background: bool,
@@ -444,7 +526,7 @@ pub const Registry = struct {
         first_ctx.call.background = true;
         const first = tool.execute(tool, first_ctx, arena, args_json);
         const state = first.next orelse return first;
-        if (state.len > tools.max_continue_state_bytes) {
+        if (state.len > tools.CallOutput.maxStateBytes(state)) {
             return tools.fail(arena, "continue state exceeds {d} bytes", .{tools.max_continue_state_bytes});
         }
         const lease = (if (ctx.runtime) |rt| rt.acquireJobs() else null) orelse

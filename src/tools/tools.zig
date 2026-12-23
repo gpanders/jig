@@ -16,6 +16,7 @@ pub const Action = @import("../protocol/actions.zig").Available;
 pub const content = @import("../protocol/content.zig");
 pub const agent = @import("agent.zig");
 pub const bash = @import("bash.zig");
+pub const CallOutput = @import("CallOutput.zig");
 pub const cd = @import("cd.zig");
 pub const diff = @import("diff.zig");
 pub const display = @import("display.zig");
@@ -230,6 +231,9 @@ pub const Call = struct {
     nested: ?Nested = null,
     /// Receives values while the call runs. Null when the caller passed none.
     callback: ?Callback = null,
+    /// The output that this call shares with the tool that extends it. Null
+    /// when the call has its own output.
+    written: ?*CallOutput = null,
 
     pub const RestartPoint = struct {
         pending: *const Latch,
@@ -313,7 +317,7 @@ pub const Call = struct {
                 .background => true,
                 .call_id => try arena.dupe(u8, self.call_id),
                 .call_summary => try arena.dupe(u8, self.call_summary),
-                .stopped, .restart, .job, .detail, .output, .progress, .nested, .callback => null,
+                .stopped, .restart, .job, .detail, .output, .progress, .nested, .callback, .written => null,
             };
         }
         return out;
@@ -579,6 +583,14 @@ pub const Nested = struct {
 
 pub const Result = struct {
     text: []const u8,
+    /// The part of `text` that the call did not show while it ran. Null when
+    /// it showed nothing.
+    rest: ?[]const u8 = null,
+    /// The failure without the output before it. Null when the tool does not
+    /// separate them.
+    problem: ?[]const u8 = null,
+    /// The file that holds all of a long output.
+    spilled: ?bash.Spilled = null,
     /// Images sent after `text` to vision-capable models.
     images: []const Image = &.{},
     is_error: bool = false,
@@ -591,8 +603,15 @@ pub const Result = struct {
 
     /// Structured result JSON for the session journal, or empty when none applies.
     pub fn journalDetails(self: Result) []const u8 {
-        if (self.details_json.len == 0 or std.mem.eql(u8, self.details_json, "{}")) return "";
+        for ([_][]const u8{ "", "{}", "null" }) |empty| {
+            if (std.mem.eql(u8, self.details_json, empty)) return "";
+        }
         return self.details_json;
+    }
+
+    /// The failure for a caller that already has the output.
+    pub fn failure(self: Result) []const u8 {
+        return self.problem orelse std.mem.trimStart(u8, self.rest orelse self.text, "\n");
     }
 };
 
@@ -728,8 +747,8 @@ pub const Tool = struct {
     /// a job when its `background` argument, or that property's `default` in
     /// `parameters_json`, is true.
     background: bool = true,
-    /// Whether a caller in Lua can pass a function after the arguments. The
-    /// tool passes values to `Call.callback`. Such a call runs in the foreground.
+    /// Whether the tool outputs values of its `result` type, such as events.
+    /// Its signature then shows the function that receives them.
     callback: bool = false,
     /// Whether this tool handles `Turn.detach` directly instead of wrapping
     /// foreground execution in a detachable background task.
@@ -781,7 +800,7 @@ pub const Tool = struct {
 
         while (true) {
             if (ctx.call.abort.isSet()) return fail(arena, "interrupted", .{});
-            if (next_state.len > max_continue_state_bytes) {
+            if (next_state.len > CallOutput.maxStateBytes(next_state)) {
                 return fail(arena, "continue state exceeds {d} bytes", .{max_continue_state_bytes});
             }
             const step = self.@"continue" orelse {
@@ -796,7 +815,7 @@ pub const Tool = struct {
             const current = step(self, step_ctx, step_arena.allocator(), next_state);
 
             if (current.next) |following| {
-                if (following.len > max_continue_state_bytes) {
+                if (following.len > CallOutput.maxStateBytes(following)) {
                     return fail(arena, "continue state exceeds {d} bytes", .{max_continue_state_bytes});
                 }
                 const copied = backing.dupe(u8, following) catch {
@@ -1144,9 +1163,11 @@ fn executeTool(
     };
 
     const is_error = if (@hasField(@TypeOf(output), "is_error")) output.is_error else false;
+    const rest: ?[]const u8 = if (@hasField(@TypeOf(output), "rest")) output.rest else null;
     if (is_error and !@hasField(@TypeOf(output), "details")) {
         return .{
             .text = output.text,
+            .rest = rest,
             .is_error = true,
             .body = content.plainBody(arena, output.text) catch &.{},
         };
@@ -1168,6 +1189,7 @@ fn executeTool(
     const body = withImages(arena, shown.body, images, output.text) catch shown.body;
     return .{
         .text = output.text,
+        .rest = rest,
         .is_error = is_error,
         .images = images,
         .details_json = details_json,

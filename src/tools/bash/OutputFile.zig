@@ -13,7 +13,7 @@ name: []const u8,
 /// Numeric suffix appended as `-<suffix>` when the base name already exists.
 suffix: u16 = 0,
 file: ?std.Io.File = null,
-/// The bytes in the file.
+/// The bytes in the file. With no open file, `save` appends after them.
 bytes: u64 = 0,
 /// Why the file failed. A file that failed is deleted.
 failure: ?anyerror = null,
@@ -48,7 +48,12 @@ pub fn save(self: *OutputFile, io: std.Io, all: []const u8, new: []const u8, tot
     const old_cancel = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(old_cancel);
     var bytes = new;
-    if (self.file == null) {
+    if (self.file == null and self.bytes > 0) {
+        if (new.len == 0) return;
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        self.file = self.spill.dir.openFile(io, self.filePath(&path_buf), .{ .mode = .write_only }) catch |err|
+            return self.fail(io, err);
+    } else if (self.file == null) {
         if (!now and total <= tools.max_output_bytes) return;
         if (all.len == 0) return;
         self.file = self.create(io) catch |err| return self.fail(io, err);
@@ -56,7 +61,7 @@ pub fn save(self: *OutputFile, io: std.Io, all: []const u8, new: []const u8, tot
     }
     const kept = bytes[0..@min(bytes.len, self.spill.max_bytes - self.bytes)];
     if (kept.len == 0) return;
-    self.file.?.writeStreamingAll(io, kept) catch |err| return self.fail(io, err);
+    self.file.?.writePositionalAll(io, kept, self.bytes) catch |err| return self.fail(io, err);
     self.bytes += kept.len;
 }
 
@@ -161,6 +166,14 @@ test "OutputFile disambiguates ids, skips empty spills and removes partial files
     defer second.close(testing.io);
     second.save(testing.io, "world", "world", 5, true);
     try testing.expectEqualStrings("/abs/out/call_1-2.txt", (try second.spilled(arena, 5)).?.path);
+
+    var reopened: OutputFile = try .init(arena, spill, "call:1");
+    defer reopened.close(testing.io);
+    reopened.suffix = second.suffix;
+    reopened.bytes = second.bytes;
+    reopened.save(testing.io, "world again", " again", 11, true);
+    const whole = try tmp.dir.readFileAlloc(testing.io, "out/call_1-2.txt", arena, .limited(64));
+    try testing.expectEqualStrings("world again", whole);
 
     var empty: OutputFile = try .init(arena, spill, "empty");
     defer empty.close(testing.io);

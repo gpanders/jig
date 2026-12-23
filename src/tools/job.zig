@@ -477,7 +477,7 @@ pub const Jobs = struct {
         /// Records the state of the call's current continue step. A restart
         /// resumes the job from it.
         pub fn setNext(self: Handle, state: []const u8) SetNextError!void {
-            if (state.len > tools.max_continue_state_bytes) return error.StateTooLarge;
+            if (state.len > tools.CallOutput.maxStateBytes(state)) return error.StateTooLarge;
             const jobs = self.job.jobs;
             const copy = try jobs.gpa.dupe(u8, state);
             const old = blk: {
@@ -536,6 +536,8 @@ pub const Jobs = struct {
         command_event: bool = false,
         /// Optional custom header line for the end event (text still capped at `max_event_result`).
         event_header: ?[]const u8 = null,
+        /// The file that holds all of a long output.
+        spilled: ?bash.Spilled = null,
     };
 
     /// Generic background task specification registered with `Jobs.startTask`.
@@ -1534,6 +1536,10 @@ const CallState = struct {
             .on_result = Job.sendNestedResult,
         };
         const arena = self.arena.allocator();
+        if (self.resumed) {
+            const saved = tools.CallOutput.savedText(arena, self.args_json) catch null;
+            if (saved) |text| handle.job.append(text);
+        }
         const result = if (self.resumed)
             self.tool.resumeFrom(self.ctx, arena, self.args_json)
         else
@@ -1547,13 +1553,21 @@ const CallState = struct {
         restart_point: *tools.Context.RestartPoint,
         result: tools.Result,
     ) Jobs.Outcome {
+        const shown = result.rest != null or handle.job.hasOutput();
+        if (result.rest) |rest| {
+            handle.job.append(rest);
+        } else if (shown) {
+            handle.job.appendLine(result.text);
+        }
+        const text = if (shown) "" else result.text;
         if (!handle.abort().isSet() and restart_point.didYield()) {
             const header = formatRestartYieldHeader(arena, handle.io(), handle.job, restart_point);
             return .{
                 .status = .stopped,
-                .text = result.text,
+                .text = text,
                 .body = result.body,
                 .event_header = header,
+                .spilled = result.spilled,
             };
         }
         const status: Jobs.Status = if (handle.abort().isSet())
@@ -1562,7 +1576,7 @@ const CallState = struct {
             .failed
         else
             .completed;
-        return .{ .status = status, .text = result.text, .body = result.body };
+        return .{ .status = status, .text = text, .body = result.body, .spilled = result.spilled };
     }
 
     fn deinit(gpa: Allocator, _: Io, raw: *anyopaque) void {
@@ -1951,6 +1965,8 @@ const Job = struct {
         io: Io,
         total: u64,
     ) Allocator.Error!?bash.Spilled = null,
+    /// The output file that the result names, owned by the jobs' allocator.
+    spilled: ?bash.Spilled = null,
     state: *anyopaque = undefined,
     run_fn: ?*const fn (handle: Jobs.Handle, state: *anyopaque) Jobs.Outcome = null,
     deinit_fn: ?*const fn (gpa: Allocator, io: Io, state: *anyopaque) void = null,
@@ -2022,6 +2038,7 @@ const Job = struct {
         self.display.deinit(gpa);
         if (self.result_text.len > 0) gpa.free(self.result_text);
         tools.content.deinitBody(gpa, self.end_body);
+        owned.deinit(gpa, self.spilled);
         self.kept.deinit(gpa);
         gpa.destroy(self);
     }
@@ -2043,15 +2060,7 @@ const Job = struct {
     }
 
     fn snapshotOutput(self: *const Job, arena: Allocator) Allocator.Error![]const u8 {
-        const kept = self.kept.items;
-        if (self.result_text.len > 0) {
-            if (kept.len == 0 or std.mem.eql(u8, kept, self.result_text)) {
-                return arena.dupe(u8, self.result_text);
-            }
-            const gap = if (std.mem.endsWith(u8, kept, "\n")) "\n" else "\n\n";
-            return std.mem.concat(arena, u8, &.{ kept, gap, self.result_text });
-        }
-        return arena.dupe(u8, kept);
+        return arena.dupe(u8, if (self.result_text.len > 0) self.result_text else self.kept.items);
     }
 
     fn readLocked(self: *Job, arena: Allocator, io: Io) Allocator.Error!Jobs.Report {
@@ -2076,15 +2085,17 @@ const Job = struct {
             if (text.len == 0) {
                 text = try arena.dupe(u8, self.result_text);
                 if (self.has_outcome_body) body = try tools.content.dupeBody(arena, self.end_body);
-            } else if (self.result_text.len > 0 and !std.mem.eql(u8, text, self.result_text)) {
-                const gap = if (std.mem.endsWith(u8, text, "\n")) "\n" else "\n\n";
-                text = try std.mem.concat(arena, u8, &.{ text, gap, self.result_text });
             } else if (self.has_outcome_body) {
                 body = try tools.content.dupeBody(arena, self.end_body);
             }
         }
         const tool_name = try arena.dupe(u8, self.tool);
-        const file = if (self.spill_fn) |read_spill| try read_spill(self.state, arena, io, self.total) else null;
+        const file = if (self.spilled) |found|
+            try owned.dupe(arena, found)
+        else if (self.spill_fn) |read_spill|
+            try read_spill(self.state, arena, io, self.total)
+        else
+            null;
         self.read_to = next_read_to;
         if (mark_result_read) self.result_returned = true;
         if (self.status != null and lost + skip == 0) self.result_read = true;
@@ -2099,6 +2110,24 @@ const Job = struct {
             .file = file,
             .body = body,
         };
+    }
+
+    fn hasOutput(self: *Job) bool {
+        const guard = self.jobs.mutex.lock(self.jobs.io);
+        defer guard.unlock(self.jobs.io);
+        return self.kept.items.len > 0;
+    }
+
+    /// Appends `text` on a new line.
+    fn appendLine(self: *Job, text: []const u8) void {
+        if (text.len == 0) return;
+        const ended = ended: {
+            const guard = self.jobs.mutex.lock(self.jobs.io);
+            defer guard.unlock(self.jobs.io);
+            break :ended std.mem.endsWith(u8, self.kept.items, "\n");
+        };
+        if (!ended) self.append("\n");
+        self.append(text);
     }
 
     fn append(self: *Job, bytes: []const u8) void {
@@ -2277,6 +2306,7 @@ const Job = struct {
         const jobs = self.jobs;
         const io = jobs.io;
         const owned_text = if (outcome.text.len > 0) jobs.gpa.dupe(u8, outcome.text) catch "" else "";
+        const spilled = if (outcome.spilled) |file| owned.dupe(jobs.gpa, file) catch null else null;
         var event_arena: std.heap.ArenaAllocator = .init(jobs.gpa);
         defer event_arena.deinit();
         var listener: ?Jobs.Ended = null;
@@ -2325,6 +2355,7 @@ const Job = struct {
             self.progress_seq +%= 1;
             self.incomplete = outcome.incomplete;
             self.result_text = owned_text;
+            self.spilled = spilled;
             self.result_read = listener != null and !quiet and preview.cut == .none and
                 std.mem.trim(u8, preview.text, &std.ascii.whitespace).len <= max_event_result;
             self.done.set(io);
@@ -2584,7 +2615,9 @@ test "the background flag and its default decide whether a call runs as a job" {
             ctx.show("streamed\n");
             self.gate.waitUncancelable(ctx.env.io);
             if (ctx.call.abort.isSet()) return tools.plainResult(arena, "cancelled", true);
-            return tools.plainResult(arena, arena.print("args={s}", .{args_json}) catch "", false);
+            var result = tools.plainResult(arena, arena.print("args={s}", .{args_json}) catch "", false);
+            result.rest = result.text;
+            return result;
         }
     };
 

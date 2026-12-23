@@ -634,9 +634,9 @@ pub fn parseVarOptions(state: State, index: c_int, who: []const u8) bool {
     return persist;
 }
 
-/// Pushes `result, err, text` for a tool call or message. `result` is the
-/// decoded `details_json` value, or `text` when `details_json` is empty or
-/// invalid JSON. A failure pushes `nil, text, text`.
+/// Pushes `result, err` for a tool call or message. `result` is the decoded
+/// `details_json` value, or `text` when `details_json` is empty or invalid
+/// JSON. A failure pushes `nil, text`.
 pub fn pushToolResult(
     state: State,
     arena: Allocator,
@@ -656,7 +656,6 @@ pub fn pushToolResult(
         pushJson(state, value);
     }
     if (is_error) pushString(state, text) else c.lua_pushnil(state);
-    pushString(state, text);
 }
 
 fn pushJsonDepth(state: State, value: std.json.Value, depth: u8) void {

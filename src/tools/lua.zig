@@ -114,6 +114,9 @@ pub const Args = struct {
 
 pub const Output = struct {
     text: []const u8,
+    /// The part of `text` that was not shown while the script ran. Null when
+    /// nothing shows output.
+    rest: ?[]const u8 = null,
     is_error: bool = false,
 };
 
@@ -151,11 +154,11 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
         "Run Lua 5.5 in a fresh sandboxed VM. `print` streams live. Only printed output and non-nil " ++
             "returns are kept. Stdlib: `string`, `table`, `math`, `utf8`, `coroutine`, `print`, " ++
             "text-only `load`, `jig` (no `io`, `os`, `require`, `debug`).\n" ++
-            "Tools: `local result, err, text = jig.tools.<name>(args, callback?)`. `result` holds the tool's " ++
-            "fields, or its text when it has none. `text` is the text formatted for the model. " ++
+            "Tools: `local result, err = jig.tools.<name>(args, callback?)`. `result` holds the tool's " ++
+            "fields, or its text when it has none. `callback(value)` receives the tool's output, such as the " ++
+            "text formatted for the model or an event, as it arrives (non-nil stops). " ++
             "`background = true` runs a call as a job; tools whose `background` defaults to `true` run as a job " ++
             "unless `background = false` is passed. " ++
-            "Event tools run `callback(value)` per item (non-nil stops). " ++
             "`jig.parallel` runs up to 16 non-lockstep nestable branches (`jig.tools.*`, `jig.time.sleep`, " ++
             "`jig.models.text`). `jig.post` posts to agents (default: self; no self-interrupt).\n" ++
             "Built-ins: `jig.json` (`encode`, `decode`, `array`, `null`), `jig.time` (`now`, `monotonic`, " ++
@@ -337,14 +340,14 @@ fn appendToolSignature(
     const params = if (def.callback) "args, callback" else "args";
     if (result_type) |rt| {
         if (std.mem.eql(u8, rt, "any") or std.mem.eql(u8, rt, "nil")) {
-            try out.print(arena, "---@return {s} result, string? err, string? text\n", .{rt});
+            try out.print(arena, "---@return {s} result, string? err\n", .{rt});
         } else if (rt.len > 0 and rt[0] != '{' and std.mem.findScalar(u8, rt, '|') != null) {
-            try out.print(arena, "---@return ({s})? result, string? err, string? text\n", .{rt});
+            try out.print(arena, "---@return ({s})? result, string? err\n", .{rt});
         } else {
-            try out.print(arena, "---@return {s}? result, string? err, string? text\n", .{rt});
+            try out.print(arena, "---@return {s}? result, string? err\n", .{rt});
         }
     } else {
-        try out.appendSlice(arena, "---@return any result, string? err, string? text\n");
+        try out.appendSlice(arena, "---@return any result, string? err\n");
     }
     var parts = std.mem.splitScalar(u8, name, '.');
     while (parts.next()) |part| {
@@ -1112,8 +1115,10 @@ fn runPoolSlot(pool: *ToolPool, idx: u8) void {
     const io = pool.runner.ctx.env.io;
     switch (slot.kind) {
         .tool => {
+            var ctx = pool.runner.ctx;
+            ctx.call.callback = null;
             slot.result = executeNestedCall(
-                pool.runner.ctx,
+                ctx,
                 slot.arena.allocator(),
                 slot.call_id,
                 slot.name,
@@ -2148,10 +2153,10 @@ const Runner = struct {
             \\local pcall, error = pcall, error
             \\return function(name, args, callback)
             \\  local id, problem = open(args, name)
-            \\  if not id then return nil, problem, problem end
+            \\  if not id then return nil, problem end
             \\  while true do
-            \\    local ended, value, err, text = next_step(id)
-            \\    if ended then return value, err, text end
+            \\    local ended, value, err = next_step(id)
+            \\    if ended then return value, err end
             \\    local ok, answer = pcall(callback, value)
             \\    if ok and answer ~= nil then
             \\      local encoded, reason = pcall(finish, answer, id)
@@ -2210,9 +2215,7 @@ const Runner = struct {
         const available = if (self.ctx.runtime) |rt| rt.tools else null;
         const tool = if (available) |found| found.registry.find(name) else null;
         if (self.ctx.env.gpa == null or available == null) return "tool calls are not available here";
-        if (!(if (tool) |found| found.callback else false)) {
-            return try arena.print("{s} does not accept a callback", .{try protocol.dottedToolName(arena, name)});
-        }
+        if (tool == null) return try arena.print("unknown tool: {s}", .{try protocol.dottedToolName(arena, name)});
         return null;
     }
 
@@ -2294,7 +2297,9 @@ const Runner = struct {
         }
         self.calls_made += 1;
         const child_id = try self.nextChildId(call_arena);
-        return executeNestedCall(self.ctx, call_arena, child_id, name, args_json);
+        var ctx = self.ctx;
+        ctx.call.callback = null;
+        return executeNestedCall(ctx, call_arena, child_id, name, args_json);
     }
 
     fn luaPrint(raw: ?lua.State) callconv(.c) c_int {
@@ -2594,6 +2599,13 @@ const Runner = struct {
         return self.finishOutput();
     }
 
+    /// `text` after the output that was shown. Null when nothing shows output.
+    fn unshown(self: *const Runner, text: []const u8) Allocator.Error!?[]const u8 {
+        if (self.ctx.call.output == null) return null;
+        if (text.len == 0 or !self.streamed or self.last_byte_newline) return text;
+        return try std.mem.concat(self.arena, u8, &.{ "\n", text });
+    }
+
     fn finishOutput(self: *Runner) Allocator.Error![]const u8 {
         const omitted = self.total_bytes -| self.output.items.len;
         if (!self.truncated and !self.format_truncated and omitted == 0) {
@@ -2669,6 +2681,7 @@ fn executeNestedCall(
     child_ctx.call.call_summary = "";
     child_ctx.call.hidden = hidden;
     child_ctx.call.output = null;
+    child_ctx.call.written = null;
     child_ctx.call.progress = null;
     child_ctx.call.background = false;
     child_ctx.call.job = null;
@@ -2720,8 +2733,9 @@ fn executeNestedCall(
     return result;
 }
 
-fn pushResultTriple(state: lua.State, arena: Allocator, result: tools.Result) void {
-    lua.pushToolResult(state, arena, result.text, result.details_json, result.is_error);
+fn pushResult(state: lua.State, arena: Allocator, result: tools.Result) void {
+    const text = if (result.is_error) result.failure() else result.text;
+    lua.pushToolResult(state, arena, text, result.details_json, result.is_error);
 }
 
 /// Pushes the results of `next_step` for `step` and returns how many.
@@ -2736,13 +2750,13 @@ fn pushWatchStep(state: lua.State, arena: Allocator, step: WatchedCall.Step) c_i
         },
         .ended => |result| {
             lua.c.lua_pushboolean(state, 1);
-            pushResultTriple(state, arena, result);
-            return 4;
+            pushResult(state, arena, result);
+            return 3;
         },
         .restarting, .aborted => {
             lua.c.lua_pushboolean(state, 1);
-            pushResultTriple(state, arena, .{ .text = "interrupted", .is_error = true });
-            return 4;
+            pushResult(state, arena, .{ .text = "interrupted", .is_error = true });
+            return 3;
         },
     }
 }
@@ -2774,13 +2788,12 @@ fn pushPoolReplies(vm: *lua.Vm, payload: *PushPoolReplies) void {
     for (payload.replies, 0..) |reply, index| {
         switch (reply.payload) {
             .tool => |result| {
-                lua.c.lua_createtable(state, 5, 0);
+                lua.c.lua_createtable(state, 4, 0);
                 lua.c.lua_pushinteger(state, @intCast(reply.token));
                 lua.c.lua_rawseti(state, -2, 1);
-                lua.c.lua_pushinteger(state, 3);
+                lua.c.lua_pushinteger(state, 2);
                 lua.c.lua_rawseti(state, -2, 2);
-                pushResultTriple(state, payload.arena, result);
-                lua.c.lua_rawseti(state, -4, 5);
+                pushResult(state, payload.arena, result);
                 lua.c.lua_rawseti(state, -3, 4);
                 lua.c.lua_rawseti(state, -2, 3);
             },
@@ -3003,8 +3016,8 @@ fn pushToolResult(vm: *lua.Vm, payload: *PushResult) void {
     const state = vm.state;
     if (lua.c.lua_checkstack(state, 4) == 0) lua.raise(state, "not enough stack space", .{});
     if (lua.c.lua_checkstack(payload.thread, 3) == 0) lua.raise(state, "not enough stack space", .{});
-    pushResultTriple(state, payload.arena, payload.result);
-    lua.c.lua_xmove(state, payload.thread, 3);
+    pushResult(state, payload.arena, payload.result);
+    lua.c.lua_xmove(state, payload.thread, 2);
 }
 
 const ReadModelReq = struct {
@@ -3161,35 +3174,22 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
     while (true) {
         switch (vm.resumeRaw(thread, resume_args)) {
             .finished => |count| {
-                const bg_stream = ctx.call.background and ctx.call.output != null;
-                const ret_budget = if (bg_stream)
-                    limits.output_bytes +| 1
-                else
-                    limits.output_bytes -| runner.output.items.len +| 1;
                 var ret_buf: std.ArrayList(u8) = .empty;
-                const fmt_truncated = try appendReturnValues(arena, thread.state, count, &ret_buf, ret_budget);
+                const budget = limits.output_bytes +| 1;
+                const fmt_truncated = try appendReturnValues(arena, thread.state, count, &ret_buf, budget);
                 if (ret_buf.items.len > 0) {
                     if (runner.output.items.len > 0 and runner.output.items[runner.output.items.len - 1] != '\n') {
                         try runner.appendBounded("\n");
                     }
                     try runner.appendBounded(ret_buf.items);
-                    if (bg_stream) {
-                        if (runner.streamed and !runner.last_byte_newline) runner.emitStream("\n");
-                        runner.emitStream(ret_buf.items);
-                    }
                 }
                 if (fmt_truncated) {
                     runner.format_truncated = true;
                     runner.truncated = true;
-                    if (bg_stream) {
-                        if (runner.streamed and !runner.last_byte_newline) runner.emitStream("\n");
-                        runner.emitStream("[output truncated: output limit reached]");
-                    }
+                    if (ret_buf.items.len > 0) try ret_buf.append(arena, '\n');
+                    try ret_buf.appendSlice(arena, "[output truncated: output limit reached]");
                 }
-                if (bg_stream) {
-                    return .{ .text = "" };
-                }
-                return .{ .text = try runner.finishOutput() };
+                return .{ .text = try runner.finishOutput(), .rest = try runner.unshown(ret_buf.items) };
             },
             .yielded => |yielded| {
                 const is_tool_call = yielded == 3 and
@@ -3255,7 +3255,7 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                     vm.protect(PushResult, pushToolResult, &payload) catch {
                         return failProtected(vm, &runner, thread.state);
                     };
-                    resume_args = 3;
+                    resume_args = 2;
                 } else if (is_sleep_call) {
                     const seconds = lua.c.lua_tonumberx(thread.state, -1, null);
                     lua.c.lua_settop(thread.state, -3);
@@ -3606,14 +3606,9 @@ fn yieldScriptForRestart(runner: *Runner) Allocator.Error!Output {
 
 fn failScript(vm: *lua.Vm, runner: *Runner, thread: lua.State, message: []const u8) Allocator.Error!Output {
     const detailed = try suggestUnknownTool(runner.arena, runner.offered_tools, runner.script, message);
-    if (runner.ctx.call.background and runner.ctx.call.output != null) {
-        const err_only = try formatError(vm, runner.arena, "", detailed, thread);
-        if (runner.streamed and !runner.last_byte_newline) runner.emitStream("\n");
-        runner.emitStream(err_only);
-        return .{ .text = "", .is_error = true };
-    }
+    const rest = try runner.unshown(try formatError(vm, runner.arena, "", detailed, thread));
     const text = try formatError(vm, runner.arena, try runner.errorPrefix(), detailed, thread);
-    return .{ .text = text, .is_error = true };
+    return .{ .text = text, .rest = rest, .is_error = true };
 }
 
 fn stopMessage(
@@ -3953,18 +3948,20 @@ test "lua tool calls return the result, the failure and the model's text, and ex
     const script = try dir.arena().print(
         \\assert(tools == nil and parallel == nil and catalog == nil)
         \\assert(jig.tools.lua == nil, "lua must not be exposed")
-        \\local result, err, text = jig.tools.read{{ path = "{s}", limit = 1 }}
+        \\local text
+        \\local result, err = jig.tools.read({{ path = "{s}", limit = 1 }}, function(out) text = out end)
         \\assert(err == nil, tostring(err))
         \\assert(type(result) == "table", "expected a result table")
         \\assert(result.content:match("^first line"), result.content)
         \\print(text:match("^[^\n]+"))
-        \\local ok, dres, derr, dtext = pcall(function()
-        \\  return jig.tools["dash-tool"]{{ n = 3 }}
+        \\local dtext
+        \\local ok, dres, derr = pcall(function()
+        \\  return jig.tools["dash-tool"]({{ n = 3 }}, function(out) dtext = out end)
         \\end)
         \\assert(ok and derr == nil and dres.ok == true)
         \\print(dtext)
-        \\local pres, perr, ptext = jig.tools.plain{{}}
-        \\assert(pres == "plain text" and perr == nil and ptext == "plain text")
+        \\local pres, perr = jig.tools.plain{{}}
+        \\assert(pres == "plain text" and perr == nil)
     , .{path});
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{ .script = script }, .{});
     const result = registry.call(ctx, dir.arena(), "lua", args);
@@ -3988,7 +3985,7 @@ test "the lua tool's description lists the result fields of a tool with a result
     try testing.expect(std.mem.find(u8, out.items, "elapsed?: number") != null);
     try testing.expect(std.mem.find(u8, out.items, "\"timed_out\"|\"aborted\"|\"stopped\"") != null);
     try testing.expect(std.mem.find(u8, out.items, "\"none\"") == null);
-    try testing.expect(std.mem.find(u8, out.items, "}? result, string? err, string? text\n") != null);
+    try testing.expect(std.mem.find(u8, out.items, "}? result, string? err\n") != null);
 
     var prim_out: std.ArrayList(u8) = .empty;
     try appendToolSignature(arena, "label", .{
@@ -3999,7 +3996,7 @@ test "the lua tool's description lists the result fields of a tool with a result
     try testing.expect(std.mem.find(
         u8,
         prim_out.items,
-        "---@return string? result, string? err, string? text\n",
+        "---@return string? result, string? err\n",
     ) != null);
 
     var arr_out: std.ArrayList(u8) = .empty;
@@ -4011,7 +4008,7 @@ test "the lua tool's description lists the result fields of a tool with a result
     try testing.expect(std.mem.find(
         u8,
         arr_out.items,
-        "---@return integer[]? result, string? err, string? text\n",
+        "---@return integer[]? result, string? err\n",
     ) != null);
 }
 
@@ -4021,11 +4018,12 @@ test "a lua script reads a bash call's output and exit code from its result" {
 
     const ran = dir.call("lua", .{
         .script =
-        \\local result, err, text = jig.tools.bash{ command = "echo hi; exit 3" }
+        \\local text = ""
+        \\local result, err = jig.tools.bash({ command = "echo hi; exit 3" }, function(out) text = text .. out end)
         \\assert(err == nil, tostring(err))
         \\assert(result.output == "hi\n", result.output)
         \\assert(result.code == 3, tostring(result.code))
-        \\assert(text:find("[exit code 3", 1, true), text)
+        \\assert(text:find("hi\n", 1, true) == 1 and text:find("[exit code 3", 1, true), text)
         \\return "ok"
         ,
     });
@@ -4064,7 +4062,8 @@ test "nested calls of the lua tool run tool_call hooks but not tool_result hooks
         \\local wtext, werr = jig.tools.write{{ path = "x.txt", content = "no" }}
         \\assert(wtext == nil, "blocked write must return nil text")
         \\print("write_err=" .. werr)
-        \\local _, rerr, rtext = jig.tools.read{{ path = "{s}" }}
+        \\local rtext
+        \\local _, rerr = jig.tools.read({{ path = "{s}" }}, function(out) rtext = out end)
         \\assert(rerr == nil, tostring(rerr))
         \\print((rtext:gsub("\n$", "")))
     , .{path});
@@ -4729,7 +4728,7 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
             u8,
             desc,
             "---@param args { query: string, limit?: number, mode: \"fast\"|\"exact\" }\n" ++
-                "---@return any result, string? err, string? text\n" ++
+                "---@return any result, string? err\n" ++
                 "function jig.tools.search(args) end",
         ) != null,
     );
@@ -4738,7 +4737,7 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
             u8,
             desc,
             "---@param args? table\n" ++
-                "---@return any result, string? err, string? text\n" ++
+                "---@return any result, string? err\n" ++
                 "function jig.tools.complex(args) end",
         ) != null,
     );
@@ -4753,7 +4752,7 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
             "---@param callback? fun(value: { type: \"event\"|\"active\", truncated?: boolean, " ++
                 "data?: { ok?: boolean } }): any A returned value ends the call\n" ++
                 "---@return { type: \"event\"|\"active\", truncated?: boolean, data?: { ok?: boolean } }? " ++
-                "result, string? err, string? text\n" ++
+                "result, string? err\n" ++
                 "function jig.tools.watch_done(args, callback) end",
         ) != null,
     );
@@ -4762,7 +4761,7 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
             u8,
             desc,
             "---@param callback? fun(value: table): any A returned value ends the call\n" ++
-                "---@return any result, string? err, string? text\n" ++
+                "---@return any result, string? err\n" ++
                 "function jig.tools.watch_raw(args, callback) end",
         ) != null,
     );
@@ -4773,7 +4772,7 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
             desc,
             "--- background defaults to true\n" ++
                 "---@param args? { msg?: string, background?: boolean }\n" ++
-                "---@return any result, string? err, string? text\n" ++
+                "---@return any result, string? err\n" ++
                 "function jig.tools.always_bg(args) end",
         ) != null,
     );
@@ -4835,7 +4834,7 @@ test "lua tool description lists lua-eligible built-in tools and stays compact" 
     const bash_return = std.mem.find(
         u8,
         desc,
-        "---@return jig.result.bash? result, string? err, string? text\nfunction jig.tools.bash(args) end",
+        "---@return jig.result.bash? result, string? err\nfunction jig.tools.bash(args) end",
     ) orelse return error.TestUnexpectedResult;
     const bash_param = std.mem.findLast(u8, desc[0..bash_return], "---@param args") orelse
         return error.TestUnexpectedResult;
@@ -4843,7 +4842,7 @@ test "lua tool description lists lua-eligible built-in tools and stays compact" 
     try testing.expect(std.mem.find(
         u8,
         desc,
-        "---@return jig.result.bash? result, string? err, string? text\nfunction jig.tools.job.wait(args) end",
+        "---@return jig.result.bash? result, string? err\nfunction jig.tools.job.wait(args) end",
     ) != null);
     try testing.expect(std.mem.find(u8, desc, "---@alias jig.result.read ") == null);
 
@@ -5382,7 +5381,9 @@ test "a lua script call of a tool whose background defaults to true runs as a jo
             ctx.show("nested-noise\n");
             const bg = if (ctx.call.background) "true" else "false";
             const text = arena.print("bg={s} args={s}", .{ bg, args_json }) catch "";
-            return tools.plainResult(arena, text, false);
+            var result = tools.plainResult(arena, text, false);
+            result.rest = text;
+            return result;
         }
     };
     const Sink = struct {
@@ -5435,7 +5436,8 @@ test "a lua script call of a tool whose background defaults to true runs as a jo
         \\local started, err = jig.tools.always_bg({ msg = "later" })
         \\assert(err == nil, tostring(err))
         \\assert(started.job == 1, "expected job id")
-        \\local _, werr, waited = jig.tools.job.wait({ id = started.job })
+        \\local waited
+        \\local _, werr = jig.tools.job.wait({ id = started.job }, function(text) waited = text end)
         \\assert(werr == nil, tostring(werr))
         \\return waited
         ,
@@ -5864,7 +5866,7 @@ test "lua tool keeps parent call_id on child calls when no nested reporter is at
     ctx.call.nested = null;
 
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
-        .script = "local _, err, text = jig.tools.probe_id{} assert(err == nil) return text",
+        .script = "local id, err = jig.tools.probe_id{} assert(err == nil) return id",
     }, .{});
     const res = registry.call(ctx, dir.arena(), "lua", args);
     try testing.expect(!res.is_error);
@@ -6187,9 +6189,10 @@ test "lua tool rejects non-finite or negative timeouts, guards backtracking patt
         .script = .{ .value =
         \\local total = 0
         \\for i = 1, 80 do
-        \\  local det, err, text = jig.tools.big_blob({ i = i, pad = string.rep("z", 4096) })
+        \\  local det, err = jig.tools.big_blob({ i = i, pad = string.rep("z", 4096) }, function(text)
+        \\    total = total + #text
+        \\  end)
         \\  assert(err == nil and #det.pad == 8192, tostring(err))
-        \\  total = total + #text
         \\end
         \\return total
         },
@@ -7144,13 +7147,13 @@ test "lua tool passes each value of a call to its callback until the callback re
     const cases = [_]struct { script: []const u8, text: []const u8, stopped: u32 = 0, is_error: bool = false }{
         .{ .script =
         \\local seen = {}
-        \\local value, err, text = jig.tools.count({}, function(item)
+        \\local value, err = jig.tools.count({}, function(item)
         \\  seen[#seen + 1] = item.n
         \\  if item.n == 3 then return { total = #seen } end
         \\end)
-        \\return value.total, err, text
-        , .text = "3\n{\"total\":3}" },
-        .{ .script = "return jig.tools.count({ last = 2 }, function() end)", .text = "counted\ncounted" },
+        \\return value.total, err
+        , .text = "3" },
+        .{ .script = "return jig.tools.count({ last = 2 }, function() end)", .text = "counted" },
         .{ .script = "return (jig.tools.count({}, function() return false end))", .text = "false" },
         .{ .script = "return (jig.tools.count({ last = 1 }, nil))", .text = "no callback" },
         .{ .script =
@@ -7169,9 +7172,10 @@ test "lua tool passes each value of a call to its callback until the callback re
         \\return err
         , .text = "the callback must be a function" },
         .{ .script =
-        \\local _, err = jig.tools.echo({}, print)
-        \\return err
-        , .text = "echo does not accept a callback" },
+        \\local out
+        \\jig.tools.echo({}, function(value) out = value end)
+        \\return out
+        , .text = "{}" },
         .{ .script =
         \\local _, err = jig.tools.count({ background = true }, print)
         \\return err
@@ -7196,6 +7200,32 @@ test "lua tool passes each value of a call to its callback until the callback re
         try testing.expect(!out.is_error);
         try testing.expectEqual(case.stopped, counting.stopped.load(.monotonic));
     }
+}
+
+test "calls in jig.parallel do not pass their output to the script's caller" {
+    const Passed = struct {
+        fn pass(ctx: *anyopaque, _: []const u8) tools.Callback.Answer {
+            const count: *std.atomic.Value(u32) = @ptrCast(@alignCast(ctx));
+            _ = count.fetchAdd(1, .monotonic);
+            return .more;
+        }
+    };
+    var dir: tools.TestDir = try .init(testing.io);
+    defer dir.deinit();
+    const arena = dir.arena();
+    var counting: Counting = .{};
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(counting.tool());
+    const registry = builder.registry();
+    var passed: std.atomic.Value(u32) = .init(0);
+    var ctx = dir.context();
+    ctx.runtime = .{ .tools = .{ .registry = &registry } };
+    ctx.call.callback = .{ .ctx = &passed, .call = Passed.pass };
+    const out = try execute(ctx, arena, .{ .script = .{
+        .value = "jig.parallel(function() jig.tools.count({ last = 2 }) end)",
+    } });
+    try testing.expect(!out.is_error);
+    try testing.expectEqual(0, passed.load(.monotonic));
 }
 
 test "lua tool frees the calls with callbacks that a script made" {

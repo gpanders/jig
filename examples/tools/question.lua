@@ -58,7 +58,7 @@ jig.tool {
     required = { "questions" },
   },
 
-  execute = function(_, args)
+  execute = function(ctx, args)
     local answers = ask(args.questions)
     if not answers then return nil, "The user did not answer." end
 
@@ -84,7 +84,8 @@ jig.tool {
       local prompt = (question.question or ""):gsub(":%s*$", "")
       lines[#lines + 1] = string.format("%s: %s", prompt, table.concat(chosen, ", "))
     end
-    return { count = #items, items = items }, nil, table.concat(lines, "\n")
+    ctx.output(table.concat(lines, "\n"))
+    return { count = #items, items = items }
   end,
 
   rendercall = function(_, args)
@@ -96,10 +97,10 @@ jig.tool {
   end,
 
   renderresult = function(_, result)
-    if type(result.result) ~= "table" then return nil, result.text end
+    if type(result.result) ~= "table" then return nil, result.output end
     local summary = string.format("%d answered", result.result.count)
     local items = result.result.items
-    if type(items) ~= "table" or #items == 0 then return summary, result.text end
+    if type(items) ~= "table" or #items == 0 then return summary, result.output end
 
     local spans = {}
     for i, item in ipairs(items) do
