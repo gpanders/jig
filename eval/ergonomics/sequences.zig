@@ -89,6 +89,61 @@ test "status batching does not blind recovery, repeated failures, or parallel co
     try std.testing.expectEqual(1, repeated);
 }
 
+test "recovery tracks batched turns and non-path tools and repeated_range survives bash" {
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    const session: Session = .{
+        .turns = &.{
+            .{ .id = 0, .model = "m", .time = 10, .tokens = 100, .count = 2 },
+            .{ .id = 1, .model = "m", .time = 20, .tokens = 200, .count = 2 },
+            .{ .id = 2, .model = "m", .time = 30, .tokens = 300, .count = 2 },
+        },
+        .calls = &.{
+            .{
+                .turn = 0,
+                .id = "r0",
+                .name = "read",
+                .input = .{ .path = "f.zig", .offset = 1, .limit = 50 },
+                .failed = false,
+            },
+            .{ .turn = 0, .id = "e0", .name = "edit", .input = .{ .path = "g.zig" }, .failed = true },
+            .{ .turn = 1, .id = "b1", .name = "bash", .input = .{ .command = "rg foo" }, .failed = false },
+            .{ .turn = 1, .id = "l1", .name = "lua", .failed = true },
+            .{
+                .turn = 2,
+                .id = "r2",
+                .name = "read",
+                .input = .{ .path = "f.zig", .offset = 1, .limit = 50 },
+                .failed = false,
+            },
+            .{ .turn = 2, .id = "e2", .name = "edit", .input = .{ .path = "g.zig" }, .failed = false },
+            .{ .turn = 2, .id = "l2", .name = "lua", .failed = false },
+        },
+    };
+    var list: Episode.List = .empty;
+    try detect(a, session, &list);
+    var edit_recovered = false;
+    var lua_recovered = false;
+    var repeated_ranges: usize = 0;
+    for (list.items) |item| {
+        if (item.kind == .recovery and std.mem.eql(u8, item.call.id, "e0")) {
+            try std.testing.expectEqual(.direct, item.outcome);
+            try std.testing.expectEqual(2, item.distance.?);
+            edit_recovered = true;
+        }
+        if (item.kind == .recovery and std.mem.eql(u8, item.call.id, "l1")) {
+            try std.testing.expectEqual(.direct, item.outcome);
+            try std.testing.expectEqual(1, item.distance.?);
+            lua_recovered = true;
+        }
+        if (item.kind == .repeated_range) repeated_ranges += 1;
+    }
+    try std.testing.expect(edit_recovered);
+    try std.testing.expect(lua_recovered);
+    try std.testing.expectEqual(1, repeated_ranges);
+}
+
 fn samePath(a: Session.Call, b: Session.Call) bool {
     return a.input.path.len != 0 and std.mem.eql(u8, a.input.path, b.input.path);
 }
@@ -103,23 +158,21 @@ fn continuation(a: Session.Call, b: Session.Call) bool {
     return offset == b.input.offset;
 }
 
-pub fn detect(arena: std.mem.Allocator, session: Session, out: *Episode.List) !void {
-    const work_counts = try arena.alloc(u32, session.turns.len);
-    @memset(work_counts, 0);
-    for (session.calls) |call| {
-        if (call.parent == null and !call.isUi()) work_counts[call.turn] += 1;
-    }
+const max_recovery_turns: u32 = 6;
+const max_repeated_range_turns: u32 = 10;
 
+pub fn detect(arena: std.mem.Allocator, session: Session, out: *Episode.List) !void {
     const ReadState = struct { call: Session.Call, chain: u32 };
     var reads: std.StringHashMapUnmanaged(ReadState) = .empty;
     var ranges: std.StringHashMapUnmanaged(Session.Call) = .empty;
     var previous: ?Session.Call = null;
     for (session.calls, 0..) |call, i| {
         if (call.parent != null or call.isUi()) continue;
-        if (call.failed == true) try recovery(arena, session, work_counts, out, i);
+        if (call.failed == true) try recovery(arena, session, out, i);
         if (call.is("read") and call.input.path.len > 0) {
             if (ranges.get(call.input.path)) |prior| {
-                if (prior.input.offset == call.input.offset and prior.input.limit == call.input.limit)
+                if (call.turn >= prior.turn and call.turn - prior.turn <= max_repeated_range_turns and
+                    prior.input.offset == call.input.offset and prior.input.limit == call.input.limit)
                     try Episode.add(arena, out, .repeated_range, call, 1);
             }
             try ranges.put(arena, call.input.path, call);
@@ -133,7 +186,7 @@ pub fn detect(arena: std.mem.Allocator, session: Session, out: *Episode.List) !v
             try reads.put(arena, call.input.path, .{ .call = call, .chain = chain });
         } else if (call.is("write") or call.is("edit")) {
             _ = ranges.remove(call.input.path);
-        } else if (call.is("bash") or call.is("lua")) ranges.clearRetainingCapacity();
+        }
         if (previous) |prior| {
             if (prior.failed == true and call.failed == true and prior.is(call.name) and
                 (samePath(prior, call) or std.mem.eql(u8, prior.args, call.args)))
@@ -146,25 +199,28 @@ pub fn detect(arena: std.mem.Allocator, session: Session, out: *Episode.List) !v
 fn recovery(
     arena: std.mem.Allocator,
     session: Session,
-    work_counts: []const u32,
     out: *Episode.List,
     index: usize,
 ) !void {
     const call = session.calls[index];
     try Episode.add(arena, out, .recovery, call, 1);
     const item = &out.items[out.items.len - 1];
-    if (call.input.path.len == 0 or work_counts[call.turn] != 1) return;
+    const has_path = call.input.path.len > 0;
     var read = false;
     var count: u32 = 0;
     for (session.calls[index + 1 ..]) |next| {
         if (next.parent != null or next.isUi()) continue;
+        if (next.turn > call.turn + max_recovery_turns) return;
+        if (next.turn == call.turn) continue;
         count += 1;
-        if (!samePath(call, next) or work_counts[next.turn] != 1) return;
-        if (next.is("read") and call.is("edit")) {
-            read = true;
-            continue;
+        if (has_path) {
+            if (!samePath(call, next)) continue;
+            if (next.is("read") and call.is("edit")) {
+                read = true;
+                continue;
+            }
         }
-        if (!call.is(next.name) or next.failed == null) return;
+        if (!call.is(next.name) or next.failed == null) continue;
         item.distance = next.turn - call.turn;
         item.calls = count;
         item.outcome = if (next.failed == true) .unresolved else if (read) .after_read else .direct;
@@ -176,5 +232,5 @@ fn recovery(
         item.tokens = total;
         return;
     }
-    if (!session.partial) item.outcome = .unresolved;
+    if (has_path and !session.partial) item.outcome = .unresolved;
 }

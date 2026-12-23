@@ -63,8 +63,10 @@ time in the second group). A split and a grouping are mutually exclusive.
 `--episodes` prints local references. Inspect the referenced journal records
 locally. Script and result text matches are heuristics. A literal describe
 call in the parent script does not prove execution order. Recovery estimates
-use single-call turns on the same path. An unrelated call or missing result
-can make the outcome unknown. A background launch alone does not prove
+scan up to six turns ahead for the next call to the same tool (and the same
+path when the failed call has one), allowing batched turns and intervening
+calls. Missing retries or non-path tools without a retry leave the outcome
+unknown. A background launch alone does not prove
 completion. Compare similar cohorts. Historical differences do not establish
 causation.
 

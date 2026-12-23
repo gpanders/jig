@@ -25,6 +25,9 @@ pub const Kind = enum {
     catalog,
     cd_prefix,
     cwd,
+    truncated,
+    wait_timeout,
+    bash_sleep,
     read_limit,
     read_default,
     edit_size,
@@ -36,6 +39,7 @@ pub const Kind = enum {
     pub fn affected(self: Kind) bool {
         return switch (self) {
             .domain, .aborted, .unknown_failure, .cwd, .cd_prefix, .read_limit, .read_default, .edit_size => false,
+            .truncated, .wait_timeout, .bash_sleep => false,
             .recovery, .work, .batch, .nested, .described => false,
             else => true,
         };

@@ -29,6 +29,7 @@ pub fn detect(arena: std.mem.Allocator, session: Session, out: *Episode.List) !v
         const args = call.input;
         if (call.parent != null) {
             try Episode.add(arena, out, .nested, call, 1);
+            if (isTruncated(call)) try Episode.add(arena, out, .truncated, call, 1);
             if (isDescribed(described_tools, call.name)) {
                 try Episode.add(arena, out, .described, call, 1);
                 if (call.failed == true) try Episode.add(arena, out, .described_error, call, 1);
@@ -36,6 +37,10 @@ pub fn detect(arena: std.mem.Allocator, session: Session, out: *Episode.List) !v
             continue;
         }
         if (call.isUi()) continue;
+        if (isTruncated(call)) try Episode.add(arena, out, .truncated, call, 1);
+        if (call.is("job__wait") and call.failed == false and
+            std.mem.find(u8, call.text, "is still running after waiting ") != null)
+            try Episode.add(arena, out, .wait_timeout, call, 1);
         if (call.is("lua")) {
             try recordDescribed(arena, &described_tools, args.script);
             if (catalog(args.script)) discovery[call.turn] += 1;
@@ -50,8 +55,10 @@ pub fn detect(arena: std.mem.Allocator, session: Session, out: *Episode.List) !v
         if (call.is("edit")) try Episode.add(arena, out, .edit_size, call, args.edits.len);
         if (call.is("bash")) {
             if (args.cwd != null) try Episode.add(arena, out, .cwd, call, 1);
-            if (std.mem.startsWith(u8, std.mem.trimStart(u8, args.command, " \t"), "cd "))
+            if (isAvoidableCdPrefix(args.command))
                 try Episode.add(arena, out, .cd_prefix, call, 1);
+            if (hasBashSleep(args.command))
+                try Episode.add(arena, out, .bash_sleep, call, 1);
         }
     }
     var last: ?u32 = null;
@@ -102,6 +109,46 @@ fn recordDescribed(
             try seen.put(arena, wire, {});
         }
     }
+}
+
+fn isAvoidableCdPrefix(command: []const u8) bool {
+    const trimmed = std.mem.trimStart(u8, command, " \t");
+    if (!std.mem.startsWith(u8, trimmed, "cd ")) return false;
+    const target = std.mem.trimStart(u8, trimmed[3..], " \t");
+    if (target.len == 0) return false;
+    if (target[0] == '$') return false;
+    if ((target[0] == '"' or target[0] == '\'') and target.len > 1 and target[1] == '$') return false;
+    return true;
+}
+
+fn isTruncated(call: Session.Call) bool {
+    if (call.is("read")) {
+        if (call.parsed and call.input.limit != null) return false;
+        return call.facts.truncated == true or std.mem.find(u8, call.text, "[continue with offset=") != null;
+    }
+    const text = call.text;
+    if (text.len == 0) return false;
+    return std.mem.find(u8, text, "earlier bytes omitted") != null or
+        std.mem.find(u8, text, "[earlier output omitted;") != null or
+        std.mem.find(u8, text, "[output truncated;") != null or
+        std.mem.find(u8, text, "\"_truncated\"") != null or
+        std.mem.find(u8, text, "Response too large") != null or
+        std.mem.find(u8, text, "exceeded supported limits") != null;
+}
+
+fn hasBashSleep(command: []const u8) bool {
+    var i: usize = 0;
+    while (i < command.len) : (i += 1) {
+        if (!std.mem.startsWith(u8, command[i..], "sleep ")) continue;
+        if (i > 0) {
+            const prev = command[i - 1];
+            if (prev != ' ' and prev != '\t' and prev != '\n' and prev != ';' and prev != '&' and prev != '|')
+                continue;
+        }
+        const rest = std.mem.trimStart(u8, command[i + 6 ..], " \t");
+        if (rest.len > 0 and std.ascii.isDigit(rest[0])) return true;
+    }
+    return false;
 }
 
 fn isDescribed(seen: std.StringHashMapUnmanaged(void), name: []const u8) bool {
@@ -166,4 +213,76 @@ test "status batching preserves catalog/poll turns and cross-turn describe assoc
     try std.testing.expectEqual(1, catalogs);
     try std.testing.expectEqual(1, polls);
     try std.testing.expectEqual(1, described_calls);
+}
+
+test "cd_prefix skips shell variables and activity records truncated, wait_timeout, and bash_sleep" {
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    const session: Session = .{
+        .turns = &.{
+            .{ .id = 0, .model = "m", .time = 1, .count = 4 },
+        },
+        .calls = &.{
+            .{
+                .turn = 0,
+                .id = "b0",
+                .name = "bash",
+                .input = .{ .command = "cd $TMPDIR && ls" },
+                .parsed = true,
+                .failed = false,
+            },
+            .{
+                .turn = 0,
+                .id = "b1",
+                .name = "bash",
+                .input = .{ .command = "cd ~/proj && sleep 5 && echo ok" },
+                .parsed = true,
+                .failed = false,
+                .text = "[12000 earlier bytes omitted]\nok",
+            },
+            .{
+                .turn = 0,
+                .id = "w0",
+                .name = "job__wait",
+                .parsed = true,
+                .failed = false,
+                .text = "[job 3 is still running after waiting 30s]",
+            },
+            .{
+                .turn = 0,
+                .id = "r0",
+                .name = "read",
+                .input = .{ .path = "a.zig", .limit = 50 },
+                .parsed = true,
+                .failed = false,
+                .facts = .{ .recorded = true, .truncated = true },
+            },
+            .{
+                .turn = 0,
+                .id = "m0",
+                .name = "api__list",
+                .parent = "l0",
+                .failed = true,
+                .text = "Response too large: over limit",
+            },
+        },
+    };
+    var list: Episode.List = .empty;
+    try detect(a, session, &list);
+    var cd_prefixes: usize = 0;
+    var truncated: usize = 0;
+    var wait_timeouts: usize = 0;
+    var bash_sleeps: usize = 0;
+    for (list.items) |item| switch (item.kind) {
+        .cd_prefix => cd_prefixes += 1,
+        .truncated => truncated += 1,
+        .wait_timeout => wait_timeouts += 1,
+        .bash_sleep => bash_sleeps += 1,
+        else => {},
+    };
+    try std.testing.expectEqual(1, cd_prefixes);
+    try std.testing.expectEqual(2, truncated);
+    try std.testing.expectEqual(1, wait_timeouts);
+    try std.testing.expectEqual(1, bash_sleeps);
 }

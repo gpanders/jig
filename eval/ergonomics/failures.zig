@@ -93,6 +93,54 @@ test "classify detects capitalized MCP invalid arguments, lua nil-index, and leg
     try std.testing.expectEqual(.aborted, classify(legacy_abort).?);
 }
 
+test "classify detects Pydantic validation errors, read FileNotFound as domain, core stop, and lua eof syntax" {
+    const pydantic: Session.Call = .{
+        .name = "api__search",
+        .turn = 0,
+        .id = "a",
+        .parent = "p",
+        .failed = true,
+        .text = "1 validation error for search\nquery: Field required",
+    };
+    try std.testing.expectEqual(.invalid_args, classify(pydantic).?);
+
+    const missing: Session.Call = .{
+        .name = "read",
+        .turn = 0,
+        .id = "b",
+        .failed = true,
+        .text = "/repo/BUILD.bazel: FileNotFound",
+    };
+    try std.testing.expectEqual(.domain, classify(missing).?);
+
+    const is_dir: Session.Call = .{
+        .name = "read",
+        .turn = 0,
+        .id = "c",
+        .failed = true,
+        .text = "/repo/src: IsDir",
+    };
+    try std.testing.expectEqual(.domain, classify(is_dir).?);
+
+    const stopped: Session.Call = .{
+        .name = "lua",
+        .turn = 0,
+        .id = "d",
+        .failed = true,
+        .text = "result unknown: the core stopped",
+    };
+    try std.testing.expectEqual(.aborted, classify(stopped).?);
+
+    const eof_syntax: Session.Call = .{
+        .name = "lua",
+        .turn = 0,
+        .id = "e",
+        .failed = true,
+        .text = "script:13: '}' expected (to close '{' at line 883) near '='",
+    };
+    try std.testing.expectEqual(.lua_syntax, classify(eof_syntax).?);
+}
+
 const has = std.mem.find;
 
 fn hasIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -129,20 +177,27 @@ pub fn classify(call: Session.Call) ?Episode.Kind {
         .aborted, .stopped => .aborted,
     };
     const text = call.text;
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (std.mem.eql(u8, trimmed, "interrupted") or
+        std.mem.eql(u8, trimmed, "result unknown: the core stopped")) return .aborted;
     if (!call.facts.recorded) {
         if (has(u8, text, "aborted by user") != null or has(u8, text, "stopped by user") != null) return .aborted;
         if (has(u8, text, "timed out") != null) return .timeout;
     }
     if (has(u8, text, "unknown tool") != null or has(u8, text, "did not offer") != null) return .unknown_tool;
-    if (hasIgnoreCase(text, "invalid arguments")) return .invalid_args;
+    if (hasIgnoreCase(text, "invalid arguments") or hasIgnoreCase(text, "validation error")) return .invalid_args;
     if (call.is("bash")) {
         if ((call.facts.code orelse 0) != 0 or has(u8, text, "exit code") != null) return .domain;
         return .unknown_failure;
     }
-    if (call.is("read") and has(u8, text, "past the last line") != null) return .past_eof;
+    if (call.is("read")) {
+        if (has(u8, text, "past the last line") != null) return .past_eof;
+        if (has(u8, text, ": FileNotFound") != null or has(u8, text, ": IsDir") != null) return .domain;
+    }
     if (call.is("lua")) {
         if (has(u8, text, "call a nil value") != null or has(u8, text, "index a nil value") != null) return .lua_nil;
-        if (has(u8, text, "syntax") != null or has(u8, text, "near '") != null) return .lua_syntax;
+        if (has(u8, text, "syntax") != null or has(u8, text, "near '") != null or
+            has(u8, text, "near <eof>") != null or has(u8, text, "' expected") != null) return .lua_syntax;
     }
     if (call.is("edit") and has(u8, text, "edit ") != null) return .edit_abort;
     if (std.mem.startsWith(u8, text, "not run:")) return .harness;
