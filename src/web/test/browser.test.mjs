@@ -1318,3 +1318,22 @@ test("SSE reconnect preserves the visible transcript, scroll position, and open 
   assert.equal(after.jump, "↓ Jump to bottom");
   assert.equal(after.openTools, 1);
 });
+
+test("footer status line shows a ticking elapsed counter while a run has an activity", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, "$ sleep 30")`);
+  await until(`document.querySelector('footer .status.working') && document.querySelector('.tool .actions button[aria-label="Stop"]')`);
+
+  const first = await evaluate(`document.querySelector('footer .status.working')?.textContent.trim() ?? ""`);
+  assert.match(first, /^.+ · \d+s$/, `expected activity with elapsed time, got: ${JSON.stringify(first)}`);
+  const firstSeconds = Number(first.match(/ · (\d+)s$/)[1]);
+
+  await until(`(() => {
+    const text = document.querySelector('footer .status.working')?.textContent.trim() ?? "";
+    const match = text.match(/ · (\\d+)s$/);
+    return match != null && Number(match[1]) > ${firstSeconds};
+  })()`);
+
+  await evaluate(`document.querySelector('.tool .actions button[aria-label="Stop"]').click()`);
+  await until(`document.querySelector('footer .status')?.textContent.trim() === "Ready"`);
+});

@@ -2,8 +2,9 @@
   import Composer from "./Composer.svelte";
   import Jobs from "./Jobs.svelte";
   import { usePane } from "../context.ts";
+  import { statusLine } from "../live.ts";
   import { cancelReload, reloadAll } from "../stream.ts";
-  import { formatElapsed, ticker } from "../time.svelte.ts";
+  import { ticker } from "../time.svelte.ts";
 
   const pane = usePane();
   const feed = $derived(pane.feed);
@@ -14,7 +15,7 @@
   const waiting = $derived(retry?.next_attempt_ms != null);
   const started = $derived(run.started_ms);
   const retryClock = ticker(() => waiting, 250);
-  const runClock = ticker(() => feed.running && !run.waiting && !run.activity);
+  const runClock = ticker(() => !connection.line && started != null);
 
   const retryText = $derived.by(() => {
     if (!retry) return "";
@@ -26,21 +27,7 @@
     return retry.reason ? `${head}: ${retry.reason}` : head;
   });
 
-  const line = $derived.by(() => {
-    if (connection.line) return connection.line;
-    if (run.waiting) return { text: run.waiting, kind: "blocked" };
-    if (run.activity) {
-      const { text, progress } = run.activity;
-      return { text: progress == null ? text : `${text} ${progress}%`, kind: "working" };
-    }
-    if (feed.running) {
-      return {
-        text: started != null ? `Working · ${formatElapsed(runClock.now - started)}` : "Working",
-        kind: "working",
-      };
-    }
-    return { text: "Ready", kind: "" };
-  });
+  const line = $derived(statusLine(connection.line, run, feed.running, runClock.now));
 </script>
 
 <footer>
@@ -77,7 +64,7 @@
   }
   .restart span { flex: 1; min-width: 0; color: var(--warning); }
   .restart button { font-size: var(--smaller); padding: 2px 8px; flex-shrink: 0; }
-  .status { display: flex; gap: 8px; align-items: center; min-height: 22px; font-size: var(--smaller); color: var(--muted); }
+  .status { display: flex; gap: 8px; align-items: center; min-height: 22px; font-size: var(--smaller); font-variant-numeric: tabular-nums; color: var(--muted); }
   .status.working { color: var(--accent); }
   .status.blocked { color: var(--warning); }
   .spinner {

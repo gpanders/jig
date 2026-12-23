@@ -1,5 +1,6 @@
 import type { Agent, Retry } from "$protocol";
 import type { LiveState, LiveStatus } from "$proxy";
+import { formatElapsed } from "./time.svelte.ts";
 
 export const liveTitles: Record<LiveState, string> = {
   working: "Working",
@@ -96,4 +97,27 @@ export function agentHint(agent: Agent, run: AgentRun, hasJobs = false): string 
   const parts = [agent.parent ? agent.id : "main", stateLabel(agentState(run, hasJobs))];
   if (live.activity) parts.push(live.activity);
   return parts.join(" · ");
+}
+
+/** The footer status line for one pane, including elapsed time while a run is active. */
+export function statusLine(
+  connectionLine: { text: string; kind: string } | null,
+  run: AgentRun,
+  running: boolean,
+  now: number,
+): { text: string; kind: string } {
+  if (connectionLine) return connectionLine;
+  const elapsed = run.started_ms != null ? formatElapsed(now - run.started_ms) : null;
+  if (run.waiting) {
+    return { text: elapsed ? `${run.waiting} · ${elapsed}` : run.waiting, kind: "blocked" };
+  }
+  if (run.activity) {
+    const { text, progress } = run.activity;
+    const label = progress == null ? text : `${text} ${progress}%`;
+    return { text: elapsed ? `${label} · ${elapsed}` : label, kind: "working" };
+  }
+  if (running) {
+    return { text: elapsed ? `Working · ${elapsed}` : "Working", kind: "working" };
+  }
+  return { text: "Ready", kind: "" };
 }

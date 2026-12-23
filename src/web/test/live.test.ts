@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { agentHint, agentState, highestProgramState, idleRun, liveOf, programStatusOf, stateLabel } from "../src/live.ts";
+import { agentHint, agentState, highestProgramState, idleRun, liveOf, programStatusOf, stateLabel, statusLine } from "../src/live.ts";
 
 const running = { ...idleRun, started_ms: 1 };
 const reading = { ...running, activity: { text: "Reading", progress: null } };
@@ -47,4 +47,38 @@ test("programStatusOf maps live state and unread replies with blocked > working 
   assert.equal(highestProgramState(["done", "error"]), "error");
   assert.equal(highestProgramState(["error", "working"]), "working");
   assert.equal(highestProgramState(["working", "blocked"]), "blocked");
+});
+
+test("statusLine appends elapsed run time to activity, waiting, and fallback working labels", () => {
+  const started = 10_000;
+  const now = started + 65_000;
+  assert.deepEqual(statusLine({ text: "reconnecting", kind: "" }, { ...running, started_ms: started }, true, now), {
+    text: "reconnecting",
+    kind: "",
+  });
+  assert.deepEqual(statusLine(null, idleRun, false, now), { text: "Ready", kind: "" });
+  assert.deepEqual(statusLine(null, { ...running, started_ms: started }, true, now), {
+    text: "Working · 1m 05s",
+    kind: "working",
+  });
+  assert.deepEqual(statusLine(null, { ...reading, started_ms: started }, true, now), {
+    text: "Reading · 1m 05s",
+    kind: "working",
+  });
+  assert.deepEqual(
+    statusLine(null, { ...running, started_ms: started, activity: { text: "Compacting", progress: 40 } }, true, now),
+    { text: "Compacting 40% · 1m 05s", kind: "working" },
+  );
+  assert.deepEqual(
+    statusLine(null, { ...reading, started_ms: started, waiting: "Waiting for review" }, true, now),
+    { text: "Waiting for review · 1m 05s", kind: "blocked" },
+  );
+  assert.deepEqual(
+    statusLine(null, { ...idleRun, waiting: "Waiting for review" }, false, now),
+    { text: "Waiting for review", kind: "blocked" },
+  );
+  assert.deepEqual(
+    statusLine(null, { ...idleRun, activity: { text: "Loading", progress: null } }, false, now),
+    { text: "Loading", kind: "working" },
+  );
 });
