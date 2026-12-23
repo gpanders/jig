@@ -6,7 +6,6 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 const content = @import("../protocol/content.zig");
-const protocol = @import("../protocol/protocol.zig");
 const Journal = @import("Journal.zig");
 
 /// The directory that holds the session directories of all projects.
@@ -1083,12 +1082,10 @@ fn summarizeFileWithStat(
         } else if (std.mem.eql(u8, kind, "var") and complete) {
             var var_arena: std.heap.ArenaAllocator = .init(gpa);
             defer var_arena.deinit();
-            if (Journal.parseLine(
-                struct { name: []const u8, value: protocol.Json = .{} },
-                var_arena.allocator(),
-                line.written(),
-            )) |parsed| {
-                try Journal.putVarEntry(gpa, &var_map, parsed.name, parsed.value.text);
+            if (Journal.parseLine(Journal.Var, var_arena.allocator(), line.written())) |parsed| {
+                if (parsed.scope == .session) {
+                    try Journal.putVarEntry(gpa, &var_map, parsed.name, parsed.value.text);
+                }
             } else |_| {}
         }
     }
@@ -2031,9 +2028,10 @@ test "list returns persisted session vars from plain and sealed journals" {
     const sid = "20260102T060000-abcdef03";
     try j.create(io, dir, sid, proj);
     _ = try j.user(.{ .text = "hi" }, 10);
-    try j.setVar("project", "\"/repo\"");
-    try j.setVar("ephemeral", "true");
-    try j.setVar("ephemeral", null);
+    try j.setVar(.session, "project", "\"/repo\"");
+    try j.setVar(.session, "ephemeral", "true");
+    try j.setVar(.session, "ephemeral", null);
+    try j.setVar(.agent, "phase", "1");
     j.close();
 
     const plain_items = try list(testing.allocator, io, state, proj);

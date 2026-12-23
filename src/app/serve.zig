@@ -1677,6 +1677,7 @@ pub fn runCore(init: std.process.Init, options: CoreSetup) !void {
         .events = options.events,
         .vars = if (options.host) |host| &host.vars else null,
         .initial_vars = if (options.earlier.*) |loaded_session| loaded_session.vars else "",
+        .initial_agent_vars = if (options.earlier.*) |loaded_session| loaded_session.agent_vars else "",
         .initial_surfaces = if (options.earlier.*) |loaded_session| loaded_session.surfaces else &.{},
         .restart_jobs = if (options.earlier.*) |loaded_session| loaded_session.restart_jobs else &.{},
         .caller = if (options.host) |host| host.caller() else null,

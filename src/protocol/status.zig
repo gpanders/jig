@@ -39,6 +39,9 @@ pub const Status = struct {
     jobs: usize = 0,
     /// The JSON text of each value that extensions published, by name.
     vars: std.array_hash_map.String([]const u8) = .empty,
+    /// The agent's own values, encoded like `vars`. They take precedence
+    /// over `vars`.
+    agent_vars: std.array_hash_map.String([]const u8) = .empty,
 
     pub const Context = struct {
         /// How many tokens the conversation holds.

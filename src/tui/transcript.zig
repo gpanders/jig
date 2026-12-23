@@ -648,6 +648,7 @@ pub const Transcript = struct {
             .models,
             .usage,
             .vars,
+            .agent_vars,
             .actions,
             .dialog_opened,
             .dialog_closed,

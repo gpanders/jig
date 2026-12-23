@@ -12,6 +12,9 @@ const transcripts = @import("transcript.zig");
 
 const Feed = @This();
 
+/// The JSON text of values that the core published, by name. Both are owned.
+pub const Vars = std.array_hash_map.String([]const u8);
+
 /// The id of the agent. Empty for the feed that follows the session's root. Owned.
 agent: []const u8 = "",
 /// Non-null when this feed displays a persistent session surface instead of an agent transcript. Owned.
@@ -26,6 +29,8 @@ activity: ui_status.ActivityDisplay = .{},
 failure: ?[]u8 = null,
 /// The agent's usage, as the core sent it last.
 usage: ?protocol.Message = null,
+/// The values that the core published for the agent.
+vars: Vars = .empty,
 /// The actions of the core that the agent can run now, as the core sent
 /// them last.
 available: ?protocol.Message = null,
@@ -73,9 +78,19 @@ pub fn destroy(self: *Feed, gpa: std.mem.Allocator) void {
     self.queued.deinit(gpa);
     if (self.failure) |text| gpa.free(text);
     if (self.usage) |message| message.deinit(gpa);
+    clearVars(gpa, &self.vars);
+    self.vars.deinit(gpa);
     if (self.available) |message| message.deinit(gpa);
     actions.freeList(gpa, self.hints);
     gpa.destroy(self);
+}
+
+pub fn clearVars(gpa: std.mem.Allocator, vars: *Vars) void {
+    for (vars.keys(), vars.values()) |name, text| {
+        gpa.free(name);
+        gpa.free(text);
+    }
+    vars.clearRetainingCapacity();
 }
 
 pub fn freeQueued(gpa: std.mem.Allocator, item: transcripts.Queued) void {

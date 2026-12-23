@@ -347,6 +347,9 @@ pub const Core = struct {
         actions_changed,
         /// Extensions published values.
         published,
+        /// The variables of the agent with this id, which the loop owns,
+        /// changed.
+        agent_published: []const u8,
         /// Session surfaces changed and should be journaled and broadcast.
         surfaces_changed,
         /// Resumes interrupted or paused runs after startup finishes. Payload
@@ -779,6 +782,8 @@ pub const Core = struct {
         vars: ?*Vars = null,
         /// Persisted variables loaded from a resumed journal as a JSON object.
         initial_vars: []const u8 = "",
+        /// The root agent's persisted variables, encoded like `initial_vars`.
+        initial_agent_vars: []const u8 = "",
         /// Persisted surfaces loaded from a resumed journal before artifact hydration.
         initial_surfaces: []const Journal.LoadedSurface = &.{},
         /// Runs the functions of extension actions.
@@ -1060,6 +1065,7 @@ pub const Core = struct {
             .history = options.history.toMultiArrayList(),
             .next_id = Session.nextId(options.history, options.journal),
             .journal = options.journal,
+            .vars = .init(gpa, io),
             .memory = .init(gpa),
             .selection = if (options.model) |index| .{
                 .model = @intCast(index),
@@ -1067,6 +1073,8 @@ pub const Core = struct {
                 .wanted = options.level,
             } else .{ .model = null, .level = options.level, .wanted = options.level },
         };
+        errdefer self.root.vars.deinit();
+        try self.root.vars.seedFromJson(options.initial_agent_vars);
         self.root.agent_used = try meter.cloneUsed(gpa, options.used);
         errdefer meter.freeUsed(gpa, &self.root.agent_used);
         self.root.used = used;
@@ -1457,6 +1465,60 @@ pub const Core = struct {
             break :blk id_copy;
         };
         self.events.putUncancelable(self.io, .{ .titled = id }) catch unreachable;
+    }
+
+    /// Sets the variable `name` of `agent` to the JSON text `json`, or removes
+    /// it when `json` is null. `persist` saves the value in the agent's
+    /// journal. Does nothing when no agent has that id. Safe from any task.
+    pub fn setAgentVar(
+        self: *Core,
+        agent: []const u8,
+        name: []const u8,
+        json: ?[]const u8,
+        persist: bool,
+    ) error{OutOfMemory}!void {
+        const id = blk: {
+            const status_guard = self.status_lock.lock(self.io);
+            defer status_guard.unlock(self.io);
+            const session = self.sessionWith(agent) orelse return;
+            const id_copy = try self.gpa.dupe(u8, session.agentId());
+            errdefer self.gpa.free(id_copy);
+            try session.vars.set(name, json, persist);
+            break :blk id_copy;
+        };
+        self.events.putUncancelable(self.io, .{ .agent_published = id }) catch unreachable;
+    }
+
+    /// Returns a copy of `agent`'s variable `name` as JSON text, or null when
+    /// the agent has none. Safe from any task.
+    pub fn agentVar(
+        self: *Core,
+        gpa: std.mem.Allocator,
+        agent: []const u8,
+        name: []const u8,
+    ) error{OutOfMemory}!?[]u8 {
+        const status_guard = self.status_lock.lock(self.io);
+        defer status_guard.unlock(self.io);
+        const session = self.sessionWith(agent) orelse return null;
+        return session.vars.get(gpa, name);
+    }
+
+    /// Returns `agent`'s variables as a JSON object, or an empty string when
+    /// it has none. Safe from any task.
+    pub fn agentVars(self: *Core, gpa: std.mem.Allocator, agent: []const u8) error{OutOfMemory}![]u8 {
+        const status_guard = self.status_lock.lock(self.io);
+        defer status_guard.unlock(self.io);
+        const session = self.sessionWith(agent) orelse return gpa.alloc(u8, 0);
+        return session.vars.snapshot(gpa);
+    }
+
+    /// Returns the changes of `agent`'s variables since the last call, as
+    /// `Vars.changes` does. Safe from any task.
+    pub fn agentVarChanges(self: *Core, gpa: std.mem.Allocator, agent: []const u8) error{OutOfMemory}!?[]u8 {
+        const status_guard = self.status_lock.lock(self.io);
+        defer status_guard.unlock(self.io);
+        const session = self.sessionWith(agent) orelse return null;
+        return session.vars.changes(gpa);
     }
 
     /// Applies a pre-validated title and selection update to `agent` without posting a loop event.
@@ -2358,7 +2420,7 @@ pub const Core = struct {
             .dialog_opened => |open| open.dialog.deinit(self.gpa),
             .attached => |attached| attached.deinit(self.gpa),
             .ending => |ending| for (ending.prompts.items()) |prompt| prompt.deinit(self.gpa),
-            .chosen, .titled, .stop_agent => |agent| self.gpa.free(agent),
+            .chosen, .titled, .agent_published, .stop_agent => |agent| self.gpa.free(agent),
             .done,
             .job_safe_wait,
             .run,
@@ -5233,6 +5295,106 @@ test "persisted vars flush to the session journal and restore via initial_vars" 
     try probe.waitFor(.response, 1);
     const status_resp = probe.events.items[0].response;
     try testing.expectEqualStrings("{\"project\":\"/repo\"}", status_resp.outcome.result.status.vars.?.text);
+}
+
+test "agent variables reach the agent's subscribers, stay per agent, and persist in its journal" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var jobs: Jobs = .init(testing.allocator, io);
+        defer jobs.deinit();
+        var kinds: tools.agent.Agents = .{};
+        const registry = try agentRegistry(arena, &kinds);
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        options.jobs = &jobs;
+        var store: UnloadDir = try .init(io, &options, .immediately);
+        defer store.deinit();
+        const root_id = UnloadDir.sid;
+        const child_id = root_id ++ "/1";
+        const journal = try testing.allocator.create(Journal);
+        try journal.create(io, store.sessions, root_id, "/work");
+        options.journal = journal;
+
+        {
+            var harness: Harness = undefined;
+            try harness.initOptions(io, &.{
+                .{
+                    .calls = &.{toolCall("a", "agent__spawn", "{\"title\":\"one\",\"prompt\":\"hello\"}")},
+                    .finish = .tool_calls,
+                    .prompt = "go",
+                },
+                .{ .text = &.{"waiting"}, .prompt = "go" },
+                .{ .text = &.{"child reply"}, .prompt = "hello" },
+                .{ .text = &.{"noted"}, .prompt = "go" },
+            }, options);
+            defer harness.deinit();
+            harness.log.skip = protocol_testing.isActionState;
+            const core = harness.core;
+
+            try harness.submit("go");
+            try harness.script.waitForCount(4);
+            try harness.waitQuiescent(root_id);
+            try testing.expect(try harness.waitUnloaded(child_id, true));
+
+            try core.setAgentVar(root_id, "phase", "\"root\"", false);
+            try harness.log.waitFor(.agent_vars, 1);
+            try core.setAgentVar(child_id, "phase", "\"child\"", false);
+            try core.setAgentVar(child_id, "ticket", "\"T-1\"", true);
+            try core.setAgentVar(root_id, "ticket", "\"T-0\"", true);
+            try core.setAgentVar("nope", "phase", "1", true);
+            try harness.log.waitFor(.agent_vars, 2);
+            try testing.expectEqualStrings("{\"ticket\":\"T-0\"}", lastAgentVars(&harness.log));
+
+            try testing.expectEqualStrings("\"root\"", (try core.agentVar(arena, root_id, "phase")).?);
+            try testing.expectEqualStrings("\"child\"", (try core.agentVar(arena, child_id, "phase")).?);
+            try testing.expectEqual(null, try core.agentVar(arena, root_id, "missing"));
+
+            var late: EventLog = .{ .io = io, .skip = protocol_testing.isActionState };
+            defer late.deinit();
+            try harness.sendFrom(late.deliveries(), .{ .subscribe = .{
+                .agent = try testing.allocator.dupe(u8, child_id),
+            } });
+            try late.waitFor(.agent_vars, 1);
+            try testing.expectEqualStrings("{\"phase\":\"child\",\"ticket\":\"T-1\"}", lastAgentVars(&late));
+            try testing.expect(try harness.waitUnloaded(child_id, true));
+        }
+
+        var root_file: Journal = undefined;
+        const root = try root_file.open(testing.allocator, io, store.sessions, root_id, null);
+        defer root.deinit(testing.allocator);
+        defer root_file.close();
+        try testing.expectEqualStrings("{\"ticket\":\"T-0\"}", root.agent_vars);
+        try testing.expectEqualStrings("", root.vars);
+        var child_file: Journal = undefined;
+        {
+            const child = try child_file.openAgent(testing.allocator, io, store.sessions, root_id, 1, null);
+            defer child.deinit(testing.allocator);
+            defer child_file.close();
+            try testing.expectEqualStrings("{\"ticket\":\"T-1\"}", child.agent_vars);
+        }
+
+        options.journal = null;
+        options.initial_agent_vars = root.agent_vars;
+        var resumed: Harness = undefined;
+        try resumed.initOptions(io, &.{}, options);
+        defer resumed.deinit();
+        try testing.expectEqualStrings("{\"ticket\":\"T-0\"}", try resumed.core.agentVars(arena, root_id));
+        try testing.expectEqualStrings("{\"ticket\":\"T-1\"}", try resumed.core.agentVars(arena, child_id));
+    }
+}
+
+fn lastAgentVars(log: *const EventLog) []const u8 {
+    var index = log.events.items.len;
+    while (index > 0) {
+        index -= 1;
+        if (log.events.items[index] == .agent_vars) return log.events.items[index].agent_vars.text;
+    }
+    unreachable;
 }
 
 /// The text of the last vars message that `log` got.

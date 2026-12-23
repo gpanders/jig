@@ -371,7 +371,8 @@ fn resolveVar(arena: Allocator, name: []const u8, status: Status) Allocator.Erro
         return resolveUsageVar(arena, name["usage.".len..], status);
     }
     if (std.mem.startsWith(u8, name, "var.")) {
-        return resolvePublished(arena, status.vars.get(name["var.".len..]) orelse return .empty);
+        const key = name["var.".len..];
+        return resolvePublished(arena, status.agent_vars.get(key) orelse status.vars.get(key) orelse return .empty);
     }
     return .empty;
 }

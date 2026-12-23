@@ -383,6 +383,24 @@ pub const Host = struct {
         title: ?*const fn (ctx: *anyopaque, arena: Allocator, agent: []const u8) []const u8 = null,
         set_title: ?*const fn (ctx: *anyopaque, agent: []const u8, text: []const u8) TitleError!void = null,
         set_activity: ?*const fn (ctx: *anyopaque, agent: []const u8, text: []const u8) void = null,
+        agent_var: ?*const fn (
+            ctx: *anyopaque,
+            arena: Allocator,
+            agent: []const u8,
+            name: []const u8,
+        ) Allocator.Error!?[]const u8 = null,
+        set_agent_var: ?*const fn (
+            ctx: *anyopaque,
+            agent: []const u8,
+            name: []const u8,
+            json: ?[]const u8,
+            persist: bool,
+        ) Allocator.Error!void = null,
+        agent_vars: ?*const fn (
+            ctx: *anyopaque,
+            arena: Allocator,
+            agent: []const u8,
+        ) Allocator.Error![]const u8 = null,
         chat: ?*const fn (ctx: *anyopaque, arena: Allocator, req: provider.ChatRequest) provider.ChatOutcome = null,
         list_models: ?*const fn (ctx: *anyopaque, arena: Allocator) Allocator.Error![]const models.Info = null,
         read_history: ?*const fn (
@@ -507,6 +525,9 @@ pub const Host = struct {
                 .title = getTitle,
                 .set_title = setTitle,
                 .set_activity = setCoreActivity,
+                .agent_var = getAgentVar,
+                .set_agent_var = setAgentVar,
+                .agent_vars = getAgentVars,
                 .chat = runChat,
                 .list_models = runListModels,
                 .read_history = readHistory,
@@ -558,6 +579,29 @@ pub const Host = struct {
 
         fn setCoreActivity(ctx: *anyopaque, agent: []const u8, text: []const u8) void {
             coreOf(ctx).setActivity(agent, text);
+        }
+
+        fn getAgentVar(
+            ctx: *anyopaque,
+            arena: Allocator,
+            agent: []const u8,
+            name: []const u8,
+        ) Allocator.Error!?[]const u8 {
+            return coreOf(ctx).agentVar(arena, agent, name);
+        }
+
+        fn setAgentVar(
+            ctx: *anyopaque,
+            agent: []const u8,
+            name: []const u8,
+            json: ?[]const u8,
+            persist: bool,
+        ) Allocator.Error!void {
+            return coreOf(ctx).setAgentVar(agent, name, json, persist);
+        }
+
+        fn getAgentVars(ctx: *anyopaque, arena: Allocator, agent: []const u8) Allocator.Error![]const u8 {
+            return coreOf(ctx).agentVars(arena, agent);
         }
 
         fn runChat(ctx: *anyopaque, arena: Allocator, req: provider.ChatRequest) provider.ChatOutcome {
@@ -3545,6 +3589,19 @@ fn ctxIndex(state_or_null: ?State) callconv(.c) c_int {
         c.lua_pushlightuserdata(state, host);
         c.lua_pushvalue(state, 1);
         c.lua_pushcclosure(state, ctxEmit, 2);
+        c.lua_pushvalue(state, 2);
+        c.lua_pushvalue(state, -2);
+        c.lua_rawset(state, 1);
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "vars")) {
+        if (c.lua_rawgetp(state, 1, &ctx_agent_key) != c.LUA_TSTRING) return 0;
+        const agent = lua.string(state, -1) orelse return 0;
+        const host = Host.of(state);
+        c.lua_createtable(state, 0, 3);
+        setAgentClosure(state, host, agent, agentFunction(ctxVarsGet), "get");
+        setAgentClosure(state, host, agent, agentFunction(ctxVarsSet), "set");
+        setAgentClosure(state, host, agent, agentFunction(ctxVarsList), "list");
         c.lua_pushvalue(state, 2);
         c.lua_pushvalue(state, -2);
         c.lua_rawset(state, 1);
@@ -8074,26 +8131,37 @@ fn readAt(state: State, comptime T: type, arena: Allocator, index: c_int, who: [
 fn varsGet(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
-    if (c.lua_type(state, 1) != c.LUA_TSTRING) lua.raise(state, "jig.vars.get: name must be a string", .{});
-    const name = lua.string(state, 1).?;
-    const arena = host.jobArena();
-    const raw = (host.vars.get(arena, name) catch outOfMemory(state)) orelse {
-        c.lua_pushnil(state);
-        return 1;
+    const name = checkVarName(state, "jig.vars.get");
+    return pushVar(state, host, host.vars.get(host.jobArena(), name) catch outOfMemory(state));
+}
+
+fn checkVarName(state: State, who: []const u8) []const u8 {
+    if (c.lua_type(state, 1) != c.LUA_TSTRING) lua.raise(state, "{s}: name must be a string", .{who});
+    return lua.string(state, 1).?;
+}
+
+fn checkVarValue(state: State, host: *Host, who: []const u8) ?[]const u8 {
+    return switch (c.lua_type(state, 2)) {
+        c.LUA_TNIL, c.LUA_TNONE => null,
+        else => encode(state, host.jobArena(), 2, who),
     };
-    lua.pushJsonText(state, arena, raw);
+}
+
+fn pushVar(state: State, host: *Host, json: ?[]const u8) c_int {
+    if (json) |text| lua.pushJsonText(state, host.jobArena(), text) else c.lua_pushnil(state);
+    return 1;
+}
+
+fn pushVars(state: State, host: *Host, json: []const u8) c_int {
+    if (json.len > 0) lua.pushJsonText(state, host.jobArena(), json) else c.lua_createtable(state, 0, 0);
     return 1;
 }
 
 fn varsSet(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
-    if (c.lua_type(state, 1) != c.LUA_TSTRING) lua.raise(state, "jig.vars.set: name must be a string", .{});
-    const name = lua.string(state, 1).?;
-    const json = if (c.lua_type(state, 2) == c.LUA_TNIL or c.lua_type(state, 2) == c.LUA_TNONE)
-        null
-    else
-        encode(state, host.jobArena(), 2, "jig.vars.set");
+    const name = checkVarName(state, "jig.vars.set");
+    const json = checkVarValue(state, host, "jig.vars.set");
     const persist = lua.parseVarOptions(state, 3, "jig.vars.set");
     host.vars.set(name, json, persist) catch outOfMemory(state);
     return 0;
@@ -8102,14 +8170,42 @@ fn varsSet(state_or_null: ?State) callconv(.c) c_int {
 fn varsList(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
-    const arena = host.jobArena();
-    const raw = host.vars.snapshot(arena) catch outOfMemory(state);
-    if (raw.len == 0) {
-        c.lua_createtable(state, 0, 0);
-        return 1;
-    }
-    lua.pushJsonText(state, arena, raw);
-    return 1;
+    return pushVars(state, host, host.vars.snapshot(host.jobArena()) catch outOfMemory(state));
+}
+
+/// Returns a Lua function that passes its host and agent upvalues to `run`.
+fn agentFunction(comptime run: fn (State, *Host, []const u8) c_int) c.lua_CFunction {
+    return struct {
+        fn call(state_or_null: ?State) callconv(.c) c_int {
+            const state = state_or_null.?;
+            const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
+            return run(state, host, lua.string(state, c.lua_upvalueindex(2)) orelse return 0);
+        }
+    }.call;
+}
+
+/// `ctx.vars.get(name)`: the variable of the ctx's agent, or nil.
+fn ctxVarsGet(state: State, host: *Host, agent: []const u8) c_int {
+    const name = checkVarName(state, "ctx.vars.get");
+    const get = host.core.agent_var orelse return pushVar(state, host, null);
+    return pushVar(state, host, get(host.core.ctx, host.jobArena(), agent, name) catch outOfMemory(state));
+}
+
+/// `ctx.vars.set(name, value, options?)`: sets or removes a variable of the
+/// ctx's agent.
+fn ctxVarsSet(state: State, host: *Host, agent: []const u8) c_int {
+    const name = checkVarName(state, "ctx.vars.set");
+    const json = checkVarValue(state, host, "ctx.vars.set");
+    const persist = lua.parseVarOptions(state, 3, "ctx.vars.set");
+    const set = host.core.set_agent_var orelse return 0;
+    set(host.core.ctx, agent, name, json, persist) catch outOfMemory(state);
+    return 0;
+}
+
+/// `ctx.vars.list()`: every variable of the ctx's agent, by name.
+fn ctxVarsList(state: State, host: *Host, agent: []const u8) c_int {
+    const list = host.core.agent_vars orelse return pushVars(state, host, "");
+    return pushVars(state, host, list(host.core.ctx, host.jobArena(), agent) catch outOfMemory(state));
 }
 
 const testing = std.testing;
@@ -17373,6 +17469,99 @@ test "timers registered before startTimers do not fire until startTimers is call
         try waiter.waitInfos(1);
         try host.loadSource("assert(fired == true)", "=check");
     }
+}
+
+test "ctx.vars reads and writes only the variables of the context's agent" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+
+    const Agents = struct {
+        root: Vars,
+        child: Vars,
+        persisted: bool = false,
+
+        const Self = @This();
+
+        fn of(ctx: *anyopaque, agent: []const u8) *Vars {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            return if (std.mem.eql(u8, agent, "s")) &self.root else &self.child;
+        }
+
+        fn get(ctx: *anyopaque, arena: Allocator, agent: []const u8, name: []const u8) Allocator.Error!?[]const u8 {
+            return of(ctx, agent).get(arena, name);
+        }
+
+        fn set(
+            ctx: *anyopaque,
+            agent: []const u8,
+            name: []const u8,
+            json: ?[]const u8,
+            persist: bool,
+        ) Allocator.Error!void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (persist) self.persisted = true;
+            try of(ctx, agent).set(name, json, persist);
+        }
+
+        fn list(ctx: *anyopaque, arena: Allocator, agent: []const u8) Allocator.Error![]const u8 {
+            return of(ctx, agent).snapshot(arena);
+        }
+    };
+    var fake: Agents = .{
+        .root = .init(testing.allocator, testing.io),
+        .child = .init(testing.allocator, testing.io),
+    };
+    defer fake.root.deinit();
+    defer fake.child.deinit();
+    t.host.core = .{
+        .ctx = &fake,
+        .agent_var = Agents.get,
+        .set_agent_var = Agents.set,
+        .agent_vars = Agents.list,
+    };
+
+    try t.loadClean(
+        \\jig.vars.set("shared", "session")
+        \\jig.on("run_start", function(ctx)
+        \\  if not ctx.agent then
+        \\    jig.vars.set("without_agent", ctx.vars == nil)
+        \\    return
+        \\  end
+        \\  assert(ctx.vars.get("shared") == nil)
+        \\  assert(next(ctx.vars.list()) == nil)
+        \\  ctx.vars.set("phase", { ctx.agent.id, 1 })
+        \\  ctx.vars.set("gone", 1)
+        \\  ctx.vars.set("gone", nil)
+        \\  assert(ctx.vars.get("phase")[2] == 1)
+        \\  assert(ctx.vars.list().phase[2] == 1 and ctx.vars.list().gone == nil)
+        \\  assert(not pcall(ctx.vars.set, "phase", 1, { keep = true }))
+        \\  assert(not pcall(ctx.vars.get, 1))
+        \\  ctx.vars.set("checked", true)
+        \\end)
+        \\jig.on("run_end", function(ctx)
+        \\  ctx.vars.set("phase", nil)
+        \\  ctx.vars.set("ticket", "T-1", { persist = true })
+        \\end)
+    );
+    const made = t.builder.registry();
+    const agent: agents.Definition = .{ .name = "default", .description = "" };
+    made.runStart(.{}, null, null);
+    const without_agent = try t.host.vars.get(testing.allocator, "without_agent");
+    defer if (without_agent) |text| testing.allocator.free(text);
+    try testing.expectEqualStrings("true", without_agent.?);
+    made.runStart(.{ .agent_id = "s", .agent = &agent }, null, null);
+    made.runStart(.{ .agent_id = "s/1", .agent = &agent }, null, null);
+    try testing.expect(!fake.persisted);
+    made.runEnd(.{ .agent_id = "s/1" }, null);
+
+    const root = try fake.root.snapshot(testing.allocator);
+    defer testing.allocator.free(root);
+    try testing.expectEqualStrings("{\"phase\":[\"s\",1],\"checked\":true}", root);
+    const child = try fake.child.snapshot(testing.allocator);
+    defer testing.allocator.free(child);
+    try testing.expectEqualStrings("{\"checked\":true,\"ticket\":\"T-1\"}", child);
+    try testing.expect(fake.persisted);
 }
 
 test "ctx.after is absent without an agent and delivers agent context when bound" {

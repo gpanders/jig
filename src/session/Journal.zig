@@ -66,18 +66,24 @@ const Pending = struct {
     id: [id_len]u8,
     cwd: []u8,
     title: ?[]u8 = null,
-    vars: VarMap = .empty,
+    vars: ScopedVars = .initFill(.empty),
     time: i64,
 
     fn deinit(self: *Pending) void {
         self.gpa.free(self.cwd);
         if (self.title) |t| self.gpa.free(t);
-        deinitVarMap(self.gpa, &self.vars);
+        deinitScopedVars(self.gpa, &self.vars);
         self.* = undefined;
     }
 };
 
 pub const VarMap = std.array_hash_map.String([]u8);
+
+const ScopedVars = std.EnumArray(Var.Scope, VarMap);
+
+fn deinitScopedVars(gpa: Allocator, vars: *ScopedVars) void {
+    for (&vars.values) |*map| deinitVarMap(gpa, map);
+}
 
 /// Inserts, replaces, or removes (when `value_json` is empty) `name` in `map`.
 pub fn putVarEntry(gpa: Allocator, map: *VarMap, name: []const u8, value_json: []const u8) Allocator.Error!void {
@@ -351,14 +357,18 @@ pub const Title = struct {
     title: []const u8,
 };
 
-/// A persisted session variable update. Empty `value.text` clears `name`.
+/// A persisted variable update. Empty `value.text` clears `name`.
 pub const Var = struct {
     type: []const u8 = "var",
     id: u32,
     parent: ?u32,
     time: i64,
+    scope: Scope = .session,
     name: []const u8,
     value: protocol.Json = .{},
+
+    /// Whether a variable belongs to the session or to the journal's agent.
+    pub const Scope = enum { session, agent };
 };
 
 /// The core restarted here. When `resume` is true, loading this journal
@@ -669,6 +679,8 @@ pub const Loaded = struct {
     title: ?[]const u8 = null,
     /// Latest persisted session vars encoded as a JSON object, or empty when none.
     vars: []const u8 = "",
+    /// Latest persisted vars of the journal's agent, encoded like `vars`.
+    agent_vars: []const u8 = "",
     /// Active persistent surfaces folded in creation order.
     surfaces: []const LoadedSurface = &.{},
     /// Posted entries in branch order.
@@ -699,6 +711,7 @@ pub const Loaded = struct {
         if (self.cwd) |cwd| gpa.free(cwd);
         if (self.title) |t| gpa.free(t);
         if (self.vars.len > 0) gpa.free(self.vars);
+        if (self.agent_vars.len > 0) gpa.free(self.agent_vars);
         freeLoadedSurfaces(gpa, self.surfaces);
         freePosts(gpa, self.posts);
         if (self.header_cwd.len > 0) gpa.free(self.header_cwd);
@@ -1109,8 +1122,8 @@ pub fn trim(
                 sealed.title = if (record.title.len > 0) try arena.dupe(u8, record.title) else null;
             },
             .@"var" => {
-                const record = try parseLine(struct { name: []const u8, value: protocol.Json = .{} }, scratch, line);
-                try putVarEntry(arena, &var_map, record.name, record.value.text);
+                const record = try parseLine(Var, scratch, line);
+                if (record.scope == .session) try putVarEntry(arena, &var_map, record.name, record.value.text);
             },
             .compaction => node.kept = (try parseLine(struct { kept: u32 }, scratch, line)).kept,
             .post => {
@@ -2319,8 +2332,8 @@ fn parseLinearReader(
     errdefer if (moved_cwd) |c| gpa.free(c);
     var renamed_title: ?[]u8 = null;
     errdefer if (renamed_title) |t| gpa.free(t);
-    var var_map: VarMap = .empty;
-    defer deinitVarMap(gpa, &var_map);
+    var var_maps: ScopedVars = .initFill(.empty);
+    defer deinitScopedVars(gpa, &var_maps);
     var used: meter.Used = .{};
     errdefer meter.freeUsed(gpa, &used);
     var last_request_model: ?[]u8 = null;
@@ -2606,7 +2619,7 @@ fn parseLinearReader(
                     };
                     return err;
                 };
-                try putVarEntry(gpa, &var_map, record.name, record.value.text);
+                try putVarEntry(gpa, var_maps.getPtr(record.scope), record.name, record.value.text);
             },
             .post, .event => {
                 const record = parsePost(arena, tag, line) catch |err| {
@@ -2672,8 +2685,10 @@ fn parseLinearReader(
     try addMissingResults(gpa, &history, next_id);
     const added = history.len - complete;
 
-    const vars_json = try serializeVarMap(gpa, &var_map);
+    const vars_json = try serializeVarMap(gpa, var_maps.getPtrConst(.session));
     errdefer if (vars_json.len > 0) gpa.free(vars_json);
+    const agent_vars_json = try serializeVarMap(gpa, var_maps.getPtrConst(.agent));
+    errdefer if (agent_vars_json.len > 0) gpa.free(agent_vars_json);
     const surfaces_slice = try loaded_surfaces.toOwnedSlice(gpa);
     errdefer freeLoadedSurfaces(gpa, surfaces_slice);
     const posts_slice = try posts.toOwnedSlice(gpa);
@@ -2690,6 +2705,7 @@ fn parseLinearReader(
             .cwd = moved_cwd,
             .title = renamed_title,
             .vars = vars_json,
+            .agent_vars = agent_vars_json,
             .surfaces = surfaces_slice,
             .posts = posts_slice,
             .used = used,
@@ -2721,8 +2737,8 @@ fn parseBranched(
     var chosen: ?Selection = null;
     var moved: ?Cwd = null;
     var renamed: ?Title = null;
-    var var_map: VarMap = .empty;
-    defer deinitVarMap(arena, &var_map);
+    var var_maps: ScopedVars = .initFill(.empty);
+    defer deinitScopedVars(arena, &var_maps);
     var loaded_surfaces: std.ArrayList(LoadedSurface) = .empty;
     errdefer deinitLoadedSurfaces(gpa, &loaded_surfaces);
     var posts: std.ArrayList(Post) = .empty;
@@ -2776,7 +2792,9 @@ fn parseBranched(
             .selection => |record| chosen = record,
             .cwd => |record| moved = record,
             .title => |record| renamed = record,
-            .@"var" => |record| try putVarEntry(arena, &var_map, record.name, record.value.text),
+            .@"var" => |record| {
+                try putVarEntry(arena, var_maps.getPtr(record.scope), record.name, record.value.text);
+            },
             .surface => |record| try upsertLoadedSurface(gpa, &loaded_surfaces, record),
             .surface_remove => |record| removeLoadedSurface(gpa, &loaded_surfaces, record.surface),
             .restart => |record| {
@@ -2799,8 +2817,10 @@ fn parseBranched(
     errdefer if (cwd) |path| gpa.free(path);
     const title = if (renamed) |record| try gpa.dupe(u8, record.title) else null;
     errdefer if (title) |t| gpa.free(t);
-    const vars_json = try serializeVarMap(gpa, &var_map);
+    const vars_json = try serializeVarMap(gpa, var_maps.getPtrConst(.session));
     errdefer if (vars_json.len > 0) gpa.free(vars_json);
+    const agent_vars_json = try serializeVarMap(gpa, var_maps.getPtrConst(.agent));
+    errdefer if (agent_vars_json.len > 0) gpa.free(agent_vars_json);
     const added = history.len - complete;
     var used = try meter.cloneUsed(gpa, file.used);
     errdefer meter.freeUsed(gpa, &used);
@@ -2832,6 +2852,7 @@ fn parseBranched(
         .cwd = cwd,
         .title = title,
         .vars = vars_json,
+        .agent_vars = agent_vars_json,
         .surfaces = surfaces_slice,
         .posts = posts_slice,
         .used = used,
@@ -3929,26 +3950,7 @@ pub fn snapshot(self: *Journal, gpa: Allocator) ![]u8 {
             });
             var next_id: u32 = 0;
             var leaf: ?u32 = null;
-            if (pending.title) |t| {
-                try writeLine(
-                    &out.writer,
-                    Title{ .id = next_id, .parent = leaf, .time = pending.time, .title = t },
-                );
-                leaf = next_id;
-                next_id += 1;
-            }
-            var it = pending.vars.iterator();
-            while (it.next()) |entry| {
-                try writeLine(&out.writer, Var{
-                    .id = next_id,
-                    .parent = leaf,
-                    .time = pending.time,
-                    .name = entry.key_ptr.*,
-                    .value = .{ .text = entry.value_ptr.* },
-                });
-                leaf = next_id;
-                next_id += 1;
-            }
+            try writePendingState(pending, pending.time, &next_id, &leaf, &out.writer);
             return out.toOwnedSlice();
         },
         .open => |file| return readFileSnapshot(gpa, self.io, file, 1 << 30),
@@ -4010,26 +4012,7 @@ pub fn querySnapshots(
                     });
                     var next_id: u32 = 0;
                     var leaf: ?u32 = null;
-                    if (pending.title) |t| {
-                        try writeLine(
-                            &out.writer,
-                            Title{ .id = next_id, .parent = leaf, .time = pending.time, .title = t },
-                        );
-                        leaf = next_id;
-                        next_id += 1;
-                    }
-                    var it = pending.vars.iterator();
-                    while (it.next()) |entry| {
-                        try writeLine(&out.writer, Var{
-                            .id = next_id,
-                            .parent = leaf,
-                            .time = pending.time,
-                            .name = entry.key_ptr.*,
-                            .value = .{ .text = entry.value_ptr.* },
-                        });
-                        leaf = next_id;
-                        next_id += 1;
-                    }
+                    try writePendingState(pending, pending.time, &next_id, &leaf, &out.writer);
                     break :blk out.written();
                 },
                 else => unreachable,
@@ -4977,19 +4960,20 @@ pub fn setTitle(self: *Journal, text: []const u8) Error!void {
     _ = try self.appendRecord(Title{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .title = text });
 }
 
-/// Records a persisted session variable update, or clears `name` when `value_json` is null.
-pub fn setVar(self: *Journal, name: []const u8, value_json: ?[]const u8) Error!void {
+/// Records a persisted variable update in `scope`, or clears `name` when `value_json` is null.
+pub fn setVar(self: *Journal, scope: Var.Scope, name: []const u8, value_json: ?[]const u8) Error!void {
     if (self.storage == .pending) {
         const guard = self.lock.lock(self.io);
         defer guard.unlock(self.io);
         const pending = &self.storage.pending;
-        putVarEntry(pending.gpa, &pending.vars, name, value_json orelse "") catch return error.WriteFailed;
+        putVarEntry(pending.gpa, pending.vars.getPtr(scope), name, value_json orelse "") catch return error.WriteFailed;
         return;
     }
     _ = try self.appendRecord(Var{
         .id = self.next_id,
         .parent = self.leaf,
         .time = self.now(),
+        .scope = scope,
         .name = name,
         .value = .{ .text = value_json orelse "" },
     });
@@ -5117,27 +5101,29 @@ fn writePendingHeader(self: *Journal, pending: *const Pending, out: *Io.Writer) 
         .cwd = pending.cwd,
         .time = pending.time,
     });
+    try writePendingState(pending, self.now(), &self.next_id, &self.leaf, out);
+}
+
+fn writePendingState(pending: *const Pending, time: i64, next_id: *u32, leaf: *?u32, out: *Io.Writer) Error!void {
     if (pending.title) |t| {
-        try writeLine(out, Title{
-            .id = self.next_id,
-            .parent = self.leaf,
-            .time = self.now(),
-            .title = t,
-        });
-        self.leaf = self.next_id;
-        self.next_id += 1;
+        try writeLine(out, Title{ .id = next_id.*, .parent = leaf.*, .time = time, .title = t });
+        leaf.* = next_id.*;
+        next_id.* += 1;
     }
-    var it = pending.vars.iterator();
-    while (it.next()) |entry| {
-        try writeLine(out, Var{
-            .id = self.next_id,
-            .parent = self.leaf,
-            .time = self.now(),
-            .name = entry.key_ptr.*,
-            .value = .{ .text = entry.value_ptr.* },
-        });
-        self.leaf = self.next_id;
-        self.next_id += 1;
+    for (std.enums.values(Var.Scope)) |scope| {
+        var it = pending.vars.getPtrConst(scope).iterator();
+        while (it.next()) |entry| {
+            try writeLine(out, Var{
+                .id = next_id.*,
+                .parent = leaf.*,
+                .time = time,
+                .scope = scope,
+                .name = entry.key_ptr.*,
+                .value = .{ .text = entry.value_ptr.* },
+            });
+            leaf.* = next_id.*;
+            next_id.* += 1;
+        }
     }
 }
 
@@ -7078,6 +7064,7 @@ fn parseAnySession(text: []const u8) anyerror!void {
     try testing.expectEqualDeep(loaded.cwd, prefix.cwd);
     try testing.expectEqualDeep(loaded.title, prefix.title);
     try testing.expectEqualStrings(loaded.vars, prefix.vars);
+    try testing.expectEqualStrings(loaded.agent_vars, prefix.agent_vars);
     try testing.expectEqualSlices(u32, loaded.history.items(.id), prefix.history.items(.id));
 }
 
@@ -7089,15 +7076,17 @@ test "Journal persists vars lazily while pending, restores on open, and seals in
     const sid = "20260102T030405-0123abcd";
     var journal: Journal = undefined;
     try journal.createDeferred(testing.allocator, io, tmp.dir, sid, "/work");
-    try journal.setVar("project", "\"/repo\"");
-    try journal.setVar("temp", "1");
-    try journal.setVar("temp", null);
+    try journal.setVar(.session, "project", "\"/repo\"");
+    try journal.setVar(.session, "temp", "1");
+    try journal.setVar(.session, "temp", null);
+    try journal.setVar(.agent, "phase", "\"plan\"");
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, sid ++ extension, .{}));
 
     _ = try journal.user(.{ .text = "hello" }, 10);
-    try journal.setVar("ticket", "\"CC-1\"");
-    try journal.setVar("project", "\"/repo2\"");
-    try journal.setVar("ticket", null);
+    try journal.setVar(.session, "ticket", "\"CC-1\"");
+    try journal.setVar(.session, "project", "\"/repo2\"");
+    try journal.setVar(.session, "ticket", null);
+    try journal.setVar(.agent, "project", "\"/agent\"");
     _ = try journal.appendPost(.{ .id = 0, .parent = null, .time = 11, .name = "test.sample", .data = "42" }, 11);
     _ = try journal.appendPost(.{ .id = 0, .parent = null, .time = 12, .name = "test.sample", .data = "null" }, 12);
     journal.close();
@@ -7107,6 +7096,7 @@ test "Journal persists vars lazily while pending, restores on open, and seals in
     defer loaded.deinit(testing.allocator);
     defer reopened.close();
     try testing.expectEqualStrings("{\"project\":\"/repo2\"}", loaded.vars);
+    try testing.expectEqualStrings("{\"phase\":\"plan\",\"project\":\"/agent\"}", loaded.agent_vars);
     try testing.expectEqual(1, loaded.history.len);
 
     var trimmed: Io.Writer.Allocating = .init(testing.allocator);
@@ -7120,6 +7110,15 @@ test "Journal persists vars lazily while pending, restores on open, and seals in
     const first_nl = std.mem.findScalar(u8, trimmed.written(), '\n').?;
     const head = try parseLine(Header, header_arena.allocator(), trimmed.written()[0..first_nl]);
     try testing.expectEqualStrings("{\"project\":\"/repo2\"}", head.sealed.?.vars.?.text);
+
+    const copy_id = "20260102T030406-0123abcd";
+    try tmp.dir.writeFile(io, .{ .sub_path = copy_id ++ extension, .data = trimmed.written() });
+    var copy: Journal = undefined;
+    const kept = try copy.open(testing.allocator, io, tmp.dir, copy_id, null);
+    defer kept.deinit(testing.allocator);
+    defer copy.close();
+    try testing.expectEqualStrings(loaded.vars, kept.vars);
+    try testing.expectEqualStrings(loaded.agent_vars, kept.agent_vars);
 }
 
 test "posts project to model messages and branch snapshots keep every entry" {

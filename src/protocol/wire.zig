@@ -593,6 +593,7 @@ test "every message is one line and reads back as the same message" {
         .{ .post = .{ .text = "check this", .origin = .agent, .from_agent = "s", .time = 6 } },
         .{ .models = &.{.{ .name = "fake/kimi", .levels = &.{ .low, .high } }} },
         .{ .vars = .{ .text = "{\"branch\":\"main\"}" } },
+        .{ .agent_vars = .{ .text = "{\"elapsed\":\"5s\"}" } },
         .{ .prompts_returned = .{ .count = 2, .text = "one\n\ntwo" } },
         .{ .ui_options = .{ .text = "{\"theme\":\"day\"}" } },
         .{ .restart_pending = .{ .waiting = "end of turn" } },

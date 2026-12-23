@@ -1093,6 +1093,12 @@ pub const Message = union(enum) {
     /// Values that extensions published, by name, which take the place of
     /// the ones before. A null value removes one. Values not named stay.
     vars: Json,
+    /// Values that extensions published for the subscribed agent, by name,
+    /// encoded like `vars`. The agent's value takes precedence over the
+    /// session's value with the same name. All of them are sent on
+    /// `subscribe` and `resync` when the agent has any, and each change
+    /// after that.
+    agent_vars: Json,
     /// The queued prompt `id` left the subscribed agent's queue and entered
     /// the conversation. `time` is when the session recorded it, in Unix
     /// milliseconds.

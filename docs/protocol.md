@@ -95,7 +95,7 @@ To cancel, use `{"cancel":{}}` as the answer. Available actions in `actions_avai
 
 Track jobs by job ID separately from agents. Replace the job record on `job_started`, including completed jobs during recovery. Apply `job_ended` to that record. Remove entries on `job_removed`. Jobs can continue after the agent stops. To stop a job, send `job_stop` with its ID as `params`.
 
-The core sends `resync` after it drops messages. Clear transcripts, queues and partial replies for subscribed agents. Rebuild them from the replays. Attached UIs must clear published variables before applying new values. They also receive agent, surface, job and session updates. Keep the current UI options. To refresh the open dialogs, send `status` with `{"dialogs":true}` as its params. Keep outstanding request IDs until their responses arrive or the connection closes.
+The core sends `resync` after it drops messages. Clear transcripts, queues and partial replies for subscribed agents. Rebuild them from the replays. Attached UIs must clear published variables, including those from `agent_vars`, before applying new values. They also receive agent, surface, job and session updates. Keep the current UI options. To refresh the open dialogs, send `status` with `{"dialogs":true}` as its params. Keep outstanding request IDs until their responses arrive or the connection closes.
 
 ## Watch or disconnect
 

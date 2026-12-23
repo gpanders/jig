@@ -831,6 +831,7 @@ const Clients = struct {
             .prompts_returned,
             .actions,
             .usage,
+            .agent_vars,
             => true,
             else => false,
         };
@@ -1796,6 +1797,13 @@ pub fn main(core: *Core, root: *Session) void {
                 self.flushVars(self.rootAgent());
                 self.syncIdleCompress(self.rootAgent());
                 if (vars.changes(core.gpa) catch null) |text| self.send(.{ .vars = .{ .text = text } });
+            },
+            .agent_published => |agent_id| {
+                defer core.gpa.free(agent_id);
+                if (self.agentWith(agent_id)) |agent| {
+                    self.syncVars(agent);
+                    self.syncIdleCompress(agent);
+                }
             },
             .surfaces_changed => {
                 self.flushSurfaces();
@@ -4210,13 +4218,26 @@ fn refreshTitle(self: *Loop, agent: *Node) void {
     }
 }
 
+/// Sends the changes of `agent`'s variables to its subscribers and saves the
+/// persisted ones.
+fn syncVars(self: *Loop, agent: *Node) void {
+    if (self.core.agentVarChanges(self.core.gpa, agent.id)) |changed| {
+        if (changed) |text| self.sendTo(agent, .{ .agent_vars = .{ .text = text } });
+    } else |_| self.lose(agent, .agent_vars);
+    self.flushVars(agent);
+}
+
 /// Writes `agent`'s pending persisted variables, unless a worker holds its
-/// session. `restore` writes them then.
-fn flushVars(_: *Loop, agent: *Node) void {
-    switch (agent.session.state) {
-        .owned => |session| session.flushVars(),
-        .borrowed => {},
-    }
+/// session. `restore` writes them then. Loads an unloaded session to write to
+/// its file.
+fn flushVars(self: *Loop, agent: *Node) void {
+    const session = switch (agent.session.state) {
+        .owned => |session| session,
+        .borrowed => return,
+    };
+    if (session.isLoaded()) return session.flushVars();
+    if (!session.vars.hasPersistedChanges()) return;
+    if (self.load(agent)) self.unload_pending = true;
 }
 
 fn sendSelection(self: *Loop, agent: []const u8, selected: Core.Selection) void {
@@ -6606,6 +6627,9 @@ fn catchUp(self: *Loop, peer: Peer, agent: *Node, fresh: bool) void {
     }
     if (self.core.usageReport(agent.id)) |report| self.send(.{ .usage = report });
     self.sendActions(agent);
+    if (self.core.agentVars(self.core.gpa, agent.id)) |all| {
+        if (all.len > 0) self.send(.{ .agent_vars = .{ .text = all } }) else self.core.gpa.free(all);
+    } else |_| self.lose(agent, .agent_vars);
     if (!fresh) self.sendUnseenTo(peer, agent.id);
 }
 

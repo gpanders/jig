@@ -285,7 +285,7 @@ pub const Tui = struct {
     /// Most recent options received from the core.
     options: tui_options.Options = .{},
     /// The JSON text of each value that the core published, by name.
-    vars: std.array_hash_map.String([]const u8) = .empty,
+    vars: Feed.Vars = .empty,
     /// Arena owning TUI-generated footer and editor borders.
     chrome_arena: std.heap.ArenaAllocator,
     /// The dialogs that the core and the TUI opened.
@@ -583,7 +583,7 @@ pub const Tui = struct {
         if (self.session) |session| {
             session.deinit(self.gpa);
         }
-        self.clearVars();
+        Feed.clearVars(self.gpa, &self.vars);
         self.vars.deinit(self.gpa);
         self.dialogs.deinit();
         self.info.deinit();
@@ -1685,7 +1685,11 @@ pub const Tui = struct {
                     },
                     .vars => |json| {
                         defer self.gpa.free(json.text);
-                        try self.useVars(json.text);
+                        try self.useVars(&self.vars, json.text);
+                    },
+                    .agent_vars => |json| {
+                        defer self.gpa.free(json.text);
+                        try self.useVars(&feed.vars, json.text);
                     },
                     .dialog_opened => |dialog| {
                         const had_pending = self.keymap.pending_keys_len > 0;
@@ -1795,6 +1799,7 @@ pub const Tui = struct {
                 }
                 switch (tag) {
                     .usage,
+                    .agent_vars,
                     .tool_started,
                     .tool_result,
                     .queued_prompt,
@@ -1922,7 +1927,7 @@ pub const Tui = struct {
                     if (previous) |old| try self.showSession(old.id);
                     try self.useOptions(attached.options.text);
                     self.clearVars();
-                    try self.useVars(attached.snapshot.session.vars.text);
+                    try self.useVars(&self.vars, attached.snapshot.session.vars.text);
                     try self.useSnapshot(&rest);
                     for (self.workspace.feeds.items) |feed| if (feed.surface == null) try self.subscribe(feed);
                 },
@@ -3163,7 +3168,7 @@ pub const Tui = struct {
 
     /// Sets the values named in the JSON object `json` and removes the ones
     /// that are null.
-    fn useVars(self: *Tui, json: []const u8) !void {
+    fn useVars(self: *Tui, vars: *Feed.Vars, json: []const u8) !void {
         if (json.len == 0) return;
         const gpa = self.gpa;
         const parsed = std.json.parseFromSlice(std.json.Value, gpa, json, .{}) catch |err| switch (err) {
@@ -3176,7 +3181,7 @@ pub const Tui = struct {
         while (fields.next()) |field| {
             const name = field.key_ptr.*;
             if (field.value_ptr.* == .null) {
-                if (self.vars.fetchOrderedRemove(name)) |removed| {
+                if (vars.fetchOrderedRemove(name)) |removed| {
                     gpa.free(removed.key);
                     gpa.free(removed.value);
                 }
@@ -3184,12 +3189,12 @@ pub const Tui = struct {
             }
             const text = try std.json.Stringify.valueAlloc(gpa, field.value_ptr.*, .{});
             errdefer gpa.free(text);
-            const entry = try self.vars.getOrPut(gpa, name);
+            const entry = try vars.getOrPut(gpa, name);
             if (entry.found_existing) {
                 gpa.free(entry.value_ptr.*);
             } else {
                 entry.key_ptr.* = gpa.dupe(u8, name) catch |err| {
-                    self.vars.swapRemoveAt(entry.index);
+                    vars.swapRemoveAt(entry.index);
                     return err;
                 };
             }
@@ -3199,12 +3204,8 @@ pub const Tui = struct {
     }
 
     fn clearVars(self: *Tui) void {
-        var entries = self.vars.iterator();
-        while (entries.next()) |entry| {
-            self.gpa.free(entry.key_ptr.*);
-            self.gpa.free(entry.value_ptr.*);
-        }
-        self.vars.clearRetainingCapacity();
+        Feed.clearVars(self.gpa, &self.vars);
+        for (self.workspace.feeds.items) |feed| Feed.clearVars(self.gpa, &feed.vars);
     }
 
     /// The session as the core told it, for the footer and the borders.
@@ -3226,6 +3227,7 @@ pub const Tui = struct {
             .title = if (agent) |found| found.title else "",
             .home = self.home,
             .vars = self.vars,
+            .agent_vars = feed.vars,
             .now_ms = std.Io.Clock.real.now(self.io).toMilliseconds(),
             .run_started_ms = self.feedRun(feed).started_ms,
             .keys = pending_text,
@@ -11457,6 +11459,37 @@ test "the footer shows the values that the core published last" {
     try harness.apply(.{ .vars = .{ .text = try dupe("{\"b\":3}") } });
     try testing.expect(!harness.tui.vars.contains("a"));
     try testing.expect(harness.tui.vars.contains("b"));
+}
+
+test "each pane shows its own agent's values before the session's" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setSession("s", "/tmp");
+    try tui.openPane("s/1", .vertical);
+    try harness.apply(.{ .vars = .{ .text = try dupe("{\"phase\":\"session\"}") } });
+    try harness.applyFor("s", .{ .agent_vars = .{ .text = try dupe("{\"phase\":\"root\"}") } });
+    try harness.applyFor("s/1", .{ .agent_vars = .{ .text = try dupe("{\"phase\":\"child\"}") } });
+
+    const Shown = struct {
+        fn phase(at: std.mem.Allocator, ui: *Tui, id: []const u8) ![]const u8 {
+            const status = try ui.feedStatus(at, ui.feedOf(id).?);
+            const segment = try chrome.expandSegment(at, &.{.{ .span = .{ .text = "$var.phase" } }}, status);
+            return segment[0].text;
+        }
+    };
+    try testing.expectEqualStrings("root", try Shown.phase(arena, tui, "s"));
+    try testing.expectEqualStrings("child", try Shown.phase(arena, tui, "s/1"));
+
+    try harness.applyFor("s/1", .{ .agent_vars = .{ .text = try dupe("{\"phase\":null}") } });
+    try testing.expectEqualStrings("session", try Shown.phase(arena, tui, "s/1"));
+
+    try harness.apply(.resync);
+    try testing.expectEqual(0, tui.feedOf("s").?.vars.count());
 }
 
 const test_started_ms: i64 = 1;

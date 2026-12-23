@@ -38,7 +38,7 @@ jig.on("ui_attach", function(_, event)
 end)
 ```
 
-Each hook gets the changes made by earlier hooks. Options are data. A function in `event.options` fails the `ui_attach` hook. To expose dynamic values to a UI, publish them with `jig.vars.set`. Pass `{ persist = true }` to save a variable in the session journal so it survives restarts and appears in session listings.
+Each hook gets the changes made by earlier hooks. Options are data. A function in `event.options` fails the `ui_attach` hook. To expose dynamic values to a UI, publish them with `jig.vars.set`, or with `ctx.vars.set` for one agent. Pass `{ persist = true }` to save a variable so it survives restarts. Session listings include persisted session variables.
 
 For UI-specific options:
 

@@ -360,7 +360,9 @@ export class Connection {
         listSessions();
         break;
       case "action_run": this.request("action_reply", { id: message.params.id, outcome: { error: "unknown action" } }); break;
-      case "action_cancel": break;
+      case "action_cancel":
+      case "agent_vars":
+        break;
       default: console.warn("unknown message", message);
     }
   }

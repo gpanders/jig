@@ -1,6 +1,6 @@
-//! Session variables published by extensions and agent Lua scripts.
-//! Variables can be read, listed, streamed to UIs, and optionally persisted
-//! to the session journal.
+//! Variables published by extensions and agent Lua scripts, for the session
+//! or for one agent. Variables can be read, listed, streamed to UIs, and
+//! optionally persisted to a journal.
 
 const std = @import("std");
 const Io = std.Io;
@@ -22,7 +22,7 @@ pub const Entry = struct {
     persisted: bool,
 };
 
-/// One pending persisted variable update to append to the session journal.
+/// One pending persisted variable update to append to a journal.
 /// `json == null` clears `name`.
 pub const PersistedChange = struct {
     name: []u8,
@@ -176,6 +176,13 @@ pub fn mergePersistedFrom(self: *Vars, previous: *Vars) Allocator.Error!void {
         errdefer self.gpa.free(val_copy);
         try state.values.put(self.gpa, key_copy, .{ .json = val_copy, .persisted = true });
     }
+}
+
+/// Whether `persistedChanges` would return any change.
+pub fn hasPersistedChanges(self: *Vars) bool {
+    const guard = self.state.lock(self.io);
+    defer guard.unlock(self.io);
+    return guard.value.persisted_dirty.count() > 0;
 }
 
 /// Drains and returns persisted variable changes since the last call.

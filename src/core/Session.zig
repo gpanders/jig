@@ -154,6 +154,8 @@ title: []u8 = &.{},
 /// Whether `title` changed since it was last written to `journal`. Guarded by
 /// `core.status_lock`.
 title_dirty: bool = false,
+/// The agent's variables. They stay while its history is unloaded.
+vars: Vars,
 restart_interrupted: std.atomic.Value(bool) = .init(false),
 /// Takes the session's messages for clients. Null uses the core's sink.
 out: ?ClientSink = null,
@@ -212,6 +214,7 @@ fn initChild(core: *Core, options: anytype) error{OutOfMemory}!*Session {
         .selection = options.selection,
         .depth = options.depth,
         .quiet = options.quiet,
+        .vars = .init(gpa, core.io),
         .memory = .init(gpa),
         .place = options.place,
     };
@@ -276,6 +279,7 @@ pub fn restore(core: *Core, options: RestoreOptions) error{OutOfMemory}!*Session
         };
         self.keepLast(last.model, last.usage, .{ .tokens = last.usage.total(), .window = window });
     }
+    try self.vars.seedFromJson(options.loaded.agent_vars);
     self.id = try self.memory.allocator().print("{s}/{d}", .{ self.core.id, self.number });
     const saved_cwd = options.loaded.cwd orelse if (options.loaded.header_cwd.len > 0)
         options.loaded.header_cwd
@@ -361,6 +365,7 @@ pub fn load(self: *Session) !void {
         self.loaded = true;
     }
     self.flushTitle();
+    self.flushVars();
 }
 
 /// Takes a session that `create` started out of the core's sessions and
@@ -394,6 +399,7 @@ pub fn deinit(self: *Session) void {
     self.useFile(null);
     self.history_index.inner.deinit(gpa);
     self.last_prompt.deinit();
+    self.vars.deinit();
     self.memory.deinit();
     self.core.leave(self.place);
     for (self.left.items) |place| self.core.leave(place);
@@ -422,13 +428,17 @@ pub fn flushTitle(self: *Session) void {
 /// Writes pending persisted variables to `journal`. Called only by the task
 /// that currently owns this session.
 pub fn flushVars(self: *Session) void {
-    if (!self.isRoot()) return;
-    const vars = self.core.currentVars() orelse return;
+    if (self.isRoot()) if (self.core.currentVars()) |vars| self.recordVars(.session, vars);
+    self.recordVars(.agent, &self.vars);
+}
+
+fn recordVars(self: *Session, scope: Journal.Var.Scope, vars: *Vars) void {
+    if (!self.loaded) return;
     const file = self.recorder() orelse return;
     const gpa = self.core.gpa;
     const pending = vars.persistedChanges(gpa) catch return;
     defer Vars.PersistedChange.deinitSlice(gpa, pending);
-    for (pending) |item| self.keep(file.setVar(item.name, item.json));
+    for (pending) |item| self.keep(file.setVar(scope, item.name, item.json));
 }
 
 /// First unused entry id for a session initialized with `history` and `journal`.
@@ -3318,6 +3328,7 @@ test "onState replaces an earlier state without leaking it" {
         .core = &fake_agent,
         .id = "",
         .selection = undefined,
+        .vars = undefined,
         .memory = undefined,
         .place = undefined,
     };
