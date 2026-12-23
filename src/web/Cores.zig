@@ -833,7 +833,7 @@ pub fn listSessionsJson(self: *Cores, arena: Allocator, show_all: bool, cwd: []c
 }
 
 pub fn liveStatusJson(self: *Cores, arena: Allocator) ![]const u8 {
-    const live_cores = try runtime.liveCores(arena, self.io, self.runtime_parent);
+    const live_cores = try runtime.candidateCores(arena, self.io, self.runtime_parent);
     var out: Io.Writer.Allocating = .init(arena);
     var jw: std.json.Stringify = .{ .writer = &out.writer };
     try jw.beginObject();
@@ -855,7 +855,7 @@ fn collectSessions(self: *Cores, arena: Allocator, show_all: bool, cwd: []const 
     var skipped_mtimes: std.StringHashMapUnmanaged(i64) = .empty;
 
     const now_ms = Io.Clock.real.now(self.io).toMilliseconds();
-    const live_cores = try runtime.liveCores(arena, self.io, self.runtime_parent);
+    const live_cores = try runtime.candidateCores(arena, self.io, self.runtime_parent);
     for (live_cores) |core| {
         const status = session_list.probeStatus(self.gpa, self.io, core.socket, .{ .vars = true }) orelse continue;
         defer status.deinit(self.gpa);
@@ -1166,6 +1166,49 @@ fn checkStopLiveSocket(io: Io, dir: []const u8) !void {
 
 test "stopping a live core sends attach and stop and waits for both responses" {
     try helpers.Sim.onRealAndSimulated(testing.io, checkStopLiveSocket);
+}
+
+fn countStatusRequests(io: Io, server: *Io.net.Server, connections: *std.atomic.Value(usize)) !void {
+    while (true) {
+        const stream = try server.accept(io);
+        defer stream.close(io);
+        _ = connections.fetchAdd(1, .monotonic);
+        var in_buffer: [256]u8 = undefined;
+        var reader = stream.reader(io, &in_buffer);
+        _ = reader.interface.takeDelimiterInclusive('\n') catch continue;
+        var out_buffer: [256]u8 = undefined;
+        var writer = stream.writer(io, &out_buffer);
+        const outcome: protocol.Response.Outcome = .{ .result = .{ .status = .{ .session = .{ .id = "s1" } } } };
+        try wire.writeMessage(&writer.interface, .{ .response = .{ .id = 0, .outcome = outcome } });
+        try writer.interface.flush();
+    }
+}
+
+test "the live status connects once to each core" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+    const parent = tmp.path();
+    const core_dir = try Io.Dir.path.join(arena, &.{ parent, "s1" });
+    try Io.Dir.cwd().createDirPath(io, core_dir);
+    const sock = try Io.Dir.path.join(arena, &.{ core_dir, "sock" });
+    var server = try (try runtime.unixAddress(sock)).listen(io, .{});
+    defer server.deinit(io);
+    var connections: std.atomic.Value(usize) = .init(0);
+    var serving = try io.concurrent(countStatusRequests, .{ io, &server, &connections });
+    defer serving.cancel(io) catch {};
+
+    var env: std.process.Environ.Map = .init(arena);
+    var cores: Cores = undefined;
+    try cores.init(testing.allocator, io, &env, "/nonexistent/jig", &.{}, parent, parent);
+    defer _ = cores.close();
+
+    const status = try cores.liveStatusJson(arena);
+    try testing.expectStringStartsWith(status, "{\"s1\":");
+    try testing.expectEqual(1, connections.load(.monotonic));
 }
 
 test "web: openSession waits for a restarting core holding the journal lock" {

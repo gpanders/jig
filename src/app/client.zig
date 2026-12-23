@@ -123,13 +123,7 @@ pub fn listLiveCoresVerified(
         error.FileNotFound => return &.{},
         else => return error.InsecureRuntimeDir,
     };
-    const all = try runtime.liveCores(arena, io, runtime_parent);
-    var filtered: std.ArrayList(runtime.LiveCore) = .empty;
-    for (all) |core| {
-        if (std.mem.startsWith(u8, core.id, "ui-")) continue;
-        try filtered.append(arena, core);
-    }
-    return filtered.items;
+    return runtime.liveCores(arena, io, runtime_parent);
 }
 
 /// Formats an agent ID from a session ID and optional agent number.
@@ -1101,7 +1095,6 @@ fn waitForStartedSocket(
         } else {
             const cores = try runtime.liveCores(arena, io, parent);
             for (cores) |core| {
-                if (std.mem.startsWith(u8, core.id, "ui-")) continue;
                 const dir = Io.Dir.path.dirname(core.socket) orelse continue;
                 if (child_pid != 0) {
                     if (runtime.readPid(io, dir)) |pid| {

@@ -411,18 +411,28 @@ pub const LiveCore = struct {
     socket: []const u8,
 };
 
+/// Returns the cores in `parent` whose sockets accept a connection.
 pub fn liveCores(arena: Allocator, io: Io, parent: []const u8) Allocator.Error![]LiveCore {
+    var live: std.ArrayList(LiveCore) = .empty;
+    for (try candidateCores(arena, io, parent)) |core| {
+        if (socketAccepts(io, core.socket)) try live.append(arena, core);
+    }
+    return live.items;
+}
+
+/// Returns the cores in `parent` without a connection to their sockets, so a
+/// core in the result may have exited.
+pub fn candidateCores(arena: Allocator, io: Io, parent: []const u8) Allocator.Error![]LiveCore {
     var list: std.ArrayList(LiveCore) = .empty;
     var dir = Io.Dir.cwd().openDir(io, parent, .{ .iterate = true }) catch return list.items;
     defer dir.close(io);
     var entries = dir.iterate();
     while (entries.next(io) catch null) |entry| {
         if (entry.kind != .directory and entry.kind != .unknown) continue;
-        const sock = try Io.Dir.path.join(arena, &.{ parent, entry.name, socket_name });
-        if (!socketAccepts(io, sock)) continue;
+        if (std.mem.startsWith(u8, entry.name, "ui-")) continue;
         try list.append(arena, .{
             .id = try arena.dupe(u8, entry.name),
-            .socket = sock,
+            .socket = try Io.Dir.path.join(arena, &.{ parent, entry.name, socket_name }),
         });
     }
     return list.items;
