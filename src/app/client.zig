@@ -1208,7 +1208,7 @@ test "ReplayCollector reconstructs turns from replies and optionally collects to
         .is_error = false,
         .summary = .{ .text = "ok" },
         .body = &.{
-            .{ .title = "out", .bundle = try .initPlain(arena, "first\n") },
+            .{ .title = try protocol.ui_content.titleOf(arena, "out"), .bundle = try .initPlain(arena, "first\n") },
             .{ .bundle = try .initPlain(arena, "second") },
         },
         .time = 25,

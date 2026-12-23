@@ -11,12 +11,14 @@ const content = @import("../../protocol/content.zig");
 const protocol = @import("../../protocol/protocol.zig");
 const clipboard = @import("../clipboard.zig");
 const editors = @import("../editor.zig");
+const folding = @import("../folds.zig");
 const tui_icons = @import("../icons.zig");
 const images = @import("../images.zig");
 const tui_options = @import("../options.zig");
 const Look = tui_options.Look;
 const ui_spinner = @import("../spinner.zig");
 const transcripts = @import("../transcript.zig");
+const view_body = @import("body.zig");
 const dialog_view = @import("dialog.zig");
 const gutters = @import("gutter.zig");
 const Info = @import("Info.zig");
@@ -24,6 +26,7 @@ const Memo = @import("Memo.zig");
 const mouse_view = @import("mouse.zig");
 const row_view = @import("row.zig");
 const Screen = @import("Screen.zig");
+const view_sections = @import("sections.zig");
 const selections = @import("selection.zig");
 const Fixture = @import("testing.zig").Fixture;
 const view_text = @import("text.zig");
@@ -105,6 +108,7 @@ const Spot = struct {
 
 /// A transcript item as the last frame drew it.
 const Shown = struct {
+    surface: vxfw.Surface,
     index: usize,
     row: i32,
     col: i32,
@@ -112,6 +116,14 @@ const Shown = struct {
     width: u16,
     /// The box of an open call that scrolls.
     box: ?Box = null,
+};
+
+/// A section of an item's body and its row on the screen.
+const Held = struct {
+    index: usize,
+    key: folding.Key,
+    kind: view_body.Section.Kind,
+    row: i32,
 };
 
 /// Visible bounds of a scrolled tool box: top row within the item and visible
@@ -178,6 +190,7 @@ fn collectShown(
         const items = transcript.items.items;
         const open_call = index < items.len and items[index] == .tool and items[index].tool.open;
         try out.append(arena, .{
+            .surface = surface,
             .index = index,
             .row = row,
             .col = col,
@@ -316,6 +329,8 @@ pub const View = struct {
     overlaid: bool = false,
     /// A docked core dialog replaces the editor area at the bottom of the screen.
     hide_editor: bool = false,
+    /// The section to keep on its row in the next frame.
+    held: ?Held = null,
     /// The row above the jobs rows, where the next-key popup ends.
     hints_bottom: u16 = 0,
     /// The segments of the top and the bottom border of the prompt.
@@ -715,6 +730,11 @@ pub const View = struct {
         const list_rows = if (retry_rows > 0 and retry_top > 0) retry_top - 1 else retry_top;
         self.viewport = list_rows;
 
+        if (self.held) |held| {
+            self.held = null;
+            try self.restorePlace(ctx, size.width -| 1, held);
+        }
+
         // The scroll view always leaves the last column to the scrollbar, so text does not move when it shows.
         var bars = try self.bars.draw(ctx.withConstraints(
             .{ .width = size.width, .height = list_rows },
@@ -744,7 +764,8 @@ pub const View = struct {
         const list = bars.children[0].surface;
         // New output does not move text that a selection or focus cursor holds.
         const at_bottom = self.atBottom(list, list_rows);
-        self.follow = self.selection == null and self.focus == null and at_bottom;
+        self.follow = self.selection == null and self.focus == null and at_bottom and
+            !self.builder.transcript.document;
         if (self.follow) self.unseen_below = false;
         self.pill = null;
         self.toast_pill = null;
@@ -1446,10 +1467,12 @@ pub const View = struct {
             if (place.hidden or transcript.hides(entry)) continue;
             if (place.group) |group| {
                 try out.append(arena, .{ .index = idx, .group = true });
-                if (group.open) try out.append(arena, .{ .index = idx, .group = false });
-            } else {
-                try out.append(arena, .{ .index = idx, .group = false });
+                if (!group.open) continue;
             }
+            try out.append(arena, .{ .index = idx, .group = false });
+            for (transcript.sectionsOf(idx)) |sections| for (sections) |section| {
+                if (section.fold != .none) try out.append(arena, .{ .index = idx, .part = section.key });
+            };
         }
         return out.items;
     }
@@ -1469,6 +1492,9 @@ pub const View = struct {
         if (focused.index >= items.len) {
             self.focus = .{ .index = items.len - 1, .group = false };
             return;
+        }
+        if (focused.part) |key| {
+            if (!transcript.showsFold(focused.index, key)) self.focus = .{ .index = focused.index };
         }
         const place = if (focused.index < places.len) places[focused.index] else transcripts.Place{};
         if (focused.group) {
@@ -1494,8 +1520,84 @@ pub const View = struct {
         }
     }
 
+    /// Keeps the first visible part of an item's body on its row when the next
+    /// frame draws a changed body.
+    pub fn holdPlace(self: *View) void {
+        const surface = self.last orelse return;
+        const scroll = &self.bars.scroll_view.scroll;
+        if (self.follow or (scroll.top == 0 and scroll.vertical_offset == 0)) return;
+        var arena_state: std.heap.ArenaAllocator = .init(self.arena.child_allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const shown = shownItems(arena, surface, self.builder.transcript) catch return;
+        if (shown.len == 0) return;
+        const item = shown[0];
+        var found: std.ArrayList(view_sections.Found) = .empty;
+        view_sections.collect(arena, item.surface, item.row, null, &found) catch return;
+        for (found.items, 0..) |section, index| {
+            if (index > 0 and section.row > 0) break;
+            self.held = .{ .index = item.index, .key = section.key, .kind = section.kind, .row = section.row };
+        }
+    }
+
+    fn restorePlace(self: *View, ctx: vxfw.DrawContext, width: u16, held: Held) std.mem.Allocator.Error!void {
+        const item = transcript_view.Builder.build(&self.builder, held.index, 0) orelse return;
+        const surface = try item.draw(ctx.withConstraints(
+            .{ .width = width, .height = 0 },
+            .{ .width = width, .height = null },
+        ));
+        var found: std.ArrayList(view_sections.Found) = .empty;
+        try view_sections.collect(ctx.arena, surface, 0, null, &found);
+        for (found.items) |section| {
+            if (section.key != held.key or section.kind != held.kind) continue;
+            const offset = std.math.clamp(section.row - held.row, 0, std.math.maxInt(i17));
+            const scroll = &self.bars.scroll_view.scroll;
+            scroll.top = @intCast(held.index);
+            scroll.vertical_offset = @intCast(offset);
+            scroll.pending_lines = 0;
+            return;
+        }
+    }
+
+    /// Scrolls the title of the part in `target` into view. Returns whether the
+    /// last frame drew it.
+    fn scrollToPart(self: *View, target: transcript_view.Focus, key: folding.Key) bool {
+        const surface = self.last orelse return false;
+        var arena_state: std.heap.ArenaAllocator = .init(self.arena.child_allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const shown = shownItems(arena, surface, self.builder.transcript) catch return false;
+        for (shown) |item| {
+            if (item.index != target.index) continue;
+            const title = (view_sections.findTitle(arena, item.surface, key) catch null) orelse return false;
+            var row = title.row;
+            if (title.clip) |clip| if (!title.visible()) {
+                const wanted = if (row < clip.top) clip.top else clip.bottom - 1;
+                switch (self.builder.transcript.items.items[item.index]) {
+                    .tool => |tool| {
+                        const now = if (item.box) |box| box.scroll else tool.scroll;
+                        tool.scroll = @intCast(@max(@as(i64, now) + row - wanted, 0));
+                    },
+                    else => {},
+                }
+                row = wanted;
+            };
+            const on_screen = item.row + row;
+            const delta = if (on_screen < 0)
+                on_screen
+            else if (on_screen >= self.viewport)
+                on_screen - self.viewport + 1
+            else
+                0;
+            self.bars.scroll_view.scroll.pending_lines +|= std.math.lossyCast(i17, delta);
+            return true;
+        }
+        return false;
+    }
+
     fn scrollToFocus(self: *View, target: transcript_view.Focus) void {
         self.follow = false;
+        if (target.part) |key| if (self.scrollToPart(target, key)) return;
         const scroll = &self.bars.scroll_view.scroll;
         if (self.last) |surface| {
             var arena_state: std.heap.ArenaAllocator = .init(self.arena.child_allocator);
@@ -1571,6 +1673,10 @@ pub const View = struct {
             transcript.toggleGroup(focused.index);
             return true;
         }
+        if (focused.part) |key| {
+            transcript.toggleFold(focused.index, key);
+            return true;
+        }
         switch (transcript.items.items[focused.index]) {
             .tool, .thinking => {
                 transcript.toggleItem(focused.index);
@@ -1608,6 +1714,14 @@ pub const View = struct {
         const focused = self.focus orelse return null;
         if (focused.index >= transcript.items.items.len) return null;
         const arena = self.arena.allocator();
+        if (focused.part) |key| {
+            const body = transcript.partOf(focused.index, key);
+            const text = switch (how) {
+                .source => try view_body.sourceText(arena, body),
+                .rendered => (try view_body.render(arena, null, body)).block.text,
+            };
+            return if (text.len == 0) null else text;
+        }
         self.builder.transcript = transcript;
         const places = try transcript.places(arena);
         const end_idx = if (focused.group and focused.index < places.len)
@@ -3736,4 +3850,190 @@ test "job strip buttons render SVG icons when enabled and fall back to glyphs wh
     try testing.expect(svg_open.imageAt(0, 0) != null);
     try testing.expect(svg_stop.imageAt(0, 0) != null);
     try testing.expect(svg_open.imageAt(0, 0).?.img_id != svg_stop.imageAt(0, 0).?.img_id);
+}
+
+fn foldBody() !content.Body {
+    const gpa = testing.allocator;
+    return content.dupeBody(gpa, &.{
+        .{ .title = .{ .text = "src" }, .fold = .expanded, .id = "src" },
+        .{
+            .title = .{ .text = "a.txt" },
+            .fold = .collapsed,
+            .id = "a",
+            .level = 1,
+            .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "alpha" } }} },
+        },
+        .{
+            .title = .{ .text = "b.txt" },
+            .fold = .collapsed,
+            .id = "b",
+            .level = 1,
+            .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "beta" } }} },
+        },
+    });
+}
+
+fn screenText(draw_state: *Draw, arena: std.mem.Allocator, rows: u16) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (0..rows) |line| {
+        try out.appendSlice(arena, std.mem.trimEnd(u8, try draw_state.fixture.row(@intCast(line), arena), " "));
+        try out.append(arena, '\n');
+    }
+    return out.items;
+}
+
+fn expectShown(
+    draw_state: *Draw,
+    arena: std.mem.Allocator,
+    rows: u16,
+    shown: []const []const u8,
+    hidden: []const []const u8,
+) !void {
+    try draw_state.redraw();
+    const text = try screenText(draw_state, arena, rows);
+    errdefer std.debug.print("{s}\n", .{text});
+    for (shown) |needle| try testing.expect(std.mem.find(u8, text, needle) != null);
+    for (hidden) |needle| try testing.expect(std.mem.find(u8, text, needle) == null);
+}
+
+test "focus stops at each foldable part of a surface and toggles it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 20, 40);
+    defer draw_state.deinit();
+    const body = try foldBody();
+    defer content.deinitBody(testing.allocator, body);
+    const transcript = &draw_state.transcript;
+    const view = &draw_state.view;
+    transcript.setSurface("Diff", body);
+
+    try expectShown(
+        &draw_state,
+        arena,
+        20,
+        &.{ "\u{25be} src", "  \u{25b8} a.txt", "\u{25b8} b.txt" },
+        &.{ "alpha", "beta" },
+    );
+    _ = try view.focusMove(transcript, .first);
+    _ = try view.focusMove(transcript, .next);
+    _ = try view.focusMove(transcript, .next);
+    try testing.expect(view.toggleFocused(transcript));
+    try expectShown(&draw_state, arena, 20, &.{ "\u{25be} a.txt", "alpha", "\u{25b8} b.txt" }, &.{"beta"});
+
+    try testing.expectEqualStrings("a.txt\nalpha", (try view.focusedText(transcript, 40, .source)).?);
+    _ = try view.focusMove(transcript, .prev);
+    try testing.expectEqualStrings(
+        "src\na.txt\nalpha\nb.txt\nbeta",
+        (try view.focusedText(transcript, 40, .source)).?,
+    );
+    try testing.expect(view.toggleFocused(transcript));
+    try expectShown(&draw_state, arena, 20, &.{"\u{25b8} src"}, &.{ "a.txt", "alpha", "b.txt" });
+    try testing.expect(view.toggleFocused(transcript));
+    try expectShown(&draw_state, arena, 20, &.{ "alpha", "\u{25b8} b.txt" }, &.{"beta"});
+}
+
+test "a surface update keeps open parts open and the first visible part in place" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 14, 40);
+    defer draw_state.deinit();
+    const transcript = &draw_state.transcript;
+    const view = &draw_state.view;
+
+    var parts: std.ArrayList(content.Part) = .empty;
+    for (0..30) |index| try parts.append(arena, .{
+        .title = .{ .text = try arena.print("file {d}.", .{index}) },
+        .fold = .collapsed,
+        .id = try arena.print("{d}", .{index}),
+        .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "body" } }} },
+    });
+    transcript.setSurface("Diff", parts.items[2..]);
+    view.follow = false;
+    try draw_state.redraw();
+    view.scrollDown(6);
+    try draw_state.redraw();
+    const before = try arena.dupe(u8, try draw_state.fixture.row(0, arena));
+    try testing.expect(std.mem.find(u8, before, "file 7.") != null);
+
+    view.holdPlace();
+    transcript.setSurface("Diff", parts.items);
+    try draw_state.redraw();
+    try testing.expectEqualStrings(before, try draw_state.fixture.row(0, arena));
+}
+
+test "a surface shows the title of its only part unless it repeats the heading" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 12, 40);
+    defer draw_state.deinit();
+
+    draw_state.transcript.setSurface("Diff", &.{.{ .title = .{ .text = "No changes" } }});
+    try draw_state.redraw();
+    try expectShown(&draw_state, arena, 12, &.{ "Diff", "No changes" }, &.{});
+
+    draw_state.transcript.setSurface("Diff", &.{.{
+        .title = .{ .text = "Diff" },
+        .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "body" } }} },
+    }});
+    try draw_state.redraw();
+    try testing.expect(std.mem.find(u8, try draw_state.fixture.row(0, arena), "Diff") != null);
+    try testing.expectEqualStrings("body", std.mem.trim(u8, try draw_state.fixture.row(1, arena), " "));
+}
+
+test "a surface that grows stays at its top" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 12, 40);
+    defer draw_state.deinit();
+    const lines: [40][2]u8 = @splat("l\n".*);
+    const body: content.Body = &.{.{
+        .title = .{ .text = "log" },
+        .fold = .collapsed,
+        .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = std.mem.asBytes(&lines) } }} },
+    }};
+    draw_state.transcript.setSurface("Log surface", body);
+    try draw_state.redraw();
+    _ = try draw_state.view.focusMove(&draw_state.transcript, .last);
+    try testing.expect(draw_state.view.toggleFocused(&draw_state.transcript));
+    draw_state.view.clearFocus();
+    try expectShown(&draw_state, arena, 12, &.{ "Log surface", "\u{25be} log" }, &.{});
+}
+
+test "focus stops at each foldable part of an open call's result" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 30, 40);
+    defer draw_state.deinit();
+    const gpa = testing.allocator;
+    const transcript = &draw_state.transcript;
+    const view = &draw_state.view;
+    transcript.apply(.{ .tool_call = .{
+        .id = try gpa.dupe(u8, "c"),
+        .name = try gpa.dupe(u8, "test"),
+        .summary = try .init(gpa, &.{.{ .text = "run" }}),
+    } });
+    transcript.apply(.{ .tool_result = .{
+        .call_id = try gpa.dupe(u8, "c"),
+        .is_error = false,
+        .summary = .{},
+        .time = 0,
+        .body = try foldBody(),
+    } });
+    transcript.toggleItem(0);
+    try expectShown(&draw_state, arena, 30, &.{ "\u{25be} src", "\u{25b8} a.txt" }, &.{"alpha"});
+    _ = try view.focusMove(transcript, .first);
+    _ = try view.focusMove(transcript, .next);
+    _ = try view.focusMove(transcript, .next);
+    try testing.expect(view.toggleFocused(transcript));
+    try expectShown(&draw_state, arena, 30, &.{ "\u{25be} a.txt", "alpha" }, &.{"beta"});
 }

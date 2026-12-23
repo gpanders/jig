@@ -831,7 +831,10 @@ pub const Display = struct {
     parts: []const Part = &.{},
 
     pub const Part = struct {
-        title: ?[]const u8 = null,
+        title: ?content.Block = null,
+        fold: ?content.Part.Fold = null,
+        id: ?[]const u8 = null,
+        level: u8 = 0,
         caption: ?[]const u8 = null,
         file: ?content.File = null,
         bundle: content.Bundle = .{},
@@ -4568,9 +4571,12 @@ pub fn hydrateDisplayParts(
                 try entries.append(arena, .{ .mime = content.mime_plain, .value = .{ .text = caption } });
             }
         }
-        if (entries.items.len == 0) continue;
+        if (entries.items.len == 0 and (part.title orelse content.Block{}).text.len == 0) continue;
         try built_parts.append(arena, .{
             .title = part.title,
+            .fold = part.fold,
+            .id = part.id,
+            .level = part.level,
             .file = part.file,
             .bundle = .{ .entries = entries.items },
         });
@@ -4768,21 +4774,18 @@ pub fn hydrateToolResultParts(
                 try entries.append(gpa, .{ .mime = mime, .value = .{ .text = b64 } });
             }
         }
-        if (entries.items.len == 0) {
+        if (entries.items.len == 0 and part.heading() == null) {
             entries.deinit(gpa);
             continue;
         }
         try parts.ensureUnusedCapacity(gpa, 1);
-        const title = if (part.title) |t| try gpa.dupe(u8, t) else null;
-        errdefer if (title) |t| gpa.free(t);
-        const file = if (part.file) |f| try deep.dupe(gpa, f) else null;
-        errdefer if (file) |f| deep.deinit(gpa, f);
-        parts.appendAssumeCapacity(.{
-            .audience = .both,
-            .title = title,
-            .file = file,
-            .bundle = .{ .entries = try entries.toOwnedSlice(gpa) },
-        });
+        var head = part;
+        head.audience = .both;
+        head.bundle = .{};
+        var owned = try head.dupe(gpa);
+        errdefer owned.deinit(gpa);
+        owned.bundle = .{ .entries = try entries.toOwnedSlice(gpa) };
+        parts.appendAssumeCapacity(owned);
     }
     return parts.toOwnedSlice(gpa);
 }
@@ -6291,7 +6294,7 @@ test "display records stay out of model history, preserve tool pairing, and comp
     try writeArtifact(io, tmp.dir, test_id, "a1.html", "<h1>Diagram</h1>");
     try writeArtifact(io, tmp.dir, test_id, "a1.png", "\x89PNG\r\n\x1a\nfake");
     const disp_parts = [_]Display.Part{.{
-        .title = "Architecture",
+        .title = .{ .text = "Architecture" },
         .caption = "Architecture diagram",
         .file = .{ .path = "/work/arch.html", .start = 3, .highlights = &.{.{ .start = 4, .note = "root" }} },
         .artifacts = &.{
@@ -6326,7 +6329,7 @@ test "display records stay out of model history, preserve tool pairing, and comp
     const hydrated = try hydrateDisplayParts(testing.allocator, io, tmp.dir, test_id, &disp_parts);
     defer content.deinitBody(testing.allocator, hydrated);
     try testing.expectEqual(@as(usize, 1), hydrated.len);
-    try testing.expectEqualStrings("Architecture", hydrated[0].title.?);
+    try testing.expectEqualStrings("Architecture", hydrated[0].title.?.text);
     try testing.expectEqualDeep(disp_parts[0].file, hydrated[0].file);
     try testing.expectEqualStrings("<h1>Diagram</h1>", hydrated[0].bundle.get(content.mime_html).?.text);
     try testing.expect(hydrated[0].bundle.get("image/png") != null);

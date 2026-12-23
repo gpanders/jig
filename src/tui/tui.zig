@@ -2106,6 +2106,7 @@ pub const Tui = struct {
         for (self.surfaces.items) |surf| {
             if (self.workspace.surfaceFeed(surf.id)) |feed| {
                 const heading = if (surf.title.len > 0) surf.title else surf.id;
+                self.workspace.holdPlaces(feed);
                 feed.transcript.setSurface(heading, surf.parts);
                 self.workspace.dropFrames(feed);
             }
@@ -3430,6 +3431,7 @@ pub const Tui = struct {
         for (self.surfaces.items) |surf| {
             if (self.workspace.surfaceFeed(surf.id)) |feed| {
                 const heading = if (surf.title.len > 0) surf.title else surf.id;
+                self.workspace.holdPlaces(feed);
                 feed.transcript.setSurface(heading, surf.parts);
                 self.workspace.dropFrames(feed);
             }
@@ -4937,6 +4939,7 @@ pub const Tui = struct {
 
         const heading = if (stored_ptr.title.len > 0) stored_ptr.title else stored_ptr.id;
         if (self.workspace.surfaceFeed(stored_ptr.id)) |feed| {
+            self.workspace.holdPlaces(feed);
             feed.transcript.setSurface(heading, stored_ptr.parts);
             self.workspace.dropFrames(feed);
             try self.showChrome();
@@ -15968,7 +15971,7 @@ test "surface_updated opens a companion split, reuses it, and respects manual cl
     const makeSurface = struct {
         fn build(id: []const u8, title: []const u8, body_text: []const u8, version: u64) !protocol.Surface {
             const parts = try content.dupeBody(testing.allocator, &.{.{
-                .title = title,
+                .title = .{ .text = title },
                 .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = body_text } }} },
             }});
             errdefer content.deinitBody(testing.allocator, parts);
@@ -16019,6 +16022,71 @@ test "surface_updated opens a companion split, reuses it, and respects manual cl
     try testing.expectEqualStrings("diagram", tui.pane.feed.surface.?);
 }
 
+test "a click on a part's title opens it and an update keeps it open" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    var screen: Fixture = undefined;
+    try screen.init(30, 100);
+    defer screen.deinit();
+    tui.width = 100;
+    tui.height = 30;
+
+    const update = struct {
+        fn apply(target: *Harness, version: u64, text: []const u8) !void {
+            const gpa = testing.allocator;
+            try target.apply(.{ .surface_updated = .{
+                .id = try gpa.dupe(u8, "diff"),
+                .agent = try gpa.dupe(u8, "s1"),
+                .title = try gpa.dupe(u8, "Changes"),
+                .parts = try content.dupeBody(gpa, &.{.{
+                    .title = .{ .text = "a.txt" },
+                    .fold = .collapsed,
+                    .id = "a",
+                    .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = text } }} },
+                }}),
+                .version = version,
+                .updated_ms = 1000,
+            } });
+        }
+    }.apply;
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const find = struct {
+        fn find(fixture: *Fixture, scratch: std.mem.Allocator, needle: []const u8) !?struct { row: u16, col: u16 } {
+            for (0..fixture.win.height) |line| {
+                const text = try fixture.row(@intCast(line), scratch);
+                const at = std.mem.find(u8, text, needle) orelse continue;
+                return .{ .row = @intCast(line), .col = @intCast(try std.unicode.utf8CountCodepoints(text[0..at])) };
+            }
+            return null;
+        }
+    }.find;
+
+    try update(&harness, 1, "alpha");
+    try tui.draw(screen.win);
+    try testing.expectEqual(null, try find(&screen, arena, "alpha"));
+    const title = (try find(&screen, arena, "a.txt")).?;
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
+        _ = try tui.handle(.{ .mouse = .{
+            .col = @intCast(title.col),
+            .row = @intCast(title.row),
+            .button = .left,
+            .mods = .{},
+            .type = kind,
+        } });
+    }
+    try tui.draw(screen.win);
+    try testing.expect(try find(&screen, arena, "alpha") != null);
+
+    try update(&harness, 2, "gamma");
+    try tui.draw(screen.win);
+    try testing.expect(try find(&screen, arena, "gamma") != null);
+}
+
 test "onSyntaxReady re-highlights open surface panes after grammars load" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
@@ -16028,7 +16096,7 @@ test "onSyntaxReady re-highlights open surface panes after grammars load" {
     tui.height = 40;
 
     const parts = try content.dupeBody(testing.allocator, &.{.{
-        .title = "demo.zig",
+        .title = .{ .text = "demo.zig" },
         .file = .{ .path = "/r/demo.zig", .start = 1 },
         .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "const x = 1;\n" } }} },
     }});

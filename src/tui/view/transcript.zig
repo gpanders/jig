@@ -13,6 +13,7 @@ const ui_content = @import("../../protocol/content.zig");
 const protocol = @import("../../protocol/protocol.zig");
 const wire = @import("../../protocol/wire.zig");
 const helpers = @import("../../testing.zig");
+const folding = @import("../folds.zig");
 const tui_icons = @import("../icons.zig");
 const tui_images = @import("../images.zig");
 const local_time = @import("../local_time.zig");
@@ -26,6 +27,7 @@ const view_markdown = @import("markdown.zig");
 const Memo = @import("Memo.zig");
 const mouse_view = @import("mouse.zig");
 const row_view = @import("row.zig");
+const view_sections = @import("sections.zig");
 const cellAt = @import("testing.zig").cellAt;
 const imageAt = @import("testing.zig").imageAt;
 const view_text = @import("text.zig");
@@ -40,9 +42,11 @@ pub const Focus = struct {
     /// True when focusing the coalesced group header row at `index` rather
     /// than the first call rendered below it when the group is open.
     group: bool = false,
+    /// The part of the item's body whose title has the focus.
+    part: ?folding.Key = null,
 
     pub fn eql(a: Focus, b: Focus) bool {
-        return a.index == b.index and a.group == b.group;
+        return a.index == b.index and a.group == b.group and a.part == b.part;
     }
 };
 
@@ -79,7 +83,7 @@ pub const Builder = struct {
         return .{ .builder = .{ .userdata = self, .buildFn = build } };
     }
 
-    fn build(ptr: *const anyopaque, index: usize, _: usize) ?vxfw.Widget {
+    pub fn build(ptr: *const anyopaque, index: usize, _: usize) ?vxfw.Widget {
         const self: *const Builder = @ptrCast(@alignCast(ptr));
         if (index >= self.transcript.items.items.len) {
             return null;
@@ -208,9 +212,9 @@ fn keyOf(
             key.open = aside.open;
         },
         .display => |disp| {
-            key.texts = .{ disp.title, disp.expanded.text, "" };
+            key.texts = .{ disp.title.text, disp.expanded.text, "" };
             key.open = disp.open;
-            var hasher: std.hash.Wyhash = .init(0);
+            var hasher: std.hash.Wyhash = .init(disp.revision);
             std.hash.autoHash(&hasher, disp.markdown);
             std.hash.autoHash(&hasher, disp.pictures.len);
             for (disp.pictures) |pic| {
@@ -747,7 +751,11 @@ const Item = struct {
         else
             target.index == self.index and !target.group;
         if (!matches) return surface;
-        const focus_row: u16 = @intFromBool(self.separator);
+        const focus_row: u16 = if (target.part) |key| row: {
+            const title = try view_sections.findTitle(arena, surface, key) orelse return surface;
+            if (!title.visible()) return surface;
+            break :row std.math.cast(u16, title.row) orelse return surface;
+        } else @intFromBool(self.separator);
         const focus_depth: u8 = if (self.place.group != null) self.visualDepth() -| 1 else self.visualDepth();
         const focus_col: u16 = @min(@as(u16, focus_depth) * gutters.width + 1, surface.size.width - 1);
         if (focus_row >= surface.size.height) return surface;
@@ -1085,29 +1093,45 @@ const Item = struct {
                 );
             },
             .display => |disp| {
-                const heading = if (disp.title.len > 0) disp.title else "Display";
                 const expandable = disp.expandable();
-                const header_segs: []const vaxis.Segment = if (expandable)
-                    try arena.dupe(vaxis.Segment, &.{
-                        .{ .text = heading, .style = self.theme.role(.muted) },
-                        .{
-                            .text = if (disp.open) " \u{25be}" else " \u{25b8}",
-                            .style = self.theme.decoration,
-                        },
-                    })
-                else
-                    try arena.dupe(vaxis.Segment, &.{
-                        .{ .text = heading, .style = self.theme.role(.muted) },
-                    });
-                const header = try view_text.text(arena, header_segs, .{}, true);
+                const muted = self.theme.role(.muted);
+                var segments: std.ArrayList(vaxis.Segment) = .empty;
+                if (disp.title.runs.len > 0) {
+                    try segments.appendSlice(
+                        arena,
+                        try view_text.segmentsOfBase(arena, disp.title, self.theme, muted),
+                    );
+                } else {
+                    const heading = if (disp.title.text.len > 0) disp.title.text else "Display";
+                    try segments.append(arena, .{ .text = heading, .style = muted });
+                }
+                if (expandable) try segments.append(arena, .{
+                    .text = if (disp.open) " \u{25be}" else " \u{25b8}",
+                    .style = self.theme.decoration,
+                });
+                const header = try view_text.text(arena, segments.items, .{}, true);
                 if (!disp.open or !expandable) {
                     return try gutters.gutter(arena, null, header);
                 }
                 var pic_widgets: std.ArrayList(vxfw.Widget) = try .initCapacity(arena, disp.pictures.len);
                 for (disp.pictures) |pic| {
+                    if (pic.hidden) continue;
                     pic_widgets.appendAssumeCapacity(try pic.widget(arena));
                 }
                 const body_widget: ?vxfw.Widget = if (disp.expanded.text.len > 0) blk: {
+                    if (disp.sections.len > 0) break :blk try view_sections.widget(
+                        arena,
+                        disp.expanded,
+                        disp.tokens,
+                        disp.sections,
+                        .{
+                            .theme = self.theme,
+                            .languages = self.languages(),
+                            .sources = self.sources,
+                            .diff_bg = view_tool.diffBg(self.theme, self.palette),
+                            .place = place,
+                        },
+                    );
                     if (pic_widgets.items.len > 0) {
                         const caption = try arena.create(vxfw.Text);
                         caption.* = .{
@@ -2883,13 +2907,13 @@ test "display items draw open with pictures and collapse to one header row" {
     defer owned.deinit();
 
     var img = try ui_content.imagePart(arena, tui_images.mime_png, tui_images.test_png, "Chart caption");
-    img.title = "Chart";
+    img.title = .{ .text = "Chart" };
     owned.apply(.{ .display = .{
         .parts = try ui_content.dupeBody(testing.allocator, &.{img}),
         .time = 100,
     } });
     owned.apply(.{ .display = .{
-        .parts = try ui_content.dupeBody(testing.allocator, &.{.{ .title = "Empty" }}),
+        .parts = try ui_content.dupeBody(testing.allocator, &.{.{ .title = .{ .text = "Empty" } }}),
         .time = 101,
     } });
 

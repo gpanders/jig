@@ -97,6 +97,11 @@ pub fn clip(size: vxfw.Size, children: []vxfw.SubSurface) vxfw.Surface {
 const clip_tag: u8 = 0;
 const clip_widget: vxfw.Widget = .{ .userdata = @constCast(&clip_tag), .drawFn = drawClip };
 
+/// Whether `clip` made `surface`.
+pub fn isClip(surface: vxfw.Surface) bool {
+    return surface.widget.drawFn == drawClip;
+}
+
 fn drawClip(_: *anyopaque, _: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
     return .{ .size = .{}, .widget = clip_widget, .buffer = &.{}, .children = &.{} };
 }

@@ -1,5 +1,6 @@
 import { tick, untrack } from "svelte";
 import type { Available, Block, Bundle, Compaction, Image, Job, Notifications, Part } from "$protocol";
+import { Folds } from "../parts.svelte.ts";
 import type { Notification } from "../rpc.ts";
 import { app } from "../state.svelte.ts";
 import { formatElapsed } from "../time.svelte.ts";
@@ -34,7 +35,7 @@ export function partsText(parts: Part[]): string {
     .flatMap(({ title, bundle = {} }) => {
       const diff = bundle["text/x-diff"];
       const text = typeof diff === "string" ? diff : bundlePlainText(bundle);
-      return [title, text.replace(/\n+$/, "")];
+      return [title?.text, text.replace(/\n+$/, "")];
     })
     .filter(Boolean)
     .join("\n");
@@ -64,6 +65,7 @@ export class Post {
 export class Display {
   readonly kind = "display";
   open = $state(true);
+  readonly folds = new Folds();
   constructor(readonly parts: Part[], readonly time: number) {}
 }
 
@@ -122,6 +124,8 @@ export class Tool {
   body = $state.raw<Part[]>([]);
   output = $state("");
   raw = "";
+  readonly inputFolds = new Folds();
+  readonly outputFolds = new Folds();
   actions = $state.raw<Available[]>([]);
   children = $state<Tool[]>([]);
   group: Group | null = null;
@@ -406,6 +410,7 @@ class Builder {
     const existing = this.tools.get(call.id);
     if (existing && (existing.state === "pending" || existing.state === "running")) {
       existing.call = call;
+      existing.inputFolds.retain(call.body);
       existing.streaming = Boolean(call.streaming);
       if (!existing.streaming) {
         existing.progress = "";
@@ -477,6 +482,7 @@ class Builder {
     tool.progressDisplay = null;
     tool.summary = result.summary;
     tool.body = result.body;
+    tool.outputFolds.retain(result.body);
     tool.streaming = false;
     tool.state = result.is_error ? "failed" : "done";
     tool.present();

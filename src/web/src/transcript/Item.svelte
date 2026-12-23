@@ -53,15 +53,14 @@
 {:else if item.kind === "divider"}
   <div class="divider">{item.text}</div>
 {:else if item.kind === "display"}
-  {@const title = item.parts.find((p) => p.title)?.title ?? "Display"}
-  {@const bodyParts = item.parts.length === 1 && item.parts[0].title ? [{ ...item.parts[0], title: null }] : item.parts}
+  {@const title = item.parts.find((p) => p.title?.text)?.title?.text ?? "Display"}
   <details class="display" bind:open={item.open}>
     <summary>
       <span class="display-title">{title}</span>
       <Stamp time={item.time} />
     </summary>
     <div class="display-body">
-      <Body parts={bodyParts} interactive heading={title} />
+      <Body parts={item.parts} folds={item.folds} interactive heading={title} />
     </div>
   </details>
 {:else if item.kind === "post"}

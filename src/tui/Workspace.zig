@@ -232,6 +232,14 @@ pub fn toBottom(self: *Workspace, feed: *const Feed) void {
     }
 }
 
+/// Keeps the first visible part of each view of `feed` in place when its body
+/// changes.
+pub fn holdPlaces(self: *Workspace, feed: *const Feed) void {
+    for (self.panes.items) |pane| {
+        if (pane.feed == feed) pane.view.holdPlace();
+    }
+}
+
 pub fn dropFrames(self: *Workspace, feed: *const Feed) void {
     for (self.panes.items) |pane| {
         if (pane.feed == feed) pane.view.last = null;
@@ -502,6 +510,7 @@ pub fn switchPaneSurface(
     pane.view.bars.scroll_view.scroll = .{};
     pane.view.follow = false;
     pane.view.last = null;
+    pane.view.held = null;
     return if (self.firstPaneOn(old_feed) == null) old_feed else null;
 }
 

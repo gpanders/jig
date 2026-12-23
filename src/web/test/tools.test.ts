@@ -363,7 +363,10 @@ test("partsText returns the displayed text of each part", () => {
   assert.equal(partsText([{ bundle: { "text/plain": "one\n  two\n\n" } }] as Part[]), "one\n  two");
   assert.equal(partsText([{ bundle: { "text/plain": "edited", "text/x-diff": diff } }] as Part[]), diff.trimEnd());
   assert.equal(
-    partsText([{ title: "stdout", bundle: { "text/plain": "a" } }, { title: "stderr", bundle: { "text/plain": "b" } }] as Part[]),
+    partsText([
+      { title: { text: "stdout", runs: [] }, bundle: { "text/plain": "a" } },
+      { title: { text: "stderr", runs: [] }, bundle: { "text/plain": "b" } },
+    ] as Part[]),
     "stdout\na\nstderr\nb",
   );
   assert.equal(partsText([{ bundle: { "image/png": "aGk=" } }] as Part[]), "");

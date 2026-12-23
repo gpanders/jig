@@ -1,22 +1,24 @@
 <script lang="ts">
   import Block from "../Block.svelte";
+  import Parts from "../Parts.svelte";
   import type { Part } from "$protocol";
+  import { type Folds, partTree } from "../parts.svelte.ts";
   import { bundleView } from "../render.ts";
   import ArtifactFrame from "./ArtifactFrame.svelte";
 
-  let { parts, interactive = false, heading = "" }: {
+  let { parts, folds, interactive = false, heading = "" }: {
     parts: Part[];
+    folds: Folds;
     interactive?: boolean;
     heading?: string;
   } = $props();
 
-  const shown = $derived(
-    parts.map((part) => ({ title: part.title, view: bundleView(part.bundle ?? {}, interactive, part.file) })).filter((part) => part.view || part.title),
-  );
+  const nodes = $derived(partTree(parts));
 </script>
 
 <!-- The parts sit inside a <pre> for tool output, so the markup has no whitespace between tags. -->
-{#each shown as part, index (index)}{#if index > 0}{"\n"}{/if}{#if part.title}<span class="muted">{part.title}</span>{"\n"}{/if}{#if part.view && "frame" in part.view}<ArtifactFrame html={part.view.frame} kind={part.view.kind} caption={part.view.caption} {heading} />{:else if part.view && "html" in part.view}<span class="block">{@html part.view.html}</span>{:else if part.view && "block" in part.view}<span class="block"><Block block={part.view.block} /></span>{:else if part.view && "image" in part.view}<img src={part.view.image} alt={part.view.alt} />{:else if part.view}<span class="block">{part.view.text}</span>{/if}{/each}
+{#snippet content(part: Part)}{@const view = bundleView(part.bundle ?? {}, interactive, part.file)}{#if view && "frame" in view}<ArtifactFrame html={view.frame} kind={view.kind} caption={view.caption} {heading} />{:else if view && "html" in view}<span class="block">{@html view.html}</span>{:else if view && "block" in view}<span class="block"><Block block={view.block} /></span>{:else if view && "image" in view}<img src={view.image} alt={view.alt} />{:else if view}<span class="block">{view.text}</span>{/if}{/snippet}
+<Parts {nodes} {folds} {content} hideTitle={heading} />
 
 <style>
   img {

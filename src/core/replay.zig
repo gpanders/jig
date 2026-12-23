@@ -885,13 +885,13 @@ test "fromFile hydrates display artifacts and splits pages by byte budget" {
     try journal.selection("fake/m", .off);
     _ = try journal.user(.{ .text = "first" }, 1);
     _ = try journal.display(&.{.{
-        .title = "One",
+        .title = .{ .text = "One" },
         .caption = "First chart",
         .artifacts = &.{.{ .mime = content.mime_html, .file = "a1.html", .bytes = html1.len }},
     }}, 2);
     _ = try journal.user(.{ .text = "second" }, 3);
     _ = try journal.display(&.{.{
-        .title = "Two",
+        .title = .{ .text = "Two" },
         .caption = "Second chart",
         .artifacts = &.{
             .{ .mime = content.mime_html, .file = "a2.html", .bytes = html2.len },
@@ -926,7 +926,7 @@ test "fromFile hydrates display artifacts and splits pages by byte budget" {
     try testing.expect(cursor1 != null);
     try testing.expectEqual(@as(usize, 2), page1.items.items.len);
     try testing.expectEqualStrings("second", page1.items.items[0].user_message.text);
-    try testing.expectEqualStrings("Two", page1.items.items[1].display.parts[0].title.?);
+    try testing.expectEqualStrings("Two", page1.items.items[1].display.parts[0].title.?.text);
     try testing.expectEqualStrings(html2, page1.items.items[1].display.parts[0].bundle.get(content.mime_html).?.text);
 
     var page2: Collector = .{ .gpa = testing.allocator };
@@ -935,6 +935,6 @@ test "fromFile hydrates display artifacts and splits pages by byte budget" {
     try testing.expectEqual(@as(?u64, null), cursor2);
     try testing.expectEqual(@as(usize, 2), page2.items.items.len);
     try testing.expectEqualStrings("first", page2.items.items[0].user_message.text);
-    try testing.expectEqualStrings("One", page2.items.items[1].display.parts[0].title.?);
+    try testing.expectEqualStrings("One", page2.items.items[1].display.parts[0].title.?.text);
     try testing.expectEqualStrings(html1, page2.items.items[1].display.parts[0].bundle.get(content.mime_html).?.text);
 }

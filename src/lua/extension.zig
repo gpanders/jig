@@ -46,6 +46,7 @@ const lua = @import("lua.zig");
 const c = lua.c;
 const State = lua.State;
 const LuaActor = @import("LuaActor.zig");
+const lua_parts = @import("parts.zig");
 const lua_store = @import("store.zig");
 const lua_ui = @import("ui.zig");
 
@@ -3413,7 +3414,7 @@ const ResultShow = struct {
 };
 
 /// Reads the body returned by a render function at `index`: nil, a text
-/// segment (string or spans), or a list of `{ title?, bundle }` parts.
+/// segment (string or spans), or a list of `jig.Part` tables.
 fn returnedBody(
     state: State,
     arena: Allocator,
@@ -3428,19 +3429,7 @@ fn returnedBody(
             return tools.content.plainBody(arena, text) catch outOfMemory(state);
         },
         c.LUA_TTABLE => {
-            if (isPartList(state, abs)) {
-                const encoded = encode(state, arena, abs, who);
-                const parsed = std.json.parseFromSliceLeaky(
-                    tools.content.Body,
-                    arena,
-                    encoded,
-                    .{ .ignore_unknown_fields = true },
-                ) catch |err| switch (err) {
-                    error.OutOfMemory => outOfMemory(state),
-                    else => lua.raise(state, who ++ " returned an invalid body part list", .{}),
-                };
-                return parsed;
-            }
+            if (lua_parts.isList(state, abs)) return lua_parts.read(state, arena, abs, who);
             const spans = lua_ui.readTextSegment(state, arena, abs, who);
             return tools.content.segmentsBody(arena, spans) catch outOfMemory(state);
         },
@@ -3448,21 +3437,9 @@ fn returnedBody(
     }
 }
 
-fn isPartList(state: State, abs: c_int) bool {
-    if (c.lua_rawgeti(state, abs, 1) != c.LUA_TTABLE) {
-        c.lua_pop(state, 1);
-        return false;
-    }
-    const is_parts = c.lua_getfield(state, -1, "bundle") == c.LUA_TTABLE;
-    c.lua_pop(state, 2);
-    return is_parts;
-}
-
 fn pushBody(state: State, arena: Allocator, body: tools.content.Body) void {
     if (body.len == 0) return c.lua_pushnil(state);
-    const encoded = std.json.Stringify.valueAlloc(arena, body, .{}) catch outOfMemory(state);
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, encoded, .{}) catch outOfMemory(state);
-    lua.pushJson(state, parsed);
+    lua_parts.push(state, arena, body);
 }
 
 /// A copy of the text that a render function returned at `index`: a string
@@ -5025,7 +5002,7 @@ fn pushShown(state: State, text: tools.content.Content) void {
 fn pushContent(state: State, text: tools.content.Content) void {
     c.lua_createtable(state, @intCast(text.len), 0);
     for (text, 1..) |span, index| {
-        pushSpan(state, span);
+        lua_ui.pushSpan(state, span);
         c.lua_rawseti(state, -2, @intCast(index));
     }
 }
@@ -5326,23 +5303,6 @@ fn ctxUsage(state_or_null: ?State) callconv(.c) c_int {
     }
     library.pushUsage(state, status);
     return 1;
-}
-
-/// Pushes a span as Lua code writes it: a string, or `{ text, attrs }`.
-fn pushSpan(state: State, span: tools.content.Span) void {
-    if (std.meta.eql(span.style, .{})) {
-        return lua.pushString(state, span.text);
-    }
-    c.lua_createtable(state, 2, 0);
-    lua.pushString(state, span.text);
-    c.lua_rawseti(state, -2, 1);
-    c.lua_createtable(state, 0, 3);
-    if (span.style.role != .normal) setString(state, "role", span.style.role.name());
-    inline for (.{ "bold", "italic", "prefix" }) |name| if (@field(span.style, name)) {
-        c.lua_pushboolean(state, 1);
-        c.lua_setfield(state, -2, name);
-    };
-    c.lua_rawseti(state, -2, 2);
 }
 
 const TimerRun = struct {
@@ -13864,6 +13824,26 @@ test "jig.ui.surfaces sets, gets, lists, removes, and validates options in exten
         \\assert(#all == 2 and all[1].id == "nvim" and all[2].id == "notes")
         \\jig.ui.surfaces.set("nvim", nil)
         \\assert(jig.ui.surfaces.get("nvim") == nil)
+        \\jig.ui.surfaces.set("tree", { body = {
+        \\  { title = "src", fold = "expanded", parts = {
+        \\    { id = "a", title = { "a.zig ", { "+1", { role = "added" } } }, fold = "collapsed",
+        \\      bundle = { ["text/x-diff"] = "+a" }, parts = {
+        \\        { bundle = { ["text/plain"] = "note" } },
+        \\      } },
+        \\    { id = "b", bundle = { ["text/plain"] = "b" } },
+        \\  } },
+        \\  { id = "a", title = "docs" },
+        \\} })
+        \\local tree = jig.ui.surfaces.get("tree").body
+        \\assert(#tree == 2 and tree[1].title == "src" and tree[1].fold == "expanded")
+        \\assert(tree[2].id == "a" and tree[2].title == "docs" and tree[2].parts == nil)
+        \\local a = tree[1].parts[1]
+        \\assert(#tree[1].parts == 2 and a.id == "a" and a.fold == "collapsed" and a.level == nil)
+        \\assert(a.title[1] == "a.zig " and a.title[2][1] == "+1" and a.title[2][2].role == "added")
+        \\assert(a.bundle["text/x-diff"] == "+a" and a.parts[1].bundle["text/plain"] == "note")
+        \\assert(tree[1].parts[2].bundle["text/plain"] == "b")
+        \\jig.ui.surfaces.set("copy", { body = tree })
+        \\assert(jig.json.encode(jig.ui.surfaces.get("copy").body) == jig.json.encode(tree))
     );
     const wrong = [_]struct { []const u8, []const u8 }{
         .{ "jig.ui.surfaces.get(1)", "jig.ui.surfaces.get: id must be a string" },
@@ -13875,6 +13855,31 @@ test "jig.ui.surfaces sets, gets, lists, removes, and validates options in exten
         },
         .{ "jig.ui.surfaces.set('\\255', { body = 'x' })", "jig.ui.surfaces.set: id must be valid UTF-8" },
         .{ "jig.ui.surfaces.set('a', {})", "jig.ui.surfaces.set: body is required" },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { fold = 'collapsed', bundle = {} } } })",
+            "jig.ui.surfaces.set: a part with fold needs a title",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { title = 'x', fold = 'shut' } } })",
+            "jig.ui.surfaces.set: fold must be \"collapsed\" or \"expanded\"",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { title = 'x', parts = { { id = 'p', title = 'y' }," ++
+                " { id = 'p', title = 'z' } } } } })",
+            "jig.ui.surfaces.set: part id p is repeated",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { title = 'x', id = 1 } } })",
+            "jig.ui.surfaces.set: a part id must be a non-empty string of valid UTF-8",
+        },
+        .{
+            "jig.ui.surfaces.set('a', { body = { { parts = { { title = 'y' } } } } })",
+            "jig.ui.surfaces.set: a part needs a title or a bundle",
+        },
+        .{
+            "local p = { title = 'x' } p.parts = { p } jig.ui.surfaces.set('a', { body = { p } })",
+            "jig.ui.surfaces.set: parts are nested more than 16 levels deep",
+        },
         .{
             "jig.ui.surfaces.set('a', { title = 'hi\\0', body = 'x' })",
             "jig.ui.surfaces.set: title must be valid UTF-8 without NUL bytes",

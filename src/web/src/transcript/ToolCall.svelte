@@ -76,7 +76,7 @@
   }
 
   function lineCount(text: string, parts: Part[]) {
-    return text && !parts.some((part) => part.bundle?.["text/x-diff"] != null) ? text.split("\n").length : 0;
+    return text && !parts.some((part) => part.fold || part.bundle?.["text/x-diff"] != null) ? text.split("\n").length : 0;
   }
 
   function actionIcon(name: string): "stop" | "background" | null {
@@ -161,10 +161,10 @@
     <div class="body">
       <div class="card">
         {#if tool.call.body.length > 0 || !hasOutput}
-          <Region kind="input" text={inputText} lines={lineCount(inputText, tool.call.body)} follow={tool.streaming} bind:full={tool.inputFull}>{#if tool.call.body.length > 0}<Body parts={tool.call.body} />{:else}<Block block={tool.call.summary} />{/if}</Region>
+          <Region kind="input" text={inputText} lines={lineCount(inputText, tool.call.body)} follow={tool.streaming} bind:full={tool.inputFull}>{#if tool.call.body.length > 0}<Body parts={tool.call.body} folds={tool.inputFolds} />{:else}<Block block={tool.call.summary} />{/if}</Region>
         {/if}
         {#if hasOutput}
-          <Region kind="output" text={outputText} lines={lineCount(outputText, tool.output ? [] : output)} follow={status === "running"} failed={status === "failed"} bind:full={tool.outputFull}>{#if tool.output}{tool.output}{:else}<Body parts={output} />{/if}</Region>
+          <Region kind="output" text={outputText} lines={lineCount(outputText, tool.output ? [] : output)} follow={status === "running"} failed={status === "failed"} bind:full={tool.outputFull}>{#if tool.output}{tool.output}{:else}<Body parts={output} folds={tool.outputFolds} />{/if}</Region>
         {/if}
       </div>
       {#if calls > 0}

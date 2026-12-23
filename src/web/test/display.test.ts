@@ -145,7 +145,7 @@ test("Transcript handles live and replayed display items and breaks coalesced to
   transcript.handle({
     method: "display",
     params: {
-      parts: [{ title: "Diagram", bundle: { "text/html": "<h1>Diagram</h1>", "text/plain": "Diagram" } }],
+      parts: [{ title: { text: "Diagram", runs: [] }, bundle: { "text/html": "<h1>Diagram</h1>", "text/plain": "Diagram" } }],
       time: 1234,
     },
   });
@@ -165,7 +165,7 @@ test("Transcript handles live and replayed display items and breaks coalesced to
   transcript.handle({ method: "replay_started", params: { prepend: false } });
   transcript.handle({
     method: "display",
-    params: { parts: [{ title: "Replayed", bundle: { "text/plain": "Body" } }], time: 5000 },
+    params: { parts: [{ title: { text: "Replayed", runs: [] }, bundle: { "text/plain": "Body" } }], time: 5000 },
   });
   transcript.handle({ method: "replay_ended", params: { cursor: null } });
   assert.equal(transcript.items.length, 1);
@@ -240,7 +240,7 @@ test("Transcript counts display, post, and non-empty reply as new output", () =>
   assert.equal(transcript.outputs, 0);
   transcript.handle({
     method: "display",
-    params: { parts: [{ title: "Chart", bundle: { "text/plain": "ok" } }], time: 1 },
+    params: { parts: [{ title: { text: "Chart", runs: [] }, bundle: { "text/plain": "ok" } }], time: 1 },
   });
   assert.equal(transcript.outputs, 1);
   transcript.handle({

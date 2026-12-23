@@ -1869,20 +1869,21 @@ fn emitDisplayImpl(
             }
         }
     }
+    const title = if (item.title) |text| try tools.content.titleOf(arena, text) else null;
     const jparts = [_]Journal.Display.Part{if (core.session_dir != null) .{
-        .title = item.title,
+        .title = title,
         .caption = item.caption,
         .file = item.file,
         .artifacts = artifact_list.items,
     } else .{
-        .title = item.title,
+        .title = title,
         .caption = item.caption,
         .file = item.file,
         .bundle = .{ .entries = entries.items },
     }};
 
     const wire_parts = [_]tools.content.Part{.{
-        .title = item.title,
+        .title = title,
         .file = item.file,
         .bundle = .{ .entries = entries.items },
     }};

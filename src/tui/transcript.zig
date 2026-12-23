@@ -6,6 +6,7 @@ const owned = @import("../base/owned.zig");
 const tripwire = @import("../base/tripwire.zig");
 const ui_content = @import("../protocol/content.zig");
 const protocol = @import("../protocol/protocol.zig");
+const folding = @import("folds.zig");
 const images = @import("images.zig");
 const syntax = @import("text/syntax.zig");
 const body_view = @import("view/body.zig");
@@ -42,6 +43,8 @@ pub const ToolResult = struct {
     call_markdown: bool = false,
     /// The bytes of `call_expanded.text` before the notes that follow it.
     call_typed_len: usize = 0,
+    call_sections: []const body_view.Section = &.{},
+    call_folds: folding.Folds = .empty,
     summary: protocol.Block = .{},
     /// When the call started to run, in Unix milliseconds. Null until it starts.
     started_ms: ?i64 = null,
@@ -54,6 +57,8 @@ pub const ToolResult = struct {
     actions: []const protocol.Action = &.{},
     expanded: protocol.Block = .{},
     tokens: []const ?syntax.Kind = &.{},
+    sections: []const body_view.Section = &.{},
+    folds: folding.Folds = .empty,
     /// The PNG images in the result, which show after `expanded`.
     pictures: []const images.Picture = &.{},
     /// Whether the user opened the call to see its expanded result.
@@ -77,8 +82,9 @@ pub const ToolResult = struct {
     revision: u32 = 0,
     /// The confirmation animation of each part's copy button.
     copied: std.EnumArray(Part, CopyButton.Feedback) = .initFill(.{}),
-    /// Bodies of the call and its result waiting to be rendered (and highlighted)
-    /// when the call first shows open.
+    /// Bodies of the call and its result that wait to be rendered (and
+    /// highlighted) when the call first shows open. A body with parts that fold
+    /// stays, to render it again.
     call_source: ui_content.Body = &.{},
     source: ui_content.Body = &.{},
     /// Grammar generation at which pending sources were last rendered.
@@ -171,6 +177,10 @@ pub const ToolResult = struct {
 
     /// An open call's output: the streamed output while it streams, nothing
     /// while it shows as running, and its result otherwise.
+    /// Where the keys of the call's parts and the result's parts start.
+    const call_root: folding.Key = 1;
+    const result_root: folding.Key = 2;
+
     pub fn shownOutput(self: *const ToolResult) []const u8 {
         if (self.streams()) return self.output.items;
         if (self.held == .running) return "";
@@ -263,6 +273,10 @@ pub const Transcript = struct {
     open_kind: ?enum { assistant, thinking } = null,
     /// The data of the images in the items.
     images: images.Images = .{},
+    /// Whether the items show one document, which starts at its top, instead of
+    /// a log that grows at its end.
+    document: bool = false,
+    display_revision: u32 = 0,
     /// The prompt whose sender a click asked to show.
     opened: ?usize = null,
     tool_action_click: ?ToolActionClick = null,
@@ -412,26 +426,140 @@ pub const Transcript = struct {
 
     /// Replaces the transcript contents with the rendered body of a persistent surface.
     pub fn setSurface(self: *Transcript, title: []const u8, parts: ui_content.Body) void {
+        var folds: folding.Folds = .empty;
+        if (self.document) for (self.items.items) |*item| if (item.* == .display) {
+            folds = item.display.folds;
+            item.display.folds = .empty;
+            break;
+        };
+        folds.retain(self.gpa, parts, 0);
         self.clear();
-        const pics = self.pictures(parts) catch &.{};
-        const owned_title = if (title.len > 0) self.gpa.dupe(u8, title) catch "" else "";
+        self.document = true;
+        const heading: ui_content.Block = if (title.len > 0)
+            ui_content.Block.init(self.gpa, &.{.{ .text = title }}) catch .{}
+        else
+            .{};
         var single_part: [1]ui_content.Part = undefined;
-        const render_parts: ui_content.Body = if (parts.len == 1 and parts[0].title != null) blk: {
+        const shown_parts: ui_content.Body = if (parts.len == 1 and parts[0].fold == null) blk: {
             single_part[0] = parts[0];
-            single_part[0].title = null;
+            if (parts[0].title) |part_title| {
+                if (std.mem.eql(u8, part_title.text, title)) single_part[0].title = null;
+            }
             break :blk &single_part;
         } else parts;
-        const rendered = body_view.render(self.gpa, self.languages, render_parts) catch body_view.Rendered{};
+        self.addDisplay(shown_parts, .{ .title = heading, .folds = folds });
+    }
+
+    /// Appends `disp` with the rendered `parts`, which it copies when a part
+    /// folds. Takes ownership of `disp`.
+    fn addDisplay(self: *Transcript, parts: ui_content.Body, disp: Display) void {
+        var shown = disp;
+        shown.pictures = self.pictures(parts) catch &.{};
+        if (folding.anyFoldable(parts)) shown.source = ui_content.dupeBody(self.gpa, parts) catch &.{};
+        self.renderDisplay(&shown, parts);
         self.drainSyntaxNotice();
-        self.addAside(.{ .display = .{
-            .title = owned_title,
-            .expanded = rendered.block,
-            .tokens = rendered.tokens,
-            .markdown = rendered.markdown,
-            .pictures = pics,
-            .open = true,
-            .time = 0,
-        } });
+        self.addAside(.{ .display = shown });
+    }
+
+    fn renderDisplay(self: *Transcript, disp: *Display, parts: ui_content.Body) void {
+        const folded: body_view.Folded = .{ .folds = &disp.folds, .root = 0 };
+        const rendered = body_view.renderFolded(self.gpa, self.languages, parts, folded) catch return;
+        disp.expanded.deinit(self.gpa);
+        if (disp.tokens.len > 0) self.gpa.free(disp.tokens);
+        self.gpa.free(disp.sections);
+        disp.expanded = rendered.block;
+        disp.tokens = rendered.tokens;
+        disp.markdown = rendered.markdown;
+        disp.sections = rendered.sections;
+        self.hidePictures(&disp.pictures, parts, folded);
+        self.display_revision +%= 1;
+        disp.revision = self.display_revision;
+    }
+
+    /// Marks each picture that a closed part of `body` contains.
+    fn hidePictures(
+        self: *Transcript,
+        pics: *[]const images.Picture,
+        body: ui_content.Body,
+        folded: body_view.Folded,
+    ) void {
+        if (pics.len == 0 or !folding.anyFoldable(body)) return;
+        const marked = self.gpa.dupe(images.Picture, pics.*) catch return;
+        var walk: folding.Walk = .{ .body = body, .folds = folded.folds, .root = folded.root };
+        while (walk.next()) |node| {
+            for (marked) |*picture| {
+                if (picture.part == node.index) picture.hidden = !(node.shown and node.open);
+            }
+        }
+        self.gpa.free(pics.*);
+        pics.* = marked;
+    }
+
+    /// The titles and contents that the item at `index` shows, from its last
+    /// rendering. The call's come before the result's.
+    pub fn sectionsOf(self: *const Transcript, index: usize) [2][]const body_view.Section {
+        if (index >= self.items.items.len) return .{ &.{}, &.{} };
+        return switch (self.items.items[index]) {
+            .tool => |tool| if (tool.open and tool.held != .running)
+                .{ tool.call_sections, if (tool.streams()) &.{} else tool.sections }
+            else
+                .{ &.{}, &.{} },
+            .display => |disp| .{ &.{}, if (disp.open) disp.sections else &.{} },
+            else => .{ &.{}, &.{} },
+        };
+    }
+
+    /// Whether the item at `index` shows the title of a part with `key` that
+    /// folds.
+    pub fn showsFold(self: *const Transcript, index: usize, key: folding.Key) bool {
+        for (self.sectionsOf(index)) |sections| for (sections) |section| {
+            if (section.key == key and section.fold != .none) return true;
+        };
+        return false;
+    }
+
+    /// Opens or closes the part with `key` in the item at `index`.
+    pub fn toggleFold(self: *Transcript, index: usize, key: folding.Key) void {
+        for (self.sectionsOf(index), 0..) |sections, side| for (sections) |section| {
+            if (section.key != key or section.fold == .none) continue;
+            const open = section.fold == .collapsed;
+            switch (self.items.items[index]) {
+                .tool => |tool| {
+                    const folds = if (side == 0) &tool.call_folds else &tool.folds;
+                    folds.set(self.gpa, key, open) catch return;
+                    tool.highlight_gen = null;
+                    self.highlight(index);
+                },
+                .display => |*disp| {
+                    disp.folds.set(self.gpa, key, open) catch return;
+                    self.renderDisplay(disp, disp.source);
+                },
+                else => return,
+            }
+            self.markChanged(index);
+            return;
+        };
+    }
+
+    /// The part with `key` in the item at `index`, and the parts it contains.
+    pub fn partOf(self: *const Transcript, index: usize, key: folding.Key) ui_content.Body {
+        if (index >= self.items.items.len) return &.{};
+        const Source = struct { body: ui_content.Body, root: folding.Key };
+        const sources: [2]Source = switch (self.items.items[index]) {
+            .tool => |tool| .{
+                .{ .body = tool.call_source, .root = ToolResult.call_root },
+                .{ .body = tool.source, .root = ToolResult.result_root },
+            },
+            .display => |disp| .{ .{ .body = &.{}, .root = 0 }, .{ .body = disp.source, .root = 0 } },
+            else => return &.{},
+        };
+        for (sources) |source| {
+            var walk: folding.Walk = .{ .body = source.body, .folds = null, .root = source.root };
+            while (walk.next()) |node| {
+                if (node.key == key) return source.body[node.index..folding.subtreeEnd(source.body, node.index)];
+            }
+        }
+        return &.{};
     }
 
     fn clearWith(self: *Transcript, mode: enum { all, keep_notices }) void {
@@ -611,6 +739,9 @@ pub const Transcript = struct {
                 ui_content.deinitBody(self.gpa, tool.source);
                 tool.source = self.keepBody(result.body);
                 tool.highlight_gen = null;
+                self.gpa.free(tool.sections);
+                tool.sections = &.{};
+                tool.folds.retain(self.gpa, tool.source, ToolResult.result_root);
                 tool.expanded = .{};
                 tool.tokens = &.{};
                 tool.markdown = false;
@@ -618,28 +749,20 @@ pub const Transcript = struct {
             .post => |post| self.addPost(post),
             .notice => |notice| self.addAside(.{ .notice = notice }),
             .display => |disp| {
-                const pics = self.pictures(disp.parts) catch &.{};
-                const title_src: []const u8 = for (disp.parts) |part| {
-                    if (part.title) |t| if (t.len > 0) break t;
-                } else "";
-                const title = if (title_src.len > 0) self.gpa.dupe(u8, title_src) catch "" else "";
+                defer ui_content.deinitBody(self.gpa, disp.parts);
+                const title: ui_content.Block = for (disp.parts) |*part| {
+                    if (part.heading()) |title| break title.dupe(self.gpa) catch .{};
+                } else .{};
                 var single_part: [1]ui_content.Part = undefined;
-                const render_parts: ui_content.Body = if (disp.parts.len == 1 and disp.parts[0].title != null) blk: {
+                var open = true;
+                const shown_parts: ui_content.Body = if (disp.parts.len == 1) blk: {
                     single_part[0] = disp.parts[0];
+                    open = single_part[0].fold != .collapsed;
                     single_part[0].title = null;
+                    single_part[0].fold = null;
                     break :blk &single_part;
                 } else disp.parts;
-                const rendered = body_view.render(self.gpa, self.languages, render_parts) catch body_view.Rendered{};
-                self.drainSyntaxNotice();
-                ui_content.deinitBody(self.gpa, disp.parts);
-                self.addAside(.{ .display = .{
-                    .title = title,
-                    .expanded = rendered.block,
-                    .tokens = rendered.tokens,
-                    .markdown = rendered.markdown,
-                    .pictures = pics,
-                    .time = disp.time,
-                } });
+                self.addDisplay(shown_parts, .{ .title = title, .time = disp.time, .open = open });
             },
             .compaction => |done| self.addAside(.{ .compaction = done }),
             .response,
@@ -763,10 +886,11 @@ pub const Transcript = struct {
     fn pictures(self: *Transcript, body: ui_content.Body) std.mem.Allocator.Error![]const images.Picture {
         var found: std.ArrayList(images.Picture) = .empty;
         errdefer found.deinit(self.gpa);
-        for (body) |part| {
+        for (body, 0..) |part, index| {
             const value = part.bundle.get(images.mime_png) orelse continue;
             if (value != .text) continue;
-            const picture = try self.images.add(self.gpa, value.text) orelse continue;
+            var picture = try self.images.add(self.gpa, value.text) orelse continue;
+            picture.part = @intCast(index);
             try found.append(self.gpa, picture);
         }
         return found.toOwnedSlice(self.gpa);
@@ -811,11 +935,17 @@ pub const Transcript = struct {
         if (tool.highlight_gen == gen) return;
         const waiting = if (self.languages) |langs| langs.hasLoading() else false;
         const call_rendered: ?body_view.Rendered = if (tool.call_source.len > 0)
-            body_view.render(self.gpa, self.languages, tool.call_source) catch return
+            body_view.renderFolded(self.gpa, self.languages, tool.call_source, .{
+                .folds = &tool.call_folds,
+                .root = ToolResult.call_root,
+            }) catch return
         else
             null;
         const result_rendered: ?body_view.Rendered = if (tool.source.len > 0)
-            body_view.render(self.gpa, self.languages, tool.source) catch {
+            body_view.renderFolded(self.gpa, self.languages, tool.source, .{
+                .folds = &tool.folds,
+                .root = ToolResult.result_root,
+            }) catch {
                 if (call_rendered) |rendered| rendered.deinit(self.gpa);
                 return;
             }
@@ -825,7 +955,9 @@ pub const Transcript = struct {
         if (call_rendered) |rendered| {
             tool.call_expanded.deinit(self.gpa);
             if (tool.call_tokens.len > 0) self.gpa.free(tool.call_tokens);
-            if (!still_loading) {
+            self.gpa.free(tool.call_sections);
+            tool.call_sections = rendered.sections;
+            if (!still_loading and !folding.anyFoldable(tool.call_source)) {
                 ui_content.deinitBody(self.gpa, tool.call_source);
                 tool.call_source = &.{};
             }
@@ -838,7 +970,13 @@ pub const Transcript = struct {
         if (result_rendered) |rendered| {
             tool.expanded.deinit(self.gpa);
             if (tool.tokens.len > 0) self.gpa.free(tool.tokens);
-            if (!still_loading) {
+            self.gpa.free(tool.sections);
+            tool.sections = rendered.sections;
+            self.hidePictures(&tool.pictures, tool.source, .{
+                .folds = &tool.folds,
+                .root = ToolResult.result_root,
+            });
+            if (!still_loading and !folding.anyFoldable(tool.source)) {
                 ui_content.deinitBody(self.gpa, tool.source);
                 tool.source = &.{};
             }
@@ -940,6 +1078,9 @@ pub const Transcript = struct {
         tool.call_markdown = false;
         ui_content.deinitBody(self.gpa, tool.call_source);
         tool.call_source = self.keepBody(call.body);
+        self.gpa.free(tool.call_sections);
+        tool.call_sections = &.{};
+        tool.call_folds.retain(self.gpa, tool.call_source, ToolResult.call_root);
         tool.highlight_gen = null;
         tool.streaming = call.streaming;
         if (!call.streaming) self.clearToolProgress(tool);
@@ -1446,11 +1587,16 @@ pub const Transcript = struct {
     }
 
     fn setJobBody(self: *Transcript, tool: *ToolResult, body: ui_content.Body) void {
-        const rendered = body_view.render(self.gpa, self.languages, body) catch return;
+        const rendered = body_view.renderFolded(self.gpa, self.languages, body, .{
+            .folds = &tool.folds,
+            .root = ToolResult.result_root,
+        }) catch return;
         tool.expanded.deinit(self.gpa);
         if (tool.tokens.len > 0) self.gpa.free(tool.tokens);
         ui_content.deinitBody(self.gpa, tool.source);
-        tool.source = &.{};
+        tool.source = if (folding.anyFoldable(body)) ui_content.dupeBody(self.gpa, body) catch &.{} else &.{};
+        self.gpa.free(tool.sections);
+        tool.sections = rendered.sections;
         tool.expanded = rendered.block;
         tool.tokens = rendered.tokens;
         tool.markdown = rendered.markdown;
@@ -1462,6 +1608,8 @@ pub const Transcript = struct {
         if (tool.tokens.len > 0) self.gpa.free(tool.tokens);
         ui_content.deinitBody(self.gpa, tool.source);
         tool.source = &.{};
+        self.gpa.free(tool.sections);
+        tool.sections = &.{};
         tool.tokens = &.{};
         tool.expanded = block;
         tool.markdown = false;
@@ -1688,10 +1836,16 @@ pub const Transcript = struct {
     };
 
     pub const Display = struct {
-        title: []const u8 = "",
+        title: ui_content.Block = .{},
         expanded: ui_content.Block = .{},
         tokens: []const ?syntax.Kind = &.{},
         markdown: bool = false,
+        sections: []const body_view.Section = &.{},
+        folds: folding.Folds = .empty,
+        /// The body, kept while a part of it folds.
+        source: ui_content.Body = &.{},
+        /// Differs for each rendering of a display in the transcript.
+        revision: u32 = 0,
         pictures: []const images.Picture = &.{},
         time: i64 = 0,
         open: bool = true,
@@ -1731,6 +1885,10 @@ pub const Transcript = struct {
                     tool.call.deinit(gpa);
                     tool.call_expanded.deinit(gpa);
                     if (tool.call_tokens.len > 0) gpa.free(tool.call_tokens);
+                    gpa.free(tool.call_sections);
+                    tool.call_folds.deinit(gpa);
+                    gpa.free(tool.sections);
+                    tool.folds.deinit(gpa);
                     ui_content.deinitBody(gpa, tool.call_source);
                     ui_content.deinitBody(gpa, tool.source);
                     tool.summary.deinit(gpa);
@@ -1750,8 +1908,12 @@ pub const Transcript = struct {
                     gpa.free(aside.text);
                 },
                 .display => |disp| {
-                    if (disp.title.len > 0) gpa.free(disp.title);
+                    disp.title.deinit(gpa);
                     disp.expanded.deinit(gpa);
+                    gpa.free(disp.sections);
+                    var folds = disp.folds;
+                    folds.deinit(gpa);
+                    ui_content.deinitBody(gpa, disp.source);
                     if (disp.tokens.len > 0) gpa.free(disp.tokens);
                     gpa.free(disp.pictures);
                 },
@@ -2510,7 +2672,7 @@ test "display items start open, decode PNG pictures, break coalesced tool groups
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var img = try ui_content.imagePart(arena_state.allocator(), images.mime_png, images.test_png, "Architecture");
-    img.title = "Diagram";
+    img.title = .{ .text = "Diagram" };
     const parts = try ui_content.dupeBody(gpa, &.{img});
     transcript.apply(.{ .display = .{ .parts = parts, .time = 42 } });
     transcript.apply(try makeCall(gpa, "call-2"));
@@ -2518,7 +2680,7 @@ test "display items start open, decode PNG pictures, break coalesced tool groups
     try testing.expectEqual(@as(usize, 3), transcript.items.items.len);
     const disp = transcript.items.items[1].display;
     try testing.expect(disp.open);
-    try testing.expectEqualStrings("Diagram", disp.title);
+    try testing.expectEqualStrings("Diagram", disp.title.text);
     try testing.expectEqualStrings("Architecture", disp.expanded.text);
     try testing.expectEqual(@as(usize, 1), disp.pictures.len);
     try testing.expectEqualStrings(images.test_png, transcript.images.get(disp.pictures[0].id).?);

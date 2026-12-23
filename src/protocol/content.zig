@@ -535,10 +535,20 @@ pub const Audience = enum {
     }
 };
 
-/// One part of a tool call or result body: optional title plus MIME bundle.
+/// One part of a body: an optional title and a MIME bundle. A part contains
+/// the parts after it that have a higher `level`, up to the next part with the
+/// same or a lower level.
 pub const Part = struct {
     /// Optional heading.
-    title: ?[]const u8 = null,
+    title: ?Block = null,
+    /// Set when the user can fold the part under its title. Folding hides the
+    /// bundle and the parts it contains.
+    fold: ?Fold = null,
+    /// Identifies the part among its siblings across updates of the body.
+    /// Defaults to its position among them.
+    id: ?[]const u8 = null,
+    /// Nesting depth. Defaults to 0.
+    level: u8 = 0,
     /// Recipients. Defaults to both the model and the UI.
     audience: Audience = .both,
     /// Set when the part shows a file on disk.
@@ -546,11 +556,32 @@ pub const Part = struct {
     /// Content by MIME type.
     bundle: Bundle = .{},
 
+    /// How a UI first shows a part that can fold.
+    pub const Fold = enum { collapsed, expanded };
+
+    /// The title, or null when it is missing or empty.
+    pub fn heading(self: *const Part) ?Block {
+        const title = self.title orelse return null;
+        return if (title.text.len > 0) title else null;
+    }
+
     pub fn jsonStringify(self: Part, json: *std.json.Stringify) std.Io.Writer.Error!void {
         try json.beginObject();
         if (self.title) |title| {
             try json.objectField("title");
             try json.write(title);
+        }
+        if (self.fold) |fold| {
+            try json.objectField("fold");
+            try json.write(fold);
+        }
+        if (self.id) |id| {
+            try json.objectField("id");
+            try json.write(id);
+        }
+        if (self.level > 0) {
+            try json.objectField("level");
+            try json.write(self.level);
         }
         if (self.file) |file| {
             try json.objectField("file");
@@ -670,14 +701,15 @@ pub fn negotiateBody(
         gpa.free(parts);
     }
     for (body) |part| {
-        if (part.bundle.entries.len == 0) continue;
+        if (part.bundle.entries.len == 0 and part.heading() == null) continue;
         if (!part.audience.ui()) continue;
         const bundle = try negotiateBundle(gpa, part.bundle, accept);
         errdefer bundle.deinit(gpa);
-        const title = if (part.title) |t| try gpa.dupe(u8, t) else null;
-        errdefer if (title) |t| gpa.free(t);
-        const file = if (part.file) |f| try deep.dupe(gpa, f) else null;
-        parts[built] = .{ .title = title, .file = file, .bundle = bundle };
+        var head = part;
+        head.audience = .both;
+        head.bundle = .{};
+        parts[built] = try head.dupe(gpa);
+        parts[built].bundle = bundle;
         built += 1;
     }
     if (built < parts.len) return gpa.realloc(parts, built);
@@ -848,6 +880,11 @@ pub fn normalizeText(gpa: std.mem.Allocator, raw: []const u8) std.mem.Allocator.
     }
     out.shrinkRetainingCapacity(write);
     return out.toOwnedSlice(gpa);
+}
+
+/// Builds an unstyled part title.
+pub fn titleOf(arena: std.mem.Allocator, value: []const u8) std.mem.Allocator.Error!Block {
+    return .init(arena, &.{.{ .text = value }});
 }
 
 /// Builds a single-part `text/plain` body (or empty body when `value` is empty).
@@ -1103,7 +1140,7 @@ test "negotiateBody keeps an accepted MIME type and turns the rest into plain te
 
     const parts = [_]Part{
         .{
-            .title = "file.zig",
+            .title = try titleOf(arena, "file.zig"),
             .file = .{ .path = "/r/file.zig", .start = 4 },
             .bundle = (try plainPart(arena, "a\nb\n")).bundle,
         },
@@ -1126,7 +1163,7 @@ test "negotiateBody keeps an accepted MIME type and turns the rest into plain te
         try testing.expectEqual(1, part.bundle.entries.len);
         try testing.expectEqualStrings(value, part.bundle.plain().?);
     }
-    try testing.expectEqualStrings("file.zig", plain_only[0].title.?);
+    try testing.expectEqualStrings("file.zig", plain_only[0].title.?.text);
     try testing.expectEqualDeep(parts[0].file, plain_only[0].file);
 
     const rich = try negotiateBody(testing.allocator, &parts, &.{ mime_segments, "text/*", "image/*" });
@@ -1148,7 +1185,7 @@ test "negotiateBody keeps an accepted MIME type and turns the rest into plain te
     try testing.expectEqualStrings("-a\n+b", diff_only[1].bundle.diff().?);
 
     const html_parts = [_]Part{
-        .{ .title = "Chart", .bundle = .{ .entries = &.{
+        .{ .title = try titleOf(arena, "Chart"), .bundle = .{ .entries = &.{
             .{ .mime = mime_html, .value = .{ .text = "<h1>Hi</h1>" } },
             .{ .mime = mime_plain, .value = .{ .text = "Chart summary" } },
         } } },
@@ -1235,6 +1272,54 @@ test "a part's file is left out of JSON without one and keeps its path, first li
         const decoded = try std.json.parseFromSliceLeaky(Part, arena, encoded, .{});
         try testing.expectEqualDeep(case[0].file, decoded.file);
     }
+}
+
+test "a part's title, fold, id and level survive JSON and are left out at their defaults" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var part = try diffPart(arena, "+a");
+    part.title = try .init(arena, &.{ .{ .text = "a.zig " }, .{ .text = "+1", .style = .{ .role = .added } } });
+    part.fold = .collapsed;
+    part.id = "a.zig";
+    part.level = 1;
+    const cases = [_]struct { Part, []const u8 }{
+        .{ try plainPart(arena, "x"), "{\"bundle\":{\"text/plain\":\"x\"}}" },
+        .{
+            part,
+            "{\"title\":{\"text\":\"a.zig +1\",\"runs\":[{\"start\":0,\"len\":6}," ++
+                "{\"start\":6,\"len\":2,\"style\":{\"role\":\"added\"}}]},\"fold\":\"collapsed\"," ++
+                "\"id\":\"a.zig\",\"level\":1,\"bundle\":{\"text/x-diff\":\"+a\"}}",
+        },
+    };
+    for (cases) |case| {
+        const encoded = try std.json.Stringify.valueAlloc(arena, case[0], .{});
+        try testing.expectEqualStrings(case[1], encoded);
+        const decoded = try std.json.parseFromSliceLeaky(Part, arena, encoded, .{});
+        try testing.expect(eqlBody(&.{case[0]}, &.{decoded}));
+    }
+}
+
+test "negotiateBody keeps headings, folds, ids and levels and leaves out empty parts without a title" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var child = try plainPart(arena, "x");
+    child.title = try titleOf(arena, "wire.zig");
+    child.fold = .collapsed;
+    child.id = "wire";
+    child.level = 1;
+    const parts = [_]Part{
+        .{ .title = try titleOf(arena, "src"), .fold = .expanded },
+        child,
+        .{},
+    };
+    const negotiated = try negotiateBody(testing.allocator, &parts, &.{});
+    defer deinitBody(testing.allocator, negotiated);
+    try testing.expect(eqlBody(parts[0..2], negotiated));
+    try testing.expectEqualStrings("x", (try projectForModel(arena, &parts)).text);
 }
 
 test "negotiateBody leaves out parts for the model only and drops the audience" {
@@ -1360,7 +1445,7 @@ test "splitForModel stores a body part once when the model text holds it" {
 test "negotiateBody skips text/html for wildcard text/* so TUI prefers image/png or caption" {
     const gpa = testing.allocator;
     const html_and_png: Body = &.{.{
-        .title = "Chart",
+        .title = .{ .text = "Chart" },
         .bundle = .{ .entries = &.{
             .{ .mime = mime_html, .value = .{ .text = "<h1>Chart</h1>" } },
             .{ .mime = "image/png", .value = .{ .text = "iVBORw==" } },

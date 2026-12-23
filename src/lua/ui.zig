@@ -11,6 +11,7 @@ const tools = @import("../tools/tools.zig");
 const lua = @import("lua.zig");
 const c = lua.c;
 const State = lua.State;
+const lua_parts = @import("parts.zig");
 
 pub const dialog_meta = "jig.dialog";
 pub const max_surface_id_bytes = 128;
@@ -118,8 +119,7 @@ pub fn pushSurface(state: State, arena: Allocator, surf: protocol.Surface) void 
     if (surf.parts.len == 0) {
         c.lua_createtable(state, 0, 0);
     } else {
-        const encoded = std.json.Stringify.valueAlloc(arena, surf.parts, .{}) catch lua.outOfMemory(state);
-        lua.pushJsonText(state, arena, encoded);
+        lua_parts.push(state, arena, surf.parts);
     }
     c.lua_setfield(state, -2, "body");
 
@@ -173,29 +173,7 @@ pub fn readBody(
             return content.plainBody(arena, text) catch lua.outOfMemory(state);
         },
         c.LUA_TTABLE => {
-            if (isPartList(state, abs)) {
-                var problem: []const u8 = "";
-                const encoded = lua.toJson(arena, state, abs, &problem) catch |err| switch (err) {
-                    error.OutOfMemory => lua.outOfMemory(state),
-                    error.Unsupported => lua.raise(state, "{s}: body: {s}", .{ who, problem }),
-                };
-                if (encoded.len > max_surface_bytes * 2) {
-                    lua.raise(
-                        state,
-                        "{s}: body exceeds the {d} MB limit",
-                        .{ who, max_surface_bytes / (1024 * 1024) },
-                    );
-                }
-                return std.json.parseFromSliceLeaky(
-                    content.Body,
-                    arena,
-                    encoded,
-                    .{ .ignore_unknown_fields = true },
-                ) catch |err| switch (err) {
-                    error.OutOfMemory => lua.outOfMemory(state),
-                    else => lua.raise(state, "{s}: invalid body part list", .{who}),
-                };
-            }
+            if (lua_parts.isList(state, abs)) return lua_parts.read(state, arena, abs, who);
             const spans = readTextSegment(state, arena, abs, who);
             return content.segmentsBody(arena, spans) catch lua.outOfMemory(state);
         },
@@ -320,14 +298,21 @@ fn readActionList(state: State, arena: Allocator, abs: c_int) []const []const u8
     return out.items;
 }
 
-fn isPartList(state: State, abs: c_int) bool {
-    if (c.lua_rawgeti(state, abs, 1) != c.LUA_TTABLE) {
-        c.lua_settop(state, -2);
-        return false;
+/// Pushes a span as Lua code writes it: a string, or `{ text, attrs }`.
+pub fn pushSpan(state: State, span: content.Span) void {
+    if (std.meta.eql(span.style, .{})) {
+        return lua.pushString(state, span.text);
     }
-    const is_parts = c.lua_getfield(state, -1, "bundle") == c.LUA_TTABLE;
-    c.lua_settop(state, -3);
-    return is_parts;
+    c.lua_createtable(state, 2, 0);
+    lua.pushString(state, span.text);
+    c.lua_rawseti(state, -2, 1);
+    c.lua_createtable(state, 0, 3);
+    if (span.style.role != .normal) setString(state, "role", span.style.role.name());
+    inline for (.{ "bold", "italic", "prefix" }) |name| if (@field(span.style, name)) {
+        c.lua_pushboolean(state, 1);
+        c.lua_setfield(state, -2, name);
+    };
+    c.lua_rawseti(state, -2, 2);
 }
 
 /// Whether the value at `index` is one span rather than a segment list.
@@ -529,6 +514,7 @@ fn isValidText(bytes: []const u8) bool {
 fn bodyBytes(body: content.Body) usize {
     var total: usize = 0;
     for (body) |part| {
+        if (part.title) |title| total +|= title.text.len;
         for (part.bundle.entries) |entry| {
             total +|= switch (entry.value) {
                 .text => |t| t.len,

@@ -36,6 +36,10 @@ pub const Picture = struct {
     id: u32,
     width: u16,
     height: u16,
+    /// The index of the picture's part in its body.
+    part: u32 = 0,
+    /// Whether a closed part contains the picture.
+    hidden: bool = false,
 
     /// A widget that draws the picture in at most 100 columns and 36 rows.
     pub fn widget(self: Picture, arena: Allocator) Allocator.Error!vxfw.Widget {

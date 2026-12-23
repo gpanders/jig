@@ -2672,7 +2672,14 @@ pub const Core = struct {
         var out: std.ArrayList(Journal.Display.Part) = .empty;
         for (body) |part| {
             const dir = self.session_dir orelse {
-                try out.append(arena, .{ .title = part.title, .file = part.file, .bundle = part.bundle });
+                try out.append(arena, .{
+                    .title = part.title,
+                    .fold = part.fold,
+                    .id = part.id,
+                    .level = part.level,
+                    .file = part.file,
+                    .bundle = part.bundle,
+                });
                 continue;
             };
             var inline_entries: std.ArrayList(ui_content.Bundle.Entry) = .empty;
@@ -2695,6 +2702,9 @@ pub const Core = struct {
             }
             try out.append(arena, .{
                 .title = part.title,
+                .fold = part.fold,
+                .id = part.id,
+                .level = part.level,
                 .file = part.file,
                 .bundle = .{ .entries = inline_entries.items },
                 .artifacts = artifacts.items,
@@ -26142,7 +26152,7 @@ test "display tool saves artifacts, runs converters, negotiates per UI, and repl
         const web_disp = for (web_log.events.items) |ev| {
             if (ev == .display) break ev.display;
         } else return error.TestExpectedEqual;
-        try testing.expectEqualStrings("Chart", web_disp.parts[0].title.?);
+        try testing.expectEqualStrings("Chart", web_disp.parts[0].title.?.text);
         try testing.expectEqualStrings("<h1>Chart</h1>", web_disp.parts[0].bundle.get(tools.content.mime_html).?.text);
         try testing.expectEqualStrings("Summary", web_disp.parts[0].bundle.plain().?);
         try testing.expectEqual(null, web_disp.parts[0].bundle.get("image/png"));
@@ -27000,7 +27010,7 @@ test "background lua script can call jig.tools.display for inline and surface up
                         saw_surface = true;
                     },
                     .display => |disp| {
-                        try testing.expectEqualStrings("Note", disp.parts[0].title.?);
+                        try testing.expectEqualStrings("Note", disp.parts[0].title.?.text);
                         try testing.expectEqualStrings("from background", disp.parts[0].bundle.plain().?);
                         saw_display = true;
                     },

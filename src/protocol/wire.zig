@@ -441,7 +441,7 @@ test "every message is one line and reads back as the same message" {
             .call_id = "call-1",
             .is_error = true,
             .summary = .{ .text = "short" },
-            .body = &.{.{ .title = "out", .bundle = block_bundle }},
+            .body = &.{.{ .title = .{ .text = "out" }, .bundle = block_bundle }},
             .time = 1_794_000_000_456,
             .elapsed_ms = 340,
         } },
@@ -467,7 +467,7 @@ test "every message is one line and reads back as the same message" {
         .{ .compaction = .{ .tokens_before = 384_000, .tokens_after = 180_000, .elapsed_ms = null } },
         .{ .display = .{
             .parts = &.{.{
-                .title = "Chart",
+                .title = .{ .text = "Chart" },
                 .bundle = .{ .entries = &.{
                     .{ .mime = protocol.ui_content.mime_html, .value = .{ .text = "<h1>Hi</h1>" } },
                     .{ .mime = protocol.ui_content.mime_plain, .value = .{ .text = "Chart" } },
@@ -480,7 +480,7 @@ test "every message is one line and reads back as the same message" {
             .agent = "s/1",
             .title = "src/core/Loop.zig",
             .parts = &.{.{
-                .title = "src/core/Loop.zig",
+                .title = .{ .text = "src/core/Loop.zig" },
                 .file = .{
                     .path = "/repo/src/core/Loop.zig",
                     .start = 10,

@@ -120,12 +120,40 @@ A `tool_call` hook may return a dialog handle. The tool call waits for the respo
 
 `jig.ui.dialog` is also available in the sandboxed `lua` tool. Unclosed dialogs close automatically when a `lua` script exits.
 
+## Parts
+
+A tool's rendered body, a surface's `body`, and other rich content can be a list of parts. Each part has a `title`, a `bundle` of content by MIME type, or both.
+
+```lua
+{
+  {
+    title = "src",
+    fold = "expanded",
+    parts = {
+      {
+        id = "src/main.zig",
+        title = { "main.zig ", { "+17", { role = "added" } }, " ", { "-2", { role = "removed" } } },
+        fold = "collapsed",
+        bundle = { ["text/x-diff"] = diff },
+      },
+    },
+  },
+}
+```
+
+- `title` accepts [styled text](#styled-text). Text without a role uses the `muted` role.
+- `fold` lets the user open and close the part under its title. Its value, `"collapsed"` or `"expanded"`, sets how the part first shows. A part with `fold` requires a `title`.
+- `parts` lists the parts under this part. They show after its `bundle`. Closing a part hides its `bundle` and its `parts`. Each hidden part stays open or closed. Parts nest at most 16 levels deep.
+- `id` identifies a part among its siblings. It defaults to the part's position. Set it when the list can change order or length.
+
+After the user opens or closes a part, an update to the body does not change that choice while the part stays in the body. Each UI keeps these choices. They are not sent to the core or saved in the session. Folding does not change the text that the model reads. A UI that does not support folding shows every part open.
+
 ## Surfaces
 
 Named surfaces are side views displayed alongside agent transcripts in attached UIs. Both extension Lua and the sandboxed `lua` tool manage surfaces through `jig.ui.surfaces`:
 
 - `jig.ui.surfaces.set(id, surface?, opts?)`: creates or updates surface `id`, or removes it when `surface` is `nil`.
-  - `surface` is `{ title?, body, data?, actions? }`. `body` accepts plain text, styled spans, or a list of MIME-bundled parts (`jig.Part[]`). `data` is an optional JSON-encodable payload delivered incrementally to interactive HTML/SVG views via `window.jig.onUpdate` without reloading the iframe. `actions` is an allowlist of session action names callable via `window.jig.action` (actions registered with `visibility = "user"` are rejected).
+  - `surface` is `{ title?, body, data?, actions? }`. `body` accepts plain text, styled spans, or a list of [parts](#parts). `data` is an optional JSON-encodable payload delivered incrementally to interactive HTML/SVG views via `window.jig.onUpdate` without reloading the iframe. `actions` is an allowlist of session action names callable via `window.jig.action` (actions registered with `visibility = "user"` are rejected).
   - `opts` accepts `{ persist = true }` to save the surface in the session journal across restarts. Without `persist = true`, the surface stays in memory for live UIs and does not write journal records or artifacts.
 - `jig.ui.surfaces.get(id)`: returns `{ id, agent, title, body, data?, actions, version }` or `nil`.
 - `jig.ui.surfaces.list()`: returns all live surfaces in creation order.

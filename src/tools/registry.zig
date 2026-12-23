@@ -967,7 +967,7 @@ pub const Registry = struct {
             if (mediaTypeForArg(props, kv.key_ptr.*, kv.value_ptr.*)) |media| {
                 if (first_code == null) first_code = media.text;
                 try parts.append(arena, .{
-                    .title = if (multi) kv.key_ptr.* else null,
+                    .title = if (multi) try tools.content.titleOf(arena, kv.key_ptr.*) else null,
                     .bundle = try textBundle(arena, media.mime, media.text),
                 });
             } else {
@@ -1199,7 +1199,7 @@ test "renderCall renders contentMediaType string arguments as MIME parts and res
         "{\"code\":\"const x = 1;\",\"timeout\":5}",
     )).?;
     try testing.expectEqual(@as(usize, 2), shown.body.len);
-    try testing.expectEqualStrings("code", shown.body[0].title.?);
+    try testing.expectEqualStrings("code", shown.body[0].title.?.text);
     try testing.expectEqualStrings("text/javascript", shown.body[0].bundle.entries[0].mime);
     try testing.expectEqual(1, shown.body[0].bundle.entries.len);
     try testing.expectEqualStrings("const x = 1;", shown.body[0].bundle.entries[0].value.text);

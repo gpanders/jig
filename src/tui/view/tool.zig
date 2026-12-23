@@ -11,6 +11,7 @@ const content = @import("../../protocol/content.zig");
 const Block = content.Block;
 const ui_status = @import("../../protocol/status.zig");
 const clipboard = @import("../clipboard.zig");
+const folding = @import("../folds.zig");
 const tui_icons = @import("../icons.zig");
 const AnimMark = @import("../options.zig").AnimMark;
 const Look = @import("../options.zig").Look;
@@ -18,12 +19,14 @@ const ui_spinner = @import("../spinner.zig");
 const source_map = @import("../text/source.zig");
 const syntax = @import("../text/syntax.zig");
 const transcripts = @import("../transcript.zig");
+const body_view = @import("body.zig");
 const CopyButton = @import("copy_button.zig");
 const gutters = @import("gutter.zig");
 const keycaps = @import("keycaps.zig");
 const view_markdown = @import("markdown.zig");
 const Memo = @import("Memo.zig");
 const mouse_view = @import("mouse.zig");
+const view_sections = @import("sections.zig");
 const selections = @import("selection.zig");
 const cellAt = @import("testing.zig").cellAt;
 const imageAt = @import("testing.zig").imageAt;
@@ -86,6 +89,7 @@ pub fn widget(
                 .languages = options.languages,
                 .sources = options.sources,
                 .palette = options.palette,
+                .place = options.place,
             },
             .rows = if (options.rows == 0) 0 else @min(options.rows, Region.max_box_height),
             .scroll = tool.scroll,
@@ -226,10 +230,7 @@ pub fn scrolledOf(surface: vxfw.Surface) ?Scrolled {
 }
 
 /// A call in the transcript.
-pub const Place = struct {
-    transcript: *transcripts.Transcript,
-    index: usize,
-};
+pub const Place = view_sections.Place;
 
 /// The index of the call when `widget` is its open body, which the wheel
 /// scrolls.
@@ -251,8 +252,19 @@ const Body = struct {
     languages: ?*syntax.Languages = null,
     sources: bool = false,
     palette: *const ui_spinner.Palette = &.{},
+    place: ?Place = null,
 
     const Part = enum { call, result, both };
+
+    fn sectionOptions(self: *const Body) view_sections.Options {
+        return .{
+            .theme = self.theme,
+            .languages = self.languages,
+            .sources = self.sources,
+            .diff_bg = diffBg(self.theme, self.palette),
+            .place = self.place,
+        };
+    }
 
     fn append(
         self: *const Body,
@@ -262,7 +274,15 @@ const Body = struct {
         const tool = self.tool;
         const theme = self.theme;
         if (self.part != .result) {
-            if (tool.call_markdown and tool.call_expanded.text.len > 0) {
+            if (tool.call_sections.len > 0) {
+                try out.append(arena, try view_sections.widget(
+                    arena,
+                    tool.call_expanded,
+                    tool.call_tokens,
+                    tool.call_sections,
+                    self.sectionOptions(),
+                ));
+            } else if (tool.call_markdown and tool.call_expanded.text.len > 0) {
                 try out.append(arena, try view_markdown.widget(
                     arena,
                     tool.call_expanded.text,
@@ -294,7 +314,15 @@ const Body = struct {
                     theme,
                 )) |expanded| try out.append(arena, expanded);
             } else if (tool.held != .running) {
-                if (tool.markdown and tool.expanded.text.len > 0) {
+                if (tool.sections.len > 0) {
+                    try out.append(arena, try view_sections.widget(
+                        arena,
+                        tool.expanded,
+                        tool.tokens,
+                        tool.sections,
+                        self.sectionOptions(),
+                    ));
+                } else if (tool.markdown and tool.expanded.text.len > 0) {
                     try out.append(arena, try view_markdown.widget(
                         arena,
                         tool.expanded.text,
@@ -312,6 +340,7 @@ const Body = struct {
                     diffBg(theme, self.palette),
                 )) |expanded| try out.append(arena, expanded);
                 for (tool.pictures) |picture| {
+                    if (picture.hidden) continue;
                     try out.append(arena, try picture.widget(arena));
                 }
             }
@@ -348,7 +377,8 @@ const Body = struct {
     }
 };
 
-fn diffBg(theme: *const Theme, palette: *const ui_spinner.Palette) view_text.DiffBg {
+/// The tints behind added and removed lines of a diff.
+pub fn diffBg(theme: *const Theme, palette: *const ui_spinner.Palette) view_text.DiffBg {
     const bg = tui_icons.colorToRgb(tui_icons.styleBackground(theme.role(.normal), palette), palette);
     const add = tui_icons.colorToRgb(tui_icons.styleForeground(theme.role(.added), palette), palette);
     const rem = tui_icons.colorToRgb(tui_icons.styleForeground(theme.role(.removed), palette), palette);
@@ -441,7 +471,7 @@ fn copyPart(ctx: *vxfw.EventContext, tool: *const transcripts.ToolResult, part: 
     const arena = arena_state.allocator();
     const source, const markdown = switch (part) {
         .call => .{ try typedCall(arena, tool), tool.call_markdown },
-        .output => .{ tool.shownOutput(), tool.markdown and !tool.streams() },
+        .output => .{ try wholeOutput(arena, tool), tool.markdown and !tool.streams() },
     };
     const copy = std.mem.trimEnd(u8, source, "\n");
     if (copy.len == 0) return;
@@ -450,11 +480,24 @@ fn copyPart(ctx: *vxfw.EventContext, tool: *const transcripts.ToolResult, part: 
     try ctx.copyItems(try clipboard.items(arena, copied));
 }
 
+/// The call's output with every part open.
+fn wholeOutput(arena: std.mem.Allocator, tool: *const transcripts.ToolResult) std.mem.Allocator.Error![]const u8 {
+    if (tool.streams() or tool.held == .running or !folding.anyFoldable(tool.source)) return tool.shownOutput();
+    const whole = try body_view.render(arena, null, tool.source);
+    return whole.block.text;
+}
+
 /// The call's text without its prompt, line numbers, and trailing notes.
 fn typedCall(arena: std.mem.Allocator, tool: *const transcripts.ToolResult) std.mem.Allocator.Error![]const u8 {
-    const block = tool.call_expanded;
+    var block = tool.call_expanded;
     if (block.runs.len == 0) return tool.call.text;
-    const limit = if (tool.call_typed_len > 0) tool.call_typed_len else block.text.len;
+    var typed_len = tool.call_typed_len;
+    if (folding.anyFoldable(tool.call_source)) {
+        const whole = try body_view.render(arena, null, tool.call_source);
+        block = whole.block;
+        typed_len = whole.typed_len;
+    }
+    const limit = if (typed_len > 0) typed_len else block.text.len;
     var out: std.ArrayList(u8) = .empty;
     for (block.runs) |run| {
         if (run.start >= limit) break;
@@ -622,6 +665,7 @@ const Region = struct {
             .languages = self.body.languages,
             .sources = self.body.sources,
             .palette = self.palette,
+            .place = self.place,
         };
         const scope = self.scope orelse return body.layout(ctx, width, null);
         return scope.memo.memoize(

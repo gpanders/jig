@@ -770,6 +770,7 @@ test {
     _ = @import("tui/icons.zig");
     _ = @import("tui/svg.zig");
     _ = @import("tui/images.zig");
+    _ = @import("tui/folds.zig");
     _ = @import("tui/transcript.zig");
     _ = @import("tui/local_time.zig");
     _ = @import("base/trace.zig");
@@ -799,6 +800,7 @@ test {
     _ = @import("tui/view/gutter.zig");
     _ = @import("tui/view/selection.zig");
     _ = @import("tui/view/body.zig");
+    _ = @import("tui/view/sections.zig");
     _ = @import("tui/view/tool.zig");
     _ = @import("tui/view/transcript.zig");
     _ = @import("tui/view/Memo.zig");

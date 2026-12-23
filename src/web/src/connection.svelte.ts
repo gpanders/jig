@@ -3,6 +3,7 @@ import { Feed } from "./feed.svelte.ts";
 import { rootId } from "./ids.ts";
 import { type AgentRun, idleRun } from "./live.ts";
 import type { Pane } from "./pane.svelte.ts";
+import { Folds } from "./parts.svelte.ts";
 import type { Agent, AgentSnapshot, Attached, Dialog, Job, Level, RestartPending, Session, SessionChoice, Surface } from "$protocol";
 import type { Notification, Request } from "./rpc.ts";
 import { isPageHidden, sendBrowserNotification } from "./notifications.ts";
@@ -33,6 +34,7 @@ export class Connection {
   models = $state<SessionChoice[]>([]);
   jobs = $state(new SvelteMap<string, Job>());
   surfaces = $state(new SvelteMap<string, Surface>());
+  readonly #folds = new Map<string, Folds>();
   dialogs = $state<Dialog[]>([]);
   /** The run state of each agent that is running or that ended a run, by agent ID. */
   runs = $state(new SvelteMap<string, AgentRun>());
@@ -184,6 +186,13 @@ export class Connection {
     }
   }
 
+  /** The folds of the parts of the surface `id`. */
+  foldsOf(id: string): Folds {
+    let folds = this.#folds.get(id);
+    if (!folds) this.#folds.set(id, (folds = new Folds()));
+    return folds;
+  }
+
   /** Takes the core's attach result. The event stream subscribes to the root agent itself. */
   attached(result: Attached) {
     const { options, invalid } = readOptions(result.options);
@@ -297,11 +306,13 @@ export class Connection {
       case "surface_updated": {
         const isNew = !this.surfaces.has(message.params.id);
         this.surfaces.set(message.params.id, message.params);
+        this.#folds.get(message.params.id)?.retain(message.params.parts);
         this.host.onSurfaceUpdate?.(message.params, isNew);
         break;
       }
       case "surface_removed": {
         this.surfaces.delete(message.params);
+        this.#folds.delete(message.params);
         this.host.onSurfaceRemove?.(message.params);
         break;
       }

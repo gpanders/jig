@@ -9,6 +9,7 @@ const Block = content.Block;
 const Role = content.Role;
 const Span = content.Span;
 const helpers = @import("../../testing.zig");
+const folding = @import("../folds.zig");
 const syntax = @import("../text/syntax.zig");
 
 /// Styled `Block` plus optional per-run syntax highlight kinds (empty when unhighlighted).
@@ -19,12 +20,45 @@ pub const Rendered = struct {
     /// The bytes of `block` before the notes that follow a typed part, such
     /// as a command.
     typed_len: usize = 0,
+    /// The titles and contents of the parts that show. Empty for a body with
+    /// one untitled part.
+    sections: []const Section = &.{},
 
     pub fn deinit(self: Rendered, gpa: Allocator) void {
         self.block.deinit(gpa);
+        gpa.free(self.sections);
         if (self.tokens.len > 0) gpa.free(self.tokens);
     }
 };
+
+/// The runs of a block that hold a part's title or its content.
+pub const Section = struct {
+    kind: Kind,
+    /// Identifies the part in its body.
+    key: folding.Key,
+    /// The number of parts that contain the part.
+    depth: u16,
+    fold: Fold,
+    first_run: u32,
+    end_run: u32,
+
+    pub const Kind = enum { title, content, markdown };
+    /// Whether the part folds, and its state.
+    pub const Fold = enum { none, collapsed, expanded };
+
+    /// The section's text and styles. Borrows from `block`.
+    pub fn blockOf(self: Section, block: Block) Block {
+        return .{ .text = block.text, .runs = block.runs[self.first_run..self.end_run] };
+    }
+
+    pub fn tokensOf(self: Section, tokens: []const ?syntax.Kind) []const ?syntax.Kind {
+        if (tokens.len == 0) return tokens;
+        return tokens[self.first_run..self.end_run];
+    }
+};
+
+/// The user's folding choices for a body, with keys that start from `root`.
+pub const Folded = struct { folds: *const folding.Folds, root: folding.Key };
 
 const Out = struct {
     spans: std.ArrayList(Span) = .empty,
@@ -52,7 +86,7 @@ const Out = struct {
 /// Reports whether `render` produces at least one displayable span for `body`.
 pub fn hasContent(body: content.Body) bool {
     for (body) |part| {
-        if (part.title) |title| if (title.len > 0) return true;
+        if (part.heading() != null) return true;
         const bundle = part.bundle;
         if (bundle.diff()) |diff_text| {
             if (diff_text.len > 0) return true;
@@ -77,11 +111,21 @@ pub fn hasContent(body: content.Body) bool {
     return false;
 }
 
-/// Renders `body` into one owned `Rendered` block. Returns an empty block when `body`
-/// has no displayable content.
+/// Renders `body` into one owned `Rendered` block with every part open. Returns
+/// an empty block when `body` has no displayable content.
 pub fn render(gpa: Allocator, languages: ?*syntax.Languages, body: content.Body) Allocator.Error!Rendered {
+    return renderFolded(gpa, languages, body, null);
+}
+
+/// Like `render`, without the parts that `folded` hides.
+pub fn renderFolded(
+    gpa: Allocator,
+    languages: ?*syntax.Languages,
+    body: content.Body,
+    folded: ?Folded,
+) Allocator.Error!Rendered {
     if (body.len == 0) return .{};
-    if (body.len == 1 and body[0].file == null and (body[0].title == null or body[0].title.?.len == 0)) {
+    if (body.len == 1 and body[0].file == null and body[0].heading() == null) {
         if (body[0].bundle.markdown()) |md| {
             if (md.len > 0) {
                 return .{
@@ -107,17 +151,57 @@ pub fn render(gpa: Allocator, languages: ?*syntax.Languages, body: content.Body)
     var out: Out = .{};
     var wrote_any = false;
     var typed_spans: usize = 0;
-    for (body) |part| {
+    var sections: std.ArrayList(Section) = .empty;
+    var walk: folding.Walk = .{
+        .body = body,
+        .folds = if (folded) |state| state.folds else null,
+        .root = if (folded) |state| state.root else 0,
+    };
+    while (walk.next()) |node| {
+        if (!node.shown) continue;
+        const part = body[node.index];
         const start_len = out.spans.items.len;
         if (wrote_any) try out.append(arena, .{ .text = "\n" }, null);
         const after_sep = out.spans.items.len;
-        if (part.title) |title| {
-            if (title.len > 0) {
-                try out.append(arena, .{ .text = title, .style = .{ .role = .muted } }, null);
-                try out.append(arena, .{ .text = "\n" }, null);
+        if (part.heading()) |title| {
+            for (title.runs) |run| {
+                var style = run.style;
+                if (style.role == .normal) style.role = .muted;
+                try out.append(arena, .{ .text = title.slice(run), .style = style }, null);
+            }
+            if (title.runs.len == 0) try out.append(arena, .{ .text = title.text, .style = .{ .role = .muted } }, null);
+            try sections.append(arena, .{
+                .kind = .title,
+                .key = node.key,
+                .depth = node.depth,
+                .fold = if (!node.foldable) .none else if (node.open) .expanded else .collapsed,
+                .first_run = @intCast(after_sep),
+                .end_run = @intCast(out.spans.items.len),
+            });
+        }
+        if (node.open) {
+            const before = out.spans.items.len;
+            if (before > after_sep) try out.append(arena, .{ .text = "\n" }, null);
+            const content_start = out.spans.items.len;
+            const markdown = if (part.file == null) part.bundle.markdown() else null;
+            if (markdown) |text| {
+                try out.append(arena, .{ .text = text }, null);
+            } else {
+                try renderPart(arena, languages, &out, part);
+            }
+            if (out.spans.items.len == content_start) {
+                out.shrink(before);
+            } else {
+                try sections.append(arena, .{
+                    .kind = if (markdown != null) .markdown else .content,
+                    .key = node.key,
+                    .depth = node.depth + @intFromBool(node.foldable),
+                    .fold = .none,
+                    .first_run = @intCast(content_start),
+                    .end_run = @intCast(out.spans.items.len),
+                });
             }
         }
-        try renderPart(arena, languages, &out, part);
         if (out.spans.items.len == after_sep) {
             out.shrink(start_len);
         } else {
@@ -131,10 +215,30 @@ pub fn render(gpa: Allocator, languages: ?*syntax.Languages, body: content.Body)
     var typed_len: usize = 0;
     for (out.spans.items[0..typed_spans]) |span| typed_len += span.text.len;
     if (typed_len == 0) typed_len = block.text.len;
-    if (!out.has_tokens) return .{ .block = block, .typed_len = typed_len };
     std.debug.assert(block.runs.len == out.tokens.items.len);
+    const single = sections.items.len == 1 and sections.items[0].kind == .content;
+    const owned_sections = try gpa.dupe(Section, if (single) &.{} else sections.items);
+    errdefer gpa.free(owned_sections);
+    if (!out.has_tokens) return .{ .block = block, .typed_len = typed_len, .sections = owned_sections };
     const tokens = try gpa.dupe(?syntax.Kind, out.tokens.items);
-    return .{ .block = block, .tokens = tokens, .typed_len = typed_len };
+    return .{ .block = block, .tokens = tokens, .typed_len = typed_len, .sections = owned_sections };
+}
+
+/// The titles and unrendered text of `body`, for a copy.
+pub fn sourceText(arena: Allocator, body: content.Body) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (body) |*part| {
+        const bundle = part.bundle;
+        const text = bundle.diff() orelse bundle.markdown() orelse bundle.plain() orelse
+            if (bundle.entries.len > 0) try content.toPlain(arena, bundle.entries[0]) else "";
+        const title = if (part.heading()) |heading| heading.text else "";
+        for ([_][]const u8{ title, std.mem.trimEnd(u8, text, "\n") }) |piece| {
+            if (piece.len == 0) continue;
+            if (out.items.len > 0) try out.append(arena, '\n');
+            try out.appendSlice(arena, piece);
+        }
+    }
+    return out.items;
 }
 
 fn renderPart(

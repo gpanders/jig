@@ -339,10 +339,9 @@ export function bundleView(bundle: Record<string, unknown>, interactive = false,
 }
 
 export function surfacePartView(part: {
-  title?: string | null;
   file?: File | null;
   bundle?: Record<string, unknown>;
-}): { title: string; markdown: string | null; view: BundleView | null } {
+}): { markdown: string | null; view: BundleView | null } {
   const bundle = part.bundle ?? {};
   const hasInteractive =
     bundle["text/x-diff"] != null ||
@@ -352,7 +351,6 @@ export function surfacePartView(part: {
     ? bundle["text/markdown"]
     : null;
   return {
-    title: part.title ?? "",
     markdown,
     view: markdown == null ? bundleView(bundle, true, part.file) : null,
   };
