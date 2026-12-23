@@ -2255,24 +2255,6 @@ test "the call of a body in a box keeps its part of the box while the result scr
     try testing.expectEqualStrings("  \u{2502} 10", (try rowText(arena, expanded, 19))[0..8]);
 }
 
-test "the pictures of a result draw with placeholders when the context asks for them" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var shot: TestTool = try .init(arena, .ok, "shot.png", &.{}, "shot.png: image/png", true);
-    shot.tool.pictures = &.{.{ .id = 3, .width = 20, .height = 40 }};
-    var ctx = context(arena);
-    ctx.image_placeholders = true;
-
-    const surface = try (try widget(arena, &shot.tool, default_theme, 0, .{})).draw(ctx);
-
-    const picture = for (0..surface.size.height) |row| {
-        if (imageAt(surface, 2, @intCast(row))) |found| break found;
-    } else return error.TestUnexpectedResult;
-    try testing.expect(picture.placeholder);
-    try testing.expectEqual(4, picture.rows * picture.cols);
-}
-
 test "an open call shows the pictures of its result below its text" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

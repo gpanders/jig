@@ -39,8 +39,6 @@ info: ?*Info = null,
 /// The toast that shows over the focused pane's transcript.
 toast: ?View.Toast = null,
 icons: ?*ui_icons.Icons = null,
-/// Whether pictures draw with Unicode image placeholders.
-placeholders: bool = false,
 /// True when the terminal supports OSC 66 scaled text.
 scaled_text: bool = false,
 /// Pending key prefix title and entries for the non-modal next-key popup.
@@ -240,7 +238,6 @@ pub fn render(self: *Screen, win: vaxis.Window, panes: []const Pane) !void {
             .width = if (screen.width == 0) 0 else screen.width_pix / screen.width,
             .height = if (screen.height == 0) 0 else screen.height_pix / screen.height,
         },
-        .image_placeholders = self.placeholders,
         .now = .now(self.io, .awake),
         .palette = &screen.palette,
     });
