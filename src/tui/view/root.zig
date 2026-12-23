@@ -571,7 +571,9 @@ pub const View = struct {
                 return want;
             }
         }
-        const now = transcript_view.openState(&transcript.items.items[index]) orelse return null;
+        const item = &transcript.items.items[index];
+        if (item.* == .user) return null;
+        const now = transcript_view.openState(item) orelse return null;
         const want = open orelse !now;
         if (want != now) transcript.toggleItem(index);
         return want;
@@ -1733,23 +1735,10 @@ pub const View = struct {
             transcript.toggleFold(focused.index, key);
             return true;
         }
-        switch (transcript.items.items[focused.index]) {
-            .tool, .thinking => {
-                transcript.toggleItem(focused.index);
-                return true;
-            },
-            .aside => |aside| {
-                if (!aside.expandable()) return false;
-                transcript.toggleItem(focused.index);
-                return true;
-            },
-            .display => |disp| {
-                if (!disp.expandable()) return false;
-                transcript.toggleItem(focused.index);
-                return true;
-            },
-            else => return false,
-        }
+        const item = &transcript.items.items[focused.index];
+        if (item.* != .tool and transcript_view.openState(item) == null) return false;
+        transcript.toggleItem(focused.index);
+        return true;
     }
 
     pub fn focusedCall(self: *const View, transcript: *const transcripts.Transcript) ?[]const u8 {

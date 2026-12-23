@@ -1,7 +1,4 @@
 <script lang="ts">
-  import { usePane } from "../context.ts";
-  import { agentNumber } from "../ids.ts";
-  import { workspace } from "../stream.ts";
   import Markdown from "./Markdown.svelte";
   import Stamp from "./Stamp.svelte";
 
@@ -11,18 +8,14 @@
   let {
     text,
     images = [],
-    from = "",
     time = 0,
     queued = false,
   }: {
     text: string;
     images?: PromptImage[];
-    from?: string;
     time?: number;
     queued?: boolean;
   } = $props();
-
-  const pane = usePane();
 
   function splitUserContent(raw: string, list: PromptImage[]): UserPart[] {
     if (list.length === 0) return raw ? [{ kind: "text", text: raw }] : [];
@@ -52,13 +45,6 @@
 
 <div class="user" class:queued>
   {#if time > 0}<Stamp {time} />{/if}
-  {#if from}
-    <button class="from" title="Show this agent" onclick={() => {
-      if (!workspace.focusAgent(from)) workspace.show(pane, from);
-    }}
-      >From agent {agentNumber(from)}</button
-    >
-  {/if}
   {#each splitUserContent(text, images) as part, index (index)}
     {#if part.kind === "text"}
       <div class="user-text"><Markdown text={part.text} breaks /></div>
@@ -90,16 +76,5 @@
     display: block;
     margin-top: 8px;
     border-radius: 6px;
-  }
-  .from {
-    display: block;
-    border: 0;
-    padding: 0;
-    margin-bottom: 4px;
-    background: none;
-    color: var(--muted);
-    font-size: var(--smaller);
-    text-decoration: underline;
-    cursor: pointer;
   }
 </style>

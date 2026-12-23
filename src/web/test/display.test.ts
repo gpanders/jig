@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Display, Transcript } from "../src/transcript/model.svelte.ts";
+import { Display, Transcript, type TranscriptMessage } from "../src/transcript/model.svelte.ts";
 
 Object.assign(globalThis, {
   markdownit: () => {
@@ -16,6 +16,36 @@ Object.assign(globalThis, {
 const { bundleView, wrapArtifactDocument, wrapStandaloneTabDocument } = await import("../src/render.ts");
 
 const host = { running: () => false, fetch: () => {} };
+
+test("incoming agent messages fold independently in live and replayed transcripts", () => {
+  const incoming = { origin: "agent", name: "", from_agent: "s/1", text: "another message", time: 3 } as const;
+  const messages: TranscriptMessage[] = [
+    { method: "user_message", params: { text: "human prompt", time: 1, images: [] } },
+    { method: "post", params: { ...incoming, text: "**first**\n\nlast", time: 2 } },
+    { method: "post", params: incoming },
+    { method: "post", params: { origin: "agent", name: "ci.done", from_agent: "s/1", text: "green", time: 4 } },
+    { method: "post", params: { origin: "client", name: "", from_agent: "", text: "external note", time: 5 } },
+  ];
+  for (const replay of [false, true]) {
+    const transcript = new Transcript(host);
+    if (replay) transcript.handle({ method: "replay_started", params: { prepend: false } });
+    for (const message of messages) transcript.handle(message);
+    if (replay) transcript.handle({ method: "replay_ended", params: { cursor: null } });
+    const [human, first, second, named, external] = transcript.items;
+    assert.ok(human.kind === "user" && human.from === "" && human.text === "human prompt");
+    assert.ok(first.kind === "user" && first.from === "s/1" && first.time === 2);
+    assert.ok(second.kind === "user" && second.from === "s/1");
+    assert.equal(first.open, false);
+    assert.equal(second.open, false);
+    first.open = true;
+    transcript.handle({ method: "post", params: { ...incoming, text: "new message", time: 6 } });
+    assert.equal(first.open, true);
+    assert.equal(second.open, false);
+    assert.equal(first.text, "**first**\n\nlast");
+    assert.ok(named.kind === "post" && named.label === "ci.done");
+    assert.ok(external.kind === "post" && external.label === "client");
+  }
+});
 
 test("bundleView renders text/html as sandboxed frame only when interactive is true", () => {
   const bundle = { "text/html": "<h1>Chart</h1>", "text/plain": "Chart summary" };

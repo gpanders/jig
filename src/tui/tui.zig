@@ -8489,7 +8489,7 @@ test "messages for two agents go to their own panes" {
     try testing.expectEqual(@as(usize, 1), child.feed.transcript.items.items.len);
 }
 
-test "a prompt from another agent names its sender, and a click on the name shows the sender" {
+test "an agent message label toggles the body and its arrow opens the sender" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
     defer harness.deinit();
@@ -8509,9 +8509,9 @@ test "a prompt from another agent names its sender, and a click on the name show
     try screen.init(12, 40);
     defer screen.deinit();
     try tui.draw(screen.win);
-    try testing.expect(std.mem.find(u8, try screen.row(0, arena), "From agent 0") != null);
+    try testing.expect(std.mem.find(u8, try screen.row(0, arena), "From agent 0 ▸ ↗") != null);
     try testing.expect(std.mem.find(u8, try screen.row(1, arena), "again") == null);
-    try testing.expect(std.mem.find(u8, try screen.row(2, arena), "again") != null);
+    try testing.expect(std.mem.find(u8, try screen.row(2, arena), "again") == null);
 
     _ = try tui.handle(.{ .mouse = .{ .row = 0, .col = 30, .button = .none, .mods = .{}, .type = .motion } });
     try testing.expect(tui.mouse_shape != .pointer);
@@ -8521,6 +8521,24 @@ test "a prompt from another agent names its sender, and a click on the name show
     _ = try tui.handle(.{ .mouse = .{ .row = 0, .col = 4, .button = .none, .mods = .{}, .type = .motion } });
     try testing.expectEqual(vaxis.Mouse.Shape.pointer, tui.mouse_shape);
     try click(tui, 0, 4);
+    try testing.expectEqualStrings("s/1", tui.agentOf(tui.pane.feed));
+    try tui.draw(screen.win);
+    try testing.expect(std.mem.find(u8, try screen.row(0, arena), "From agent 0 ▾ ↗") != null);
+    try testing.expect(std.mem.find(u8, try screen.row(2, arena), "again") != null);
+
+    try testing.expectEqualStrings("↗", screen.win.readCell(17, 0).?.char.grapheme);
+    _ = try tui.handle(.{ .mouse = .{ .row = 0, .col = 17, .button = .none, .mods = .{}, .type = .motion } });
+    try testing.expectEqual(vaxis.Mouse.Shape.pointer, tui.mouse_shape);
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
+        const mouse: vaxis.Mouse = .{
+            .row = 0,
+            .col = 17,
+            .button = .left,
+            .mods = .{ .ctrl = true },
+            .type = kind,
+        };
+        try testing.expect(try tui.handle(.{ .mouse = mouse }));
+    }
     try testing.expectEqualStrings("s", tui.agentOf(tui.pane.feed));
 }
 
@@ -12326,6 +12344,35 @@ test "two running calls that offer the same action show it without a key" {
     try testing.expect(c2.action_hints.len == 1 and c2.action_hints[0].key.len == 0);
 }
 
+test "agent messages collapse on replay and keep independent state during live updates" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const transcript = &harness.tui.pane.feed.transcript;
+
+    for ([_]bool{ false, true }) |replay| {
+        if (replay) try harness.apply(.{ .replay_started = .{} });
+        try harness.apply(.{ .post = .{
+            .text = try dupe("first agent message"),
+            .origin = .agent,
+            .from_agent = try dupe("s/1"),
+            .time = 1,
+        } });
+        if (replay) try harness.apply(.{ .replay_ended = .{} });
+        try testing.expectEqual(@as(?bool, false), transcript_view.openState(&transcript.items.items[0]));
+        transcript.toggleItem(0);
+    }
+
+    try harness.apply(.{ .post = .{
+        .text = try dupe("second agent message"),
+        .origin = .agent,
+        .from_agent = try dupe("s/1"),
+        .time = 2,
+    } });
+    try testing.expectEqual(@as(?bool, true), transcript_view.openState(&transcript.items.items[0]));
+    try testing.expectEqual(@as(?bool, false), transcript_view.openState(&transcript.items.items[1]));
+}
+
 test "replay_started replaces pre-replay transcript items without dropping notices" {
     var harness: Harness = undefined;
     try harness.init(testing.io);
@@ -16119,6 +16166,14 @@ test "transcript mode o opens an agent pane and exits transcript mode across age
         try tui.focusPane(root);
         try tui.enterMode("{\"name\":\"transcript\"}");
         root.view.focusItem(c.idx);
+        if (c.idx == 3) {
+            const item = &root.feed.transcript.items.items[c.idx];
+            try testing.expectEqual(@as(?bool, false), transcript_view.openState(item));
+            try harness.key(vaxis.Key.enter);
+            try testing.expectEqual(@as(?bool, true), transcript_view.openState(item));
+            try harness.key(' ');
+            try testing.expectEqual(@as(?bool, false), transcript_view.openState(item));
+        }
         try harness.key('o');
         try testing.expect(!tui.hasActiveMode("transcript"));
         try testing.expectEqual(@as(?@TypeOf(root.view.focus.?), null), root.view.focus);

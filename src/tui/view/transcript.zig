@@ -184,6 +184,7 @@ fn keyOf(
         .user => |user| {
             key.texts[0] = user.prompt.text;
             key.texts[1] = user.from;
+            key.open = user.open;
         },
         .assistant => |reply| key.texts[0] = reply.text.items,
         .thinking => |thinking| {
@@ -257,6 +258,7 @@ pub fn indexOf(surface: vxfw.Surface) ?usize {
 pub fn openState(item: *const transcripts.Transcript.Item) ?bool {
     return switch (item.*) {
         .tool => |tool| if (view_tool.expandable(tool)) tool.open else null,
+        .user => |user| if (user.from.len > 0) user.open else null,
         .thinking => |*thinking| thinking.open,
         .aside => |*aside| if (aside.expandable()) aside.open else null,
         .display => |*disp| if (disp.expandable()) disp.open else null,
@@ -460,22 +462,14 @@ const Item = struct {
         return self.measure(ctx);
     }
 
-    fn headerAction(self: *const Item) ?HeaderHit.Action {
-        const item_now = self.item();
-        if (item_now.* == .user and item_now.user.from.len > 0) return .open_sender;
-        if (self.opens()) return .toggle_item;
-        return null;
-    }
-
     fn headerHit(
         self: *const Item,
         arena: std.mem.Allocator,
-        row_surface: vxfw.Surface,
+        start_col: u16,
+        end_col: u16,
         top: u16,
         action: HeaderHit.Action,
     ) std.mem.Allocator.Error!?vxfw.SubSurface {
-        const start_col: u16 = (@as(u16, self.visualDepth()) + 1) * gutters.width;
-        const end_col = rowEndCol(row_surface, 0);
         if (end_col <= start_col) return null;
         const hit = try arena.create(HeaderHit);
         hit.* = .{
@@ -504,21 +498,37 @@ const Item = struct {
         return .{ .glyph = self.look.user.glyph, .style = self.senderStyle(from) };
     }
 
-    /// `body` below a line that names the agent that sent the prompt.
-    fn sentBy(
+    fn agentMessage(
         self: *const Item,
         arena: std.mem.Allocator,
-        from: []const u8,
+        user: *const transcripts.User,
         mark_style: vaxis.Style,
-        body: vxfw.Widget,
+        width: u16,
     ) std.mem.Allocator.Error!vxfw.Widget {
-        const label = try arena.print("From agent {s}", .{protocol.agentNumber(from)});
-        const style = view_theme.merge(self.theme.link, mark_style);
-        const segments = try arena.dupe(vaxis.Segment, &.{.{ .text = label, .style = style }});
+        const full_label = try arena.print("From agent {s}", .{protocol.agentNumber(user.from)});
+        const room = width -| gutters.width;
+        const label_room = room -| 4;
+        const label = if (full_label.len <= label_room)
+            full_label
+        else if (label_room > 0)
+            try arena.print("{s}…", .{full_label[0 .. label_room - 1]})
+        else
+            "";
+        var style = mark_style;
+        style.ul_style = .off;
+        const segments = try arena.dupe(vaxis.Segment, &.{
+            .{ .text = label, .style = style },
+            .{ .text = if (label_room > 0) " " else "" },
+            .{ .text = if (user.open) "▾" else "▸", .style = self.theme.decoration },
+            .{ .text = if (room >= 3) " " else "" },
+            .{ .text = if (room >= 2) "↗" else "", .style = self.theme.role(.muted) },
+        });
         const line = try arena.create(vxfw.RichText);
         line.* = .{ .text = segments, .softwrap = false, .overflow = .clip, .width_basis = .parent };
+        if (!user.open) return line.widget();
+
         const stacked = try arena.create(Stacked);
-        stacked.* = .{ .top = line.widget(), .bottom = body, .gap = 1 };
+        stacked.* = .{ .top = line.widget(), .bottom = try self.userContentWidget(arena, user), .gap = 1 };
         return stacked.widget();
     }
 
@@ -585,7 +595,8 @@ const Item = struct {
         }
         const top: u16 = @intFromBool(self.separator);
         var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(arena, 3);
-        if (try self.headerHit(arena, row, top, .toggle_group)) |hit| {
+        const start = (@as(u16, self.visualDepth()) + 1) * gutters.width;
+        if (try self.headerHit(arena, start, rowEndCol(row, 0), top, .toggle_group)) |hit| {
             children.appendAssumeCapacity(hit);
         }
         children.appendAssumeCapacity(.{ .origin = .{ .row = top, .col = 0 }, .surface = row });
@@ -726,7 +737,7 @@ const Item = struct {
         }
         var plain = self.*;
         plain.highlight = false;
-        const content = try plain.contentWidget(ctx.arena, null) orelse return .{};
+        const content = try plain.contentWidget(ctx.arena, text_width, null) orelse return .{};
         const inner = try content.measure(ctx.withConstraints(
             .{ .width = text_width, .height = 0 },
             .{ .width = text_width, .height = null },
@@ -943,17 +954,28 @@ const Item = struct {
     ) std.mem.Allocator.Error!vxfw.Surface {
         const span = trace.begin("tui.layout");
         defer span.end();
-        const content = try self.contentWidget(ctx.arena, scope) orelse return vxfw.Surface.empty(self.widget());
+        const content = try self.contentWidget(ctx.arena, width, scope) orelse return vxfw.Surface.empty(self.widget());
         const surface = try content.draw(ctx.withConstraints(
             .{ .width = width, .height = 0 },
             .{ .width = width, .height = null },
         ));
-        // A hidden item adds no separator row.
         const top: u16 = @intFromBool(self.separator and surface.size.height > 0);
-        var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(ctx.arena, 2);
-        if (self.headerAction()) |action| {
-            if (try self.headerHit(ctx.arena, surface, top, action)) |hit| {
+        var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(ctx.arena, 3);
+        if (self.opens()) {
+            const item_now = self.item();
+            const agent_message = item_now.* == .user and item_now.user.from.len > 0;
+            const start = if (agent_message) gutters.width else (@as(u16, self.visualDepth()) + 1) * gutters.width;
+            const end = rowEndCol(surface, 0);
+            const room = width -| start;
+            const has_sender = agent_message and room >= 2 and end > start;
+            const toggle_end = if (has_sender) end -| (if (room >= 3) @as(u16, 2) else 1) else end;
+            if (try self.headerHit(ctx.arena, start, toggle_end, top, .toggle_item)) |hit| {
                 children.appendAssumeCapacity(hit);
+            }
+            if (has_sender) {
+                if (try self.headerHit(ctx.arena, end - 1, end, top, .open_sender)) |hit| {
+                    children.appendAssumeCapacity(hit);
+                }
             }
         }
         children.appendAssumeCapacity(.{ .origin = .{ .row = top, .col = 0 }, .surface = surface });
@@ -982,15 +1004,17 @@ const Item = struct {
     fn contentWidget(
         self: *const Item,
         arena: std.mem.Allocator,
+        width: u16,
         scope: ?Memo.Scope,
     ) std.mem.Allocator.Error!?vxfw.Widget {
         const place: view_tool.Place = .{ .transcript = self.transcript, .index = self.index };
         switch (self.transcript.items.items[self.index]) {
-            .user => |user| {
-                const text = try self.userContentWidget(arena, user);
-                const from = user.from;
-                const mark = self.senderMark(from);
-                const body = if (from.len == 0) text else try self.sentBy(arena, from, mark.style, text);
+            .user => |*user| {
+                const mark = self.senderMark(user.from);
+                const body = if (user.from.len > 0)
+                    try self.agentMessage(arena, user, mark.style, width)
+                else
+                    try self.userContentWidget(arena, user);
                 return if (gutters.isBar(mark.glyph) and mark.icon == null)
                     try gutters.gutterBar(arena, mark, body)
                 else
@@ -1188,7 +1212,7 @@ const Item = struct {
     fn userContentWidget(
         self: *const Item,
         arena: std.mem.Allocator,
-        user: transcripts.User,
+        user: *const transcripts.User,
     ) std.mem.Allocator.Error!vxfw.Widget {
         return promptContentWidget(arena, .{
             .text = user.prompt.text,
@@ -1750,11 +1774,56 @@ test "agent_marks styles agent-sent gutter and sender header by sender number" {
         const surface = try item.widget().draw(context(arena, 24));
         try testing.expectEqual(expected_fg, cellAt(surface, 0, 0).?.style.fg);
         if (idx > 0) {
-            try testing.expectEqual(expected_fg, cellAt(surface, 0, 1).?.style.fg);
+            try testing.expectEqual(1, surface.size.height);
             try testing.expectEqual(expected_fg, cellAt(surface, 2, 0).?.style.fg);
-            try testing.expectEqual(vaxis.Style.Underline.single, cellAt(surface, 2, 0).?.style.ul_style);
+            try testing.expectEqual(vaxis.Style.Underline.off, cellAt(surface, 2, 0).?.style.ul_style);
+            const header = try rowOf(arena, surface, 0);
+            try testing.expectStringEndsWith(header, " ▸ ↗");
+        } else {
+            try testing.expectStringEndsWith(try rowOf(arena, surface, 0), "hello");
         }
     }
+}
+
+test "agent message disclosure and sender have separate hit targets" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+    var owned: transcripts.Transcript = .init(testing.allocator);
+    defer owned.deinit();
+    owned.apply(.{ .post = .{
+        .text = try testing.allocator.dupe(u8, "**first** words wrap\n\nlast line"),
+        .origin = .agent,
+        .from_agent = try testing.allocator.dupe(u8, "s/12"),
+        .time = 1,
+    } });
+    var memo: Memo = .init(testing.allocator);
+    defer memo.deinit();
+    const item: Item = .{ .transcript = &owned, .index = 0, .separator = false, .memo = &memo };
+    const width = 14;
+    const collapsed = try item.widget().draw(context(arena, width));
+    try testing.expectEqual(1, collapsed.size.height);
+    try testing.expectStringEndsWith(try rowOf(arena, collapsed, 0), "From ag… ▸ ↗");
+
+    const toggle = collapsed.children[0];
+    const sender = collapsed.children[1];
+    try testing.expectEqual(2, toggle.origin.col);
+    try testing.expect(toggle.origin.col + toggle.surface.size.width <= sender.origin.col);
+    try testing.expectEqual(width - 1, sender.origin.col);
+    const toggle_hit: *HeaderHit = @ptrCast(@alignCast(toggle.surface.widget.userdata));
+    var event: vxfw.EventContext = undefined;
+    try toggle_hit.click(&event);
+    try testing.expectEqual(@as(?usize, null), owned.opened);
+    const expanded = try item.widget().draw(context(arena, width));
+    try testing.expect(expanded.size.height > 3);
+    try testing.expectStringEndsWith(try rowOf(arena, expanded, 0), "▾ ↗");
+    try testing.expect(cellAt(expanded, 2, 2).?.style.bold);
+    try testing.expectStringEndsWith(try rowOf(arena, expanded, expanded.size.height - 1), "last line");
+    const sender_hit: *HeaderHit = @ptrCast(@alignCast(expanded.children[1].surface.widget.userdata));
+    try sender_hit.click(&event);
+    try testing.expectEqual(@as(?usize, 0), owned.opened);
+    try testing.expectEqual(@as(?bool, true), openState(&owned.items.items[0]));
 }
 
 test "tool calls in a row have no blank row between them" {

@@ -297,7 +297,7 @@ test("a child agent picked in the sidebar shows in the focused pane", { skip }, 
   await evaluate(`send(0, "agent")`);
   await until(`document.querySelector(".session.agent")`);
   await evaluate(`document.querySelector(".session.agent").click()`);
-  await until(`paneText(0).includes("slow")`);
+  await until(`paneAt(0)?.querySelector(".agent-message")`);
   assert.ok(!(await evaluate(`paneText(0).includes("starting a child agent")`)));
 });
 
@@ -306,7 +306,7 @@ test("each pane's prompt box submits to its own agent", { skip }, async () => {
   await evaluate(`send(0, "agent")`);
   await until(`document.querySelector(".session.agent")`);
   await evaluate(`altClick(document.querySelector(".session.agent"))`);
-  await until(`document.querySelectorAll(".pane").length === 2 && paneText(1).includes("slow")`);
+  await until(`document.querySelectorAll(".pane").length === 2 && paneAt(1)?.querySelector(".agent-message")`);
   await evaluate(`draft(1, "to the child")`);
   await evaluate(`draft(0, "to the root")`);
   await evaluate(`send(1)`);
@@ -428,12 +428,59 @@ test("quiescent child agents collapse behind a toggle and open from their spawn 
   await until(`document.querySelector(".tool .actions .open-agent.icon-button svg")`);
   assert.equal(await evaluate(`document.querySelector(".tool .open-agent").textContent.trim()`), "");
   await evaluate(`altClick(document.querySelector(".tool .open-agent"))`);
-  await until(`document.querySelectorAll(".pane").length === 2 && paneText(1).includes("slow")`);
+  await until(`document.querySelectorAll(".pane").length === 2 && paneAt(1)?.querySelector(".agent-message")`);
   await evaluate(`press(1, "Close pane")`);
   await until(`document.querySelectorAll(".pane").length === 1`);
 
   await evaluate(`document.querySelector(".tool .open-agent").click()`);
-  await until(`paneText(0).includes("slow") && document.querySelector(".session.agent.current")`);
+  await until(`paneAt(0)?.querySelector(".agent-message") && document.querySelector(".session.agent.current")`);
+});
+
+test("incoming agent messages disclose their Markdown and open the sender separately", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, "agent")`);
+  await until(`document.querySelector(".tool .open-agent")`);
+  await evaluate(`document.querySelector('button[aria-label="Commands"]').click()`);
+  const stop = `[...document.querySelectorAll('dialog[open] [role="option"]')].find(el => el.querySelector("span")?.textContent === "Stop")`;
+  await until(`${stop}`);
+  await evaluate(`(${stop}).click()`);
+  await until(`document.querySelector(".finished-toggle")`);
+  await evaluate(`altClick(document.querySelector(".tool .open-agent"))`);
+  await until(`paneAt(1)?.querySelector("textarea")`);
+  const post = (text) => `jig.post({ to = 0, text = ${JSON.stringify(text)}, visibility = "user" })`;
+  const body = "**First line**\n\nA complete second paragraph.";
+  const script = `lua ${post(body)}; ${post("Another agent message")}`;
+  await evaluate(`send(1, ${JSON.stringify(script)}); composer(0).focus()`);
+  const messages = `paneAt(0).querySelectorAll(".agent-message")`;
+  const first = `${messages}[0]`;
+  const toggle = `${first}.querySelector("button[aria-expanded]")`;
+  const open = `${first}.querySelector('button[aria-label="Open agent 1"]')`;
+  for (const replay of [false, true]) {
+    if (replay) await devtools.send("Page.reload", {}, session);
+    await until(`typeof paneAt === "function" && paneAt(0) && ${messages}.length === 2`);
+    assert.equal(await evaluate(`${toggle}.querySelector(".sender").textContent`), "From agent 1");
+    assert.equal(await evaluate(`getComputedStyle(${toggle}).textAlign`), "left");
+    assert.equal(await evaluate(`getComputedStyle(${toggle}.querySelector(".sender")).textDecorationLine`), "none");
+    assert.equal(await evaluate(`${toggle}.getAttribute("aria-expanded")`), "false");
+    assert.equal(await evaluate(`${first}.textContent.includes("First line")`), false);
+    assert.equal(await evaluate(`paneAt(0).querySelector(".user").innerText`), "agent");
+    await evaluate(`${first}.style.maxWidth = "140px"`);
+    assert.ok(await evaluate(`${open}.getBoundingClientRect().right <= ${first}.getBoundingClientRect().right`));
+    await evaluate(`${toggle}.click()`);
+    await until(`${first}.querySelector("strong")?.textContent === "First line"`);
+    assert.ok(await evaluate(`${first}.textContent.includes("A complete second paragraph.")`));
+    assert.ok(await evaluate(`${first}.scrollWidth <= ${first}.clientWidth`));
+    assert.equal(await evaluate(`${messages}[1].querySelector("button[aria-expanded]").getAttribute("aria-expanded")`), "false");
+    assert.equal(await evaluate(`${open}.title`), "Open agent 1");
+    if (!replay) {
+      assert.ok(await evaluate(`paneAt(0).querySelector("#transcript")`));
+      await evaluate(`${open}.click()`);
+      await until(`paneAt(1).querySelector("#transcript")`);
+      assert.equal(await evaluate(`${toggle}.getAttribute("aria-expanded")`), "true");
+    }
+    await evaluate(`${toggle}.click()`);
+    await until(`!${first}.querySelector("strong")`);
+  }
 });
 
 test("grouped calls retain order, nesting and presentation across replay", { skip }, async () => {

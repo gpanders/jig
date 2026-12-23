@@ -9,6 +9,7 @@ type Call = Notifications["tool_call"];
 
 export class User {
   readonly kind = "user";
+  open = $state(false);
   /** `from` is the id of the agent that sent the text, or empty for the user. */
   constructor(readonly text: string, readonly time: number, readonly from = "", readonly images: Image[] = []) {}
 }

@@ -1,0 +1,56 @@
+<script lang="ts">
+  import { usePane } from "../context.ts";
+  import Icon from "../Icon.svelte";
+  import { resolveIcon } from "../icons.ts";
+  import { agentNumber } from "../ids.ts";
+  import { app } from "../state.svelte.ts";
+  import { workspace } from "../stream.ts";
+  import Markdown from "./Markdown.svelte";
+  import type { User } from "./model.svelte.ts";
+  import Stamp from "./Stamp.svelte";
+
+  let { item }: { item: User } = $props();
+
+  const pane = usePane();
+  const number = $derived(agentNumber(item.from));
+  const openLabel = $derived(`Open agent ${number}`);
+  const chevron = $derived(item.open ? "chevron-down" : "chevron-right");
+
+  function openSender() {
+    if (!workspace.focusAgent(item.from)) workspace.show(pane, item.from);
+  }
+</script>
+
+<div class="agent-message">
+  <div class="row">
+    <button type="button" class="toggle" aria-expanded={item.open} onclick={() => (item.open = !item.open)}>
+      <span class="sender">From agent {number}</span>
+      {#if resolveIcon(chevron, app.options.icons)}
+        <Icon name={chevron} class="chevron" />
+      {:else}
+        <span aria-hidden="true">{item.open ? "▾" : "▸"}</span>
+      {/if}
+    </button>
+    <button type="button" class="open" aria-label={openLabel} title={openLabel} onclick={openSender}>
+      {#if resolveIcon("open", app.options.icons)}
+        <Icon name="open" />
+      {:else}
+        <span aria-hidden="true">↗</span>
+      {/if}
+    </button>
+    <Stamp time={item.time} />
+  </div>
+  {#if item.open}
+    <div class="body"><Markdown text={item.text} breaks /></div>
+  {/if}
+</div>
+
+<style>
+  .agent-message { min-width: 0; }
+  .row { display: flex; gap: 6px; align-items: center; }
+  button { border: 0; padding: 2px 0; color: var(--muted); font-size: var(--small); }
+  .toggle { display: flex; align-items: center; gap: 6px; min-width: 0; text-align: left; }
+  .sender { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .open { flex-shrink: 0; padding-inline: 4px; }
+  .body { overflow-wrap: anywhere; --md-block-gap: .45em; }
+</style>

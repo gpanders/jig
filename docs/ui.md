@@ -45,6 +45,8 @@ For UI-specific options:
 - **Terminal UI (`"tui"`):** see [Terminal UI](tui.md).
 - **Web UI (`"web"`):** supports `thinking`, `tools`, `tool_group_min` (minimum consecutive completed tool calls collapsed into a group when `tools` is `"coalesced"`, at least `2`, defaulting to `4`), `tool_presentation`, `divider`, `timestamps`, `cost` (whether to show the cost estimate in the footer, defaulting to `true`), `group_by` (a persisted session variable name used to group sidebar sessions, defaulting to `"project"`, or `""` to group by working directory), and `icons` (a table mapping icon names to `<svg>` markup, bare SVG path `d` strings, or `false`, or `icons = false` to disable all icons). An invalid value emits a notice and keeps that option's default. The Settings popover changes `thinking`, `tools`, `tool_presentation`, `timestamps`, and `cost` for the page. In a long session, the web UI first shows the newest messages and adds older ones as you scroll up. The browser's find command searches only the messages already shown.
 
+In both UIs, incoming agent messages start collapsed. Select "From agent N" to show the full message. Use the adjacent arrow to open the sender.
+
 Both UIs support `tool_presentation` independently of [tool grouping](tui.md#transcript).
 
 - `"compact"` (default) replaces the standalone tool name or namespace with the tool icon. For example, `job.output` shows the clock icon followed by `output`. If the UI cannot display the icon, it shows the full name.

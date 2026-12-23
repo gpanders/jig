@@ -19,6 +19,7 @@ pub const User = struct {
     prompt: protocol.Prompt,
     /// The id of the agent that sent the text, or empty for the user.
     from: []const u8 = "",
+    open: bool = false,
     pictures: []const ?images.Picture = &.{},
     /// Number of images attached to the prompt (preserved after freeing raw image data).
     image_count: usize = 0,
@@ -1402,7 +1403,7 @@ pub const Transcript = struct {
         }
     }
 
-    /// Expands or collapses one tool call, thinking block, or multi-line event.
+    /// Toggles an expandable transcript item.
     pub fn toggleItem(self: *Transcript, index: usize) void {
         if (index >= self.items.items.len) {
             return;
@@ -1412,6 +1413,9 @@ pub const Transcript = struct {
             .tool => |tool| {
                 if (!tool.open) self.setGroupOpen(index, .open);
                 tool.open = !tool.open;
+            },
+            .user => |*user| if (user.from.len > 0) {
+                user.open = !user.open;
             },
             .thinking => |*thinking| thinking.open = !thinking.open,
             .aside => |*aside| if (aside.expandable()) {

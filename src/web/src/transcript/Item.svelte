@@ -4,6 +4,7 @@
   import { linkifyParts } from "../links.ts";
   import type { Block as ProtocolBlock } from "$protocol";
   import { app } from "../state.svelte.ts";
+  import AgentMessage from "./AgentMessage.svelte";
   import Body from "./Body.svelte";
   import Markdown from "./Markdown.svelte";
   import type { Item } from "./model.svelte.ts";
@@ -17,7 +18,11 @@
 </script>
 
 {#if item.kind === "user"}
-  <UserPrompt text={item.text} images={item.images} from={item.from} time={item.time} />
+  {#if item.from}
+    <AgentMessage {item} />
+  {:else}
+    <UserPrompt text={item.text} images={item.images} time={item.time} />
+  {/if}
 {:else if item.kind === "assistant"}
   <Reply {item} />
 {:else if item.kind === "thinking"}
