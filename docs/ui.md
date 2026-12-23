@@ -107,6 +107,8 @@ jig.ui.dialog {
 
 Each UI shows a dialog in its own way. A dialog stays open while no UI is attached. A UI that attaches shows it.
 
+While a dialog from an agent's tool or hook is open, UIs show that agent as waiting. A dialog from an action or a timer does not affect the agent's state.
+
 `jig.ui.dialog` returns a handle:
 
 - `handle:close()` closes the dialog without an answer.

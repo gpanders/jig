@@ -243,6 +243,8 @@ pub const Host = struct {
         delivering: ?u32 = null,
         peer: ?u32 = null,
         agent: ?[]const u8 = null,
+        /// Whether `agent` waits for the job to end.
+        blocks_agent: bool = true,
         arg: *anyopaque = undefined,
 
         pub fn init(self: *Job, host: *Host, kind: LuaActor.Kind, abort: ?*const Latch) void {
@@ -2206,6 +2208,7 @@ pub const Host = struct {
         errdefer posted.destroy();
         const arena = posted.work.scratch.allocator();
         posted.work.peer = peer;
+        posted.work.blocks_agent = false;
         posted.run = .{ .key = .{
             .host = self,
             .function = function,
@@ -2415,6 +2418,7 @@ pub const Host = struct {
             self.finishTimer(id);
             return;
         } else null;
+        posted.work.blocks_agent = false;
         posted.run = .{ .timer = .{
             .host = self,
             .id = id,
@@ -6276,6 +6280,9 @@ const DeliverRun = struct {
             return null;
         }
         self.has_fn = true;
+        _ = c.lua_getfield(state, entry, "blocks_agent");
+        if (self.host.job()) |work| work.blocks_agent = c.lua_toboolean(state, -1) != 0;
+        c.lua_settop(state, -2);
         const asker = if (c.lua_getfield(state, entry, "agent") == c.LUA_TSTRING) lua.string(state, -1).? else "";
         const arena = self.host.jobArena();
         const meta = self.host.metadataOf(arena, asker) catch outOfMemory(state);
@@ -6361,9 +6368,10 @@ fn uiDialog(state_or_null: ?State) callconv(.c) c_int {
         active.agent orelse ""
     else
         "";
+    const blocks_agent = if (work) |active| active.blocks_agent else true;
     const dialog: dialogs.Dialog = .{
         .id = 0,
-        .agent = asker,
+        .agent = if (blocks_agent) asker else "",
         .activity = spec.activity,
         .questions = spec.questions,
     };
@@ -6395,10 +6403,12 @@ fn uiDialog(state_or_null: ?State) callconv(.c) c_int {
     }
 
     _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, host.open_dialogs);
-    c.lua_createtable(state, 0, 4);
+    c.lua_createtable(state, 0, 5);
     c.lua_pushvalue(state, spec.items_index);
     c.lua_setfield(state, -2, "items");
     if (asker.len > 0) setString(state, "agent", asker);
+    c.lua_pushboolean(state, @intFromBool(blocks_agent));
+    c.lua_setfield(state, -2, "blocks_agent");
     if (spec.has_fn) {
         c.lua_pushvalue(state, 2);
         c.lua_setfield(state, -2, "fn");
@@ -14539,6 +14549,57 @@ test "a dialog's function gets the context of the agent that opened the dialog" 
         try testing.expectEqualStrings("asked", t.call("ask", "{}").text);
         deliver(&t, .{ .id = 1, .answer = pickOption(0) });
         try t.host.vm.run("assert(seen == 's/2', tostring(seen))", "=test");
+    }
+}
+
+test "a dialog opened by an action or a timer names no waiting agent and keeps the context" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        var fake: FakeDialoger = .{ .io = io };
+        defer fake.deinit();
+        const Agents = struct {
+            const def: agents.Definition = .{ .name = "default", .description = "" };
+
+            fn metadata(_: *anyopaque, arena: Allocator, id: []const u8) Allocator.Error!?tools.Context.Metadata {
+                if (!std.mem.eql(u8, id, "s/2")) return null;
+                return .{ .agent = &def, .agent_id = try arena.dupe(u8, "s/2"), .parent = "s", .cwd = "/work/child" };
+            }
+        };
+        t.host.core = fake.coreHooks();
+        t.host.core.agent_metadata = Agents.metadata;
+        var waiter: TestNoticeWaiter = .{ .io = io };
+        t.host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
+        try t.loadClean(
+            \\jig.action { name = "pick", label = "Pick", execute = function()
+            \\  jig.ui.dialog {
+            \\    items = { { options = { "a" } } },
+            \\    execute = function(ctx)
+            \\      seen = ctx.agent and ctx.agent.id
+            \\      jig.ui.dialog { items = { { options = { "b" } } } }
+            \\      ctx.after(0.01, function()
+            \\        jig.ui.dialog { items = { { options = { "c" } } } }
+            \\        jig.notify("fired")
+            \\      end)
+            \\    end,
+            \\  }
+            \\end }
+        );
+        const caller = t.host.caller();
+        var ended: EndedEvent = .{ .io = io };
+        try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "pick").?, "", null, "s/2", ended.doneCallback());
+        try ended.event.wait(io);
+        try testing.expectEqualStrings("", fake.last().agent);
+
+        deliver(&t, .{ .id = 1, .answer = pickOption(0) });
+        try t.host.vm.run("assert(seen == 's/2', tostring(seen))", "=test");
+        try waiter.waitInfos(1);
+        try testing.expectEqual(3, fake.openedCount());
+        for (fake.opened.items) |dialog| try testing.expectEqualStrings("", dialog.agent);
     }
 }
 
