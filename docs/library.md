@@ -78,7 +78,7 @@ jig.exec({ "make" }, { stdout = function(text) size = size + #text end })
 - `env` changes Jig's environment for the command. Set a key to `false` to unset it. `clear_env = true` starts from an empty environment.
 - `stdin` is written to standard input. Standard input is empty when omitted.
 - `stdout = false` or `stderr = false` discards that output.
-- `stdout` or `stderr` can be a function. It receives each chunk of output as a string while the command runs. A chunk can end in the middle of a line. That field of the result is an empty string, and the 64 MiB limit does not apply to that stream. The command waits when the function is slow. An error in the function ends the command and is raised.
+- `stdout` or `stderr` can be a function. It receives each chunk of output as a string while the command runs. A chunk can end in the middle of a line. That field of the result is an empty string. The 64 MiB limit does not apply to that stream. The command waits when the function is slow. An error in the function ends the command and is raised.
 - An unknown option shows a warning.
 - The command runs in its own process group. On timeout (default 30 seconds), Jig sends SIGTERM to the process group, then SIGKILL 2 seconds later. The result has `timed_out = true` and the output read so far.
 - `exec` returns `nil, err` if the command cannot start, is interrupted, or writes more than 64 MiB to a stream that no function receives.

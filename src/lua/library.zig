@@ -591,14 +591,6 @@ fn warnUnknownOptions(state: State, index: c_int) void {
     }
 }
 
-fn discarded(state: State, index: c_int, name: [:0]const u8) bool {
-    const at = option(state, index, name);
-    defer c.lua_settop(state, at - 1);
-    return c.lua_type(state, at) == c.LUA_TBOOLEAN and c.lua_toboolean(state, at) == 0;
-}
-
-/// The environment of the core, or none with `clear_env`, with the changes of
-/// the table `env` at `index`, where `false` removes a variable.
 fn environOf(state: State, index: c_int) ?*std.process.Environ.Map {
     const host = Host.of(state);
     const clear = flag(state, index, "clear_env");
@@ -710,13 +702,13 @@ pub fn exec(state_or_null: ?State) callconv(.c) c_int {
         unreachable;
     }
     const environ: ?*const std.process.Environ.Map = environOf(state, 2) orelse host.environ;
-    const receives = receiversOf(state);
+    const streams = streamOptionsOf(state);
     const command = arena.create(CommandRun) catch outOfMemory(state);
     command.* = .{
         .gpa = host.gpa,
         .arena = arena,
         .argv = argv,
-        .keep = .{ !discarded(state, 2, "stdout"), !discarded(state, 2, "stderr") },
+        .keep = streams.keep,
         .cwd = cwd,
         .environ = environ,
         .input = input,
@@ -727,7 +719,7 @@ pub fn exec(state_or_null: ?State) callconv(.c) c_int {
         .cancel = host.vm.cancel,
         .wait = .{ .ctx = command, .run = CommandRun.run },
     };
-    if (receives[0] or receives[1]) return Streaming.start(state, host, command, receives);
+    if (streams.receives[0] or streams.receives[1]) return Streaming.start(state, host, command, streams.receives);
     if (host.lua_actor.canWait(state)) {
         return host.lua_actor.wait(state, &command.wait, ranCommand, @intCast(@intFromPtr(command)));
     }
@@ -740,18 +732,33 @@ fn ranCommand(state: ?State, _: c_int, context: c.lua_KContext) callconv(.c) c_i
     return command.push(state.?);
 }
 
-/// Pushes the functions that receive stdout and stderr at `Streaming.functions_at`,
-/// or nil. Returns which of them are functions.
-fn receiversOf(state: State) [2]bool {
+/// Validates `stdout` and `stderr` options and pushes the stream callbacks
+/// (or nil) at `Streaming.functions_at`.
+fn streamOptionsOf(state: State) struct { keep: [2]bool, receives: [2]bool } {
     c.lua_settop(state, 2);
-    var receives: [2]bool = undefined;
-    for ([_][:0]const u8{ "stdout", "stderr" }, &receives) |name, *receive| {
+    var keep: [2]bool = .{ true, true };
+    var receives: [2]bool = .{ false, false };
+    inline for (.{ "stdout", "stderr" }, 0..) |name, i| {
         const at = option(state, 2, name);
-        receive.* = c.lua_type(state, at) == c.LUA_TFUNCTION;
+        switch (c.lua_type(state, at)) {
+            c.LUA_TNONE, c.LUA_TNIL => {},
+            c.LUA_TFUNCTION => receives[i] = true,
+            c.LUA_TBOOLEAN => {
+                if (c.lua_toboolean(state, at) != 0) {
+                    _ = c.luaL_argerror(state, 2, name ++ " must be false or a function");
+                    unreachable;
+                }
+                keep[i] = false;
+            },
+            else => {
+                _ = c.luaL_argerror(state, 2, name ++ " must be false or a function");
+                unreachable;
+            },
+        }
         c.lua_settop(state, at);
     }
     std.debug.assert(c.lua_gettop(state) == Streaming.functions_at + 1);
-    return receives;
+    return .{ .keep = keep, .receives = receives };
 }
 
 /// Output on its way from the command's pipes to Lua functions. The command
@@ -764,7 +771,7 @@ const Stream = struct {
     stop: Latch = .{},
     /// Pipe reads that wait for space in the buffer.
     blocked: std.atomic.Value(u32) = .init(0),
-    passed: std.atomic.Value(usize) = .init(0),
+    passed: std.atomic.Value(u64) = .init(0),
 
     const Chunk = struct {
         source: u1,
@@ -789,10 +796,11 @@ const Stream = struct {
     }
 
     /// Whether output moved since `seen`, or waits for a function.
-    fn moved(self: *const Stream, seen: *usize) bool {
+    fn moved(self: *const Stream, seen: *u64) bool {
+        const waiting = self.blocked.load(.acquire) > 0;
         const passed = self.passed.load(.acquire);
         defer seen.* = passed;
-        return passed != seen.* or self.blocked.load(.acquire) > 0;
+        return waiting or passed != seen.*;
     }
 };
 
@@ -801,7 +809,7 @@ const Streaming = struct {
     host: *Host,
     command: *CommandRun,
     stream: Stream,
-    task: std.Io.Future(void) = undefined,
+    task: ?std.Io.Future(void) = null,
     chunk: ?Stream.Chunk = null,
     owned: Host.Job.Owned = .{ .end = end },
     wait: LuaActor.Wait,
@@ -819,11 +827,9 @@ const Streaming = struct {
         self.stream.chunks = .init(&self.stream.buffer);
         command.stream = &self.stream;
         self.task = host.io.concurrent(run, .{ self, host.io }) catch |err| return fail(state, command.argv[0], err);
-        if (host.lua_actor.canWait(state)) {
-            if (host.job()) |job| {
-                job.own(&self.owned);
-                return self.waitNext(state);
-            }
+        if (host.job()) |job| {
+            job.own(&self.owned);
+            if (host.lua_actor.canWait(state)) return self.waitNext(state);
         }
         return self.runHere(state);
     }
@@ -833,10 +839,18 @@ const Streaming = struct {
         self.stream.chunks.close(io);
     }
 
+    fn awaitTask(self: *Streaming, io: std.Io) void {
+        if (self.task) |*task| {
+            task.await(io);
+            self.task = null;
+        }
+    }
+
     fn end(owned: *Host.Job.Owned, io: std.Io) void {
         const self: *Streaming = @alignCast(@fieldParentPtr("owned", owned));
         self.stream.stop.set(io);
-        self.task.await(io);
+        self.awaitTask(io);
+        self.command.outcome.clear(self.command.gpa);
     }
 
     /// Runs on another task while Lua waits.
@@ -845,6 +859,13 @@ const Streaming = struct {
         self.chunk = self.stream.chunks.getOneUncancelable(io) catch |err| switch (err) {
             error.Closed => null,
         };
+    }
+
+    fn stopTask(ctx: *anyopaque, io: std.Io) void {
+        const self: *Streaming = @ptrCast(@alignCast(ctx));
+        self.stream.stop.set(io);
+        self.awaitTask(io);
+        self.command.outcome.clear(self.command.gpa);
     }
 
     fn waitNext(self: *Streaming, state: State) c_int {
@@ -863,10 +884,14 @@ const Streaming = struct {
         const state = state_or_null orelse return 0;
         const self: *Streaming = @ptrFromInt(@as(usize, @intCast(context)));
         if (status != c.LUA_OK and status != c.LUA_YIELD) {
-            self.stream.stop.set(self.host.io);
-            return c.lua_error(state);
+            self.wait = .{ .ctx = self, .run = stopTask };
+            return self.host.lua_actor.wait(state, &self.wait, raiseError, @intCast(@intFromPtr(self)));
         }
         return self.waitNext(state);
+    }
+
+    fn raiseError(state_or_null: ?State, _: c_int, _: c.lua_KContext) callconv(.c) c_int {
+        return c.lua_error(state_or_null orelse return 0);
     }
 
     /// Runs the command where Lua cannot wait, such as in a coroutine.
@@ -892,7 +917,7 @@ const Streaming = struct {
     }
 
     fn push(self: *Streaming, state: State) c_int {
-        self.task.await(self.host.io);
+        self.awaitTask(self.host.io);
         return self.command.push(state);
     }
 };
@@ -912,15 +937,27 @@ const CommandRun = struct {
     cancel: ?*const Latch,
     /// Receives the output that goes to Lua functions.
     stream: ?*Stream = null,
-    outcome: Outcome = undefined,
+    outcome: Outcome = .none,
     wait: LuaActor.Wait,
 
     const Outcome = union(enum) {
-        ok: struct { term: std.process.Child.Term, timed_out: bool, stdout: []const u8, stderr: []const u8 },
+        none,
+        ok: struct { term: std.process.Child.Term, timed_out: bool, stdout: []u8, stderr: []u8 },
         aborted,
         too_long,
         oom,
         err: anyerror,
+
+        fn clear(self: *Outcome, gpa: std.mem.Allocator) void {
+            switch (self.*) {
+                .ok => |ok| {
+                    gpa.free(ok.stdout);
+                    gpa.free(ok.stderr);
+                },
+                else => {},
+            }
+            self.* = .none;
+        }
     };
 
     fn run(ctx: *anyopaque, io: std.Io) void {
@@ -954,8 +991,11 @@ const CommandRun = struct {
         if (collected.too_long) return .too_long;
         if (collected.read_err) |err| return if (err == error.OutOfMemory) .oom else .{ .err = err };
         const term = collected.exited.? catch |err| return .{ .err = err };
-        const stdout_text = self.arena.dupe(u8, out.items) catch return .oom;
-        const stderr_text = self.arena.dupe(u8, err_out.items) catch return .oom;
+        const stdout_text = out.toOwnedSlice(self.gpa) catch return .oom;
+        const stderr_text = err_out.toOwnedSlice(self.gpa) catch {
+            self.gpa.free(stdout_text);
+            return .oom;
+        };
         return .{ .ok = .{
             .term = term,
             .timed_out = collected.stopped == .timed_out,
@@ -1000,9 +1040,9 @@ const CommandRun = struct {
     /// After a stop or a failed read, it stops reading, since the command's
     /// child processes can keep the output open. After the command exits,
     /// pipes get a brief drain grace before remaining children are killed and
-    /// reading stops so the real exit result is kept. Reading goes on while
-    /// output still moves to a Lua function. A timeout sends SIGTERM
-    /// to the command's process group and SIGKILL after a grace period.
+    /// reading stops so the real exit result is kept. Reading continues while
+    /// output is still being delivered to a Lua function. A timeout sends
+    /// SIGTERM to the command's process group and SIGKILL after a grace period.
     fn collect(
         self: *const CommandRun,
         io: std.Io,
@@ -1054,7 +1094,7 @@ const CommandRun = struct {
         var reads: u2 = @as(u2, @intFromBool(outputs[0] == null)) + @intFromBool(outputs[1] == null);
         var killed = false;
         var canceled = false;
-        var passed: usize = 0;
+        var passed: u64 = 0;
         while (collected.exited == null or (reads < 2 and !collected.failed())) {
             const next = select.await() catch |err| switch (err) {
                 // Once killed, the command ends soon. Its exit is awaited to reap it.
@@ -1131,9 +1171,10 @@ const CommandRun = struct {
         if (canceled) io.recancel();
     }
 
-    fn push(self: *const CommandRun, state: State) c_int {
+    fn push(self: *CommandRun, state: State) c_int {
         const subject = self.argv[0];
         switch (self.outcome) {
+            .none => unreachable,
             .aborted => return failWith(state, subject, "aborted"),
             .too_long => {
                 const limit = tools.sizeText(self.arena, self.read_limit) catch outOfMemory(state);
@@ -1146,6 +1187,15 @@ const CommandRun = struct {
             .oom => outOfMemory(state),
             .err => |err| return fail(state, subject, err),
             .ok => |ok| {
+                const stdout_text = self.arena.dupe(u8, ok.stdout) catch {
+                    self.outcome.clear(self.gpa);
+                    outOfMemory(state);
+                };
+                const stderr_text = self.arena.dupe(u8, ok.stderr) catch {
+                    self.outcome.clear(self.gpa);
+                    outOfMemory(state);
+                };
+                self.outcome.clear(self.gpa);
                 const signal_name: ?[]const u8 = switch (ok.term) {
                     .signal => |signal| (if (std.enums.tagName(std.posix.SIG, signal)) |name|
                         self.arena.print("SIG{s}", .{name})
@@ -1162,8 +1212,8 @@ const CommandRun = struct {
                     .code = code,
                     .timed_out = ok.timed_out,
                     .ok = code == 0 and !ok.timed_out,
-                    .stdout = ok.stdout,
-                    .stderr = ok.stderr,
+                    .stdout = stdout_text,
+                    .stderr = stderr_text,
                 });
                 return 1;
             },
@@ -2700,10 +2750,20 @@ test "an error in a function that receives output ends the command" {
     const start = std.Io.Clock.awake.now(testing.io);
     try t.loadClean(
         \\local function stop() error("enough", 0) end
+        \\local function yield_stop()
+        \\  jig.time.sleep(0.01)
+        \\  error("later", 0)
+        \\end
         \\local script = { "/bin/sh", "-c", "sleep 30 & echo $! > pid; echo x; wait" }
-        \\local gone =
-        \\  "for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 $(cat pid) 2>/dev/null || exit 0; sleep 0.05; done; exit 1"
+        \\local err_script = { "/bin/sh", "-c", "sleep 30 & echo $! > pid; echo x >&2; wait" }
+        \\local gone = "! kill -0 $(cat pid) 2>/dev/null"
         \\local ok, err = pcall(jig.exec, script, { stdout = stop })
+        \\assert(not ok and err == "enough", err)
+        \\assert(jig.exec({ "/bin/sh", "-c", gone }).ok)
+        \\ok, err = pcall(jig.exec, script, { stdout = yield_stop })
+        \\assert(not ok and err == "later", err)
+        \\assert(jig.exec({ "/bin/sh", "-c", gone }).ok)
+        \\ok, err = pcall(jig.exec, err_script, { stderr = stop })
         \\assert(not ok and err == "enough", err)
         \\assert(jig.exec({ "/bin/sh", "-c", gone }).ok)
         \\coroutine.wrap(function() ok, err = pcall(jig.exec, script, { stdout = stop }) end)()
@@ -2711,6 +2771,60 @@ test "an error in a function that receives output ends the command" {
         \\assert(jig.exec({ "/bin/sh", "-c", gone }).ok)
     );
     try testing.expect(start.untilNow(testing.io, .awake).nanoseconds < 8 * std.time.ns_per_s);
+}
+
+test "exec rejects invalid stdout and stderr options" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+    try t.loadClean(
+        \\for _, bad in ipairs({ true, "file.txt", 42, {} }) do
+        \\  local ok = pcall(jig.exec, { "/bin/sh", "-c", "true" }, { stdout = bad })
+        \\  assert(not ok)
+        \\  ok = pcall(jig.exec, { "/bin/sh", "-c", "true" }, { stderr = bad })
+        \\  assert(not ok)
+        \\end
+    );
+}
+
+test "exec streams stdout while capturing stderr and allocating on the job arena" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+    t.host.cwd = t.dir.root;
+    try t.loadClean(
+        \\local chunks = 0
+        \\local cmd = "i=1; while [ $i -le 32 ]; do printf 'line %d\\n' $i; "
+        \\  .. "printf 'err %d\\n' $i >&2; i=$((i+1)); done"
+        \\local r = jig.exec({ "/bin/sh", "-c", cmd }, {
+        \\  stdout = function(_)
+        \\    chunks = chunks + 1
+        \\    assert(jig.fs.stat(".") ~= nil)
+        \\  end,
+        \\})
+        \\assert(r.ok and chunks > 0 and r.stdout == "" and r.stderr:find("err 32", 1, true) ~= nil)
+    );
+}
+
+test "exec aborts a streaming command when the abort latch is set" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+    var abort: Latch = .{};
+    var setter = try testing.io.concurrent(struct {
+        fn set(io: std.Io, latch: *Latch) void {
+            io.sleep(.fromMilliseconds(100), .awake) catch return;
+            latch.set(io);
+        }
+    }.set, .{ testing.io, &abort });
+    defer setter.cancel(testing.io);
+    try t.loadWith(
+        \\local ok, err = jig.exec({ "/bin/sh", "-c", "echo x; sleep 30" }, {
+        \\  timeout = 10,
+        \\  stdout = function(_) jig.time.sleep(0.05) end,
+        \\})
+        \\assert(ok == nil and err:match(": aborted$"), err)
+    , &abort);
 }
 
 test "exec waits without holding up other Lua code" {
