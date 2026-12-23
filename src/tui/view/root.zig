@@ -675,7 +675,7 @@ pub const View = struct {
         var bottom_row: u16 = 0;
         var prompt_row: u16 = 0;
         var top_row: u16 = 0;
-        var above_editor: u16 = size.height -| 1;
+        var track_rows: u16 = size.height;
         if (!self.hide_editor) {
             prompt_rows = @intCast(
                 @min(try self.prompt.editor.height(ctx.arena, size.width), size.height - 3),
@@ -684,10 +684,11 @@ pub const View = struct {
             bottom_row = size.height - 1;
             prompt_row = bottom_row - prompt_rows;
             top_row = prompt_row - 1;
-            above_editor = top_row - 1;
+            track_rows = top_row;
         } else {
             self.prompt.rows = 0;
         }
+        const above_editor = track_rows -| 1;
         const jobs_rows: u16 = @intCast(@min(self.job_rows.len, above_editor));
         const jobs_top = above_editor - jobs_rows;
         const above_jobs = if (jobs_rows > 0 and jobs_top > 0) jobs_top - 1 else jobs_top;
@@ -712,8 +713,8 @@ pub const View = struct {
                 try view_text.text(ctx.arena, segments, self.theme.notice_warning, true),
             );
             const drawn = try notice.draw(ctx.withConstraints(
-                .{ .width = size.width, .height = 1 },
-                .{ .width = size.width, .height = @min(@as(u16, 4), above_queued) },
+                .{ .width = content_w, .height = 1 },
+                .{ .width = content_w, .height = @min(@as(u16, 4), above_queued) },
             ));
             retry_surface = drawn;
             retry_rows = drawn.size.height;
@@ -727,10 +728,10 @@ pub const View = struct {
             try self.restorePlace(ctx, size.width -| 1, held);
         }
 
-        // The scroll view always leaves the last column to the scrollbar, so text does not move when it shows.
+        self.bars.inset = .{ .bottom = track_rows - list_rows };
         var bars = try self.bars.draw(ctx.withConstraints(
-            .{ .width = size.width, .height = list_rows },
-            .{ .width = size.width, .height = list_rows },
+            .{ .width = size.width, .height = track_rows },
+            .{ .width = size.width, .height = track_rows },
         ));
         if (bars.children.len > 1) if (self.builder.icons) |cache| {
             const top = self.bars.vertical_thumb_top_row;
@@ -2233,7 +2234,7 @@ test "retry notice renders wrapped in warning style and clears when null" {
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(testing.io, 12, 24);
+    try draw_state.init(testing.io, 12, 26);
     defer draw_state.deinit();
     draw_state.view.retry_text = "Retrying (1/3) in 4s: HTTP 502: Bad gateway";
 
@@ -2639,27 +2640,27 @@ test "a scrollbar at the right shows where the view is once the transcript is ta
     const thumb = scrollbar_thumb;
     draw_state.assistant("one");
     try draw_state.redraw();
-    for (0..draw_state.view.viewport) |row| {
+    for (0..draw_state.view.bars.last_frame_size.height) |row| {
         try testing.expect(!std.mem.eql(u8, thumb, draw_state.fixture.win.readCell(19, @intCast(row)).?.char.grapheme));
     }
 
     for (0..20) |_| draw_state.assistant("more");
     try draw_state.redraw();
-    const rows = draw_state.view.viewport;
-    try testing.expectEqualStrings(thumb, draw_state.fixture.win.readCell(19, rows - 1).?.char.grapheme);
+    const track = draw_state.view.bars.last_frame_size.height;
+    try testing.expectEqualStrings(thumb, draw_state.fixture.win.readCell(19, track - 1).?.char.grapheme);
     try testing.expect(!std.mem.eql(u8, thumb, draw_state.fixture.win.readCell(19, 0).?.char.grapheme));
-    try testing.expectEqual(themes.default.scrollbar.fg, draw_state.fixture.style(19, rows - 1).fg);
+    try testing.expectEqual(themes.default.scrollbar.fg, draw_state.fixture.style(19, track - 1).fg);
 
     draw_state.view.scrollUp(100);
     try draw_state.redraw();
     try testing.expectStringStartsWith(try draw_state.fixture.row(0, arena), "  one");
     try testing.expectEqualStrings(thumb, draw_state.fixture.win.readCell(19, 0).?.char.grapheme);
-    try testing.expect(!std.mem.eql(u8, thumb, draw_state.fixture.win.readCell(19, rows - 1).?.char.grapheme));
+    try testing.expect(!std.mem.eql(u8, thumb, draw_state.fixture.win.readCell(19, track - 1).?.char.grapheme));
 }
 
 fn thumbRows(draw_state: *Draw) usize {
     var rows: usize = 0;
-    for (0..draw_state.view.viewport) |row| {
+    for (0..draw_state.view.bars.last_frame_size.height) |row| {
         if (std.mem.eql(
             u8,
             scrollbar_thumb,
@@ -4140,4 +4141,30 @@ test "focus stops at each foldable part of an open call's result" {
     _ = try view.focusMove(transcript, .next);
     try testing.expect(view.toggleFocused(transcript));
     try expectShown(&draw_state, arena, 30, &.{ "\u{25be} a.txt", "alpha" }, &.{"beta"});
+}
+
+test "docked job rows inset the scroll view without shortening the scrollbar track" {
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 16, 40);
+    defer draw_state.deinit();
+    for (0..25) |_| draw_state.user("message");
+    try draw_state.redraw();
+    try draw_state.redraw();
+    const full_track = draw_state.view.bars.last_frame_size.height;
+    const full_viewport = draw_state.view.viewport;
+    try testing.expectEqual(full_viewport + 1, full_track);
+    try testing.expectEqual(@as(u16, 1), draw_state.view.bars.inset.bottom);
+    try testing.expectEqual(full_track, draw_state.view.bars.vertical_thumb_bottom_row);
+
+    const job_seg: []const []const row_view.Span = &.{&.{.{ .text = "job running" }}};
+    draw_state.view.job_rows = &.{
+        .{ .segments = job_seg },
+        .{ .segments = job_seg },
+        .{ .segments = job_seg },
+    };
+    try draw_state.redraw();
+    try testing.expectEqual(full_viewport - 4, draw_state.view.viewport);
+    try testing.expectEqual(@as(u16, 5), draw_state.view.bars.inset.bottom);
+    try testing.expectEqual(full_track, draw_state.view.bars.last_frame_size.height);
+    try testing.expectEqual(full_track, draw_state.view.bars.vertical_thumb_bottom_row);
 }
