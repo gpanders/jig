@@ -239,24 +239,35 @@ pub fn render(self: *Screen, win: vaxis.Window, panes: []const Pane) !void {
     win.clear();
     win.hideCursor();
     const typing = if (self.dialogs) |set| set.isEmpty() else true;
-    surface.render(win, if (typing) focused.view.prompt.widget() else self.widget());
+    const focus = if (typing) focused.view.prompt.widget() else self.widget();
+    if (surface.children.len > 1) {
+        std.sort.insertion(vxfw.SubSurface, surface.children, {}, vxfw.SubSurface.lessThan);
+    }
+    for (surface.children) |child| {
+        const child_win = win.child(.{
+            .x_off = @intCast(child.origin.col),
+            .y_off = @intCast(child.origin.row),
+            .width = child.surface.size.width,
+            .height = child.surface.size.height,
+        });
+        const matched = for (panes) |pane| {
+            if (child.surface.widget.eql(pane.view.widget())) break pane.view;
+        } else null;
+        if (matched) |view| {
+            try view.render(child.surface, child_win, focus);
+        } else {
+            child.surface.render(child_win, focus);
+        }
+    }
+    for (panes) |pane| {
+        const placed = for (surface.children) |child| {
+            if (child.surface.widget.eql(pane.view.widget())) break true;
+        } else false;
+        if (!placed) pane.view.sweep();
+    }
     const normal = self.theme.role(.normal);
     win.replaceDefaultColors(normal.fg, normal.bg);
     self.last = surface;
-    for (panes) |pane| {
-        const placed = for (surface.children) |child| {
-            if (child.surface.widget.eql(pane.view.widget())) break child;
-        } else {
-            try pane.view.finish(null, win);
-            continue;
-        };
-        try pane.view.finish(placed.surface, win.child(.{
-            .x_off = @intCast(placed.origin.col),
-            .y_off = @intCast(placed.origin.row),
-            .width = placed.surface.size.width,
-            .height = placed.surface.size.height,
-        }));
-    }
 }
 
 fn clip(rect: layout.Rect, bounds: layout.Rect) layout.Rect {

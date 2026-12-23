@@ -1261,25 +1261,55 @@ pub const View = struct {
         }
     }
 
-    /// Keeps `drawn` as the last frame and highlights the selection on it in
-    /// `win`. A click on the frame can change the transcript.
-    pub fn finish(self: *View, drawn: ?vxfw.Surface, win: vaxis.Window) !void {
+    /// Sweeps unused memo entries when the view was not placed in this frame.
+    pub fn sweep(self: *View) void {
         self.memo.sweep();
-        const surface = drawn orelse return;
+    }
+
+    /// Renders `drawn` into `win`, highlighting any transcript selection before
+    /// overlays render over it, and keeps `drawn` as the last frame.
+    pub fn render(self: *View, drawn: vxfw.Surface, win: vaxis.Window, focused: vxfw.Widget) !void {
+        self.memo.sweep();
+        self.last = drawn;
+        const selection = self.selection orelse {
+            drawn.render(win, focused);
+            return;
+        };
+        if (drawn.children.len == 0) {
+            drawn.render(win, focused);
+            return;
+        }
+        if (drawn.children.len > 1) {
+            std.sort.insertion(vxfw.SubSurface, drawn.children, {}, vxfw.SubSurface.lessThan);
+        }
+        const bars = drawn.children[0];
+        bars.surface.render(win.child(.{
+            .x_off = @intCast(bars.origin.col),
+            .y_off = @intCast(bars.origin.row),
+            .width = bars.surface.size.width,
+            .height = bars.surface.size.height,
+        }), focused);
         const arena = self.arena.allocator();
-        self.last = surface;
-        if (self.selection) |selection| {
-            const shown = try shownItems(arena, surface, self.builder.transcript);
-            const anchor = pointOf(shown, selection.anchor) orelse return;
-            const head = pointOf(shown, selection.head) orelse return;
-            const frame: selections.Frame = try .init(arena, &.{.{ .surface = surface }});
-            try frame.highlight(
-                arena,
-                win,
-                .{ .anchor = anchor, .head = head },
-                self.bounds(),
-                self.theme.selection,
-            );
+        const shown = try shownItems(arena, drawn, self.builder.transcript);
+        if (pointOf(shown, selection.anchor)) |anchor| {
+            if (pointOf(shown, selection.head)) |head| {
+                const frame: selections.Frame = try .init(arena, &.{.{ .surface = drawn }});
+                try frame.highlight(
+                    arena,
+                    win,
+                    .{ .anchor = anchor, .head = head },
+                    self.bounds(),
+                    self.theme.selection,
+                );
+            }
+        }
+        for (drawn.children[1..]) |child| {
+            child.surface.render(win.child(.{
+                .x_off = @intCast(child.origin.col),
+                .y_off = @intCast(child.origin.row),
+                .width = child.surface.size.width,
+                .height = child.surface.size.height,
+            }), focused);
         }
     }
 
@@ -3311,6 +3341,124 @@ test "a picture shows behind a popup's border and not over its title" {
             }
         }
     }
+}
+
+test "selection highlight does not paint over popups or pills" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 24, 90);
+    defer draw_state.deinit();
+
+    const canvas_bg: vaxis.Color = .{ .rgb = .{ 0x2e, 0x34, 0x40 } };
+    const selection_bg: vaxis.Color = .{ .rgb = .{ 0x43, 0x4c, 0x5e } };
+    var look: Look = .default;
+    look.theme.roles.set(.normal, .{ .fg = .{ .rgb = .{ 0xd8, 0xde, 0xe9 } }, .bg = canvas_bg });
+    look.theme.selection = .{ .bg = selection_bg };
+    draw_state.screen.setLook(look);
+    draw_state.view.setLook(look);
+
+    var lines: std.ArrayList(u8) = .empty;
+    for (0..26) |idx| {
+        if (idx > 0) try lines.appendSlice(arena, "  \n");
+        try lines.print(
+            arena,
+            "row {d:0>2} aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            .{idx},
+        );
+    }
+    draw_state.assistant(lines.items);
+    draw_state.view.scrollUp(100);
+    try draw_state.redraw();
+
+    var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .phase = .capturing, .cmds = .empty };
+    defer ctx.cmds.deinit(testing.allocator);
+    defer clearCommands(&ctx);
+    const root = draw_state.view.widget();
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 2, .button = .left, .mods = .{}, .type = .press } });
+    try root.captureEvent(&ctx, .{ .mouse = .{
+        .row = @intCast(draw_state.view.viewport - 1),
+        .col = 75,
+        .button = .left,
+        .mods = .{},
+        .type = .drag,
+    } });
+    try root.captureEvent(&ctx, .{ .mouse = .{
+        .row = @intCast(draw_state.view.viewport - 1),
+        .col = 75,
+        .button = .left,
+        .mods = .{},
+        .type = .release,
+    } });
+    try draw_state.redraw();
+
+    try testing.expectEqual(selection_bg, draw_state.fixture.style(10, 0).bg);
+    try testing.expectEqual(selection_bg, draw_state.fixture.style(40, 10).bg);
+    if (draw_state.view.pill) |pill| {
+        try testing.expect(!std.meta.eql(draw_state.fixture.style(pill.col + 1, pill.row).bg, selection_bg));
+    } else return error.TestUnexpectedResult;
+
+    var info: Info = .init(testing.allocator);
+    defer info.deinit();
+    try info.show("Session info", &.{
+        .{ .label = "Session:", .value = "20261223T150811-83ab13f7" },
+        .{ .label = "Model:", .value = "claude-opus-5-6" },
+    }, &.{});
+    draw_state.screen.info = &info;
+    try draw_state.redraw();
+
+    const info_row, const info_col = for (0..24) |row| {
+        const text = try draw_state.fixture.row(@intCast(row), arena);
+        const at = std.mem.find(u8, text, "Session info") orelse continue;
+        break .{ @as(u16, @intCast(row)), @as(u16, @intCast(try std.unicode.utf8CountCodepoints(text[0..at]))) };
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqual(selection_bg, draw_state.fixture.style(10, 0).bg);
+    for (0..3) |dy| {
+        try testing.expectEqual(canvas_bg, draw_state.fixture.style(info_col, info_row + @as(u16, @intCast(dy))).bg);
+    }
+    draw_state.screen.info = null;
+
+    var set: dialog_view.Dialogs = .init(testing.allocator);
+    defer set.deinit();
+    try set.show(try (dialog_view.Dialog{
+        .id = 1,
+        .questions = &.{.{ .header = "Pick one", .options = &.{ .{ .label = "Alpha" }, .{ .label = "Beta" } } }},
+    }).dupe(testing.allocator), .command_palette);
+    draw_state.screen.dialogs = &set;
+    try draw_state.redraw();
+    const dlg_row, const dlg_col = for (0..24) |row| {
+        const text = try draw_state.fixture.row(@intCast(row), arena);
+        const at = std.mem.find(u8, text, "Pick one") orelse continue;
+        break .{ @as(u16, @intCast(row)), @as(u16, @intCast(try std.unicode.utf8CountCodepoints(text[0..at]))) };
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqual(canvas_bg, draw_state.fixture.style(dlg_col, dlg_row).bg);
+    draw_state.screen.dialogs = null;
+
+    draw_state.screen.key_hints_prefix = "Prefix";
+    draw_state.screen.key_hints = &.{
+        .{ .key = "a", .label = "Action alpha" },
+        .{ .key = "b", .label = "Action beta" },
+    };
+    try draw_state.redraw();
+    const hint_row, const hint_col = for (0..24) |row| {
+        const text = try draw_state.fixture.row(@intCast(row), arena);
+        const at = std.mem.find(u8, text, "Action alpha") orelse continue;
+        break .{ @as(u16, @intCast(row)), @as(u16, @intCast(try std.unicode.utf8CountCodepoints(text[0..at]))) };
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqual(canvas_bg, draw_state.fixture.style(hint_col, hint_row).bg);
+    draw_state.screen.key_hints = &.{};
+
+    draw_state.screen.toast = "Copied";
+    try draw_state.redraw();
+    const toast_row, const toast_col = for (0..24) |row| {
+        const text = try draw_state.fixture.row(@intCast(row), arena);
+        const at = std.mem.find(u8, text, "Copied") orelse continue;
+        break .{ @as(u16, @intCast(row)), @as(u16, @intCast(try std.unicode.utf8CountCodepoints(text[0..at]))) };
+    } else return error.TestUnexpectedResult;
+    try testing.expect(!std.meta.eql(draw_state.fixture.style(toast_col, toast_row).bg, selection_bg));
+    draw_state.screen.toast = null;
 }
 
 test "a screen with more than 65535 cells draws" {
