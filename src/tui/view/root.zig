@@ -277,8 +277,8 @@ pub const View = struct {
     memo: Memo,
     /// Whether this view's pane currently holds keyboard focus.
     pane_focused: bool = true,
-    /// Last seen `Icons.generation`, used to drop memoized surfaces after icon cache resets.
-    icons_generation: u32 = 0,
+    /// The `Icons.generation` that the memoized surfaces match, or null without icons.
+    icons_generation: ?u32 = null,
     look: Look = .default,
     row_cache: vxfw.ScrollView.RowCache,
     /// Each item's layout as of the last frame, to find items whose rows may differ.
@@ -415,6 +415,7 @@ pub const View = struct {
         whole: bool = false,
         open_call_rows: u16 = 0,
         divider_ms: i64 = 0,
+        icons_generation: ?u32 = null,
     };
 
     /// A scroll large enough to run past the last item, so that a last item
@@ -1422,7 +1423,7 @@ pub const View = struct {
 
         self.prompt.editor.width_method = width_method;
         self.memo.width_method = width_method;
-        const icon_gen = if (self.builder.icons) |icons| icons.generation else 0;
+        const icon_gen = self.iconsGeneration();
         if (icon_gen != self.icons_generation) {
             self.icons_generation = icon_gen;
             self.clearMemo();
@@ -1528,6 +1529,10 @@ pub const View = struct {
         }
     }
 
+    fn iconsGeneration(self: *const View) ?u32 {
+        return if (self.builder.icons) |icons| icons.generation else null;
+    }
+
     fn rowsMatch(self: *const View) RowsMatch {
         return .{
             .transcript = self.builder.transcript,
@@ -1535,6 +1540,7 @@ pub const View = struct {
             .whole = self.builder.whole,
             .open_call_rows = self.look.open_call_rows,
             .divider_ms = self.look.divider_ms,
+            .icons_generation = self.iconsGeneration(),
         };
     }
 
@@ -2790,6 +2796,35 @@ test "vector scrollbar paints rounded thumb cells when icons are enabled" {
     }
     try testing.expect(image_cells >= 2);
     try testing.expect(first_id != last_id);
+}
+
+test "drawn items are laid out again when icons become available" {
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 40, 20);
+    defer draw_state.deinit();
+    var icons: tui_icons.Icons = .init(testing.allocator);
+    defer icons.deinit();
+    for ([_][]const u8{
+        "- [ ] aaaa bbbbb",
+        "- [ ] aaaa bbbbbb",
+        "- [ ] aaaa bbbbbbb",
+        "- [ ] aaaa bbbbbbbb",
+        "- [ ] aaaa bbbbbbbbb",
+        "- [ ] aaaa bbbbbbbbbb",
+    }) |text| draw_state.assistant(text);
+    try draw_state.redraw();
+    try testing.expectEqual(0, draw_state.fixture.screen.images.entries.items.len);
+
+    draw_state.screen.icons = &icons;
+    try draw_state.redraw();
+    try testing.expectEqual(0, draw_state.view.row_cache.corrections);
+    var checkboxes: usize = 0;
+    for (0..40) |row| {
+        for (0..19) |col| {
+            if (draw_state.fixture.imageAt(@intCast(col), @intCast(row)) != null) checkboxes += 1;
+        }
+    }
+    try testing.expect(checkboxes >= 6);
 }
 
 test "the thumb of the scrollbar keeps its height over items of different heights" {
