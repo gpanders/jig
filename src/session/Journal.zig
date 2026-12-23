@@ -4118,7 +4118,7 @@ const Gzip = struct {
     }
 
     noinline fn initSlot(slot: *Slot, out: *Io.Writer, window: []u8) void {
-        slot.* = .init(out, window, .gzip, .default);
+        slot.* = .init(out, window, .gzip, .level_3);
     }
 
     noinline fn unwrapSlot(slot: *Slot) Io.Writer.Error!*std.compress.flate.Compress {
