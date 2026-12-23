@@ -1193,23 +1193,25 @@ pub const Tui = struct {
         }
     }
 
-    fn formatQueuedHints(
+    fn queuedHints(
         self: *const Tui,
         arena: std.mem.Allocator,
         feed: *const Feed,
-    ) std.mem.Allocator.Error![]const u8 {
-        if (feed.queued.items.len == 0) return "";
-        var out: std.Io.Writer.Allocating = .init(arena);
+    ) std.mem.Allocator.Error![]const View.QueuedHint {
+        if (feed.queued.items.len == 0) return &.{};
+        var out: std.ArrayList(View.QueuedHint) = .empty;
         for (feed.hints) |action| {
             if (action.source != .core) continue;
             const is_queued = std.mem.eql(u8, action.name, actions.recall.name) or
                 std.mem.eql(u8, action.name, actions.send_now.name);
             if (!is_queued) continue;
-            const key = self.keyForAction(action.name) orelse continue;
-            out.writer.writeAll(if (out.written().len == 0) "" else " \u{b7} ") catch return error.OutOfMemory;
-            out.writer.print("{s} {s}", .{ key, action.label }) catch return error.OutOfMemory;
+            try out.append(arena, .{
+                .name = action.name,
+                .label = action.label,
+                .key = self.keyForAction(action.name) orelse "",
+            });
         }
-        return out.written();
+        return out.items;
     }
 
     fn syncToolActionHints(self: *Tui, feed: *Feed) !void {
@@ -2964,7 +2966,9 @@ pub const Tui = struct {
         self.screen.footer_rows = &.{};
         for (self.workspace.panes.items) |pane| {
             pane.view.borders = .{ &.{}, &.{} };
-            pane.view.queued_hint = "";
+            pane.view.queued_hints = &.{};
+            pane.view.queued_hint_hover = null;
+            pane.view.queued_hint_click = null;
             pane.view.job_rows = &.{};
             pane.view.job_click = null;
             pane.view.retry_text = null;
@@ -2996,7 +3000,10 @@ pub const Tui = struct {
                 try chrome.expandRow(arena, editor.top, shown),
                 try chrome.expandRow(arena, editor.bottom, shown),
             };
-            pane.view.queued_hint = if (pane.feed.surface != null) "" else try self.formatQueuedHints(arena, pane.feed);
+            pane.view.queued_hints = if (pane.feed.surface != null) &.{} else try self.queuedHints(arena, pane.feed);
+            if (pane.view.queued_hint_hover) |idx| {
+                if (idx >= pane.view.queued_hints.len) pane.view.queued_hint_hover = null;
+            }
             pane.view.job_rows = try self.buildJobRows(arena, pane, now_ms, &changes_at);
             for (pane.feed.transcript.runningTools()) |tool| {
                 if (!tool.job_running) continue;
@@ -3620,6 +3627,7 @@ pub const Tui = struct {
         var shape = self.screen.mouseShape(.{ .row = @intCast(mouse.row), .col = @intCast(mouse.col) }) orelse
             if (docked) .pointer else vaxis.Mouse.Shape.default;
         var prev_hover: ?struct { pane: *Pane, hover: View.JobHover } = null;
+        var prev_queued_hover: ?struct { pane: *Pane, index: usize } = null;
         var prev_tool_hover: ?struct {
             feed: *Feed,
             hover: transcripts.Transcript.ToolActionHover,
@@ -3628,6 +3636,8 @@ pub const Tui = struct {
             for (self.workspace.panes.items) |pane| {
                 if (pane.view.job_hover) |hover| prev_hover = .{ .pane = pane, .hover = hover };
                 pane.view.job_hover = null;
+                if (pane.view.queued_hint_hover) |index| prev_queued_hover = .{ .pane = pane, .index = index };
+                pane.view.queued_hint_hover = null;
                 if (pane.feed.transcript.tool_action_hover) |hover| {
                     prev_tool_hover = .{ .feed = pane.feed, .hover = hover };
                 }
@@ -3637,12 +3647,14 @@ pub const Tui = struct {
         defer {
             if (mouse.type == .motion) {
                 var next_hover: ?struct { pane: *Pane, hover: View.JobHover } = null;
+                var next_queued_hover: ?struct { pane: *Pane, index: usize } = null;
                 var next_tool_hover: ?struct {
                     feed: *Feed,
                     hover: transcripts.Transcript.ToolActionHover,
                 } = null;
                 for (self.workspace.panes.items) |pane| {
                     if (pane.view.job_hover) |hover| next_hover = .{ .pane = pane, .hover = hover };
+                    if (pane.view.queued_hint_hover) |index| next_queued_hover = .{ .pane = pane, .index = index };
                     if (pane.feed.transcript.tool_action_hover) |hover| {
                         next_tool_hover = .{ .feed = pane.feed, .hover = hover };
                     }
@@ -3651,7 +3663,11 @@ pub const Tui = struct {
                     if (next_hover) |next| prev.pane != next.pane or !prev.hover.eql(next.hover) else true
                 else
                     next_hover != null;
-                if (hover_changed) self.dirty = true;
+                const queued_hover_changed = if (prev_queued_hover) |prev|
+                    if (next_queued_hover) |next| prev.pane != next.pane or prev.index != next.index else true
+                else
+                    next_queued_hover != null;
+                if (hover_changed or queued_hover_changed) self.dirty = true;
                 const tool_hover_changed = if (prev_tool_hover) |prev|
                     if (next_tool_hover) |next| prev.feed != next.feed or !prev.hover.eql(next.hover) else true
                 else
@@ -3685,6 +3701,12 @@ pub const Tui = struct {
         for (self.workspace.panes.items) |pane| {
             if (pane.feed.transcript.takeToolActionClick()) |action_click| {
                 try self.runCallAction(pane.feed, action_click.action, action_click.call_id);
+            }
+            if (pane.view.queued_hint_click) |action_name| {
+                pane.view.queued_hint_click = null;
+                const owned_name = try self.gpa.dupe(u8, action_name);
+                defer self.gpa.free(owned_name);
+                try self.runCoreActionFor(pane.feed, owned_name, "", "");
             }
             if (pane.view.job_click) |job_click| {
                 pane.view.job_click = null;
@@ -10493,10 +10515,11 @@ test "action hints show inline on running tools, queued prompts, and background 
     try harness.apply(.{ .queued_prompt = .{ .id = 2, .text = try dupe("next task") } });
     try harness.allow(&.{ "recall", "send_now", "interrupt" });
     try testing.expectEqual(@as(usize, 0), harness.tui.screen.key_hints.len);
-    try testing.expectEqualStrings(
-        "alt+up recall \u{b7} alt+enter send_now",
-        harness.tui.pane.view.queued_hint,
-    );
+    try testing.expectEqual(@as(usize, 2), harness.tui.pane.view.queued_hints.len);
+    try testing.expectEqualStrings("recall", harness.tui.pane.view.queued_hints[0].name);
+    try testing.expectEqualStrings("alt+up", harness.tui.pane.view.queued_hints[0].key);
+    try testing.expectEqualStrings("send_now", harness.tui.pane.view.queued_hints[1].name);
+    try testing.expectEqualStrings("alt+enter", harness.tui.pane.view.queued_hints[1].key);
 
     try harness.apply(.{ .tool_result = .{
         .call_id = try dupe("c1"),
@@ -17194,6 +17217,50 @@ test "scaled_text expands tab bar and split pane headers to 2 rows with row-1 hi
     try click(tui, 1, @intCast(r0.col + 2));
     try testing.expectEqual(@as(u16, 0), tui.workspace.tab);
     try testing.expectEqual(root, tui.pane);
+}
+
+test "clicking and hovering queued prompt hints runs recall and send_now" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    var screen: Fixture = undefined;
+    try screen.init(20, 60);
+    defer screen.deinit();
+    harness.tui.width = 60;
+    harness.tui.height = 20;
+
+    try harness.apply(.{ .queued_prompt = .{ .id = 1, .text = try dupe("follow-up") } });
+    try harness.allow(&.{ "recall", "send_now" });
+    try harness.tui.draw(screen.win);
+
+    var hint_row: u16 = 0;
+    var recall_col: ?usize = null;
+    var send_col: ?usize = null;
+    for (0..20) |row| {
+        const text = try screen.row(@intCast(row), arena);
+        if (std.mem.find(u8, text, "recall")) |col| {
+            hint_row = @intCast(row);
+            recall_col = col;
+            send_col = std.mem.find(u8, text, "send_now");
+            break;
+        }
+    }
+    try testing.expect(recall_col != null);
+    try testing.expect(send_col != null);
+
+    try mouseAndDraw(harness.tui, &screen, @intCast(send_col.?), @intCast(hint_row), .none, .motion);
+    try testing.expectEqual(@as(?usize, 1), harness.tui.pane.view.queued_hint_hover);
+    try testing.expectEqual(vaxis.Mouse.Shape.pointer, harness.tui.mouse_shape);
+
+    try click(harness.tui, @intCast(hint_row), @intCast(send_col.?));
+    try click(harness.tui, @intCast(hint_row), @intCast(recall_col.?));
+    try testing.expectEqualDeep(
+        @as([]const []const u8, &.{ "send_now", "recall" }),
+        try harness.ran(arena),
+    );
 }
 
 test {

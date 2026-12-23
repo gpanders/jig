@@ -21,6 +21,7 @@ const view_body = @import("body.zig");
 const dialog_view = @import("dialog.zig");
 const gutters = @import("gutter.zig");
 const Info = @import("Info.zig");
+const keycaps = @import("keycaps.zig");
 const Memo = @import("Memo.zig");
 const mouse_view = @import("mouse.zig");
 const row_view = @import("row.zig");
@@ -319,7 +320,9 @@ pub const View = struct {
     /// place counts on from.
     last_press: ?struct { at_ms: i64, row: i16, col: i16, count: u2 } = null,
     queued: []const transcripts.Queued = &.{},
-    queued_hint: []const u8 = "",
+    queued_hints: []const QueuedHint = &.{},
+    queued_hint_click: ?[]const u8 = null,
+    queued_hint_hover: ?usize = null,
     retry_text: ?[]const u8 = null,
     job_rows: []const JobRow = &.{},
     job_click: ?JobClick = null,
@@ -336,6 +339,12 @@ pub const View = struct {
     borders: [2][]const row_view.Segment = .{ &.{}, &.{} },
 
     pub const JobAction = enum { open, stop };
+
+    pub const QueuedHint = struct {
+        name: []const u8,
+        label: []const u8,
+        key: []const u8 = "",
+    };
 
     pub const JobRow = struct {
         segments: []const row_view.Segment,
@@ -876,6 +885,24 @@ pub const View = struct {
         self.job_click = .toggle;
     }
 
+    const QueuedHintButton = struct {
+        view: *View,
+        index: usize,
+
+        fn widget(self: *QueuedHintButton) vxfw.Widget {
+            return mouse_view.clickable(QueuedHintButton, self, .{ .click = click, .hover = hover });
+        }
+
+        fn hover(self: *QueuedHintButton, _: *vxfw.EventContext) !void {
+            self.view.queued_hint_hover = self.index;
+        }
+
+        fn click(self: *QueuedHintButton, _: *vxfw.EventContext) !void {
+            if (self.index >= self.view.queued_hints.len) return;
+            self.view.queued_hint_click = self.view.queued_hints[self.index].name;
+        }
+    };
+
     const JobButton = struct {
         view: *View,
         row: u16,
@@ -1038,7 +1065,7 @@ pub const View = struct {
         budget: u16,
     ) std.mem.Allocator.Error!?vxfw.Surface {
         if (self.queued.len == 0 or budget == 0 or width == 0) return null;
-        const show_hint = self.queued_hint.len > 0 and budget > 2;
+        const show_hint = self.queued_hints.len > 0 and budget > 2;
         const prompt_budget = budget - if (show_hint) @as(u16, 2) else 0;
         var subs: std.ArrayList(vxfw.SubSurface) = .empty;
         var used: u16 = 0;
@@ -1067,18 +1094,7 @@ pub const View = struct {
         }
         if (used == 0) return null;
         if (show_hint and width > gutters.width) {
-            const hint_spans = try ctx.arena.dupe(row_view.Span, &.{
-                .{ .text = self.queued_hint, .style = .{ .role = .hint } },
-            });
-            const row_segments = try ctx.arena.dupe(row_view.Segment, &.{hint_spans});
-            const hint_surface = try row_view.row(
-                ctx,
-                self.widget(),
-                &self.theme,
-                width - gutters.width,
-                row_segments,
-                .{ .palette = self.builder.palette, .icons = self.builder.icons },
-            );
+            const hint_surface = try self.drawQueuedHintsRow(ctx, width - gutters.width);
             used += 1;
             try subs.append(ctx.arena, .{
                 .origin = .{ .row = @intCast(used), .col = gutters.width },
@@ -1091,6 +1107,85 @@ pub const View = struct {
             .widget = self.widget(),
             .buffer = &.{},
             .children = subs.items,
+        };
+    }
+
+    fn drawQueuedHintsRow(
+        self: *View,
+        ctx: vxfw.DrawContext,
+        width: u16,
+    ) std.mem.Allocator.Error!vxfw.Surface {
+        const Hit = struct {
+            offset: usize,
+            width: usize,
+            index: usize,
+            key_spans: []const keycaps.Span,
+        };
+        const arena = ctx.arena;
+        var segments: std.ArrayList(vaxis.Segment) = .empty;
+        var hits: std.ArrayList(Hit) = .empty;
+        var col: usize = 0;
+        const sep = " \u{b7} ";
+        const sep_w = ctx.stringWidth(sep);
+        for (self.queued_hints, 0..) |hint, idx| {
+            if (idx > 0) {
+                try segments.append(arena, .{ .text = sep, .style = self.theme.role(.muted) });
+                col += sep_w;
+            }
+            const hovered = self.queued_hint_hover == idx;
+            const style = if (hovered) self.theme.focus else self.theme.role(.hint);
+            const rendered_key = if (hint.key.len > 0)
+                try keycaps.renderKey(arena, ctx, hint.key, self.builder.icons, style, self.builder.palette)
+            else
+                null;
+            const key_display = if (rendered_key) |rk| rk.text else hint.key;
+            const key_spans: []const keycaps.Span = if (rendered_key) |rk| rk.spans else &.{};
+            const chip_text: []const u8 = if (hint.key.len > 0)
+                try arena.print("{s} {s}", .{ key_display, hint.label })
+            else
+                hint.label;
+            const chip_width = ctx.stringWidth(chip_text);
+            try segments.append(arena, .{ .text = chip_text, .style = style });
+            try hits.append(arena, .{
+                .offset = col,
+                .width = chip_width,
+                .index = idx,
+                .key_spans = key_spans,
+            });
+            col += chip_width;
+        }
+        const text: vxfw.RichText = .{ .text = segments.items, .softwrap = false };
+        var row = try text.draw(ctx.withConstraints(
+            .{ .width = width, .height = 1 },
+            .{ .width = width, .height = 1 },
+        ));
+        for (hits.items) |hit| {
+            if (hit.key_spans.len > 0 and hit.offset < width) {
+                try keycaps.applySpans(arena, &row, @intCast(hit.offset), 0, width, hit.key_spans);
+            }
+        }
+        var children: std.ArrayList(vxfw.SubSurface) = .empty;
+        try children.append(arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = row });
+        for (hits.items) |hit| {
+            if (hit.width == 0 or hit.offset >= width) continue;
+            const hit_width: u16 = @intCast(@min(hit.width, width - hit.offset));
+            const btn = try arena.create(QueuedHintButton);
+            btn.* = .{ .view = self, .index = hit.index };
+            try children.append(arena, .{
+                .origin = .{ .row = 0, .col = @intCast(hit.offset) },
+                .surface = .{
+                    .size = .{ .width = hit_width, .height = 1 },
+                    .widget = btn.widget(),
+                    .buffer = &.{},
+                    .children = &.{},
+                },
+            });
+        }
+        return .{
+            .size = row.size,
+            .widget = self.widget(),
+            .buffer = &.{},
+            .children = children.items,
         };
     }
 
@@ -2316,7 +2411,7 @@ test "queued prompts render in full with queued gutter bars, dim italic text, an
             .pictures = &.{.{ .id = 7, .width = 10, .height = 20 }},
         },
     };
-    draw_state.view.queued_hint = "alt+up edit";
+    draw_state.view.queued_hints = &.{.{ .name = "recall", .label = "edit", .key = "alt+up" }};
 
     try draw_state.redraw();
 
@@ -4167,4 +4262,69 @@ test "docked job rows inset the scroll view without shortening the scrollbar tra
     try testing.expectEqual(@as(u16, 5), draw_state.view.bars.inset.bottom);
     try testing.expectEqual(full_track, draw_state.view.bars.last_frame_size.height);
     try testing.expectEqual(full_track, draw_state.view.bars.vertical_thumb_bottom_row);
+}
+
+test "queued prompt hints highlight on hover and report their clicked action" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var draw_state: Draw = undefined;
+    try draw_state.init(testing.io, 16, 60);
+    defer draw_state.deinit();
+    draw_state.view.queued = &.{.{ .prompt = .{ .id = 1, .text = "queued task" } }};
+    draw_state.view.queued_hints = &.{
+        .{ .name = "recall", .label = "Recall queued", .key = "alt+up" },
+        .{ .name = "send_now", .label = "Send now", .key = "alt+enter" },
+    };
+    try draw_state.redraw();
+
+    var hint_row: u16 = 0;
+    var recall_col: ?usize = null;
+    var send_col: ?usize = null;
+    for (0..16) |row| {
+        const text = try draw_state.fixture.row(@intCast(row), arena);
+        if (std.mem.find(u8, text, "Recall queued")) |col| {
+            hint_row = @intCast(row);
+            recall_col = col;
+            send_col = std.mem.find(u8, text, "Send now");
+            break;
+        }
+    }
+    try testing.expect(recall_col != null);
+    try testing.expect(send_col != null);
+    const send_x: u16 = @intCast(send_col.?);
+    const recall_x: u16 = @intCast(recall_col.?);
+    try testing.expectEqual(
+        @as(?vaxis.Mouse.Shape, .pointer),
+        draw_state.screen.mouseShape(.{ .row = hint_row, .col = send_x }),
+    );
+    try testing.expectEqual(themes.default.role(.hint).fg, draw_state.fixture.style(send_x, hint_row).fg);
+
+    var hits: std.ArrayList(vxfw.HitResult) = .empty;
+    defer hits.deinit(testing.allocator);
+    try draw_state.screen.hitTest(testing.allocator, .{ .row = hint_row, .col = send_x }, &hits);
+    var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .cmds = .empty };
+    defer ctx.cmds.deinit(testing.allocator);
+    try vxfw.MouseHandler.dispatch(&ctx, hits.items, .{
+        .col = @intCast(send_x),
+        .row = @intCast(hint_row),
+        .button = .none,
+        .mods = .{},
+        .type = .motion,
+    });
+    try testing.expectEqual(@as(?usize, 1), draw_state.view.queued_hint_hover);
+    try draw_state.redraw();
+    try testing.expectEqual(themes.default.focus.fg, draw_state.fixture.style(send_x, hint_row).fg);
+    try testing.expectEqual(themes.default.role(.hint).fg, draw_state.fixture.style(recall_x, hint_row).fg);
+
+    hits.clearRetainingCapacity();
+    try draw_state.screen.hitTest(testing.allocator, .{ .row = hint_row, .col = send_x }, &hits);
+    try vxfw.MouseHandler.dispatch(&ctx, hits.items, .{
+        .col = @intCast(send_x),
+        .row = @intCast(hint_row),
+        .button = .left,
+        .mods = .{},
+        .type = .release,
+    });
+    try testing.expectEqualStrings("send_now", draw_state.view.queued_hint_click.?);
 }
