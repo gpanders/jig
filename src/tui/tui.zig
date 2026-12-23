@@ -13261,7 +13261,7 @@ fn modClick(tui: *Tui, row: i16, col: i16, mods: vaxis.Mouse.Modifiers) !void {
     );
 }
 
-test "modifier clicks toggle a tool call only on its header" {
+test "a click with ctrl or alt held opens or closes a tool call from any of its rows" {
     const tui = try Tui.init(testing.allocator, testing.io);
     defer tui.deinit();
     try appendTool(tui);
@@ -13272,12 +13272,12 @@ test "modifier clicks toggle a tool call only on its header" {
     try tui.draw(screen.win);
 
     try modClick(tui, 1, 4, .{ .ctrl = true });
-    try testing.expect(tui.pane.feed.transcript.items.items[0].tool.open);
+    try testing.expect(!tui.pane.feed.transcript.items.items[0].tool.open);
     try testing.expect(tui.pane.view.selection == null);
     try tui.draw(screen.win);
 
     try modClick(tui, 0, 4, .{ .alt = true });
-    try testing.expect(!tui.pane.feed.transcript.items.items[0].tool.open);
+    try testing.expect(tui.pane.feed.transcript.items.items[0].tool.open);
 }
 
 fn appendCall(tui: *Tui, id: []const u8, name: []const u8, call: []const u8) !void {

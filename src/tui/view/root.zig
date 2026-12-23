@@ -313,6 +313,8 @@ pub const View = struct {
     focus: ?transcript_view.Focus = null,
     /// The press that went down cleared a selection.
     dismissed: bool = false,
+    /// The item pressed while ctrl or alt was held, toggled on release if no drag occurs.
+    fold_press: ?Spot = null,
     /// The last press of the left button, which a quick press at the same
     /// place counts on from.
     last_press: ?struct { at_ms: i64, row: i16, col: i16, count: u2 } = null,
@@ -475,7 +477,11 @@ pub const View = struct {
     /// clicks.
     fn select(self: *View, ctx: *vxfw.EventContext, mouse: vaxis.Mouse) !void {
         if (mouse.button != .left) return;
-        if (self.pressed == null and !self.dismissed and self.inPill(mouse.row, mouse.col)) return;
+        if (self.pressed == null and self.fold_press == null and !self.dismissed and
+            self.inPill(mouse.row, mouse.col))
+        {
+            return;
+        }
         const area = self.bounds();
         if (area.rows == 0 or area.cols == 0) return;
         const point: selections.Point = .{
@@ -487,9 +493,11 @@ pub const View = struct {
         switch (mouse.type) {
             .press => {
                 const inside = mouse.row >= 0 and mouse.row < area.rows and mouse.col >= 0 and mouse.col < area.cols;
-                if (inside and try self.selectClicked(arena, shown, point, self.countPress(mouse))) {
+                const mod_fold = inside and (mouse.mods.ctrl or mouse.mods.alt);
+                if (!mod_fold and inside and try self.selectClicked(arena, shown, point, self.countPress(mouse))) {
                     self.dismissed = false;
                     self.pressed = null;
+                    self.fold_press = null;
                     return ctx.consumeAndRedraw();
                 }
                 self.dismissed = self.selection != null;
@@ -497,9 +505,12 @@ pub const View = struct {
                     self.selection = null;
                     ctx.redraw = true;
                 }
-                self.pressed = if (inside) spotAt(shown, point) else null;
+                const spot = if (inside) spotAt(shown, point) else null;
+                self.pressed = spot;
+                self.fold_press = if (mod_fold) spot else null;
             },
             .drag => {
+                self.fold_press = null;
                 self.last_press = null;
                 const anchor = self.pressed orelse return;
                 self.selection = .{ .anchor = anchor, .head = spotAt(shown, point) orelse return };
@@ -508,11 +519,18 @@ pub const View = struct {
                 ctx.consumeAndRedraw();
             },
             .release => {
+                const fold_spot = self.fold_press;
+                self.fold_press = null;
                 self.pressed = null;
                 // A click that clears a selection does nothing else.
                 if (self.dismissed) {
                     self.dismissed = false;
+                    if (fold_spot) |spot| if (self.fold(spot)) return ctx.consumeAndRedraw();
                     return ctx.consumeEvent();
+                }
+                if (self.selection == null) {
+                    if (fold_spot) |spot| if (self.fold(spot)) return ctx.consumeAndRedraw();
+                    return;
                 }
                 const selection = self.selection orelse return;
                 if (shown.len == 0) return ctx.consumeEvent();
@@ -529,6 +547,26 @@ pub const View = struct {
             },
             else => {},
         }
+    }
+
+    /// Opens or closes the item at `spot`. The row of a group opens or closes
+    /// the group. Returns whether the item toggled.
+    fn fold(self: *View, spot: Spot) bool {
+        const transcript = self.builder.transcript;
+        const index = spot.item;
+        if (index >= transcript.items.items.len) return false;
+        if (self.builder.placeOf(index).group) |group| {
+            const summary = spot.row <= @intFromBool(self.builder.separates(index));
+            if (summary or !group.open) {
+                transcript.toggleGroup(index);
+                return true;
+            }
+        }
+        const item = &transcript.items.items[index];
+        if (item.* == .user) return false;
+        if (transcript_view.openState(item) == null) return false;
+        transcript.toggleItem(index);
+        return true;
     }
 
     /// How many presses in a row `mouse` makes at one place: 1, 2 or 3.
