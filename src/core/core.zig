@@ -13379,14 +13379,24 @@ test "the session waits while a dialog is open, and its status holds the oldest 
         try testing.expectEqualStrings("Waiting for input", status.activity);
         try testing.expectEqual(0, result.details.?.active_agents);
 
-        try testing.expectEqual(.ok, try harness.roundTrip(try replying(.{ .id = second, .answer = pick(0) })));
+        var owned = picked_dialog;
+        owned.agent = harness.core.id;
+        const third = try harness.core.openDialog(owned, received.handler());
+        try harness.log.waitFor(.dialog_opened, 3);
+        try harness.sendFrom(probe.deliveries(), .{ .status = .{ .details = true } });
+        try probe.waitFor(.response, 2);
+        try testing.expectEqual(1, probe.events.items[1].response.outcome.result.status.details.?.active_agents);
+        harness.core.closeDialog(third);
         try harness.log.waitFor(.dialog_closed, 1);
 
-        try testing.expectEqual(.ok, try harness.roundTrip(try replying(.{ .id = first, .answer = pick(0) })));
+        try testing.expectEqual(.ok, try harness.roundTrip(try replying(.{ .id = second, .answer = pick(0) })));
         try harness.log.waitFor(.dialog_closed, 2);
+
+        try testing.expectEqual(.ok, try harness.roundTrip(try replying(.{ .id = first, .answer = pick(0) })));
+        try harness.log.waitFor(.dialog_closed, 3);
         try harness.sendFrom(probe.deliveries(), .{ .status = .{} });
-        try probe.waitFor(.response, 2);
-        try testing.expectEqual(.idle, probe.events.items[1].response.outcome.result.status.session.state);
+        try probe.waitFor(.response, 3);
+        try testing.expectEqual(.idle, probe.events.items[2].response.outcome.result.status.session.state);
     }
 }
 

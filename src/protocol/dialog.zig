@@ -49,7 +49,7 @@ pub const Dialog = struct {
     /// The ID of the agent that waits for the answer. Empty when no agent
     /// waits.
     agent: []const u8 = "",
-    /// What the asking agent shows while it waits for the answer, such as
+    /// The status text shown while the dialog is open, such as
     /// "Waiting for permission". The core always sets it.
     activity: []const u8 = "",
     /// Questions in answer order.

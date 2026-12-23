@@ -741,7 +741,7 @@ function jig.ui.surfaces.list() end
 
 ---@class jig.DialogSpec Definition passed to `jig.ui.dialog`.
 ---@field items jig.Question[] The questions that the user answers together.
----@field activity? string What the asking agent shows while it waits, such as "Waiting for review". Defaults to "Waiting for input".
+---@field activity? string The status text shown while the dialog is open, such as "Waiting for review". Defaults to "Waiting for input".
 ---@field execute? fun(ctx: jig.Context, answer: any[]?): string? Receives the answer, or nil on cancel. The answer is a list with the answer to each item: the value of the chosen option, or a list of values when `multiple` is set.
 
 ---Opens a dialog.
