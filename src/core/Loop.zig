@@ -1739,7 +1739,7 @@ pub fn main(core: *Core, root: *Session) void {
                 self.stop();
             },
             .action_ended => |ended| {
-                self.functions -= 1;
+                if (ended.from_worker) self.workers.ended() else self.functions -= 1;
                 if (ended.reply) |reply| {
                     switch (ended.outcome) {
                         .ok => |json| switch (ended.kind) {
@@ -2913,11 +2913,16 @@ fn refreshCustomActions(self: *Loop) bool {
 /// Contextual core actions that `agent` can run now: `recall`, `send_now`,
 /// `interrupt`, `compact`, and `stop`.
 fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) []const actions.Available {
-    assert(buffer.len >= 5);
+    assert(buffer.len >= 6);
     var count: usize = 0;
+    const has_mcp_refresh = if (self.core.currentRegistry().dynamic) |dyn| dyn.refresh != null else false;
     if (self.selectionOf(agent).isNone()) {
         if (self.functions > 0) {
             buffer[count] = actions.interrupt;
+            count += 1;
+        }
+        if (has_mcp_refresh) {
+            buffer[count] = actions.mcp_refresh;
             count += 1;
         }
         if (!self.tree.subtreeQuiescent(agent.number)) {
@@ -2941,6 +2946,10 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
     }
     if (!agent.isActive() and self.selectionUsable(agent)) {
         buffer[count] = actions.compact;
+        count += 1;
+    }
+    if (has_mcp_refresh) {
+        buffer[count] = actions.mcp_refresh;
         count += 1;
     }
     if (!self.tree.subtreeQuiescent(agent.number)) {
@@ -3237,6 +3246,9 @@ fn runNamedAction(
     args_json: []const u8,
     reply: ?Reply,
 ) ActionRun {
+    if (std.mem.eql(u8, name, actions.mcp_refresh.name)) {
+        return self.startMcpRefresh(args_json, reply);
+    }
     if (self.runAction(agent, from, name, call_id, args_json)) return .ran;
     for (self.custom_actions) |entry| {
         if (!std.mem.eql(u8, entry.available.name, name)) continue;
@@ -3278,6 +3290,9 @@ fn runActionOptions(
     args_json: []const u8,
     reply: Reply,
 ) ActionRun {
+    if (std.mem.eql(u8, name, actions.mcp_refresh.name) and std.mem.eql(u8, param, "server")) {
+        return self.answerMcpServerOptions(reply);
+    }
     for (self.custom_actions) |entry| {
         if (!std.mem.eql(u8, entry.available.name, name)) continue;
         if (!entry.allows(ui_name)) return .unknown;
@@ -3295,6 +3310,88 @@ fn runActionOptions(
     };
     self.functions += 1;
     self.publish();
+    return .pending;
+}
+
+fn parseOptionalServerArg(gpa: Allocator, args_json: []const u8) error{ Invalid, OutOfMemory }!?[]u8 {
+    if (args_json.len == 0) return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, gpa, args_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.Invalid,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.Invalid;
+    const val = parsed.value.object.get("server") orelse return null;
+    return switch (val) {
+        .null => null,
+        .string => |s| if (s.len == 0) null else try gpa.dupe(u8, s),
+        else => error.Invalid,
+    };
+}
+
+fn startMcpRefresh(self: *Loop, args_json: []const u8, reply: ?Reply) ActionRun {
+    const core = self.core;
+    const dyn = core.currentRegistry().dynamic orelse return .unknown;
+    const refresh_fn = dyn.refresh orelse return .unknown;
+    const server = parseOptionalServerArg(core.gpa, args_json) catch |err| switch (err) {
+        error.Invalid => return .invalid,
+        error.OutOfMemory => return .busy,
+    };
+    errdefer if (server) |s| core.gpa.free(s);
+    const done = core.actionDoneWorker(reply) catch return .busy;
+    errdefer core.cancelActionDone(done);
+    const task = core.gpa.create(Core.McpRefreshTask) catch return .busy;
+    task.* = .{
+        .dyn_ctx = dyn.ctx,
+        .refresh_fn = refresh_fn,
+        .server = server,
+        .done = done,
+    };
+    self.workers.start(core.io, Core.runMcpRefresh, .{ core, task }) catch {
+        task.deinit(core.gpa);
+        core.cancelActionDone(done);
+        return .busy;
+    };
+    return .pending;
+}
+
+fn answerMcpServerOptions(self: *Loop, reply: Reply) ActionRun {
+    const core = self.core;
+    const dyn = core.currentRegistry().dynamic orelse return .unknown;
+    const list_sources = dyn.sources orelse return .unknown;
+    var arena_state: std.heap.ArenaAllocator = .init(core.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const listed = list_sources(dyn.ctx, arena) catch return .busy;
+    const result: actions.OptionsResult = blk: {
+        if (listed.len == 0) break :blk .{};
+        if (listed.len == 1) {
+            const opts = arena.alloc(actions.ParamOption, 1) catch return .busy;
+            const quoted = std.json.Stringify.valueAlloc(arena, listed[0].name, .{}) catch return .busy;
+            opts[0] = .{
+                .label = listed[0].name,
+                .detail = listed[0].detail,
+                .value = .{ .text = quoted },
+            };
+            break :blk .{ .options = opts, .selected = &.{0} };
+        }
+        const opts = arena.alloc(actions.ParamOption, listed.len + 1) catch return .busy;
+        opts[0] = .{
+            .label = "All servers",
+            .value = .{ .text = "\"\"" },
+        };
+        for (listed, opts[1..]) |src, *dst| {
+            const quoted = std.json.Stringify.valueAlloc(arena, src.name, .{}) catch return .busy;
+            dst.* = .{
+                .label = src.name,
+                .detail = src.detail,
+                .value = .{ .text = quoted },
+            };
+        }
+        break :blk .{ .options = opts, .selected = &.{0} };
+    };
+    const owned_result = deep.dupe(core.gpa, result) catch return .busy;
+    self.answer(reply, .{ .action_options = owned_result });
     return .pending;
 }
 

@@ -36,6 +36,7 @@ const HookCall = @import("../tools/registry.zig").Call;
 const Converter = @import("../tools/registry.zig").Converter;
 const Diagnostics = @import("../tools/registry.zig").Diagnostics;
 const DirectoryChange = @import("../tools/registry.zig").DirectoryChange;
+const Dynamic = @import("../tools/registry.zig").Dynamic;
 const Hook = @import("../tools/registry.zig").Hook;
 const Prompt = @import("../tools/registry.zig").Prompt;
 const Registry = @import("../tools/registry.zig").Registry;
@@ -539,7 +540,25 @@ pub const Core = struct {
     pub const ActionEnded = struct {
         reply: ?Loop.Reply = null,
         kind: ActionReplyKind = .run,
+        from_worker: bool = false,
         outcome: ActionOutcome = .{ .ok = "" },
+    };
+
+    pub const McpRefreshTask = struct {
+        dyn_ctx: *anyopaque,
+        refresh_fn: *const fn (
+            ctx: *anyopaque,
+            arena: std.mem.Allocator,
+            name: ?[]const u8,
+            abort: ?*Latch,
+        ) anyerror!Dynamic.RefreshResult,
+        server: ?[]u8 = null,
+        done: actions.Caller.Done,
+
+        pub fn deinit(self: *McpRefreshTask, gpa: std.mem.Allocator) void {
+            if (self.server) |name| gpa.free(name);
+            gpa.destroy(self);
+        }
     };
 
     pub const AgentsSnapshot = struct {
@@ -3363,12 +3382,14 @@ pub const Core = struct {
         core: *Core,
         reply: Loop.Reply,
         kind: ActionReplyKind = .run,
+        from_worker: bool = false,
 
         fn finish(ctx: *anyopaque, outcome: actions.Caller.Outcome) void {
             const self: *PendingActionReply = @ptrCast(@alignCast(ctx));
             const core = self.core;
             const reply = self.reply;
             const kind = self.kind;
+            const from_worker = self.from_worker;
             core.gpa.destroy(self);
             const owned_outcome: ActionOutcome = switch (outcome) {
                 .ok => |json| if (json.len > 0)
@@ -3380,27 +3401,36 @@ pub const Core = struct {
             core.events.putUncancelable(core.io, .{ .action_ended = .{
                 .reply = reply,
                 .kind = kind,
+                .from_worker = from_worker,
                 .outcome = owned_outcome,
             } }) catch unreachable;
         }
     };
 
     pub fn actionDone(self: *Core, reply: ?Loop.Reply) std.mem.Allocator.Error!actions.Caller.Done {
-        return self.actionDoneKind(reply, .run);
+        return self.actionDoneKind(reply, .run, false);
+    }
+
+    pub fn actionDoneWorker(self: *Core, reply: ?Loop.Reply) std.mem.Allocator.Error!actions.Caller.Done {
+        return self.actionDoneKind(reply, .run, true);
     }
 
     pub fn actionOptionsDone(self: *Core, reply: Loop.Reply) std.mem.Allocator.Error!actions.Caller.Done {
-        return self.actionDoneKind(reply, .options);
+        return self.actionDoneKind(reply, .options, false);
     }
 
     fn actionDoneKind(
         self: *Core,
         reply: ?Loop.Reply,
         kind: ActionReplyKind,
+        from_worker: bool,
     ) std.mem.Allocator.Error!actions.Caller.Done {
-        const target = reply orelse return .{ .ctx = self, .run = postActionEnded };
+        const target = reply orelse return .{
+            .ctx = self,
+            .run = if (from_worker) postWorkerActionEnded else postActionEnded,
+        };
         const pending = try self.gpa.create(PendingActionReply);
-        pending.* = .{ .core = self, .reply = target, .kind = kind };
+        pending.* = .{ .core = self, .reply = target, .kind = kind, .from_worker = from_worker };
         return .{ .ctx = pending, .run = PendingActionReply.finish };
     }
 
@@ -3414,6 +3444,42 @@ pub const Core = struct {
     fn postActionEnded(ctx: *anyopaque, _: actions.Caller.Outcome) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
         self.events.putUncancelable(self.io, .{ .action_ended = .{} }) catch unreachable;
+    }
+
+    fn postWorkerActionEnded(ctx: *anyopaque, _: actions.Caller.Outcome) void {
+        const self: *Core = @ptrCast(@alignCast(ctx));
+        self.events.putUncancelable(self.io, .{ .action_ended = .{ .from_worker = true } }) catch unreachable;
+    }
+
+    /// Runs `mcp.refresh` on a worker task and posts the outcome back to the loop.
+    pub fn runMcpRefresh(self: *Core, task: *McpRefreshTask) void {
+        defer task.deinit(self.gpa);
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const res = task.refresh_fn(task.dyn_ctx, arena, task.server, null) catch |err| {
+            const msg: []const u8 = switch (err) {
+                error.UnknownServer => "unknown MCP server",
+                error.AuthRequired => "MCP server requires login",
+                error.Canceled, error.Aborted => "cancelled",
+                else => @errorName(err),
+            };
+            task.done.call(.{ .err = msg });
+            return;
+        };
+        if (!res.changed) {
+            const notify = self.notifier();
+            var buf: [256]u8 = undefined;
+            const text = if (task.server) |name|
+                std.mem.print(&buf, "MCP server {s}: tools up to date ({d} total)", .{ name, res.total }) catch
+                    "MCP tools up to date"
+            else
+                std.mem.print(&buf, "MCP tools up to date ({d} total)", .{res.total}) catch
+                    "MCP tools up to date";
+            notify.send(notify.ctx, .info, text);
+        }
+        const json = std.json.Stringify.valueAlloc(arena, res, .{}) catch "";
+        task.done.call(.{ .ok = json });
     }
 
     pub fn endedDelivery(self: *Core) dialogs.Ended {
@@ -14704,6 +14770,127 @@ test "action visibility, required param validation, and action_options RPC" {
             .name = try testing.allocator.dupe(u8, "param.act"),
             .param = try testing.allocator.dupe(u8, "note"),
         } }));
+    }
+}
+
+test "mcp.refresh core action exposes dynamic server choices and refreshes asynchronously" {
+    const MockDynamic = struct {
+        const Self = @This();
+        refreshed_buf: [32]u8 = undefined,
+        refreshed_len: usize = 0,
+        refreshed_any: bool = false,
+        refresh_calls: usize = 0,
+        reclaim_calls: usize = 0,
+
+        fn refreshedName(self: *const Self) ?[]const u8 {
+            return if (self.refreshed_any) self.refreshed_buf[0..self.refreshed_len] else null;
+        }
+
+        fn list(_: *anyopaque, _: std.mem.Allocator) std.mem.Allocator.Error![]const *const tools.Tool {
+            return &.{};
+        }
+
+        fn settle(_: *anyopaque, _: *Latch, _: std.Io.Duration) void {}
+
+        fn sources(
+            _: *anyopaque,
+            arena: std.mem.Allocator,
+        ) std.mem.Allocator.Error![]const Dynamic.SourceInfo {
+            const out = try arena.alloc(Dynamic.SourceInfo, 2);
+            out[0] = .{ .name = "alpha", .detail = "3 tools" };
+            out[1] = .{ .name = "beta", .detail = "failed" };
+            return out;
+        }
+
+        fn refresh(
+            ctx: *anyopaque,
+            _: std.mem.Allocator,
+            name: ?[]const u8,
+            _: ?*Latch,
+        ) anyerror!Dynamic.RefreshResult {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.refresh_calls += 1;
+            if (name) |n| {
+                if (std.mem.eql(u8, n, "missing")) return error.UnknownServer;
+                @memcpy(self.refreshed_buf[0..n.len], n);
+                self.refreshed_len = n.len;
+                self.refreshed_any = true;
+                return .{ .added = 2, .removed = 0, .total = 5, .changed = true };
+            }
+            self.refreshed_any = false;
+            self.refreshed_len = 0;
+            return .{ .added = 0, .removed = 0, .total = 3, .changed = false };
+        }
+
+        fn reclaim(ctx: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.reclaim_calls += 1;
+        }
+    };
+
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        var builder: Registry.Builder = try .init(arena_state.allocator());
+        var reg = builder.registry();
+        var mock: MockDynamic = .{};
+        reg.dynamic = .{
+            .ctx = &mock,
+            .list = MockDynamic.list,
+            .settle = MockDynamic.settle,
+            .refresh = MockDynamic.refresh,
+            .sources = MockDynamic.sources,
+            .reclaim = MockDynamic.reclaim,
+        };
+        var opts = testOptions(&.{});
+        opts.registry = &reg;
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, opts);
+        defer harness.deinit();
+
+        const opt_resp = try harness.call(.{ .action_options = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .name = try testing.allocator.dupe(u8, actions.mcp_refresh.name),
+            .param = try testing.allocator.dupe(u8, "server"),
+        } });
+        try testing.expect(opt_resp.outcome == .result);
+        const list_res = opt_resp.outcome.result.action_options;
+        try testing.expectEqual(@as(usize, 3), list_res.options.len);
+        try testing.expectEqualStrings("All servers", list_res.options[0].label);
+        try testing.expectEqualStrings("\"\"", list_res.options[0].value.text);
+        try testing.expectEqualStrings("alpha", list_res.options[1].label);
+        try testing.expectEqualStrings("3 tools", list_res.options[1].detail);
+        try testing.expectEqualStrings("beta", list_res.options[2].label);
+        try testing.expectEqualStrings("failed", list_res.options[2].detail);
+
+        const all_resp = try harness.call(.{ .action_run = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .name = try testing.allocator.dupe(u8, actions.mcp_refresh.name),
+        } });
+        try testing.expect(all_resp.outcome == .result);
+        try testing.expectEqual(@as(usize, 1), mock.refresh_calls);
+        try testing.expectEqual(@as(?[]const u8, null), mock.refreshedName());
+        try testing.expect(std.mem.find(u8, all_resp.outcome.result.action_run.text, "\"total\":3") != null);
+
+        const one_resp = try harness.call(.{ .action_run = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .name = try testing.allocator.dupe(u8, actions.mcp_refresh.name),
+            .args = .{ .text = try testing.allocator.dupe(u8, "{\"server\":\"alpha\"}") },
+        } });
+        try testing.expect(one_resp.outcome == .result);
+        try testing.expectEqual(@as(usize, 2), mock.refresh_calls);
+        try testing.expectEqualStrings("alpha", mock.refreshedName().?);
+        try testing.expect(std.mem.find(u8, one_resp.outcome.result.action_run.text, "\"added\":2") != null);
+
+        try testing.expectEqual(.action_failed, try harness.roundTrip(.{ .action_run = .{
+            .agent = try testing.allocator.dupe(u8, harness.core.id),
+            .name = try testing.allocator.dupe(u8, actions.mcp_refresh.name),
+            .args = .{ .text = try testing.allocator.dupe(u8, "{\"server\":\"missing\"}") },
+        } }));
+        try testing.expect(mock.reclaim_calls > 0);
     }
 }
 

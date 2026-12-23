@@ -5862,6 +5862,7 @@ fn registerAction(state_or_null: ?State) callconv(.c) c_int {
         actions.recall.name,
         actions.send_now.name,
         actions.compact.name,
+        actions.mcp_refresh.name,
         actions.stop.name,
     }) |reserved| {
         if (std.mem.eql(u8, name, reserved)) {

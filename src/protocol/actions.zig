@@ -288,6 +288,23 @@ pub const compact: Available = .{
     .description = "Summarize earlier conversation",
     .params = &compact_params,
 };
+/// Parameters for the built-in `mcp.refresh` action.
+pub const mcp_refresh_params = [_]Param{.{
+    .name = "server",
+    .label = "MCP server",
+    .kind = .choice,
+    .required = false,
+    .prompt = true,
+    .skip_single = true,
+    .dynamic = true,
+}};
+/// Refreshes tool catalogs and reconnects failed MCP servers.
+pub const mcp_refresh: Available = .{
+    .name = "mcp.refresh",
+    .label = "Refresh MCP",
+    .description = "Refresh tools and reconnect MCP servers",
+    .params = &mcp_refresh_params,
+};
 /// Stops a running foreground tool call without aborting the turn.
 pub const tool_stop: Available = .{
     .name = "tool.stop",
