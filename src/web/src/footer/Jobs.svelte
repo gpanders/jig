@@ -114,14 +114,12 @@
   .job { display: flex; align-items: center; gap: 8px; font-size: var(--small); }
   .job-id { font-variant-numeric: tabular-nums; flex-shrink: 0; }
   .job-tool { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
-  .job-tool :global(.tool-icon) { width: 11px; height: 11px; flex-shrink: 0; color: var(--muted); }
+  .job-tool :global(.tool-icon) { width: 14px; height: 14px; flex-shrink: 0; color: var(--muted); }
   .summary {
     flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     color: var(--muted); font: var(--smaller) var(--mono);
   }
   .elapsed { color: var(--muted); font-variant-numeric: tabular-nums; }
   .job-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
-  .row-action { padding: 3px; }
-  .row-action :global(svg) { width: 11px; height: 11px; }
   .row-action.stop:hover { color: var(--error); }
 </style>

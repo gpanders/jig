@@ -193,7 +193,7 @@
   }
   .toggle:hover { background: none; }
   .toggle.running { color: var(--fg); }
-  .toggle :global(.tool-icon) { width: 12px; height: 12px; flex-shrink: 0; }
+  .toggle :global(.tool-icon) { width: 14px; height: 14px; flex-shrink: 0; }
   .name { font-weight: 600; flex-shrink: 0; }
   .call {
     overflow: hidden;
@@ -213,8 +213,6 @@
   }
   .actions :global(time) { margin-left: 4px; padding-left: 0; }
   .actions > button:not(.icon-button) { font-size: var(--smaller); padding: 0 7px; }
-  .row-action { padding: 3px; }
-  .row-action :global(svg) { width: 11px; height: 11px; }
   .row-action.stop:hover { color: var(--error); }
   .toggle[aria-expanded="true"] .call { white-space: normal; overflow-wrap: anywhere; }
   .body {

@@ -54,9 +54,9 @@
     flex-shrink: 0;
   }
   .copy.icon-only {
-    font-size: 11px;
-    width: 22px;
-    height: 22px;
+    font-size: 16px;
+    width: 26px;
+    height: 26px;
     padding: 0;
     border-color: transparent;
   }

@@ -86,7 +86,7 @@
   .full .view { max-height: none; }
   pre { padding: 10px 44px 10px 12px; }
   pre :global(:is(.line.added, .line.removed)) { margin: 0 -44px 0 -12px; padding: 0 44px 0 12px; }
-  .copy-corner { position: absolute; top: 8px; right: 12px; line-height: 0; background: var(--section-bg); border-radius: 5px; }
+  .copy-corner { position: absolute; top: 6px; right: 10px; line-height: 0; background: var(--section-bg); border-radius: 5px; }
   .footer {
     display: flex;
     align-items: center;

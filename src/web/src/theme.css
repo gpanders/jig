@@ -68,7 +68,7 @@ input, select {
 }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .icon-button { border: 0; padding: 4px; line-height: 0; color: var(--muted); border-radius: 6px; }
-.icon-button svg { width: 14px; height: 14px; }
+.icon-button svg { width: 16px; height: 16px; }
 @media (pointer: coarse) {
   .icon-button { padding: 8px; }
   /* iOS zooms into a field whose text is smaller than 16px. */

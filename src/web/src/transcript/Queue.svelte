@@ -36,7 +36,6 @@
 
 <style>
   .actions { align-self: flex-end; display: flex; gap: 4px; align-items: center; margin-top: -10px; }
-  .icon-button :global(svg) { width: 12px; height: 12px; }
   .link { border: 0; padding: 2px 4px; font-size: var(--smaller); color: var(--muted); }
   .link:hover { background: transparent; color: var(--fg); text-decoration: underline; }
   @media (pointer: coarse) {

@@ -761,7 +761,7 @@
   }
   .sort-select:hover { background: var(--hover); color: var(--fg); }
   .sort-dir { padding: 3px; flex-shrink: 0; }
-  .sort-dir svg { width: 11px; height: 11px; transition: transform .12s; }
+  .sort-dir svg { width: 13px; height: 13px; transition: transform .12s; }
   .sort-dir.reversed svg { transform: rotate(180deg); }
   nav { flex: 1; overflow-y: auto; padding: 0 8px 12px; }
   .project + .project { margin-top: 6px; }
@@ -773,7 +773,7 @@
   .project-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .project-count { color: var(--faint); font-size: var(--tiny); font-weight: 400; flex-shrink: 0; }
   .project-pin, .project-add { opacity: 0; flex-shrink: 0; padding: 3px; }
-  .project-pin svg, .project-add svg { width: 11px; height: 11px; }
+  .project-pin svg, .project-add svg { width: 13px; height: 13px; }
   .project-pin.pinned { opacity: .65; }
   .project-row:hover .project-pin, .project-row:focus-within .project-pin,
   .project-row:hover .project-add, .project-row:focus-within .project-add { opacity: 1; }
@@ -809,7 +809,7 @@
   .session-row:hover .pin-mark, .session-row:focus-within .pin-mark { display: none; }
   .pin-mark { width: 9px; height: 9px; color: var(--muted); opacity: .65; flex-shrink: 0; }
   .row-action { padding: 3px; }
-  .row-action svg { width: 11px; height: 11px; }
+  .row-action svg { width: 13px; height: 13px; }
   .row-action.danger:hover { color: var(--error); }
   @media (hover: none) {
     .session-actions { display: flex; }

@@ -238,7 +238,8 @@
   .composer:focus-within { border-color: var(--faint); }
   .composer.drop { border-color: var(--accent); background: var(--soft); }
   :global([data-theme="warm"]) .composer { border-radius: 10px; box-shadow: 0 2px 10px rgb(0 0 0 / 5%); }
-  .attach, .send { width: 30px; height: 30px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+  .attach, .send { width: 32px; height: 32px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+  .attach svg, .send svg { width: 20px; height: 20px; }
   textarea {
     flex: 1; border: 0; outline: 0; resize: none; background: transparent; padding: 4px 0;
     min-height: 1.6em; max-height: 40vh; line-height: 1.5;
