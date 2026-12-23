@@ -117,6 +117,8 @@ pub const Output = struct {
     /// The part of `text` that was not shown while the script ran. Null when
     /// nothing shows output.
     rest: ?[]const u8 = null,
+    /// Error text without preceding script output.
+    problem: ?[]const u8 = null,
     is_error: bool = false,
 };
 
@@ -2337,7 +2339,12 @@ const Runner = struct {
         if (bytes.len == 0) return;
         self.streamed = true;
         self.last_byte_newline = bytes[bytes.len - 1] == '\n';
-        self.ctx.show(bytes);
+        if (self.ctx.call.written) |written| {
+            // ziglint-ignore: Z026 -- out-of-memory during live output write is reported on return
+            written.write(bytes) catch {};
+        } else {
+            self.ctx.show(bytes);
+        }
     }
 
     const StreamBuffer = struct {
@@ -2346,7 +2353,9 @@ const Runner = struct {
         len: usize = 0,
 
         fn write(self: *StreamBuffer, bytes: []const u8) void {
-            if (self.runner.ctx.call.output == null or bytes.len == 0) return;
+            if ((self.runner.ctx.call.output == null and self.runner.ctx.call.written == null) or bytes.len == 0) {
+                return;
+            }
             if (bytes.len > self.buf.len - self.len) self.flush();
             if (bytes.len >= self.buf.len) {
                 self.runner.emitStream(bytes);
@@ -3191,6 +3200,12 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                     if (ret_buf.items.len > 0) try ret_buf.append(arena, '\n');
                     try ret_buf.appendSlice(arena, "[output truncated: output limit reached]");
                 }
+                if (ctx.call.written) |written| {
+                    if (ret_buf.items.len > 0) {
+                        if (written.total > 0 and !runner.last_byte_newline) try written.write("\n");
+                        try written.write(ret_buf.items);
+                    }
+                }
                 return .{ .text = try runner.finishOutput(), .rest = try runner.unshown(ret_buf.items) };
             },
             .yielded => |yielded| {
@@ -3608,9 +3623,10 @@ fn yieldScriptForRestart(runner: *Runner) Allocator.Error!Output {
 
 fn failScript(vm: *lua.Vm, runner: *Runner, thread: lua.State, message: []const u8) Allocator.Error!Output {
     const detailed = try suggestUnknownTool(runner.arena, runner.offered_tools, runner.script, message);
-    const rest = try runner.unshown(try formatError(vm, runner.arena, "", detailed, thread));
+    const problem = try formatError(vm, runner.arena, "", detailed, thread);
+    const rest = try runner.unshown(problem);
     const text = try formatError(vm, runner.arena, try runner.errorPrefix(), detailed, thread);
-    return .{ .text = text, .rest = rest, .is_error = true };
+    return .{ .text = text, .rest = rest, .problem = problem, .is_error = true };
 }
 
 fn stopMessage(
@@ -3913,7 +3929,7 @@ test "lua tool reports syntax error with line number and marks error" {
     try testing.expect(std.mem.find(u8, bad.text, "script:2:") != null);
 }
 
-test "lua tool calls return the result, the failure and the model's text, and exclude lua" {
+test "lua tool calls return the result and failure, and exclude lua" {
     var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
     const path = try dir.write("sample.txt", "first line\nsecond line\n");
@@ -4927,7 +4943,7 @@ test "catalog discovers, describes, lists, and filters lua-only tools" {
         .execute = Handlers.echo,
     });
     try builder.register(.{
-        .name = "ci__wait_done",
+        .name = "ci__watch_done",
         .description = "Waits for a CI pipeline to finish.",
         .parameters_json = "{\"type\":\"object\",\"properties\":{\"pipeline\":{\"type\":\"string\"}}}",
         .result_json = "{\"type\":\"object\",\"required\":[\"type\"],\"properties\":{" ++
@@ -4981,13 +4997,13 @@ test "catalog discovers, describes, lists, and filters lua-only tools" {
         \\local exact_prefix = jig.catalog.list("docs.")
         \\assert(#exact_prefix == 1 and exact_prefix[1].name == "docs.search")
         \\local ci_list = jig.catalog.list("ci.")
-        \\assert(#ci_list == 1 and ci_list[1].name == "ci.wait_done")
+        \\assert(#ci_list == 1 and ci_list[1].name == "ci.watch_done")
         \\assert(ci_list[1].signature:find('callback?: fun(value: {', 1, true) ~= nil, ci_list[1].signature)
         \\assert(ci_list[1].signature:find('type: "event"|"active"', 1, true) ~= nil, ci_list[1].signature)
         \\assert(ci_list[1].signature:find('status?: string', 1, true) ~= nil, ci_list[1].signature)
         \\local ci_hits = jig.catalog.search("pipeline finish", { prefix = "ci." })
         \\assert(#ci_hits == 1 and ci_hits[1].signature == ci_list[1].signature)
-        \\local ci_info = jig.catalog.describe("ci.wait_done")
+        \\local ci_info = jig.catalog.describe("ci.watch_done")
         \\assert(ci_info.signature:find(
         \\  '---@param callback? fun(value: { type: "event"|"active"', 1, true
         \\) ~= nil, ci_info.signature)
@@ -7306,7 +7322,7 @@ test "a pending restart ends a script that waits for the next value of a call" {
     }
 }
 
-test "parallel calls that their callback ends return their values and reap safely" {
+test "parallel calls ended by their callback return their values and reap safely" {
     var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
     const arena = dir.arena();

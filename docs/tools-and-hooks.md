@@ -90,13 +90,13 @@ jig.tool {
 
 A tool call has one output, which the model reads, and a result, which Lua code reads.
 
-- `ctx.output(value)` adds `value` to the output while the call runs. UIs and the `job__*` tools show the output as it arrives. A string is added unchanged, without a newline. Any other value that `jig.json.encode` accepts is added as JSON.
+- `ctx.output(value)` adds `value` to the output while the call runs. UIs and the `job__*` tools show the output as it arrives. A string is added unchanged, without a newline. Any other value that `jig.json.encode` accepts is added as JSON. When a caller passes a callback to watch the call, `ctx.output` yields to invoke the callback and cannot be called inside a Lua coroutine.
 - `execute` returns `result, err`. `result` is a string or any value that `jig.json.encode` accepts. Lua callers and `renderresult` receive it.
 - If the call writes no output, `result` becomes the output: a string unchanged, other values encoded as JSON.
 - Any non-nil `err` marks the call as failed. Its message is added after the output.
 - Uncaught Lua errors also produce a failed result with a traceback and skip `renderresult`.
 
-Escape codes are removed from the output. Of a long output, the model receives the end and a note with the path of a file that holds all of it.
+Escape codes are removed from the output. When output exceeds inline limits, the model receives the tail and a note with the spill file's path.
 
 ```lua
 execute = function(ctx, args)
@@ -254,7 +254,7 @@ Visibility and fallback rules:
 - If `rendercall` returns `nil` as its first value, the UI hides the call, its result, and any child agent calls it starts. The model, hooks, and session file still receive them. Return `args.name or ""` (not `args.name`) to keep a call visible when an argument is absent. To hide every call of a tool, set `rendercall = function() end`.
 - If the second return value is `nil`, the body is empty.
 - If `renderresult` returns `nil` as its first value, the call shows no summary.
-- If a tool omits `rendercall` or `renderresult`, a replacement tool inherits the replaced tool's renderer. Otherwise, if the tool's parameter schema declares `contentMediaType` on any string property (including MCP tool input schemas), Jig renders those arguments as MIME-typed code parts and the remaining arguments as `application/json`. If no `contentMediaType` is present, the call summary is its raw arguments and the result body is its text.
+- If a tool omits `rendercall` or `renderresult`, a replacement tool inherits the replaced tool's renderer. Otherwise, if the tool's parameter schema declares `contentMediaType` on any string property (including MCP tool input schemas), Jig renders those arguments as MIME-typed code parts and the remaining arguments as `application/json`. If no `contentMediaType` is present, the call summary is its raw arguments and the result body is its output.
 - If a render function raises an error, Jig notifies the user and uses the default renderer (raw arguments for `rendercall`, the output for `renderresult`).
 - For slow streaming tool calls (after 1.5 seconds), Jig invokes `rendercall(ctx, args)` periodically with `ctx.partial = true` and a partial `args` table containing decoded top-level scalar fields and live partial string values. During partial rendering, `body` is ignored, returning `nil` keeps the streaming call hidden, and errors fall back silently to an empty summary without emitting a notice.
 
@@ -295,7 +295,7 @@ The [changed-files example](../examples/hooks/changed-files.lua) adds a note for
 `ctx.tools` maps tool names to `{ execute, rendercall, renderresult }`. Tools excluded from the current scope (for example, in a restricted child agent) are `nil`.
 
 - `ctx.tools[name].execute(args?)` runs the tool and returns `result, err` without raising. `result` holds the fields listed in the table above, or the tool's text when it has none. The call's output is dropped. Wrap it in `assert(...)` if you want failures to raise. `tool_call` hooks run for the call, but `tool_result` hooks do not. The call is hidden in the UI. Maximum nesting depth is 16. Calling `execute` from a render function or after the tool call ends raises an error.
-- `ctx.tools[name].execute(args, callback)` calls the function `callback` for each value that the tool outputs while it runs, until the function returns a value other than `nil`. That value ends the call and becomes its result. Pass `ctx.output` to add the output of the call to the output of the calling tool. For a tool that writes no output, the function receives the text made from its result. It does not receive `err`. A tool for [MCP events](configuration.md#events) passes each event. The function can wait and call other tools. An error in it ends the call and is raised.
+- `ctx.tools[name].execute(args, callback)` calls the function `callback` for each value that the tool outputs while it runs, until the function returns a value other than `nil`. That value ends the call and becomes its result. Pass `ctx.output` to forward the nested call's output to the calling tool's output. For a tool that writes no output, the function receives the text made from its result. It does not receive `err`. A tool for [MCP events](configuration.md#events) passes each event. The function can wait and call other tools. An error in it ends the call and is raised.
 - If a tool returns the unmodified result of its last `ctx.tools` call (such as `return ctx.tools.read.execute(args)`), any images from that result are forwarded.
 - `ctx.tools[name].rendercall(args?)` and `ctx.tools[name].renderresult({ result = result, output = output })` return the tool's formatted call or result (a span list for `summary` and a MIME-bundled part list for `body` on built-in tools, or the underlying function's return values for Lua tools).
 
@@ -359,7 +359,7 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 | `run_start` | Empty | None. |
 | `turn_start` | `prompt`, `tools`, `messages` | Change `prompt`, `tools`, or `messages`. |
 | `tool_call` | `id`, `origin`, `name`, `args` | Return a reason or a dialog. |
-| `tool_result` | `call`, `details`, `text`, `is_error` | Change `text` or `is_error`. |
+| `tool_result` | `call`, `details`, `output`, `is_error` | Change `output` or `is_error`. |
 | `turn_end` | `usage` when available | None. |
 | `before_run_end` | Empty | Return a prompt to continue the run. |
 | `run_end` | Empty | None. |

@@ -155,10 +155,15 @@ pub const Host = struct {
         ctx: tools.Context,
         arena: Allocator,
         run_id: u64 = 0,
-        /// The output of the call. Null outside the steps of a tool call.
+        /// The call's output accumulator. Null outside the steps of a tool call.
         written: ?*CallOutput = null,
         /// Result returned by the last `ctx.tools` call.
         last: ?tools.Result = null,
+        /// Scratch arena reset on each `ctx.output` call so streaming tools do
+        /// not accumulate memory in `work.scratch`.
+        output_scratch: ?*std.heap.ArenaAllocator = null,
+        /// Inline wait payload for `ctx.output` when a caller watches output.
+        passing: PassedOutput = undefined,
         /// Calls of `ctx.tools` with a callback.
         watched: WatchedCall.List = .{},
     };
@@ -3269,9 +3274,6 @@ const ToolRun = struct {
     /// leaves it to the tool that extends it.
     fn withOutput(self: *const ToolRun, state: State, state_json: []const u8) []const u8 {
         if (self.shared) return state_json;
-        if (state_json.len > tools.max_continue_state_bytes) {
-            lua.raise(state, "ctx.continue: the state exceeds {d} bytes", .{tools.max_continue_state_bytes});
-        }
         return self.output().save(self.arena, state_json) catch outOfMemory(state);
     }
 
@@ -3307,7 +3309,7 @@ const ToolRun = struct {
         return encoded;
     }
 
-    /// Whether the call returns the text or the value of `inner` unchanged.
+    /// Whether the call returns the text or structured value of `inner` unchanged.
     fn returns(
         self: *const ToolRun,
         state: State,
@@ -3316,7 +3318,7 @@ const ToolRun = struct {
         details_json: []const u8,
     ) bool {
         if (std.mem.eql(u8, inner.text, text)) return true;
-        if (inner.images.len == 0 or details_json.len == 0) return false;
+        if (inner.details_json.len == 0 or details_json.len == 0) return false;
         lua.pushJson(state, jsonOrNull(state, self.arena, inner.details_json));
         defer c.lua_settop(state, -2);
         return std.mem.eql(u8, encode(state, self.arena, -1, "ctx.tools"), details_json);
@@ -3522,9 +3524,12 @@ fn runTool(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_j
     var exec_at: *const tools.Tool = self;
     while (luaTool(exec_at)) |lt| {
         if (lt.execute) |function| {
-            var written = CallOutput.init(lt.host.gpa, arena, ctx) catch return tools.fail(arena, "out of memory", .{});
-            defer written.deinit();
-            return runStep(self, exec_at, function, .execute, ctx, arena, args_json, &written);
+            if (ctx.call.written) |shared| {
+                return runStep(self, exec_at, function, .execute, ctx, arena, args_json, shared);
+            }
+            var own = CallOutput.init(lt.host.gpa, arena, ctx) catch return tools.fail(arena, "out of memory", .{});
+            defer own.deinit();
+            return runStep(self, exec_at, function, .execute, ctx, arena, args_json, &own);
         }
         exec_at = lt.base.?;
     }
@@ -3565,7 +3570,7 @@ fn continueFrom(
         const text = try written.finish(arena, result.text);
         result.text = text.all;
         result.rest = result.rest orelse text.rest;
-        result.spilled = text.spilled;
+        result.spilled = text.spilled orelse result.spilled;
     }
     return renderNative(self, ctx, arena, result);
 }
@@ -3579,10 +3584,11 @@ fn runStep(
     ctx: tools.Context,
     arena: Allocator,
     input_json: []const u8,
-    own: *CallOutput,
+    written: *CallOutput,
 ) tools.Result {
     const host = luaTool(self).?.host;
-    const written = ctx.call.written orelse own;
+    var output_scratch: std.heap.ArenaAllocator = .init(host.gpa);
+    defer output_scratch.deinit();
     var run: ToolRun = .{
         .host = host,
         .tool = self,
@@ -3591,7 +3597,12 @@ fn runStep(
         .step = step,
         .arena = arena,
         .input_json = input_json,
-        .running = .{ .ctx = ctx, .arena = arena, .written = written },
+        .running = .{
+            .ctx = ctx,
+            .arena = arena,
+            .written = written,
+            .output_scratch = &output_scratch,
+        },
         .shared = ctx.call.written != null,
     };
     defer run.running.watched.deinit(host.gpa);
@@ -4450,7 +4461,7 @@ fn setProgress(state_or_null: ?State) callconv(.c) c_int {
     return 0;
 }
 
-/// `ctx.output(value)`: appends a value to the output of this running call.
+/// `ctx.output(value)`: appends a value to this running call's output.
 /// Text is appended as it is and any other value as JSON.
 fn writeOutput(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null orelse return 0;
@@ -4461,24 +4472,34 @@ fn writeOutput(state_or_null: ?State) callconv(.c) c_int {
     const written = running.written orelse lua.raise(state, "ctx.output: tool call is no longer running", .{});
     if (running.run_id != expected_id) lua.raise(state, "ctx.output: tool call is no longer running", .{});
     c.luaL_checkany(state, 1);
-    const arena = work.scratch.allocator();
+    const scratch = running.output_scratch orelse lua.raise(state, "ctx.output: tool call is no longer running", .{});
+    _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+    const arena = scratch.allocator();
     const is_text = c.lua_type(state, 1) == c.LUA_TSTRING;
     const text = if (is_text) lua.string(state, 1) orelse "" else encode(state, arena, 1, "ctx.output");
     const callback = running.ctx.call.callback orelse {
         written.write(text) catch outOfMemory(state);
         return 0;
     };
-    const passing = arena.create(PassedOutput) catch outOfMemory(state);
-    passing.* = .{
+    if (!host.lua_actor.canWait(state)) {
+        lua.raise(state, "ctx.output: cannot yield inside a coroutine", .{});
+    }
+    const json = if (is_text) encode(state, arena, 1, "ctx.output") else text;
+    running.passing = .{
         .callback = callback,
-        .json = if (is_text) encode(state, arena, 1, "ctx.output") else text,
-        .wait = .{ .ctx = passing, .run = PassedOutput.run },
+        .json = json,
+        .wait = .{ .ctx = &running.passing, .run = PassedOutput.run },
     };
     written.add(text, "") catch outOfMemory(state);
-    return host.lua_actor.wait(state, &passing.wait, PassedOutput.passed, @intCast(@intFromPtr(passing)));
+    return host.lua_actor.wait(
+        state,
+        &running.passing.wait,
+        PassedOutput.passed,
+        @intCast(@intFromPtr(&running.passing)),
+    );
 }
 
-/// One value of `ctx.output` that goes to the function of the caller.
+/// One `ctx.output` value forwarded to the caller's callback.
 const PassedOutput = struct {
     callback: tools.Callback,
     json: []const u8,
@@ -4834,13 +4855,18 @@ const NestedCall = struct {
         };
     }
 
-    /// Runs the replaced tool and adds its output to the output of this call.
+    /// Runs the replaced tool, sharing this call's `CallOutput`. Tools that do
+    /// not write into `CallOutput` themselves contribute their text once done.
     fn runItself(self: *NestedCall, arena: Allocator) tools.Result {
+        const written = self.running.written orelse return self.target.run(self.ctx, arena, self.args);
+        const before_total = written.total;
+        const before_note = written.note.items.len;
         const result = self.target.run(self.ctx, arena, self.args);
-        if (luaTool(self.target) != null or result.is_error or result.details_json.len == 0) return result;
-        const written = self.running.written orelse return result;
-        written.add(result.text, result.rest orelse result.text) catch
-            return tools.fail(arena, "out of memory", .{});
+        const wrote_directly = written.total != before_total or written.note.items.len != before_note;
+        if (!wrote_directly and !result.is_error and result.details_json.len > 0 and result.text.len > 0) {
+            written.add(result.text, "") catch
+                return tools.fail(arena, "out of memory", .{});
+        }
         return result;
     }
 };
@@ -9556,7 +9582,24 @@ test "a call of ctx.tools passes the output of any tool to its function" {
             \\end }
             \\jig.tool { name = "halts", execute = function(ctx) ctx.output("half") return nil, "failed" end }
             \\jig.tool { name = "forwards_half", execute = function(ctx)
-            \\  return ctx.tools.halts.execute({}, ctx.output)
+            \\  local chunks = {}
+            \\  local r, err = ctx.tools.halts.execute({}, function(v)
+            \\    chunks[#chunks + 1] = v
+            \\    ctx.output(v)
+            \\  end)
+            \\  assert(#chunks == 1 and chunks[1] == "half", #chunks)
+            \\  return r, err
+            \\end }
+            \\jig.tool { name = "co_out", execute = function(ctx)
+            \\  local ok, err = pcall(coroutine.wrap(function() ctx.output("nope") end))
+            \\  assert(not ok and err:find("coroutine", 1, true) ~= nil, err)
+            \\  return "clean"
+            \\end }
+            \\jig.tool { name = "watch_co_out", execute = function(ctx)
+            \\  local seen = {}
+            \\  local r, err = ctx.tools.co_out.execute({}, function(v) seen[#seen + 1] = v end)
+            \\  assert(err == nil and r == "clean" and #seen == 1 and seen[1] == "clean", r)
+            \\  return r
             \\end }
             \\jig.tool { name = "shout", extends = "log", execute = function(ctx)
             \\  return ctx.tools.log.execute({}, function(value)
@@ -9585,6 +9628,7 @@ test "a call of ctx.tools passes the output of any tool to its function" {
         try testing.expect(failed.is_error);
         try testing.expectEqualStrings("x\nfailed", failed.text);
         try testing.expectEqualStrings("half\nfailed", t.call("forwards_half", "{}").text);
+        try testing.expectEqualStrings("clean", t.call("watch_co_out", "{}").text);
         try testing.expectEqualStrings("A\nB\n", t.call("shout", "{}").text);
         try testing.expectEqualStrings("A\nB\n", t.call("shout_again", "{}").text);
         try testing.expectEqualStrings("{\"code\":0}", t.call("drops", "{}").text);
@@ -19605,13 +19649,51 @@ test "a call with a callback does not receive the job of the tool that replaced 
     ctx.runtime.?.tools = .{ .registry = &made };
     const started = made.call(ctx, t.dir.arena(), "count", "{\"background\":true}");
     try testing.expectEqualStrings("{\"job\":1}", started.details_json);
-    const deadline = (Io.Timeout{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }).toDeadline(testing.io);
-    while (counting.ended.load(.monotonic) == 0) {
-        if (deadline.toDurationFromNow(testing.io).?.raw.nanoseconds <= 0) return error.TestTimedOut;
-        try Io.sleep(testing.io, .fromMilliseconds(2), .awake);
-    }
+    const waited = (try jobs.wait(t.dir.arena(), "s", 1, 10_000, &t.dir.abort, null)).?;
+    try testing.expect(waited.report.status != null);
     jobs.stopAll();
     try t.loadClean("assert(result == 1, problem)");
+}
+
+test "extending bash shares one CallOutput for spilling and preserves output on timeout" {
+    var t: TestHost = undefined;
+    try t.init(testing.io, .{});
+    defer t.deinit();
+    try t.loadClean(
+        \\jig.tool { extends = "bash", execute = function(ctx, args)
+        \\  return ctx.tools.bash.execute(args)
+        \\end }
+    );
+    const made = t.builder.registry();
+    var ctx = t.dir.context();
+    ctx.env.spill = .{ .dir = t.dir.tmp.dir, .sub_path = "out", .path = "/abs/out" };
+    ctx.runtime.?.tools = .{ .registry = &made };
+    ctx.call.call_id = "ext-bash";
+
+    const arena = t.dir.arena();
+    const big_args = try arena.print(
+        "{{\"command\":\"i=1; while [ $i -le 1200 ]; do printf 'line-%04d-%040d\\\\n' $i $i; " ++
+            "i=$((i+1)); done\",\"cwd\":\"{s}\"}}",
+        .{t.dir.root},
+    );
+    const big = made.call(ctx, arena, "bash", big_args);
+    try testing.expect(!big.is_error);
+    try testing.expect(std.mem.find(u8, big.text, "/abs/out/ext-bash.txt") != null);
+    try testing.expect(std.mem.find(u8, big.text, "/abs/out/ext-bash-2.txt") == null);
+    try testing.expectEqual(
+        @as(usize, 1),
+        std.mem.count(u8, big.text, "earlier bytes omitted"),
+    );
+
+    ctx.call.call_id = "ext-bash-timeout";
+    const timeout_args = try arena.print(
+        "{{\"command\":\"echo before-timeout; sleep 30\",\"timeout\":1,\"cwd\":\"{s}\"}}",
+        .{t.dir.root},
+    );
+    const timed_out = made.call(ctx, arena, "bash", timeout_args);
+    try testing.expect(timed_out.is_error);
+    try testing.expect(std.mem.find(u8, timed_out.text, "before-timeout") != null);
+    try testing.expect(std.mem.find(u8, timed_out.text, "timed out") != null);
 }
 
 test "a pending restart ends an extension tool that waits for the next value of a call" {

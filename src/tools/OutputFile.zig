@@ -2,32 +2,33 @@
 
 const std = @import("std");
 
-const Journal = @import("../../session/Journal.zig");
-const tools = @import("../tools.zig");
+const Journal = @import("../session/Journal.zig");
+const tools = @import("tools.zig");
 
 const OutputFile = @This();
 
 spill: tools.Context.Spill,
-/// The base path of the file below the directory of `spill`, without `.txt`.
+/// Base path of the file below `spill`'s directory, without `.txt`.
 name: []const u8,
 /// Numeric suffix appended as `-<suffix>` when the base name already exists.
 suffix: u16 = 0,
 file: ?std.Io.File = null,
-/// The bytes in the file. With no open file, `save` appends after them.
+/// Bytes stored in the file. With no open file, `save` reopens, truncates to
+/// this length, and appends.
 bytes: u64 = 0,
-/// Why the file failed. A file that failed is deleted.
+/// Error that caused the file to fail. A failed file is deleted.
 failure: ?anyerror = null,
 
-/// The file as the text for the model names it, or why it failed.
+/// Spill metadata referenced by the model's omission note, or the failure reason.
 pub const Spilled = struct {
     path: []const u8 = "",
     bytes: u64 = 0,
-    /// The bytes of the whole output.
+    /// Total bytes in the full output.
     total: u64 = 0,
     failure: ?[]const u8 = null,
 };
 
-/// The file of the call `call_id` in `spill`, which starts with its first write.
+/// Initializes a lazy spill file for `call_id` in `spill`.
 pub fn init(
     arena: std.mem.Allocator,
     spill: tools.Context.Spill,
@@ -43,16 +44,19 @@ pub fn init(
 /// seeding it with `all`.
 pub fn save(self: *OutputFile, io: std.Io, all: []const u8, new: []const u8, total: u64, now: bool) void {
     if (self.failure != null or self.spill.max_bytes == 0) return;
-    // Block cancellation so backgrounding a command neither fails the spill file
-    // nor consumes the cancel signal needed to stop the reader task.
     const old_cancel = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(old_cancel);
     var bytes = new;
     if (self.file == null and self.bytes > 0) {
         if (new.len == 0) return;
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        self.file = self.spill.dir.openFile(io, self.filePath(&path_buf), .{ .mode = .write_only }) catch |err|
+        const opened = self.spill.dir.openFile(io, self.filePath(&path_buf), .{ .mode = .write_only }) catch |err|
             return self.fail(io, err);
+        opened.setLength(io, self.bytes) catch |err| {
+            opened.close(io);
+            return self.fail(io, err);
+        };
+        self.file = opened;
     } else if (self.file == null) {
         if (!now and total <= tools.max_output_bytes) return;
         if (all.len == 0) return;
@@ -61,7 +65,8 @@ pub fn save(self: *OutputFile, io: std.Io, all: []const u8, new: []const u8, tot
     }
     const kept = bytes[0..@min(bytes.len, self.spill.max_bytes - self.bytes)];
     if (kept.len == 0) return;
-    self.file.?.writePositionalAll(io, kept, self.bytes) catch |err| return self.fail(io, err);
+    const target = self.file orelse return;
+    target.writePositionalAll(io, kept, self.bytes) catch |err| return self.fail(io, err);
     self.bytes += kept.len;
 }
 
@@ -97,7 +102,7 @@ pub fn close(self: *OutputFile, io: std.Io) void {
     self.file = null;
 }
 
-/// The file for the note of an output of `total` bytes. Null when there is none.
+/// Returns spill metadata for an output of `total` bytes, or null when unused.
 pub fn spilled(self: *const OutputFile, arena: std.mem.Allocator, total: u64) std.mem.Allocator.Error!?Spilled {
     if (self.failure) |err| return .{ .failure = @errorName(err) };
     if (self.bytes == 0) return null;
@@ -140,16 +145,17 @@ fn fail(self: *OutputFile, io: std.Io, err: anyerror) void {
     if (self.file) |file| {
         file.close(io);
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        // ziglint-ignore: Z026
+        // ziglint-ignore: Z026 -- best-effort cleanup of a failed spill file
         self.spill.dir.deleteFile(io, self.filePath(&path_buf)) catch {};
         self.file = null;
     }
+    self.bytes = 0;
     self.failure = err;
 }
 
 const testing = std.testing;
 
-test "OutputFile disambiguates ids, skips empty spills and removes partial files on error" {
+test "OutputFile disambiguates ids, truncates on reopen, skips empty spills and removes partial files on error" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -164,13 +170,13 @@ test "OutputFile disambiguates ids, skips empty spills and removes partial files
 
     var second: OutputFile = try .init(arena, spill, "call:1");
     defer second.close(testing.io);
-    second.save(testing.io, "world", "world", 5, true);
-    try testing.expectEqualStrings("/abs/out/call_1-2.txt", (try second.spilled(arena, 5)).?.path);
+    second.save(testing.io, "world stale-tail", "world stale-tail", 16, true);
+    try testing.expectEqualStrings("/abs/out/call_1-2.txt", (try second.spilled(arena, 16)).?.path);
 
     var reopened: OutputFile = try .init(arena, spill, "call:1");
     defer reopened.close(testing.io);
     reopened.suffix = second.suffix;
-    reopened.bytes = second.bytes;
+    reopened.bytes = 5;
     reopened.save(testing.io, "world again", " again", 11, true);
     const whole = try tmp.dir.readFileAlloc(testing.io, "out/call_1-2.txt", arena, .limited(64));
     try testing.expectEqualStrings("world again", whole);
@@ -187,6 +193,7 @@ test "OutputFile disambiguates ids, skips empty spills and removes partial files
     try testing.expect(failing.file != null);
     failing.fail(testing.io, error.NoSpaceLeft);
     try testing.expectEqual(@as(?std.Io.File, null), failing.file);
+    try testing.expectEqual(@as(u64, 0), failing.bytes);
     try testing.expectEqualStrings("NoSpaceLeft", (try failing.spilled(arena, 7)).?.failure.?);
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "out/fail.txt", .{}));
 }

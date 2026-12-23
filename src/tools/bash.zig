@@ -8,8 +8,9 @@ const workaround = @import("../base/workaround.zig");
 const denials = @import("../sandbox/denials.zig");
 const sandbox = @import("../sandbox/sandbox.zig");
 const helpers = @import("../testing.zig");
-const OutputFile = @import("bash/OutputFile.zig");
+const CallOutput = @import("CallOutput.zig");
 const Jobs = @import("job.zig").Jobs;
+const OutputFile = @import("OutputFile.zig");
 const Registry = @import("registry.zig").Registry;
 const schema = @import("schema.zig");
 const tools = @import("tools.zig");
@@ -59,6 +60,10 @@ pub const Output = struct {
     /// The part of `text` that was not shown while the command ran. Null when
     /// nothing was shown.
     rest: ?[]const u8 = null,
+    /// Failure notes without preceding output when the command was killed.
+    problem: ?[]const u8 = null,
+    /// Spill metadata when output exceeded inline limits.
+    spilled: ?Spilled = null,
     is_error: bool = false,
     details: Details = .{ .exit_code = null, .elapsed_ms = 0, .killed = .none },
     /// The job that the call started, read or stopped.
@@ -177,151 +182,17 @@ fn waitForDetach(io: std.Io, detach: *Latch) bool {
     return detach.wait(io, .none);
 }
 
-/// The end of the command output: at least the last `max_output_bytes`.
-const Tail = struct {
-    buffer: []u8,
-    length: usize = 0,
-    /// Every byte read, including the bytes no longer in the buffer.
-    total: u64 = 0,
-    /// Shows each whole line of the output as it comes.
-    context: ?*const tools.Context = null,
-    /// The start of the bytes in the buffer that are not shown yet.
-    pending: usize = 0,
-    /// Room to clean the shown lines: each step of the cleaning can copy them.
-    scratch: []u8 = &.{},
-    /// Keeps all of a long output.
-    file: ?OutputFile = null,
-
-    fn fill(tail: *Tail, io: std.Io, file: std.Io.File) std.Io.File.Reader.Error!void {
-        while (true) {
-            if (tail.length == tail.buffer.len) {
-                const keep = tail.buffer[tail.buffer.len - tools.max_output_bytes ..];
-                @memmove(tail.buffer[0..keep.len], keep);
-                tail.length = keep.len;
-                tail.pending -|= tail.buffer.len - keep.len;
-            }
-            const size = file.readStreaming(
-                io,
-                &.{tail.buffer[tail.length..]},
-            ) catch |err| switch (err) {
-                error.EndOfStream => return,
-                else => |e| return e,
-            };
-            tail.length += size;
-            tail.total += size;
-            if (tail.file) |*kept| {
-                kept.save(
-                    io,
-                    tail.buffer[0..tail.length],
-                    tail.buffer[tail.length - size .. tail.length],
-                    tail.total,
-                    false,
-                );
-            }
-            tail.show();
-        }
-    }
-
-    fn show(tail: *Tail) void {
-        const context = tail.context orelse return;
-        const unshown = tail.buffer[tail.pending..tail.length];
-        const end = (std.mem.findScalarLast(u8, unshown, '\n') orelse return) + 1;
-        var scratch: std.heap.FixedBufferAllocator = .init(tail.scratch);
-        const cleaned = clean(scratch.allocator(), unshown[0..end]) catch unreachable;
-        if (cleaned.len > 0) context.show(cleaned);
-        tail.pending += end;
-    }
-
-    /// The partial line that is not shown yet, then `notes`.
-    fn rest(tail: *const Tail, arena: std.mem.Allocator, notes: []const u8) std.mem.Allocator.Error![]const u8 {
-        const partial = try clean(arena, tail.buffer[tail.pending..tail.length]);
-        const gap = if (partial.len > 0) "\n" else "";
-        return std.mem.concat(arena, u8, &.{ partial, gap, notes });
-    }
-};
-
 pub const Spilled = OutputFile.Spilled;
+pub const Shaped = CallOutput.Shaped;
+pub const clean = CallOutput.clean;
+pub const lastLines = CallOutput.lastLines;
+pub const shape = CallOutput.shape;
+pub const writeOmitted = CallOutput.writeOmitted;
 
 fn waitForStop(io: std.Io, abort: *Latch, stopped: ?*const Latch, timeout: std.Io.Timeout) Killed {
     if (!abort.wait(io, timeout)) return .timed_out;
     if (stopped) |flag| if (flag.isSet()) return .stopped;
     return .aborted;
-}
-
-/// `text` as a terminal shows it, without escape sequences.
-pub fn clean(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
-    return dropOverwritten(arena, try stripEscapes(arena, text));
-}
-
-/// Removes terminal escape sequences: CSI, OSC and the other ESC sequences.
-fn stripEscapes(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
-    if (std.mem.findScalar(u8, text, 0x1b) == null) {
-        return text;
-    }
-    var out: std.ArrayList(u8) = try .initCapacity(arena, text.len);
-    var i: usize = 0;
-    while (i < text.len) {
-        if (text[i] != 0x1b) {
-            out.appendAssumeCapacity(text[i]);
-            i += 1;
-            continue;
-        }
-        i += 1;
-        if (i == text.len) {
-            break;
-        }
-        switch (text[i]) {
-            // Parameters and intermediates, then one final byte.
-            '[' => {
-                i += 1;
-                while (i < text.len and (text[i] < 0x40 or text[i] > 0x7e)) i += 1;
-                i += 1;
-            },
-            // Ends with BEL or with ESC backslash.
-            ']' => {
-                i += 1;
-                while (i < text.len and
-                    text[i] != 0x07 and
-                    !std.mem.startsWith(u8, text[i..], "\x1b\\"))
-                {
-                    i += 1;
-                }
-                i += if (i < text.len and text[i] == 0x1b) 2 else 1;
-            },
-            // Intermediates, then one final byte.
-            else => {
-                while (i < text.len and text[i] >= 0x20 and text[i] <= 0x2f) i += 1;
-                i += 1;
-            },
-        }
-    }
-    return out.items;
-}
-
-/// Keeps the text after the last carriage return of each line, as a terminal shows it.
-fn dropOverwritten(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
-    if (std.mem.findScalar(u8, text, '\r') == null) {
-        return text;
-    }
-    var out: std.ArrayList(u8) = try .initCapacity(arena, text.len);
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |line| {
-        const shown = std.mem.trimEnd(u8, line, "\r");
-        out.appendSliceAssumeCapacity(
-            shown[if (std.mem.findScalarLast(u8, shown, '\r')) |i| i + 1 else 0..],
-        );
-        if (lines.index != null) {
-            out.appendAssumeCapacity('\n');
-        }
-    }
-    return out.items;
-}
-
-/// The last `max` lines of `text`.
-pub fn lastLines(text: []const u8, max: usize) []const u8 {
-    var end = text.len;
-    for (0..max) |_| end = std.mem.findScalarLast(u8, text[0..end], '\n') orelse return text;
-    return text[end + 1 ..];
 }
 
 fn findBash(arena: std.mem.Allocator, io: std.Io, path_env: []const u8) ![:0]const u8 {
@@ -410,81 +281,6 @@ fn spawnSession(
 pub fn invalid(detail: tools.Detail, text: []const u8) error{InvalidArguments} {
     detail.set(text);
     return error.InvalidArguments;
-}
-
-/// The text for the model: the last lines of `data`, the end of `total`
-/// bytes of output, with terminal escapes removed, then `status`.
-pub const Shaped = struct {
-    text: []const u8,
-    /// The part of `text` that is output.
-    output: []const u8,
-    /// The part of `text` after the output.
-    notes: []const u8,
-    /// How many bytes of output came before `output` and are left out.
-    omitted: u64,
-};
-
-/// The text for the model: a note when output was cut, which names the
-/// file that keeps all of it, the output, the `denied` lines, then the `status` line.
-pub fn shape(
-    arena: std.mem.Allocator,
-    available: []const u8,
-    total: u64,
-    denied: []const []const u8,
-    status: []const u8,
-    spilled: ?Spilled,
-) !Shaped {
-    var data = available;
-    const newline = data.len > 0 and data[data.len - 1] == '\n';
-    if (newline) {
-        data = data[0 .. data.len - 1];
-    }
-    const kept = lastLines(data, tools.max_output_lines);
-    const omitted = total - kept.len - @intFromBool(newline);
-    const output = try clean(arena, kept);
-    var text: std.ArrayList(u8) = .empty;
-    if (omitted > 0) try writeOmitted(arena, &text, omitted, kept.len < data.len, spilled);
-    const start = text.items.len;
-    if (output.len > 0) {
-        try text.print(arena, "{s}\n", .{output});
-    }
-    const end = if (output.len > 0) start + output.len + @intFromBool(newline) else start;
-    const notes = text.items.len;
-    for (denied) |line| try text.print(arena, "[{s}]\n", .{line});
-    try text.appendSlice(arena, status);
-    return .{
-        .text = text.items,
-        .output = text.items[start..end],
-        .notes = text.items[notes..],
-        .omitted = omitted,
-    };
-}
-
-/// Appends the note for output that was cut to `text`. It names the file
-/// that keeps all of the output.
-pub fn writeOmitted(
-    arena: std.mem.Allocator,
-    text: *std.ArrayList(u8),
-    omitted: u64,
-    lines_cut: bool,
-    spilled: ?Spilled,
-) std.mem.Allocator.Error!void {
-    try text.print(arena, "[{d} earlier bytes omitted", .{omitted});
-    if (lines_cut) try text.print(arena, ", last {d} lines kept", .{tools.max_output_lines});
-    if (spilled) |file| {
-        if (file.failure) |failure| {
-            try text.print(arena, "; the output file failed: {s}", .{failure});
-        } else if (file.bytes < file.total) {
-            try text.print(arena, "; the first {s} of {s} is in {s}", .{
-                try tools.sizeText(arena, file.bytes),
-                try tools.sizeText(arena, file.total),
-                file.path,
-            });
-        } else {
-            try text.print(arena, "; all output is in {s}", .{file.path});
-        }
-    }
-    try text.appendSlice(arena, "]\n");
 }
 
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
@@ -884,16 +680,12 @@ fn runCommand(
     };
 
     const start = std.Io.Clock.awake.now(ctx.env.io);
-    var tail: Tail = .{
-        .buffer = try arena.alloc(u8, 2 * tools.max_output_bytes),
-        .context = if (ctx.call.output != null) &ctx else null,
-        .scratch = if (ctx.call.output != null)
-            try arena.alloc(u8, 2 * 2 * tools.max_output_bytes)
-        else
-            &.{},
-        .file = if (ctx.env.spill) |spill| try .init(arena, spill, ctx.call.call_id) else null,
+    var own: ?CallOutput = null;
+    defer if (own) |*o| o.deinit();
+    const out: *CallOutput = if (ctx.call.written) |shared| shared else blk: {
+        own = try .init(ctx.env.gpa orelse arena, arena, ctx);
+        break :blk if (own) |*o| o else unreachable;
     };
-    defer if (tail.file) |*file| file.close(ctx.env.io);
     const timeout: std.Io.Timeout = .{
         .duration = .{
             .raw = .fromSeconds(timeout_seconds),
@@ -902,7 +694,7 @@ fn runCommand(
     };
 
     const Done = union(enum) {
-        output: std.Io.File.Reader.Error!void,
+        output: (std.Io.File.Reader.Error || std.mem.Allocator.Error)!void,
         exited: std.process.Child.WaitError!std.process.Child.Term,
         stop: Killed,
         grace: std.Io.Cancelable!void,
@@ -911,13 +703,11 @@ fn runCommand(
     var done_buffer: [5]Done = undefined;
     var select: std.Io.Select(Done) = .init(ctx.env.io, &done_buffer);
     defer select.cancelDiscard();
-    var read: ?std.Io.File.Reader.Error!void = null;
+    var read: ?(std.Io.File.Reader.Error || std.mem.Allocator.Error)!void = null;
     var exited: ?std.process.Child.WaitError!std.process.Child.Term = null;
     var waiting = false;
     var killed: Killed = .none;
     var graced = false;
-    // Canceling a wait loses the child unreaped, so an error kills the group
-    // and lets the wait finish.
     errdefer if (!handed and exited == null) {
         killGroup(spawned.signals, pid);
         if (waiting) {
@@ -929,7 +719,7 @@ fn runCommand(
         }
     };
     const can_detach = if (ctx.runtime) |rt| rt.hasJobs() else false;
-    try select.concurrent(.output, Tail.fill, .{ &tail, ctx.env.io, stdout });
+    try select.concurrent(.output, CallOutput.readPipe, .{ out, ctx.env.io, stdout });
     try select.concurrent(.stop, waitForStop, .{ ctx.env.io, ctx.call.abort, ctx.call.stopped, timeout });
     try select.concurrent(.exited, std.process.Child.wait, .{ &child, ctx.env.io });
     waiting = true;
@@ -938,8 +728,6 @@ fn runCommand(
         if (can_detach) try select.concurrent(.detach, waitForDetach, .{ ctx.env.io, detach });
     }
 
-    // A background job can hold the pipe open after the command exits, so the
-    // read ends a short time after the exit, or at a stop.
     while (exited == null or (read == null and killed == .none and !graced)) {
         switch (try select.await()) {
             .output => |result| read = result,
@@ -964,7 +752,6 @@ fn runCommand(
         }
     }
 
-    // A wait that won the race with the background action already reaped the child.
     while (select.cancel()) |pending| switch (pending) {
         .exited => |result| if (result != error.Canceled) {
             exited = result;
@@ -980,13 +767,11 @@ fn runCommand(
     const seconds = @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_s;
     if (exited == null) {
         child = spawned.child();
-        const seen = tail.buffer[tail.length -| tools.max_output_bytes..tail.length];
-        if (tail.file) |*file| {
-            if (std.mem.countScalar(u8, tail.buffer[0..tail.length], '\n') > tools.max_output_lines) {
-                file.save(ctx.env.io, tail.buffer[0..tail.length], "", tail.total, true);
-            }
+        const seen = out.tail();
+        if (std.mem.countScalar(u8, out.kept.items, '\n') > tools.max_output_lines) {
+            out.spillNow();
         }
-        const spilled = if (tail.file) |*file| try file.spilled(arena, tail.total) else null;
+        const spilled = if (out.file) |*file| try file.spilled(arena, out.total) else null;
         const jobs_lease = (if (ctx.runtime) |rt| rt.acquireJobs() else null) orelse {
             killGroup(spawned.signals, pid);
             // ziglint-ignore: Z026 -- best-effort reap after killing process group
@@ -1002,20 +787,20 @@ fn runCommand(
             if (ctx.call.call_summary.len > 0) ctx.call.call_summary else command,
             spawned,
             seen,
-            tail.total,
+            out.total,
             start,
-            tail.file,
+            out.file,
         ) catch |err| switch (err) {
             error.TooManyJobs => {
                 killGroup(spawned.signals, pid);
-                // ziglint-ignore: Z026
+                // ziglint-ignore: Z026 -- best-effort reap after killing process group
                 _ = child.wait(ctx.env.io) catch {};
                 handed = true;
                 return invalid(ctx.detail(), "cannot move command to background: maximum running jobs reached");
             },
             else => |e| return e,
         };
-        tail.file = null;
+        _ = out.takeFile();
         handed = true;
         const status = try arena.print(
             "[moved to the background as job {d} after {d:.2}s; read more with job__output]",
@@ -1025,15 +810,17 @@ fn runCommand(
         const shaped = try shape(
             arena,
             seen[0 .. seen.len - held],
-            tail.total - held,
+            out.total - held,
             &.{},
             status,
             spilled,
         );
+        if (ctx.call.written != null) try out.setNote(shaped.notes);
         return .{
             .text = shaped.text,
             .output = shaped.output,
             .omitted = shaped.omitted,
+            .spilled = spilled,
             .job = .{ .id = id, .state = .started },
             .file = if (spilled) |file| if (file.failure == null) file.path else null else null,
             .file_bytes = if (spilled) |file| file.bytes else 0,
@@ -1063,31 +850,31 @@ fn runCommand(
         ),
     };
     const watch = if (ctx.env.sandbox) |limits| limits.watch else null;
-    const shown = tail.buffer[tail.length -| tools.max_output_bytes..tail.length];
-    // What a command prints when the sandbox denies it something.
+    const shown = out.tail();
     const expected = std.mem.find(u8, shown, "Operation not permitted") != null;
     const denied = if (watch) |found| try found.take(arena, spawned.call.id, expected) else &.{};
     const lines = try explain(ctx.env, arena, denied);
-    var shaped = try shape(arena, shown, tail.total, lines, ended, null);
-    // Lines that the text left out of a short output are all in the buffer.
-    if (tail.file) |*file| {
-        if (shaped.omitted > 0) {
-            file.save(ctx.env.io, tail.buffer[0..tail.length], "", tail.total, true);
-        }
-    }
+    var shaped = try shape(arena, shown, out.total, lines, ended, null);
+    if (shaped.omitted > 0) out.spillNow();
 
-    const spilled = if (tail.file) |*file|
-        try file.spilled(arena, tail.total)
+    const spilled = if (out.file) |*file|
+        try file.spilled(arena, out.total)
     else
         null;
 
     if (spilled != null) {
-        shaped = try shape(arena, shown, tail.total, lines, ended, spilled);
+        shaped = try shape(arena, shown, out.total, lines, ended, spilled);
+    }
+
+    if (ctx.call.written != null and killed == .none) {
+        try out.setNote(shaped.notes);
     }
 
     return .{
         .text = shaped.text,
-        .rest = if (tail.context != null) try tail.rest(arena, shaped.notes) else null,
+        .rest = if (ctx.call.output != null) try out.unshownWithNotes(arena, shaped.notes) else null,
+        .problem = if (killed != .none) shaped.notes else null,
+        .spilled = spilled,
         .is_error = killed != .none,
         .output = shaped.output,
         .omitted = shaped.omitted,

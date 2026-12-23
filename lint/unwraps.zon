@@ -46,7 +46,6 @@
         .{ .path = "session/dirs.zig", .unwraps = 1 },
         .{ .path = "tools/Runtime.zig", .unwraps = 1 },
         .{ .path = "tools/bash.zig", .unwraps = 6 },
-        .{ .path = "tools/bash/OutputFile.zig", .unwraps = 1 },
         .{ .path = "tools/diff.zig", .unwraps = 1 },
         .{ .path = "tools/display.zig", .unwraps = 7 },
         .{ .path = "tools/edit.zig", .unwraps = 5 },

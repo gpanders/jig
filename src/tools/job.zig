@@ -1965,8 +1965,8 @@ const Job = struct {
         io: Io,
         total: u64,
     ) Allocator.Error!?bash.Spilled = null,
-    /// The output file that the result names, owned by the jobs' allocator.
-    spilled: ?bash.Spilled = null,
+    /// Spill file metadata returned by the call, owned by the jobs allocator.
+    spilled: ?tools.CallOutput.Spilled = null,
     state: *anyopaque = undefined,
     run_fn: ?*const fn (handle: Jobs.Handle, state: *anyopaque) Jobs.Outcome = null,
     deinit_fn: ?*const fn (gpa: Allocator, io: Io, state: *anyopaque) void = null,
@@ -2082,12 +2082,8 @@ const Job = struct {
         var body: tools.content.Body = &.{};
         if (self.status != null and !self.result_returned and (self.result_text.len > 0 or self.has_outcome_body)) {
             mark_result_read = true;
-            if (text.len == 0) {
-                text = try arena.dupe(u8, self.result_text);
-                if (self.has_outcome_body) body = try tools.content.dupeBody(arena, self.end_body);
-            } else if (self.has_outcome_body) {
-                body = try tools.content.dupeBody(arena, self.end_body);
-            }
+            if (text.len == 0) text = try arena.dupe(u8, self.result_text);
+            if (self.has_outcome_body) body = try tools.content.dupeBody(arena, self.end_body);
         }
         const tool_name = try arena.dupe(u8, self.tool);
         const file = if (self.spilled) |found|

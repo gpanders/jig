@@ -399,7 +399,7 @@ pub const Registry = struct {
         return tool.run(ctx, arena, run_args);
     }
 
-    /// Passes the output of one call to the function of its caller.
+    /// Forwards one call's output to the caller's callback.
     pub const Forward = struct {
         io: std.Io,
         gpa: Allocator,
@@ -444,11 +444,12 @@ pub const Registry = struct {
             return guard.value.*;
         }
 
-        /// The output of `result` that the function has not received.
+        /// Returns `result`'s unshown output that the callback has not yet received.
         fn unpassed(result: tools.Result, passed: bool) []const u8 {
             if (!result.is_error) return result.rest orelse if (passed) "" else result.text;
             const problem = result.problem orelse return "";
-            return std.mem.cutSuffix(u8, result.rest orelse return "", problem) orelse "";
+            const before = std.mem.cutSuffix(u8, result.rest orelse return "", problem) orelse return "";
+            return if (before.len > 0 and before[before.len - 1] == '\n') before[0 .. before.len - 1] else before;
         }
 
         fn ended(arena: Allocator, json: []const u8) tools.Result {

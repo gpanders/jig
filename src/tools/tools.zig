@@ -589,8 +589,8 @@ pub const Result = struct {
     /// The failure without the output before it. Null when the tool does not
     /// separate them.
     problem: ?[]const u8 = null,
-    /// The file that holds all of a long output.
-    spilled: ?bash.Spilled = null,
+    /// Spill file metadata when output exceeded inline limits.
+    spilled: ?CallOutput.Spilled = null,
     /// Images sent after `text` to vision-capable models.
     images: []const Image = &.{},
     is_error: bool = false,
@@ -1164,10 +1164,14 @@ fn executeTool(
 
     const is_error = if (@hasField(@TypeOf(output), "is_error")) output.is_error else false;
     const rest: ?[]const u8 = if (@hasField(@TypeOf(output), "rest")) output.rest else null;
+    const problem: ?[]const u8 = if (@hasField(@TypeOf(output), "problem")) output.problem else null;
+    const spilled: ?CallOutput.Spilled = if (@hasField(@TypeOf(output), "spilled")) output.spilled else null;
     if (is_error and !@hasField(@TypeOf(output), "details")) {
         return .{
             .text = output.text,
             .rest = rest,
+            .problem = problem,
+            .spilled = spilled,
             .is_error = true,
             .body = content.plainBody(arena, output.text) catch &.{},
         };
@@ -1190,6 +1194,8 @@ fn executeTool(
     return .{
         .text = output.text,
         .rest = rest,
+        .problem = problem,
+        .spilled = spilled,
         .is_error = is_error,
         .images = images,
         .details_json = details_json,

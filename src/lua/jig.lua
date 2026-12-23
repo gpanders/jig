@@ -139,7 +139,7 @@ jig = {}
 ---@class jig.ToolContext: jig.RenderContext
 ---@field background boolean Whether this tool call is running as a background job.
 ---@field progress fun(text: string?) Reports live one-line progress for this running tool call. Passing `nil` or `""` clears it. Raises an error if called after the step returns.
----@field output fun(value: any) Adds `value` to the call's output, which the model reads and UIs show while the call runs. A string is added unchanged, without a newline. Any other JSON-encodable value is added as JSON. Raises an error if called after the step returns.
+---@field output fun(value: any) Adds `value` to the call's output, which the model reads and UIs show while the call runs. A string is added unchanged, without a newline. Any other JSON-encodable value is added as JSON. Yields when a caller watches output via a callback (cannot be called inside a coroutine in that case). Raises an error if called after the step returns.
 ---@field continue fun(state: any): table Returns a value for the step to return so that the tool's `continue` runs next with `state`. `state` must encode as JSON. Does not end the step. Raises an error when the tool has no `continue`.
 
 ---@class jig.Part One part of a MIME-bundled tool body.
