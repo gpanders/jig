@@ -865,7 +865,7 @@ const Drawer = struct {
                 .style = self.theme.role(.muted),
             }});
             try rows.append(arena, .{
-                .origin = .{ .row = 0, .col = 0 },
+                .origin = .{ .row = 0, .col = 1 },
                 .surface = try self.line(none, content_w),
             });
         } else {
@@ -876,19 +876,22 @@ const Drawer = struct {
                     try d.modal_option_hits.append(d.gpa, .{
                         .row_start = list_top_in_box + row_u16,
                         .row_end = list_top_in_box + row_u16 + item_h,
-                        .col_start = 2,
-                        .col_end = 2 + content_w,
+                        .col_start = 1,
+                        .col_end = 3 + content_w,
                         .index = index,
                     });
                 };
                 try rows.append(arena, .{
-                    .origin = .{ .row = row_u16, .col = 0 },
+                    .origin = .{ .row = row_u16, .col = 1 },
                     .surface = try self.modalOptionRow(index, filter, content_w, hint_col_w, two_row),
                 });
             }
         }
         const list_h: u16 = @intCast(@max(stable_items, 1) * item_h);
-        var list_surface = try self.blank(inner, list_h);
+        var list_surface = try self.blank(inner + 2, list_h);
+        if (shown.items.len > 0 and shown.items[at] == state.selected) {
+            try self.drawSelectionEnds(&list_surface, @intCast((at - first) * item_h), item_h, content_w + 1);
+        }
         if (has_scrollbar) {
             const thumb_h: usize = @max(1, (@as(usize, list_h) * max_items) / shown.items.len);
             const max_scroll = shown.items.len - max_items;
@@ -896,7 +899,7 @@ const Drawer = struct {
                 0
             else
                 (first * (list_h - thumb_h)) / max_scroll;
-            const sb_col = inner - 1;
+            const sb_col = inner;
             const cache = if (self.dialogs) |set| set.icons else null;
             const palette: *const ui_spinner.Palette = if (self.dialogs) |set| set.palette else &.{};
             for (0..list_h) |r| {
@@ -934,6 +937,36 @@ const Drawer = struct {
             return self.boxSections(title, &.{ search_surface, list_surface, footer }, width);
         }
         return self.boxSections(title, &.{ search_surface, list_surface }, width);
+    }
+
+    /// Draws rounded ends in the first column and the `right` column of the selected option at `row`.
+    /// Draws nothing without icons.
+    fn drawSelectionEnds(
+        self: *Drawer,
+        surface: *vxfw.Surface,
+        row: u16,
+        rows: u16,
+        right: u16,
+    ) Allocator.Error!void {
+        const set = self.dialogs orelse return;
+        const icons = set.icons orelse return;
+        const style: vaxis.Style = if (self.theme.selected.bg != .default)
+            self.theme.selected
+        else
+            .{ .reverse = true };
+        const color = tui_icons.styleBackground(style, set.palette);
+        const names: []const [2][]const u8 = if (rows == 1)
+            &.{.{ "pill-left", "pill-right" }}
+        else
+            &.{ .{ "corner-top-left", "corner-top-right" }, .{ "corner-bottom-left", "corner-bottom-right" } };
+        std.debug.assert(names.len == rows);
+        for (names, row..) |ends, at| for (ends, [_]u16{ 0, right }) |name, col| {
+            const placed = try icons.resolveBleed(name, 1, color, set.palette, self.ctx.cell_size) orelse return;
+            surface.writeCell(col, @intCast(at), .{
+                .char = .{ .grapheme = " ", .width = 1 },
+                .image = .{ .img_id = placed.id, .options = .{ .size = .{ .rows = 1, .cols = 1 } } },
+            });
+        };
     }
 
     fn modalSearchRow(
@@ -1238,7 +1271,8 @@ const Drawer = struct {
                 });
                 row += 1;
             }
-            try children.append(arena, .{ .origin = .{ .row = row, .col = 2 }, .surface = section });
+            const col = (width - section.size.width) / 2;
+            try children.append(arena, .{ .origin = .{ .row = row, .col = col }, .surface = section });
             row += section.size.height;
         }
         if (title.len > 0 and width > 6) {
@@ -2584,6 +2618,46 @@ test "a filter shows a search icon and lines up with the options" {
     try testing.expect(flat.readCell(2, 1).image != null);
     try testing.expectEqualStrings("e", flat.readCell(4, 1).char.grapheme);
     try testing.expect(!std.mem.eql(u8, " ", flat.readCell(4, 3).char.grapheme));
+}
+
+test "the selected option has rounded ends outside its text" {
+    const cases = [_]struct { detail: []const u8, rows: u16 }{
+        .{ .detail = "", .rows = 1 },
+        .{ .detail = "Detail", .rows = 2 },
+    };
+    for (cases) |case| {
+        var icons: tui_icons.Icons = .init(testing.allocator);
+        defer icons.deinit();
+        var set: Dialogs = .init(testing.allocator);
+        defer set.deinit();
+        set.icons = &icons;
+        var options: [20]Option = @splat(.{ .label = "Option", .detail = case.detail });
+        try set.show(try owned(.{ .id = 1, .questions = &.{.{ .options = &options }} }), .command_palette);
+        _ = try press(&set, .{ .codepoint = vaxis.Key.down });
+
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        vxfw.DrawContext.init(.wcwidth);
+        const owner: vxfw.Widget = .{ .userdata = &set, .drawFn = undefined };
+        const ctx: vxfw.DrawContext = .{
+            .arena = arena_state.allocator(),
+            .min = .{},
+            .max = .{ .width = 60, .height = 40 },
+            .cell_size = .{ .width = 16, .height = 32 },
+        };
+        const drawn = try set.drawModals(ctx, owner, &themes.default, .beam_blink, .{ .width = 60, .height = 40 });
+        const flat = try flattenSurface(ctx.arena, drawn[0].surface);
+
+        const first_row = 3 + case.rows;
+        const right = flat.size.width - 4;
+        for (3..3 + 3 * case.rows) |row| {
+            const selected = row >= first_row and row < first_row + case.rows;
+            try testing.expectEqual(selected, flat.readCell(1, @intCast(row)).image != null);
+            try testing.expectEqual(selected, flat.readCell(right, @intCast(row)).image != null);
+            try testing.expect(flat.readCell(right + 1, @intCast(row)).char.width > 0);
+        }
+        try testing.expectEqualStrings("\u{203a}", flat.readCell(2, first_row).char.grapheme);
+    }
 }
 
 test "a modal picker's footer shows icons for its keys" {

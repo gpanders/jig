@@ -1500,6 +1500,26 @@ const builtins: std.StaticStringMap([]const u8) = .initComptime(.{
             "<path d=\"M3 12h18\"/></svg>",
     },
     .{
+        "corner-top-left",
+        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
+            "<path d=\"M12 0A12 12 0 0 0 0 12V24H12Z\"/></svg>",
+    },
+    .{
+        "corner-top-right",
+        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
+            "<path d=\"M0 0A12 12 0 0 1 12 12V24H0Z\"/></svg>",
+    },
+    .{
+        "corner-bottom-left",
+        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
+            "<path d=\"M12 24A12 12 0 0 1 0 12V0H12Z\"/></svg>",
+    },
+    .{
+        "corner-bottom-right",
+        "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
+            "<path d=\"M0 24A12 12 0 0 0 12 12V0H0Z\"/></svg>",
+    },
+    .{
         "scroll-single",
         "<svg viewBox=\"0 0 12 24\" fill=\"currentColor\">" ++
             "<rect x=\"4\" y=\"2\" width=\"4\" height=\"20\" rx=\"2\"/></svg>",
