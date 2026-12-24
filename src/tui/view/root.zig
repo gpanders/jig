@@ -4093,20 +4093,24 @@ test "job strip buttons render SVG icons when enabled and fall back to glyphs wh
 fn foldBody() !content.Body {
     const gpa = testing.allocator;
     return content.dupeBody(gpa, &.{
-        .{ .title = .{ .text = "src" }, .fold = .expanded, .id = "src" },
         .{
-            .title = .{ .text = "a.txt" },
-            .fold = .collapsed,
-            .id = "a",
-            .level = 1,
-            .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "alpha" } }} },
-        },
-        .{
-            .title = .{ .text = "b.txt" },
-            .fold = .collapsed,
-            .id = "b",
-            .level = 1,
-            .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "beta" } }} },
+            .title = .{ .text = "src" },
+            .fold = .expanded,
+            .id = "src",
+            .parts = &.{
+                .{
+                    .title = .{ .text = "a.txt" },
+                    .fold = .collapsed,
+                    .id = "a",
+                    .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "alpha" } }} },
+                },
+                .{
+                    .title = .{ .text = "b.txt" },
+                    .fold = .collapsed,
+                    .id = "b",
+                    .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "beta" } }} },
+                },
+            },
         },
     });
 }

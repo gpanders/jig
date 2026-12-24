@@ -101,7 +101,9 @@ const Out = struct {
 
 /// Reports whether `render` produces at least one displayable span for `body`.
 pub fn hasContent(body: content.Body) bool {
-    for (body) |part| {
+    var walk: folding.Walk = .{ .body = body, .folds = null };
+    while (walk.next()) |node| {
+        const part = node.part;
         if (part.heading() != null or part.actions.len > 0) return true;
         const bundle = part.bundle;
         if (bundle.diff()) |diff_text| {
@@ -142,6 +144,7 @@ pub fn renderFolded(
 ) Allocator.Error!Rendered {
     if (body.len == 0) return .{};
     if (body.len == 1 and
+        body[0].parts.len == 0 and
         body[0].file == null and
         body[0].heading() == null and
         body[0].actions.len == 0 and
@@ -178,7 +181,7 @@ pub fn renderFolded(
     };
     while (walk.next()) |node| {
         if (!node.shown) continue;
-        const part = body[node.index];
+        const part = node.part.*;
         const start_len = out.spans.items.len;
         if (wrote_any) try out.append(arena, .{ .text = "\n" }, null);
         const after_sep = out.spans.items.len;
@@ -358,7 +361,9 @@ fn parsePartInput(arena: Allocator, raw: []const u8) ?content.PartInput {
 /// The titles and unrendered text of `body`, for a copy.
 pub fn sourceText(arena: Allocator, body: content.Body) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    for (body) |*part| {
+    var walk: folding.Walk = .{ .body = body, .folds = null };
+    while (walk.next()) |node| {
+        const part = node.part;
         const bundle = part.bundle;
         const text = bundle.diff() orelse bundle.markdown() orelse bundle.plain() orelse
             if (bundle.entries.len > 0) try content.toPlain(arena, bundle.entries[0]) else "";

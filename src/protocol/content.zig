@@ -597,20 +597,19 @@ pub const Audience = enum {
     }
 };
 
-/// One part of a body: an optional title and a MIME bundle. A part contains
-/// the parts after it that have a higher `level`, up to the next part with the
-/// same or a lower level.
+/// Maximum nesting depth of recursive `Part.parts` trees.
+pub const max_depth: usize = 16;
+
+/// One part of a body: an optional title, MIME bundle, and nested child parts.
 pub const Part = struct {
     /// Optional heading.
     title: ?Block = null,
     /// Set when the user can fold the part under its title. Folding hides the
-    /// bundle and the parts it contains.
+    /// bundle and nested parts.
     fold: ?Fold = null,
     /// Identifies the part among its siblings across updates of the body.
     /// Defaults to its position among them.
     id: ?[]const u8 = null,
-    /// Nesting depth. Defaults to 0.
-    level: u8 = 0,
     /// Recipients. Defaults to both the model and the UI.
     audience: Audience = .both,
     /// Set when the part shows a file on disk.
@@ -619,6 +618,8 @@ pub const Part = struct {
     actions: []const Action = &.{},
     /// Content by MIME type.
     bundle: Bundle = .{},
+    /// Nested child parts.
+    parts: []const Part = &.{},
 
     /// How a UI first shows a part that can fold.
     pub const Fold = enum { collapsed, expanded };
@@ -662,6 +663,10 @@ pub const Part = struct {
     }
 
     pub fn jsonStringify(self: Part, json: *std.json.Stringify) std.Io.Writer.Error!void {
+        try self.stringifyAt(json, 0);
+    }
+
+    fn stringifyAt(self: Part, json: *std.json.Stringify, depth: usize) std.Io.Writer.Error!void {
         try json.beginObject();
         if (self.title) |title| {
             try json.objectField("title");
@@ -674,10 +679,6 @@ pub const Part = struct {
         if (self.id) |id| {
             try json.objectField("id");
             try json.write(id);
-        }
-        if (self.level > 0) {
-            try json.objectField("level");
-            try json.write(self.level);
         }
         if (self.file) |file| {
             try json.objectField("file");
@@ -693,7 +694,118 @@ pub const Part = struct {
         }
         try json.objectField("bundle");
         try json.write(self.bundle);
+        if (self.parts.len > 0 and depth + 1 < max_depth) {
+            try json.objectField("parts");
+            try json.beginArray();
+            for (self.parts) |child| try child.stringifyAt(json, depth + 1);
+            try json.endArray();
+        }
         try json.endObject();
+    }
+
+    pub fn jsonParse(
+        arena: std.mem.Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+    ) std.json.ParseError(@TypeOf(source.*))!Part {
+        return parseAt(arena, source, options, 0);
+    }
+
+    fn parseAt(
+        arena: std.mem.Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+        depth: usize,
+    ) std.json.ParseError(@TypeOf(source.*))!Part {
+        if (depth >= max_depth) return error.UnexpectedToken;
+        if (try source.next() != .object_begin) return error.UnexpectedToken;
+        const alloc_when: std.json.AllocWhen = options.allocate orelse .alloc_if_needed;
+        var out: Part = .{};
+        while (true) {
+            const key_tok = try source.nextAlloc(arena, alloc_when);
+            const key = switch (key_tok) {
+                .object_end => break,
+                .string, .allocated_string => |s| s,
+                else => return error.UnexpectedToken,
+            };
+            if (std.mem.eql(u8, key, "title")) {
+                out.title = try std.json.innerParse(?Block, arena, source, options);
+            } else if (std.mem.eql(u8, key, "fold")) {
+                out.fold = try std.json.innerParse(?Fold, arena, source, options);
+            } else if (std.mem.eql(u8, key, "id")) {
+                out.id = try std.json.innerParse(?[]const u8, arena, source, options);
+            } else if (std.mem.eql(u8, key, "audience")) {
+                out.audience = try std.json.innerParse(Audience, arena, source, options);
+            } else if (std.mem.eql(u8, key, "file")) {
+                out.file = try std.json.innerParse(?File, arena, source, options);
+            } else if (std.mem.eql(u8, key, "actions")) {
+                out.actions = try std.json.innerParse([]const Action, arena, source, options);
+            } else if (std.mem.eql(u8, key, "bundle")) {
+                out.bundle = try std.json.innerParse(Bundle, arena, source, options);
+            } else if (std.mem.eql(u8, key, "parts")) {
+                if (try source.next() != .array_begin) return error.UnexpectedToken;
+                var children: std.ArrayList(Part) = .empty;
+                while (try source.peekNextTokenType() != .array_end) {
+                    try children.append(arena, try parseAt(arena, source, options, depth + 1));
+                }
+                _ = try source.next();
+                out.parts = children.items;
+            } else if (options.ignore_unknown_fields) {
+                try source.skipValue();
+            } else {
+                return error.UnknownField;
+            }
+        }
+        return out;
+    }
+
+    pub fn jsonParseFromValue(
+        arena: std.mem.Allocator,
+        value: std.json.Value,
+        options: std.json.ParseOptions,
+    ) std.json.ParseFromValueError!Part {
+        return parseValueAt(arena, value, options, 0);
+    }
+
+    fn parseValueAt(
+        arena: std.mem.Allocator,
+        value: std.json.Value,
+        options: std.json.ParseOptions,
+        depth: usize,
+    ) std.json.ParseFromValueError!Part {
+        if (depth >= max_depth) return error.UnexpectedToken;
+        if (value != .object) return error.UnexpectedToken;
+        var out: Part = .{};
+        var it = value.object.iterator();
+        while (it.next()) |kv| {
+            const key = kv.key_ptr.*;
+            const val = kv.value_ptr.*;
+            if (std.mem.eql(u8, key, "title")) {
+                out.title = try std.json.innerParseFromValue(?Block, arena, val, options);
+            } else if (std.mem.eql(u8, key, "fold")) {
+                out.fold = try std.json.innerParseFromValue(?Fold, arena, val, options);
+            } else if (std.mem.eql(u8, key, "id")) {
+                out.id = try std.json.innerParseFromValue(?[]const u8, arena, val, options);
+            } else if (std.mem.eql(u8, key, "audience")) {
+                out.audience = try std.json.innerParseFromValue(Audience, arena, val, options);
+            } else if (std.mem.eql(u8, key, "file")) {
+                out.file = try std.json.innerParseFromValue(?File, arena, val, options);
+            } else if (std.mem.eql(u8, key, "actions")) {
+                out.actions = try std.json.innerParseFromValue([]const Action, arena, val, options);
+            } else if (std.mem.eql(u8, key, "bundle")) {
+                out.bundle = try std.json.innerParseFromValue(Bundle, arena, val, options);
+            } else if (std.mem.eql(u8, key, "parts")) {
+                if (val != .array) return error.UnexpectedToken;
+                const children = try arena.alloc(Part, val.array.items.len);
+                for (val.array.items, 0..) |item, i| {
+                    children[i] = try parseValueAt(arena, item, options, depth + 1);
+                }
+                out.parts = children;
+            } else if (!options.ignore_unknown_fields) {
+                return error.UnknownField;
+            }
+        }
+        return out;
     }
 
     pub fn dupe(self: Part, gpa: std.mem.Allocator) std.mem.Allocator.Error!Part {
@@ -794,6 +906,16 @@ pub fn negotiateBody(
     body: Body,
     accept: []const []const u8,
 ) std.mem.Allocator.Error!Body {
+    return negotiateBodyDepth(gpa, body, accept, 0);
+}
+
+fn negotiateBodyDepth(
+    gpa: std.mem.Allocator,
+    body: Body,
+    accept: []const []const u8,
+    depth: usize,
+) std.mem.Allocator.Error!Body {
+    if (body.len == 0 or depth >= max_depth) return &.{};
     const parts = try gpa.alloc(Part, body.len);
     var built: usize = 0;
     errdefer {
@@ -801,16 +923,30 @@ pub fn negotiateBody(
         gpa.free(parts);
     }
     for (body) |part| {
-        if (part.bundle.entries.len == 0 and part.heading() == null and part.actions.len == 0) continue;
         if (!part.audience.ui()) continue;
+        const children = if (part.parts.len > 0)
+            try negotiateBodyDepth(gpa, part.parts, accept, depth + 1)
+        else
+            &.{};
+        errdefer deinitBody(gpa, children);
+        if (part.bundle.entries.len == 0 and part.heading() == null and part.actions.len == 0 and children.len == 0) {
+            deinitBody(gpa, children);
+            continue;
+        }
         const bundle = try negotiateBundle(gpa, part.bundle, accept);
         errdefer bundle.deinit(gpa);
         var head = part;
         head.audience = .both;
         head.bundle = .{};
+        head.parts = &.{};
         parts[built] = try head.dupe(gpa);
         parts[built].bundle = bundle;
+        parts[built].parts = children;
         built += 1;
+    }
+    if (built == 0) {
+        gpa.free(parts);
+        return &.{};
     }
     if (built < parts.len) return gpa.realloc(parts, built);
     return parts;
@@ -825,6 +961,18 @@ pub const ModelView = struct {
 pub fn projectForModel(arena: std.mem.Allocator, parts: Body) std.mem.Allocator.Error!ModelView {
     var text_out: std.ArrayList(u8) = .empty;
     var images: std.ArrayList(Image) = .empty;
+    try projectForModelDepth(arena, parts, &text_out, &images, 0);
+    return .{ .text = try text_out.toOwnedSlice(arena), .images = try images.toOwnedSlice(arena) };
+}
+
+fn projectForModelDepth(
+    arena: std.mem.Allocator,
+    parts: Body,
+    text_out: *std.ArrayList(u8),
+    images: *std.ArrayList(Image),
+    depth: usize,
+) std.mem.Allocator.Error!void {
+    if (depth >= max_depth) return;
     for (parts) |part| {
         if (!part.audience.model()) continue;
         const form = try modelForm(arena, part);
@@ -833,8 +981,10 @@ pub fn projectForModel(arena: std.mem.Allocator, parts: Body) std.mem.Allocator.
         } else {
             try text_out.appendSlice(arena, form.text);
         }
+        if (part.parts.len > 0) {
+            try projectForModelDepth(arena, part.parts, text_out, images, depth + 1);
+        }
     }
-    return .{ .text = try text_out.toOwnedSlice(arena), .images = try images.toOwnedSlice(arena) };
 }
 
 pub fn splitForModel(
@@ -843,31 +993,9 @@ pub fn splitForModel(
     images: []const Image,
     body: Body,
 ) std.mem.Allocator.Error!Body {
-    var parts: std.ArrayList(Part) = .empty;
     var position: usize = 0;
     var image_index: usize = 0;
-    for (body) |part| {
-        var shared = part;
-        shared.audience = .both;
-        const form = try modelForm(arena, part);
-        if (form.image) |image| {
-            if (image_index < images.len and imageEql(images[image_index], image)) {
-                try parts.append(arena, shared);
-                image_index += 1;
-                continue;
-            }
-        } else if (form.text.len > 0) {
-            if (std.mem.findPos(u8, model_text, position, form.text)) |at| {
-                if (at > position) try parts.append(arena, try modelText(arena, model_text[position..at]));
-                try parts.append(arena, shared);
-                position = at + form.text.len;
-                continue;
-            }
-        }
-
-        shared.audience = .ui_only;
-        try parts.append(arena, shared);
-    }
+    var parts = try splitPartsForModel(arena, model_text, images, body, &position, &image_index, 0);
     if (position < model_text.len) try parts.append(arena, try modelText(arena, model_text[position..]));
     for (images[image_index..]) |image| try parts.append(arena, try modelImage(arena, image));
 
@@ -885,16 +1013,86 @@ pub fn splitForModel(
     return fallback.toOwnedSlice(arena);
 }
 
+fn splitPartsForModel(
+    arena: std.mem.Allocator,
+    model_text: []const u8,
+    images: []const Image,
+    body: Body,
+    position: *usize,
+    image_index: *usize,
+    depth: usize,
+) std.mem.Allocator.Error!std.ArrayList(Part) {
+    var parts: std.ArrayList(Part) = .empty;
+    if (depth >= max_depth) return parts;
+    for (body) |part| {
+        var shared = part;
+        shared.audience = .both;
+        const form = try modelForm(arena, part);
+        var matched_self = false;
+        if (form.image) |image| {
+            if (image_index.* < images.len and imageEql(images[image_index.*], image)) {
+                image_index.* += 1;
+                matched_self = true;
+            }
+        } else if (form.text.len > 0) {
+            if (std.mem.findPos(u8, model_text, position.*, form.text)) |at| {
+                if (at > position.*) {
+                    try parts.append(arena, try modelText(arena, model_text[position.*..at]));
+                }
+                position.* = at + form.text.len;
+                matched_self = true;
+            }
+        } else if (part.parts.len > 0) {
+            matched_self = true;
+        }
+
+        if (matched_self) {
+            if (part.parts.len > 0) {
+                var children = try splitPartsForModel(
+                    arena,
+                    model_text,
+                    images,
+                    part.parts,
+                    position,
+                    image_index,
+                    depth + 1,
+                );
+                shared.parts = try children.toOwnedSlice(arena);
+            }
+            try parts.append(arena, shared);
+        } else {
+            shared.audience = .ui_only;
+            try parts.append(arena, shared);
+        }
+    }
+    return parts;
+}
+
 pub fn bodyText(arena: std.mem.Allocator, body: Body) std.mem.Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
+    try bodyTextDepth(arena, body, &out, 0);
+    return out.toOwnedSlice(arena);
+}
+
+fn bodyTextDepth(
+    arena: std.mem.Allocator,
+    body: Body,
+    out: *std.ArrayList(u8),
+    depth: usize,
+) std.mem.Allocator.Error!void {
+    if (depth >= max_depth) return;
     for (body) |part| {
         const entry = for (part.bundle.entries) |entry| {
             if (!std.mem.startsWith(u8, entry.mime, "image/")) break entry;
-        } else continue;
-        if (out.items.len > 0) try out.append(arena, '\n');
-        try out.appendSlice(arena, try toPlain(arena, entry));
+        } else null;
+        if (entry) |found| {
+            if (out.items.len > 0) try out.append(arena, '\n');
+            try out.appendSlice(arena, try toPlain(arena, found));
+        }
+        if (part.parts.len > 0) {
+            try bodyTextDepth(arena, part.parts, out, depth + 1);
+        }
     }
-    return out.toOwnedSlice(arena);
 }
 
 const ModelForm = struct {
@@ -1374,23 +1572,28 @@ test "a part's file is left out of JSON without one and keeps its path, first li
     }
 }
 
-test "a part's title, fold, id and level survive JSON and are left out at their defaults" {
+test "a part's title, fold, id and nested parts survive JSON and are left out at their defaults" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var part = try diffPart(arena, "+a");
-    part.title = try .init(arena, &.{ .{ .text = "a.zig " }, .{ .text = "+1", .style = .{ .role = .added } } });
-    part.fold = .collapsed;
-    part.id = "a.zig";
-    part.level = 1;
+    var child = try diffPart(arena, "+a");
+    child.title = try .init(arena, &.{ .{ .text = "a.zig " }, .{ .text = "+1", .style = .{ .role = .added } } });
+    child.fold = .collapsed;
+    child.id = "a.zig";
+    const parent: Part = .{
+        .title = try titleOf(arena, "src"),
+        .fold = .expanded,
+        .parts = &.{child},
+    };
     const cases = [_]struct { Part, []const u8 }{
         .{ try plainPart(arena, "x"), "{\"bundle\":{\"text/plain\":\"x\"}}" },
         .{
-            part,
-            "{\"title\":{\"text\":\"a.zig +1\",\"runs\":[{\"start\":0,\"len\":6}," ++
+            parent,
+            "{\"title\":{\"text\":\"src\",\"runs\":[{\"start\":0,\"len\":3}]},\"fold\":\"expanded\"," ++
+                "\"bundle\":{},\"parts\":[{\"title\":{\"text\":\"a.zig +1\",\"runs\":[{\"start\":0,\"len\":6}," ++
                 "{\"start\":6,\"len\":2,\"style\":{\"role\":\"added\"}}]},\"fold\":\"collapsed\"," ++
-                "\"id\":\"a.zig\",\"level\":1,\"bundle\":{\"text/x-diff\":\"+a\"}}",
+                "\"id\":\"a.zig\",\"bundle\":{\"text/x-diff\":\"+a\"}}]}",
         },
     };
     for (cases) |case| {
@@ -1401,7 +1604,7 @@ test "a part's title, fold, id and level survive JSON and are left out at their 
     }
 }
 
-test "negotiateBody keeps headings, folds, ids and levels and leaves out empty parts without a title" {
+test "negotiateBody recurses into nested parts, excludes model-only subtrees, and drops empty parts" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1410,16 +1613,31 @@ test "negotiateBody keeps headings, folds, ids and levels and leaves out empty p
     child.title = try titleOf(arena, "wire.zig");
     child.fold = .collapsed;
     child.id = "wire";
-    child.level = 1;
+
+    var model_child = try plainPart(arena, "secret");
+    model_child.audience = .both;
+    const model_group: Part = .{
+        .title = try titleOf(arena, "hidden"),
+        .audience = .model_only,
+        .parts = &.{model_child},
+    };
+
     const parts = [_]Part{
-        .{ .title = try titleOf(arena, "src"), .fold = .expanded },
-        child,
+        .{ .title = try titleOf(arena, "src"), .fold = .expanded, .parts = &.{ child, .{} } },
+        .{ .parts = &.{try plainPart(arena, "orphan-container")} },
+        model_group,
         .{},
     };
     const negotiated = try negotiateBody(testing.allocator, &parts, &.{});
     defer deinitBody(testing.allocator, negotiated);
-    try testing.expect(eqlBody(parts[0..2], negotiated));
-    try testing.expectEqualStrings("x", (try projectForModel(arena, &parts)).text);
+    try testing.expectEqual(@as(usize, 2), negotiated.len);
+    try testing.expectEqualStrings("src", negotiated[0].title.?.text);
+    try testing.expectEqual(@as(usize, 1), negotiated[0].parts.len);
+    try testing.expect(eqlBody(&.{child}, negotiated[0].parts));
+    try testing.expectEqual(@as(usize, 1), negotiated[1].parts.len);
+    try testing.expectEqualStrings("orphan-container", negotiated[1].parts[0].bundle.plain().?);
+    try testing.expectEqualStrings("xorphan-containersecret", (try projectForModel(arena, &parts)).text);
+    try testing.expectEqualStrings("x\norphan-container\nsecret", try bodyText(arena, &parts));
 }
 
 test "negotiateBody leaves out parts for the model only and drops the audience" {
@@ -1540,6 +1758,25 @@ test "splitForModel stores a body part once when the model text holds it" {
     const empty_code = [_]Part{try filePart(arena, .{ .path = "/r/a.zig", .start = 1 }, "")};
     const empty_proj = try projectForModel(arena, &empty_code);
     try testing.expectEqualStrings("", empty_proj.text);
+
+    const nested_body = [_]Part{.{
+        .title = try titleOf(arena, "src"),
+        .parts = &.{
+            try plainPart(arena, "one\n"),
+            try plainPart(arena, "two\n"),
+        },
+    }};
+    const nested_text = "one\nmiddle\ntwo\n";
+    const nested_split = try splitForModel(arena, nested_text, &.{}, &nested_body);
+    try testing.expectEqual(@as(usize, 1), nested_split.len);
+    try testing.expectEqual(Audience.both, nested_split[0].audience);
+    try testing.expectEqual(@as(usize, 3), nested_split[0].parts.len);
+    try testing.expectEqual(Audience.both, nested_split[0].parts[0].audience);
+    try testing.expectEqual(Audience.model_only, nested_split[0].parts[1].audience);
+    try testing.expectEqualStrings("middle\n", nested_split[0].parts[1].bundle.plain().?);
+    try testing.expectEqual(Audience.both, nested_split[0].parts[2].audience);
+    const nested_proj = try projectForModel(arena, nested_split);
+    try testing.expectEqualStrings(nested_text, nested_proj.text);
 }
 
 test "negotiateBody skips text/html for wildcard text/* so TUI prefers image/png or caption" {
@@ -1678,4 +1915,44 @@ test "mime_input round-trips through JSON and negotiates with fallback" {
     try testing.expectEqual(@as(usize, 1), fallback[0].bundle.entries.len);
     try testing.expectEqualStrings(mime_plain, fallback[0].bundle.entries[0].mime);
     try testing.expectEqualStrings("Ask about #7", fallback[0].bundle.plain().?);
+}
+
+test "Part JSON decode rejects parts nested deeper than max_depth" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const buildNested = struct {
+        fn build(alloc: std.mem.Allocator, levels: usize) ![]const u8 {
+            var buf: std.ArrayList(u8) = .empty;
+            for (0..levels) |i| {
+                if (i > 0) try buf.appendSlice(alloc, ",\"parts\":[");
+                try buf.appendSlice(alloc, "{\"bundle\":{\"text/plain\":\"x\"}");
+            }
+            for (0..levels) |i| {
+                if (i > 0) try buf.append(alloc, ']');
+                try buf.append(alloc, '}');
+            }
+            return buf.items;
+        }
+    }.build;
+
+    const ok_json = try buildNested(arena, max_depth);
+    const parsed_ok = try std.json.parseFromSliceLeaky(Part, arena, ok_json, .{});
+    try testing.expectEqualStrings("x", parsed_ok.bundle.plain().?);
+    const val_ok = try std.json.parseFromSliceLeaky(std.json.Value, arena, ok_json, .{});
+    const parsed_val_ok = try std.json.parseFromValueLeaky(Part, arena, val_ok, .{});
+    try testing.expectEqualStrings("x", parsed_val_ok.bundle.plain().?);
+
+    const deep_json = try buildNested(arena, max_depth + 1);
+    try testing.expectError(
+        error.UnexpectedToken,
+        std.json.parseFromSliceLeaky(Part, arena, deep_json, .{}),
+    );
+    const val_deep = try std.json.parseFromSliceLeaky(std.json.Value, arena, deep_json, .{});
+    try testing.expectError(
+        error.UnexpectedToken,
+        std.json.parseFromValueLeaky(Part, arena, val_deep, .{}),
+    );
 }

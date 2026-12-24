@@ -573,6 +573,11 @@ fn isValidText(bytes: []const u8) bool {
 }
 
 fn bodyBytes(body: content.Body) usize {
+    return bodyBytesDepth(body, 0);
+}
+
+fn bodyBytesDepth(body: content.Body, depth: usize) usize {
+    if (depth >= content.max_depth) return 0;
     var total: usize = 0;
     for (body) |part| {
         if (part.title) |title| total +|= title.text.len;
@@ -589,6 +594,7 @@ fn bodyBytes(body: content.Body) usize {
                 .segments => |b| b.text.len,
             };
         }
+        if (part.parts.len > 0) total +|= bodyBytesDepth(part.parts, depth + 1);
     }
     return total;
 }

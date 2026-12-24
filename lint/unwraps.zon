@@ -41,7 +41,7 @@
         .{ .path = "sandbox/denials.zig", .unwraps = 2 },
         .{ .path = "sandbox/sandbox.zig", .unwraps = 1 },
         .{ .path = "sandbox/shims.zig", .unwraps = 3 },
-        .{ .path = "session/Journal.zig", .unwraps = 8 },
+        .{ .path = "session/Journal.zig", .unwraps = 6 },
         .{ .path = "session/Store.zig", .unwraps = 2 },
         .{ .path = "session/dirs.zig", .unwraps = 1 },
         .{ .path = "tools/Runtime.zig", .unwraps = 1 },

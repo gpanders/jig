@@ -259,23 +259,7 @@ fn emitRecord(
                 } });
                 return;
             }
-            var stack_parts: [8]content.Part = undefined;
-            var heap_parts: std.ArrayList(content.Part) = .empty;
-            defer heap_parts.deinit(gpa);
-            var stack_len: usize = 0;
-            const use_stack = result.parts.len <= stack_parts.len;
-            for (result.parts) |part| {
-                if (!part.audience.ui()) continue;
-                var shown = part;
-                shown.audience = .both;
-                if (use_stack) {
-                    stack_parts[stack_len] = shown;
-                    stack_len += 1;
-                } else {
-                    try heap_parts.append(gpa, shown);
-                }
-            }
-            const ui_body = if (use_stack) stack_parts[0..stack_len] else heap_parts.items;
+            const ui_body = try filterUiParts(arena, result.parts, 0);
             sink.send(.{ .tool_result = try wire.own(@FieldType(protocol.Message, "tool_result"), gpa, .{
                 .call_id = wire_id,
                 .is_error = result.is_error,
@@ -366,15 +350,37 @@ fn isTurnBoundary(comptime T: type, item: T) bool {
     };
 }
 
+fn filterUiParts(arena: Allocator, parts: content.Body, depth: usize) Allocator.Error!content.Body {
+    if (parts.len == 0 or depth >= content.max_depth) return &.{};
+    var kept: std.ArrayList(content.Part) = .empty;
+    for (parts) |part| {
+        if (!part.audience.ui()) continue;
+        var shown = part;
+        shown.audience = .both;
+        shown.parts = if (part.parts.len > 0)
+            try filterUiParts(arena, part.parts, depth + 1)
+        else
+            &.{};
+        try kept.append(arena, shown);
+    }
+    return kept.items;
+}
+
 fn artifactWireBytes(mime: []const u8, bytes: u64) usize {
     const raw: usize = @intCast(@min(bytes, content.max_image_bytes));
     return if (Journal.isBinaryArtifactMime(mime)) (raw * 4) / 3 + 4 else raw;
 }
 
 fn displayArtifactWireBytes(disp: Journal.Display) usize {
+    return displayPartSliceArtifactWireBytes(disp.parts, 0);
+}
+
+fn displayPartSliceArtifactWireBytes(parts: []const Journal.Display.Part, depth: usize) usize {
+    if (depth >= content.max_depth) return 0;
     var total: usize = 0;
-    for (disp.parts) |part| {
+    for (parts) |part| {
         for (part.artifacts) |art| total +|= artifactWireBytes(art.mime, art.bytes);
+        if (part.parts.len > 0) total +|= displayPartSliceArtifactWireBytes(part.parts, depth + 1);
     }
     return total;
 }
@@ -937,4 +943,107 @@ test "fromFile hydrates display artifacts and splits pages by byte budget" {
     try testing.expectEqualStrings("first", page2.items.items[0].user_message.text);
     try testing.expectEqualStrings("One", page2.items.items[1].display.parts[0].title.?.text);
     try testing.expectEqualStrings(html1, page2.items.items[1].display.parts[0].bundle.get(content.mime_html).?.text);
+}
+
+test "replay strips nested model_only parts on artifact-less tool_result and counts nested display artifact bytes" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const sid = "20260102T030405-0123abce";
+
+    const html1 = try testing.allocator.alloc(u8, 600);
+    defer testing.allocator.free(html1);
+    @memset(html1, 'a');
+    const html2 = try testing.allocator.alloc(u8, 600);
+    defer testing.allocator.free(html2);
+    @memset(html2, 'b');
+
+    try Journal.writeArtifact(io, tmp.dir, sid, "n1.html", html1);
+    try Journal.writeArtifact(io, tmp.dir, sid, "n2.html", html2);
+
+    const nested_tool_children = [_]content.Part{
+        .{
+            .audience = .model_only,
+            .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "secret model note" } }} },
+        },
+        .{
+            .audience = .ui_only,
+            .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "visible ui note" } }} },
+        },
+    };
+    const tool_parts = [_]content.Part{.{
+        .title = .{ .text = "Parent" },
+        .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "header" } }} },
+        .parts = &nested_tool_children,
+    }};
+
+    const nested_disp1 = [_]Journal.Display.Part{.{
+        .caption = "Nested one",
+        .artifacts = &.{.{ .mime = content.mime_html, .file = "n1.html", .bytes = html1.len }},
+    }};
+    const nested_disp2 = [_]Journal.Display.Part{.{
+        .caption = "Nested two",
+        .artifacts = &.{.{ .mime = content.mime_html, .file = "n2.html", .bytes = html2.len }},
+    }};
+
+    var journal: Journal = undefined;
+    try journal.create(io, tmp.dir, sid, "/work");
+    try journal.selection("fake/m", .off);
+    _ = try journal.user(.{ .text = "u1" }, 1);
+    _ = try journal.display(&.{.{ .title = .{ .text = "D1" }, .parts = &nested_disp1 }}, 2);
+    _ = try journal.user(.{ .text = "u2" }, 3);
+    _ = try journal.toolCallRecord(&.{
+        .call_id = "c1",
+        .name = "read",
+        .args = "{}",
+        .shown = .{ .view = .{ .summary = .{ .text = "read" } } },
+        .time = 4,
+    });
+    _ = try journal.toolResultRecord(&.{
+        .call_id = "c1",
+        .is_error = false,
+        .summary = .{ .text = "ok" },
+        .parts = &tool_parts,
+        .time = 5,
+    });
+    _ = try journal.display(&.{.{ .title = .{ .text = "D2" }, .parts = &nested_disp2 }}, 6);
+    journal.close();
+
+    const file = try tmp.dir.openFile(io, sid ++ Journal.extension, .{ .mode = .read_only });
+    defer file.close(io);
+
+    const Collector = struct {
+        const Self = @This();
+        gpa: Allocator,
+        items: std.ArrayList(protocol.Message) = .empty,
+
+        pub fn send(self: *Self, msg: protocol.Message) void {
+            self.items.append(self.gpa, msg) catch unreachable;
+        }
+
+        fn deinit(self: *Self) void {
+            for (self.items.items) |m| m.deinit(self.gpa);
+            self.items.deinit(self.gpa);
+            self.* = undefined;
+        }
+    };
+
+    const opts: Options = .{ .dir = tmp.dir, .session_id = sid, .page_bytes = 700 };
+    var page1: Collector = .{ .gpa = testing.allocator };
+    defer page1.deinit();
+    const cursor1 = try fromFile(testing.allocator, io, file, null, 20, opts, &page1);
+    try testing.expect(cursor1 != null);
+
+    var found_tool = false;
+    for (page1.items.items) |msg| {
+        if (msg == .tool_result) {
+            found_tool = true;
+            try testing.expectEqual(@as(usize, 1), msg.tool_result.body.len);
+            try testing.expectEqual(@as(usize, 1), msg.tool_result.body[0].parts.len);
+            const child = msg.tool_result.body[0].parts[0];
+            try testing.expectEqual(content.Audience.both, child.audience);
+            try testing.expectEqualStrings("visible ui note", child.bundle.plain().?);
+        }
+    }
+    try testing.expect(found_tool);
 }

@@ -835,12 +835,168 @@ pub const Display = struct {
         title: ?content.Block = null,
         fold: ?content.Part.Fold = null,
         id: ?[]const u8 = null,
-        level: u8 = 0,
         caption: ?[]const u8 = null,
         file: ?content.File = null,
         actions: []const content.Part.Action = &.{},
         bundle: content.Bundle = .{},
         artifacts: []const Artifact = &.{},
+        parts: []const Part = &.{},
+
+        pub fn jsonStringify(self: Part, json: *std.json.Stringify) Io.Writer.Error!void {
+            try self.stringifyAt(json, 0);
+        }
+
+        fn stringifyAt(self: Part, json: *std.json.Stringify, depth: usize) Io.Writer.Error!void {
+            try json.beginObject();
+            if (self.title) |title| {
+                try json.objectField("title");
+                try json.write(title);
+            }
+            if (self.fold) |fold| {
+                try json.objectField("fold");
+                try json.write(fold);
+            }
+            if (self.id) |id| {
+                try json.objectField("id");
+                try json.write(id);
+            }
+            if (self.caption) |caption| {
+                try json.objectField("caption");
+                try json.write(caption);
+            }
+            if (self.file) |file| {
+                try json.objectField("file");
+                try json.write(file);
+            }
+            if (self.actions.len > 0) {
+                try json.objectField("actions");
+                try json.write(self.actions);
+            }
+            if (self.bundle.entries.len > 0) {
+                try json.objectField("bundle");
+                try json.write(self.bundle);
+            }
+            if (self.artifacts.len > 0) {
+                try json.objectField("artifacts");
+                try json.write(self.artifacts);
+            }
+            if (self.parts.len > 0 and depth + 1 < content.max_depth) {
+                try json.objectField("parts");
+                try json.beginArray();
+                for (self.parts) |child| try child.stringifyAt(json, depth + 1);
+                try json.endArray();
+            }
+            try json.endObject();
+        }
+
+        pub fn jsonParse(
+            arena: Allocator,
+            source: anytype,
+            options: std.json.ParseOptions,
+        ) std.json.ParseError(@TypeOf(source.*))!Part {
+            return parseAt(arena, source, options, 0);
+        }
+
+        fn parseAt(
+            arena: Allocator,
+            source: anytype,
+            options: std.json.ParseOptions,
+            depth: usize,
+        ) std.json.ParseError(@TypeOf(source.*))!Part {
+            if (depth >= content.max_depth) return error.UnexpectedToken;
+            if (try source.next() != .object_begin) return error.UnexpectedToken;
+            const alloc_when: std.json.AllocWhen = options.allocate orelse .alloc_if_needed;
+            var out: Part = .{};
+            while (true) {
+                const key_tok = try source.nextAlloc(arena, alloc_when);
+                const key = switch (key_tok) {
+                    .object_end => break,
+                    .string, .allocated_string => |s| s,
+                    else => return error.UnexpectedToken,
+                };
+                if (std.mem.eql(u8, key, "title")) {
+                    out.title = try std.json.innerParse(?content.Block, arena, source, options);
+                } else if (std.mem.eql(u8, key, "fold")) {
+                    out.fold = try std.json.innerParse(?content.Part.Fold, arena, source, options);
+                } else if (std.mem.eql(u8, key, "id")) {
+                    out.id = try std.json.innerParse(?[]const u8, arena, source, options);
+                } else if (std.mem.eql(u8, key, "caption")) {
+                    out.caption = try std.json.innerParse(?[]const u8, arena, source, options);
+                } else if (std.mem.eql(u8, key, "file")) {
+                    out.file = try std.json.innerParse(?content.File, arena, source, options);
+                } else if (std.mem.eql(u8, key, "actions")) {
+                    out.actions = try std.json.innerParse([]const content.Part.Action, arena, source, options);
+                } else if (std.mem.eql(u8, key, "bundle")) {
+                    out.bundle = try std.json.innerParse(content.Bundle, arena, source, options);
+                } else if (std.mem.eql(u8, key, "artifacts")) {
+                    out.artifacts = try std.json.innerParse([]const Artifact, arena, source, options);
+                } else if (std.mem.eql(u8, key, "parts")) {
+                    if (try source.next() != .array_begin) return error.UnexpectedToken;
+                    var children: std.ArrayList(Part) = .empty;
+                    while (try source.peekNextTokenType() != .array_end) {
+                        try children.append(arena, try parseAt(arena, source, options, depth + 1));
+                    }
+                    _ = try source.next();
+                    out.parts = children.items;
+                } else if (options.ignore_unknown_fields) {
+                    try source.skipValue();
+                } else {
+                    return error.UnknownField;
+                }
+            }
+            return out;
+        }
+
+        pub fn jsonParseFromValue(
+            arena: Allocator,
+            value: std.json.Value,
+            options: std.json.ParseOptions,
+        ) std.json.ParseFromValueError!Part {
+            return parseValueAt(arena, value, options, 0);
+        }
+
+        fn parseValueAt(
+            arena: Allocator,
+            value: std.json.Value,
+            options: std.json.ParseOptions,
+            depth: usize,
+        ) std.json.ParseFromValueError!Part {
+            if (depth >= content.max_depth) return error.UnexpectedToken;
+            if (value != .object) return error.UnexpectedToken;
+            var out: Part = .{};
+            var it = value.object.iterator();
+            while (it.next()) |kv| {
+                const key = kv.key_ptr.*;
+                const val = kv.value_ptr.*;
+                if (std.mem.eql(u8, key, "title")) {
+                    out.title = try std.json.innerParseFromValue(?content.Block, arena, val, options);
+                } else if (std.mem.eql(u8, key, "fold")) {
+                    out.fold = try std.json.innerParseFromValue(?content.Part.Fold, arena, val, options);
+                } else if (std.mem.eql(u8, key, "id")) {
+                    out.id = try std.json.innerParseFromValue(?[]const u8, arena, val, options);
+                } else if (std.mem.eql(u8, key, "caption")) {
+                    out.caption = try std.json.innerParseFromValue(?[]const u8, arena, val, options);
+                } else if (std.mem.eql(u8, key, "file")) {
+                    out.file = try std.json.innerParseFromValue(?content.File, arena, val, options);
+                } else if (std.mem.eql(u8, key, "actions")) {
+                    out.actions = try std.json.innerParseFromValue([]const content.Part.Action, arena, val, options);
+                } else if (std.mem.eql(u8, key, "bundle")) {
+                    out.bundle = try std.json.innerParseFromValue(content.Bundle, arena, val, options);
+                } else if (std.mem.eql(u8, key, "artifacts")) {
+                    out.artifacts = try std.json.innerParseFromValue([]const Artifact, arena, val, options);
+                } else if (std.mem.eql(u8, key, "parts")) {
+                    if (val != .array) return error.UnexpectedToken;
+                    const children = try arena.alloc(Part, val.array.items.len);
+                    for (val.array.items, 0..) |item, i| {
+                        children[i] = try parseValueAt(arena, item, options, depth + 1);
+                    }
+                    out.parts = children;
+                } else if (!options.ignore_unknown_fields) {
+                    return error.UnknownField;
+                }
+            }
+            return out;
+        }
     };
 
     pub const Artifact = struct {
@@ -3629,9 +3785,22 @@ fn addDisplayPartArtifacts(
     parts: []const Display.Part,
     referenced: *std.StringHashMapUnmanaged(void),
 ) Allocator.Error!void {
+    return addDisplayPartArtifactsDepth(arena, parts, referenced, 0);
+}
+
+fn addDisplayPartArtifactsDepth(
+    arena: Allocator,
+    parts: []const Display.Part,
+    referenced: *std.StringHashMapUnmanaged(void),
+    depth: usize,
+) Allocator.Error!void {
+    if (depth >= content.max_depth) return;
     for (parts) |part| {
         for (part.artifacts) |art| {
             if (art.file.len > 0) try referenced.put(arena, try arena.dupe(u8, art.file), {});
+        }
+        if (part.parts.len > 0) {
+            try addDisplayPartArtifactsDepth(arena, part.parts, referenced, depth + 1);
         }
     }
 }
@@ -4639,6 +4808,19 @@ pub fn hydrateDisplayParts(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
+    const built = try hydrateDisplayPartsDepth(arena, io, dir, session_id, parts, 0);
+    return content.dupeBody(gpa, built);
+}
+
+fn hydrateDisplayPartsDepth(
+    arena: Allocator,
+    io: ?Io,
+    dir: ?Io.Dir,
+    session_id: []const u8,
+    parts: []const Display.Part,
+    depth: usize,
+) Allocator.Error![]const content.Part {
+    if (parts.len == 0 or depth >= content.max_depth) return &.{};
     var built_parts: std.ArrayList(content.Part) = .empty;
     for (parts) |part| {
         var entries: std.ArrayList(content.Bundle.Entry) = .empty;
@@ -4649,8 +4831,8 @@ pub fn hydrateDisplayParts(
             if (dir != null and io != null) {
                 const maybe_raw = try readArtifactOrNull(
                     arena,
-                    io.?,
-                    dir.?,
+                    io.?, // lint-ignore: J011 -- guarded by `io != null` check above
+                    dir.?, // lint-ignore: J011 -- guarded by `dir != null` check above
                     session_id,
                     art.file,
                     content.max_image_bytes,
@@ -4678,20 +4860,28 @@ pub fn hydrateDisplayParts(
                 try entries.append(arena, .{ .mime = content.mime_plain, .value = .{ .text = caption } });
             }
         }
-        if (entries.items.len == 0 and (part.title orelse content.Block{}).text.len == 0 and part.actions.len == 0) {
+        const children = if (part.parts.len > 0)
+            try hydrateDisplayPartsDepth(arena, io, dir, session_id, part.parts, depth + 1)
+        else
+            &.{};
+        if (entries.items.len == 0 and
+            (part.title orelse content.Block{}).text.len == 0 and
+            part.actions.len == 0 and
+            children.len == 0)
+        {
             continue;
         }
         try built_parts.append(arena, .{
             .title = part.title,
             .fold = part.fold,
             .id = part.id,
-            .level = part.level,
             .file = part.file,
             .actions = part.actions,
             .bundle = .{ .entries = entries.items },
+            .parts = children,
         });
     }
-    return content.dupeBody(gpa, built_parts.items);
+    return built_parts.items;
 }
 
 fn readArtifactOrNull(
@@ -4746,6 +4936,16 @@ fn hydrateUserImagesArena(
     return out.items;
 }
 
+fn countBodyParts(parts: content.Body, depth: usize) u32 {
+    if (depth >= content.max_depth) return 0;
+    var count: u32 = 0;
+    for (parts) |part| {
+        count +|= 1;
+        if (part.parts.len > 0) count +|= countBodyParts(part.parts, depth + 1);
+    }
+    return count;
+}
+
 fn projectToolResultForModel(
     arena: Allocator,
     source: ?ArtifactSource,
@@ -4755,12 +4955,38 @@ fn projectToolResultForModel(
     if (artifacts.len == 0) return content.projectForModel(arena, parts);
     var text_out: std.ArrayList(u8) = .empty;
     var images: std.ArrayList(content.Image) = .empty;
-    for (parts, 0..) |part, index| {
-        if (!part.audience.model()) continue;
+    var next_index: u32 = 0;
+    try projectToolResultParts(arena, source, parts, artifacts, &next_index, &text_out, &images, 0);
+    return .{
+        .text = try text_out.toOwnedSlice(arena),
+        .images = try images.toOwnedSlice(arena),
+    };
+}
+
+fn projectToolResultParts(
+    arena: Allocator,
+    source: ?ArtifactSource,
+    parts: content.Body,
+    artifacts: []const ToolResult.PartArtifact,
+    next_index: *u32,
+    text_out: *std.ArrayList(u8),
+    images: *std.ArrayList(content.Image),
+    depth: usize,
+) Allocator.Error!void {
+    if (depth >= content.max_depth) return;
+    for (parts) |part| {
+        const index = next_index.*;
+        next_index.* +|= 1;
+        if (!part.audience.model()) {
+            if (part.parts.len > 0) next_index.* +|= countBodyParts(part.parts, depth + 1);
+            continue;
+        }
         const part_art: ?ToolResult.PartArtifact = for (artifacts) |art| {
             if (art.part == index) break art;
         } else null;
-        const single = try content.projectForModel(arena, (&part)[0..1]);
+        var leaf = part;
+        leaf.parts = &.{};
+        const single = try content.projectForModel(arena, (&leaf)[0..1]);
         if (single.images.len > 0) {
             try images.appendSlice(arena, single.images);
         } else if (part_art) |art| {
@@ -4781,11 +5007,10 @@ fn projectToolResultForModel(
         } else {
             try text_out.appendSlice(arena, single.text);
         }
+        if (part.parts.len > 0) {
+            try projectToolResultParts(arena, source, part.parts, artifacts, next_index, text_out, images, depth + 1);
+        }
     }
-    return .{
-        .text = try text_out.toOwnedSlice(arena),
-        .images = try images.toOwnedSlice(arena),
-    };
 }
 
 /// Hydrates image artifacts on a `User` record into owned base64 `content.Image`s.
@@ -4842,13 +5067,33 @@ pub fn hydrateToolResultParts(
     session_id: []const u8,
     record: *const ToolResult,
 ) Allocator.Error![]content.Part {
+    var next_index: u32 = 0;
+    return hydrateToolResultPartsDepth(gpa, io, dir, session_id, record.parts, record.artifacts, &next_index, 0);
+}
+
+fn hydrateToolResultPartsDepth(
+    gpa: Allocator,
+    io: ?Io,
+    dir: ?Io.Dir,
+    session_id: []const u8,
+    source_parts: content.Body,
+    artifacts: []const ToolResult.PartArtifact,
+    next_index: *u32,
+    depth: usize,
+) Allocator.Error![]content.Part {
+    if (source_parts.len == 0 or depth >= content.max_depth) return &.{};
     var parts: std.ArrayList(content.Part) = .empty;
     errdefer {
         for (parts.items) |p| deep.deinit(gpa, p);
         parts.deinit(gpa);
     }
-    for (record.parts, 0..) |part, index| {
-        if (!part.audience.ui()) continue;
+    for (source_parts) |part| {
+        const index = next_index.*;
+        next_index.* +|= 1;
+        if (!part.audience.ui()) {
+            if (part.parts.len > 0) next_index.* +|= countBodyParts(part.parts, depth + 1);
+            continue;
+        }
         var entries: std.ArrayList(content.Bundle.Entry) = .empty;
         errdefer {
             for (entries.items) |e| {
@@ -4865,7 +5110,7 @@ pub fn hydrateToolResultParts(
             try entries.append(gpa, .{ .mime = mime, .value = value });
         }
         if (io != null and dir != null) {
-            for (record.artifacts) |art| {
+            for (artifacts) |art| {
                 if (art.part != index) continue;
                 const raw = (try readArtifactOrNull(
                     gpa,
@@ -4884,7 +5129,17 @@ pub fn hydrateToolResultParts(
                 try entries.append(gpa, .{ .mime = mime, .value = .{ .text = b64 } });
             }
         }
-        if (entries.items.len == 0 and part.heading() == null) {
+        const children = if (part.parts.len > 0)
+            try hydrateToolResultPartsDepth(gpa, io, dir, session_id, part.parts, artifacts, next_index, depth + 1)
+        else
+            &.{};
+        errdefer content.deinitBody(gpa, children);
+        if (entries.items.len == 0 and part.heading() == null and part.actions.len == 0 and children.len == 0) {
+            content.deinitBody(gpa, children);
+            for (entries.items) |e| {
+                gpa.free(e.mime);
+                e.value.deinit(gpa);
+            }
             entries.deinit(gpa);
             continue;
         }
@@ -4892,9 +5147,11 @@ pub fn hydrateToolResultParts(
         var head = part;
         head.audience = .both;
         head.bundle = .{};
+        head.parts = &.{};
         var owned = try head.dupe(gpa);
         errdefer owned.deinit(gpa);
         owned.bundle = .{ .entries = try entries.toOwnedSlice(gpa) };
+        owned.parts = children;
         parts.appendAssumeCapacity(owned);
     }
     return parts.toOwnedSlice(gpa);
@@ -7704,4 +7961,44 @@ test "HistoryIndex handles reordered JSON keys, legacy user.from posts, crash da
     try testing.expectEqual(@as(usize, 2), mem_tail.total);
     try testing.expectEqual(@as(usize, 1), mem_tail.entries.len);
     try testing.expectEqualStrings("mem two", mem_tail.entries[0].body.user.text);
+}
+
+test "Display.Part JSON decode rejects parts nested deeper than max_depth" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const buildNested = struct {
+        fn build(alloc: Allocator, levels: usize) ![]const u8 {
+            var buf: std.ArrayList(u8) = .empty;
+            for (0..levels) |i| {
+                if (i > 0) try buf.appendSlice(alloc, ",\"parts\":[");
+                try buf.appendSlice(alloc, "{\"caption\":\"x\"");
+            }
+            for (0..levels) |i| {
+                if (i > 0) try buf.append(alloc, ']');
+                try buf.append(alloc, '}');
+            }
+            return buf.items;
+        }
+    }.build;
+
+    const ok_json = try buildNested(arena, content.max_depth);
+    const parsed_ok = try std.json.parseFromSliceLeaky(Display.Part, arena, ok_json, .{});
+    try testing.expectEqualStrings("x", parsed_ok.caption.?);
+    const val_ok = try std.json.parseFromSliceLeaky(std.json.Value, arena, ok_json, .{});
+    const parsed_val_ok = try std.json.parseFromValueLeaky(Display.Part, arena, val_ok, .{});
+    try testing.expectEqualStrings("x", parsed_val_ok.caption.?);
+
+    const deep_json = try buildNested(arena, content.max_depth + 1);
+    try testing.expectError(
+        error.UnexpectedToken,
+        std.json.parseFromSliceLeaky(Display.Part, arena, deep_json, .{}),
+    );
+    const val_deep = try std.json.parseFromSliceLeaky(std.json.Value, arena, deep_json, .{});
+    try testing.expectError(
+        error.UnexpectedToken,
+        std.json.parseFromValueLeaky(Display.Part, arena, val_deep, .{}),
+    );
 }

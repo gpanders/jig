@@ -3496,7 +3496,7 @@ test "a group renders only the chevron icon" {
     try testing.expectEqual(@as(usize, 1), image_cols);
 }
 
-test "surface with nested level 1 foldable image/png part renders Picture inline under its section" {
+test "surface with nested foldable image/png part renders Picture inline under its section" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -3505,8 +3505,7 @@ test "surface with nested level 1 foldable image/png part renders Picture inline
     var owned: transcripts.Transcript = .init(testing.allocator);
     defer owned.deinit();
 
-    var nested_img = try ui_content.imagePart(arena, tui_images.mime_png, tui_images.test_png, "Nested diagram");
-    nested_img.level = 1;
+    const nested_img = try ui_content.imagePart(arena, tui_images.mime_png, tui_images.test_png, "Nested diagram");
     const parts = [_]ui_content.Part{
         .{
             .title = .{ .text = "Overview" },
@@ -3516,8 +3515,8 @@ test "surface with nested level 1 foldable image/png part renders Picture inline
             .title = .{ .text = "Architecture" },
             .fold = .expanded,
             .id = "arch",
+            .parts = &.{nested_img},
         },
-        nested_img,
     };
     owned.setSurface("Design", &parts);
     try testing.expectEqual(@as(usize, 1), owned.items.items.len);

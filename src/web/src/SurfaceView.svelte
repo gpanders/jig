@@ -15,7 +15,7 @@
   const nodes = $derived(surface ? partTree(surface.parts) : []);
   const hasData = $derived(surface != null && surface.data !== undefined && surface.data !== null);
   const singleFrame = $derived.by(() => {
-    if (surface?.parts.length !== 1 || nodes[0].foldable) return false;
+    if (surface?.parts.length !== 1 || nodes[0].foldable || nodes[0].children.length > 0) return false;
     const part = surface.parts[0];
     const view = bundleView(part.bundle ?? {}, true, part.file);
     return view != null && "frame" in view;

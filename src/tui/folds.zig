@@ -12,8 +12,10 @@ pub const Key = u64;
 
 /// A part's place in the outline of its body.
 pub const Node = struct {
-    /// The part's index in the flat body.
+    /// Pre-order DFS index of the part in its body.
     index: usize,
+    /// Pointer to the part in its body.
+    part: *const content.Part,
     key: Key,
     /// The number of parts that contain this part.
     depth: u16,
@@ -25,51 +27,76 @@ pub const Node = struct {
     shown: bool,
 };
 
-/// Visits each part of a body in order.
+/// Visits each part of a body in pre-order depth-first order.
 pub const Walk = struct {
     body: content.Body,
     /// The user's choices. Null opens every part.
     folds: ?*const Folds,
     /// Separates the keys of bodies that share a `Folds`.
     root: Key = 0,
-    index: usize = 0,
-    root_children: u32 = 0,
+    started: bool = false,
+    next_index: usize = 0,
     stack: [max_depth]Frame = undefined,
     depth: u16 = 0,
 
-    const max_depth = std.math.maxInt(u8) + 1;
-    const Frame = struct { level: u8, key: Key, children: u32, shows_children: bool };
+    const max_depth = content.max_depth;
+    const Frame = struct {
+        parts: []const content.Part,
+        pos: usize,
+        parent_key: Key,
+        shows_children: bool,
+    };
 
     pub fn next(self: *Walk) ?Node {
-        if (self.index >= self.body.len) return null;
-        const part = &self.body[self.index];
-        while (self.depth > 0 and self.stack[self.depth - 1].level >= part.level) self.depth -= 1;
-        const parent: ?*Frame = if (self.depth > 0) &self.stack[self.depth - 1] else null;
-        const siblings = if (parent) |frame| &frame.children else &self.root_children;
-        const shown = if (parent) |frame| frame.shows_children else true;
-        const key = keyOf(if (parent) |frame| frame.key else self.root, part.id, siblings.*);
-        siblings.* += 1;
+        if (!self.started) {
+            self.started = true;
+            if (self.body.len == 0) return null;
+            self.stack[0] = .{
+                .parts = self.body,
+                .pos = 0,
+                .parent_key = self.root,
+                .shows_children = true,
+            };
+            self.depth = 1;
+        }
+        while (self.depth > 0) {
+            const top = &self.stack[self.depth - 1];
+            if (top.pos >= top.parts.len) {
+                self.depth -= 1;
+                continue;
+            }
+            const sibling_pos: u32 = @intCast(top.pos);
+            const part = &top.parts[top.pos];
+            top.pos += 1;
 
-        const foldable = canFold(self.body, self.index);
-        const open = if (!foldable) true else if (self.folds) |folds| folds.isOpen(key, part.fold) else true;
-        const node: Node = .{
-            .index = self.index,
-            .key = key,
-            .depth = self.depth,
-            .foldable = foldable,
-            .open = open,
-            .shown = shown,
-        };
-        std.debug.assert(self.depth < max_depth);
-        self.stack[self.depth] = .{
-            .level = part.level,
-            .key = key,
-            .children = 0,
-            .shows_children = shown and open,
-        };
-        self.depth += 1;
-        self.index += 1;
-        return node;
+            const part_depth = self.depth - 1;
+            const shown = top.shows_children;
+            const key = keyOf(top.parent_key, part.id, sibling_pos);
+            const foldable = canFoldPart(part);
+            const open = if (!foldable) true else if (self.folds) |folds| folds.isOpen(key, part.fold) else true;
+            const index = self.next_index;
+            self.next_index += 1;
+
+            if (part.parts.len > 0 and self.depth < max_depth) {
+                self.stack[self.depth] = .{
+                    .parts = part.parts,
+                    .pos = 0,
+                    .parent_key = key,
+                    .shows_children = shown and open,
+                };
+                self.depth += 1;
+            }
+            return .{
+                .index = index,
+                .part = part,
+                .key = key,
+                .depth = part_depth,
+                .foldable = foldable,
+                .open = open,
+                .shown = shown,
+            };
+        }
+        return null;
     }
 };
 
@@ -84,22 +111,18 @@ fn keyOf(parent: Key, id: ?[]const u8, position: u32) Key {
     return hasher.final();
 }
 
-fn canFold(body: content.Body, index: usize) bool {
-    const part = &body[index];
+/// Reports whether `part` can be folded by the user.
+pub fn canFoldPart(part: *const content.Part) bool {
     if (part.fold == null or part.heading() == null) return false;
-    return part.bundle.entries.len > 0 or subtreeEnd(body, index) > index + 1;
-}
-
-/// The index after the last part that the part at `index` contains.
-pub fn subtreeEnd(body: content.Body, index: usize) usize {
-    var end = index + 1;
-    while (end < body.len and body[end].level > body[index].level) end += 1;
-    return end;
+    return part.bundle.entries.len > 0 or part.parts.len > 0;
 }
 
 /// Whether the user can open and close a part of `body`.
 pub fn anyFoldable(body: content.Body) bool {
-    for (0..body.len) |index| if (canFold(body, index)) return true;
+    var walk: Walk = .{ .body = body, .folds = null };
+    while (walk.next()) |node| {
+        if (node.foldable) return true;
+    }
     return false;
 }
 
@@ -142,26 +165,34 @@ pub const Folds = struct {
 
 const testing = std.testing;
 
-fn textPart(title: []const u8, fold: ?content.Part.Fold, id: ?[]const u8, level: u8, text: []const u8) content.Part {
+fn textPart(
+    title: []const u8,
+    fold: ?content.Part.Fold,
+    id: ?[]const u8,
+    text: []const u8,
+    children: []const content.Part,
+) content.Part {
     return .{
         .title = if (title.len > 0) .{ .text = title } else null,
         .fold = fold,
         .id = id,
-        .level = level,
         .bundle = if (text.len > 0)
             .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "x" } }} }
         else
             .{},
+        .parts = children,
     };
 }
 
 test "a closed part hides the parts it contains, which keep their own state" {
     const gpa = testing.allocator;
+    const src_children = [_]content.Part{
+        textPart("a.zig", .collapsed, "a", "x", &.{}),
+        textPart("b.zig", .expanded, "b", "x", &.{}),
+    };
     const body = [_]content.Part{
-        textPart("src", .expanded, "src", 0, ""),
-        textPart("a.zig", .collapsed, "a", 1, "x"),
-        textPart("b.zig", .expanded, "b", 1, "x"),
-        textPart("docs", null, "docs", 0, "x"),
+        textPart("src", .expanded, "src", "", &src_children),
+        textPart("docs", null, "docs", "x", &.{}),
     };
     var folds: Folds = .empty;
     defer folds.deinit(gpa);
@@ -172,6 +203,7 @@ test "a closed part hides the parts it contains, which keep their own state" {
     try testing.expect(src.foldable and src.open and src.shown);
     try testing.expect(a.foldable and !a.open and a.shown);
     try testing.expectEqual(@as(u16, 1), a.depth);
+    try testing.expectEqual(@as(usize, 1), a.index);
 
     try folds.set(gpa, a.key, true);
     try folds.set(gpa, src.key, false);
@@ -188,11 +220,11 @@ test "a choice follows a part's id when parts move and is dropped when the part 
     const gpa = testing.allocator;
     var folds: Folds = .empty;
     defer folds.deinit(gpa);
-    const one = [_]content.Part{textPart("b", .collapsed, "b", 0, "x")};
+    const one = [_]content.Part{textPart("b", .collapsed, "b", "x", &.{})};
     var walk: Walk = .{ .body = &one, .folds = &folds };
     try folds.set(gpa, walk.next().?.key, true);
 
-    const two = [_]content.Part{ textPart("a", .collapsed, "a", 0, "x"), one[0] };
+    const two = [_]content.Part{ textPart("a", .collapsed, "a", "x", &.{}), one[0] };
     folds.retain(gpa, &two, 0);
     walk = .{ .body = &two, .folds = &folds };
     try testing.expect(!walk.next().?.open);
@@ -205,8 +237,26 @@ test "a choice follows a part's id when parts move and is dropped when the part 
 }
 
 test "a part with fold and nothing under its title does not fold" {
-    const body = [_]content.Part{textPart("empty", .collapsed, null, 0, "")};
+    const body = [_]content.Part{textPart("empty", .collapsed, null, "", &.{})};
     var walk: Walk = .{ .body = &body, .folds = null };
     try testing.expect(!walk.next().?.foldable);
     try testing.expect(!anyFoldable(&body));
+}
+
+test "Walk stops at content.max_depth levels" {
+    var nodes: [content.max_depth + 2]content.Part = undefined;
+    var i: usize = nodes.len;
+    while (i > 0) {
+        i -= 1;
+        nodes[i] = textPart("lvl", null, null, "x", if (i + 1 < nodes.len) nodes[i + 1 .. i + 2] else &.{});
+    }
+    var walk: Walk = .{ .body = nodes[0..1], .folds = null };
+    var count: usize = 0;
+    var deepest: u16 = 0;
+    while (walk.next()) |node| {
+        count += 1;
+        deepest = node.depth;
+    }
+    try testing.expectEqual(content.max_depth, count);
+    try testing.expectEqual(@as(u16, content.max_depth - 1), deepest);
 }

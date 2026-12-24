@@ -5,11 +5,13 @@ const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
+const Latch = @import("../base/Latch.zig");
 const Locked = @import("../base/locked.zig").Locked;
 const content = @import("../protocol/content.zig");
 const protocol = @import("../protocol/protocol.zig");
 const Journal = @import("../session/Journal.zig");
-const Registry = @import("../tools/registry.zig").Registry;
+const registry = @import("../tools/registry.zig");
+const Registry = registry.Registry;
 const tools = @import("../tools/tools.zig");
 const Core = @import("core.zig").Core;
 const Session = @import("Session.zig");
@@ -333,31 +335,58 @@ pub fn prepare(
     body: protocol.Body,
 ) Allocator.Error!Prepared {
     if (reg.converters.len == 0 or body.len == 0) return .{ .parts = body };
+    var missing: std.ArrayList(Pending) = .empty;
+    const res = try self.prepareParts(arena, reg, body, &missing, 0);
+    return .{ .parts = res.parts, .missing = missing.items };
+}
+
+const PreparedSlice = struct {
+    parts: protocol.Body,
+    changed: bool,
+};
+
+fn prepareParts(
+    self: *SurfaceConverter,
+    arena: Allocator,
+    reg: *const Registry,
+    body: protocol.Body,
+    missing: *std.ArrayList(Pending),
+    depth: usize,
+) Allocator.Error!PreparedSlice {
+    if (body.len == 0 or depth >= content.max_depth) return .{ .parts = body, .changed = false };
     const hits = try arena.alloc(?Cached, body.len);
     @memset(hits, null);
-    var missing: std.ArrayList(Pending) = .empty;
-    var any_hit = false;
+    const child_slices = try arena.alloc(protocol.Body, body.len);
+    var any_change = false;
 
     for (body, 0..) |part, idx| {
-        const candidate = (try findConvertibleEntry(arena, reg, part.bundle)) orelse continue;
-        if (try self.lookup(arena, candidate.source_mime, candidate.digest)) |cached| {
-            hits[idx] = cached;
-            any_hit = true;
-            continue;
+        if (try findConvertibleEntry(arena, reg, part.bundle)) |candidate| {
+            if (try self.lookup(arena, candidate.source_mime, candidate.digest)) |cached| {
+                hits[idx] = cached;
+                any_change = true;
+            } else if (!containsPending(missing.items, candidate.source_mime, candidate.digest)) {
+                try missing.append(arena, candidate);
+            }
         }
-        if (!containsPending(missing.items, candidate.source_mime, candidate.digest)) {
-            try missing.append(arena, candidate);
+        if (part.parts.len > 0) {
+            const sub = try self.prepareParts(arena, reg, part.parts, missing, depth + 1);
+            child_slices[idx] = sub.parts;
+            if (sub.changed) any_change = true;
+        } else {
+            child_slices[idx] = part.parts;
         }
     }
-    if (!any_hit) return .{ .parts = body, .missing = missing.items };
+    if (!any_change) return .{ .parts = body, .changed = false };
 
     const patched = try arena.alloc(content.Part, body.len);
-    for (body, hits, patched) |part, maybe_hit, *dst| {
+    for (body, hits, child_slices, patched) |part, maybe_hit, children, *dst| {
         dst.* = part;
-        const hit = maybe_hit orelse continue;
-        dst.bundle = try appendBundleEntry(arena, part.bundle, hit.mime, hit.value);
+        dst.parts = children;
+        if (maybe_hit) |hit| {
+            dst.bundle = try appendBundleEntry(arena, part.bundle, hit.mime, hit.value);
+        }
     }
-    return .{ .parts = patched, .missing = missing.items };
+    return .{ .parts = patched, .changed = true };
 }
 
 /// Schedules background conversion tasks for `missing` after `surface_id` has been committed.
@@ -415,7 +444,7 @@ pub fn schedule(
     }
 }
 
-/// Patched body plus per-part mask of parts that received the converted entry.
+/// Patched body plus pre-order DFS per-part mask of parts that received the converted entry.
 pub const PatchedBody = struct {
     parts: protocol.Body,
     patched: []const bool,
@@ -431,19 +460,49 @@ pub fn patchBody(
     target_mime: []const u8,
     wire_value: []const u8,
 ) Allocator.Error!?PatchedBody {
+    var flags: std.ArrayList(bool) = .empty;
     var matched_any = false;
+    const out = try patchParts(arena, body, source_mime, digest, target_mime, wire_value, &flags, &matched_any, 0);
+    return if (matched_any) .{ .parts = out, .patched = flags.items } else null;
+}
+
+fn patchParts(
+    arena: Allocator,
+    body: protocol.Body,
+    source_mime: []const u8,
+    digest: Digest,
+    target_mime: []const u8,
+    wire_value: []const u8,
+    flags: *std.ArrayList(bool),
+    matched_any: *bool,
+    depth: usize,
+) Allocator.Error!protocol.Body {
+    if (body.len == 0 or depth >= content.max_depth) return body;
     const out = try arena.alloc(content.Part, body.len);
-    const flags = try arena.alloc(bool, body.len);
-    @memset(flags, false);
-    for (body, out, flags) |part, *dst, *flag| {
+    for (body, out) |part, *dst| {
         dst.* = part;
-        if (hasTargetSibling(part.bundle)) continue;
-        if (!try bundleMatches(arena, part.bundle, source_mime, digest)) continue;
-        dst.bundle = try appendBundleEntry(arena, part.bundle, target_mime, wire_value);
-        flag.* = true;
-        matched_any = true;
+        const flag_idx = flags.items.len;
+        try flags.append(arena, false);
+        if (!hasTargetSibling(part.bundle) and try bundleMatches(arena, part.bundle, source_mime, digest)) {
+            dst.bundle = try appendBundleEntry(arena, part.bundle, target_mime, wire_value);
+            flags.items[flag_idx] = true;
+            matched_any.* = true;
+        }
+        if (part.parts.len > 0) {
+            dst.parts = try patchParts(
+                arena,
+                part.parts,
+                source_mime,
+                digest,
+                target_mime,
+                wire_value,
+                flags,
+                matched_any,
+                depth + 1,
+            );
+        }
     }
-    return if (matched_any) .{ .parts = out, .patched = flags } else null;
+    return out;
 }
 
 fn lookup(self: *SurfaceConverter, arena: Allocator, source_mime: []const u8, digest: Digest) Allocator.Error!?Cached {
@@ -782,4 +841,83 @@ test "SurfaceConverter cache evicts least-recently-used entries at max_cache_ent
     try testing.expectEqual(@as(?Cached, null), try converter.lookup(arena, content.mime_svg, sha256("svg-1")));
     const extra = (try converter.lookup(arena, content.mime_svg, sha256("svg-extra"))).?;
     try testing.expectEqualStrings("EXTRA", extra.value);
+}
+
+test "SurfaceConverter prepare and patchBody traverse nested Part.parts" {
+    var converter: SurfaceConverter = .init(testing.allocator, testing.io);
+    defer converter.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const svg_cached = "<svg id=\"cached\"/>";
+    const svg_missing = "<svg id=\"missing\"/>";
+    {
+        const guard = converter.state.lock(testing.io);
+        defer guard.unlock(testing.io);
+        try guard.value.putCache(
+            testing.allocator,
+            content.mime_svg,
+            sha256(svg_cached),
+            "image/png",
+            "CACHEDPNG",
+        );
+    }
+
+    const DummyConverter = struct {
+        fn run(
+            _: ?*anyopaque,
+            _: Allocator,
+            _: tools.Context.Metadata,
+            _: registry.Converter.Input,
+            _: ?*const Latch,
+            _: *registry.Diagnostics,
+        ) anyerror!?registry.Converter.Output {
+            return null;
+        }
+    };
+    var builder: Registry.Builder = try .init(arena);
+    try builder.converter(.{
+        .name = "svg-to-png",
+        .from = &.{content.mime_svg},
+        .to = "image/png",
+        .execute = DummyConverter.run,
+    });
+    const reg = builder.registry();
+
+    const nested_body = [_]content.Part{.{
+        .title = .{ .text = "Group" },
+        .parts = &.{
+            .{
+                .title = .{ .text = "Cached child" },
+                .bundle = .{ .entries = &.{
+                    .{ .mime = content.mime_svg, .value = .{ .text = svg_cached } },
+                } },
+            },
+            .{
+                .title = .{ .text = "Missing child" },
+                .bundle = .{ .entries = &.{
+                    .{ .mime = content.mime_svg, .value = .{ .text = svg_missing } },
+                } },
+            },
+        },
+    }};
+
+    const prep = try converter.prepare(arena, &reg, &nested_body);
+    try testing.expectEqual(@as(usize, 1), prep.missing.len);
+    try testing.expectEqualStrings(svg_missing, prep.missing[0].raw_bytes);
+    try testing.expectEqualStrings("CACHEDPNG", prep.parts[0].parts[0].bundle.get("image/png").?.text);
+    try testing.expectEqual(@as(?content.Bundle.Value, null), prep.parts[0].parts[1].bundle.get("image/png"));
+
+    const patched = (try patchBody(
+        arena,
+        prep.parts,
+        content.mime_svg,
+        sha256(svg_missing),
+        "image/png",
+        "PATCHEDPNG",
+    )).?;
+    try testing.expectEqualSlices(bool, &.{ false, false, true }, patched.patched);
+    try testing.expectEqualStrings("PATCHEDPNG", patched.parts[0].parts[1].bundle.get("image/png").?.text);
 }

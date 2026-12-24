@@ -684,7 +684,7 @@ pub const Transcript = struct {
         for (sources) |source| {
             var walk: folding.Walk = .{ .body = source.body, .folds = null, .root = source.root };
             while (walk.next()) |node| {
-                if (node.key == key) return source.body[node.index..folding.subtreeEnd(source.body, node.index)];
+                if (node.key == key) return node.part[0..1];
             }
         }
         return &.{};
@@ -1021,11 +1021,12 @@ pub const Transcript = struct {
     fn pictures(self: *Transcript, body: ui_content.Body) std.mem.Allocator.Error![]const images.Picture {
         var found: std.ArrayList(images.Picture) = .empty;
         errdefer found.deinit(self.gpa);
-        for (body, 0..) |part, index| {
-            const value = part.bundle.get(images.mime_png) orelse continue;
+        var walk: folding.Walk = .{ .body = body, .folds = null };
+        while (walk.next()) |node| {
+            const value = node.part.bundle.get(images.mime_png) orelse continue;
             if (value != .text) continue;
             var picture = try self.images.add(self.gpa, value.text) orelse continue;
-            picture.part = @intCast(index);
+            picture.part = @intCast(node.index);
             try found.append(self.gpa, picture);
         }
         return found.toOwnedSlice(self.gpa);

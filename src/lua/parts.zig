@@ -1,4 +1,4 @@
-//! Converts between nested `jig.Part` tables and the flat parts of a body.
+//! Converts between nested `jig.Part` tables and protocol `content.Body` trees.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -10,7 +10,8 @@ const State = lua.State;
 const lua_ui = @import("ui.zig");
 
 /// The most levels that parts can nest.
-pub const max_levels = 16;
+pub const max_levels = content.max_depth;
+
 /// The most actions a single part can declare.
 pub const max_actions = 16;
 /// Maximum byte length of a part action's optional `label`.
@@ -44,16 +45,12 @@ pub fn isList(state: State, index: c_int) bool {
 
 /// Reads the `jig.Part` list at `index` into `arena`. Raises on an invalid part.
 pub fn read(state: State, arena: Allocator, index: c_int, who: []const u8) content.Body {
-    var out: std.ArrayList(Part) = .empty;
-    readSiblings(state, arena, c.lua_absindex(state, index), who, 0, &out);
-    return out.items;
+    return readSiblings(state, arena, c.lua_absindex(state, index), who, 0);
 }
 
 /// Pushes `body` as a `jig.Part` list.
 pub fn push(state: State, arena: Allocator, body: content.Body) void {
-    var next: usize = 0;
-    pushSiblings(state, arena, body, &next, null);
-    std.debug.assert(next == body.len);
+    pushSiblings(state, arena, body, 0);
 }
 
 fn readSiblings(
@@ -61,34 +58,34 @@ fn readSiblings(
     arena: Allocator,
     list: c_int,
     who: []const u8,
-    level: u8,
-    out: *std.ArrayList(Part),
-) void {
-    if (level == max_levels) {
+    depth: usize,
+) []const Part {
+    if (depth == max_levels) {
         lua.raise(state, "{s}: parts are nested more than {d} levels deep", .{ who, max_levels });
     }
     c.luaL_checkstack(state, 8, "parts are nested too deep");
     var ids: std.array_hash_map.String(void) = .empty;
+    var out: std.ArrayList(Part) = .empty;
     for (1..c.lua_rawlen(state, list) + 1) |number| {
         if (c.lua_rawgeti(state, list, @intCast(number)) != c.LUA_TTABLE) {
             lua.raise(state, "{s}: a part must be a table", .{who});
         }
         const table = c.lua_gettop(state);
         var part = readContent(state, arena, table, who);
-        part.level = level;
         readHead(state, arena, table, who, &part);
         if (part.id) |id| {
             const entry = ids.getOrPut(arena, id) catch lua.outOfMemory(state);
             if (entry.found_existing) lua.raise(state, "{s}: part id {s} is repeated", .{ who, id });
         }
-        out.append(arena, part) catch lua.outOfMemory(state);
         switch (c.lua_getfield(state, table, "parts")) {
             c.LUA_TNIL => {},
-            c.LUA_TTABLE => readSiblings(state, arena, c.lua_gettop(state), who, level + 1, out),
+            c.LUA_TTABLE => part.parts = readSiblings(state, arena, c.lua_gettop(state), who, depth + 1),
             else => lua.raise(state, "{s}: parts must be a list of parts", .{who}),
         }
+        out.append(arena, part) catch lua.outOfMemory(state);
         c.lua_settop(state, table - 1);
     }
+    return out.items;
 }
 
 /// Reads the title, fold, id, and actions of the part at `table`.
@@ -475,29 +472,25 @@ fn readContent(state: State, arena: Allocator, table: c_int, who: []const u8) Pa
     return part;
 }
 
-fn pushSiblings(state: State, arena: Allocator, body: content.Body, next: *usize, parent: ?u8) void {
+fn pushSiblings(state: State, arena: Allocator, body: content.Body, depth: usize) void {
     c.luaL_checkstack(state, 8, "parts are nested too deep");
-    c.lua_createtable(state, 0, 0);
+    c.lua_createtable(state, @intCast(body.len), 0);
+    if (depth >= max_levels) return;
     const list = c.lua_gettop(state);
-    var count: c.lua_Integer = 0;
-    while (next.* < body.len) {
-        const part = body[next.*];
-        if (parent) |level| if (part.level <= level) return;
-        next.* += 1;
+    for (body, 1..) |part, index| {
         pushPart(state, arena, part);
-        if (next.* < body.len and body[next.*].level > part.level) {
-            pushSiblings(state, arena, body, next, part.level);
+        if (part.parts.len > 0 and depth + 1 < max_levels) {
+            pushSiblings(state, arena, part.parts, depth + 1);
             c.lua_setfield(state, -2, "parts");
         }
-        count += 1;
-        c.lua_rawseti(state, list, count);
+        c.lua_rawseti(state, list, @intCast(index));
     }
 }
 
 fn pushPart(state: State, arena: Allocator, part: Part) void {
     var rest = part;
     rest.title = null;
-    rest.level = 0;
+    rest.parts = &.{};
     const encoded = std.json.Stringify.valueAlloc(arena, rest, .{}) catch lua.outOfMemory(state);
     lua.pushJsonText(state, arena, encoded);
     if (part.bundle.entries.len == 0) {

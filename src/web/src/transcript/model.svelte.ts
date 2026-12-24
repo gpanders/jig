@@ -30,16 +30,22 @@ export function bundlePlainText(bundle: Bundle): string {
   return "";
 }
 
+function collectPartsText(parts: Part[], out: string[], depth: number) {
+  if (depth >= 16) return;
+  for (const { title, bundle = {}, parts: children } of parts) {
+    if (title?.text) out.push(title.text);
+    const diff = bundle["text/x-diff"];
+    const text = (typeof diff === "string" ? diff : bundlePlainText(bundle)).replace(/\n+$/, "");
+    if (text) out.push(text);
+    if (children?.length) collectPartsText(children, out, depth + 1);
+  }
+}
+
 /** The text that `parts` show, with each part's title above it and without trailing newlines. */
 export function partsText(parts: Part[]): string {
-  return parts
-    .flatMap(({ title, bundle = {} }) => {
-      const diff = bundle["text/x-diff"];
-      const text = typeof diff === "string" ? diff : bundlePlainText(bundle);
-      return [title?.text, text.replace(/\n+$/, "")];
-    })
-    .filter(Boolean)
-    .join("\n");
+  const out: string[] = [];
+  collectPartsText(parts, out, 0);
+  return out.join("\n");
 }
 
 /** The text of a call's input, without the notes that follow a typed part such as a command. */

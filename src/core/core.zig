@@ -2749,42 +2749,128 @@ pub const Core = struct {
         written_artifact: *?Journal.Display.Artifact,
         name_buf: *[64]u8,
     ) ![]const Journal.Display.Part {
-        if (existing.len != patched.parts.len) {
-            return self.buildSurfaceJournalParts(arena, patched.parts);
-        }
-        const out = try arena.dupe(Journal.Display.Part, existing);
-        if (self.session_dir) |dir| {
-            const raw = try decodeArtifactPayload(arena, target_mime, wire_value);
-            if (raw) |bytes| {
-                const artifact = written_artifact.* orelse blk: {
-                    const num = self.next_artifact.fetchAdd(1, .monotonic);
-                    const ext = Journal.artifactExt(target_mime);
-                    const name = try std.mem.print(name_buf, "a{d}{s}", .{ num, ext });
-                    try Journal.writeArtifact(self.io, dir, self.id, name, bytes);
-                    const created: Journal.Display.Artifact = .{
-                        .mime = target_mime,
-                        .file = name,
-                        .bytes = bytes.len,
+        var check_idx: usize = 0;
+        var any_patched = false;
+        const matches = journalPartsMatch(
+            existing,
+            patched.parts,
+            patched.patched,
+            &check_idx,
+            &any_patched,
+            0,
+        ) and check_idx == patched.patched.len;
+        if (!matches) return self.buildSurfaceJournalParts(arena, patched.parts);
+
+        var artifact_to_attach: ?Journal.Display.Artifact = null;
+        if (any_patched) {
+            if (self.session_dir) |dir| {
+                const raw = try decodeArtifactPayload(arena, target_mime, wire_value);
+                if (raw) |bytes| {
+                    const artifact = written_artifact.* orelse blk: {
+                        const num = self.next_artifact.fetchAdd(1, .monotonic);
+                        const ext = Journal.artifactExt(target_mime);
+                        const name = try std.mem.print(name_buf, "a{d}{s}", .{ num, ext });
+                        try Journal.writeArtifact(self.io, dir, self.id, name, bytes);
+                        const created: Journal.Display.Artifact = .{
+                            .mime = target_mime,
+                            .file = name,
+                            .bytes = bytes.len,
+                        };
+                        written_artifact.* = created;
+                        break :blk created;
                     };
-                    written_artifact.* = created;
-                    break :blk created;
-                };
-                for (out, patched.patched) |*jpart, was_patched| {
-                    if (!was_patched) continue;
-                    const arts = try arena.alloc(Journal.Display.Artifact, jpart.artifacts.len + 1);
-                    @memcpy(arts[0..jpart.artifacts.len], jpart.artifacts);
-                    arts[jpart.artifacts.len] = artifact;
-                    jpart.artifacts = arts;
+                    artifact_to_attach = artifact;
                 }
-                return out;
             }
         }
-        for (out, patched.patched) |*jpart, was_patched| {
-            if (!was_patched) continue;
-            const entries = try arena.alloc(ui_content.Bundle.Entry, jpart.bundle.entries.len + 1);
-            @memcpy(entries[0..jpart.bundle.entries.len], jpart.bundle.entries);
-            entries[jpart.bundle.entries.len] = .{ .mime = target_mime, .value = .{ .text = wire_value } };
-            jpart.bundle = .{ .entries = entries };
+        var flag_idx: usize = 0;
+        const updated = try patchJournalPartSlice(
+            arena,
+            existing,
+            patched.parts,
+            patched.patched,
+            &flag_idx,
+            artifact_to_attach,
+            target_mime,
+            wire_value,
+            0,
+        );
+        if (updated) |parts| {
+            if (flag_idx == patched.patched.len) return parts;
+        }
+        return self.buildSurfaceJournalParts(arena, patched.parts);
+    }
+
+    fn journalPartsMatch(
+        existing: []const Journal.Display.Part,
+        target: protocol.Body,
+        flags: []const bool,
+        flag_idx: *usize,
+        any_patched: *bool,
+        depth: usize,
+    ) bool {
+        if (existing.len != target.len) return false;
+        if (depth >= ui_content.max_depth) return true;
+        for (existing, target) |jpart, tpart| {
+            if (flag_idx.* >= flags.len) return false;
+            if (flags[flag_idx.*]) any_patched.* = true;
+            flag_idx.* += 1;
+            if (jpart.parts.len != tpart.parts.len) return false;
+            if (jpart.parts.len > 0) {
+                if (!journalPartsMatch(jpart.parts, tpart.parts, flags, flag_idx, any_patched, depth + 1)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    fn patchJournalPartSlice(
+        arena: std.mem.Allocator,
+        existing: []const Journal.Display.Part,
+        target: protocol.Body,
+        flags: []const bool,
+        flag_idx: *usize,
+        artifact: ?Journal.Display.Artifact,
+        target_mime: []const u8,
+        wire_value: []const u8,
+        depth: usize,
+    ) std.mem.Allocator.Error!?[]const Journal.Display.Part {
+        if (existing.len != target.len) return null;
+        if (depth >= ui_content.max_depth) return existing;
+        if (existing.len == 0) return &.{};
+        const out = try arena.dupe(Journal.Display.Part, existing);
+        for (out, target) |*jpart, tpart| {
+            if (flag_idx.* >= flags.len) return null;
+            const was_patched = flags[flag_idx.*];
+            flag_idx.* += 1;
+            if (was_patched) {
+                if (artifact) |art| {
+                    const arts = try arena.alloc(Journal.Display.Artifact, jpart.artifacts.len + 1);
+                    @memcpy(arts[0..jpart.artifacts.len], jpart.artifacts);
+                    arts[jpart.artifacts.len] = art;
+                    jpart.artifacts = arts;
+                } else {
+                    const entries = try arena.alloc(ui_content.Bundle.Entry, jpart.bundle.entries.len + 1);
+                    @memcpy(entries[0..jpart.bundle.entries.len], jpart.bundle.entries);
+                    entries[jpart.bundle.entries.len] = .{ .mime = target_mime, .value = .{ .text = wire_value } };
+                    jpart.bundle = .{ .entries = entries };
+                }
+            }
+            if (jpart.parts.len != tpart.parts.len) return null;
+            if (jpart.parts.len > 0) {
+                jpart.parts = (try patchJournalPartSlice(
+                    arena,
+                    jpart.parts,
+                    tpart.parts,
+                    flags,
+                    flag_idx,
+                    artifact,
+                    target_mime,
+                    wire_value,
+                    depth + 1,
+                )) orelse return null;
+            }
         }
         return out;
     }
@@ -2844,17 +2930,31 @@ pub const Core = struct {
         arena: std.mem.Allocator,
         body: protocol.Body,
     ) ![]const Journal.Display.Part {
+        return self.buildSurfaceJournalPartsDepth(arena, body, 0);
+    }
+
+    fn buildSurfaceJournalPartsDepth(
+        self: *Core,
+        arena: std.mem.Allocator,
+        body: protocol.Body,
+        depth: usize,
+    ) ![]const Journal.Display.Part {
+        if (body.len == 0 or depth >= ui_content.max_depth) return &.{};
         var out: std.ArrayList(Journal.Display.Part) = .empty;
         for (body) |part| {
+            const children = if (part.parts.len > 0)
+                try self.buildSurfaceJournalPartsDepth(arena, part.parts, depth + 1)
+            else
+                &.{};
             const dir = self.session_dir orelse {
                 try out.append(arena, .{
                     .title = part.title,
                     .fold = part.fold,
                     .id = part.id,
-                    .level = part.level,
                     .file = part.file,
                     .actions = part.actions,
                     .bundle = part.bundle,
+                    .parts = children,
                 });
                 continue;
             };
@@ -2880,11 +2980,11 @@ pub const Core = struct {
                 .title = part.title,
                 .fold = part.fold,
                 .id = part.id,
-                .level = part.level,
                 .file = part.file,
                 .actions = part.actions,
                 .bundle = .{ .entries = inline_entries.items },
                 .artifacts = artifacts.items,
+                .parts = children,
             });
         }
         return out.items;
@@ -2916,6 +3016,17 @@ pub const Core = struct {
         return out.items;
     }
 
+    fn bodyHasSupportedImage(parts: ui_content.Body, depth: usize) bool {
+        if (depth >= ui_content.max_depth) return false;
+        for (parts) |part| {
+            for (part.bundle.entries) |entry| {
+                if (entry.value == .text and ui_content.isSupportedImageType(entry.mime)) return true;
+            }
+            if (part.parts.len > 0 and bodyHasSupportedImage(part.parts, depth + 1)) return true;
+        }
+        return false;
+    }
+
     /// Writes supported image entries in `parts` to `<session>/artifacts/` and
     /// returns stripped parts paired with artifact references.
     pub fn externalizeToolResultParts(
@@ -2924,20 +3035,28 @@ pub const Core = struct {
         parts: ui_content.Body,
     ) std.mem.Allocator.Error!ExternalizedParts {
         const dir = self.session_dir orelse return .{ .parts = parts };
-        var has_image = false;
-        outer: for (parts) |part| {
-            for (part.bundle.entries) |entry| {
-                if (entry.value == .text and ui_content.isSupportedImageType(entry.mime)) {
-                    has_image = true;
-                    break :outer;
-                }
-            }
-        }
-        if (!has_image) return .{ .parts = parts };
+        if (!bodyHasSupportedImage(parts, 0)) return .{ .parts = parts };
 
-        var out_parts: std.ArrayList(ui_content.Part) = .empty;
         var artifacts: std.ArrayList(Journal.ToolResult.PartArtifact) = .empty;
-        for (parts, 0..) |part, part_idx| {
+        var next_idx: u32 = 0;
+        const out_parts = try self.externalizePartsDepth(arena, dir, parts, &next_idx, &artifacts, 0);
+        return .{ .parts = out_parts, .artifacts = artifacts.items };
+    }
+
+    fn externalizePartsDepth(
+        self: *Core,
+        arena: std.mem.Allocator,
+        dir: std.Io.Dir,
+        parts: ui_content.Body,
+        next_idx: *u32,
+        artifacts: *std.ArrayList(Journal.ToolResult.PartArtifact),
+        depth: usize,
+    ) std.mem.Allocator.Error!ui_content.Body {
+        if (parts.len == 0 or depth >= ui_content.max_depth) return &.{};
+        var out_parts: std.ArrayList(ui_content.Part) = .empty;
+        for (parts) |part| {
+            const part_idx = next_idx.*;
+            next_idx.* +|= 1;
             var entries: std.ArrayList(ui_content.Bundle.Entry) = .empty;
             for (part.bundle.entries) |entry| {
                 if (entry.value == .text and ui_content.isSupportedImageType(entry.mime)) {
@@ -2946,7 +3065,7 @@ pub const Core = struct {
                         const name = try arena.print("a{d}{s}", .{ num, Journal.artifactExt(entry.mime) });
                         if (Journal.writeArtifact(self.io, dir, self.id, name, raw)) |_| {
                             try artifacts.append(arena, .{
-                                .part = @intCast(part_idx),
+                                .part = part_idx,
                                 .mime = entry.mime,
                                 .file = name,
                                 .bytes = raw.len,
@@ -2959,9 +3078,12 @@ pub const Core = struct {
             }
             var stripped = part;
             stripped.bundle = .{ .entries = entries.items };
+            if (part.parts.len > 0) {
+                stripped.parts = try self.externalizePartsDepth(arena, dir, part.parts, next_idx, artifacts, depth + 1);
+            }
             try out_parts.append(arena, stripped);
         }
-        return .{ .parts = out_parts.items, .artifacts = artifacts.items };
+        return out_parts.items;
     }
 
     fn decodeArtifactPayload(
@@ -30451,4 +30573,201 @@ test "surface converter cancels and drains cleanly on surface removal and core s
         blocker.entered.waitUncancelable(io);
         harness.core.stop();
     }
+}
+
+test "surface converter converts nested image/svg+xml child part asynchronously and persists it" {
+    const io = testing.io;
+    const fake_png = "\x89PNG\r\n\x1a\nfake-nested-png";
+    const svg_child = "<svg><circle r=\"4\"/></svg>";
+
+    const NestedConverter = struct {
+        fn convert(
+            _: ?*anyopaque,
+            arena: std.mem.Allocator,
+            _: tools.Context.Metadata,
+            input: Converter.Input,
+            _: ?*const Latch,
+            _: *Diagnostics,
+        ) anyerror!?Converter.Output {
+            if (!std.mem.eql(u8, input.mime, tools.content.mime_svg)) return null;
+            return .{ .mime = input.to, .data = try arena.dupe(u8, fake_png) };
+        }
+    };
+
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+
+    var want_b64_buf: [64]u8 = undefined;
+    const want_b64 = std.base64.standard.Encoder.encode(&want_b64_buf, fake_png);
+
+    {
+        const journal = try testing.allocator.create(Journal);
+        try journal.create(io, tmp.dir, session_id, "/work");
+
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        var builder: Registry.Builder = try .init(arena_state.allocator());
+        try builder.converter(.{
+            .name = "nested-svg-to-png",
+            .from = &.{tools.content.mime_svg},
+            .to = "image/png",
+            .execute = NestedConverter.convert,
+        });
+        const reg = builder.registry();
+
+        var options = testOptions(&.{});
+        options.session_id = session_id;
+        options.journal = journal;
+        options.session_dir = tmp.dir;
+        options.registry = &reg;
+
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, options);
+        defer harness.deinit();
+        const core = harness.core;
+
+        var tui_log: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+        defer tui_log.deinit();
+        const tui_link = try core.connect(tui_log.deliveries(), null);
+        defer tui_link.close();
+        const tui_accept = try testing.allocator.alloc([]const u8, 2);
+        tui_accept[0] = try testing.allocator.dupe(u8, "text/*");
+        tui_accept[1] = try testing.allocator.dupe(u8, "image/png");
+        try testing.expect(tui_link.requests().send(.{ .id = 0, .method = .{ .attach = .{
+            .version = protocol.version,
+            .accept = tui_accept,
+        } } }));
+        try testing.expect(tui_link.requests().send(.{
+            .id = 1,
+            .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
+        }));
+        try tui_log.waitFor(.response, 2);
+
+        const parts = [_]tools.content.Part{.{
+            .title = .{ .text = "Design" },
+            .parts = &.{.{
+                .title = .{ .text = "Diagram" },
+                .bundle = .{ .entries = &.{
+                    .{ .mime = tools.content.mime_svg, .value = .{ .text = svg_child } },
+                    .{ .mime = tools.content.mime_plain, .value = .{ .text = "Diagram caption" } },
+                } },
+            }},
+        }};
+        try core.setSurface(.{
+            .id = "nested-diagram",
+            .title = "Design",
+            .parts = &parts,
+            .persist = true,
+        });
+        try tui_log.waitFor(.surface_updated, 2);
+
+        const last = tui_log.events.items[tui_log.events.items.len - 1].surface_updated;
+        try testing.expectEqual(@as(usize, 1), last.parts.len);
+        try testing.expectEqual(@as(usize, 1), last.parts[0].parts.len);
+        try testing.expectEqualStrings(want_b64, last.parts[0].parts[0].bundle.get("image/png").?.text);
+    }
+
+    var reopened: Journal = undefined;
+    const loaded = try reopened.open(testing.allocator, io, tmp.dir, session_id, null);
+    defer loaded.deinit(testing.allocator);
+    defer reopened.close();
+    try testing.expectEqual(@as(usize, 1), loaded.surfaces.len);
+    const hydrated = try Journal.hydrateDisplayParts(
+        testing.allocator,
+        io,
+        tmp.dir,
+        session_id,
+        loaded.surfaces[0].parts,
+    );
+    defer tools.content.deinitBody(testing.allocator, hydrated);
+    try testing.expectEqual(@as(usize, 1), hydrated.len);
+    try testing.expectEqual(@as(usize, 1), hydrated[0].parts.len);
+    try testing.expectEqualStrings(svg_child, hydrated[0].parts[0].bundle.get(tools.content.mime_svg).?.text);
+    try testing.expectEqualStrings(want_b64, hydrated[0].parts[0].bundle.get("image/png").?.text);
+}
+
+test "externalizeToolResultParts and Journal hydration round-trip a nested image part" {
+    const io = testing.io;
+    const png_bytes = "\x89PNG\r\n\x1a\nnested-tool-result";
+    var b64_buf: [64]u8 = undefined;
+    const png_b64 = std.base64.standard.Encoder.encode(&b64_buf, png_bytes);
+
+    var tmp: helpers.TempDir = try .init(io);
+    defer tmp.cleanup();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var ext_parts: tools.content.Body = &.{};
+    var ext_arts: []const Journal.ToolResult.PartArtifact = &.{};
+    {
+        const journal = try testing.allocator.create(Journal);
+        try journal.create(io, tmp.dir, session_id, "/work");
+        var options = testOptions(&.{});
+        options.session_id = session_id;
+        options.journal = journal;
+        options.session_dir = tmp.dir;
+
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, options);
+        defer harness.deinit();
+
+        const nested_parts = [_]tools.content.Part{
+            .{
+                .audience = .model_only,
+                .bundle = .{ .entries = &.{
+                    .{ .mime = tools.content.mime_plain, .value = .{ .text = "Model intro" } },
+                } },
+            },
+            .{
+                .title = .{ .text = "Screenshots" },
+                .parts = &.{
+                    .{
+                        .title = .{ .text = "Before" },
+                        .bundle = .{ .entries = &.{
+                            .{ .mime = "image/png", .value = .{ .text = png_b64 } },
+                            .{ .mime = tools.content.mime_plain, .value = .{ .text = "Before shot" } },
+                        } },
+                    },
+                },
+            },
+        };
+        const ext = try harness.core.externalizeToolResultParts(arena, &nested_parts);
+        try testing.expectEqual(@as(usize, 1), ext.artifacts.len);
+        try testing.expectEqual(@as(u32, 2), ext.artifacts[0].part);
+        try testing.expectEqual(@as(?tools.content.Bundle.Value, null), ext.parts[1].parts[0].bundle.get("image/png"));
+        ext_parts = ext.parts;
+        ext_arts = ext.artifacts;
+
+        const call: ToolCall = .{ .id = "c1", .name = "snap", .args_json = "{}" };
+        _ = try journal.user(.{ .text = "snap" }, 1);
+        _ = try journal.assistant("fake/m", .{ .text = "", .tool_calls = &.{call} }, &.{null}, 2);
+        _ = try journal.toolResultWithArtifacts("c1", false, .{}, ext.parts, ext.artifacts, 3, null, "");
+    }
+
+    var reopened: Journal = undefined;
+    const loaded = try reopened.open(testing.allocator, io, tmp.dir, session_id, null);
+    defer loaded.deinit(testing.allocator);
+    defer reopened.close();
+    const msgs = loaded.history.items(.message);
+    try testing.expectEqualStrings("Model intro", msgs[2].tool_result.text);
+    try testing.expectEqual(@as(usize, 1), msgs[2].tool_result.images.len);
+    try testing.expectEqualStrings(png_b64, msgs[2].tool_result.images[0].data);
+
+    const record: Journal.ToolResult = .{
+        .id = 3,
+        .parent = 2,
+        .time = 3,
+        .call_id = "c1",
+        .is_error = false,
+        .parts = ext_parts,
+        .artifacts = ext_arts,
+    };
+    const hydrated = try Journal.hydrateToolResultParts(testing.allocator, io, tmp.dir, session_id, &record);
+    defer tools.content.deinitBody(testing.allocator, hydrated);
+    try testing.expectEqual(@as(usize, 1), hydrated.len);
+    try testing.expectEqual(@as(usize, 1), hydrated[0].parts.len);
+    try testing.expectEqualStrings(png_b64, hydrated[0].parts[0].bundle.get("image/png").?.text);
+    try testing.expectEqualStrings("Before shot", hydrated[0].parts[0].bundle.plain().?);
 }

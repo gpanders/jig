@@ -498,6 +498,13 @@ test "every message is one line and reads back as the same message" {
                 .bundle = .{ .entries = &.{
                     .{ .mime = protocol.ui_content.mime_plain, .value = .{ .text = "const a = 1;\nconst b = 2;\n" } },
                 } },
+                .parts = &.{.{
+                    .id = "note",
+                    .title = .{ .text = "Note" },
+                    .bundle = .{ .entries = &.{
+                        .{ .mime = protocol.ui_content.mime_plain, .value = .{ .text = "nested detail" } },
+                    } },
+                }},
             }},
             .data = .{ .text = "{\"count\":2}" },
             .actions = &.{"refresh"},

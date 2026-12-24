@@ -11,27 +11,22 @@ export interface PartNode {
   children: PartNode[];
 }
 
-/** Nests the flat parts of a body by level. */
+const MAX_DEPTH = 16;
+
+function buildNodes(parts: Part[], parentKey: string, depth: number): PartNode[] {
+  if (depth >= MAX_DEPTH) return [];
+  return parts.map((part, index) => {
+    const name = part.id != null ? `#${part.id}` : `${index}`;
+    const key = JSON.stringify([parentKey, name]);
+    const children = part.parts?.length ? buildNodes(part.parts, key, depth + 1) : [];
+    const foldable = canFold(part) && (Object.keys(part.bundle ?? {}).length > 0 || children.length > 0);
+    return { key, part, foldable, children };
+  });
+}
+
+/** Builds a keyed node tree from recursive parts. */
 export function partTree(parts: Part[]): PartNode[] {
-  const roots: PartNode[] = [];
-  const open: { level: number; node: PartNode }[] = [];
-  for (const part of parts) {
-    const level = part.level ?? 0;
-    while (open.length > 0 && open[open.length - 1].level >= level) open.pop();
-    const parent = open[open.length - 1]?.node;
-    const siblings = parent?.children ?? roots;
-    const name = part.id != null ? `#${part.id}` : `${siblings.length}`;
-    const node: PartNode = {
-      key: JSON.stringify([parent?.key ?? "", name]),
-      part,
-      foldable: canFold(part) && Object.keys(part.bundle ?? {}).length > 0,
-      children: [],
-    };
-    if (parent && canFold(parent.part)) parent.foldable = true;
-    siblings.push(node);
-    open.push({ level, node });
-  }
-  return roots;
+  return buildNodes(parts, "", 0);
 }
 
 function canFold(part: Part): boolean {
