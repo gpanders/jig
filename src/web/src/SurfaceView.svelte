@@ -4,7 +4,7 @@
   import type { Part, SurfaceView as SurfaceViewport } from "$protocol";
   import Parts from "./Parts.svelte";
   import { partTree } from "./parts.svelte.ts";
-  import { surfacePartView } from "./render.ts";
+  import { bundleView } from "./render.ts";
   import ArtifactFrame from "./transcript/ArtifactFrame.svelte";
   import Markdown from "./transcript/Markdown.svelte";
 
@@ -15,7 +15,8 @@
   const hasData = $derived(surface != null && surface.data !== undefined && surface.data !== null);
   const singleFrame = $derived.by(() => {
     if (surface?.parts.length !== 1 || nodes[0].foldable) return false;
-    const { view } = surfacePartView(surface.parts[0]);
+    const part = surface.parts[0];
+    const view = bundleView(part.bundle ?? {}, true, part.file);
     return view != null && "frame" in view;
   });
   const surfaceVersion = $derived(surface?.version ?? 0);
@@ -136,14 +137,14 @@
   {:else}
     {#key surface.id}
       {#snippet content(part: Part)}
-        {@const shown = surfacePartView(part)}
-        {#if shown.markdown != null}
-          <div class="surface-md"><Markdown text={shown.markdown} /></div>
-        {:else if shown.view && "frame" in shown.view}
+        {@const view = bundleView(part.bundle ?? {}, true, part.file)}
+        {#if view && "markdown" in view}
+          <div class="surface-md"><Markdown text={view.markdown} /></div>
+        {:else if view && "frame" in view}
           <ArtifactFrame
-            html={shown.view.frame}
-            kind={shown.view.kind}
-            caption={shown.view.caption}
+            html={view.frame}
+            kind={view.kind}
+            caption={view.caption}
             heading={surface.title || surface.id}
             fill={singleFrame}
             data={surface.data}
@@ -152,14 +153,14 @@
             allowedActions={surface.actions}
             onAction={invokeAction}
           />
-        {:else if shown.view && "html" in shown.view}
-          <pre class="surface-code">{@html shown.view.html}</pre>
-        {:else if shown.view && "block" in shown.view}
-          <pre class="surface-code"><Block block={shown.view.block} /></pre>
-        {:else if shown.view && "image" in shown.view}
-          <img class="surface-image" src={shown.view.image} alt={shown.view.alt} />
-        {:else if shown.view}
-          <pre class="surface-code">{shown.view.text}</pre>
+        {:else if view && "html" in view}
+          <pre class="surface-code">{@html view.html}</pre>
+        {:else if view && "block" in view}
+          <pre class="surface-code"><Block block={view.block} /></pre>
+        {:else if view && "image" in view}
+          <img class="surface-image" src={view.image} alt={view.alt} />
+        {:else if view}
+          <pre class="surface-code">{view.text}</pre>
         {/if}
       {/snippet}
       <Parts {nodes} folds={pane.connection.foldsOf(surface.id)} {content} hideTitle={surface.title} />

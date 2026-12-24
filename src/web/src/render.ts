@@ -286,6 +286,7 @@ function diffHtml(diff: string, file: File | undefined) {
 
 export type BundleView =
   | { html: string }
+  | { markdown: string }
   | { block: Block }
   | { image: string; alt: string }
   | { frame: string; caption: string; kind: "html" | "svg" }
@@ -315,6 +316,9 @@ export function bundleView(bundle: Record<string, unknown>, interactive = false,
     }
     if (mime.startsWith("image/") && typeof value === "string") return { image: `data:${mime};base64,${value}`, alt: plain };
   }
+  if (!file && typeof bundle["text/markdown"] === "string") {
+    return { markdown: bundle["text/markdown"] };
+  }
   for (const [mime, value] of Object.entries(bundle)) {
     if (mime === "text/plain" || typeof value !== "string") continue;
     const lang = languageAlias(mime) ?? resolveLanguage(mime);
@@ -336,24 +340,6 @@ export function bundleView(bundle: Record<string, unknown>, interactive = false,
     if (!mime.startsWith("image/") && typeof value === "string" && value) return { text: value };
   }
   return null;
-}
-
-export function surfacePartView(part: {
-  file?: File | null;
-  bundle?: Record<string, unknown>;
-}): { markdown: string | null; view: BundleView | null } {
-  const bundle = part.bundle ?? {};
-  const hasInteractive =
-    bundle["text/x-diff"] != null ||
-    typeof bundle["text/html"] === "string" ||
-    typeof bundle["image/svg+xml"] === "string";
-  const markdown = !part.file && !hasInteractive && typeof bundle["text/markdown"] === "string"
-    ? bundle["text/markdown"]
-    : null;
-  return {
-    markdown,
-    view: markdown == null ? bundleView(bundle, true, part.file) : null,
-  };
 }
 
 function escapeAttr(value: string): string {
