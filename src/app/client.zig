@@ -714,20 +714,20 @@ pub const Tracker = struct {
     /// replay can hold the reply that the core dropped.
     resyncing: bool = false,
 
-    pub fn init(arena: Allocator, attached: protocol.Attached, target: []const u8) Allocator.Error!Tracker {
+    pub fn init(arena: Allocator, status: protocol.Status, target: []const u8) Allocator.Error!Tracker {
         var self: Tracker = .{
             .arena = arena,
             .target = try arena.dupe(u8, protocol.bareId(target)),
         };
-        for (attached.snapshot.agents) |snap| {
+        for (status.agents orelse &.{}) |snap| {
             try self.upsertSnapshot(snap, false);
         }
-        for (attached.snapshot.jobs) |job| {
+        for (status.jobs orelse &.{}) |job| {
             if (job.status == null) {
                 try self.putJob(job);
             }
         }
-        for (attached.snapshot.dialogs) |dialog| {
+        for (status.dialogs orelse &.{}) |dialog| {
             try self.putDialog(dialog);
         }
         return self;
@@ -1040,11 +1040,11 @@ pub fn startDetached(
     const conn = try Conn.connect(gpa, io, sock);
     defer conn.close();
     if (opts.title) |title| {
-        const attached = try conn.attach(gpa, "jig-session", default_rpc_timeout_ms);
-        defer attached.deinit(gpa);
+        const session = try conn.status(gpa, default_rpc_timeout_ms);
+        defer session.deinit(gpa);
         const set_res = try conn.call(
             gpa,
-            .{ .agent_update = .{ .agent = attached.snapshot.session.id, .title = title } },
+            .{ .agent_update = .{ .agent = session.id, .title = title } },
             default_rpc_timeout_ms,
         );
         owned.deinit(gpa, set_res);
@@ -1259,20 +1259,18 @@ test "Tracker tracks subtree quiescence, running jobs, dialogs, failures, and re
         .title = "",
         .cwd = "/tmp",
     };
-    const attached: protocol.Attached = .{
-        .snapshot = .{
-            .session = .{ .id = "s1", .cwd = "/tmp", .model = "" },
-            .agents = &.{
-                .{ .agent = root_agent, .state = .{ .started_ms = 100 } },
-                .{ .agent = child_agent, .state = .{ .started_ms = 101 } },
-            },
-            .jobs = &.{
-                .{ .id = "s1/1", .agent = "s1", .tool = "bash", .started_ms = 102 },
-            },
+    const status: protocol.Status = .{
+        .session = .{ .id = "s1", .cwd = "/tmp" },
+        .agents = &.{
+            .{ .agent = root_agent, .state = .{ .started_ms = 100 } },
+            .{ .agent = child_agent, .state = .{ .started_ms = 101 } },
+        },
+        .jobs = &.{
+            .{ .id = "s1/1", .agent = "s1", .tool = "bash", .started_ms = 102 },
         },
     };
 
-    var tracker: Tracker = try .init(arena, attached, "s1");
+    var tracker: Tracker = try .init(arena, status, "s1");
     try testing.expect(tracker.check(.quiescent, false) == null);
     try testing.expect(tracker.check(.idle, false) == null);
 
@@ -1345,14 +1343,14 @@ test "a job holds up only a wait on its agent or an agent above it" {
         .agent = .{ .id = id[0], .parent = id[1], .call_id = "", .name = id[2], .title = "", .cwd = "/tmp" },
         .state = .{},
     };
-    const attached: protocol.Attached = .{ .snapshot = .{
-        .session = .{ .id = "s1", .cwd = "/tmp", .model = "" },
+    const status: protocol.Status = .{
+        .session = .{ .id = "s1", .cwd = "/tmp" },
         .agents = &agents,
         .jobs = &.{.{ .id = "s1/2/1", .agent = "s1/2", .tool = "bash", .started_ms = 1 }},
-    } };
+    };
 
     for ([_][]const u8{ "s1", "s1/1", "s1/2" }, [_]usize{ 1, 0, 1 }) |target, jobs| {
-        var tracker: Tracker = try .init(arena, attached, target);
+        var tracker: Tracker = try .init(arena, status, target);
         const outcome = tracker.check(.quiescent, false);
         try testing.expectEqual(jobs == 0, outcome != null);
         try testing.expectEqual(jobs == 0, tracker.check(.any, false) != null);
@@ -1371,22 +1369,22 @@ test "Tracker counts only open dialogs owned by the target agent or an agent bel
         .{ .agent = .{ .id = "s1/1/1", .parent = "s1/1", .call_id = "c2", .name = "b", .title = "", .cwd = "/tmp" } },
         .{ .agent = .{ .id = "s1/2", .parent = "s1", .call_id = "c3", .name = "c", .title = "", .cwd = "/tmp" } },
     };
-    const attached: protocol.Attached = .{ .snapshot = .{
-        .session = .{ .id = "s1", .cwd = "/tmp", .model = "" },
+    const status: protocol.Status = .{
+        .session = .{ .id = "s1", .cwd = "/tmp" },
         .agents = &agents,
         .dialogs = &.{
             .{ .id = 1, .agent = "", .questions = &.{} },
             .{ .id = 2, .agent = "s1/2", .questions = &.{} },
         },
-    } };
+    };
 
     for ([_][]const u8{ "s1", "s1/1", "s1/2" }, [_]usize{ 1, 0, 1 }) |target, expected| {
-        var tracker: Tracker = try .init(arena, attached, target);
+        var tracker: Tracker = try .init(arena, status, target);
         try testing.expectEqual(expected > 0, tracker.check(.dialog, false) != null);
         try testing.expectEqual(expected, tracker.check(.idle, false).?.open_dialogs);
     }
 
-    var child: Tracker = try .init(arena, attached, "s1/1");
+    var child: Tracker = try .init(arena, status, "s1/1");
     try testing.expect(child.check(.dialog, false) == null);
     try child.apply(.{ .message = .{ .dialog_opened = .{ .id = 3, .agent = "s1/1/1", .questions = &.{} } } });
     try testing.expectEqual(WaitReason.dialog, child.check(.dialog, false).?.reason);
@@ -1394,11 +1392,11 @@ test "Tracker counts only open dialogs owned by the target agent or an agent bel
     try child.apply(.{ .message = .{ .dialog_closed = 3 } });
     try testing.expect(child.check(.dialog, false) == null);
 
-    const unowned_only: protocol.Attached = .{ .snapshot = .{
-        .session = .{ .id = "s1", .cwd = "/tmp", .model = "" },
+    const unowned_only: protocol.Status = .{
+        .session = .{ .id = "s1", .cwd = "/tmp" },
         .agents = &agents,
         .dialogs = &.{.{ .id = 4, .agent = "", .questions = &.{} }},
-    } };
+    };
     var root: Tracker = try .init(arena, unowned_only, "s1");
     try testing.expect(root.check(.dialog, false) == null);
     try testing.expectEqual(WaitReason.quiescent, root.check(.any, false).?.reason);
@@ -1418,11 +1416,11 @@ test "after a resync, Tracker matches only once the target's replay ends, with t
         .title = "",
         .cwd = "/tmp",
     };
-    const attached: protocol.Attached = .{ .snapshot = .{
-        .session = .{ .id = "s1", .cwd = "/tmp", .model = "" },
+    const status: protocol.Status = .{
+        .session = .{ .id = "s1", .cwd = "/tmp" },
         .agents = &.{.{ .agent = root_agent, .state = .{ .started_ms = 100 } }},
-    } };
-    var tracker: Tracker = try .init(arena, attached, "s1");
+    };
+    var tracker: Tracker = try .init(arena, status, "s1");
     try tracker.apply(.{ .agent = "s1", .message = .{ .reply = .{ .time = 101, .thinking = "", .text = "early" } } });
 
     try tracker.apply(.{ .message = .resync });
@@ -1457,12 +1455,12 @@ test "a resync keeps running jobs ahead of replay_ended so quiescent waits stay 
         .title = "",
         .cwd = "/tmp",
     };
-    const attached: protocol.Attached = .{ .snapshot = .{
-        .session = .{ .id = "s1", .cwd = "/tmp", .model = "" },
+    const status: protocol.Status = .{
+        .session = .{ .id = "s1", .cwd = "/tmp" },
         .agents = &.{.{ .agent = root_agent, .state = .{} }},
         .jobs = &.{.{ .id = "s1/1", .agent = "s1", .tool = "bash", .started_ms = 100 }},
-    } };
-    var tracker: Tracker = try .init(arena, attached, "s1");
+    };
+    var tracker: Tracker = try .init(arena, status, "s1");
 
     try tracker.apply(.{ .message = .resync });
     try tracker.apply(.{ .message = .{ .job_started = .{
@@ -1493,11 +1491,11 @@ test "Tracker clears reply on user_message and counts new ended time across resy
         .title = "",
         .cwd = "/tmp",
     };
-    const attached: protocol.Attached = .{ .snapshot = .{
-        .session = .{ .id = "s1", .cwd = "/tmp", .model = "" },
+    const status: protocol.Status = .{
+        .session = .{ .id = "s1", .cwd = "/tmp" },
         .agents = &.{.{ .agent = root_agent, .state = .{ .ended = .{ .reason = .completed, .time = 100 } } }},
-    } };
-    var tracker: Tracker = try .init(arena, attached, "s1");
+    };
+    var tracker: Tracker = try .init(arena, status, "s1");
 
     try tracker.apply(.{ .message = .{ .job_started = .{
         .id = "s1/1",
@@ -1563,8 +1561,8 @@ test "callTracking clears pre-subscribe resync when subscribe succeeds" {
 
     const conn = try Conn.connect(testing.allocator, io, sock_path);
     defer conn.close();
-    const attached: protocol.Attached = .{ .snapshot = .{
-        .session = .{ .id = "s1", .cwd = "/tmp", .model = "" },
+    const status: protocol.Status = .{
+        .session = .{ .id = "s1", .cwd = "/tmp" },
         .agents = &.{.{ .agent = .{
             .id = "s1",
             .parent = "",
@@ -1573,8 +1571,8 @@ test "callTracking clears pre-subscribe resync when subscribe succeeds" {
             .title = "",
             .cwd = "/tmp",
         } }},
-    } };
-    var tracker: Tracker = try .init(arena_state.allocator(), attached, "s1");
+    };
+    var tracker: Tracker = try .init(arena_state.allocator(), status, "s1");
     const res = try conn.callTracking(
         testing.allocator,
         .{ .subscribe = .{ .agent = "s1", .stream = false } },
@@ -1660,7 +1658,7 @@ test "Tracker.apply removes a running job when job_started replaces it with a fi
     defer arena_state.deinit();
     var tracker: Tracker = try .init(
         arena_state.allocator(),
-        .{ .snapshot = .{ .session = .{ .id = "s", .model = "", .cwd = "/" } } },
+        .{ .session = .{ .id = "s", .cwd = "/" } },
         "s",
     );
 

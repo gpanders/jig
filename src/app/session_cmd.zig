@@ -248,14 +248,15 @@ fn writeJsonLine(writer: *Io.Writer, value: anytype) !void {
     try writer.writeByte('\n');
 }
 
-const AttachedTarget = struct {
+const AgentTarget = struct {
     socket: []const u8,
     conn: *client.Conn,
-    attached: protocol.Attached,
+    /// The session with its agents, jobs and open dialogs.
+    status: protocol.Status,
     agent_id: []const u8,
 
     const OpenResult = union(enum) {
-        ok: AttachedTarget,
+        ok: AgentTarget,
         exit: u8,
     };
 
@@ -264,28 +265,29 @@ const AttachedTarget = struct {
         const conn = (try connectTarget(ctx, resolved.socket)) orelse return .{ .exit = exit_err };
         errdefer conn.close();
 
-        const attached = conn.attach(ctx.gpa, "jig-session", timeout_ms) catch |err| {
-            const code = try reportCallError(ctx, conn, "attach", err);
+        const request: protocol.StatusRequest = .{ .agents = true, .jobs = true, .dialogs = true };
+        const status = conn.statusFull(ctx.gpa, request, timeout_ms) catch |err| {
+            const code = try reportCallError(ctx, conn, "status", err);
             conn.close();
             return .{ .exit = code };
         };
-        errdefer attached.deinit(ctx.gpa);
+        errdefer status.deinit(ctx.gpa);
 
         const agent_id = try client.agentIdFor(
             ctx.arena,
-            attached.snapshot.session.id,
+            status.session.id,
             client.effectiveAgentNum(agent_flag, resolved.agent_num),
         );
         return .{ .ok = .{
             .socket = resolved.socket,
             .conn = conn,
-            .attached = attached,
+            .status = status,
             .agent_id = agent_id,
         } };
     }
 
-    fn deinit(self: *AttachedTarget, gpa: Allocator) void {
-        self.attached.deinit(gpa);
+    fn deinit(self: *AgentTarget, gpa: Allocator) void {
+        self.status.deinit(gpa);
         self.conn.close();
         self.* = undefined;
     }
@@ -886,7 +888,7 @@ fn cmdSend(ctx: *Context, args: []const []const u8) !u8 {
 
     const wait_timeout: ?u64 = if (opts.timeout) |t| t.ms else null;
     const rpc_timeout = wait_timeout orelse client.default_rpc_timeout_ms;
-    var opened = switch (try AttachedTarget.open(ctx, parsed.positional(0).?, opts.agent, rpc_timeout)) {
+    var opened = switch (try AgentTarget.open(ctx, parsed.positional(0).?, opts.agent, rpc_timeout)) {
         .ok => |v| v,
         .exit => |code| return code,
     };
@@ -894,7 +896,7 @@ fn cmdSend(ctx: *Context, args: []const []const u8) !u8 {
 
     var tracker: client.Tracker = undefined;
     if (opts.wait) {
-        tracker = try .init(ctx.arena, opened.attached, opened.agent_id);
+        tracker = try .init(ctx.arena, opened.status, opened.agent_id);
         const sub = opened.conn.callTracking(
             ctx.gpa,
             .{ .subscribe = .{ .agent = opened.agent_id, .stream = false } },
@@ -939,7 +941,7 @@ fn cmdSend(ctx: *Context, args: []const []const u8) !u8 {
     if (!opts.wait) {
         if (opts.json) {
             try writeJsonLine(ctx.stdout, .{
-                .id = opened.attached.snapshot.session.id,
+                .id = opened.status.session.id,
                 .agent = opened.agent_id,
                 .submitted = true,
                 .bytes = text.len,
@@ -961,7 +963,7 @@ fn cmdSend(ctx: *Context, args: []const []const u8) !u8 {
 
     if (opts.json) {
         try writeJsonLine(ctx.stdout, .{
-            .id = opened.attached.snapshot.session.id,
+            .id = opened.status.session.id,
             .agent = opened.agent_id,
             .submitted = true,
             .bytes = text.len,
@@ -1020,7 +1022,7 @@ fn cmdTail(ctx: *Context, args: []const []const u8) !u8 {
     const opts = parsed.options;
     const timeout_ms = if (opts.timeout) |t| t.ms else client.default_rpc_timeout_ms;
 
-    var opened = switch (try AttachedTarget.open(ctx, parsed.positional(0).?, opts.agent, timeout_ms)) {
+    var opened = switch (try AgentTarget.open(ctx, parsed.positional(0).?, opts.agent, timeout_ms)) {
         .ok => |v| v,
         .exit => |code| return code,
     };
@@ -1114,13 +1116,13 @@ fn cmdWait(ctx: *Context, args: []const []const u8) !u8 {
     const wait_timeout: ?u64 = if (opts.timeout) |t| t.ms else null;
     const rpc_timeout = wait_timeout orelse client.default_rpc_timeout_ms;
 
-    var opened = switch (try AttachedTarget.open(ctx, parsed.positional(0).?, opts.agent, rpc_timeout)) {
+    var opened = switch (try AgentTarget.open(ctx, parsed.positional(0).?, opts.agent, rpc_timeout)) {
         .ok => |v| v,
         .exit => |code| return code,
     };
     defer opened.deinit(ctx.gpa);
 
-    var tracker: client.Tracker = try .init(ctx.arena, opened.attached, opened.agent_id);
+    var tracker: client.Tracker = try .init(ctx.arena, opened.status, opened.agent_id);
     const sub = opened.conn.callTracking(
         ctx.gpa,
         .{ .subscribe = .{ .agent = opened.agent_id, .stream = false } },
@@ -1181,7 +1183,7 @@ fn cmdEvents(ctx: *Context, args: []const []const u8) !u8 {
     const wait_timeout: ?u64 = if (opts.timeout) |t| t.ms else null;
     const rpc_timeout = wait_timeout orelse client.default_rpc_timeout_ms;
 
-    var opened = switch (try AttachedTarget.open(ctx, parsed.positional(0).?, opts.agent, rpc_timeout)) {
+    var opened = switch (try AgentTarget.open(ctx, parsed.positional(0).?, opts.agent, rpc_timeout)) {
         .ok => |v| v,
         .exit => |code| return code,
     };
@@ -1241,7 +1243,7 @@ fn cmdInterrupt(ctx: *Context, args: []const []const u8) !u8 {
     const opts = parsed.options;
     const timeout_ms = if (opts.timeout) |t| t.ms else client.default_rpc_timeout_ms;
 
-    var opened = switch (try AttachedTarget.open(ctx, parsed.positional(0).?, opts.agent, timeout_ms)) {
+    var opened = switch (try AgentTarget.open(ctx, parsed.positional(0).?, opts.agent, timeout_ms)) {
         .ok => |v| v,
         .exit => |code| return code,
     };
@@ -1292,7 +1294,7 @@ fn cmdTitle(ctx: *Context, args: []const []const u8) !u8 {
     const title = parsed.positional(1).?;
     const timeout_ms = if (opts.timeout) |t| t.ms else client.default_rpc_timeout_ms;
 
-    var opened = switch (try AttachedTarget.open(ctx, parsed.positional(0).?, opts.agent, timeout_ms)) {
+    var opened = switch (try AgentTarget.open(ctx, parsed.positional(0).?, opts.agent, timeout_ms)) {
         .ok => |v| v,
         .exit => |code| return code,
     };
@@ -1585,7 +1587,7 @@ test "jig session help and invalid usage return expected exit codes" {
     }
 }
 
-test "jig session lifecycle end-to-end against a real fake-model core" {
+test "jig session controls a fake-model core end to end and attaches no UI" {
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1619,8 +1621,20 @@ test "jig session lifecycle end-to-end against a real fake-model core" {
         "jig session start: the core did not start: unknown model nosuch; known models: ",
     );
 
+    const config_dir = try Io.Dir.path.join(arena, &.{ home, ".config", "jig" });
+    try Io.Dir.cwd().createDirPath(io, config_dir);
+    const uis_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "uis" });
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try Io.Dir.path.join(arena, &.{ config_dir, "init.lua" }),
+        .data = try arena.print(
+            \\jig.on("run_start", function()
+            \\  assert(jig.fs.write("{s}", tostring(#jig.ui.list())))
+            \\end)
+        , .{uis_path}),
+    });
+
     const started = try runInMemory(arena, io, &env, work, jig_exe, "", &.{
-        "start", "--cwd", work, "--model=fake", "--title", "demo-session", "--no-init", "--json",
+        "start", "--cwd", work, "--model=fake", "--title", "demo-session", "--json",
     });
     try testing.expectEqual(exit_ok, started.code);
     const StartOut = struct { id: []const u8, title: []const u8, socket: []const u8, pid: u32 };
@@ -1664,6 +1678,7 @@ test "jig session lifecycle end-to-end against a real fake-model core" {
     try testing.expect(sent.submitted);
     try testing.expectEqualStrings("quiescent", sent.reason);
     try testing.expect(sent.reply.len > 0);
+    try testing.expectEqualStrings("0", try Io.Dir.cwd().readFileAlloc(io, uis_path, arena, .limited(16)));
 
     const tail_res = try runInMemory(arena, io, &env, work, jig_exe, "", &.{ "tail", st.id, "--turns=4", "--json" });
     try testing.expectEqual(exit_ok, tail_res.code);
