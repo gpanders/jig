@@ -3,6 +3,7 @@
   import Jobs from "./Jobs.svelte";
   import { usePane } from "../context.ts";
   import { statusLine } from "../live.ts";
+  import { small } from "../state.svelte.ts";
   import { cancelReload, reloadAll } from "../stream.ts";
   import { ticker } from "../time.svelte.ts";
 
@@ -31,7 +32,7 @@
 </script>
 
 <footer>
-  <Jobs />
+  {#if !small.current}<Jobs />{/if}
   {#if !("none" in connection.restartPending)}
     <div class="restart">
       {#if "forcing" in connection.restartPending}
@@ -69,7 +70,7 @@
   .status.blocked { color: var(--warning); }
   @media (max-width: 760px) {
     footer { padding: 0 12px calc(12px + env(safe-area-inset-bottom)); }
-    .status { display: none; }
+    .status { padding: 0 4px; font-size: var(--small); }
   }
   .spinner {
     display: inline-block; width: 10px; height: 10px; margin-right: 6px; vertical-align: -1px;

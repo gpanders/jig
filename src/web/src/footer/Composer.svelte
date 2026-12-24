@@ -56,8 +56,7 @@
   // An on-screen keyboard has no Shift+Enter, so Enter adds a line and the button sends.
   const touch = matchMedia("(pointer: coarse)");
 
-  const stop = $derived(feed.running && promptEmpty);
-  const voicePrimary = $derived(canVoice && !stop && promptEmpty && voiceState === "idle");
+  const stop = $derived(feed.running && (promptEmpty || voiceState !== "idle"));
   const stopTitle = $derived(shiftHeld ? "Stop and end all jobs" : "Stop");
   const placeholder = "Message jig";
 
@@ -394,29 +393,21 @@
         {/if}
       </button>
     </div>
-  {:else}
-    {#if canVoice && !voicePrimary}
-      <button
-        class="icon-button voice voice-secondary"
-        type="button"
-        title="Dictate"
-        aria-label="Dictate"
-        onclick={() => void toggleVoice()}
-      >
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3" /><path d="M5 10a7 7 0 0 0 14 0M12 19v3M8 22h8" /></svg>
-      </button>
-    {/if}
+  {:else if canVoice}
+    <button class="icon-button voice" type="button" title="Dictate" aria-label="Dictate" onclick={() => void toggleVoice()}>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3" /><path d="M5 10a7 7 0 0 0 14 0M12 19v3M8 22h8" /></svg>
+    </button>
+  {/if}
+  {#if voiceState === "idle" || stop}
     <button
       class="icon-button send"
-      class:voice-primary={voicePrimary}
       type="button"
-      title={voicePrimary ? "Dictate" : stop ? stopTitle : feed.running ? "Queue (Enter) or interrupt (Alt+Enter)" : "Send (Enter)"}
-      aria-label={voicePrimary ? "Dictate" : stop ? stopTitle : "Send"}
-      onclick={(event) => (voicePrimary ? void toggleVoice() : sendOrStop(event))}
+      disabled={!stop && promptEmpty}
+      title={stop ? stopTitle : feed.running ? "Queue (Enter) or interrupt (Alt+Enter)" : "Send (Enter)"}
+      aria-label={stop ? stopTitle : "Send"}
+      onclick={sendOrStop}
     >
-      {#if voicePrimary}
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3" /><path d="M5 10a7 7 0 0 0 14 0M12 19v3M8 22h8" /></svg>
-      {:else if stop}
+      {#if stop}
         <svg viewBox="0 0 24 24"><rect x="4.5" y="4.5" width="15" height="15" rx="2.5" fill="currentColor" /></svg>
       {:else}
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
@@ -467,7 +458,14 @@
         aria-valuenow={context.percent}
         title={context.title}
       >
-        <span class="context-fill" style:width={`${context.fill}%`}></span>
+        {#if small.current}
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="3" aria-hidden="true">
+            <circle cx="10" cy="10" r="7.5" opacity=".25" />
+            <circle cx="10" cy="10" r="7.5" pathLength="100" stroke-dasharray={`${context.fill} 100`} transform="rotate(-90 10 10)" />
+          </svg>
+        {:else}
+          <span class="context-fill" style:width={`${context.fill}%`}></span>
+        {/if}
       </span>
     {/if}
   </div>
@@ -524,6 +522,7 @@
     min-height: 1.6em; max-height: 40vh; line-height: 1.5;
   }
   .send { color: var(--fg); padding: 0; }
+  .send:disabled { opacity: .35; cursor: default; }
   @media (pointer: coarse) {
     .attach, .send, .voice, .voice-cancel { width: 36px; height: 36px; }
     .voice.recording { width: auto; height: 36px; }
@@ -552,23 +551,29 @@
   .meta :global(svg) { width: 12px; height: 12px; }
   @media (max-width: 760px) {
     .box {
-      display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto; align-items: center;
+      display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto auto; align-items: center;
       padding: 8px; border: 1px solid var(--line); border-radius: 22px;
     }
     .box:focus-within { border-color: var(--faint); }
     .composer, .meta { display: contents; }
     textarea { grid-column: 1 / -1; padding: 4px 8px 8px; }
-    .attach, .commands, .meta-right, .voice-controls, .send { grid-row: 2; }
+    .attach, .commands, .meta-right, .voice, .voice-controls, .send { grid-row: 2; }
     .attach, .commands, .send, .voice, .voice-cancel { display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; }
-    .voice-secondary { display: none; }
     .voice.recording { width: auto; height: 40px; padding: 0 12px; }
     .voice.transcribing { border-radius: 50%; background: var(--soft); }
     .commands svg { width: 20px; height: 20px; }
     .attach { grid-column: 1; }
     .commands { grid-column: 2; }
     .meta-right { grid-column: 3; margin: 0; padding: 0 4px; min-width: 0; font-size: var(--smaller); color: var(--muted); }
-    .voice-controls { grid-column: 4; justify-self: end; }
-    .send { grid-column: 4; border-radius: 50%; background: var(--fg); color: var(--bg); }
-    .cwd { display: none; }
+    .voice, .voice-controls { grid-column: 4; }
+    .send { grid-column: 5; border-radius: 50%; background: var(--fg); color: var(--bg); }
+    .cwd, .voice-active .meta-right { display: none; }
+    .context { width: 18px; height: 18px; border-radius: 0; background: none; overflow: visible; color: var(--muted); transform: none; }
+    .context svg { width: 18px; height: 18px; }
+    .context.warning { color: var(--warning); }
+    .context.error { color: var(--error); }
+  }
+  @media (max-width: 360px) {
+    .cost { display: none; }
   }
 </style>

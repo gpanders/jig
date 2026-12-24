@@ -2,12 +2,12 @@
   import { tick, untrack } from "svelte";
   import { rootId } from "../ids.ts";
   import { hasBlockedSession, sidebar } from "../sidebar/store.svelte.ts";
-  import { statusLine } from "../live.ts";
   import { backToAgent } from "../screens.ts";
+  import JobRows from "../footer/JobRows.svelte";
   import Sheet from "../Sheet.svelte";
+  import StatusMark from "../StatusMark.svelte";
   import { app, small } from "../state.svelte.ts";
   import { showSidebar, view, workspace } from "../stream.ts";
-  import { ticker } from "../time.svelte.ts";
 
   const connection = $derived(workspace.focused?.connection);
   const surfaceId = $derived(workspace.focused?.surface ?? null);
@@ -24,19 +24,21 @@
   const child = $derived(connection != null && agent !== connection.root);
   const cwd = $derived(connection?.agents.get(rootId(agent))?.cwd || connection?.session?.cwd || "");
   const preview = $derived(sidebar.list.find((entry) => entry.id === rootId(agent))?.preview);
-  const run = $derived(connection?.run(agent));
-  const clock = ticker(() => small.current && !connection?.line && run?.started_ms != null);
-  const status = $derived.by(() => {
-    if (!connection || !run) return { text: "", kind: "" };
-    const line = statusLine(connection.line, run, workspace.focused?.feed?.running ?? false, clock.now);
-    return line.text === "Ready" ? { text: folder(cwd), kind: "" } : line;
-  });
+  const jobs = $derived(connection?.runningJobs(agent) ?? []);
   let input = $state<HTMLInputElement>();
+  let jobsOpen = $state(false);
+  let nameButton = $state<HTMLButtonElement>();
   let surfacesOpen = $state(false);
   let confirmingSurface = $state<string | null>(null);
   let moreOpen = $state(false);
   let surfaceMenu = $state<HTMLDivElement>();
   let moreMenu = $state<HTMLDivElement>();
+
+  $effect(() => {
+    if (jobs.length > 0 || !jobsOpen) return;
+    jobsOpen = false;
+    void tick().then(() => nameButton?.focus());
+  });
 
   $effect(() => {
     if (!surfacesOpen) confirmingSurface = null;
@@ -260,10 +262,25 @@
   {#if app.renaming}
     <input class="title-input" bind:this={input} placeholder={agent === connection?.root ? "Session title (empty clears)" : "Agent title (empty clears)"} onkeydown={keydown} onblur={() => (app.renaming = false)} />
   {:else if small.current}
-    <button class="title" disabled={!connection?.session} onclick={() => (app.sessionInfoOpen = true)}>
-      <span class="name">{title || preview || "Untitled"}</span>
-      <span class="subtitle {status.kind}">{status.text}</span>
-    </button>
+    <div class="title">
+      <button class="name" bind:this={nameButton} disabled={!connection?.session} onclick={() => (app.sessionInfoOpen = true)}>
+        <span>{title || preview || "Untitled"}</span>
+      </button>
+      {#if jobs.length > 0}
+        <button class="subtitle jobs-line" aria-haspopup="dialog" aria-expanded={jobsOpen} onclick={() => (jobsOpen = true)}>
+          <StatusMark state="background" />
+          <span>{jobs.length} {jobs.length === 1 ? "job" : "jobs"} running</span>
+        </button>
+      {:else}
+        <span class="subtitle">{folder(cwd)}</span>
+      {/if}
+    </div>
+    {#if workspace.focused}
+      <Sheet open={jobsOpen} label="Jobs" close={() => (jobsOpen = false)}>
+        <h2 class="sheet-title">Jobs</h2>
+        {#if jobsOpen}<JobRows pane={workspace.focused} {jobs} opened={() => (jobsOpen = false)} />{/if}
+      </Sheet>
+    {/if}
   {:else}
     <button
       class="title"
@@ -528,13 +545,16 @@
     header .icon-button svg { width: 24px; height: 24px; }
     .blocked-badge { top: 9px; right: 7px; }
     .grow { display: none; }
-    .title { flex: 1; max-width: none; padding: 2px 6px; border: 0; text-align: center; line-height: 1.3; }
-    .title:disabled { color: inherit; }
-    .name, .subtitle { display: block; overflow: hidden; text-overflow: ellipsis; }
-    .name { font-size: 1rem; }
+    .title { flex: 1; max-width: none; overflow: visible; padding: 2px 6px; border: 0; text-align: center; line-height: 1.3; }
+    .subtitle, .name span { display: block; overflow: hidden; text-overflow: ellipsis; }
+    .name, .jobs-line { position: relative; border: 0; background: transparent; }
+    .name { display: block; width: 100%; padding: 0; font-size: 1rem; font-weight: 600; }
+    .name:disabled { color: inherit; }
+    .name::after, .jobs-line::after { content: ""; position: absolute; }
+    .name::after { inset: -8px 0 -20px; }
+    .jobs-line { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; padding: 0 10px; overflow: visible; }
+    .jobs-line::after { inset: 0 -20px -20px; }
     .subtitle { min-height: 1.3em; color: var(--muted); font-size: var(--smaller); font-weight: 400; font-variant-numeric: tabular-nums; }
-    .subtitle.working { color: var(--accent); }
-    .subtitle.blocked { color: var(--warning); }
     .title-input { flex: 1; min-width: 0; width: 0; min-height: 44px; }
     .surface-pill { min-height: 32px; padding: 4px 10px; }
     .surface-menu {

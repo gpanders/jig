@@ -2013,6 +2013,72 @@ test("the commands stay in the part of the page that the keyboard leaves visible
   });
 });
 
+test("on a phone a run shows its activity, a stop button and a dictation button", { skip }, async () => {
+  await onPhone(async () => {
+    await load();
+    const button = (label) => `document.querySelector('footer button[aria-label="${label}"]')`;
+    await until(`${button("Dictate")} && ${button("Send")}`);
+    assert.ok(await evaluate(`${button("Send")}.disabled`));
+
+    await evaluate(`tapSend("$ sleep 30")`);
+    await until(`document.querySelector("footer .status.working") && ${button("Stop")}`);
+    const status = await evaluate(`(({ textContent, clientHeight }) => ({ text: textContent.trim(), clientHeight }))(document.querySelector("footer .status"))`);
+    assert.match(status.text, / · \d+s$/);
+    assert.ok(status.clientHeight > 0);
+    const boxes = await evaluate(`[${button("Dictate")}, ${button("Stop")}].map((el) => el.getBoundingClientRect().toJSON())`);
+    for (const { width, height } of boxes) assert.ok(width >= 44 && height >= 44, `${width} by ${height}`);
+    assert.ok(boxes[0].right <= boxes[1].left && boxes[1].right <= 390, JSON.stringify(boxes));
+
+    await devtools.send("Emulation.setDeviceMetricsOverride", { width: 320, height: 568, deviceScaleFactor: 2, mobile: true }, session);
+    const overlap = await evaluate(`(() => {
+      const meta = document.querySelector("footer .meta-right");
+      const model = meta.querySelector(".label").getBoundingClientRect();
+      const right = Math.max(...[...meta.querySelectorAll("*")].map((el) => el.getBoundingClientRect().right));
+      return { model: model.width, past: right - ${button("Dictate")}.getBoundingClientRect().left };
+    })()`);
+    assert.ok(overlap.model > 20 && overlap.past <= 0, JSON.stringify(overlap));
+
+    await evaluate(`${button("Stop")}.click()`);
+    await until(`${button("Send")}`);
+  });
+});
+
+test("on a phone the running jobs show under the title and open in a sheet", { skip }, async () => {
+  await onPhone(async () => {
+    await load();
+    const jobs = `document.querySelector("header button.jobs-line")`;
+    assert.equal(await evaluate(jobs), null);
+    for (let count = 1; count <= 2; count++) {
+      await evaluate(`tapSend("$ sleep 3${count}")`);
+      const background = `document.querySelector('.tool .actions button[aria-label="Run in background"]')`;
+      await until(background);
+      await evaluate(`${background}.click()`);
+      await until(`${jobs}?.textContent.trim() === "${count === 1 ? "1 job" : "2 jobs"} running"`);
+      await until(`document.querySelector("footer .status").textContent.trim() === "Ready"`);
+    }
+    assert.ok(await evaluate(`${jobs}.querySelector(".mark.background")`));
+    assert.equal(await evaluate(`document.querySelector("footer .jobs")`), null);
+    const tapped = (selector, offset) => evaluate(`(() => {
+      const box = document.querySelector("${selector}").getBoundingClientRect();
+      const y = ${offset} < 0 ? box.top + ${offset} : box.bottom + ${offset};
+      return document.elementFromPoint(box.left + box.width / 2, y)?.closest("button")?.className ?? "";
+    })()`);
+    assert.match(await tapped("header .jobs-line", 15), /jobs-line/);
+    assert.match(await tapped("header .title .name", -4), /name/);
+
+    await evaluate(`${jobs}.click()`);
+    const sheet = `document.querySelector('dialog.sheet[aria-label="Jobs"]')`;
+    await until(`${sheet}?.open && ${sheet}.querySelectorAll(".job").length === 2`);
+    const stops = `[...${sheet}.querySelectorAll('button[aria-label="Stop"]')]`;
+    assert.ok(await evaluate(`${stops}.every((el) => el.clientWidth >= 44 && el.clientHeight >= 44)`));
+    await evaluate(`${stops}[0].click()`);
+    await until(`${sheet}.querySelectorAll(".job").length === 1`);
+    await evaluate(`${stops}[0].click()`);
+    await until(`!${jobs} && !${sheet}?.open`);
+    await until(`document.activeElement?.matches("header .title .name")`);
+  });
+});
+
 test("on a phone the prompt box has a button for the commands", { skip }, async () => {
   await onPhone(async () => {
     await load();
@@ -2075,7 +2141,7 @@ test("on a phone a question opens as a sheet that can be put away and opened aga
   });
 });
 
-test("composer voice button replaces send when empty, streams live interim text, and switches to send on stop", { skip }, async () => {
+test("composer voice button streams live interim text and leaves the transcript in the prompt", { skip }, async () => {
   await load();
   await evaluate(`(() => {
     navigator.mediaDevices.getUserMedia = async () => ({
@@ -2104,9 +2170,9 @@ test("composer voice button replaces send when empty, streams live interim text,
       }
     };
   })()`);
-  const mic = `document.querySelector('footer button.send[aria-label="Dictate"]')`;
+  const mic = `document.querySelector('footer button[aria-label="Dictate"]')`;
   await until(mic);
-  assert.equal(await evaluate(`Boolean(document.querySelector('footer button[aria-label="Send"]'))`), false);
+  assert.ok(await evaluate(`document.querySelector('footer button[aria-label="Send"]').disabled`));
 
   await evaluate(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }))`);
   await until(`document.querySelector("dialog[open] [role=listbox]")`);

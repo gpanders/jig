@@ -176,12 +176,13 @@ export class Connection {
     if (feed && feed.running !== (run.started_ms != null)) feed.setRunning(run.started_ms != null);
   }
 
+  /** The running jobs of the agents in the tree of `root`. Empty for a child agent. */
+  runningJobs(root: string): Job[] {
+    return [...this.jobs.values()].filter((job) => !job.status && rootId(job.agent) === root);
+  }
+
   hasRunningJobs(agent: string): boolean {
-    const target = rootId(agent);
-    for (const job of this.jobs.values()) {
-      if (!job.status && rootId(job.agent) === target) return true;
-    }
-    return false;
+    return this.runningJobs(rootId(agent)).length > 0;
   }
 
   /** Marks the connection dead when the core ends. */
