@@ -199,6 +199,7 @@ pub const User = struct {
     /// The sending agent's id. A record with a sender reads as a post from
     /// that agent.
     from: ?[]const u8 = null,
+    medium: protocol.PromptMedium = .text,
     images: []const content.Image = &.{},
     artifacts: []const Display.Artifact = &.{},
 
@@ -211,6 +212,10 @@ pub const User = struct {
         if (self.from) |from| {
             try json.objectField("from");
             try json.write(from);
+        }
+        if (self.medium != .text) {
+            try json.objectField("medium");
+            try json.write(self.medium);
         }
         if (self.images.len > 0) {
             try json.objectField("images");
@@ -1460,6 +1465,7 @@ fn userMessage(arena: Allocator, source: ?ArtifactSource, record: User) Allocato
     if (record.from) |from| return .{ .post = .{ .from = from, .text = record.text } };
     return .{ .user = .{
         .text = record.text,
+        .medium = record.medium,
         .images = try hydrateUserImagesArena(arena, source, record.images, record.artifacts),
     } };
 }
@@ -5184,6 +5190,7 @@ pub fn userWithArtifacts(
         .parent = self.leaf,
         .time = time,
         .text = prompt.text,
+        .medium = prompt.medium,
         .images = if (artifacts.len > 0) &.{} else prompt.images,
         .artifacts = artifacts,
     });
@@ -8055,4 +8062,33 @@ test "Display.Part JSON decode rejects parts nested deeper than max_depth" {
         error.UnexpectedToken,
         std.json.parseFromValueLeaky(Display.Part, arena, val_deep, .{}),
     );
+}
+
+test "Journal.user persists voice medium and omits default text medium" {
+    var tmp: testing.TmpDir = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const session_id = "20260401T120000-voice001";
+    {
+        var journal: Journal = undefined;
+        try journal.create(io, tmp.dir, session_id, ".");
+        defer journal.close();
+        _ = try journal.user(.{ .text = "typed line", .medium = .text }, 2);
+        _ = try journal.user(.{ .text = "spoken line", .medium = .voice }, 3);
+    }
+    const raw = try tmp.dir.readFileAlloc(io, session_id ++ extension, testing.allocator, .limited(64 * 1024));
+    defer testing.allocator.free(raw);
+    try testing.expect(std.mem.find(u8, raw, "\"medium\":\"voice\"") != null);
+    try testing.expect(std.mem.find(u8, raw, "\"medium\":\"text\"") == null);
+
+    var reopened: Journal = undefined;
+    const loaded = try reopened.open(testing.allocator, io, tmp.dir, session_id, null);
+    defer loaded.deinit(testing.allocator);
+    defer reopened.close();
+    const msgs = loaded.history.items(.message);
+    try testing.expectEqual(@as(usize, 2), msgs.len);
+    try testing.expectEqual(protocol.PromptMedium.text, msgs[0].user.medium);
+    try testing.expectEqualStrings("typed line", msgs[0].user.text);
+    try testing.expectEqual(protocol.PromptMedium.voice, msgs[1].user.medium);
+    try testing.expectEqualStrings("spoken line", msgs[1].user.text);
 }

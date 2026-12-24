@@ -806,7 +806,7 @@ test "the lines have the documented form" {
 
     try testing.expectEqualStrings(
         "{\"id\":1,\"method\":\"prompt_send\",\"params\":{\"agent\":\"s\"," ++
-            "\"text\":\"hi\",\"images\":[],\"interrupt\":false}}\n",
+            "\"text\":\"hi\",\"images\":[],\"audio\":null,\"medium\":\"text\",\"interrupt\":false}}\n",
         try encodeRequest(arena, .{ .id = 1, .method = .{ .prompt_send = .{ .agent = "s", .text = "hi" } } }),
     );
     try testing.expectEqualStrings(

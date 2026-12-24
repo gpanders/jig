@@ -183,6 +183,7 @@ pub const Posted = struct {
 pub const Prompt = struct {
     text: []const u8,
     images: []const content.Image = &.{},
+    medium: protocol.PromptMedium = .text,
 
     pub fn deinit(self: Prompt, gpa: std.mem.Allocator) void {
         gpa.free(self.text);
@@ -196,12 +197,14 @@ pub const Prompt = struct {
     pub fn dupe(self: Prompt, gpa: std.mem.Allocator) std.mem.Allocator.Error!Prompt {
         const text = try gpa.dupe(u8, self.text);
         errdefer gpa.free(text);
-        return .{ .text = text, .images = try dupeImages(gpa, self.images) };
+        return .{ .text = text, .images = try dupeImages(gpa, self.images), .medium = self.medium };
     }
 
-    /// The parts of the text that `model` reads. A note stands for images
-    /// that the model does not get. A null model gets no note.
-    pub fn parts(self: Prompt, model: ?*const models.Entry) [2][]const u8 {
+    /// The parts of the text that `model` reads. Voice prompts are wrapped in
+    /// `<transcript>` tags when formatting for a model (`model != null`). A note
+    /// stands for images that the model does not get. A null model gets raw text.
+    pub fn parts(self: Prompt, model: ?*const models.Entry) [4][]const u8 {
+        const wrap = model != null and self.medium == .voice and self.text.len > 0;
         const image_input = if (model) |entry| entry.images else true;
         const note: []const u8 = if (self.images.len == 0 or image_input)
             ""
@@ -209,7 +212,12 @@ pub const Prompt = struct {
             "\n" ++ image_left_out
         else
             image_left_out;
-        return .{ self.text, note };
+        return .{
+            if (wrap) "<transcript>\n" else "",
+            self.text,
+            if (wrap) "\n</transcript>" else "",
+            note,
+        };
     }
 
     /// Whether `model` gets the images of the prompt.
@@ -332,6 +340,8 @@ pub const TranscribeRequest = struct {
     media_type: []const u8,
     language: ?[]const u8 = null,
     prompt: ?[]const u8 = null,
+    /// True for preview requests while recording is still active.
+    interim: bool = false,
     /// Timeout in nanoseconds; 0 disables the timeout.
     timeout_ns: i96 = 60 * std.time.ns_per_s,
     abort: ?*const Latch = null,
@@ -536,4 +546,26 @@ test "Posted.parts frames a post with its name and sending agent when present" {
         defer std.testing.allocator.free(text);
         try std.testing.expectEqualStrings(case.text, text);
     }
+}
+
+test "Prompt.parts wraps voice prompts in transcript tags only for a model" {
+    const model: models.Entry = .{ .name = "m", .id = "m", .provider = "p", .max_output = 1024 };
+    const voice: Prompt = .{ .text = "refactor the parser", .medium = .voice };
+    const for_model = try std.mem.concat(std.testing.allocator, u8, &voice.parts(&model));
+    defer std.testing.allocator.free(for_model);
+    try std.testing.expectEqualStrings("<transcript>\nrefactor the parser\n</transcript>", for_model);
+
+    const raw = try std.mem.concat(std.testing.allocator, u8, &voice.parts(null));
+    defer std.testing.allocator.free(raw);
+    try std.testing.expectEqualStrings("refactor the parser", raw);
+
+    const typed: Prompt = .{ .text = "typed prompt", .medium = .text };
+    const typed_for_model = try std.mem.concat(std.testing.allocator, u8, &typed.parts(&model));
+    defer std.testing.allocator.free(typed_for_model);
+    try std.testing.expectEqualStrings("typed prompt", typed_for_model);
+
+    const empty_voice: Prompt = .{ .text = "", .medium = .voice };
+    const empty_for_model = try std.mem.concat(std.testing.allocator, u8, &empty_voice.parts(&model));
+    defer std.testing.allocator.free(empty_for_model);
+    try std.testing.expectEqualStrings("", empty_for_model);
 }

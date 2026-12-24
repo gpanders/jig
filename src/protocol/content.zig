@@ -1346,6 +1346,36 @@ pub fn audioFormat(media_type: []const u8) ?AudioFormat {
     return null;
 }
 
+/// An audio payload for transcription.
+pub const Audio = struct {
+    /// Audio MIME type, such as `audio/wav` or `audio/webm`.
+    media_type: []const u8,
+    /// Audio bytes encoded as standard base64.
+    data: []const u8,
+};
+
+/// Maximum decoded audio size accepted over the protocol (16 MiB).
+pub const max_audio_bytes: usize = 16 * 1024 * 1024;
+
+/// Whether `media_type` is a safe, supported audio MIME type for transcription.
+pub fn isSupportedAudioType(media_type: []const u8) bool {
+    return audioFormat(media_type) != null;
+}
+
+/// Validates and decodes an audio payload into `gpa`.
+pub fn decodeAudio(
+    gpa: std.mem.Allocator,
+    audio: Audio,
+) error{ OutOfMemory, InvalidMediaType, EmptyAudio, TooLarge, InvalidBase64 }![]u8 {
+    if (!isSupportedAudioType(audio.media_type)) return error.InvalidMediaType;
+    const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(audio.data) catch return error.InvalidBase64;
+    if (decoded_len == 0) return error.EmptyAudio;
+    if (decoded_len > max_audio_bytes) return error.TooLarge;
+    const out = try gpa.alloc(u8, decoded_len);
+    errdefer gpa.free(out);
+    std.base64.standard.Decoder.decode(out, audio.data) catch return error.InvalidBase64;
+    return out;
+}
 /// The media type of an image that starts with `bytes`, or null.
 pub fn imageType(bytes: []const u8) ?[]const u8 {
     if (std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n")) return "image/png";
@@ -2047,4 +2077,35 @@ test "Part.layout omits default stack, round-trips tabs through JSON, and surviv
     try testing.expectEqual(Part.Layout.tabs, negotiated[0].layout);
     try testing.expectEqual(@as(usize, 1), negotiated[0].parts.len);
     try testing.expectEqualStrings("Overview", negotiated[0].parts[0].title.?.text);
+}
+
+test "decodeAudio allowlists MIME types and decodes base64" {
+    try testing.expect(isSupportedAudioType("audio/wav"));
+    try testing.expect(isSupportedAudioType("audio/webm;codecs=opus"));
+    try testing.expect(isSupportedAudioType("AUDIO/MP4"));
+    try testing.expect(isSupportedAudioType("audio/x-flac"));
+    try testing.expect(!isSupportedAudioType(""));
+    try testing.expect(!isSupportedAudioType("image/png"));
+    try testing.expect(!isSupportedAudioType("audio/wav\r\nX-Injected: 1"));
+
+    const wav_b64 = "UklGRg==";
+    const decoded = try decodeAudio(testing.allocator, .{
+        .media_type = "audio/webm;codecs=opus",
+        .data = wav_b64,
+    });
+    defer testing.allocator.free(decoded);
+    try testing.expectEqualStrings("RIFF", decoded);
+
+    try testing.expectError(error.EmptyAudio, decodeAudio(testing.allocator, .{
+        .media_type = "audio/wav",
+        .data = "",
+    }));
+    try testing.expectError(error.InvalidMediaType, decodeAudio(testing.allocator, .{
+        .media_type = "text/plain",
+        .data = wav_b64,
+    }));
+    try testing.expectError(error.InvalidBase64, decodeAudio(testing.allocator, .{
+        .media_type = "audio/wav",
+        .data = "!!!",
+    }));
 }

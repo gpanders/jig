@@ -416,6 +416,10 @@ pub const Core = struct {
         end,
         /// The function of an action ended.
         action_ended: ActionEnded,
+        /// A built-in `transcribe` action worker finished.
+        transcribe_action_done: TranscribeActionDone,
+        /// A `prompt_send.audio` transcription worker finished.
+        transcribe_prompt_done: TranscribePromptDone,
         /// The agent with this id changed its working directory. The loop owns the id.
         moved: []const u8,
         /// A worker with nothing to hand back ended.
@@ -566,6 +570,75 @@ pub const Core = struct {
         pub fn deinit(self: *McpRefreshTask, gpa: std.mem.Allocator) void {
             if (self.server) |name| gpa.free(name);
             gpa.destroy(self);
+        }
+    };
+
+    pub const TranscribeActionTask = struct {
+        data: []u8,
+        media_type: []u8,
+        model: ?[]u8 = null,
+        language: ?[]u8 = null,
+        prompt: ?[]u8 = null,
+        interim: bool = false,
+        abort: *Latch,
+        reply: ?Loop.Reply = null,
+
+        pub fn deinit(self: *TranscribeActionTask, gpa: std.mem.Allocator) void {
+            gpa.free(self.data);
+            gpa.free(self.media_type);
+            if (self.model) |v| gpa.free(v);
+            if (self.language) |v| gpa.free(v);
+            if (self.prompt) |v| gpa.free(v);
+            gpa.destroy(self);
+        }
+    };
+
+    pub const TranscribeActionDone = struct {
+        reply: ?Loop.Reply = null,
+        outcome: ActionOutcome = .{ .ok = "" },
+    };
+
+    pub const TranscribePromptTask = struct {
+        reply: Loop.Reply,
+        agent: []u8,
+        text: []const u8,
+        images: []const tools.content.Image,
+        interrupt: bool,
+        audio_data: []u8,
+        media_type: []u8,
+        abort: *Latch,
+
+        pub fn deinit(self: *TranscribePromptTask, gpa: std.mem.Allocator) void {
+            gpa.free(self.agent);
+            gpa.free(self.text);
+            for (self.images) |img| {
+                gpa.free(img.media_type);
+                gpa.free(img.data);
+            }
+            gpa.free(self.images);
+            gpa.free(self.audio_data);
+            gpa.free(self.media_type);
+            gpa.destroy(self);
+        }
+    };
+
+    pub const TranscribePromptDone = struct {
+        reply: Loop.Reply,
+        agent: []u8,
+        interrupt: bool,
+        outcome: Outcome,
+
+        pub const Outcome = union(enum) {
+            ok: provider.Prompt,
+            err: []const u8,
+        };
+
+        pub fn deinit(self: TranscribePromptDone, gpa: std.mem.Allocator) void {
+            gpa.free(self.agent);
+            switch (self.outcome) {
+                .ok => |prompt| prompt.deinit(gpa),
+                .err => |msg| if (msg.len > 0) gpa.free(msg),
+            }
         }
     };
 
@@ -1813,7 +1886,7 @@ pub const Core = struct {
     ) provider.TranscribeOutcome {
         if (req.data.len == 0) return .{ .err = "audio data must not be empty" };
         if (req.data.len > 16 * 1024 * 1024) return .{ .err = "audio exceeds 16 MiB limit" };
-        const resolved = self.resolveTranscriptionModel(arena, req.model) catch |err| return switch (err) {
+        const resolved = self.resolveTranscriptionModel(arena, req.model, req.interim) catch |err| return switch (err) {
             error.OutOfMemory => .oom,
         };
         const target = switch (resolved) {
@@ -1882,10 +1955,25 @@ pub const Core = struct {
         err: []const u8,
     };
 
+    fn preferInterimTranscriptionModelLocked(self: *const Core, base_index: usize) usize {
+        const base = &self.models[base_index];
+        if (!std.mem.eql(u8, base.name, "gpt-4o-transcribe")) return base_index;
+        for (self.models, 0..) |*cand, ci| {
+            if (std.mem.eql(u8, cand.provider, base.provider) and
+                std.mem.eql(u8, cand.name, "gpt-4o-mini-transcribe") and
+                self.usableTranscription(cand))
+            {
+                return ci;
+            }
+        }
+        return base_index;
+    }
+
     fn resolveTranscriptionModel(
         self: *Core,
         arena: std.mem.Allocator,
         explicit: ?[]const u8,
+        interim: bool,
     ) std.mem.Allocator.Error!ResolvedTranscription {
         const status_guard = self.status_lock.lock(self.io);
         defer status_guard.unlock(self.io);
@@ -1905,7 +1993,7 @@ pub const Core = struct {
             }
             break :blk found;
         } else blk: {
-            break :blk self.defaultTranscriptionModelLocked() orelse {
+            const default_index = self.defaultTranscriptionModelLocked() orelse {
                 const msg = switch (self.transcription_model) {
                     .disabled => "transcription is disabled",
                     .named => |name| try arena.print("the transcription model {s} is not available", .{name}),
@@ -1913,6 +2001,7 @@ pub const Core = struct {
                 };
                 return .{ .err = msg };
             };
+            break :blk if (interim) self.preferInterimTranscriptionModelLocked(default_index) else default_index;
         };
         const entry = self.models[index];
         if (entry.shape.kind() != .transcription) {
@@ -2659,6 +2748,8 @@ pub const Core = struct {
             },
             .dialog_closed, .catalog, .models => {},
             .action_ended => |ended| ended.outcome.deinit(self.gpa),
+            .transcribe_action_done => |done| done.outcome.deinit(self.gpa),
+            .transcribe_prompt_done => |done| done.deinit(self.gpa),
             .delivered,
             .stale,
             .marked,
@@ -3933,6 +4024,101 @@ pub const Core = struct {
         }
         const json = std.json.Stringify.valueAlloc(arena, res, .{}) catch "";
         task.done.call(.{ .ok = json });
+    }
+
+    /// Runs the built-in `transcribe` action on a worker task and posts the JSON result back to the loop.
+    pub fn runTranscribeAction(self: *Core, task: *TranscribeActionTask) void {
+        defer task.deinit(self.gpa);
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const result = self.transcribe(arena, .{
+            .data = task.data,
+            .media_type = task.media_type,
+            .model = task.model,
+            .language = task.language,
+            .prompt = task.prompt,
+            .interim = task.interim,
+            .abort = task.abort,
+        });
+        const outcome: ActionOutcome = switch (result) {
+            .ok => |reply| blk: {
+                const payload: actions.TranscribeResult = .{ .text = reply.text, .model = reply.model };
+                const json = std.json.Stringify.valueAlloc(self.gpa, payload, .{}) catch {
+                    break :blk .{ .err = self.gpa.dupe(u8, "out of memory") catch "" };
+                };
+                break :blk .{ .ok = json };
+            },
+            .err => |msg| .{ .err = self.gpa.dupe(u8, msg) catch "" },
+            .oom => .{ .err = self.gpa.dupe(u8, "out of memory") catch "" },
+        };
+        self.events.putUncancelable(self.io, .{
+            .transcribe_action_done = .{ .reply = task.reply, .outcome = outcome },
+        }) catch unreachable;
+    }
+
+    /// Transcribes `prompt_send.audio` on a worker task and posts the resulting voice prompt back to the loop.
+    pub fn runTranscribePrompt(self: *Core, task: *TranscribePromptTask) void {
+        defer self.gpa.destroy(task);
+        defer self.gpa.free(task.audio_data);
+        defer self.gpa.free(task.media_type);
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const result = self.transcribe(arena, .{
+            .data = task.audio_data,
+            .media_type = task.media_type,
+            .abort = task.abort,
+        });
+        const outcome: TranscribePromptDone.Outcome = switch (result) {
+            .ok => |reply| blk: {
+                const transcript = std.mem.trim(u8, reply.text, &std.ascii.whitespace);
+                const combined = combinePromptText(self.gpa, task.text, transcript) catch {
+                    freeTaskPromptPayload(self.gpa, task);
+                    break :blk .{ .err = self.gpa.dupe(u8, "out of memory") catch "" };
+                };
+                self.gpa.free(task.text);
+                if (std.mem.trim(u8, combined, &std.ascii.whitespace).len == 0 and task.images.len == 0) {
+                    self.gpa.free(combined);
+                    self.gpa.free(task.images);
+                    break :blk .{ .err = self.gpa.dupe(u8, "transcription returned empty text") catch "" };
+                }
+                break :blk .{ .ok = .{
+                    .text = combined,
+                    .images = task.images,
+                    .medium = .voice,
+                } };
+            },
+            .err => |msg| blk: {
+                freeTaskPromptPayload(self.gpa, task);
+                break :blk .{ .err = self.gpa.dupe(u8, msg) catch "" };
+            },
+            .oom => blk: {
+                freeTaskPromptPayload(self.gpa, task);
+                break :blk .{ .err = self.gpa.dupe(u8, "out of memory") catch "" };
+            },
+        };
+        self.events.putUncancelable(self.io, .{ .transcribe_prompt_done = .{
+            .reply = task.reply,
+            .agent = task.agent,
+            .interrupt = task.interrupt,
+            .outcome = outcome,
+        } }) catch unreachable;
+    }
+
+    fn combinePromptText(gpa: std.mem.Allocator, prefix: []const u8, transcript: []const u8) ![]u8 {
+        if (prefix.len == 0) return gpa.dupe(u8, transcript);
+        if (transcript.len == 0) return gpa.dupe(u8, prefix);
+        return std.mem.concat(gpa, u8, &.{ prefix, "\n", transcript });
+    }
+
+    fn freeTaskPromptPayload(gpa: std.mem.Allocator, task: *TranscribePromptTask) void {
+        gpa.free(task.text);
+        for (task.images) |img| {
+            gpa.free(img.media_type);
+            gpa.free(img.data);
+        }
+        gpa.free(task.images);
     }
 
     pub fn endedDelivery(self: *Core) dialogs.Ended {
@@ -31064,4 +31250,799 @@ test "Core.transcribe resolves default and explicit transcription models and blo
     const disabled_res = disabled.transcribe(arena, .{ .data = "RIFF", .media_type = "audio/wav" });
     try testing.expect(disabled_res == .err);
     try testing.expectEqualStrings("transcription is disabled", disabled_res.err);
+}
+
+test "core transcribe action, prompt_send.audio, voice medium, and transcription choices" {
+    const FakeProvider = @import("../providers/fake.zig").Fake;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var fake: FakeProvider = .{ .io = io, .transcript = "ship it" };
+    const entries = [_]models.Entry{
+        .{ .name = "chat", .id = "chat", .provider = "fake", .max_output = 1024 },
+        .{
+            .name = "stt",
+            .id = "stt",
+            .provider = "fake",
+            .shape = .openai_transcriptions,
+            .max_output = 0,
+        },
+    };
+    var builder: Registry.Builder = try .init(arena);
+    const reg = builder.registry();
+
+    const core = try Core.init(testing.allocator, io, .{
+        .environ = .empty,
+        .providers = &.{.{ .name = "fake", .provider = fake.asProvider() }},
+        .base_prompt = "sys",
+        .registry = &reg,
+        .models = &entries,
+        .model = 0,
+        .cwd = ".",
+    });
+    defer core.deinit();
+    try core.start();
+
+    var log: EventLog = .{ .io = io };
+    defer log.deinit();
+    const link = try core.connect(log.deliveries(), null);
+    defer link.close();
+    const reqs = link.requests();
+    var next_id: protocol.RequestId = 1;
+    var responses: usize = 0;
+
+    const sendCall = struct {
+        fn run(
+            sink: protocol.Sink(Request, .nonblocking),
+            events: *EventLog,
+            id: *protocol.RequestId,
+            seen: *usize,
+            method: Request.Method,
+        ) !protocol.Response {
+            const rid = id.*;
+            id.* += 1;
+            seen.* += 1;
+            try testing.expect(sink.send(.{ .id = rid, .method = method }));
+            try events.waitFor(.response, seen.*);
+            return lastOf(events, .response).?;
+        }
+    }.run;
+
+    const attach_resp = try sendCall(reqs, &log, &next_id, &responses, .{
+        .attach = .{ .version = protocol.version, .name = try testing.allocator.dupe(u8, "test") },
+    });
+    const attached = attach_resp.outcome.result.attach;
+    try testing.expectEqual(@as(usize, 2), attached.snapshot.session.models.len);
+    try testing.expectEqual(protocol.ModelKind.chat, attached.snapshot.session.models[0].kind);
+    try testing.expectEqual(protocol.ModelKind.transcription, attached.snapshot.session.models[1].kind);
+
+    _ = try sendCall(reqs, &log, &next_id, &responses, .{
+        .subscribe = .{ .agent = try testing.allocator.dupe(u8, core.id) },
+    });
+    _ = try sendCall(reqs, &log, &next_id, &responses, .{
+        .replay = .{ .agent = try testing.allocator.dupe(u8, core.id) },
+    });
+    try log.waitFor(.replay_ended, 1);
+
+    const avail = lastOf(&log, .actions).?;
+    const found_transcribe = for (avail) |a| {
+        if (std.mem.eql(u8, a.name, actions.transcribe.name)) break a;
+    } else null;
+    try testing.expect(found_transcribe != null);
+    try testing.expect(found_transcribe.?.hidden);
+
+    const bad_resp = try sendCall(reqs, &log, &next_id, &responses, .{
+        .action_run = .{
+            .agent = try testing.allocator.dupe(u8, core.id),
+            .name = try testing.allocator.dupe(u8, "transcribe"),
+            .args = .{ .text = try testing.allocator.dupe(
+                u8,
+                "{\"data\":\"!!!\",\"media_type\":\"audio/wav\"}",
+            ) },
+        },
+    });
+    try testing.expectEqual(protocol.Response.Error.Code.invalid, bad_resp.outcome.err.code);
+
+    const ok_resp = try sendCall(reqs, &log, &next_id, &responses, .{
+        .action_run = .{
+            .agent = try testing.allocator.dupe(u8, core.id),
+            .name = try testing.allocator.dupe(u8, "transcribe"),
+            .args = .{ .text = try testing.allocator.dupe(
+                u8,
+                "{\"data\":\"UklGRg==\",\"media_type\":\"audio/wav\",\"interim\":true}",
+            ) },
+        },
+    });
+    const parsed = try std.json.parseFromSlice(
+        actions.TranscribeResult,
+        testing.allocator,
+        ok_resp.outcome.result.action_run.text,
+        .{},
+    );
+    defer parsed.deinit();
+    try testing.expectEqualStrings("ship it", parsed.value.text);
+    try testing.expectEqualStrings("fake/stt", parsed.value.model);
+
+    const bad_audio_prompt = try sendCall(reqs, &log, &next_id, &responses, .{
+        .prompt_send = .{
+            .agent = try testing.allocator.dupe(u8, core.id),
+            .text = try testing.allocator.dupe(u8, ""),
+            .audio = .{
+                .media_type = try testing.allocator.dupe(u8, "text/plain"),
+                .data = try testing.allocator.dupe(u8, "UklGRg=="),
+            },
+        },
+    });
+    try testing.expectEqual(protocol.Response.Error.Code.invalid, bad_audio_prompt.outcome.err.code);
+
+    const audio_prompt = try sendCall(reqs, &log, &next_id, &responses, .{
+        .prompt_send = .{
+            .agent = try testing.allocator.dupe(u8, core.id),
+            .text = try testing.allocator.dupe(u8, ""),
+            .audio = .{
+                .media_type = try testing.allocator.dupe(u8, "audio/wav"),
+                .data = try testing.allocator.dupe(u8, "UklGRg=="),
+            },
+        },
+    });
+    try testing.expect(audio_prompt.outcome == .result);
+    try log.waitFor(.queued_prompt, 1);
+    try log.waitFor(.text_delta, 1);
+
+    const queued_msg = lastOf(&log, .queued_prompt).?;
+    try testing.expectEqualStrings("ship it", queued_msg.text);
+
+    const voice_text_prompt = try sendCall(reqs, &log, &next_id, &responses, .{
+        .prompt_send = .{
+            .agent = try testing.allocator.dupe(u8, core.id),
+            .text = try testing.allocator.dupe(u8, "dictated text"),
+            .medium = .voice,
+        },
+    });
+    try testing.expect(voice_text_prompt.outcome == .result);
+    try log.waitFor(.queued_prompt, 2);
+    try log.waitFor(.text_delta, 2);
+
+    core.stop();
+    const msgs = core.root.history.items(.message);
+    try testing.expectEqualStrings("ship it", msgs[0].user.text);
+    try testing.expectEqual(protocol.PromptMedium.voice, msgs[0].user.medium);
+    var saw_dictated = false;
+    for (msgs) |m| {
+        if (m == .user and std.mem.eql(u8, m.user.text, "dictated text")) {
+            try testing.expectEqual(protocol.PromptMedium.voice, m.user.medium);
+            saw_dictated = true;
+        }
+    }
+    try testing.expect(saw_dictated);
+}
+
+test "in-flight transcribe worker aborts cleanly on core shutdown" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const BlockingStt = struct {
+        const Self = @This();
+        entered: std.Io.Event = .unset,
+        aborted: std.atomic.Value(bool) = .init(false),
+        io: std.Io,
+
+        fn stream(
+            _: *anyopaque,
+            _: provider.Request,
+            _: provider.StreamSink,
+            _: *Latch,
+            _: *provider.Diagnostics,
+        ) provider.StreamError!provider.Finish {
+            return .stop;
+        }
+
+        fn transcribe(
+            ctx: *anyopaque,
+            _: std.mem.Allocator,
+            _: provider.TranscribeApiRequest,
+            abort: *Latch,
+            _: *provider.Diagnostics,
+        ) provider.StreamError![]const u8 {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.entered.set(self.io);
+            _ = abort.wait(self.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+            if (abort.isSet()) self.aborted.store(true, .release);
+            return error.Aborted;
+        }
+    };
+    var stt: BlockingStt = .{ .io = io };
+    const prov: provider.Provider = .{
+        .ctx = &stt,
+        .streamFn = BlockingStt.stream,
+        .transcribeFn = BlockingStt.transcribe,
+    };
+    const entries = [_]models.Entry{
+        .{ .name = "chat", .id = "chat", .provider = "fake", .max_output = 1024 },
+        .{
+            .name = "stt",
+            .id = "stt",
+            .provider = "fake",
+            .shape = .openai_transcriptions,
+            .max_output = 0,
+        },
+    };
+    var builder: Registry.Builder = try .init(arena);
+    const reg = builder.registry();
+
+    const core = try Core.init(testing.allocator, io, .{
+        .environ = .empty,
+        .providers = &.{.{ .name = "fake", .provider = prov }},
+        .base_prompt = "sys",
+        .registry = &reg,
+        .models = &entries,
+        .model = 0,
+        .cwd = ".",
+    });
+    defer core.deinit();
+    try core.start();
+
+    var log: EventLog = .{ .io = io };
+    defer log.deinit();
+    const link = try core.connect(log.deliveries(), null);
+    defer link.close();
+    const reqs = link.requests();
+    try testing.expect(reqs.send(.{
+        .id = 1,
+        .method = .{ .attach = .{ .version = protocol.version, .name = try testing.allocator.dupe(u8, "test") } },
+    }));
+    try log.waitFor(.response, 1);
+
+    try testing.expect(reqs.send(.{
+        .id = 99,
+        .method = .{
+            .action_run = .{
+                .agent = try testing.allocator.dupe(u8, core.id),
+                .name = try testing.allocator.dupe(u8, "transcribe"),
+                .args = .{ .text = try testing.allocator.dupe(
+                    u8,
+                    "{\"data\":\"UklGRg==\",\"media_type\":\"audio/wav\"}",
+                ) },
+            },
+        },
+    }));
+    try stt.entered.wait(io);
+    core.stop();
+    try testing.expect(stt.aborted.load(.acquire));
+}
+
+test "interim transcription prefers same-provider mini model without overriding explicit custom model" {
+    const FakeProvider = @import("../providers/fake.zig").Fake;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var openai_fake: FakeProvider = .{ .io = io, .transcript = "ok" };
+    var local_fake: FakeProvider = .{ .io = io, .transcript = "local" };
+    const entries = [_]models.Entry{
+        .{ .name = "chat", .id = "chat", .provider = "openai", .max_output = 1024 },
+        .{
+            .name = "gpt-4o-mini-transcribe",
+            .id = "gpt-4o-mini-transcribe",
+            .provider = "openai",
+            .shape = .openai_transcriptions,
+            .max_output = 0,
+        },
+        .{
+            .name = "gpt-4o-transcribe",
+            .id = "gpt-4o-transcribe",
+            .provider = "openai",
+            .shape = .openai_transcriptions,
+            .max_output = 0,
+        },
+        .{
+            .name = "whisper",
+            .id = "whisper",
+            .provider = "local",
+            .shape = .openai_transcriptions,
+            .max_output = 0,
+        },
+    };
+    var builder: Registry.Builder = try .init(arena);
+    const reg = builder.registry();
+    const providers = [_]Core.NamedProvider{
+        .{ .name = "openai", .provider = openai_fake.asProvider() },
+        .{ .name = "local", .provider = local_fake.asProvider() },
+    };
+
+    const auto_core = try Core.init(testing.allocator, io, .{
+        .environ = .empty,
+        .providers = &providers,
+        .base_prompt = "sys",
+        .registry = &reg,
+        .models = &entries,
+        .model = 0,
+        .cwd = ".",
+    });
+    defer auto_core.deinit();
+    const final_res = auto_core.transcribe(arena, .{ .data = "RIFF", .media_type = "audio/wav" });
+    try testing.expectEqualStrings("openai/gpt-4o-transcribe", final_res.ok.model);
+    const interim_res = auto_core.transcribe(arena, .{ .data = "RIFF", .media_type = "audio/wav", .interim = true });
+    try testing.expectEqualStrings("openai/gpt-4o-mini-transcribe", interim_res.ok.model);
+
+    const custom_core = try Core.init(testing.allocator, io, .{
+        .environ = .empty,
+        .providers = &providers,
+        .base_prompt = "sys",
+        .registry = &reg,
+        .models = &entries,
+        .model = 0,
+        .transcription_model = .{ .named = "local/whisper" },
+        .cwd = ".",
+    });
+    defer custom_core.deinit();
+    const custom_interim = custom_core.transcribe(arena, .{
+        .data = "RIFF",
+        .media_type = "audio/wav",
+        .interim = true,
+    });
+    try testing.expectEqualStrings("local/whisper", custom_interim.ok.model);
+}
+
+test "prompt_send.audio rejects whitespace-only transcripts and joins text prefix" {
+    const FakeProvider = @import("../providers/fake.zig").Fake;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var blank_fake: FakeProvider = .{ .io = io, .transcript = "  \n\t " };
+    var prefixed_fake: FakeProvider = .{ .io = io, .transcript = "  check tests  " };
+    const entries = [_]models.Entry{
+        .{ .name = "chat", .id = "chat", .provider = "fake", .max_output = 1024 },
+        .{
+            .name = "stt",
+            .id = "stt",
+            .provider = "fake",
+            .shape = .openai_transcriptions,
+            .max_output = 0,
+        },
+    };
+    var builder: Registry.Builder = try .init(arena);
+    const reg = builder.registry();
+
+    {
+        const core = try Core.init(testing.allocator, io, .{
+            .environ = .empty,
+            .providers = &.{.{ .name = "fake", .provider = blank_fake.asProvider() }},
+            .base_prompt = "sys",
+            .registry = &reg,
+            .models = &entries,
+            .model = 0,
+            .cwd = ".",
+        });
+        defer core.deinit();
+        try core.start();
+
+        var log: EventLog = .{ .io = io };
+        defer log.deinit();
+        const link = try core.connect(log.deliveries(), null);
+        defer link.close();
+        try testing.expect(link.requests().send(.{
+            .id = 1,
+            .method = .{ .attach = .{ .version = protocol.version, .name = try testing.allocator.dupe(u8, "web") } },
+        }));
+        try log.waitFor(.response, 1);
+
+        try testing.expect(link.requests().send(.{
+            .id = 2,
+            .method = .{ .prompt_send = .{
+                .agent = try testing.allocator.dupe(u8, core.id),
+                .text = try testing.allocator.dupe(u8, ""),
+                .audio = .{
+                    .media_type = try testing.allocator.dupe(u8, "audio/wav"),
+                    .data = try testing.allocator.dupe(u8, "UklGRg=="),
+                },
+            } },
+        }));
+        try log.waitFor(.response, 2);
+        const resp = lastOf(&log, .response).?;
+        try testing.expectEqual(protocol.Response.Error.Code.action_failed, resp.outcome.err.code);
+        try testing.expect(std.mem.find(u8, resp.outcome.err.message, "empty") != null);
+    }
+
+    {
+        const core = try Core.init(testing.allocator, io, .{
+            .environ = .empty,
+            .providers = &.{.{ .name = "fake", .provider = prefixed_fake.asProvider() }},
+            .base_prompt = "sys",
+            .registry = &reg,
+            .models = &entries,
+            .model = 0,
+            .cwd = ".",
+        });
+        defer core.deinit();
+        try core.start();
+
+        var log: EventLog = .{ .io = io };
+        defer log.deinit();
+        const link = try core.connect(log.deliveries(), null);
+        defer link.close();
+        try testing.expect(link.requests().send(.{
+            .id = 1,
+            .method = .{ .attach = .{ .version = protocol.version, .name = try testing.allocator.dupe(u8, "web") } },
+        }));
+        try log.waitFor(.response, 1);
+        try testing.expect(link.requests().send(.{
+            .id = 2,
+            .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
+        }));
+        try log.waitFor(.response, 2);
+        try testing.expect(link.requests().send(.{
+            .id = 3,
+            .method = .{ .prompt_send = .{
+                .agent = try testing.allocator.dupe(u8, core.id),
+                .text = try testing.allocator.dupe(u8, "Context:"),
+                .audio = .{
+                    .media_type = try testing.allocator.dupe(u8, "audio/wav"),
+                    .data = try testing.allocator.dupe(u8, "UklGRg=="),
+                },
+            } },
+        }));
+        try log.waitFor(.response, 3);
+        try log.waitFor(.queued_prompt, 1);
+        try log.waitFor(.text_delta, 1);
+        try testing.expectEqualStrings("Context:\ncheck tests", lastOf(&log, .queued_prompt).?.text);
+        core.stop();
+        try testing.expectEqualStrings("Context:\ncheck tests", core.root.history.items(.message)[0].user.text);
+        try testing.expectEqual(protocol.PromptMedium.voice, core.root.history.items(.message)[0].user.medium);
+    }
+}
+
+test "ui-scoped extension transcribe action overrides core transcribe only for matching UI" {
+    const FakeProvider = @import("../providers/fake.zig").Fake;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const CustomCaller = struct {
+        const Self = @This();
+        ui_scope: []const []const u8,
+        calls: std.atomic.Value(u32) = .init(0),
+
+        fn list(ctx: *anyopaque, a: std.mem.Allocator) std.mem.Allocator.Error![]const actions.Scoped {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            return a.dupe(actions.Scoped, &.{.{
+                .available = .{
+                    .name = "transcribe",
+                    .label = "Custom Transcribe",
+                    .source = .extension,
+                    .hidden = true,
+                },
+                .ui = self.ui_scope,
+            }});
+        }
+
+        fn lookup(_: *anyopaque, name: []const u8) ?i32 {
+            return if (std.mem.eql(u8, name, "transcribe")) 7 else null;
+        }
+
+        fn call(
+            ctx: *anyopaque,
+            _: i32,
+            _: []const u8,
+            _: ?u32,
+            _: []const u8,
+            done: actions.Caller.Done,
+        ) error{OutOfMemory}!void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            done.call(.{ .ok = "{\"text\":\"from-lua\",\"model\":\"lua/custom\"}" });
+        }
+
+        fn stop(_: *anyopaque) void {}
+    };
+
+    var fake: FakeProvider = .{ .io = io, .transcript = "from-core" };
+    const entries = [_]models.Entry{
+        .{ .name = "chat", .id = "chat", .provider = "fake", .max_output = 1024 },
+        .{
+            .name = "stt",
+            .id = "stt",
+            .provider = "fake",
+            .shape = .openai_transcriptions,
+            .max_output = 0,
+        },
+    };
+    var builder: Registry.Builder = try .init(arena);
+    const reg = builder.registry();
+
+    var tui_only: CustomCaller = .{ .ui_scope = &.{"tui"} };
+    const core = try Core.init(testing.allocator, io, .{
+        .environ = .empty,
+        .providers = &.{.{ .name = "fake", .provider = fake.asProvider() }},
+        .base_prompt = "sys",
+        .registry = &reg,
+        .models = &entries,
+        .model = 0,
+        .caller = .{
+            .ctx = &tui_only,
+            .call = CustomCaller.call,
+            .stop = CustomCaller.stop,
+            .list = CustomCaller.list,
+            .lookup = CustomCaller.lookup,
+        },
+        .cwd = ".",
+    });
+    defer core.deinit();
+    try core.start();
+
+    var tui_log: EventLog = .{ .io = io };
+    defer tui_log.deinit();
+    const tui_link = try core.connect(tui_log.deliveries(), null);
+    defer tui_link.close();
+    try testing.expect(tui_link.requests().send(.{
+        .id = 1,
+        .method = .{ .attach = .{ .version = protocol.version, .name = try testing.allocator.dupe(u8, "tui") } },
+    }));
+    try tui_log.waitFor(.response, 1);
+    try testing.expect(tui_link.requests().send(.{
+        .id = 2,
+        .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
+    }));
+    try tui_log.waitFor(.response, 2);
+    try testing.expect(tui_link.requests().send(.{
+        .id = 3,
+        .method = .{ .replay = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
+    }));
+    try tui_log.waitFor(.replay_ended, 1);
+
+    var web_log: EventLog = .{ .io = io };
+    defer web_log.deinit();
+    const web_link = try core.connect(web_log.deliveries(), null);
+    defer web_link.close();
+    try testing.expect(web_link.requests().send(.{
+        .id = 1,
+        .method = .{ .attach = .{ .version = protocol.version, .name = try testing.allocator.dupe(u8, "web") } },
+    }));
+    try web_log.waitFor(.response, 1);
+    try testing.expect(web_link.requests().send(.{
+        .id = 2,
+        .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
+    }));
+    try web_log.waitFor(.response, 2);
+    try testing.expect(web_link.requests().send(.{
+        .id = 3,
+        .method = .{ .replay = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
+    }));
+    try web_log.waitFor(.replay_ended, 1);
+
+    var tui_count: usize = 0;
+    for (lastOf(&tui_log, .actions).?) |a| {
+        if (std.mem.eql(u8, a.name, "transcribe")) {
+            tui_count += 1;
+            try testing.expectEqual(actions.Available.Source.extension, a.source);
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), tui_count);
+
+    var web_count: usize = 0;
+    for (lastOf(&web_log, .actions).?) |a| {
+        if (std.mem.eql(u8, a.name, "transcribe")) {
+            web_count += 1;
+            try testing.expectEqual(actions.Available.Source.core, a.source);
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), web_count);
+
+    try testing.expect(tui_link.requests().send(.{
+        .id = 4,
+        .method = .{ .action_run = .{
+            .agent = try testing.allocator.dupe(u8, core.id),
+            .name = try testing.allocator.dupe(u8, "transcribe"),
+            .args = .{ .text = try testing.allocator.dupe(u8, "{\"data\":\"UklGRg==\",\"media_type\":\"audio/wav\"}") },
+        } },
+    }));
+    try tui_log.waitFor(.response, 4);
+    const tui_res = lastOf(&tui_log, .response).?.outcome.result.action_run.text;
+    try testing.expect(std.mem.find(u8, tui_res, "from-lua") != null);
+    try testing.expectEqual(@as(u32, 1), tui_only.calls.load(.acquire));
+
+    try testing.expect(web_link.requests().send(.{
+        .id = 4,
+        .method = .{ .action_run = .{
+            .agent = try testing.allocator.dupe(u8, core.id),
+            .name = try testing.allocator.dupe(u8, "transcribe"),
+            .args = .{ .text = try testing.allocator.dupe(u8, "{\"data\":\"UklGRg==\",\"media_type\":\"audio/wav\"}") },
+        } },
+    }));
+    try web_log.waitFor(.response, 4);
+    const web_res = lastOf(&web_log, .response).?.outcome.result.action_run.text;
+    try testing.expect(std.mem.find(u8, web_res, "from-core") != null);
+}
+
+test "transcribe worker limit returns busy on saturation and voice prompts wrap only for model" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const RecordingProvider = struct {
+        const Self = @This();
+        io: std.Io,
+        entered: std.atomic.Value(u32) = .init(0),
+        all_entered: std.Io.Event = .unset,
+        release_stt: std.Io.Event = .unset,
+        block_chat: std.Io.Event = .unset,
+        chat_started: std.Io.Event = .unset,
+        model_text_buf: [256]u8 = undefined,
+        model_text_len: usize = 0,
+
+        fn stream(
+            ctx: *anyopaque,
+            request: provider.Request,
+            out: provider.StreamSink,
+            abort: *Latch,
+            _: *provider.Diagnostics,
+        ) provider.StreamError!provider.Finish {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            const prompt = request.messages[0].user;
+            const formatted = std.mem.concat(testing.allocator, u8, &prompt.parts(request.model)) catch
+                return error.OutOfMemory;
+            defer testing.allocator.free(formatted);
+            if (self.model_text_len == 0) {
+                @memcpy(self.model_text_buf[0..formatted.len], formatted);
+                self.model_text_len = formatted.len;
+            }
+            self.chat_started.set(self.io);
+            _ = abort.wait(self.io, .{ .duration = .{ .raw = .fromMilliseconds(10), .clock = .awake } });
+            self.block_chat.waitUncancelable(self.io);
+            if (abort.isSet()) return error.Aborted;
+            out.textDelta("ok");
+            return .stop;
+        }
+
+        fn transcribe(
+            ctx: *anyopaque,
+            a: std.mem.Allocator,
+            _: provider.TranscribeApiRequest,
+            _: *Latch,
+            _: *provider.Diagnostics,
+        ) provider.StreamError![]const u8 {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (self.entered.fetchAdd(1, .acq_rel) + 1 >= 4) self.all_entered.set(self.io);
+            self.release_stt.waitUncancelable(self.io);
+            return a.dupe(u8, "spoken command");
+        }
+    };
+
+    var rec: RecordingProvider = .{ .io = io };
+    const prov: provider.Provider = .{
+        .ctx = &rec,
+        .streamFn = RecordingProvider.stream,
+        .transcribeFn = RecordingProvider.transcribe,
+    };
+    const entries = [_]models.Entry{
+        .{ .name = "chat", .id = "chat", .provider = "fake", .max_output = 1024 },
+        .{
+            .name = "stt",
+            .id = "stt",
+            .provider = "fake",
+            .shape = .openai_transcriptions,
+            .max_output = 0,
+        },
+    };
+    var builder: Registry.Builder = try .init(arena);
+    const reg = builder.registry();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sid = "20260401T120000-voice002";
+    const journal = try testing.allocator.create(Journal);
+    errdefer testing.allocator.destroy(journal);
+    try journal.create(io, tmp.dir, sid, ".");
+
+    const core = try Core.init(testing.allocator, io, .{
+        .environ = .empty,
+        .providers = &.{.{ .name = "fake", .provider = prov }},
+        .base_prompt = "sys",
+        .registry = &reg,
+        .models = &entries,
+        .model = 0,
+        .session_id = sid,
+        .journal = journal,
+        .session_dir = tmp.dir,
+        .cwd = ".",
+    });
+    defer core.deinit();
+    try core.start();
+
+    var log: EventLog = .{ .io = io };
+    defer log.deinit();
+    const link = try core.connect(log.deliveries(), null);
+    defer link.close();
+    const reqs = link.requests();
+    try testing.expect(reqs.send(.{
+        .id = 1,
+        .method = .{ .attach = .{ .version = protocol.version, .name = try testing.allocator.dupe(u8, "web") } },
+    }));
+    try log.waitFor(.response, 1);
+    try testing.expect(reqs.send(.{
+        .id = 2,
+        .method = .{ .subscribe = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
+    }));
+    try log.waitFor(.response, 2);
+
+    const wav_args = "{\"data\":\"UklGRg==\",\"media_type\":\"audio/wav\"}";
+    for (0..4) |i| {
+        try testing.expect(reqs.send(.{
+            .id = @intCast(10 + i),
+            .method = .{ .action_run = .{
+                .agent = try testing.allocator.dupe(u8, core.id),
+                .name = try testing.allocator.dupe(u8, "transcribe"),
+                .args = .{ .text = try testing.allocator.dupe(u8, wav_args) },
+            } },
+        }));
+    }
+    try rec.all_entered.wait(io);
+    try testing.expect(reqs.send(.{
+        .id = 14,
+        .method = .{ .action_run = .{
+            .agent = try testing.allocator.dupe(u8, core.id),
+            .name = try testing.allocator.dupe(u8, "transcribe"),
+            .args = .{ .text = try testing.allocator.dupe(u8, wav_args) },
+        } },
+    }));
+    try log.waitFor(.response, 3);
+    try testing.expectEqual(protocol.Response.Error.Code.busy, lastOf(&log, .response).?.outcome.err.code);
+    rec.release_stt.set(io);
+    try log.waitFor(.response, 7);
+
+    try testing.expect(reqs.send(.{
+        .id = 20,
+        .method = .{ .prompt_send = .{
+            .agent = try testing.allocator.dupe(u8, core.id),
+            .text = try testing.allocator.dupe(u8, "spoken first"),
+            .medium = .voice,
+        } },
+    }));
+    try log.waitFor(.response, 8);
+    try log.waitFor(.queued_prompt, 1);
+    try testing.expectEqualStrings("spoken first", lastOf(&log, .queued_prompt).?.text);
+    try rec.chat_started.wait(io);
+    try testing.expectEqualStrings(
+        "<transcript>\nspoken first\n</transcript>",
+        rec.model_text_buf[0..rec.model_text_len],
+    );
+
+    try testing.expect(reqs.send(.{
+        .id = 21,
+        .method = .{ .prompt_send = .{
+            .agent = try testing.allocator.dupe(u8, core.id),
+            .text = try testing.allocator.dupe(u8, "spoken queued"),
+            .medium = .voice,
+        } },
+    }));
+    try log.waitFor(.response, 9);
+    try log.waitFor(.queued_prompt, 2);
+    try testing.expect(reqs.send(.{
+        .id = 22,
+        .method = .{ .action_run = .{
+            .agent = try testing.allocator.dupe(u8, core.id),
+            .name = try testing.allocator.dupe(u8, "recall"),
+        } },
+    }));
+    try log.waitFor(.prompts_returned, 1);
+    try testing.expectEqualStrings("spoken queued", lastOf(&log, .prompts_returned).?.text);
+
+    rec.block_chat.set(io);
+    try log.waitFor(.text_delta, 1);
+    try testing.expect(reqs.send(.{
+        .id = 23,
+        .method = .{ .replay = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
+    }));
+    try log.waitFor(.replay_ended, 1);
+    try testing.expectEqualStrings("spoken first", lastOf(&log, .user_message).?.text);
+    core.stop();
 }

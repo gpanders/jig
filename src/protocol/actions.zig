@@ -190,6 +190,15 @@ pub fn allows(action: Available, ui_name: ?[]const u8, scoped: []const Scoped) b
     return true;
 }
 
+fn isOverriddenForUi(action: Available, list: []const Available, ui_name: ?[]const u8, scoped: []const Scoped) bool {
+    if (action.source != .core) return false;
+    for (list) |other| {
+        if (other.source != .extension) continue;
+        if (std.mem.eql(u8, other.name, action.name) and allows(other, ui_name, scoped)) return true;
+    }
+    return false;
+}
+
 pub fn filterForUi(
     gpa: Allocator,
     list: []const Available,
@@ -198,7 +207,7 @@ pub fn filterForUi(
 ) Allocator.Error![]Available {
     var count: usize = 0;
     for (list) |action| {
-        if (allows(action, ui_name, scoped)) count += 1;
+        if (allows(action, ui_name, scoped) and !isOverriddenForUi(action, list, ui_name, scoped)) count += 1;
     }
     const out = try gpa.alloc(Available, count);
     var made: usize = 0;
@@ -207,7 +216,7 @@ pub fn filterForUi(
         gpa.free(out);
     }
     for (list) |action| {
-        if (!allows(action, ui_name, scoped)) continue;
+        if (!allows(action, ui_name, scoped) or isOverriddenForUi(action, list, ui_name, scoped)) continue;
         out[made] = try owned.dupe(gpa, action);
         made += 1;
     }
@@ -298,6 +307,69 @@ pub const tool_background: Available = .{
     .name = "tool.background",
     .label = "Run in background",
     .description = "Move running tool to background",
+};
+/// Transcribes an audio recording and returns its text.
+pub const transcribe: Available = .{
+    .name = "transcribe",
+    .label = "Transcribe",
+    .description = "Transcribe audio to text",
+    .hidden = true,
+};
+
+/// Arguments for the built-in `compact` action.
+pub const CompactArgs = struct {
+    /// Optional custom instructions for the compaction summary.
+    instructions: []const u8 = "",
+};
+
+/// Arguments for the built-in `mcp.refresh` action.
+pub const McpRefreshArgs = struct {
+    /// Optional MCP server name to refresh. Omit to refresh all servers.
+    server: ?[]const u8 = null,
+};
+
+/// Arguments for the built-in `transcribe` action.
+pub const TranscribeArgs = struct {
+    /// Audio bytes encoded as standard base64.
+    data: []const u8,
+    /// Audio MIME type, such as `audio/wav` or `audio/webm`.
+    media_type: []const u8,
+    /// Optional transcription model (`provider/name` or unique model name).
+    model: ?[]const u8 = null,
+    /// Optional ISO-639-1 language code hint.
+    language: ?[]const u8 = null,
+    /// Optional transcription prompt hint.
+    prompt: ?[]const u8 = null,
+    /// True for preview requests while recording is still active.
+    interim: bool = false,
+};
+
+/// Result of the built-in `transcribe` action.
+pub const TranscribeResult = struct {
+    /// Transcribed text.
+    text: []const u8,
+    /// Resolved `provider/name` transcription model used.
+    model: []const u8,
+};
+
+/// Typed arguments for built-in core actions that accept structured payloads.
+pub const CoreArgs = union(enum) {
+    /// Arguments for `compact`.
+    compact: CompactArgs,
+    /// Arguments for `mcp.refresh`.
+    @"mcp.refresh": McpRefreshArgs,
+    /// Arguments for `transcribe`.
+    transcribe: TranscribeArgs,
+};
+
+/// Typed return values for built-in core actions that return structured payloads.
+pub const CoreResult = union(enum) {
+    /// `compact` returns null.
+    compact,
+    /// `mcp.refresh` returns null.
+    @"mcp.refresh",
+    /// `transcribe` returns transcribed text and resolved model name.
+    transcribe: TranscribeResult,
 };
 
 /// Dispatches the functions of extension actions asynchronously.

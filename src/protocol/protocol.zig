@@ -226,6 +226,22 @@ pub const Retry = struct {
     }
 };
 
+/// How the user produced a prompt.
+pub const PromptMedium = enum {
+    /// Typed text.
+    text,
+    /// Dictated speech transcribed to text.
+    voice,
+};
+
+/// Capability category of a model listed by the core.
+pub const ModelKind = enum {
+    /// Conversational model selectable for an agent.
+    chat,
+    /// Speech-to-text model used for audio transcription.
+    transcription,
+};
+
 /// How much the model reasons before it answers.
 pub const Level = enum { off, low, medium, high, max };
 
@@ -331,10 +347,12 @@ pub const Session = struct {
     /// are none.
     vars: Json = .{},
 
-    /// A selectable model and its supported reasoning levels.
+    /// A model offered by the core and its capabilities.
     pub const Choice = struct {
         /// `provider/name`.
         name: []const u8,
+        /// Model capability category. Defaults to `chat`.
+        kind: ModelKind = .chat,
         /// The levels that it supports, in order. Empty for a model
         /// without reasoning.
         levels: []const Level = &.{},
@@ -579,8 +597,8 @@ pub const Response = struct {
         interrupt,
         /// The core applied the agent update.
         agent_update,
-        /// Return value of an extension action encoded as JSON, or null for
-        /// core actions and actions that return nothing.
+        /// Return value of an extension action or structured core action (see
+        /// `CoreActionResult`) encoded as JSON, or null when the action returns nothing.
         action_run: Json,
         /// Dynamic parameter choices and defaults for an action parameter.
         action_options: ActionOptions,
@@ -1291,10 +1309,16 @@ pub const Request = struct {
         prompt_send: struct {
             /// Target agent id.
             agent: []const u8,
-            /// Prompt text.
-            text: []const u8,
+            /// Prompt text. May be empty when `audio` or `images` are provided.
+            text: []const u8 = "",
             /// Attached images in display order.
             images: []const ui_content.Image = &.{},
+            /// Optional audio recording to transcribe into prompt text.
+            /// When present, the core transcribes the audio and submits the
+            /// resulting text with `medium` set to `voice`.
+            audio: ?ui_content.Audio = null,
+            /// How the user produced the prompt. Defaults to `text`.
+            medium: PromptMedium = .text,
             /// Interrupt the current turn before delivery. Defaults to false.
             interrupt: bool = false,
         },

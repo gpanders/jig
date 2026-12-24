@@ -86,6 +86,10 @@ idle_group: std.Io.Group = .init,
 moving: ?*Node = null,
 /// Separate latch for `agent_update` (`cwd`) hooks so interrupting a run does not cut them.
 change_dir_abort: Latch = .{},
+/// Separate latch for in-flight transcription requests, set on shutdown.
+transcribe_abort: Latch = .{},
+/// Active in-flight transcription worker count, bounded by `max_transcribe_workers`.
+transcribe_workers: u32 = 0,
 /// Separate latch for `agent_quiescent` hooks, set only after the shutdown grace
 /// period expires.
 quiescent_abort: Latch = .{},
@@ -1764,6 +1768,42 @@ pub fn main(core: *Core, root: *Session) void {
                 }
                 self.publish();
             },
+            .transcribe_action_done => |done| {
+                self.workers.ended();
+                assert(self.transcribe_workers > 0);
+                self.transcribe_workers -= 1;
+                if (done.reply) |reply| {
+                    switch (done.outcome) {
+                        .ok => |json| self.answer(reply, .{ .action_run = .{ .text = json } }),
+                        .err => |msg| {
+                            defer if (msg.len > 0) core.gpa.free(msg);
+                            self.failMessage(reply, .action_failed, msg);
+                        },
+                    }
+                } else {
+                    done.outcome.deinit(core.gpa);
+                }
+            },
+            .transcribe_prompt_done => |done| {
+                self.workers.ended();
+                assert(self.transcribe_workers > 0);
+                self.transcribe_workers -= 1;
+                defer core.gpa.free(done.agent);
+                switch (done.outcome) {
+                    .ok => |prompt| {
+                        const agent = self.agentWith(done.agent) orelse {
+                            prompt.deinit(core.gpa);
+                            self.fail(done.reply, .unknown_agent);
+                            continue;
+                        };
+                        self.submit(done.reply, agent, prompt, done.interrupt);
+                    },
+                    .err => |msg| {
+                        defer if (msg.len > 0) core.gpa.free(msg);
+                        self.failMessage(done.reply, .action_failed, msg);
+                    },
+                }
+            },
             .delivered => self.deliveries -= 1,
             .moved => |id| {
                 defer core.gpa.free(id);
@@ -2911,11 +2951,12 @@ fn refreshCustomActions(self: *Loop) bool {
 }
 
 /// Contextual core actions that `agent` can run now: `recall`, `send_now`,
-/// `interrupt`, `compact`, and `stop`.
+/// `interrupt`, `compact`, `mcp.refresh`, `transcribe`, and `stop`.
 fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) []const actions.Available {
-    assert(buffer.len >= 6);
+    assert(buffer.len >= 7);
     var count: usize = 0;
     const has_mcp_refresh = if (self.core.currentRegistry().dynamic) |dyn| dyn.refresh != null else false;
+    const has_transcribe = self.core.hasTranscriptionModel() and !self.hasGlobalCustomAction(actions.transcribe.name);
     if (self.selectionOf(agent).isNone()) {
         if (self.functions > 0) {
             buffer[count] = actions.interrupt;
@@ -2923,6 +2964,10 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
         }
         if (has_mcp_refresh) {
             buffer[count] = actions.mcp_refresh;
+            count += 1;
+        }
+        if (has_transcribe) {
+            buffer[count] = actions.transcribe;
             count += 1;
         }
         if (!self.tree.subtreeQuiescent(agent.number)) {
@@ -2952,11 +2997,33 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
         buffer[count] = actions.mcp_refresh;
         count += 1;
     }
+    if (has_transcribe) {
+        buffer[count] = actions.transcribe;
+        count += 1;
+    }
     if (!self.tree.subtreeQuiescent(agent.number)) {
         buffer[count] = actions.stop;
         count += 1;
     }
     return buffer[0..count];
+}
+
+fn hasGlobalCustomAction(self: *const Loop, name: []const u8) bool {
+    for (self.custom_actions) |entry| {
+        if (std.mem.eql(u8, entry.available.name, name) and entry.ui.len == 0) return true;
+    }
+    return false;
+}
+
+fn hasCustomActionFor(self: *const Loop, name: []const u8, from: ActionCaller) bool {
+    for (self.custom_actions) |entry| {
+        if (!std.mem.eql(u8, entry.available.name, name)) continue;
+        return switch (from) {
+            .core => true,
+            .client => |client| entry.allows(client.ui_name),
+        };
+    }
+    return false;
 }
 
 fn publish(self: *Loop) void {
@@ -3241,6 +3308,9 @@ fn runNamedAction(
     if (std.mem.eql(u8, name, actions.mcp_refresh.name)) {
         return self.startMcpRefresh(args_json, reply);
     }
+    if (std.mem.eql(u8, name, actions.transcribe.name) and !self.hasCustomActionFor(actions.transcribe.name, from)) {
+        return self.startTranscribeAction(args_json, reply);
+    }
     if (self.runAction(agent, from, name, call_id, args_json)) return .ran;
     for (self.custom_actions) |entry| {
         if (!std.mem.eql(u8, entry.available.name, name)) continue;
@@ -3344,6 +3414,171 @@ fn startMcpRefresh(self: *Loop, args_json: []const u8, reply: ?Reply) ActionRun 
         return .busy;
     };
     return .pending;
+}
+
+const max_transcribe_workers: u32 = 4;
+
+fn dupeOptionalNonEmpty(gpa: Allocator, value: ?[]const u8) Allocator.Error!?[]u8 {
+    const raw = value orelse return null;
+    if (raw.len == 0) return null;
+    return try gpa.dupe(u8, raw);
+}
+
+fn createTranscribeActionTask(
+    gpa: Allocator,
+    args_json: []const u8,
+    abort: *Latch,
+    reply: ?Reply,
+) error{ OutOfMemory, Invalid }!*Core.TranscribeActionTask {
+    if (args_json.len == 0) return error.Invalid;
+    var parsed = std.json.parseFromSlice(
+        actions.TranscribeArgs,
+        gpa,
+        args_json,
+        .{ .ignore_unknown_fields = true },
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.Invalid,
+    };
+    defer parsed.deinit();
+    const args = parsed.value;
+    const audio_bytes = content.decodeAudio(gpa, .{
+        .media_type = args.media_type,
+        .data = args.data,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidMediaType, error.EmptyAudio, error.TooLarge, error.InvalidBase64 => return error.Invalid,
+    };
+    errdefer gpa.free(audio_bytes);
+    const media_type = try gpa.dupe(u8, args.media_type);
+    errdefer gpa.free(media_type);
+    const model = try dupeOptionalNonEmpty(gpa, args.model);
+    errdefer if (model) |m| gpa.free(m);
+    const language = try dupeOptionalNonEmpty(gpa, args.language);
+    errdefer if (language) |l| gpa.free(l);
+    const prompt = try dupeOptionalNonEmpty(gpa, args.prompt);
+    errdefer if (prompt) |p| gpa.free(p);
+    const task = try gpa.create(Core.TranscribeActionTask);
+    task.* = .{
+        .data = audio_bytes,
+        .media_type = media_type,
+        .model = model,
+        .language = language,
+        .prompt = prompt,
+        .interim = args.interim,
+        .abort = abort,
+        .reply = reply,
+    };
+    return task;
+}
+
+fn startTranscribeAction(self: *Loop, args_json: []const u8, reply: ?Reply) ActionRun {
+    const core = self.core;
+    if (!core.hasTranscriptionModel()) return .unknown;
+    if (self.transcribe_workers >= max_transcribe_workers or self.tree.stopping) return .busy;
+    const task = createTranscribeActionTask(core.gpa, args_json, &self.transcribe_abort, reply) catch |err| {
+        return switch (err) {
+            error.OutOfMemory => .busy,
+            error.Invalid => .invalid,
+        };
+    };
+    self.workers.start(core.io, Core.runTranscribeAction, .{ core, task }) catch {
+        task.deinit(core.gpa);
+        return .busy;
+    };
+    self.transcribe_workers += 1;
+    return .pending;
+}
+
+fn createTranscribePromptTask(
+    gpa: Allocator,
+    reply: Reply,
+    agent_id_in: []const u8,
+    text: []const u8,
+    images: []const tools.content.Image,
+    audio: content.Audio,
+    interrupt_now: bool,
+    abort: *Latch,
+) error{ OutOfMemory, InvalidMediaType, EmptyAudio, TooLarge, InvalidBase64 }!*Core.TranscribePromptTask {
+    const audio_bytes = try content.decodeAudio(gpa, audio);
+    errdefer gpa.free(audio_bytes);
+    const media_type = try gpa.dupe(u8, audio.media_type);
+    errdefer gpa.free(media_type);
+    const agent_id = try gpa.dupe(u8, agent_id_in);
+    errdefer gpa.free(agent_id);
+    const task = try gpa.create(Core.TranscribePromptTask);
+    task.* = .{
+        .reply = reply,
+        .agent = agent_id,
+        .text = text,
+        .images = images,
+        .interrupt = interrupt_now,
+        .audio_data = audio_bytes,
+        .media_type = media_type,
+        .abort = abort,
+    };
+    return task;
+}
+
+fn startTranscribePrompt(
+    self: *Loop,
+    reply: Reply,
+    agent: *Node,
+    text: []const u8,
+    images: []const tools.content.Image,
+    audio: content.Audio,
+    interrupt_now: bool,
+) void {
+    const core = self.core;
+    const queued: provider.Prompt = .{ .text = text, .images = images, .medium = .voice };
+    if (self.tree.refusal(null, agent.number, .{ .wakes = true }, self.limits())) |refused| {
+        queued.deinit(core.gpa);
+        return switch (refused) {
+            .stopping => self.fail(reply, .refused),
+            .agent_limit => self.failMessage(reply, .refused, "maximum active agents reached"),
+            .itself, .not_below => unreachable,
+        };
+    }
+    if (self.selectionOf(agent).isNone()) {
+        queued.deinit(core.gpa);
+        return self.fail(reply, .no_model);
+    }
+    if (!core.hasTranscriptionModel()) {
+        queued.deinit(core.gpa);
+        const msg = if (core.transcription_model == .disabled)
+            "transcription is disabled"
+        else
+            "no transcription model is available";
+        return self.failMessage(reply, .no_model, msg);
+    }
+    if (self.transcribe_workers >= max_transcribe_workers) {
+        queued.deinit(core.gpa);
+        return self.fail(reply, .busy);
+    }
+    const task = createTranscribePromptTask(
+        core.gpa,
+        reply,
+        agent.id,
+        text,
+        images,
+        audio,
+        interrupt_now,
+        &self.transcribe_abort,
+    ) catch |err| {
+        queued.deinit(core.gpa);
+        return switch (err) {
+            error.OutOfMemory => self.fail(reply, .busy),
+            error.InvalidMediaType => self.failMessage(reply, .invalid, "unsupported audio media type"),
+            error.EmptyAudio => self.failMessage(reply, .invalid, "audio data is empty"),
+            error.TooLarge => self.failMessage(reply, .invalid, "audio exceeds maximum size"),
+            error.InvalidBase64 => self.failMessage(reply, .invalid, "invalid base64 audio data"),
+        };
+    };
+    self.workers.start(core.io, Core.runTranscribePrompt, .{ core, task }) catch {
+        task.deinit(core.gpa);
+        return self.fail(reply, .busy);
+    };
+    self.transcribe_workers += 1;
 }
 
 fn answerMcpServerOptions(self: *Loop, reply: Reply) ActionRun {
@@ -3695,7 +3930,12 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
         },
         .prompt_send => |prompt| {
             defer self.core.gpa.free(prompt.agent);
-            const queued: provider.Prompt = .{ .text = prompt.text, .images = prompt.images };
+            defer if (prompt.audio) |audio| deep.deinit(self.core.gpa, audio);
+            const queued: provider.Prompt = .{
+                .text = prompt.text,
+                .images = prompt.images,
+                .medium = prompt.medium,
+            };
             if (validatePromptImages(prompt.images)) |reason| {
                 queued.deinit(self.core.gpa);
                 return self.failMessage(reply, .invalid, reason);
@@ -3704,6 +3944,10 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
                 queued.deinit(self.core.gpa);
                 return self.fail(reply, .unknown_agent);
             };
+            if (prompt.audio) |audio| {
+                self.startTranscribePrompt(reply, agent, prompt.text, prompt.images, audio, prompt.interrupt);
+                return;
+            }
             self.submit(reply, agent, queued, prompt.interrupt);
         },
         .interrupt => |id| {
@@ -4887,17 +5131,26 @@ fn choices(self: *Loop) Allocator.Error![]const protocol.Session.Choice {
         list.deinit(gpa);
     }
     for (self.core.models, 0..) |*entry, index| {
-        if (!self.selectable(index)) continue;
+        const is_chat = self.selectable(index);
+        const is_transcription = !is_chat and
+            self.core.transcription_model != .disabled and
+            self.core.usableTranscription(entry);
+        if (!is_chat and !is_transcription) continue;
         var levels: std.ArrayList(protocol.Level) = .empty;
         defer levels.deinit(gpa);
-        if (models.reasons(entry)) {
+        if (is_chat and models.reasons(entry)) {
             for (std.enums.values(protocol.Level)) |level| {
                 if (entry.levels.get(level) != null) try levels.append(gpa, level);
             }
         }
         const name = try gpa.dupe(u8, self.core.full_names[index]);
         errdefer gpa.free(name);
-        try list.append(gpa, .{ .name = name, .levels = try levels.toOwnedSlice(gpa), .cost = entry.cost });
+        try list.append(gpa, .{
+            .name = name,
+            .kind = if (is_transcription) .transcription else .chat,
+            .levels = try levels.toOwnedSlice(gpa),
+            .cost = entry.cost,
+        });
     }
     return list.toOwnedSlice(gpa);
 }
@@ -6506,6 +6759,7 @@ fn stop(self: *Loop) void {
     self.failUiActions(true);
     self.disarmCacheWarm();
     self.change_dir_abort.set(core.io);
+    self.transcribe_abort.set(core.io);
     self.surface_view_abort.set(core.io);
     if (!self.quiescent_workers.idle()) self.armQuiescentGrace();
     self.abortAll();
@@ -7472,4 +7726,18 @@ test "a worker counts as working until it tells that it ended" {
     try testing.expect(workers.idle());
     workers.await(testing.io);
     awaited = true;
+}
+
+test "createTranscribeActionTask frees every allocation on OOM" {
+    const Case = struct {
+        fn run(gpa: Allocator) !void {
+            var abort: Latch = .{};
+            const args = "{\"data\":\"UklGRg==\",\"media_type\":\"audio/wav\"," ++
+                "\"model\":\"openai/stt\",\"language\":\"en\",\"prompt\":\"ctx\",\"interim\":true}";
+            const task = try createTranscribeActionTask(gpa, args, &abort, null);
+            defer task.deinit(gpa);
+            try testing.expect(task.interim);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Case.run, .{});
 }

@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 
 const mapValue = @import("../../base/owned.zig").mapValue;
+const actions = @import("../actions.zig");
 const content = @import("../content.zig");
 const protocol = @import("../protocol.zig");
 const ir = @import("ir.zig");
@@ -20,10 +21,16 @@ const omit_defaults = [_]type{
     content.Part.Action,
 };
 
-const incoming = reachable(&.{ protocol.Message, protocol.Response.Result });
+const incoming = reachable(&.{ protocol.Message, protocol.Response.Result, actions.CoreResult });
 
 const declared = namedTypes(
-    reachable(&.{ protocol.Message, protocol.Request.Method, protocol.Response.Result }),
+    reachable(&.{
+        protocol.Message,
+        protocol.Request.Method,
+        protocol.Response.Result,
+        actions.CoreArgs,
+        actions.CoreResult,
+    }),
 );
 
 fn isNamed(comptime T: type) bool {
@@ -110,6 +117,8 @@ pub fn read(arena: Allocator) !ir.Schema {
         .messages = try docs.members(protocol.Message, "Message"),
         .errors = try docs.members(protocol.Response.Error.Code, "Response.Error.Code"),
         .types = try docs.types(declared),
+        .action_args = try docs.members(actions.CoreArgs, "CoreArgs"),
+        .action_results = try docs.members(actions.CoreResult, "CoreResult"),
     };
 }
 

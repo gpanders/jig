@@ -18,6 +18,8 @@ fn write(w: *Writer, schema: *const ir.Schema) Writer.Error!void {
         .{ .name = "Notifications", .kind = .object, .fields = schema.messages },
         .{ .name = "Requests", .kind = .object, .fields = schema.requests },
         .{ .name = "Results", .kind = .object, .fields = schema.results },
+        .{ .name = "CoreActionArgs", .kind = .object, .fields = schema.action_args },
+        .{ .name = "CoreActionResult", .kind = .object, .fields = schema.action_results },
     });
 }
 
@@ -81,7 +83,11 @@ fn expression(w: *Writer, item: *const Node, indent: u32) Writer.Error!void {
             for (item.fields) |*field| {
                 try doc(w, field.doc, next);
                 try w.splatByteAll(' ', next);
-                try w.print("{s}{s}: ", .{ field.name, if (field.optional) "?" else "" });
+                if (isIdentifier(field.name)) {
+                    try w.print("{s}{s}: ", .{ field.name, if (field.optional) "?" else "" });
+                } else {
+                    try w.print("\"{s}\"{s}: ", .{ field.name, if (field.optional) "?" else "" });
+                }
                 try expression(w, field, next);
                 try w.writeAll(";\n");
             }
@@ -89,6 +95,16 @@ fn expression(w: *Writer, item: *const Node, indent: u32) Writer.Error!void {
             try w.writeByte('}');
         },
     }
+}
+
+fn isIdentifier(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name, 0..) |ch, i| {
+        const ok = (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or ch == '_' or ch == '$' or
+            (i > 0 and ch >= '0' and ch <= '9');
+        if (!ok) return false;
+    }
+    return true;
 }
 
 test "a doc comment that holds the comment terminator stays one comment" {

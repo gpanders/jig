@@ -156,7 +156,7 @@ jig.on("ui_attach", function(_, event)
 end)
 ```
 
-- `name` must be non-empty, cannot have empty `.` segments, and cannot reuse built-in core action names (`interrupt`, `stop`, `recall`, `send_now`, `compact`, `mcp.refresh`).
+- `name` must be non-empty, cannot have empty `.` segments, and cannot reuse reserved built-in core action names (`interrupt`, `stop`, `recall`, `send_now`, `compact`, `mcp.refresh`). Extensions may register `"transcribe"` to override the built-in transcription action (globally or for specific UIs via `ui`).
 - `label` is shown in the command palette. `label` is optional when `hidden` is `true`. `description` is optional.
 - `hidden` is optional (`false` by default). Set `hidden = true` to omit the action from direct user pickers such as command palettes while still exposing it to UIs, `ctx.actions`, and allowlisted surfaces.
 - `ui` is optional: a UI name (such as `"tui"`) or a list of UI names. When set, only attached UIs whose name matches receive or run the action. Omit `ui` to expose the action to every UI.

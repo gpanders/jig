@@ -14,6 +14,8 @@ pub const Schema = struct {
     messages: []const Node,
     errors: []const Node,
     types: []const Node,
+    action_args: []const Node = &.{},
+    action_results: []const Node = &.{},
 };
 
 pub const Node = struct {

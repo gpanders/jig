@@ -6481,7 +6481,12 @@ pub const Tui = struct {
     }
 
     fn hintContext(self: *const Tui) Keymap.HintContext {
-        const model_count = if (self.session) |session| session.models.len else 0;
+        var model_count: usize = 0;
+        if (self.session) |session| {
+            for (session.models) |choice| {
+                if (choice.kind == .chat) model_count += 1;
+            }
+        }
         const level_count = self.activeModelLevels().len;
         return .{
             .has_models = model_count > 0,
@@ -6982,19 +6987,26 @@ pub const Tui = struct {
     /// when `args` supplies `{ model = "..." }`.
     fn pickModel(self: *Tui, args: []const u8) !void {
         const session = self.session orelse return;
-        if (session.models.len == 0) return;
+        var chat_count: usize = 0;
+        for (session.models) |choice| {
+            if (choice.kind == .chat) chat_count += 1;
+        }
+        if (chat_count == 0) return;
         var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch_state.deinit();
         const arena = scratch_state.allocator();
-        const opts = try arena.alloc(actions.ParamOption, session.models.len);
-        const hints = try arena.alloc([]const u8, session.models.len);
+        const opts = try arena.alloc(actions.ParamOption, chat_count);
+        const hints = try arena.alloc([]const u8, chat_count);
         const current = self.selectionOf(self.pane.feed).model;
         var selected: u32 = 0;
-        for (session.models, opts, hints, 0..) |choice, *opt, *hint, index| {
+        var out_index: usize = 0;
+        for (session.models) |choice| {
+            if (choice.kind != .chat) continue;
             const is_current = std.mem.eql(u8, choice.name, current);
-            opt.* = .{ .label = choice.name };
-            hint.* = if (is_current) "current" else "";
-            if (is_current) selected = @intCast(index);
+            opts[out_index] = .{ .label = choice.name };
+            hints[out_index] = if (is_current) "current" else "";
+            if (is_current) selected = @intCast(out_index);
+            out_index += 1;
         }
         const param: actions.Param = .{
             .name = "model",
@@ -7016,13 +7028,20 @@ pub const Tui = struct {
     /// Cycles to the next model, wrapping from last to first.
     fn cycleModel(self: *Tui) !void {
         const session = self.session orelse return;
-        const choices = session.models;
-        if (choices.len < 2) return;
         const current = self.selectionOf(self.pane.feed).model;
-        const at = for (choices, 0..) |choice, index| {
-            if (std.mem.eql(u8, choice.name, current)) break index;
-        } else choices.len - 1;
-        try self.setModel(choices[(at + 1) % choices.len].name);
+        var first: ?[]const u8 = null;
+        var next_name: ?[]const u8 = null;
+        var seen_current = false;
+        var chat_count: usize = 0;
+        for (session.models) |choice| {
+            if (choice.kind != .chat) continue;
+            chat_count += 1;
+            if (first == null) first = choice.name;
+            if (seen_current and next_name == null) next_name = choice.name;
+            if (std.mem.eql(u8, choice.name, current)) seen_current = true;
+        }
+        if (chat_count < 2) return;
+        if (next_name orelse first) |target| try self.setModel(target);
     }
 
     /// Selects the model named `name` for the focused pane's agent.
