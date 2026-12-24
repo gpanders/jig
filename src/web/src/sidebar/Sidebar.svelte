@@ -4,8 +4,9 @@
   import { rootId } from "../ids.ts";
   import { agentState, liveOf, programStatusOf, programTitles, stateLabel, type ProgramState } from "../live.ts";
   import type { SessionEntry } from "$proxy";
-  import { app, small } from "../state.svelte.ts";
+  import { app } from "../state.svelte.ts";
   import { MAX_FINISHED_AGENTS, partitionAgents, visibleFinishedAgents, type AgentRow } from "./agents.ts";
+  import { SessionSearch } from "./search.svelte.ts";
   import {
     act,
     archiveSession,
@@ -13,9 +14,7 @@
     entryLive,
     entryProgramStatus,
     groupProgramState,
-    narrow,
     projectLabels,
-    searchSessions,
     sessionCreatedMs,
     sessionProject,
     sessionWhen,
@@ -103,34 +102,13 @@
     else finishedExpanded.add(sessionId);
   }
 
-  const filterWords = $derived(sidebar.filter.trim().toLowerCase().split(/\s+/).filter(Boolean));
+  const search = new SessionSearch();
+  const filterWords = $derived(search.words);
+  const transcriptHits = $derived(search.hits);
   const archivedCount = $derived(sidebar.list.filter((entry) => sidebar.archived.has(entry.id)).length);
   let confirmingDelete = $state<string | null>(null);
   let deleting = $state<string | null>(null);
   let unloading = $state<string | null>(null);
-  let transcriptHits = $state<Record<string, string>>({});
-  let searching = $state(false);
-  let searchSeq = 0;
-
-  $effect(() => {
-    const query = sidebar.filter.trim();
-    if (query.length < 2) {
-      searchSeq++;
-      transcriptHits = {};
-      searching = false;
-      return;
-    }
-    const mySeq = ++searchSeq;
-    searching = true;
-    const timer = setTimeout(() => {
-      searchSessions(query).then((hits) => {
-        if (mySeq !== searchSeq) return;
-        transcriptHits = hits;
-        searching = false;
-      });
-    }, 180);
-    return () => clearTimeout(timer);
-  });
 
   const groups = $derived.by((): ProjectGroup[] => {
     const byProject = new Map<string, SessionEntry[]>();
@@ -143,13 +121,7 @@
     const result: ProjectGroup[] = [];
     for (const [project, entries] of byProject) {
       const label = labels.get(project) ?? (project || "Other");
-      const matched = filterWords.length === 0
-        ? entries
-        : entries.filter((entry) => {
-            if (entry.id in transcriptHits) return true;
-            const haystack = `${label} ${project} ${entry.cwd} ${entry.title} ${entry.preview}`.toLowerCase();
-            return filterWords.every((word) => haystack.includes(word));
-          });
+      const matched = entries.filter((entry) => search.matches(entry, project, label));
       if (matched.length === 0) continue;
       const sorted = [...matched].sort(compareSessions);
       let newestId = "";
@@ -190,12 +162,7 @@
     return { shown, hidden: group.entries.length - shown.length };
   }
 
-  function picked() {
-    if (narrow.matches) act().show(false);
-  }
-
-  // Alt-click opens the pick in a split, where the screen has room for one.
-  const inSplit = (event: MouseEvent) => event.altKey && !narrow.matches;
+  const inSplit = (event: MouseEvent) => event.altKey;
   const inNewTab = (event: MouseEvent) => event.metaKey || event.ctrlKey;
 
   function choose(entry: SessionEntry, event: MouseEvent) {
@@ -205,18 +172,15 @@
     }
     if (inNewTab(event)) {
       act().open(entry.id, { inTab: true });
-      picked();
       return;
     }
     if (inSplit(event)) {
       act().open(entry.id, { inSplit: true });
-      picked();
       return;
     }
     if (event.detail > 1) return;
     if (entry.id === sidebar.current) act().view(null);
     else act().open(entry.id);
-    picked();
   }
 
   function openInTab(entry: SessionEntry, fromDoubleClick = false) {
@@ -225,12 +189,10 @@
       return;
     }
     act().open(entry.id, { inTab: true, fromDoubleClick });
-    picked();
   }
 
   function newIn(cwd?: string) {
     act().open("new", { cwd });
-    picked();
   }
 
   async function confirmDelete(id: string) {
@@ -276,15 +238,7 @@
     document.body.classList.toggle("resizing", dragging);
     return () => document.body.classList.remove("resizing");
   });
-
-  let aside: HTMLElement;
-
-  function outside(event: MouseEvent) {
-    if (narrow.matches && !event.composedPath().includes(aside)) act().show(false);
-  }
 </script>
-
-<svelte:document onclick={outside} />
 
 {#snippet agentButton(row: AgentRow, info: SessionAgentInfo)}
   {@const key = rootId(row.agent.id)}
@@ -303,17 +257,14 @@
       if (inNewTab(event)) act().newTab(row.agent.id);
       else if (inSplit(event)) act().split(row.agent.id);
       else if (event.detail <= 1) act().view(row.agent.id);
-      picked();
     }}
     ondblclick={() => {
       act().newTab(row.agent.id, { fromDoubleClick: true });
-      picked();
     }}
     onauxclick={(event) => {
       if (event.button === 1) {
         event.preventDefault();
         act().newTab(row.agent.id);
-        picked();
       }
     }}
   >
@@ -331,7 +282,7 @@
   </button>
 {/snippet}
 
-<aside bind:this={aside}>
+<aside>
   <div class="brand">
     <span>jig</span><span class="grow"></span>
     <a class="icon-button" href="docs.html" target="_blank" title="Documentation" aria-label="Documentation">
@@ -353,7 +304,6 @@
       aria-label="New session in directory"
       onclick={() => {
         act().openDirPicker();
-        picked();
       }}
     >
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
@@ -557,7 +507,7 @@
                       </svg>
                     </button>
                   {/if}
-                  {#if !small.current && !entry.older_core}
+                  {#if !entry.older_core}
                     <button
                       type="button"
                       class="icon-button row-action split-session"
@@ -565,7 +515,6 @@
                       aria-label="Open in split"
                       onclick={() => {
                         act().open(entry.id, { inSplit: true });
-                        picked();
                       }}
                     >
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
@@ -707,7 +656,7 @@
       </div>
     {:else}
       <div class="empty">
-        {searching ? "Searching transcripts…" : filterWords.length > 0 ? "No matching sessions" : "No sessions yet"}
+        {search.searching ? "Searching transcripts…" : filterWords.length > 0 ? "No matching sessions" : "No sessions yet"}
       </div>
     {/each}
     {#if archivedCount > 0}
@@ -736,9 +685,6 @@
     position: relative; width: var(--sidebar-width, 250px); max-width: 60vw; flex-shrink: 0;
     display: flex; flex-direction: column;
     background: var(--panel); border-right: 1px solid var(--line); font-size: var(--small);
-  }
-  @media (max-width: 760px) {
-    aside { position: absolute; z-index: 6; top: 0; bottom: 0; left: 0; box-shadow: 0 0 24px rgb(0 0 0 / 20%); }
   }
   .edge { position: absolute; z-index: 1; top: 0; bottom: 0; right: -3px; width: 6px; cursor: col-resize; touch-action: none; }
   .edge:hover, .edge.dragging { background: var(--accent); opacity: .4; }

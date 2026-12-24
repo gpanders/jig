@@ -2,8 +2,12 @@
   import { tick, untrack } from "svelte";
   import { rootId } from "../ids.ts";
   import { hasBlockedSession, sidebar } from "../sidebar/store.svelte.ts";
+  import { statusLine } from "../live.ts";
+  import { backToAgent } from "../screens.ts";
+  import Sheet from "../Sheet.svelte";
   import { app, small } from "../state.svelte.ts";
   import { showSidebar, view, workspace } from "../stream.ts";
+  import { ticker } from "../time.svelte.ts";
 
   const connection = $derived(workspace.focused?.connection);
   const surfaceId = $derived(workspace.focused?.surface ?? null);
@@ -17,6 +21,16 @@
   const agent = $derived(workspace.focused?.agent ?? "");
   const title = $derived(surfaceId != null ? (surface?.title || surfaceId) : (connection?.title(agent) ?? ""));
   const anyBlocked = $derived(hasBlockedSession(sidebar.live, sidebar.liveOverrides));
+  const child = $derived(connection != null && agent !== connection.root);
+  const cwd = $derived(connection?.agents.get(rootId(agent))?.cwd || connection?.session?.cwd || "");
+  const preview = $derived(sidebar.list.find((entry) => entry.id === rootId(agent))?.preview);
+  const run = $derived(connection?.run(agent));
+  const clock = ticker(() => small.current && !connection?.line && run?.started_ms != null);
+  const status = $derived.by(() => {
+    if (!connection || !run) return { text: "", kind: "" };
+    const line = statusLine(connection.line, run, workspace.focused?.feed?.running ?? false, clock.now);
+    return line.text === "Ready" ? { text: folder(cwd), kind: "" } : line;
+  });
   let input = $state<HTMLInputElement>();
   let surfacesOpen = $state(false);
   let confirmingSurface = $state<string | null>(null);
@@ -68,8 +82,7 @@
   });
 
   $effect(() => {
-    const cwd = connection?.agents.get(rootId(agent))?.cwd || connection?.session?.cwd || "";
-    const label = title || cwd.replace(/\/+$/, "").split("/").pop() || cwd;
+    const label = title || folder(cwd);
     document.title = label ? `${label} · jig` : "jig";
   });
 
@@ -79,6 +92,15 @@
     input.focus();
     input.select();
   });
+
+  function folder(path: string) {
+    return path.replace(/\/+$/, "").split("/").pop() || path;
+  }
+
+  function back() {
+    if (!child) showSidebar(true);
+    else if (!backToAgent()) view(null);
+  }
 
   function rename() {
     if (surfaceId == null && connection?.session && connection.known(agent)) app.renaming = true;
@@ -142,8 +164,82 @@
   }
 </script>
 
+{#snippet surfaceItems()}
+  {#each surfaceList as item (item.id)}
+    {@const itemOpen = openSurfaceIds.has(item.id)}
+    {@const itemCurrent = surfaceId === item.id}
+    {#if confirmingSurface === item.id}
+      <div class="surface-confirm">
+        <span class="confirm-text">Delete "{item.title || item.id}"?</span>
+        <button
+          type="button"
+          class="confirm-yes"
+          onclick={() => removeSurface(item.id)}
+        >Delete</button>
+        <button
+          type="button"
+          class="confirm-no"
+          onclick={() => cancelRemoveSurface(item.id)}
+        >Cancel</button>
+      </div>
+    {:else}
+      <div class="surface-row">
+        <button
+          class="surface-item"
+          class:current={itemCurrent}
+          onclick={() => pickSurface(item.id)}
+        >
+          <span class="surface-item-head">
+            <span class="surface-item-title">{item.title || item.id}</span>
+            {#if itemCurrent}
+              <span class="surface-badge">current</span>
+            {:else if itemOpen}
+              <span class="surface-badge">open</span>
+            {/if}
+          </span>
+          <span class="surface-item-meta">{item.title && item.title !== item.id ? `${item.id} · ` : ""}v{item.version}</span>
+        </button>
+        {#if !itemOpen && !small.current}
+          <button
+            class="icon-button surface-split"
+            title={`Open "${item.title || item.id}" in a split`}
+            aria-label={`Open ${item.title || item.id} in a split`}
+            onclick={() => splitSurface(item.id)}
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="16" rx="2" /><path d="M12 4v16" />
+            </svg>
+          </button>
+        {/if}
+        <button
+          class="icon-button surface-delete"
+          data-surface={item.id}
+          title={`Delete surface "${item.title || item.id}"`}
+          aria-label={`Delete surface ${item.title || item.id}`}
+          onclick={() => askRemoveSurface(item.id)}
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6 7l1 13a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-13" />
+          </svg>
+        </button>
+      </div>
+    {/if}
+  {/each}
+{/snippet}
+
 <header>
-  {#if !sidebar.open}
+  {#if small.current}
+    <button
+      class="icon-button back"
+      aria-label={child ? "Show the main agent" : "Back to sessions"}
+      onclick={back}
+    >
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="m15 5-7 7 7 7" />
+      </svg>
+      {#if anyBlocked && !connection?.dialogs.length}<span class="blocked-badge" aria-hidden="true"></span>{/if}
+    </button>
+  {:else if !sidebar.open}
     <button
       class="icon-button sidebar-toggle"
       class:blocked={anyBlocked}
@@ -158,19 +254,16 @@
       {#if anyBlocked}<span class="blocked-badge" aria-hidden="true"></span>{/if}
     </button>
   {/if}
-  {#if connection && agent !== connection.root}
-    {#if small.current}
-      <button class="icon-button" title="Show the main agent" aria-label="Show the main agent" onclick={() => view(null)}>
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="m15 6-6 6 6 6" />
-        </svg>
-      </button>
-    {:else}
-      <button class="crumb" title="Show the main agent" onclick={() => view(null)}>{connection.title(connection.root) || "Untitled"}</button>
-    {/if}
+  {#if child && connection && !small.current}
+    <button class="crumb" title="Show the main agent" onclick={() => view(null)}>{connection.title(connection.root) || "Untitled"}</button>
   {/if}
   {#if app.renaming}
     <input class="title-input" bind:this={input} placeholder={agent === connection?.root ? "Session title (empty clears)" : "Agent title (empty clears)"} onkeydown={keydown} onblur={() => (app.renaming = false)} />
+  {:else if small.current}
+    <button class="title" disabled={!connection?.session} onclick={() => (app.sessionInfoOpen = true)}>
+      <span class="name">{title || preview || "Untitled"}</span>
+      <span class="subtitle {status.kind}">{status.text}</span>
+    </button>
   {:else}
     <button
       class="title"
@@ -199,69 +292,13 @@
           Surfaces ({surfaceList.length})
         {/if}
       </button>
-      {#if surfacesOpen}
-        <div class="surface-menu" role="region" aria-label="Session surfaces">
-          {#each surfaceList as item (item.id)}
-            {@const itemOpen = openSurfaceIds.has(item.id)}
-            {@const itemCurrent = surfaceId === item.id}
-            {#if confirmingSurface === item.id}
-              <div class="surface-confirm">
-                <span class="confirm-text">Delete "{item.title || item.id}"?</span>
-                <button
-                  type="button"
-                  class="confirm-yes"
-                  onclick={() => removeSurface(item.id)}
-                >Delete</button>
-                <button
-                  type="button"
-                  class="confirm-no"
-                  onclick={() => cancelRemoveSurface(item.id)}
-                >Cancel</button>
-              </div>
-            {:else}
-              <div class="surface-row">
-                <button
-                  class="surface-item"
-                  class:current={itemCurrent}
-                  onclick={() => pickSurface(item.id)}
-                >
-                  <span class="surface-item-head">
-                    <span class="surface-item-title">{item.title || item.id}</span>
-                    {#if itemCurrent}
-                      <span class="surface-badge">current</span>
-                    {:else if itemOpen}
-                      <span class="surface-badge">open</span>
-                    {/if}
-                  </span>
-                  <span class="surface-item-meta">{item.title && item.title !== item.id ? `${item.id} · ` : ""}v{item.version}</span>
-                </button>
-                {#if !itemOpen && !small.current}
-                  <button
-                    class="icon-button surface-split"
-                    title={`Open "${item.title || item.id}" in a split`}
-                    aria-label={`Open ${item.title || item.id} in a split`}
-                    onclick={() => splitSurface(item.id)}
-                  >
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-                      <rect x="3" y="4" width="18" height="16" rx="2" /><path d="M12 4v16" />
-                    </svg>
-                  </button>
-                {/if}
-                <button
-                  class="icon-button surface-delete"
-                  data-surface={item.id}
-                  title={`Delete surface "${item.title || item.id}"`}
-                  aria-label={`Delete surface ${item.title || item.id}`}
-                  onclick={() => askRemoveSurface(item.id)}
-                >
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6 7l1 13a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-13" />
-                  </svg>
-                </button>
-              </div>
-            {/if}
-          {/each}
-        </div>
+      {#if small.current}
+        <Sheet open={surfacesOpen} label="Session surfaces" close={() => (surfacesOpen = false)}>
+          <h2 class="sheet-title">Surfaces</h2>
+          <div class="surface-menu">{@render surfaceItems()}</div>
+        </Sheet>
+      {:else if surfacesOpen}
+        <div class="surface-menu" role="region" aria-label="Session surfaces">{@render surfaceItems()}</div>
       {/if}
     </div>
   {/if}
@@ -298,15 +335,12 @@
       </button>
     {/if}
   {/if}
-  <button class="icon-button" title="Commands (Ctrl+K)" aria-label="Commands" onclick={() => (app.paletteOpen = true)}>
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m5 7 5 5-5 5M12 17h7" /></svg>
-  </button>
   {#if small.current}
     <div class="more-picker" bind:this={moreMenu}>
       <button
         class="icon-button"
         class:open={moreOpen}
-        aria-haspopup="menu"
+        aria-haspopup="dialog"
         aria-expanded={moreOpen}
         title="More actions"
         aria-label="More actions"
@@ -316,12 +350,19 @@
           <circle cx="6" cy="12" r="1.7" /><circle cx="12" cy="12" r="1.7" /><circle cx="18" cy="12" r="1.7" />
         </svg>
       </button>
-      {#if moreOpen}
-        <div class="more-menu" role="menu" aria-label="More actions">
+      <Sheet open={moreOpen} label="More actions" close={() => (moreOpen = false)}>
+        <div class="more-menu">
+          <button
+            class="sheet-item"
+            data-action="commands"
+            onclick={() => {
+              moreOpen = false;
+              app.paletteOpen = true;
+            }}
+          >Commands</button>
           {#if connection?.session}
             <button
-              class="menu-item"
-              role="menuitem"
+              class="sheet-item"
               data-action="session-info"
               onclick={() => {
                 moreOpen = false;
@@ -330,8 +371,7 @@
             >Session info</button>
             {#if surfaceId == null && connection.known(agent)}
               <button
-                class="menu-item"
-                role="menuitem"
+                class="sheet-item"
                 data-action="rename"
                 onclick={() => {
                   moreOpen = false;
@@ -340,20 +380,8 @@
               >{agent === connection.root ? "Rename session" : "Rename agent"}</button>
             {/if}
           {/if}
-          {#if workspace.focused}
-            <button
-              class="menu-item"
-              role="menuitem"
-              data-action="new-tab"
-              onclick={() => {
-                moreOpen = false;
-                workspace.newTab();
-              }}
-            >New tab</button>
-          {/if}
           <button
-            class="menu-item"
-            role="menuitem"
+            class="sheet-item"
             data-action="settings"
             onclick={() => {
               moreOpen = false;
@@ -361,9 +389,12 @@
             }}
           >Settings</button>
         </div>
-      {/if}
+      </Sheet>
     </div>
   {:else}
+    <button class="icon-button" title="Commands (Ctrl+K)" aria-label="Commands" onclick={() => (app.paletteOpen = true)}>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m5 7 5 5-5 5M12 17h7" /></svg>
+    </button>
     <button class="icon-button" title="Settings" aria-label="Settings" popovertarget="settings">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z" /></svg>
     </button>
@@ -409,10 +440,11 @@
   }
   .surface-pill svg { width: 12px; height: 12px; flex-shrink: 0; }
   .surface-pill:hover, .surface-pill.open { background: color-mix(in srgb, var(--accent) 18%, transparent); }
-  .surface-menu, .more-menu {
+  .surface-menu {
     position: absolute;
     top: calc(100% + 4px);
     right: 12px;
+    width: min(340px, calc(100% - 24px));
     z-index: 40;
     max-height: 60vh;
     overflow-y: auto;
@@ -426,22 +458,6 @@
     border-radius: 10px;
     box-shadow: 0 8px 24px rgb(0 0 0 / 16%);
   }
-  .surface-menu {
-    width: min(340px, calc(100% - 24px));
-  }
-  .more-menu {
-    min-width: 180px;
-    max-width: calc(100% - 24px);
-  }
-  .menu-item {
-    border: 0;
-    border-radius: 7px;
-    padding: 8px 10px;
-    text-align: left;
-    background: transparent;
-    font-size: var(--small);
-  }
-  .menu-item:hover { background: var(--soft); }
   .icon-button.open { background: var(--soft); color: var(--fg); }
   .surface-row { display: flex; align-items: center; gap: 4px; }
   .surface-item {
@@ -508,11 +524,23 @@
   }
   .confirm-yes { border-color: var(--error); color: var(--error); }
   @media (max-width: 760px) {
-    header { gap: 4px; padding: 6px 10px; }
+    header { gap: 0; padding: 4px 6px; border-bottom: 1px solid var(--line); }
+    header .icon-button { position: relative; display: grid; place-items: center; width: 44px; height: 44px; flex-shrink: 0; color: var(--fg); }
+    header .icon-button svg { width: 24px; height: 24px; }
+    .blocked-badge { top: 9px; right: 7px; }
     .grow { display: none; }
-    .title { flex: 1; max-width: none; padding: 4px 4px; }
-    .title-input { flex: 1; min-width: 0; width: 0; }
-    .surface-pill { padding: 4px 8px; gap: 4px; }
-    .surface-menu { left: 12px; right: 12px; width: auto; }
+    .title { flex: 1; max-width: none; padding: 2px 6px; border: 0; text-align: center; line-height: 1.3; }
+    .title:disabled { color: inherit; }
+    .name, .subtitle { display: block; overflow: hidden; text-overflow: ellipsis; }
+    .name { font-size: 1rem; }
+    .subtitle { min-height: 1.3em; color: var(--muted); font-size: var(--smaller); font-weight: 400; font-variant-numeric: tabular-nums; }
+    .subtitle.working { color: var(--accent); }
+    .subtitle.blocked { color: var(--warning); }
+    .title-input { flex: 1; min-width: 0; width: 0; min-height: 44px; }
+    .surface-pill { min-height: 32px; padding: 4px 10px; }
+    .surface-menu {
+      position: static; width: auto; max-height: none; padding: 0; border: 0; border-radius: 0; box-shadow: none;
+    }
+    .surface-item { min-height: 48px; }
   }
 </style>

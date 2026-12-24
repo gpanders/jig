@@ -83,6 +83,14 @@
     box-shadow: 0 8px 24px rgb(0 0 0 / 12%); flex-direction: column; gap: 10px; font-size: var(--small);
   }
   [popover]:popover-open { display: flex; }
+  @media (max-width: 760px) {
+    [popover] {
+      inset: auto 0 0; width: 100%; max-width: none; max-height: 85dvh; overflow-y: auto; border: 0;
+      border-radius: 20px 20px 0 0; padding: 20px 16px calc(20px + env(safe-area-inset-bottom)); gap: 14px;
+    }
+    [popover]::backdrop { background: rgb(0 0 0 / 35%); }
+    [popover] :global(button) { min-height: 40px; }
+  }
   hr { border: 0; border-top: 1px solid var(--line); margin: 2px 0; width: 100%; }
   .setting { display: flex; flex-direction: column; gap: 4px; }
   .setting > span { color: var(--muted); font-size: var(--smaller); }

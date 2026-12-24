@@ -157,6 +157,7 @@
     {/each}
   </div>
 {/if}
+<div class="box">
 <div
   class="composer"
   class:drop={dropping}
@@ -248,6 +249,7 @@
     {/if}
   </div>
 </div>
+</div>
 
 <style>
   .attachments { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -306,4 +308,19 @@
   .context.warning .context-fill { background: var(--warning); }
   .context.error .context-fill { background: var(--error); }
   .meta :global(svg) { width: 12px; height: 12px; }
+  @media (max-width: 760px) {
+    .box {
+      display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; column-gap: 4px;
+      padding: 8px; border: 1px solid var(--line); border-radius: 22px;
+    }
+    .box:focus-within { border-color: var(--faint); }
+    .composer, .meta { display: contents; }
+    textarea { grid-column: 1 / -1; padding: 4px 8px 8px; }
+    .attach, .meta-right, .send { grid-row: 2; }
+    .attach, .send { width: 44px; height: 44px; }
+    .attach { grid-column: 1; }
+    .meta-right { grid-column: 2; margin: 0; min-width: 0; font-size: var(--smaller); color: var(--muted); }
+    .send { grid-column: 3; border-radius: 50%; background: var(--fg); color: var(--bg); }
+    .cwd { display: none; }
+  }
 </style>

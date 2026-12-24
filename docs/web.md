@@ -45,7 +45,7 @@ The page shows one pane at first. A pane shows one agent: its transcript, its qu
 - The layout and unsent prompt text stay after a reload of the browser tab.
 - The page keeps one event stream for each session that a pane shows. It closes the stream when the last pane on that session closes.
 - While the panes show more than one session, each question dialog names its session.
-- On a narrow screen, a tab shows only its focused pane, with no pane header and no split or zoom commands.
+- On a narrow screen, a tab shows only its focused pane. See [On a phone](#on-a-phone).
 
 The command palette lists the core's actions and the page's commands, such as a new session, session info, a model or a thinking level. Open it with Ctrl+K, Ctrl+Shift+P (Cmd on macOS) or the `>_` icon. Type to filter the list. Press Enter to run the selected command. Click the `i` icon in the header (or run `Session info` from the command palette) to view and copy the session ID, directory, journal file, socket path, process ID, message counts, and token/cost usage.
 
@@ -63,6 +63,17 @@ The settings menu (the gear icon) sets the theme, the reply font, light or dark,
 - Each browser tab is a separate UI client, so several tabs can be open at once on the same or different sessions.
 - When the core restarts, each browser tab reconnects and attaches to the new core. A page that lost its connection also reconnects when it becomes visible or the network returns.
 - `Reload` in Settings or `Restart` in the command palette reloads configuration and extensions in place when the binary is unchanged, or restarts the active core and `jig web` at the next safe point (use `Cancel restart` or `Force restart` while pending; see [Sessions and restarts](getting-started.md#sessions-and-restarts)).
+
+### On a phone
+
+On a narrow screen, the session list covers the page. It groups the sessions that need you, the ones that are working, the pinned ones, and the rest. Each group lists the latest change first.
+
+- Tap a session to open it. The back button, or the system's back gesture, returns to the list. A child agent opens as another screen after its session.
+- Swipe a session to the left to pin it, archive it, or show more actions, such as unload and delete.
+- `New` starts a session in a recent project or in another directory.
+- The header of a session shows the agent's status, or the session's directory while the agent is idle. Tap the title for the session info. The `…` button has the commands, rename, and settings.
+- A question opens as a sheet over the transcript. Drag the sheet down to read the transcript. `Answer` opens the sheet again.
+- There are no splits and no tab bar.
 
 ### Install as an app
 

@@ -67,6 +67,10 @@
   .status { display: flex; gap: 8px; align-items: center; min-height: 22px; font-size: var(--smaller); font-variant-numeric: tabular-nums; color: var(--muted); }
   .status.working { color: var(--accent); }
   .status.blocked { color: var(--warning); }
+  @media (max-width: 760px) {
+    footer { padding: 0 12px calc(12px + env(safe-area-inset-bottom)); }
+    .status { display: none; }
+  }
   .spinner {
     display: inline-block; width: 10px; height: 10px; margin-right: 6px; vertical-align: -1px;
     border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .8s linear infinite;

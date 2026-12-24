@@ -42,11 +42,11 @@
   .label { display: none; }
   @media (max-width: 760px) {
     /* A short label shows the choice. The select lies over it, so a tap opens the system picker. */
-    .picker { position: relative; display: inline-flex; min-width: 0; border-radius: 5px; }
+    .picker { position: relative; display: inline-flex; align-items: center; min-width: 0; min-height: 44px; border-radius: 5px; }
     .picker:active { background: var(--hover); }
     .label {
       display: block; padding: 2px 4px; color: var(--fg);
-      max-width: 40vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      max-width: 30vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     }
     select { position: absolute; inset: 0; width: 100% !important; opacity: 0; }
     .secondary { margin-left: -8px; }

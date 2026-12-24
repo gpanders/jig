@@ -319,6 +319,11 @@
   dialog.session-info::backdrop {
     background: rgb(0 0 0 / 28%);
   }
+  @media (max-width: 760px) {
+    dialog.session-info {
+      inset: auto 0 0; margin: 0; width: 100%; max-width: none; max-height: 85dvh; border: 0; border-radius: 20px 20px 0 0;
+    }
+  }
   .head {
     display: flex;
     align-items: center;

@@ -4,8 +4,9 @@ import { rootId, sessionOf } from "./ids.ts";
 import type { Attached, Requests } from "$protocol";
 import { ATTACH_ID, Rpc } from "./rpc.ts";
 import type { Notification, Response, RpcError } from "./rpc.ts";
-import { listSessions, markRead, markUnread, narrow, sidebar, unloadSessionApi } from "./sidebar/store.svelte.ts";
-import { app, defaults, token } from "./state.svelte.ts";
+import { followHistory, listShown, showInUrl, showList, startScreens } from "./screens.ts";
+import { listSessions, markRead, markUnread, sidebar, unloadSessionApi } from "./sidebar/store.svelte.ts";
+import { app, defaults, small, token } from "./state.svelte.ts";
 import { showToast } from "./toast.svelte.ts";
 import { REPLAY_PAGE } from "./transcript/model.svelte.ts";
 import { Workspace } from "./workspace.svelte.ts";
@@ -45,13 +46,19 @@ export const workspace = new Workspace({
   onRunCompleted(agent) {
     const isRoot = agent === sessionOf(agent);
     if (!isRoot && !workspace.hasOpenAgent(agent)) return;
-    if (document.hidden || !workspace.visibleAgents().has(agent)) markUnread(agent);
+    if (document.hidden || listShown() || !workspace.visibleAgents().has(agent)) markUnread(agent);
   },
 }, matchMedia("(display-mode: standalone)").matches ? localStorage : null);
 
 /** The connection of the focused pane. */
 export function focusedConnection(): Connection | undefined {
   return workspace.focused?.connection;
+}
+
+/** Reports a problem in the focused pane, or in a toast while the session list covers it. */
+export function report(text: string) {
+  if (listShown()) showToast("err", text);
+  else focusedConnection()?.note("err", text);
 }
 
 /** Shows a state of the focused pane's connection in place of its status line. */
@@ -146,6 +153,7 @@ export async function openSession(
   const seq = ++openSeq;
   if (!inSplit && !inTab && id && id !== "new" && workspace.focusSession(id)) {
     lastSingleOpen = null;
+    leaveList(id);
     return;
   }
   let restore: { paneId: number; prevAgent: string } | null = null;
@@ -182,7 +190,7 @@ export async function openSession(
   }).catch(() => null);
   if (!response?.ok) {
     const reason = response ? (await response.text()).trim() : "the proxy is not reachable";
-    focusedConnection()?.note("err", `cannot open session: ${reason}`);
+    report(`cannot open session: ${reason}`);
     const shown = [...workspace.connections.values()].some((connection) => connection.session);
     if (!shown && id) openSession("");
     else if (!shown) setLine("Cannot reach the core");
@@ -210,6 +218,14 @@ export async function openSession(
       lastSingleOpen.applied = true;
     }
   }
+  if (id) leaveList(opened);
+}
+
+// Goes from the phone's session list to the main agent of the session `id`.
+function leaveList(id: string) {
+  if (!listShown()) return;
+  view(id);
+  showList(false);
 }
 
 export async function unloadSession(id: string): Promise<boolean> {
@@ -221,22 +237,26 @@ export async function unloadSession(id: string): Promise<boolean> {
       workspace.close(pane.id);
     } else {
       workspace.show(pane, "");
-      history.replaceState(null, "", `${location.pathname}${location.search}`);
+      history.replaceState(history.state, "", `${location.pathname}${location.search}`);
       showSidebar(true);
       setLine("Select a session");
     }
   }
   const err = await unloadSessionApi(id);
   if (err) {
-    focusedConnection()?.note("err", `cannot unload session: ${err}`);
+    report(`cannot unload session: ${err}`);
     return false;
   }
   return true;
 }
 
 export function showSidebar(on: boolean) {
+  if (small.current) {
+    showList(on);
+    return;
+  }
   sidebar.open = on;
-  if (!narrow.matches) app.look.sidebar = on;
+  app.look.sidebar = on;
   if (on) listSessions();
 }
 
@@ -427,9 +447,7 @@ class Stream {
 
 /** Names the focused pane's agent in the URL's fragment. */
 export function showInHash(agent: string) {
-  if (agent && agent !== agentInHash()) {
-    history.replaceState(null, "", `${location.pathname}${location.search}#${encodeURIComponent(agent)}`);
-  }
+  showInUrl(agent, agentInHash());
 }
 
 export function start() {
@@ -444,7 +462,9 @@ export function start() {
     if (id === "new") openSession("new");
     else if (id) view(id);
   });
+  followHistory();
   const initial = agentInHash();
   const restored = workspace.start(initial === "new" ? "" : initial);
+  if (small.current) startScreens(restored || Boolean(initial));
   if (initial === "new" || (!initial && !restored)) openSession(initial);
 }

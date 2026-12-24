@@ -109,6 +109,10 @@ const helpers = `
     box.focus();
     box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
   };
+  window.tapSend = (text) => {
+    draft(0, text);
+    setTimeout(() => paneAt(0).querySelector(".send").click());
+  };
   window.streams = new Set();
   const NativeEventSource = window.EventSource;
   window.EventSource = class {
@@ -197,7 +201,31 @@ async function load() {
   await until(`location.pathname === "/status"`);
   await evaluate(`sessionStorage.clear()`);
   await devtools.send("Page.navigate", { url: `${page}#new` }, session);
-  await until(`typeof paneAt === "function" && paneAt(0)?.querySelector("textarea") && document.body.innerText.includes("Ready")`);
+  await until(`typeof paneAt === "function" && paneAt(0)?.querySelector("textarea") && paneAt(0).querySelector("footer .status")?.textContent.includes("Ready")`);
+}
+
+/** Runs `body` with the page at the size of a phone. */
+async function onPhone(body) {
+  await devtools.send("Emulation.setDeviceMetricsOverride", {
+    width: 390, height: 844, deviceScaleFactor: 2, mobile: true,
+  }, session);
+  await devtools.send("Emulation.setTouchEmulationEnabled", { enabled: true }, session);
+  try {
+    await body();
+  } finally {
+    await devtools.send("Emulation.setTouchEmulationEnabled", { enabled: false }, session);
+    await devtools.send("Emulation.clearDeviceMetricsOverride", {}, session);
+  }
+}
+
+/** Moves one finger from `from` to `to`. */
+async function swipe(from, to) {
+  const touch = (type, point) => devtools.send("Input.dispatchTouchEvent", { type, touchPoints: point ? [point] : [] }, session);
+  await touch("touchStart", from);
+  for (let step = 1; step <= 8; step++) {
+    await touch("touchMove", { x: from.x + ((to.x - from.x) * step) / 8, y: from.y + ((to.y - from.y) * step) / 8 });
+  }
+  await touch("touchEnd");
 }
 
 before(async () => {
@@ -1331,23 +1359,14 @@ test("mobile header keeps title readable, surfaces menu in viewport, and pane he
     })()`);
     assert.ok(titleRect.width >= 180, `expected readable mobile title width >= 180px, got ${titleRect.width}`);
 
-    await until(`document.querySelector("footer .cwd")`);
-    const mobileCwd = await evaluate(`(() => {
-      const el = document.querySelector("footer .cwd");
-      return {
-        text: el.textContent,
-        title: el.getAttribute("title"),
-        overflows: el.scrollWidth > el.clientWidth + 1,
-      };
-    })()`);
-    const base = mobileCwd.title.replace(/\/+$/, "").split("/").pop();
-    assert.ok(mobileCwd.text.endsWith(base), `expected compressed mobile cwd to end with ${base}, got ${mobileCwd.text}`);
-    assert.ok(!mobileCwd.overflows, `expected compressed mobile cwd not to overflow, got ${JSON.stringify(mobileCwd)}`);
+    const project = await evaluate(`document.querySelector("header .subtitle").textContent.trim()`);
+    assert.ok(project, "the header shows the session's directory while the agent is idle");
+    assert.ok(await evaluate(`!document.querySelector("[role=tablist]") && !document.querySelector("footer .cwd")?.checkVisibility()`));
 
     await evaluate(`document.querySelector("header .surface-pill").click()`);
-    await until(`document.querySelector("header .surface-menu")`);
+    await until(`document.querySelector(".surface-menu")`);
     const menuRect = await evaluate(`(() => {
-      const r = document.querySelector("header .surface-menu").getBoundingClientRect();
+      const r = document.querySelector(".surface-menu").getBoundingClientRect();
       return { left: r.left, right: r.right, width: r.width };
     })()`);
     assert.ok(menuRect.left >= 0, `expected surface menu left >= 0, got ${menuRect.left}`);
@@ -1355,7 +1374,7 @@ test("mobile header keeps title readable, surfaces menu in viewport, and pane he
     assert.ok(menuRect.width >= 200, `expected surface menu width >= 200, got ${menuRect.width}`);
 
     // Open a surface and check that PaneHeader's Close pane button stays within the mobile viewport.
-    await evaluate(`document.querySelector("header .surface-item").click()`);
+    await evaluate(`document.querySelector(".surface-item").click()`);
     await until(`document.querySelector(".pane .header button[aria-label='Close pane']")`);
     const paneHeader = await evaluate(`(() => {
       const close = document.querySelector(".pane .header button[aria-label='Close pane']").getBoundingClientRect();
@@ -1373,21 +1392,21 @@ test("mobile header keeps title readable, surfaces menu in viewport, and pane he
 
     // Secondary actions remain reachable via the mobile More menu and stay in viewport.
     await evaluate(`document.querySelector('header button[aria-label="More actions"]').click()`);
-    await until(`document.querySelector("header .more-menu")`);
+    await until(`document.querySelector(".more-menu")`);
     const moreRect = await evaluate(`(() => {
-      const r = document.querySelector("header .more-menu").getBoundingClientRect();
+      const r = document.querySelector(".more-menu").getBoundingClientRect();
       return { left: r.left, right: r.right };
     })()`);
     assert.ok(moreRect.left >= 0 && moreRect.right <= 390, `expected More menu within viewport, got ${JSON.stringify(moreRect)}`);
 
-    await evaluate(`document.querySelector('header .more-menu button[data-action="session-info"]').click()`);
+    await evaluate(`document.querySelector('.more-menu button[data-action="session-info"]').click()`);
     await until(`document.querySelector("dialog.session-info[open]")`);
     await evaluate(`document.querySelector('dialog.session-info button[aria-label="Close session info"]').click()`);
     await until(`!document.querySelector("dialog.session-info[open]")`);
 
     await evaluate(`document.querySelector('header button[aria-label="More actions"]').click()`);
-    await until(`document.querySelector("header .more-menu")`);
-    await evaluate(`document.querySelector('header .more-menu button[data-action="settings"]').click()`);
+    await until(`document.querySelector(".more-menu")`);
+    await evaluate(`document.querySelector('.more-menu button[data-action="settings"]').click()`);
     await until(`document.querySelector("#settings:popover-open")`);
     const settingsRect = await evaluate(`(() => {
       const r = document.querySelector("#settings").getBoundingClientRect();
@@ -1794,31 +1813,143 @@ test("the page links an app icon and a manifest that keeps the page's URL as the
   assert.deepEqual(app.sizes, [180, 512]);
 });
 
-test("the header is an opaque bar that sticks to the top edge, below the open sidebar on a phone", { skip }, async () => {
-  await load();
-  await devtools.send("Emulation.setDeviceMetricsOverride", {
-    width: 390, height: 844, deviceScaleFactor: 2, mobile: true,
-  }, session);
-  try {
-    await until(`document.querySelector('header button[aria-label="More actions"]')`);
-    const bar = await evaluate(`(() => {
-      const header = document.querySelector("header");
+test("the header is an opaque bar that sticks to the top edge on a phone", { skip }, async () => {
+  await onPhone(async () => {
+    await load();
+    const bar = (selector) => evaluate(`(() => {
+      const header = document.querySelector(${JSON.stringify(selector)});
       const { position, top, backgroundColor } = getComputedStyle(header);
       const rect = header.getBoundingClientRect();
       const page = getComputedStyle(document.body).backgroundColor;
       return { position, top, opaque: backgroundColor === page, y: rect.top, width: rect.width };
     })()`);
-    assert.deepEqual(bar, { position: "sticky", top: "0px", opaque: true, y: 0, width: 390 });
-    await evaluate(`document.querySelector('header button[aria-label="More actions"]').click()`);
-    assert.ok(await until(`(() => {
-      const item = document.querySelector(".more-menu .menu-item:last-child");
-      if (!item) return false;
-      const r = item.getBoundingClientRect();
-      return document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === item;
-    })()`));
-    await evaluate(`document.querySelector('header button[aria-label="Show sessions"]').click()`);
-    await until(`document.querySelector("aside")?.contains(document.elementFromPoint(60, 20))`);
-  } finally {
-    await devtools.send("Emulation.clearDeviceMetricsOverride", {}, session);
-  }
+    const expected = { position: "sticky", top: "0px", opaque: true, y: 0, width: 390 };
+    assert.deepEqual(await bar(".main header"), expected);
+    await evaluate(`document.querySelector('header button[aria-label="Back to sessions"]').click()`);
+    await until(`document.querySelector(".home header")`);
+    assert.deepEqual(await bar(".home header"), expected);
+  });
+});
+
+test("on a phone the session list is a full screen, and back returns to it from a session", { skip }, async () => {
+  await onPhone(async () => {
+    await load();
+    await evaluate(`tapSend("ping")`);
+    await until(`paneText(0).includes("pong")`);
+    const opened = await evaluate(`location.hash.slice(1)`);
+    assert.equal(await evaluate(`document.querySelector("aside, .home")`), null);
+
+    await evaluate(`document.querySelector('header button[aria-label="Back to sessions"]').click()`);
+    await until(`document.querySelector(".home")`);
+    const size = await evaluate(`(({ width, height }) => ({ width, height }))(document.querySelector(".home").getBoundingClientRect())`);
+    assert.deepEqual(size, { width: 390, height: 844 });
+    assert.ok(await evaluate(`document.querySelector(".main").inert`));
+
+    const row = `document.querySelector('.home [data-session=${JSON.stringify(opened)}]')`;
+    await until(row);
+    assert.ok(await evaluate(`${row}.getBoundingClientRect().height >= 44`));
+    await evaluate(`${row}.click()`);
+    await until(`!document.querySelector(".home") && location.hash.slice(1) === ${JSON.stringify(opened)}`);
+    assert.ok(await evaluate(`paneText(0).includes("pong")`));
+
+    await evaluate(`history.back()`);
+    await until(`document.querySelector(".home")`);
+    await evaluate(`history.forward()`);
+    await until(`!document.querySelector(".home") && location.hash.slice(1) === ${JSON.stringify(opened)}`);
+
+    await evaluate(`document.querySelector('header button[aria-label="Back to sessions"]').click()`);
+    await until(`document.querySelector(".home")`);
+    await devtools.send("Page.reload", {}, session);
+    await until(`document.readyState === "complete" && document.querySelector(".home")`);
+  });
+});
+
+test("on a phone a child agent is a screen after its session", { skip }, async () => {
+  await onPhone(async () => {
+    await load();
+    const root = await evaluate(`location.hash.slice(1)`);
+    await evaluate(`tapSend("agent")`);
+    const link = `document.querySelector('.pane button[title^="Open child agent"]')`;
+    const back = (label) => evaluate(`document.querySelector('header button[aria-label="${label}"]').click()`);
+    const onChild = `decodeURIComponent(location.hash.slice(1)) === ${JSON.stringify(`${root}/1`)} && document.querySelector('header button[aria-label="Show the main agent"]')`;
+    const onRoot = `location.hash.slice(1) === ${JSON.stringify(root)} && document.querySelector('header button[aria-label="Back to sessions"]')`;
+    for (const open of [`${link}.click()`, `location.hash = ${JSON.stringify(`${root}/1`)}`]) {
+      await until(link);
+      await evaluate(open);
+      await until(onChild);
+      await evaluate(`history.back()`);
+      await until(onRoot);
+      await until(link);
+      await evaluate(open);
+      await until(onChild);
+      await back("Show the main agent");
+      await until(onRoot);
+    }
+    await back("Back to sessions");
+    await until(`document.querySelector(".home")`);
+  });
+});
+
+test("a swipe on a session in the phone list shows its actions", { skip }, async () => {
+  await onPhone(async () => {
+    await load();
+    await evaluate(`tapSend("ping")`);
+    await until(`paneText(0).includes("pong")`);
+    const id = await evaluate(`location.hash.slice(1)`);
+    await evaluate(`document.querySelector('header button[aria-label="Back to sessions"]').click()`);
+    const row = `document.querySelector('.home [data-session=${JSON.stringify(id)}]')`;
+    await until(row);
+    const actions = `[...${row}.closest(".row").querySelectorAll(".actions button")]`;
+    const reachable = (label) => `(() => {
+      const button = ${actions}.find((button) => button.ariaLabel === ${JSON.stringify(label)});
+      const r = button?.getBoundingClientRect();
+      return Boolean(r) && document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.closest("button") === button;
+    })()`;
+    const drag = async () => {
+      await until(`!document.documentElement.matches(":active-view-transition")`);
+      await evaluate(`${row}.scrollIntoView({ block: "center" })`);
+      const y = await evaluate(`(({ top, height }) => top + height / 2)(${row}.getBoundingClientRect())`);
+      await swipe({ x: 340, y }, { x: 80, y });
+    };
+    assert.equal(await evaluate(reachable("Pin session")), false);
+    await drag();
+    await until(reachable("Pin session"));
+    assert.equal(await evaluate(`Boolean(document.querySelector(".home"))`), true, "a swipe does not open the session");
+    await evaluate(`${actions}.find((button) => button.ariaLabel === "Pin session").click()`);
+    await until(`${row}.closest("section").querySelector("h2").textContent === "Pinned"`);
+    await drag();
+    await until(reachable("Archive session"));
+    await evaluate(`${actions}.find((button) => button.ariaLabel === "Archive session").click()`);
+    await until(`!${row}`);
+  });
+});
+
+test("on a phone a question opens as a sheet that can be put away and opened again", { skip }, async () => {
+  await onPhone(async () => {
+    await load();
+    await evaluate(`tapSend("question")`);
+    await until(`document.querySelector("dialog.sheet[open] .dialog")`);
+    await until(`document.querySelector("dialog.sheet[open]").getAnimations().length === 0`);
+    const sheet = await evaluate(`(() => {
+      const r = document.querySelector("dialog.sheet[open]").getBoundingClientRect();
+      const options = [...document.querySelectorAll("dialog.sheet[open] .items button")].map((button) => button.getBoundingClientRect().height);
+      return { left: r.left, width: r.width, bottom: r.bottom, options };
+    })()`);
+    assert.deepEqual([sheet.left, sheet.width, sheet.bottom], [0, 390, 844]);
+    assert.ok(sheet.options.length === 2 && sheet.options.every((height) => height >= 44), JSON.stringify(sheet.options));
+
+    await evaluate(`document.querySelector('dialog.sheet[open] button[aria-label="Close"]').click()`);
+    await until(`!document.querySelector("dialog.sheet[open]")`);
+    await evaluate(`[...document.querySelectorAll(".pane button")].find((button) => button.textContent.trim() === "Answer").click()`);
+    await until(`document.querySelector("dialog.sheet[open] .dialog")`);
+
+    await evaluate(`history.back()`);
+    await until(`document.querySelector(".home")`);
+    await until(`!document.querySelector("dialog.sheet[open]")`);
+    await until(`[...document.querySelectorAll(".home section")].some((section) => section.querySelector("h2").textContent === "Needs you" && section.querySelector("[data-session]"))`);
+    await evaluate(`history.forward()`);
+    await until(`document.querySelector("dialog.sheet[open] .dialog")`);
+    await evaluate(`[...document.querySelectorAll("dialog.sheet[open] .items button")].find((button) => button.textContent.trim() === "Left").click()`);
+    await until(`!document.querySelector("dialog.sheet[open]")`);
+  });
 });

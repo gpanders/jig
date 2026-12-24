@@ -7,11 +7,13 @@
   import Settings from "./header/Settings.svelte";
   import { rootId } from "./ids.ts";
   import type { LiveStatus } from "$proxy";
+  import { listShown, startScreens } from "./screens.ts";
+  import Home from "./sidebar/Home.svelte";
   import Sidebar from "./sidebar/Sidebar.svelte";
   import { connectSidebar, markRead, narrow, sidebar, type SessionAgentInfo } from "./sidebar/store.svelte.ts";
   import Split from "./Split.svelte";
   import { app, small, startsOpen } from "./state.svelte.ts";
-  import { focusedConnection, newTab, openSession, showInHash, showSidebar, split, start, unloadSession, view, workspace } from "./stream.ts";
+  import { focusedConnection, newTab, openSession, report, showInHash, showSidebar, split, start, unloadSession, view, workspace } from "./stream.ts";
   import TabBar from "./TabBar.svelte";
 
   const dark = matchMedia("(prefers-color-scheme: dark)");
@@ -27,13 +29,13 @@
     view,
     split,
     newTab,
-    isVisible: (id) => workspace.visibleSessions().has(id),
+    isVisible: (id) => !listShown() && workspace.visibleSessions().has(id),
     show: showSidebar,
     resize(width, done) {
       if (done) app.look.sidebarWidth = width;
       else document.body.style.setProperty("--sidebar-width", `${width}px`);
     },
-    fail: (text) => focusedConnection()?.note("err", text),
+    fail: report,
   });
 
   $effect(() => {
@@ -79,7 +81,7 @@
   });
 
   $effect(() => {
-    if (!pageVisible) return;
+    if (!pageVisible || listShown()) return;
     for (const agent of workspace.visibleAgents()) markRead(agent);
   });
 
@@ -88,18 +90,19 @@
   });
 
   $effect(() => {
-    if (focusedConnection()?.session) showInHash(workspace.focused?.agent ?? "");
+    if (!listShown() && focusedConnection()?.session) showInHash(workspace.focused?.agent ?? "");
   });
 
   onMount(() => {
     const scheme = () => (systemDark = dark.matches);
-    const resize = () => showSidebar(startsOpen());
+    const resize = () => (narrow.matches ? startScreens(true) : showSidebar(startsOpen()));
     const visibility = () => {
       pageVisible = !document.hidden;
     };
     const focus = () => {
       if (!document.hidden) {
         pageVisible = true;
+        if (listShown()) return;
         for (const agent of workspace.visibleAgents()) markRead(agent);
       }
     };
@@ -118,14 +121,14 @@
 
 </script>
 
-{#if sidebar.open}<Sidebar />{/if}
-<div class="main">
+{#if listShown()}<Home />{:else if sidebar.open}<Sidebar />{/if}
+<Settings />
+<Palette />
+<DirPicker />
+<SessionInfo />
+<div class="main" inert={listShown()}>
   <Header />
-  <Settings />
-  <Palette />
-  <DirPicker />
-  <SessionInfo />
-  <TabBar />
+  {#if !small.current}<TabBar />{/if}
   <div class="tabs">
     {#each workspace.layout.tabs as tab, index (tab)}
       <div class="tab" class:zooming={tab.zoomed || small.current} inert={index !== workspace.layout.current}>
@@ -140,4 +143,16 @@
   .tabs { flex: 1; min-height: 0; position: relative; }
   .tab { position: absolute; inset: 0; display: flex; }
   .tab[inert] { visibility: hidden; }
+  :global(html[data-screen])::view-transition-old(root),
+  :global(html[data-screen])::view-transition-new(root) {
+    animation: .28s cubic-bezier(.2, .8, .2, 1) both; mix-blend-mode: normal;
+  }
+  :global(html[data-screen="forward"])::view-transition-new(root) { animation-name: from-right; }
+  :global(html[data-screen="forward"])::view-transition-old(root) { animation-name: to-left; }
+  :global(html[data-screen="back"])::view-transition-new(root) { animation-name: from-left; }
+  :global(html[data-screen="back"])::view-transition-old(root) { animation-name: to-right; z-index: 1; }
+  @keyframes -global-from-right { from { transform: translateX(100%); } }
+  @keyframes -global-to-left { to { transform: translateX(-30%); } }
+  @keyframes -global-from-left { from { transform: translateX(-30%); } }
+  @keyframes -global-to-right { to { transform: translateX(100%); } }
 </style>

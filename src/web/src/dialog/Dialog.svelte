@@ -127,8 +127,8 @@
       {/if}
     </div>
   {/each}
-  <div class="row">
-    {#if !instant}<button onclick={submit}>Submit</button>{/if}
+  <div class="row buttons">
+    {#if !instant}<button class="submit" onclick={submit}>Submit</button>{/if}
     <button onclick={() => reply(dialog.id, { cancel: {} })}>Cancel</button>
   </div>
 </div>
@@ -146,4 +146,17 @@
   .items button { text-align: left; border: 0; }
   .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
   label.row input:not([type]) { flex: 1; }
+  @media (max-width: 760px) {
+    .dialog { border: 0; border-radius: 0; padding: 0; background: transparent; gap: 14px; }
+    strong { font-size: 1.125rem; }
+    .items { max-height: none; gap: 8px; }
+    .items button, label.row {
+      min-height: 50px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 12px;
+    }
+    label.row:has(input:checked) { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent); }
+    input:not([type]) { min-height: 44px; }
+    .buttons { flex-direction: column; align-items: stretch; }
+    .buttons button { min-height: 48px; border: 0; border-radius: 12px; color: var(--muted); }
+    .buttons .submit { background: var(--fg); color: var(--bg); font-weight: 600; }
+  }
 </style>

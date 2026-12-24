@@ -69,6 +69,8 @@ export interface SessionAgentInfo {
 export const sidebar = $state({
   open: false,
   list: [] as SessionEntry[],
+  /** Whether `list` has loaded. */
+  listed: false,
   live: {} as Record<string, LiveStatus>,
   liveOverrides: {} as Record<string, LiveStatus>,
   unread: new SvelteSet<string>(),
@@ -183,7 +185,7 @@ export async function deleteSession(id: string): Promise<string | null> {
 
 export interface SidebarActions {
   /** Opens the session `id`, a new one in `cwd` for "new", in the focused pane, a split, or a new tab. */
-  open(id: string, options?: { cwd?: string; inSplit?: boolean; inTab?: boolean; fromDoubleClick?: boolean }): void;
+  open(id: string, options?: { cwd?: string; inSplit?: boolean; inTab?: boolean; fromDoubleClick?: boolean }): void | Promise<void>;
   unload(id: string): Promise<boolean>;
   openDirPicker(): void;
   view(id: string | null): void;
@@ -231,6 +233,7 @@ export async function listSessions() {
   const response = await fetch(`/sessions?${params}`).catch(() => null);
   if (!response?.ok) return;
   sidebar.list = await response.json();
+  sidebar.listed = true;
 }
 
 export async function listDirs(path: string): Promise<string[]> {

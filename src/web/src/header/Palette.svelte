@@ -210,7 +210,7 @@
       add("Split right", () => workspace.split("row"));
       add("Split down", () => workspace.split("column"));
     }
-    add("New tab", () => workspace.newTab());
+    if (!small.current) add("New tab", () => workspace.newTab());
     if (workspace.panesOf().length > 1) {
       add("Focus next pane", () => workspace.focusNext(1));
       if (!small.current) add(workspace.tab.zoomed ? "Unzoom pane" : "Zoom pane", () => workspace.zoom());
