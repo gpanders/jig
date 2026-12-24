@@ -2901,7 +2901,7 @@ pub const Tui = struct {
             .cancel_ticks => |widget| self.timers.cancel(widget),
             .copy_to_clipboard => |copy| {
                 defer vxfw.freeClipboardCopy(self.ctx.alloc, copy);
-                if (self.opened) try self.vx.copyToSystemClipboard(self.tty.writer(), self.gpa, copy);
+                if (self.opened) try self.vx.copyToSystemClipboard(self.gpa, self.tty.writer(), copy);
                 const has_reply = copy == .mime and self.vx.caps.clipboard;
                 if (!has_reply) try self.showToast(.info, "Copied to clipboard", .{});
             },
@@ -6637,7 +6637,7 @@ pub const Tui = struct {
     }
 
     fn copyText(self: *Tui, text: []const u8, name: []const u8) !void {
-        if (self.opened) try self.vx.copyToSystemClipboard(self.tty.writer(), null, .{ .text = text });
+        if (self.opened) try self.vx.copyToSystemClipboard(null, self.tty.writer(), .{ .text = text });
         try self.showToast(.info, "Copied {s}", .{name});
     }
 
