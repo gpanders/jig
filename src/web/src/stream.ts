@@ -5,7 +5,7 @@ import type { Attached, Requests } from "$protocol";
 import { ATTACH_ID, Rpc } from "./rpc.ts";
 import type { Notification, Response, RpcError } from "./rpc.ts";
 import { followHistory, listShown, showInUrl, showList, startScreens } from "./screens.ts";
-import { listSessions, markRead, markUnread, sidebar, unloadSessionApi } from "./sidebar/store.svelte.ts";
+import { applyStatus, listSessions, markRead, markUnread, setStatusStreamed, sidebar, unloadSessionApi } from "./sidebar/store.svelte.ts";
 import { app, defaults, small, token } from "./state.svelte.ts";
 import { showToast } from "./toast.svelte.ts";
 import { REPLAY_PAGE } from "./transcript/model.svelte.ts";
@@ -28,6 +28,8 @@ const ATTACH: Requests["attach"] = {
 
 const streams = new Map<Connection, Stream>();
 let reloading = false;
+
+setStatusStreamed(() => [...streams.values()].some((stream) => stream.connected));
 
 /** The page's tabs and panes, with one event stream for each session that a pane shows. */
 export const workspace = new Workspace({
@@ -341,6 +343,10 @@ class Stream {
     if (id) this.#connect();
   }
 
+  get connected() {
+    return this.#source?.readyState === EventSource.OPEN;
+  }
+
   close() {
     this.#closed = true;
     this.#source?.close();
@@ -390,6 +396,7 @@ class Stream {
       connection.reset(reconnected || preserve);
       if (reconnected) rpc.expectAttach(applyAttach);
     });
+    source.addEventListener("status", (event) => applyStatus(JSON.parse(event.data)));
     source.addEventListener("reload", () => waitForReload());
     source.addEventListener("end", () => {
       source.close();

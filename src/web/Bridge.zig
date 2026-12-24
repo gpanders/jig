@@ -17,6 +17,7 @@ const max_core_line_bytes: usize = 64 * 1024 * 1024;
 pub const Event = union(enum) {
     hello: []u8,
     message: []u8,
+    status: []u8,
     reload,
     end,
 
@@ -24,6 +25,7 @@ pub const Event = union(enum) {
         switch (self) {
             .hello => |s| gpa.free(s),
             .message => |s| gpa.free(s),
+            .status => |s| gpa.free(s),
             .reload, .end => {},
         }
     }
@@ -406,7 +408,8 @@ pub fn closeAll(self: *Bridge) void {
     }
 }
 
-fn snapshotClients(self: *Bridge) []*Client {
+/// The connected clients. Pass the result to `releaseSnapshot`.
+pub fn snapshotClients(self: *Bridge) []*Client {
     const guard = self.clients.lock(self.io);
     defer guard.unlock(self.io);
     const list = self.gpa.alloc(*Client, guard.value.count()) catch return &.{};
@@ -417,7 +420,7 @@ fn snapshotClients(self: *Bridge) []*Client {
     return list;
 }
 
-fn releaseSnapshot(self: *Bridge, snapshot: []*Client) void {
+pub fn releaseSnapshot(self: *Bridge, snapshot: []*Client) void {
     for (snapshot) |client| client.release();
     if (snapshot.len > 0) self.gpa.free(snapshot);
 }

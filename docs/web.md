@@ -131,6 +131,7 @@ To build Jig without the bundled UI, add `-Dweb-ui=false` to `zig build`. This b
 
 - `hello` comes first. Its data is `{"client":"CLIENT"}`. Send `CLIENT` with each request to `/rpc`.
 - Each message without an event name holds one protocol message from the core: a notification or the response to a request.
+- `status` holds the state of each live core, in the format of [`GET /status`](#sessions). It comes after `hello` and after each change.
 - `reload` means that `jig web` is restarting. Reload the page when `/status` answers again.
 - `end` means that the core stopped.
 

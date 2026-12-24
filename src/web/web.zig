@@ -18,6 +18,7 @@ const session_dirs = @import("../session/dirs.zig");
 const helpers = @import("../testing.zig");
 const Bridge = @import("Bridge.zig");
 const Cores = @import("Cores.zig");
+const StatusFeed = @import("StatusFeed.zig");
 const Subscribers = @import("Subscribers.zig");
 const Watcher = @import("Watcher.zig");
 
@@ -663,6 +664,7 @@ pub const App = struct {
     docs_dir: ?[]const u8,
     cores: Cores,
     bridge: Bridge,
+    status: StatusFeed,
     connections: Io.Group = .init,
     streams: Locked(StreamsState) = .init(.{}),
     stop_requested: std.atomic.Value(bool) = .init(false),
@@ -721,10 +723,12 @@ pub const App = struct {
             .docs_dir = cfg.docs_dir,
             .cores = undefined,
             .bridge = undefined,
+            .status = undefined,
         };
         try self.cores.init(gpa, io, env, cfg.jig_exe, cfg.core_args, cfg.runtime_parent, cfg.sessions_root);
         self.bridge.init(gpa, io, cfg.runtime_parent);
         self.bridge.cores = &self.cores;
+        self.status = .{ .gpa = gpa, .io = io, .cores = &self.cores, .bridge = &self.bridge };
         if (cfg.push_file) |path| {
             self.push = @as(Push, undefined);
             if (self.push) |*push| push.init(gpa, io, path, cfg.runtime_parent) catch |err| {
@@ -737,6 +741,7 @@ pub const App = struct {
     pub fn close(self: *App) u8 {
         if (self.push) |*push| push.deinit();
         self.streams.inner.active.deinit(self.gpa);
+        self.status.deinit();
         self.bridge.deinit();
         self.listener.deinit(self.io);
         const code = self.cores.close();
@@ -747,6 +752,7 @@ pub const App = struct {
     pub fn prepareReload(self: *App, arena: Allocator) !Cores.ReloadHandover {
         if (self.push) |*push| push.deinit();
         self.streams.inner.active.deinit(self.gpa);
+        self.status.deinit();
         self.bridge.deinit();
         self.listener.deinit(self.io);
         const handover = try self.cores.prepareReload(arena);
@@ -770,7 +776,10 @@ pub const App = struct {
     pub fn run(self: *App) RunOutcome {
         var accept_task = self.io.concurrent(acceptLoop, .{self}) catch return .stop;
         var push_task = if (self.push) |*push| self.io.concurrent(Watcher.run, .{&push.watcher}) catch null else null;
+        var status_task = self.io.concurrent(StatusFeed.run, .{&self.status}) catch null;
         self.watchLoop();
+        self.status.stop();
+        if (status_task) |*task| task.await(self.io);
         if (self.push) |*push| push.watcher.stop();
         if (push_task) |*task| task.cancel(self.io);
         self.stop_requested.store(true, .release);
@@ -1174,6 +1183,7 @@ pub const App = struct {
             error.Unavailable => return respondText(req, .service_unavailable, "core unavailable\n"),
         };
         defer self.bridge.disconnect(client);
+        self.status.add(client);
 
         if (do_bootstrap) {
             self.bootstrapClient(arena, client.tokenSlice(), sid, attach, limit_param) catch |err| switch (err) {
@@ -1446,6 +1456,13 @@ fn writeSseEvent(writer: *Io.Writer, ev: Bridge.Event) !usize {
         },
         .message => |data| {
             const prefix = "data: ";
+            try writer.writeAll(prefix);
+            try writer.writeAll(data);
+            try writer.writeAll(suffix);
+            return prefix.len + data.len + suffix.len;
+        },
+        .status => |data| {
+            const prefix = "event: status\ndata: ";
             try writer.writeAll(prefix);
             try writer.writeAll(data);
             try writer.writeAll(suffix);
@@ -2486,6 +2503,17 @@ test "web: in-process App serves HTTP, SSE, RPC, and reload cleanly under TSan" 
     const echoed = try readSseEventData(arena, &sse_r.interface, "message");
     try testing.expectEqualStrings("{\"id\":9,\"method\":\"status\"}", echoed);
 
+    const live_dir = try Io.Dir.path.join(arena, &.{ tmp.path(), "s1" });
+    try Io.Dir.cwd().createDirPath(io, live_dir);
+    const live_addr = try runtime.unixAddress(try Io.Dir.path.join(arena, &.{ live_dir, "sock" }));
+    var live_server = try live_addr.listen(io, .{});
+    defer live_server.deinit(io);
+    var live_core = try io.concurrent(serveStatus, .{ io, &live_server });
+    defer live_core.cancel(io);
+    var status = try readSseEventData(arena, &sse_r.interface, "status");
+    if (std.mem.eql(u8, status, "{}")) status = try readSseEventData(arena, &sse_r.interface, "status");
+    try testing.expectEqualStrings("{\"s1\":{\"state\":\"working\",\"activity\":\"Testing\"}}", status);
+
     const rel = try rawHttp(arena, io, port, "POST", "/reload?token=tok123", host, "");
     try testing.expectEqual(@as(u16, 204), rel.status);
     _ = try readSseEventData(arena, &sse_r.interface, "reload");
@@ -2853,6 +2881,23 @@ test "web: /events with attach pipelines the client's attach, subscribe, and rep
     try testing.expect(std.mem.find(u8, m2, "\"method\":\"subscribe\"") != null);
     try testing.expect(std.mem.find(u8, m3, "\"method\":\"replay\"") != null);
     try testing.expect(std.mem.find(u8, m3, "\"limit\":120") != null);
+}
+
+/// Answers each status request as a session that runs.
+fn serveStatus(io: Io, server: *Io.net.Server) void {
+    while (true) {
+        const stream = server.accept(io) catch return;
+        defer stream.close(io);
+        var in: [512]u8 = undefined;
+        var out: [512]u8 = undefined;
+        var reader = stream.reader(io, &in);
+        var writer = stream.writer(io, &out);
+        _ = reader.interface.takeDelimiterInclusive('\n') catch continue;
+        writer.interface.writeAll(
+            "{\"id\":0,\"result\":{\"session\":{\"id\":\"s1\",\"state\":\"running\",\"activity\":\"Testing\"}}}\n",
+        ) catch continue;
+        writer.interface.flush() catch continue;
+    }
 }
 
 fn decompressPrefix(arena: Allocator, raw: []const u8) []const u8 {

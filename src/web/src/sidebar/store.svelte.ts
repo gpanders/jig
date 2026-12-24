@@ -229,7 +229,7 @@ export function togglePinProject(project: string) {
 }
 
 export async function listSessions() {
-  if (!sidebar.open) return;
+  if (!sidebar.open || document.hidden) return;
   const params = new URLSearchParams({ token, all: "1" });
   const response = await fetch(`/sessions?${params}`).catch(() => null);
   if (!response?.ok) return;
@@ -262,27 +262,38 @@ export async function searchSessions(query: string): Promise<Record<string, stri
 
 let polling = false;
 
+let streamed = () => false;
+
+/** Sets the check for an event stream that delivers the status changes. The page polls when it returns false. */
+export function setStatusStreamed(on: () => boolean) {
+  streamed = on;
+}
+
 async function pollStatus() {
-  if (document.hidden || polling) return;
+  if (document.hidden || polling || streamed()) return;
   polling = true;
   try {
     const response = await fetch(`/status?token=${encodeURIComponent(token)}`).catch(() => null);
     if (!response?.ok) return;
-    const next: Record<string, LiveStatus> = await response.json();
-    if (push.on) setBadge(Object.values(next).filter((status) => status.state === "blocked").length);
-    const prev = sidebar.live;
-    if (JSON.stringify(next) === JSON.stringify(prev)) return;
-    reconcileStatusUnread(
-      prev,
-      next,
-      sidebar.unread,
-      (id) => !document.hidden && (actions?.isVisible?.(id) ?? id === sidebar.current),
-    );
-    sidebar.live = next;
-    if (sidebar.open && sidebar.list.some((entry) => !entry.live !== !(entry.id in next))) listSessions();
+    applyStatus(await response.json());
   } finally {
     polling = false;
   }
+}
+
+/** Shows the state of each live session. */
+export function applyStatus(next: Record<string, LiveStatus>) {
+  if (push.on) setBadge(Object.values(next).filter((status) => status.state === "blocked").length);
+  const prev = sidebar.live;
+  if (JSON.stringify(next) === JSON.stringify(prev)) return;
+  reconcileStatusUnread(
+    prev,
+    next,
+    sidebar.unread,
+    (id) => !document.hidden && (actions?.isVisible?.(id) ?? id === sidebar.current),
+  );
+  sidebar.live = next;
+  if (sidebar.open && sidebar.list.some((entry) => !entry.live !== !(entry.id in next))) listSessions();
 }
 
 setInterval(listSessions, 30000);

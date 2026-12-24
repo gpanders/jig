@@ -348,6 +348,16 @@ test("a prompt goes to the pane's agent", { skip }, async () => {
   assert.equal(await evaluate(`document.querySelector(".meta-right button[title='Compact the conversation']")`), null);
 });
 
+test("a connected page gets the status of a running session without requests", { skip }, async () => {
+  await load();
+  await evaluate(`performance.clearResourceTimings()`);
+  await evaluate(`send(0, "sleep")`);
+  await until(`Number.parseInt(document.querySelector(".tool .mark circle.elapsed")?.getAttribute("stroke-dasharray")) >= 3`);
+  await until(`document.querySelector(".session .live.working")`);
+  const requests = await evaluate(`performance.getEntriesByType("resource").filter((entry) => entry.name.includes("/status")).length`);
+  assert.equal(requests, 0);
+});
+
 test("a child agent picked in the sidebar shows in the focused pane", { skip }, async () => {
   await load();
   await evaluate(`send(0, "agent")`);
