@@ -65,6 +65,9 @@ const Message = provider.Message;
 const ToolCall = provider.ToolCall;
 
 pub const Core = struct {
+    /// The value of `owner` when no owner is connected.
+    pub const no_owner = std.math.maxInt(u32);
+
     // The loop holds the root session, the attached UIs and the queued prompts.
     // Only the loop sends to clients. Workers do the blocking work: the
     // provider streams, the calls and the hooks. Each posts its result to the
@@ -122,6 +125,9 @@ pub const Core = struct {
     /// for this session. Guarded by `status_lock`.
     enterable: std.ArrayList([]const u8) = .empty,
     ends_alone: bool,
+    /// The serial of the open connection to the client that started the core,
+    /// or `no_owner`.
+    owner: std.atomic.Value(u32) = .init(no_owner),
     on_ending: ?connection.Hangup,
     /// Set once the core should end: after a `stop`, or when the last
     /// client of a core that ends alone left. Whoever runs the core then
@@ -848,8 +854,8 @@ pub const Core = struct {
         title: []const u8 = "",
         /// Unix milliseconds when the root session was last active.
         last_active_ms: i64 = 0,
-        /// The core got its first client when it started, so it ends once
-        /// no client is left.
+        /// The core ends once its owner and its last UI disconnected, or no
+        /// client is left.
         ends_alone: bool = false,
         /// Called once the core should end.
         on_ending: ?connection.Hangup = null,
@@ -2620,6 +2626,12 @@ pub const Core = struct {
     /// it before the core stops.
     pub fn connect(self: *Core, client: DeliverySink, hangup: ?connection.Hangup) !*connection.Connection {
         return connection.Connection.open(self, client, hangup);
+    }
+
+    /// Makes `client` the owner, the client that started the core. The core
+    /// does not end alone while its owner is connected.
+    pub fn setOwner(self: *Core, client: *const connection.Connection) void {
+        self.owner.store(client.serial, .release);
     }
 
     /// Returns once the loop holds no reference to the connection
@@ -13156,6 +13168,109 @@ test "a core that ends alone runs while a second client is connected and ends wh
         try harness.unlink(harness.log.deliveries());
         try testing.expect(!harness.core.ending.isSet());
         try harness.unlink(second.deliveries());
+        try harness.core.ending.waitTimeout(io, ending_timeout);
+    }
+}
+
+test "a core that ends alone ends when its last UI loses its connection, although a watcher is connected" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var options = testOptions(&.{});
+        options.ends_alone = true;
+        var watcher: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+        defer watcher.deinit();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{.{ .text = &.{"partial"}, .hold = true }}, options);
+        defer harness.deinit();
+
+        try harness.subscribeFrom(watcher.deliveries());
+        try watcher.waitFor(.replay_ended, 1);
+        try harness.submit("go");
+        try harness.log.waitFor(.text_delta, 1);
+        try harness.unlink(harness.log.deliveries());
+        try harness.core.ending.waitTimeout(io, ending_timeout);
+        try testing.expect(harness.core.root.abort.isSet());
+    }
+}
+
+test "a core that ends alone runs without a UI while its owner is connected" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var options = testOptions(&.{});
+        options.ends_alone = true;
+        var owner: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+        defer owner.deinit();
+        var watcher: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+        defer watcher.deinit();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, options);
+        defer harness.deinit();
+
+        harness.core.setOwner(try harness.link(owner.deliveries()));
+        try harness.subscribeFrom(owner.deliveries());
+        try owner.waitFor(.replay_ended, 1);
+        try harness.subscribeFrom(watcher.deliveries());
+        try watcher.waitFor(.replay_ended, 1);
+        try harness.unlink(harness.log.deliveries());
+        try testing.expect(!harness.core.ending.isSet());
+        try harness.unlink(owner.deliveries());
+        try harness.core.ending.waitTimeout(io, ending_timeout);
+    }
+}
+
+test "a core that ends alone runs while its owner is connected without a request" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var options = testOptions(&.{});
+        options.ends_alone = true;
+        var owner: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+        defer owner.deinit();
+        var watcher: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+        defer watcher.deinit();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, options);
+        defer harness.deinit();
+
+        harness.core.setOwner(try harness.link(owner.deliveries()));
+        try harness.unlink(harness.log.deliveries());
+        try testing.expect(!harness.core.ending.isSet());
+        try harness.subscribeFrom(watcher.deliveries());
+        try watcher.waitFor(.replay_ended, 1);
+        try harness.unlink(owner.deliveries());
+        try harness.core.ending.waitTimeout(io, ending_timeout);
+    }
+}
+
+test "a core that ends alone runs while a detached UI is connected" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var options = testOptions(&.{});
+        options.ends_alone = true;
+        var second: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+        defer second.deinit();
+        var watcher: EventLog = .{ .io = io, .skip = protocol_testing.isState };
+        defer watcher.deinit();
+        var harness: Harness = undefined;
+        try harness.initOptions(io, &.{}, options);
+        defer harness.deinit();
+
+        try testing.expectEqual(.ok, try harness.roundTrip(.detach));
+        try harness.sendFrom(second.deliveries(), .{ .attach = .{ .version = protocol.version } });
+        try second.waitFor(.response, 1);
+        try harness.subscribeFrom(watcher.deliveries());
+        try watcher.waitFor(.replay_ended, 1);
+        try harness.unlink(second.deliveries());
+        try harness.unlink(watcher.deliveries());
+        try testing.expect(!harness.core.ending.isSet());
+        try harness.unlink(harness.log.deliveries());
         try harness.core.ending.waitTimeout(io, ending_timeout);
     }
 }

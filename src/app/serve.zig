@@ -1762,6 +1762,9 @@ pub fn runCore(init: std.process.Init, options: CoreSetup) !void {
     } else null;
     defer if (refresh) |*task| task.cancel(io);
     defer if (options.auth_commands) |commands| commands.stop();
+    var stdio: ?*Connection = if (options.stdio) try core.connect(end.sink(), end.hangup()) else null;
+    defer if (stdio) |link| link.close();
+    if (stdio) |link| core.setOwner(link);
     var socket_ui: remote.SocketUi = .{ .core = core };
     const socket: ?*runtime.Socket = if (options.runtime) |runtime_dir| socket: {
         const listen: runtime.Socket.Options = .{
@@ -1780,20 +1783,17 @@ pub fn runCore(init: std.process.Init, options: CoreSetup) !void {
         if (options.host) |host| try host.setPath("socket", path);
     };
 
-    if (!options.stdio) {
+    const link = stdio orelse {
         if (socket == null) return error.NoSocket;
         core.resumeRun(resume_run);
         core.ending.waitUncancelable(io);
         return;
-    }
-    const link = try core.connect(end.sink(), end.hangup());
-    var linked = true;
-    defer if (linked) link.close();
+    };
     core.resumeRun(resume_run);
     try end.serveUntilHangup(&in.interface, link.requests());
     options.replacer.stdio.store(false, .release);
     link.close();
-    linked = false;
+    stdio = null;
     core.ending.waitUncancelable(io);
 }
 

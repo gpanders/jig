@@ -69,7 +69,7 @@ A UI can pipeline `attach`, `subscribe`, and `replay` in that order. Send `subsc
 
 Core lifetime depends on how the core started:
 
-- `jig serve --stdio` (used by the TUI) exits once every connected client disconnects.
+- `jig serve --stdio` (used by the TUI and `jig web`) exits once the client on its standard input and every UI disconnected, even if watch-only clients are connected.
 - Standalone `jig serve` runs until a client sends `stop`.
 
 When a core that ran a saved session stops and starts again, any unfinished tool call receives the result `result unknown: the core stopped` and does not run again.

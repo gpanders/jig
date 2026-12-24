@@ -164,6 +164,13 @@ const OpenAction = struct {
     handler: ?Core.UiResultHandler,
 };
 
+/// An open connection.
+const Connection = struct {
+    serial: u32,
+    /// Whether it attached as a UI. Stays set after a detach.
+    ui: bool = false,
+};
+
 /// The connections and the UIs and subscribers among them.
 const Clients = struct {
     /// The attached UIs, in the order they attached.
@@ -176,7 +183,7 @@ const Clients = struct {
     /// The subscription that a replay to `only` belongs to. Borrowed.
     only_agent: ?[]const u8 = null,
     /// The connections that sent a request and did not close.
-    connections: std.ArrayList(u32) = .empty,
+    connections: std.ArrayList(Connection) = .empty,
     /// Whether the messages sent now count toward the outbox's limit.
     budget: Outbox.Budget = .limited,
     /// The UIs whose ui_attach hooks run.
@@ -307,12 +314,27 @@ const Clients = struct {
 
     /// Adds the connection `serial` once it sent a request.
     fn add(self: *Clients, gpa: Allocator, serial: u32) Allocator.Error!void {
-        if (std.mem.findScalar(u32, self.connections.items, serial) != null) return;
-        try self.connections.append(gpa, serial);
+        if (self.connection(serial) != null) return;
+        try self.connections.append(gpa, .{ .serial = serial });
+    }
+
+    fn connection(self: *Clients, serial: u32) ?*Connection {
+        for (self.connections.items) |*each| if (each.serial == serial) return each;
+        return null;
+    }
+
+    /// Whether a connection that is or was an attached UI is open.
+    fn hasUiConnection(self: *const Clients) bool {
+        for (self.connections.items) |each| if (each.ui) return true;
+        return false;
     }
 
     fn drop(self: *Clients, gpa: Allocator, serial: u32) void {
-        if (std.mem.findScalar(u32, self.connections.items, serial)) |index| _ = self.connections.swapRemove(index);
+        for (self.connections.items, 0..) |each, index| {
+            if (each.serial != serial) continue;
+            _ = self.connections.swapRemove(index);
+            break;
+        }
         self.removeUi(gpa, serial);
         if (self.pendingIndex(serial)) |index| self.pending.orderedRemove(index).deinit(gpa);
         self.unsubscribe(gpa, serial, null);
@@ -402,6 +424,7 @@ const Clients = struct {
             .option_maps = owned_maps,
         });
         self.attach_seq = seq;
+        if (self.connection(peer.serial)) |open| open.ui = true;
         return seq;
     }
 
@@ -483,7 +506,7 @@ const Clients = struct {
     /// Sends a response to the client that asked, unless its connection closed.
     fn respond(self: *Clients, gpa: Allocator, reply: Reply, outcome: protocol.Response.Outcome) void {
         const message: protocol.Message = .{ .response = .{ .id = reply.id, .outcome = outcome } };
-        if (std.mem.findScalar(u32, self.connections.items, reply.to.serial) == null) {
+        if (self.connection(reply.to.serial) == null) {
             return message.deinit(gpa);
         }
         reply.to.send(message, self.budget);
@@ -2073,6 +2096,8 @@ fn shouldContinue(self: *Loop) bool {
 }
 
 fn drop(self: *Loop, serial: u32) void {
+    const had_owner_or_ui = self.hasOwnerOrUi();
+    if (self.core.owner.load(.acquire) == serial) self.core.owner.store(Core.no_owner, .release);
     self.clients.drop(self.core.gpa, serial);
     self.clearClientSurfaceViews(serial);
     if (self.clients.uis.items.len == 0) self.disarmCacheWarm();
@@ -2081,7 +2106,7 @@ fn drop(self: *Loop, serial: u32) void {
         if (agent.return_to == serial) agent.return_to = null;
     }
     self.syncAttachedUis();
-    self.endIfAlone();
+    if ((had_owner_or_ui or self.clients.connections.items.len == 0) and !self.hasOwnerOrUi()) self.endIfAlone();
     if (self.removeRestartMark(serial)) {
         if (self.restarting_requester == serial) {
             self.restarting_marks.clearRetainingCapacity();
@@ -5216,10 +5241,15 @@ fn detach(self: *Loop, reply: Reply) void {
     reply.to.send(.{ .response = .{ .id = reply.id, .outcome = .{ .result = .detach } } }, .exempt);
 }
 
-/// Ends a core that ends alone once no client is connected. Its runs stop,
-/// and the journal keeps the session.
+/// Whether the owner, or a client that is or was an attached UI, is connected.
+fn hasOwnerOrUi(self: *const Loop) bool {
+    return self.core.owner.load(.acquire) != Core.no_owner or self.clients.hasUiConnection();
+}
+
+/// Ends a core that ends alone, after its owner and its last UI, or its last
+/// client, disconnected. Its runs stop, and the journal keeps the session.
 fn endIfAlone(self: *Loop) void {
-    if (!self.core.ends_alone or self.clients.connections.items.len > 0 or self.tree.stopping) return;
+    if (!self.core.ends_alone or self.tree.stopping) return;
     self.stop();
     self.core.end();
 }

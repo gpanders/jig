@@ -122,4 +122,4 @@ A watch-only client can skip `attach`. Use the session ID from the socket direct
 
 To leave, send `{"id":7,"method":"detach"}` if attached. Close the connection after the response. On EOF, fail outstanding requests. Their effects may already have occurred. Reconnect and reload state before deciding whether to retry.
 
-A standalone core continues after clients disconnect. A core started with `--stdio` exits when its last client disconnects. Use `stop` only to shut down the core for everyone.
+A standalone core continues after clients disconnect. A core started with `--stdio`, such as one that the TUI or `jig web` starts, exits once the client on its standard input and every client that attached as a UI disconnected, even if watch-only clients are connected. Use `stop` only to shut down the core for everyone.
