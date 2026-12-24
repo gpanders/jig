@@ -105,6 +105,17 @@ An attached UI reports its active views of a surface with `surface_view`:
 
 Each view entry carries positive paired dimensions: `cols`/`rows` (character cells), `width`/`height` (pixels), or both. Send an empty `views` array when no view displays that surface. The core clears a connection's views automatically on `detach` or disconnect.
 
+## Custom MIME types
+
+Content parts carry a `bundle` map of MIME types to payloads. Declare supported MIME types in `attach.accept` so the core delivers matching entries and falls back to `text/plain` for unsupported types.
+
+Jig defines two vendor MIME types:
+
+- `application/vnd.jig.segments+json`: styled text encoded as a `Block` object (`{ "text", "runs" }`).
+- `application/vnd.jig.input+json`: declarative single-line text input (`{ "action", "placeholder"?, "label"?, "value"?, "field"?, "args"? }`). Submitting merges `args` with `{ [field]: typed_text }` (`field` defaults to `"text"`) and sends `action_run`.
+
+See [Custom MIME types](ui.md#custom-mime-types) for full field schemas, limits, and UI behavior.
+
 ## Watch or disconnect
 
 A watch-only client can skip `attach`. Use the session ID from the socket directory or `status` result at `result.session.id`. Subscribe and replay as above. Leave dialogs and UI actions to attached UIs.

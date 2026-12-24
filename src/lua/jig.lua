@@ -148,6 +148,14 @@ jig = {}
 ---@field icon? string Optional UI icon name.
 ---@field args? table Optional JSON-encodable arguments passed to the action.
 
+---@class jig.PartInput Declarative single-line text input payload for `bundle["application/vnd.jig.input+json"]`.
+---@field action string Registered action name to invoke via `action_run` (at most 128 bytes).
+---@field placeholder? string Optional placeholder shown when empty (at most 256 bytes).
+---@field label? string Optional submit button label. Defaults to `"Submit"` (at most 64 bytes).
+---@field value? string Optional initial text value (at most 4096 bytes).
+---@field field? string Optional key merged with the submitted text. Defaults to `"text"` (at most 64 bytes).
+---@field args? table Optional JSON object of base arguments merged before `[field]` (at most 64 KB).
+
 ---@class jig.Part One part of a body. It needs a `title`, a `bundle`, or `actions`.
 ---@field title? jig.Segment Heading shown above this part.
 ---@field fold? "collapsed"|"expanded" Lets the user open and close the part under its title, and sets how the part first shows. Requires `title`.
@@ -155,7 +163,7 @@ jig = {}
 ---@field parts? jig.Part[] Parts shown under this part, after its `bundle`. Parts nest at most 16 levels deep.
 ---@field file? jig.PartFile The file on disk that this part shows.
 ---@field actions? jig.PartAction[] Declarative action buttons attached to this part (at most 16).
----@field bundle? table<string, any> Map from MIME type (such as `"text/plain"`, `"text/x-diff"`, `"text/x-lua"`, or `"image/png"`) to its payload.
+---@field bundle? table<string, any> Map from MIME type (such as `"text/plain"`, `"text/x-diff"`, `"text/x-lua"`, `"image/png"`, `"application/vnd.jig.segments+json"`, or `"application/vnd.jig.input+json"`) to its payload.
 
 ---@class jig.PartFile A file on disk that a part shows.
 ---@field path string Absolute path.

@@ -151,6 +151,57 @@ A tool's rendered body, a surface's `body`, and other rich content can be a list
 
 After the user opens or closes a part, an update to the body does not change that choice while the part stays in the body. Each UI keeps these choices. They are not sent to the core or saved in the session. Folding does not change the text that the model reads. A UI that does not support folding shows every part open.
 
+### Custom MIME types
+
+A part's `bundle` maps MIME types to payloads. Each UI lists the MIME types it supports in `attach.accept`. The core filters each bundle to entries that match the client's `accept` list and falls back to `text/plain` when no entry matches. Include a `text/plain` fallback alongside custom MIME entries when non-interactive or older clients should display a readable summary.
+
+Jig defines two vendor MIME types under `application/vnd.jig.*`:
+
+#### `application/vnd.jig.segments+json`
+
+Styled text segments rendered inline in transcripts, tool bodies, notices, and surfaces.
+
+- Top-level `body` fields accept a [segment](#styled-text) directly (a string, a `{ text, attrs }` span, or a list of spans), which the core converts to a `Block`.
+- Inside `part.bundle["application/vnd.jig.segments+json"]`, pass a `Block` table `{ text = string, runs = { { start = int, len = int, style = { role = ..., bold = ..., italic = ..., prefix = ... } } } }`.
+- On the wire, the core encodes the `Block` JSON object `{ "text": string, "runs": [{ "start": int, "len": int, "style": { "role"?: string, "bold"?: bool, "italic"?: bool, "prefix"?: bool } }] }`.
+- Both the TUI and the web UI accept this MIME type and render each run with its semantic role and text style.
+
+#### `application/vnd.jig.input+json`
+
+A declarative single-line text input that dispatches a registered action via `action_run` when submitted.
+
+```lua
+{
+  bundle = {
+    ["application/vnd.jig.input+json"] = {
+      action = "review.ask",
+      placeholder = "Ask a follow-up question...",
+      label = "Ask",
+      field = "question",
+      args = { surface_id = "mr:42" },
+    },
+    ["text/plain"] = "Ask a follow-up question in an interactive UI.",
+  },
+}
+```
+
+| Field | Type | Required | Limit | Description |
+| --- | --- | --- | --- | --- |
+| `action` | `string` | Yes | 128 bytes | Registered action name invoked via `action_run`. Must be non-empty UTF-8 with no ASCII control characters. |
+| `placeholder` | `string` | No | 256 bytes | Hint text shown when the field is empty. No ASCII control characters. |
+| `label` | `string` | No | 64 bytes | Submit button label. Defaults to `"Submit"` when omitted. No ASCII control characters. |
+| `value` | `string` | No | 4096 bytes | Initial single-line text in the input field. No ASCII control characters. Updating a surface preserves the user's draft unless `value` changes. |
+| `field` | `string` | No | 64 bytes | Argument key holding the submitted text. Defaults to `"text"`. Must be non-empty with no ASCII control characters. |
+| `args` | `table` (JSON object) | No | 64 KB | Base arguments merged before `[field]`. The submitted text replaces any existing key with the same name as `field`. |
+
+Unknown keys and non-object `args` (such as Lua arrays) are rejected when constructing the part in Lua.
+
+Submitting merges `args` with `{ [field] = typed_text }` and sends `action_run` targeting the surface's owning agent (or the pane's agent in a transcript).
+
+- **Web UI:** Renders an inline form with a text field and submit button. Pressing `Enter` or clicking the button submits the action, disables the controls while the request runs, and clears the field on success. On error, the web UI shows an error toast and keeps the typed text.
+- **TUI:** Renders `[ text or placeholder ] [label]` on one row. Clicking the field focuses it and routes text entry, single-line editing shortcuts, and paste into it. Pressing `Enter` or clicking `[label]` submits the action, clears the draft, and returns focus to normal TUI keys. Pressing `Esc` or clicking outside blurs the field while keeping the draft.
+- **Fallback:** UIs that do not list `application/vnd.jig.input+json` in `attach.accept` receive the part's `text/plain` (or other accepted) bundle entry instead.
+
 ## Surfaces
 
 Named surfaces are side views displayed alongside agent transcripts in attached UIs. Both extension Lua and the sandboxed `lua` tool manage surfaces through `jig.ui.surfaces`:

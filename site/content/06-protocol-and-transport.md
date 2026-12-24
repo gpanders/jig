@@ -40,4 +40,15 @@ The figure below runs the real outbox, compiled to WebAssembly. Its limit is 128
 
 <!-- figure outbox -->
 
+## Custom MIME types
+
+Rich tool output, notices, and surfaces travel as lists of parts. Each part holds a `bundle` of representations keyed by MIME type. A UI declares the types it renders in `attach.accept`, and the core filters each bundle to entries that match (falling back to `text/plain` when none match).
+
+Jig defines two custom MIME types under `application/vnd.jig.*`:
+
+- `application/vnd.jig.segments+json` carries styled text as a `Block` object (`text` plus styled `runs` with semantic roles and text flags).
+- `application/vnd.jig.input+json` carries a declarative single-line text input (`action`, optional `placeholder`, `label`, `value`, `field`, and base `args`). When submitted, the UI merges `args` with `{ [field]: typed_text }` (`field` defaults to `"text"`) and dispatches `action_run`.
+
+Clients that do not advertise these types receive the part's fallback entry (such as `text/plain`).
+
 The protocol types are in [protocol.zig](protocol/protocol.zig), and the framing is in [wire.zig](protocol/wire.zig). The outbox is in [Outbox.zig](core/Outbox.zig).
