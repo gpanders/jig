@@ -1016,8 +1016,8 @@ const Inlines = struct {
                             delimiter.can_close = right and (!left or after_punctuation);
                         },
                         '~' => {
-                            delimiter.can_open = left and run_len <= 2;
-                            delimiter.can_close = right and run_len <= 2;
+                            delimiter.can_open = left and run_len == 2;
+                            delimiter.can_close = right and run_len == 2;
                         },
                         else => {},
                     }
@@ -1649,7 +1649,8 @@ const Case = struct { []const u8, []const u8 };
 const conformance = [_]Case{
     // Strikethrough (GFM)
     .{ "~~Hi~~ Hello, world!", "<p><del>Hi</del> Hello, world!</p>\n" },
-    .{ "~one~ ~~two~~", "<p><del>one</del> <del>two</del></p>\n" },
+    .{ "~one~ ~~two~~", "<p>~one~ <del>two</del></p>\n" },
+    .{ "approx (~:30) to (~:85) and ~5ms..~10ms", "<p>approx (~:30) to (~:85) and ~5ms..~10ms</p>\n" },
     .{ "This ~~has a\n\nnew paragraph~~.", "<p>This ~~has a</p>\n<p>new paragraph~~.</p>\n" },
     .{ "~~~not closed\ncode", "<pre><code class=\"language-not\">code\n</code></pre>\n" },
     // Tables (GFM)
