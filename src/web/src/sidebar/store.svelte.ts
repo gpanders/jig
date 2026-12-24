@@ -7,6 +7,7 @@ import {
   programStatusOf,
 } from "../live.ts";
 import type { Agent } from "$protocol";
+import { push, setBadge } from "../push.svelte.ts";
 import type { LiveStatus, SessionEntry } from "$proxy";
 
 const token = new URLSearchParams(location.search).get("token") ?? "";
@@ -268,6 +269,7 @@ async function pollStatus() {
     const response = await fetch(`/status?token=${encodeURIComponent(token)}`).catch(() => null);
     if (!response?.ok) return;
     const next: Record<string, LiveStatus> = await response.json();
+    if (push.on) setBadge(Object.values(next).filter((status) => status.state === "blocked").length);
     const prev = sidebar.live;
     if (JSON.stringify(next) === JSON.stringify(prev)) return;
     reconcileStatusUnread(

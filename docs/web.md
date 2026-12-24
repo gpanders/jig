@@ -81,6 +81,21 @@ On a narrow screen, the session list covers the page. It groups the sessions tha
 
 Add the page to a phone's home screen, or use the browser's install command. Install it from the URL that `jig web` prints, because the app opens the URL that it was installed from. Use `--token-file` so that the token in that URL stays valid after `jig web` restarts. The app reopens its last layout and unsent prompt text.
 
+### Push notifications
+
+`jig web` can notify you when no page is open. It sends a notification when a session waits for your answer, when a run fails, and when a run of 30 seconds or more finishes. This includes sessions that run in a terminal.
+
+Turn on `Notifications` in the settings menu. This needs:
+
+- a browser with Declarative Web Push, such as Safari. On an iPhone or iPad, first [install the page as an app](#install-as-an-app).
+- a page with an `https` URL. Use a proxy with a certificate.
+
+A notification shows the session's title and its activity or error. Set `Session details in notifications` to `Hidden` to show only the kind of event. Tap a notification to open its session. The badge on the app's icon is the number of sessions that wait for you.
+
+The notifications go through the browser vendor's push service, encrypted for your device. Jig keeps the subscriptions in `~/.local/state/jig/web-push.json`, or under `$XDG_STATE_HOME/jig`. `jig.notify` alerts show only while a page is open.
+
+### Open from another device
+
 `jig web` listens only on `127.0.0.1`. To open it from another device, put a proxy in front of it that sets the `Host` header to `127.0.0.1:PORT` or `localhost:PORT`. Anyone who has the URL can control Jig, so restrict who can reach the proxy.
 
 ## Serve another web UI
@@ -103,6 +118,9 @@ To build Jig without the bundled UI, add `-Dweb-ui=false` to `zig build`. This b
 | `DELETE /sessions` | Permanently removes a saved, inactive session. |
 | `GET /search` | Searches saved session transcripts by text. |
 | `GET /status` | Gets the state of each live core. |
+| `GET /push` | Gets the server key for push subscriptions. |
+| `POST /push` | Adds or replaces a push subscription. |
+| `POST /push/remove` | Removes a push subscription. |
 | `GET /doc/PATH` | Gets a file of the installed docs, such as `/doc/index.md`. |
 | `GET /dirs` | Lists local subdirectories matching a path prefix. |
 | `POST /reload` | Restarts `jig web` in place with the same port and token. |
@@ -140,6 +158,15 @@ The client must attach before the core sends it messages. To skip a round trip, 
 - `older_core`: whether a core that `jig web` cannot reach holds the session
 
 `GET /status?token=TOKEN` returns an object that maps the session ID of each live core to its `live` state and `activity`.
+
+`GET /push?token=TOKEN` returns `{"key":"KEY"}`, the VAPID public key as unpadded base64url. Pass it as `applicationServerKey` when you subscribe. `POST /push?token=TOKEN` adds a subscription and returns `204 No Content`. The body has these fields:
+
+- `endpoint`: the subscription's `https` URL
+- `p256dh` and `auth`: the subscription's keys as unpadded base64url
+- `page`: the `https` URL of the UI, without a fragment. A notification opens this URL with the session ID as its fragment.
+- `details`: whether notifications show the session's title and activity. The default is `true`.
+
+`POST /push/remove?token=TOKEN` with the body `{"endpoint":"URL"}` removes a subscription.
 
 `DELETE /sessions?token=TOKEN&session=ID` removes the saved journal and companion directory for session `ID` and returns `204 No Content`. It returns `409 Conflict` if a live core holds the session, or `404 Not Found` if no saved session matches `ID`.
 

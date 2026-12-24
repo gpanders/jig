@@ -12,11 +12,14 @@ const browser = @import("../base/browser.zig");
 const cli = @import("../base/cli.zig");
 const Locked = @import("../base/locked.zig").Locked;
 const workaround = @import("../base/workaround.zig");
+const net_http = @import("../net/http.zig");
 const runtime = @import("../runtime/runtime.zig");
 const session_dirs = @import("../session/dirs.zig");
 const helpers = @import("../testing.zig");
 const Bridge = @import("Bridge.zig");
 const Cores = @import("Cores.zig");
+const Subscribers = @import("Subscribers.zig");
+const Watcher = @import("Watcher.zig");
 
 const heartbeat_ms: u64 = 15_000;
 const max_rpc_body_bytes: usize = 64 << 20;
@@ -46,6 +49,7 @@ const api_get_paths: std.StaticStringMap(void) = .initComptime(.{
     .{ "/status", {} },
     .{ "/dirs", {} },
     .{ "/search", {} },
+    .{ "/push", {} },
 });
 
 fn comptimeEtag(comptime data: []const u8, comptime suffix: []const u8) []const u8 {
@@ -450,6 +454,10 @@ fn serve(
         .sessions_root = sessions_root,
         .assets_dir = opts.assets_dir,
         .docs_dir = docs_dir,
+        .push_file = if (docs_page != null) null else if (sessions_root) |sessions|
+            try Io.Dir.path.join(arena, &.{ Io.Dir.path.dirname(sessions) orelse "", "web-push.json" })
+        else
+            null,
     });
 
     for (kept_cores) |kept| {
@@ -636,6 +644,8 @@ pub const AppConfig = struct {
     assets_dir: ?[]const u8,
     /// The installed docs, served under `/doc/`. Null serves none.
     docs_dir: ?[]const u8 = null,
+    /// Keeps the push subscriptions. Null turns push notifications off.
+    push_file: ?[]const u8 = null,
 };
 
 pub const RunOutcome = enum { stop, reload };
@@ -658,6 +668,32 @@ pub const App = struct {
     stop_requested: std.atomic.Value(bool) = .init(false),
     reload_requested: std.atomic.Value(bool) = .init(false),
     wake: Io.Event = .unset,
+    push: ?Push = null,
+
+    const Push = struct {
+        client: net_http.Client,
+        subscribers: Subscribers,
+        watcher: Watcher,
+
+        fn init(self: *Push, gpa: Allocator, io: Io, path: []const u8, runtime_parent: []const u8) !void {
+            self.client = .{ .allocator = gpa, .io = io };
+            errdefer self.client.deinit();
+            self.subscribers = try .init(gpa, io, path, &self.client);
+            self.watcher = .{
+                .gpa = gpa,
+                .io = io,
+                .runtime_parent = runtime_parent,
+                .subscribers = &self.subscribers,
+            };
+        }
+
+        fn deinit(self: *Push) void {
+            self.watcher.deinit();
+            self.subscribers.deinit();
+            self.client.deinit();
+            self.* = undefined;
+        }
+    };
 
     const StreamsState = struct {
         active: std.ArrayList(Io.net.Stream) = .empty,
@@ -689,9 +725,17 @@ pub const App = struct {
         try self.cores.init(gpa, io, env, cfg.jig_exe, cfg.core_args, cfg.runtime_parent, cfg.sessions_root);
         self.bridge.init(gpa, io, cfg.runtime_parent);
         self.bridge.cores = &self.cores;
+        if (cfg.push_file) |path| {
+            self.push = @as(Push, undefined);
+            if (self.push) |*push| push.init(gpa, io, path, cfg.runtime_parent) catch |err| {
+                reportErr("jig web: push notifications are off: cannot read {s}: {t}\n", io, .{ path, err });
+                self.push = null;
+            };
+        }
     }
 
     pub fn close(self: *App) u8 {
+        if (self.push) |*push| push.deinit();
         self.streams.inner.active.deinit(self.gpa);
         self.bridge.deinit();
         self.listener.deinit(self.io);
@@ -701,6 +745,7 @@ pub const App = struct {
     }
 
     pub fn prepareReload(self: *App, arena: Allocator) !Cores.ReloadHandover {
+        if (self.push) |*push| push.deinit();
         self.streams.inner.active.deinit(self.gpa);
         self.bridge.deinit();
         self.listener.deinit(self.io);
@@ -724,7 +769,10 @@ pub const App = struct {
 
     pub fn run(self: *App) RunOutcome {
         var accept_task = self.io.concurrent(acceptLoop, .{self}) catch return .stop;
+        var push_task = if (self.push) |*push| self.io.concurrent(Watcher.run, .{&push.watcher}) catch null else null;
         self.watchLoop();
+        if (self.push) |*push| push.watcher.stop();
+        if (push_task) |*task| task.cancel(self.io);
         self.stop_requested.store(true, .release);
         accept_task.cancel(self.io);
 
@@ -905,6 +953,13 @@ pub const App = struct {
             };
             return respondJson(req, .ok, body);
         }
+        if (std.mem.eql(u8, path, "/push")) {
+            const push = if (self.push) |*push| push else return respondText(req, .not_found, "push is off\n");
+            const body = std.json.Stringify.valueAlloc(arena, .{ .key = &push.subscribers.publicKey() }, .{}) catch {
+                return respondText(req, .internal_server_error, "oom\n");
+            };
+            return respondJson(req, .ok, body);
+        }
         if (std.mem.eql(u8, path, "/dirs")) {
             const raw = (queryParam(arena, query_raw, "path") catch null) orelse "";
             const body = listDirsJson(arena, self.io, self.env, raw) catch {
@@ -958,7 +1013,9 @@ pub const App = struct {
         }
         if (!std.mem.eql(u8, path, "/rpc") and
             !std.mem.eql(u8, path, "/open") and
-            !std.mem.eql(u8, path, "/unload"))
+            !std.mem.eql(u8, path, "/unload") and
+            !std.mem.eql(u8, path, "/push") and
+            !std.mem.eql(u8, path, "/push/remove"))
         {
             return respondText(req, .not_found, "not found\n");
         }
@@ -974,6 +1031,9 @@ pub const App = struct {
         }
         if (std.mem.eql(u8, path, "/unload")) {
             return self.handleUnload(arena, req, parsed.value);
+        }
+        if (std.mem.startsWith(u8, path, "/push")) {
+            return self.handlePush(arena, req, parsed.value, std.mem.eql(u8, path, "/push/remove"));
         }
         if (parsed.value != .object or parsed.value.object.get("method") == null) {
             return respondText(req, .bad_request, "not a request\n");
@@ -1020,6 +1080,31 @@ pub const App = struct {
         var jw: std.json.Stringify = .{ .writer = &out.writer };
         jw.write(.{ .session = opened }) catch return respondText(req, .internal_server_error, "encode failed\n");
         respondJson(req, .ok, out.written());
+    }
+
+    fn handlePush(
+        self: *App,
+        arena: Allocator,
+        req: *http.Server.Request,
+        value: std.json.Value,
+        remove: bool,
+    ) void {
+        const push = if (self.push) |*push| push else return respondText(req, .not_found, "push is off\n");
+        const result = if (remove) blk: {
+            const target = std.json.parseFromValueLeaky(struct { endpoint: []const u8 }, arena, value, .{}) catch
+                return respondText(req, .bad_request, "invalid subscription\n");
+            break :blk push.subscribers.remove(target.endpoint);
+        } else blk: {
+            const subscriber = std.json.parseFromValueLeaky(Subscribers.Subscriber, arena, value, .{}) catch
+                return respondText(req, .bad_request, "invalid subscription\n");
+            break :blk push.subscribers.add(subscriber);
+        };
+        result catch |err| switch (err) {
+            error.InvalidSubscriber => return respondText(req, .bad_request, "invalid subscription\n"),
+            error.TooManySubscribers => return respondText(req, .conflict, "too many subscriptions\n"),
+            else => return respondText(req, .internal_server_error, "cannot save the subscription\n"),
+        };
+        respondBytes(req, .no_content, "", "text/plain; charset=utf-8");
     }
 
     fn handleUnload(self: *App, arena: Allocator, req: *http.Server.Request, value: std.json.Value) void {
@@ -1776,6 +1861,36 @@ test "web: built jig web serves default mode, auth checks, SSE, and in-place rel
     const token = after_prefix[slash + tok_prefix.len ..];
 
     const host = try arena.print("127.0.0.1:{d}", .{port});
+    const push_path = try arena.print("/push?token={s}", .{token});
+    const push_key = try rawHttp(arena, io, port, "GET", push_path, host, "");
+    try testing.expectEqual(@as(u16, 200), push_key.status);
+    try testing.expectStringStartsWith(push_key.body, "{\"key\":\"B");
+    try testing.expectEqual(@as(u16, 403), (try rawHttp(arena, io, port, "GET", "/push", host, "")).status);
+    const subscription =
+        \\{"endpoint":"https://push.example/one","auth":"BTBZMqHH6r4Tts7J_aSIgg","page":"https://jig.example/",
+        \\"p256dh":"BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4"}
+    ;
+    const push_file = try Io.Dir.path.join(arena, &.{ root, "state", "jig", "web-push.json" });
+    const push_added = try rawHttp(arena, io, port, "POST", push_path, host, subscription);
+    try testing.expectEqual(@as(u16, 204), push_added.status);
+    const push_saved = try Io.Dir.cwd().readFileAlloc(io, push_file, arena, .limited(4096));
+    try testing.expect(std.mem.find(u8, push_saved, "https://push.example/one") != null);
+    const push_bad = try rawHttp(arena, io, port, "POST", push_path, host, "{\"endpoint\":\"http://x\"}");
+    try testing.expectEqual(@as(u16, 400), push_bad.status);
+    const remove_path = try arena.print("/push/remove?token={s}", .{token});
+    const push_removed = try rawHttp(
+        arena,
+        io,
+        port,
+        "POST",
+        remove_path,
+        host,
+        "{\"endpoint\":\"https://push.example/one\"}",
+    );
+    try testing.expectEqual(@as(u16, 204), push_removed.status);
+    const push_left = try Io.Dir.cwd().readFileAlloc(io, push_file, arena, .limited(4096));
+    try testing.expect(std.mem.find(u8, push_left, "push.example") == null);
+
     const bad_host = try rawHttp(arena, io, port, "GET", "/", "attacker.example", "");
     try testing.expectEqual(@as(u16, 403), bad_host.status);
     const bad_tok = try rawHttp(arena, io, port, "GET", "/status?token=wrong", host, "");

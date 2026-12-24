@@ -761,6 +761,9 @@ test {
     _ = @import("session/list.zig");
     _ = @import("web/web.zig");
     _ = @import("web/Bridge.zig");
+    _ = @import("web/web_push.zig");
+    _ = @import("web/Subscribers.zig");
+    _ = @import("web/Watcher.zig");
     _ = @import("providers/http.zig");
     _ = @import("providers/net_test.zig");
     _ = @import("providers/fake.zig");

@@ -5,6 +5,7 @@
     requestNotificationPermission,
     type Permission,
   } from "../notifications.ts";
+  import { push, setPush, setPushDetails } from "../push.svelte.ts";
   import { reloadAll } from "../stream.ts";
   import { app, choices, lookChoices } from "../state.svelte.ts";
   import Segmented from "./Segmented.svelte";
@@ -38,7 +39,26 @@
   <Segmented label="Thinking" values={choices.thinking} bind:value={app.options.thinking} />
   <Segmented label="Timestamps" values={[false, true]} bind:value={app.options.timestamps} />
   <Segmented label="Cost" values={[false, true]} bind:value={app.options.cost} />
-  {#if canNotify}
+  {#if push.key}
+    <div class="setting">
+      <span>Notifications</span>
+      <div class="segmented" role="radiogroup" aria-label="Notifications">
+        {#each [false, true] as on (on)}
+          <button type="button" role="radio" aria-checked={push.on === on} class:on={push.on === on} onclick={() => setPush(on)}
+            >{on ? "On" : "Off"}</button
+          >
+        {/each}
+      </div>
+      {#if push.error}<span class="hint">{push.error}</span>{/if}
+    </div>
+    {#if push.on}
+      <Segmented
+        label="Session details in notifications"
+        values={[false, true]}
+        bind:value={() => push.details, (details) => setPushDetails(details)}
+      />
+    {/if}
+  {:else if canNotify}
     <div class="setting">
       <span>Notifications</span>
       {#if permission === "granted"}

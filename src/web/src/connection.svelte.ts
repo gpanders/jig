@@ -7,6 +7,7 @@ import { Folds, Tabs } from "./parts.svelte.ts";
 import type { Agent, AgentSnapshot, Attached, Dialog, Job, Level, RestartPending, Session, SessionChoice, Surface, SurfaceView } from "$protocol";
 import type { Notification, Request, RpcError } from "./rpc.ts";
 import { isPageHidden, sendBrowserNotification } from "./notifications.ts";
+import { push } from "./push.svelte.ts";
 import { expandProject, listSessions, sessionProject, sidebar } from "./sidebar/store.svelte.ts";
 import { app, readOptions } from "./state.svelte.ts";
 import { showToast } from "./toast.svelte.ts";
@@ -393,7 +394,7 @@ export class Connection {
         if (wasRunning && !running) {
           const ended = state.ended;
           if (ended?.reason === "completed") this.host.onRunCompleted?.(key);
-          if (!agent.parent && isPageHidden()) {
+          if (!agent.parent && isPageHidden() && !push.on) {
             if (ended?.reason === "failed") {
               sendBrowserNotification(
                 this.#titleFor(key),
@@ -482,7 +483,7 @@ export class Connection {
   #openDialog(dialog: Dialog) {
     if (this.dialogs.some((open) => open.id === dialog.id)) return;
     this.dialogs.push(dialog);
-    if (!isPageHidden()) return;
+    if (!isPageHidden() || push.on) return;
     const target = dialog.agent || this.root;
     const body = dialog.activity || dialog.questions[0]?.text.text || "Waiting for your input";
     sendBrowserNotification(this.#titleFor(target), body, {
