@@ -45,7 +45,6 @@
   let paramError = $state("");
   let paramSeq = 0;
   let nested = $state(false);
-  let keyboard = $state(0);
   let dialog = $state<HTMLDialogElement>();
   let input = $state<HTMLInputElement>();
   let list = $state<HTMLElement>();
@@ -85,16 +84,6 @@
     dialog?.showModal();
     clearParamFlow();
     showCommands();
-  });
-
-  // The on-screen keyboard covers the page instead of resizing it.
-  $effect(() => {
-    const viewport = window.visualViewport;
-    if (!app.paletteOpen || !small.current || !viewport) return;
-    const measure = () => (keyboard = Math.max(0, innerHeight - viewport.height - viewport.offsetTop));
-    measure();
-    viewport.addEventListener("resize", measure);
-    return () => viewport.removeEventListener("resize", measure);
   });
 
   function showCommands() {
@@ -511,7 +500,7 @@
 
 {#if small.current}
   <Sheet tall open={app.paletteOpen} label="Commands" close={() => (app.paletteOpen = false)}>
-    <div class="sheet-body" style:padding-bottom={`${keyboard}px`}>{@render content()}</div>
+    {@render content()}
   </Sheet>
 {:else}
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
@@ -550,7 +539,6 @@
   .hint { margin-left: auto; color: var(--muted); font-size: var(--smaller); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .empty { padding: 7px 10px; color: var(--muted); }
   @media (max-width: 760px) {
-    .sheet-body { min-height: 88dvh; }
     .top { position: sticky; top: 28px; z-index: 1; padding-bottom: 8px; background: var(--bg); }
     .step-head { padding: 0 4px 10px; }
     .search { gap: 4px; padding: 0 4px; border: 0; border-radius: 12px; background: var(--soft); }

@@ -16,6 +16,8 @@
   let dialog: HTMLDialogElement;
   let offset = $state(0);
   let dragging = $state(false);
+  let below = $state(0);
+  let visible = $state<number | null>(null);
   let start: { x: number; y: number; time: number; handle: boolean } | null = null;
 
   $effect(() => {
@@ -26,6 +28,22 @@
     } else if (!open && dialog.open) {
       dialog.close();
     }
+  });
+
+  $effect(() => {
+    const viewport = window.visualViewport;
+    if (!open || !viewport) return;
+    const measure = () => {
+      visible = viewport.height;
+      below = Math.max(0, document.documentElement.clientHeight - viewport.height - viewport.offsetTop);
+    };
+    measure();
+    viewport.addEventListener("resize", measure);
+    viewport.addEventListener("scroll", measure);
+    return () => {
+      viewport.removeEventListener("resize", measure);
+      viewport.removeEventListener("scroll", measure);
+    };
   });
 
   $effect(() => {
@@ -79,6 +97,8 @@
   bind:this={dialog}
   class:dragging
   class:tall
+  style:bottom={`${below}px`}
+  style:--visible={visible === null ? undefined : `${visible}px`}
   style:transform={offset === 0 ? undefined : `translateY(${offset}px)`}
   ontouchstart={touchstart}
   ontouchend={touchend}
@@ -95,11 +115,11 @@
 <style>
   dialog {
     position: fixed; inset: auto 0 0; margin: 0; padding: 0; border: 0;
-    width: 100%; max-width: none; max-height: 85dvh; overflow-y: auto; overscroll-behavior: contain;
+    width: 100%; max-width: none; max-height: calc(var(--visible, 100dvh) * .85); overflow-y: auto; overscroll-behavior: contain;
     background: var(--bg); color: var(--fg); border-radius: 20px 20px 0 0;
     font-size: var(--font); white-space: normal; box-shadow: 0 80px 0 var(--bg); transition: transform .2s ease-out;
   }
-  dialog.tall { max-height: 94dvh; }
+  dialog.tall { height: calc(var(--visible, 100dvh) * .94); max-height: none; }
   dialog.dragging { transition: none; }
   dialog[open] { animation: rise .25s cubic-bezier(.2, .8, .2, 1); }
   dialog:focus { outline: 0; }

@@ -1986,6 +1986,43 @@ test("dragging a sheet moves it, and releasing it closes or restores it", { skip
   });
 });
 
+test("the commands stay in the part of the page that the keyboard leaves visible", { skip }, async () => {
+  await onPhone(async () => {
+    await load();
+    const button = `document.querySelector('footer button[aria-label="Commands"]')`;
+    await until(button);
+    const sheet = `document.querySelector('dialog.sheet[aria-label="Commands"]')`;
+    const show = (offsetTop, height) => evaluate(`(() => {
+      window.shown ??= new EventTarget();
+      Object.assign(shown, { offsetTop: ${offsetTop}, height: ${height}, scale: 1 });
+      Object.defineProperty(window, "visualViewport", { value: shown, configurable: true });
+      shown.dispatchEvent(new Event("resize"));
+      shown.dispatchEvent(new Event("scroll"));
+    })()`);
+    const page = await evaluate(`innerHeight`);
+    await show(0, page);
+    await evaluate(`${button}.click()`);
+    await until(`${sheet}?.open && ${sheet}.querySelector(".list button") && ${sheet}.getAnimations().length === 0`);
+    const rect = (of) => evaluate(`${of}.getBoundingClientRect().toJSON()`);
+    const height = page - 340;
+    for (const offsetTop of [0, 150, 340]) {
+      await show(offsetTop, height);
+      await until(`Math.abs(${sheet}.getBoundingClientRect().bottom - ${offsetTop + height}) < 1`);
+      const box = await rect(sheet);
+      assert.ok(box.top >= offsetTop, `top ${box.top} with the page moved by ${offsetTop}`);
+      await evaluate(`${sheet}.scrollTo(0, 0)`);
+      assert.ok((await rect(`${sheet}.querySelector(".handle")`)).top >= offsetTop);
+      await evaluate(`${sheet}.scrollTo(0, 1e6)`);
+      const input = await rect(`${sheet}.querySelector("input")`);
+      assert.ok(input.top >= offsetTop && input.bottom <= offsetTop + height, "the input stays visible");
+      const last = await rect(`${sheet}.querySelector(".list button:last-child")`);
+      assert.ok(last.bottom <= offsetTop + height && last.top >= input.bottom, "the last command is reachable");
+    }
+    await show(0, page);
+    await until(`Math.abs(${sheet}.getBoundingClientRect().bottom - ${page}) < 1`);
+  });
+});
+
 test("on a phone the prompt box has a button for the commands", { skip }, async () => {
   await onPhone(async () => {
     await load();
