@@ -256,11 +256,10 @@
   .number { color: var(--faint); font-variant-numeric: tabular-nums; }
   .label { max-width: 20ch; overflow: hidden; text-overflow: ellipsis; }
   .tab-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
-  .tab-dot.working { background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
+  .tab-dot.working { background: var(--accent); }
   .tab-dot.blocked {
     background: var(--warning-dot, var(--warning));
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--warning-dot, var(--warning)) 32%, transparent);
-    animation: pulse 1.2s ease-in-out infinite;
   }
   .tab-dot.error { background: var(--error); }
   .tab-dot.done { background: var(--added); }

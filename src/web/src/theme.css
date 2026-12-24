@@ -113,8 +113,9 @@ pre { font: var(--code-size)/1.5 var(--mono); margin: 0; white-space: pre-wrap; 
 .chevron { width: 11px; height: 11px; flex-shrink: 0; color: var(--muted); }
 .mark { display: inline-flex; align-items: center; justify-content: center; width: 1em; flex-shrink: 0; }
 .mark svg { width: 11px; height: 11px; display: block; }
-.mark.pending { color: var(--muted); animation: pulse 1.4s ease-in-out infinite; }
-.mark.running, .mark.background { color: var(--accent); animation: pulse 1.4s ease-in-out infinite; }
+.mark.pending { color: var(--muted); }
+.mark.background { color: var(--muted); }
+.mark.running { color: var(--accent); }
+.mark:is(.running, .background) svg { width: 13px; height: 13px; }
 .mark.done { color: var(--added); }
 .mark.failed { color: var(--error); }
-@keyframes pulse { 50% { opacity: .35; } }

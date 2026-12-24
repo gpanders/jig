@@ -775,11 +775,10 @@
   .live { width: 7px; height: 7px; border-radius: 50%; background: var(--added); flex-shrink: 0; }
   .live.none { background: transparent; }
   .live.done { background: var(--added); }
-  .live.working { background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
+  .live.working { background: var(--accent); }
   .live.blocked {
     background: var(--warning-dot, var(--warning));
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--warning-dot, var(--warning)) 32%, transparent);
-    animation: pulse 1.2s ease-in-out infinite;
   }
   .live.error { background: var(--error); }
   .text { flex: 1; min-width: 0; }

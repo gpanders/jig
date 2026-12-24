@@ -38,10 +38,8 @@
     return job.status;
   });
 
-  const elapsed = $derived.by(() => {
-    const ms = toolElapsedMs(tool, job, status, clock.now);
-    return ms != null ? formatToolElapsed(ms, status === "running") : "";
-  });
+  const elapsedMs = $derived(toolElapsedMs(tool, job, status, clock.now));
+  const elapsed = $derived(elapsedMs != null ? formatToolElapsed(elapsedMs, status === "running") : "");
 
   const summary = $derived(tool.held === "running" ? null : tool.summary);
   const output = $derived(
@@ -110,7 +108,7 @@
       aria-expanded={tool.open}
       onclick={() => (tool.open = !tool.open)}
     >
-      <StatusMark state={markState} />
+      <StatusMark state={markState} elapsed={elapsedMs ?? 0} />
       {#if icon}<Icon name={tool.call.icon} class="tool-icon" />{/if}
       {#if name}<span class="name">{name}</span>{/if}
       {#if tool.call.summary.text}<span class="call"><Block block={tool.call.summary} /></span>{/if}

@@ -409,7 +409,6 @@
     position: absolute; top: 2px; right: 2px; width: 7px; height: 7px; border-radius: 50%;
     background: var(--warning-dot, var(--warning));
     box-shadow: 0 0 0 2px var(--bg);
-    animation: pulse 1.2s ease-in-out infinite;
   }
   .grow { flex: 1; }
   .title {

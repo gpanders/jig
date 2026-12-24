@@ -160,7 +160,6 @@
   .mark.waiting {
     background: var(--warning-dot, var(--warning));
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--warning-dot, var(--warning)) 30%, transparent);
-    animation: pulse 1.2s ease-in-out infinite;
   }
   .mark.failed { background: var(--error); }
   .state.waiting { color: var(--warning); font-weight: 500; }

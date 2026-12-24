@@ -323,7 +323,7 @@
   .session.blocked { background: color-mix(in srgb, var(--warning-dot) 12%, var(--bg)); }
   .dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
   .blocked .dot { background: var(--warning-dot); }
-  .working .dot { background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
+  .working .dot { background: var(--accent); }
   .error .dot { background: var(--error); }
   .done .dot { background: var(--added); }
   .session, .session.error { color: var(--fg); }
