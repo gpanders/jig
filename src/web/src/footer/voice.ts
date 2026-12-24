@@ -10,7 +10,6 @@ export interface VoiceRecorder {
 
 export interface RecordingOptions {
   onInterim?: (audio: EncodedAudio) => void;
-  onSegment?: (audio: EncodedAudio) => void;
   onLimit?: () => void;
   maxMs?: number;
 }
@@ -19,11 +18,9 @@ export const MAX_AUDIO_BYTES = 16 * 1024 * 1024;
 export const MAX_RECORDING_MS = 5 * 60 * 1000;
 
 const TARGET_SAMPLE_RATE = 16_000;
-const INTERIM_INTERVAL_MS = 1600;
-const MIN_INTERIM_SAMPLES = Math.floor(TARGET_SAMPLE_RATE * 0.45);
-const SEGMENT_MIN_SPEECH_SAMPLES = TARGET_SAMPLE_RATE * 3;
-const SEGMENT_PAUSE_SAMPLES = Math.floor(TARGET_SAMPLE_RATE * 0.9);
-const SEGMENT_MAX_SAMPLES = TARGET_SAMPLE_RATE * 12;
+const INTERIM_INTERVAL_MS = 2000;
+const MIN_INTERIM_SAMPLES = Math.floor(TARGET_SAMPLE_RATE * 0.5);
+const MAX_INTERIM_SAMPLES = TARGET_SAMPLE_RATE * 45;
 const SPEECH_RMS_THRESHOLD = 0.012;
 
 const PREFERRED_MIME_TYPES = [
@@ -215,24 +212,11 @@ async function startPcmRecording(
   const silence = ctx.createGain();
   silence.gain.value = 0;
 
-  let segChunks: Float32Array[] = [];
-  let segSamples = 0;
-  let segHasSpeech = false;
-  let trailingSilence = 0;
+  let chunks: Float32Array[] = [];
+  let totalSamples = 0;
+  let hasSpeech = false;
   let lastInterimSamples = 0;
-  let emittedSegments = 0;
   let stopped = false;
-
-  const takeSegment = (): EncodedAudio | null => {
-    if (segSamples === 0) return null;
-    const merged = concatSamples(segChunks, segSamples);
-    segChunks = [];
-    segSamples = 0;
-    segHasSpeech = false;
-    trailingSilence = 0;
-    lastInterimSamples = 0;
-    return encodeWav(merged, TARGET_SAMPLE_RATE);
-  };
 
   processor.onaudioprocess = (event) => {
     if (stopped) return;
@@ -240,29 +224,11 @@ async function startPcmRecording(
     const down = downsamplePcm(channel, ctx.sampleRate || TARGET_SAMPLE_RATE, TARGET_SAMPLE_RATE);
     if (down.length === 0) return;
 
-    segChunks.push(down);
-    segSamples += down.length;
+    chunks.push(down);
+    totalSamples += down.length;
 
-    if (rmsAmplitude(down) >= SPEECH_RMS_THRESHOLD) {
-      segHasSpeech = true;
-      trailingSilence = 0;
-    } else if (segHasSpeech) {
-      trailingSilence += down.length;
-    }
-
-    if (
-      options?.onSegment
-      && segHasSpeech
-      && (
-        (segSamples >= SEGMENT_MIN_SPEECH_SAMPLES && trailingSilence >= SEGMENT_PAUSE_SAMPLES)
-        || segSamples >= SEGMENT_MAX_SAMPLES
-      )
-    ) {
-      const audio = takeSegment();
-      if (audio) {
-        emittedSegments += 1;
-        options.onSegment(audio);
-      }
+    if (!hasSpeech && rmsAmplitude(down) >= SPEECH_RMS_THRESHOLD) {
+      hasSpeech = true;
     }
   };
 
@@ -273,11 +239,12 @@ async function startPcmRecording(
   let interimTimer: ReturnType<typeof setInterval> | null = null;
   if (options?.onInterim) {
     interimTimer = setInterval(() => {
-      if (stopped || !segHasSpeech) return;
-      if (segSamples < MIN_INTERIM_SAMPLES || segSamples <= lastInterimSamples) return;
-      lastInterimSamples = segSamples;
+      if (stopped || !hasSpeech) return;
+      if (totalSamples < MIN_INTERIM_SAMPLES || totalSamples <= lastInterimSamples) return;
+      if (totalSamples > MAX_INTERIM_SAMPLES) return;
+      lastInterimSamples = totalSamples;
       try {
-        options.onInterim?.(encodeWav(concatSamples(segChunks, segSamples), TARGET_SAMPLE_RATE));
+        options.onInterim?.(encodeWav(concatSamples(chunks, totalSamples), TARGET_SAMPLE_RATE));
       } catch {
         // Ignore transient encoding issues during interim snapshots.
       }
@@ -310,14 +277,16 @@ async function startPcmRecording(
   return {
     async stop() {
       teardown();
-      if (segSamples === 0) return null;
-      if (!segHasSpeech && emittedSegments > 0) return null;
-      return takeSegment();
+      if (totalSamples === 0) return null;
+      const merged = concatSamples(chunks, totalSamples);
+      chunks = [];
+      totalSamples = 0;
+      return encodeWav(merged, TARGET_SAMPLE_RATE);
     },
     cancel() {
       teardown();
-      segChunks = [];
-      segSamples = 0;
+      chunks = [];
+      totalSamples = 0;
     },
   };
 }

@@ -36,10 +36,9 @@
   let voiceGen = 0;
   let voiceBaseBefore = "";
   let voiceBaseAfter = "";
-  let committedSegments: string[] = [];
-  let livePreview = "";
+  let interimSeq = 0;
+  let latestAppliedSeq = 0;
   let interimInFlight = false;
-  let segmentQueue: Promise<void> = Promise.resolve();
 
   const voiceAvailable = voiceSupported();
   const canVoice = $derived(voiceAvailable && feed.available.has("transcribe"));
@@ -115,13 +114,9 @@
     }
   }
 
-  function applyVoicePrompt(focusCursor = false) {
-    const combined = [...committedSegments, livePreview]
-      .map((part) => part.trim())
-      .filter(Boolean)
-      .join(" ");
+  function applyVoicePrompt(text: string, focusCursor = false) {
     const base = voiceBaseBefore + voiceBaseAfter;
-    const inserted = insertTranscript(base, combined, voiceBaseBefore.length, voiceBaseBefore.length);
+    const inserted = insertTranscript(base, text, voiceBaseBefore.length, voiceBaseBefore.length);
     pane.prompt = inserted.value;
     if (focusCursor) {
       requestAnimationFrame(() => {
@@ -141,10 +136,7 @@
     if (restorePrompt && voiceState === "recording") {
       pane.prompt = voiceBaseBefore + voiceBaseAfter;
     }
-    committedSegments = [];
-    livePreview = "";
     interimInFlight = false;
-    segmentQueue = Promise.resolve();
     if (voiceState === "recording") voiceState = "idle";
     voiceSeconds = 0;
   }
@@ -160,17 +152,13 @@
     }
     voiceState = "transcribing";
     try {
-      const tail = await active.stop();
+      const audio = await active.stop();
       if (gen !== voiceGen) return;
-      await segmentQueue;
-      if (gen !== voiceGen) return;
-      if (tail) {
-        const text = await pane.transcribe({ ...tail, interim: false });
+      if (audio) {
+        const text = await pane.transcribe({ ...audio, interim: false });
         if (gen !== voiceGen) return;
-        if (text.trim()) committedSegments.push(text.trim());
+        applyVoicePrompt(text, true);
       }
-      livePreview = "";
-      applyVoicePrompt(true);
     } catch (err) {
       if (gen !== voiceGen) return;
       const message = err instanceof Error ? err.message : String(err);
@@ -196,10 +184,9 @@
     const gen = ++voiceGen;
     voiceBaseBefore = pane.prompt.slice(0, startPos);
     voiceBaseAfter = pane.prompt.slice(endPos);
-    committedSegments = [];
-    livePreview = "";
+    interimSeq = 0;
+    latestAppliedSeq = 0;
     interimInFlight = false;
-    segmentQueue = Promise.resolve();
     try {
       voiceSeconds = 0;
       const active = await startRecording({
@@ -207,14 +194,13 @@
         onInterim: (audio) => {
           if (gen !== voiceGen || voiceState !== "recording" || interimInFlight) return;
           interimInFlight = true;
-          const segmentCount = committedSegments.length;
+          const seq = ++interimSeq;
           void pane.transcribe({ ...audio, interim: true }).then(
             (text) => {
-              if (gen !== voiceGen || voiceState !== "recording") return;
-              if (committedSegments.length !== segmentCount) return;
+              if (gen !== voiceGen || voiceState !== "recording" || seq < latestAppliedSeq) return;
               if (text.trim()) {
-                livePreview = text.trim();
-                applyVoicePrompt(false);
+                latestAppliedSeq = seq;
+                applyVoicePrompt(text, false);
               }
             },
             () => {
@@ -222,23 +208,6 @@
             },
           ).finally(() => {
             if (gen === voiceGen) interimInFlight = false;
-          });
-        },
-        onSegment: (audio) => {
-          if (gen !== voiceGen || voiceState !== "recording") return;
-          const slot = committedSegments.length;
-          committedSegments.push(livePreview);
-          livePreview = "";
-          segmentQueue = segmentQueue.then(async () => {
-            if (gen !== voiceGen) return;
-            try {
-              const text = await pane.transcribe({ ...audio, interim: false });
-              if (gen !== voiceGen) return;
-              committedSegments[slot] = text.trim();
-              applyVoicePrompt(false);
-            } catch {
-              // Keep the interim preview for this segment if finalization fails transiently.
-            }
           });
         },
       });
