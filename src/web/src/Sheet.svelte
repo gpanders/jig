@@ -1,8 +1,9 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
 
-  let { open, label, close, children }: {
+  let { open, tall = false, label, close, children }: {
     open: boolean;
+    tall?: boolean;
     label: string;
     close: () => void;
     children: Snippet;
@@ -77,6 +78,7 @@
   aria-label={label}
   bind:this={dialog}
   class:dragging
+  class:tall
   style:transform={offset === 0 ? undefined : `translateY(${offset}px)`}
   ontouchstart={touchstart}
   ontouchend={touchend}
@@ -97,6 +99,7 @@
     background: var(--bg); color: var(--fg); border-radius: 20px 20px 0 0;
     font-size: var(--font); white-space: normal; box-shadow: 0 80px 0 var(--bg); transition: transform .2s ease-out;
   }
+  dialog.tall { max-height: 94dvh; }
   dialog.dragging { transition: none; }
   dialog[open] { animation: rise .25s cubic-bezier(.2, .8, .2, 1); }
   dialog:focus { outline: 0; }

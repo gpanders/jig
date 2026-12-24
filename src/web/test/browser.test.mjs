@@ -1973,9 +1973,27 @@ test("on a phone the prompt box has a button for the commands", { skip }, async 
     const { width, height } = await evaluate(`(({ width, height }) => ({ width, height }))(${button}.getBoundingClientRect())`);
     assert.ok(width >= 44 && height >= 44, `${width} by ${height}`);
     await evaluate(`${button}.click()`);
-    await until(`document.activeElement?.closest("dialog, [popover]")?.querySelector("input") === document.activeElement`);
-    const rows = await evaluate(`[...document.activeElement.closest("dialog").querySelectorAll(".list button")].map((row) => row.getBoundingClientRect().height)`);
-    assert.ok(rows.length > 0 && rows.every((height) => height >= 44), JSON.stringify(rows));
+    const sheet = `document.querySelector('dialog.sheet[aria-label="Commands"]')`;
+    const row = (label) => `[...${sheet}.querySelectorAll(".list button")].find((row) => row.firstElementChild.textContent === "${label}")`;
+    await until(`${sheet}?.open && ${row("Compact…")}`);
+    await until(`document.activeElement === ${sheet}.querySelector("input")`);
+    const rows = await evaluate(`[...${sheet}.querySelectorAll(".list button")].map((row) => row.getBoundingClientRect().height)`);
+    assert.ok(rows.every((height) => height >= 44), JSON.stringify(rows));
+    const [label, hint] = await evaluate(`[...${row("Compact…")}.children].map((part) => part.getBoundingClientRect().toJSON())`);
+    assert.ok(hint.top >= label.bottom, "the description is below the label");
+
+    await evaluate(`${row("Sort sessions…")}.click()`);
+    await until(`${row("Sort sessions…")} == null`);
+    await evaluate(`${sheet}.querySelector('button[aria-label="Back to commands"]').click()`);
+    await until(row("Sort sessions…"));
+    await evaluate(`(() => {
+      const input = ${sheet}.querySelector("input");
+      input.value = "session info";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await until(`${sheet}.querySelectorAll(".list button").length === 1`);
+    await evaluate(`${row("Session info")}.click()`);
+    await until(`!${sheet}.open && document.querySelector("dialog.session-info").open`);
   });
 });
 

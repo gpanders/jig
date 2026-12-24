@@ -3,6 +3,7 @@
   import { agentNumber, rootId } from "../ids.ts";
   import { agentHint } from "../live.ts";
   import type { Agent, Available } from "$protocol";
+  import Sheet from "../Sheet.svelte";
   import { ActionParamFlow, needsParamPrompt, type ParamPromptStep } from "./actionParams.ts";
   import { MAX_FINISHED_AGENTS, partitionPickerAgents } from "../sidebar/agents.ts";
   import {
@@ -43,7 +44,9 @@
   let paramLoading = $state(false);
   let paramError = $state("");
   let paramSeq = 0;
-  let dialog: HTMLDialogElement;
+  let nested = $state(false);
+  let keyboard = $state(0);
+  let dialog = $state<HTMLDialogElement>();
   let input = $state<HTMLInputElement>();
   let list = $state<HTMLElement>();
 
@@ -72,16 +75,39 @@
   $effect(() => {
     if (!app.paletteOpen) {
       clearParamFlow();
-      return dialog.close();
+      dialog?.close();
+      return;
     }
     app.settingsOpen = false;
     app.dirPickerOpen = false;
     app.sessionInfoOpen = false;
     listSessions();
-    dialog.showModal();
+    dialog?.showModal();
     clearParamFlow();
-    showList(commands, "Type a command");
+    showCommands();
   });
+
+  // The on-screen keyboard covers the page instead of resizing it.
+  $effect(() => {
+    const viewport = window.visualViewport;
+    if (!app.paletteOpen || !small.current || !viewport) return;
+    const measure = () => (keyboard = Math.max(0, innerHeight - viewport.height - viewport.offsetTop));
+    measure();
+    viewport.addEventListener("resize", measure);
+    return () => viewport.removeEventListener("resize", measure);
+  });
+
+  function showCommands() {
+    clearParamFlow();
+    nested = false;
+    showList(commands, "Type a command");
+  }
+
+  function submit() {
+    if (!paramFlow || !paramStep) return;
+    const done = paramStep.kind === "text" ? paramFlow.submitText(query) : paramFlow.submitMultiple([...paramPicked]);
+    if (done) void advanceParamFlow();
+  }
 
   function clearParamFlow() {
     paramSeq += 1;
@@ -359,6 +385,7 @@
     }
     const command = shown[at];
     if (command?.list) {
+      nested = true;
       showList(command.list, command.placeholder ?? "");
       return;
     }
@@ -417,37 +444,45 @@
 
 <svelte:document onkeydown={toggle} />
 
-<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-<dialog
-  bind:this={dialog}
-  onclose={() => {
-    if (!dialog.open) app.paletteOpen = false;
-  }}
-  onclick={(event) => event.target === dialog && (app.paletteOpen = false)}
->
+{#snippet content()}
   {#if app.paletteOpen}
-    {#if paramStep || paramLoading || paramError}
-      <div class="step-head">
-        <span class="step-title">{paramStep?.label ?? paramAction?.label ?? ""}</span>
-        {#if paramStep?.description}<span class="step-desc">{paramStep.description}</span>{/if}
+    <div class="top">
+      {#if paramStep || paramLoading || paramError}
+        <div class="step-head">
+          <span class="step-title">{paramStep?.label ?? paramAction?.label ?? ""}</span>
+          {#if paramStep?.description}<span class="step-desc">{paramStep.description}</span>{/if}
+        </div>
+      {/if}
+      <div class="search">
+        {#if small.current && (nested || paramFlow)}
+          <button type="button" class="icon-button" aria-label="Back to commands" onclick={showCommands}>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 5-7 7 7 7" /></svg>
+          </button>
+        {/if}
+        <input
+          bind:this={input}
+          bind:value={query}
+          {placeholder}
+          aria-label={placeholder}
+          autocomplete="off"
+          spellcheck="false"
+          disabled={paramLoading}
+          oninput={() => (index = 0)}
+          onkeydown={keydown}
+        />
+        {#if small.current && paramStep && (paramStep.kind === "text" || paramStep.multiple)}
+          <button type="button" class="done" onclick={submit}>Done</button>
+        {/if}
       </div>
-    {/if}
-    <input
-      bind:this={input}
-      bind:value={query}
-      {placeholder}
-      autocomplete="off"
-      spellcheck="false"
-      disabled={paramLoading}
-      oninput={() => (index = 0)}
-      onkeydown={keydown}
-    />
+    </div>
     {#if paramLoading}
       <div class="empty">Loading options…</div>
     {:else if paramError}
       <div class="empty">{paramError}</div>
     {:else if paramStep?.kind === "text"}
-      <div class="empty">Press Enter to submit{paramStep.param.required ? "" : " (optional)"}</div>
+      {#if !small.current}
+        <div class="empty">Press Enter to submit{paramStep.param.required ? "" : " (optional)"}</div>
+      {/if}
     {:else}
       <div class="list" role="listbox" bind:this={list}>
         {#each shown as command, at (at)}
@@ -457,7 +492,7 @@
             type="button"
             role="option"
             aria-selected={at === current}
-            class:on={at === current}
+            class:on={at === current && (!small.current || query.length > 0)}
             onmousemove={() => (index = at)}
             onclick={() => run(at)}
           >
@@ -470,7 +505,24 @@
       </div>
     {/if}
   {/if}
-</dialog>
+{/snippet}
+
+{#if small.current}
+  <Sheet tall open={app.paletteOpen} label="Commands" close={() => (app.paletteOpen = false)}>
+    <div class="sheet-body" style:padding-bottom={`${keyboard}px`}>{@render content()}</div>
+  </Sheet>
+{:else}
+  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+  <dialog
+    bind:this={dialog}
+    onclose={() => {
+      if (!dialog?.open) app.paletteOpen = false;
+    }}
+    onclick={(event) => event.target === dialog && (app.paletteOpen = false)}
+  >
+    {@render content()}
+  </dialog>
+{/if}
 
 <style>
   dialog {
@@ -480,9 +532,10 @@
   }
   dialog[open] { display: flex; flex-direction: column; }
   dialog::backdrop { background: rgb(0 0 0 / 15%); }
+  .search { display: flex; align-items: center; border-bottom: 1px solid var(--line); }
   input {
-    border: 0; border-bottom: 1px solid var(--line); border-radius: 0; padding: 12px 14px;
-    font-size: 1.0625rem; outline: none;
+    flex: 1; min-width: 0; border: 0; border-radius: 0; padding: 12px 14px; font-size: 1.0625rem; outline: none;
+    background: transparent;
   }
   .step-head {
     display: flex; flex-direction: column; gap: 2px; padding: 10px 14px 0;
@@ -490,13 +543,26 @@
   .step-title { font-weight: 600; font-size: var(--smaller); }
   .step-desc { color: var(--muted); font-size: var(--smaller); }
   .list { max-height: 50vh; overflow-y: auto; padding: 4px; }
-  button { display: flex; gap: 10px; width: 100%; text-align: left; border: 0; border-radius: 6px; padding: 7px 10px; }
-  button.on { background: var(--soft); }
+  .list button { display: flex; gap: 10px; width: 100%; text-align: left; border: 0; border-radius: 6px; padding: 7px 10px; }
+  .list button.on { background: var(--soft); }
   .hint { margin-left: auto; color: var(--muted); font-size: var(--smaller); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .empty { padding: 7px 10px; color: var(--muted); }
   @media (max-width: 760px) {
-    dialog { margin-top: calc(8px + env(safe-area-inset-top)); }
-    .list { max-height: 40vh; }
-    button { align-items: center; min-height: 44px; }
+    .sheet-body { min-height: 88dvh; }
+    .top { position: sticky; top: 28px; z-index: 1; padding-bottom: 8px; background: var(--bg); }
+    .step-head { padding: 0 4px 10px; }
+    .search { gap: 4px; padding: 0 4px; border: 0; border-radius: 12px; background: var(--soft); }
+    .search button { flex-shrink: 0; min-width: 44px; height: 44px; border: 0; background: transparent; }
+    .search svg { width: 20px; height: 20px; }
+    .done { color: var(--accent); font-weight: 600; }
+    input { padding: 11px 10px; }
+    .list { max-height: none; overflow: visible; padding: 0; }
+    .list button {
+      flex-direction: column; justify-content: center; gap: 2px; min-height: 52px; padding: 8px 4px;
+      border-bottom: 1px solid var(--line); border-radius: 0;
+    }
+    .list button:last-child { border-bottom: 0; }
+    .hint { max-width: 100%; margin: 0; }
+    .empty { padding: 12px 4px; }
   }
 </style>

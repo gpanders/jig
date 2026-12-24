@@ -72,7 +72,7 @@ On a narrow screen, the session list covers the page. It groups the sessions tha
 - Swipe a session to the left to pin it, archive it, or show more actions, such as unload and delete.
 - `New` starts a session in a recent project or in another directory.
 - The header of a session shows the agent's status, or the session's directory while the agent is idle. Tap the title for the session info. The `…` button has more actions, such as rename and settings.
-- The `>_` button in the prompt box opens the commands.
+- The `>_` button in the prompt box opens the commands in a sheet. Type to filter them.
 - Drag a sheet down to close it.
 - A question opens as a sheet over the transcript. Close the sheet to read the transcript. `Answer` opens the sheet again.
 - There are no splits and no tab bar.
