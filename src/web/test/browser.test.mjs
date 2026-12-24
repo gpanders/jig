@@ -210,12 +210,19 @@ before(async () => {
       '  description = "Ask a test question",',
       '  parameters = { type = "object", properties = {} },',
       "  execute = function()",
+      '    if jig.store.get("input_render_result") then return "ok" end',
       "    local answer = jig.ui.dialog({ items = { {",
       '      header = "Choice",',
       '      text = "Pick a side?",',
       '      options = { { label = "Left" }, { label = "Right" } },',
       "    } } }):wait()",
       '    return answer and answer[1] or "cancelled"',
+      "  end,",
+      "  renderresult = function()",
+      '    if not jig.store.get("input_render_result") then return nil end',
+      '    return "Input card", { { bundle = {',
+      '      ["application/vnd.jig.input+json"] = { action = "surface_echo", placeholder = "Transcript ask...", label = "Go", args = { source = "transcript" } },',
+      "    } } }",
       "  end,",
       "}",
       "local secret_called = false",
@@ -239,6 +246,13 @@ before(async () => {
       '  label = "Surface secret check",',
       "  execute = function()",
       "    return { secret_called = secret_called }",
+      "  end,",
+      "}",
+      "jig.action {",
+      '  name = "surface_fail",',
+      '  label = "Surface fail",',
+      "  execute = function()",
+      '    error("input rejected")',
       "  end,",
       "}",
       "",
@@ -1099,6 +1113,121 @@ test("clicking a Part.actions button in a foldable summary runs action_run witho
   // Clicking the summary title itself still toggles <details> open.
   await evaluate(`document.querySelector(".surface-view details summary .block").click()`);
   await until(`document.querySelector(".surface-view details").open === true`);
+});
+
+test("typing in an application/vnd.jig.input+json part and pressing Enter dispatches merged action_run and clears on success", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, ${JSON.stringify(
+    'lua jig.ui.surfaces.set("input-part", { title = "Ask Surface", body = { { bundle = { ["application/vnd.jig.input+json"] = { action = "surface_echo", placeholder = "Ask something...", label = "Ask", field = "question", args = { surface_id = "input-part", question = "base" } }, ["text/plain"] = "fallback" } }, { bundle = { ["application/vnd.jig.input+json"] = { action = "surface_fail", placeholder = "Fails...", label = "Fail" } } } } }, { open = true })',
+  )})`);
+  await until(`document.querySelectorAll(".surface-view form.part-input-bar").length === 2`);
+
+  const initial = await evaluate(`(() => {
+    const form = document.querySelector(".surface-view form.part-input-bar");
+    const input = form.querySelector("input");
+    const btn = form.querySelector("button");
+    return {
+      placeholder: input.getAttribute("placeholder"),
+      label: btn.textContent.trim(),
+      title: btn.getAttribute("title"),
+    };
+  })()`);
+  assert.equal(initial.placeholder, "Ask something...");
+  assert.equal(initial.label, "Ask");
+  assert.equal(initial.title, "Ask (surface_echo)");
+
+  await evaluate(`(() => {
+    window.__inputActionCalls = [];
+    const origFetch = window.fetch;
+    window.fetch = async (input, init) => {
+      if (typeof init?.body === "string") {
+        try {
+          const msg = JSON.parse(init.body);
+          if (msg?.method === "action_run") window.__inputActionCalls.push(msg.params);
+        } catch {}
+      }
+      return origFetch(input, init);
+    };
+    const form = document.querySelector(".surface-view form.part-input-bar");
+    const input = form.querySelector("input");
+    input.focus();
+    input.value = "How does this work?";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await devtools.send("Input.dispatchKeyEvent", {
+    type: "keyDown",
+    key: "Enter",
+    code: "Enter",
+    windowsVirtualKeyCode: 13,
+    nativeVirtualKeyCode: 13,
+    text: "\r",
+  }, session);
+  await devtools.send("Input.dispatchKeyEvent", {
+    type: "keyUp",
+    key: "Enter",
+    code: "Enter",
+    windowsVirtualKeyCode: 13,
+    nativeVirtualKeyCode: 13,
+  }, session);
+
+  await until(`window.__inputActionCalls.length === 1 && document.querySelector(".surface-view form.part-input-bar input").value === ""`);
+  const firstCall = await evaluate(`window.__inputActionCalls[0]`);
+  assert.equal(firstCall.name, "surface_echo");
+  assert.deepEqual(firstCall.args, { surface_id: "input-part", question: "How does this work?" });
+
+  // When the action fails, the typed text stays intact.
+  await evaluate(`(() => {
+    const form = document.querySelectorAll(".surface-view form.part-input-bar")[1];
+    const input = form.querySelector("input");
+    input.focus();
+    input.value = "keep my draft";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    form.requestSubmit();
+  })()`);
+  await until(`window.__inputActionCalls.length === 2 && document.querySelectorAll(".surface-view form.part-input-bar")[1].querySelector("button").disabled === false`);
+  const keptValue = await evaluate(`document.querySelectorAll(".surface-view form.part-input-bar")[1].querySelector("input").value`);
+  assert.equal(keptValue, "keep my draft");
+
+  // Surface owned by a child agent routes PartInput action_run to that child agent.
+  await evaluate(`send(0, ${JSON.stringify(
+    'lua jig.tools.agent.spawn({ title = "child", prompt = \'lua jig.ui.surfaces.set("child-input", { title = "Child Ask", body = { { bundle = { ["application/vnd.jig.input+json"] = { action = "surface_echo", placeholder = "Child prompt...", label = "ChildAsk" } } } } }, { open = true })\', background = false })',
+  )})`);
+  await until(`document.querySelector('.surface-view input[placeholder="Child prompt..."]') !== null`);
+  await evaluate(`(() => {
+    const form = document.querySelector('.surface-view input[placeholder="Child prompt..."]').closest("form");
+    const input = form.querySelector("input");
+    input.value = "from child surface";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    form.requestSubmit();
+  })()`);
+  await until(`window.__inputActionCalls.length === 3`);
+  const childCall = await evaluate(`window.__inputActionCalls[2]`);
+  assert.match(childCall.agent, /\/1$/);
+  assert.equal(childCall.name, "surface_echo");
+  assert.deepEqual(childCall.args, { text: "from child surface" });
+
+  // PartInput inside a transcript tool result (Body.svelte) renders and dispatches action_run.
+  await evaluate(`send(0, 'lua jig.store.set("input_render_result", true)')`);
+  await until(`!document.querySelector(".running")`);
+  await evaluate(`send(0, "question")`);
+  await until(`[...document.querySelectorAll(".tool")].some((el) => el.textContent.includes("Input card")) && !document.querySelector(".running")`);
+  await evaluate(`(() => {
+    const tool = [...document.querySelectorAll(".tool")].find((el) => el.textContent.includes("Input card"));
+    tool.querySelector(".toggle").click();
+  })()`);
+  await until(`document.querySelector('.tool form.part-input-bar input[placeholder="Transcript ask..."]') !== null`);
+  await evaluate(`(() => {
+    const form = document.querySelector('.tool form.part-input-bar input[placeholder="Transcript ask..."]').closest("form");
+    const input = form.querySelector("input");
+    input.value = "in transcript";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    form.requestSubmit();
+  })()`);
+  await until(`window.__inputActionCalls.length === 4`);
+  const transcriptCall = await evaluate(`window.__inputActionCalls[3]`);
+  assert.equal(transcriptCall.name, "surface_echo");
+  assert.deepEqual(transcriptCall.args, { source: "transcript", text: "in transcript" });
+  await evaluate(`send(0, 'lua jig.store.set("input_render_result", nil)')`);
 });
 
 test("surface pane reports viewport pixels and monospace cols/rows via surface_view", { skip }, async () => {

@@ -2,9 +2,10 @@
   import Block from "./Block.svelte";
   import { usePane } from "./context.ts";
   import type { Part, PartAction, SurfaceView as SurfaceViewport } from "$protocol";
+  import PartInputBar from "./PartInputBar.svelte";
   import Parts from "./Parts.svelte";
   import { partTree } from "./parts.svelte.ts";
-  import { bundleView } from "./render.ts";
+  import { type PartInput, bundleView } from "./render.ts";
   import ArtifactFrame from "./transcript/ArtifactFrame.svelte";
   import Markdown from "./transcript/Markdown.svelte";
 
@@ -131,6 +132,12 @@
     const agent = surface?.agent || pane.connection.root;
     return pane.runPartAction(action.name, action.args, agent);
   }
+
+  function submitPartInput(input: PartInput, value: string) {
+    const agent = surface?.agent || pane.connection.root;
+    const field = input.field || "text";
+    return pane.runPartAction(input.action, { ...(input.args ?? {}), [field]: value }, agent);
+  }
 </script>
 
 <div class="surface-view" class:frame-fill={singleFrame} bind:this={container}>
@@ -161,6 +168,8 @@
           <pre class="surface-code">{@html view.html}</pre>
         {:else if view && "block" in view}
           <pre class="surface-code"><Block block={view.block} /></pre>
+        {:else if view && "input" in view}
+          <PartInputBar input={view.input} onSubmit={submitPartInput} />
         {:else if view && "image" in view}
           <img class="surface-image" src={view.image} alt={view.alt} />
         {:else if view}

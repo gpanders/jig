@@ -13,7 +13,7 @@ Object.assign(globalThis, {
   },
 });
 
-const { bundleView, wrapArtifactDocument, wrapStandaloneTabDocument } = await import("../src/render.ts");
+const { bundleView, parsePartInput, wrapArtifactDocument, wrapStandaloneTabDocument } = await import("../src/render.ts");
 
 const host = { running: () => false, fetch: () => {} };
 
@@ -96,6 +96,66 @@ test("bundleView renders text/html as sandboxed frame only when interactive is t
   };
   const diffView = bundleView(withDiff, true);
   assert.ok(diffView && "html" in diffView);
+});
+
+test("parsePartInput and bundleView parse application/vnd.jig.input+json and reject invalid payloads", () => {
+  assert.equal(parsePartInput(null), null);
+  assert.equal(parsePartInput("nope"), null);
+  assert.equal(parsePartInput([]), null);
+  assert.equal(parsePartInput({}), null);
+  assert.equal(parsePartInput({ action: "   " }), null);
+
+  assert.deepEqual(parsePartInput({
+    action: "review.ask",
+    placeholder: "Ask...",
+    label: "Ask",
+    value: "draft",
+    field: "question",
+    args: { surface_id: "mr:1", rev: 3 },
+  }), {
+    action: "review.ask",
+    placeholder: "Ask...",
+    label: "Ask",
+    value: "draft",
+    field: "question",
+    args: { surface_id: "mr:1", rev: 3 },
+  });
+
+  assert.deepEqual(parsePartInput({
+    action: "review.ping",
+    placeholder: "",
+    label: "",
+    field: "   ",
+    args: [1, 2],
+  }), {
+    action: "review.ping",
+  });
+
+  const view = bundleView({
+    "application/vnd.jig.input+json": {
+      action: "review.ask",
+      placeholder: "Type a question",
+      label: "Send",
+      field: "question",
+      args: { surface_id: "s1" },
+    },
+    "text/plain": "fallback",
+  }, true);
+  assert.deepEqual(view, {
+    input: {
+      action: "review.ask",
+      placeholder: "Type a question",
+      label: "Send",
+      field: "question",
+      args: { surface_id: "s1" },
+    },
+  });
+
+  const badView = bundleView({
+    "application/vnd.jig.input+json": { action: "" },
+    "text/plain": "fallback",
+  }, true);
+  assert.deepEqual(badView, { text: "fallback" });
 });
 
 test("wrapArtifactDocument handles fragments, full documents, script tags, nonces, and CSS sanitization", () => {

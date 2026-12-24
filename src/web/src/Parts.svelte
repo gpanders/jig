@@ -15,7 +15,7 @@
     /** A title that is already shown above the parts. */
     hideTitle?: string;
     /** Runs a declarative part action button when clicked. */
-    onAction?: (action: PartAction) => void | Promise<void>;
+    onAction?: (action: PartAction) => void | Promise<unknown>;
   } = $props();
 
   const drawn = new Set<string>();

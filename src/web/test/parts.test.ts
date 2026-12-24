@@ -97,7 +97,8 @@ test("partTree preserves part actions and Pane.runPartAction sends action_run an
   assert.equal(sent[0].method, "action_run");
   assert.deepEqual(sent[0].params, { agent: "s1/2", name: "card.open", args: { id: 9 } });
   sent[0].onDone?.(null);
-  await p1;
+    const ok1 = await p1;
+    assert.equal(ok1, true);
 
   const p2 = pane.runPartAction("card.retry");
   assert.equal(sent.length, 2);
@@ -105,7 +106,8 @@ test("partTree preserves part actions and Pane.runPartAction sends action_run an
   mock.timers.enable({ apis: ["setTimeout"] });
   try {
     const handled = sent[1].onDone?.(undefined, { code: "action_failed", message: "boom" });
-    await p2;
+    const ok2 = await p2;
+    assert.equal(ok2, false);
     assert.equal(handled, true);
     assert.equal(toast.current?.kind, "err");
     assert.equal(toast.current?.text, "boom");

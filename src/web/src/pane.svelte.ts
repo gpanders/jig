@@ -205,8 +205,8 @@ export class Pane {
     this.connection.request("action_run", { agent: this.agent, name, call_id: callId });
   }
 
-  /** Runs a declarative part action with optional JSON arguments. */
-  runPartAction(name: string, args?: unknown, agent = this.agent || this.connection.root): Promise<void> {
+  /** Runs a declarative part action with optional JSON arguments. Returns whether it succeeded. */
+  runPartAction(name: string, args?: unknown, agent = this.agent || this.connection.root): Promise<boolean> {
     return new Promise((resolve) => {
       this.connection.request(
         "action_run",
@@ -214,10 +214,10 @@ export class Pane {
         (_result, error) => {
           if (error) {
             showToast("err", error.message || error.code || "action failed");
-            resolve();
+            resolve(false);
             return true;
           }
-          resolve();
+          resolve(true);
         },
       );
     });
