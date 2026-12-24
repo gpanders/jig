@@ -521,6 +521,7 @@ test "every message is one line and reads back as the same message" {
             .actions = &.{
                 .{ .name = "tool.stop", .label = "stop" },
                 .{ .name = "interrupt", .label = "interrupt", .description = tricky },
+                .{ .name = "hidden.act", .label = "", .source = .extension, .hidden = true },
             },
         },
         .{ .actions = &.{} },

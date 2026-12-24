@@ -290,8 +290,8 @@ before(async () => {
       "}",
       "jig.action {",
       '  name = "transcribe",',
-      '  label = "Dictate",',
-      '  ui = { "web" },',
+      '  label = "Raw transcribe",',
+      "  hidden = true,",
       "  execute = function(_, args)",
       '    if type(args) ~= "table" or type(args.data) ~= "string" or args.data == "" then error("missing audio") end',
       '    local tag = args.interim and "live" or "final"',
@@ -2117,6 +2117,13 @@ test("composer voice button replaces send when empty, streams live interim text,
   const mic = `document.querySelector('footer button.send[aria-label="Dictate"]')`;
   await until(mic);
   assert.equal(await evaluate(`Boolean(document.querySelector('footer button[aria-label="Send"]'))`), false);
+
+  await evaluate(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }))`);
+  await until(`document.querySelector("dialog[open] [role=listbox]")`);
+  const paletteLabels = await evaluate(`[...document.querySelectorAll("dialog[open] [role=option]")].map((el) => el.textContent)`);
+  assert.ok(paletteLabels.some((label) => label.includes("Dictate")));
+  assert.ok(!paletteLabels.some((label) => label.includes("Raw transcribe")));
+  await evaluate(`document.querySelector("dialog[open]")?.close()`);
 
   await evaluate(`${mic}.click()`);
   const stopBtn = `document.querySelector('footer button[aria-label="Stop and transcribe"]')`;

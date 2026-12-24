@@ -14849,7 +14849,7 @@ test "action_run invokes core and custom extension actions by name" {
     }
 }
 
-test "action visibility, required param validation, and action_options RPC" {
+test "hidden actions, required param validation, and action_options RPC" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -14922,12 +14922,19 @@ test "action visibility, required param validation, and action_options RPC" {
             fn list(_: *anyopaque, arena: std.mem.Allocator) std.mem.Allocator.Error![]const actions.Scoped {
                 return arena.dupe(actions.Scoped, &.{
                     .{
-                        .available = .{ .name = "lua.only", .label = "", .source = .extension },
-                        .visibility = .lua,
+                        .available = .{
+                            .name = "hidden.act",
+                            .label = "",
+                            .source = .extension,
+                            .hidden = true,
+                        },
                     },
                     .{
-                        .available = .{ .name = "user.only", .label = "User only", .source = .extension },
-                        .visibility = .user,
+                        .available = .{
+                            .name = "visible.act",
+                            .label = "Visible action",
+                            .source = .extension,
+                        },
                     },
                     .{
                         .available = .{
@@ -14936,14 +14943,13 @@ test "action visibility, required param validation, and action_options RPC" {
                             .source = .extension,
                             .params = &param_list,
                         },
-                        .visibility = .both,
                     },
                 });
             }
 
             fn lookup(_: *anyopaque, name: []const u8) ?i32 {
-                if (std.mem.eql(u8, name, "lua.only")) return 1;
-                if (std.mem.eql(u8, name, "user.only")) return 2;
+                if (std.mem.eql(u8, name, "hidden.act")) return 1;
+                if (std.mem.eql(u8, name, "visible.act")) return 2;
                 if (std.mem.eql(u8, name, "param.act")) return 3;
                 return null;
             }
@@ -14975,45 +14981,52 @@ test "action visibility, required param validation, and action_options RPC" {
         for (ui_log.events.items) |ev| {
             if (ev == .actions) latest = ev.actions;
         }
-        var saw_lua = false;
-        var saw_user = false;
+        var saw_hidden = false;
+        var saw_visible = false;
         var saw_param = false;
         for (latest) |a| {
-            if (std.mem.eql(u8, a.name, "lua.only")) saw_lua = true;
-            if (std.mem.eql(u8, a.name, "user.only")) saw_user = true;
+            if (std.mem.eql(u8, a.name, "hidden.act")) {
+                saw_hidden = true;
+                try testing.expect(a.hidden);
+            }
+            if (std.mem.eql(u8, a.name, "visible.act")) {
+                saw_visible = true;
+                try testing.expect(!a.hidden);
+            }
             if (std.mem.eql(u8, a.name, "param.act")) {
                 saw_param = true;
+                try testing.expect(!a.hidden);
                 try testing.expectEqual(@as(usize, 2), a.params.len);
             }
         }
-        try testing.expect(!saw_lua);
-        try testing.expect(saw_user);
+        try testing.expect(saw_hidden);
+        try testing.expect(saw_visible);
         try testing.expect(saw_param);
 
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const hints = try harness.core.actionList(arena_state.allocator(), harness.core.id);
-        try testing.expect(hasAction(hints, "lua.only"));
-        try testing.expect(!hasAction(hints, "user.only"));
+        try testing.expect(hasAction(hints, "hidden.act"));
+        try testing.expect(hasAction(hints, "visible.act"));
         try testing.expect(hasAction(hints, "param.act"));
 
         try harness.core.setSurface(.{
             .id = "s1",
             .title = "S",
             .parts = &.{.{ .bundle = .{ .entries = &.{.{ .mime = "text/plain", .value = .{ .text = "ok" } }} } }},
-            .actions = &.{ "lua.only", "user.only" },
+            .actions = &.{"hidden.act"},
         });
 
-        const lua_surface = try harness.call(.{ .action_run = .{
+        const hidden_surface = try harness.call(.{ .action_run = .{
             .agent = try testing.allocator.dupe(u8, harness.core.id),
-            .name = try testing.allocator.dupe(u8, "lua.only"),
+            .name = try testing.allocator.dupe(u8, "hidden.act"),
             .surface = try testing.allocator.dupe(u8, "s1"),
         } });
-        try testing.expect(lua_surface.outcome == .result);
+        try testing.expect(hidden_surface.outcome == .result);
 
         try testing.expectEqual(.unknown_action, try harness.roundTrip(.{ .action_run = .{
             .agent = try testing.allocator.dupe(u8, harness.core.id),
-            .name = try testing.allocator.dupe(u8, "user.only"),
+            .name = try testing.allocator.dupe(u8, "visible.act"),
             .surface = try testing.allocator.dupe(u8, "s1"),
         } }));
 

@@ -1170,7 +1170,7 @@ pub const Tui = struct {
     }
 
     fn isActionHint(self: *const Tui, action: protocol.Available) bool {
-        if (action.source != .core) return false;
+        if (action.source != .core or action.hidden) return false;
         if (std.mem.eql(u8, action.name, actions.interrupt.name)) return false;
         return self.keyForAction(action.name) != null;
     }
@@ -6565,6 +6565,7 @@ pub const Tui = struct {
 
         if (self.pane.feed.available) |message| {
             for (message.actions) |action| {
+                if (action.hidden) continue;
                 const entry: PaletteEntry = .{ .core = try self.gpa.dupe(u8, action.name) };
                 rows.append(arena, .{
                     .option = .{
@@ -10056,23 +10057,26 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     try harness.apply(.{ .actions = try actions.copyList(gpa, &.{
         actions.compact,
         .{ .name = "git.status", .label = "Git status", .description = "Show changed files" },
+        .{ .name = "hidden.act", .label = "Hidden action", .source = .extension, .hidden = true },
     }) });
 
-    // Open palette: built-in and extension actions display alphabetically by label.
     try testing.expect(try tui.handle(palette_key));
     try testing.expectEqual(dialog_view.Source.command_palette, tui.dialogs.focused().?.source);
     const palette_opts = tui.dialogs.top().?.dialog.questions[0].options;
     var saw_compact = false;
     var saw_bg = false;
+    var saw_hidden = false;
     for (palette_opts, 0..) |item, i| {
         if (i > 0) {
             try testing.expect(std.ascii.orderIgnoreCase(palette_opts[i - 1].label, item.label) != .gt);
         }
         if (std.mem.eql(u8, item.label, "Compact")) saw_compact = true;
         if (std.mem.eql(u8, item.label, "tool.background \u{b7} bash sleep 10")) saw_bg = true;
+        if (std.mem.eql(u8, item.label, "Hidden action")) saw_hidden = true;
     }
     try testing.expect(saw_compact);
     try testing.expect(saw_bg);
+    try testing.expect(!saw_hidden);
     try typeFilter(tui, "changed files");
     try harness.key(vaxis.Key.enter);
     const custom_req = lastMethod(&harness).action_run;

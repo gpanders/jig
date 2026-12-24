@@ -170,9 +170,8 @@
     const choices = feed ? levels(connection.models, feed.selection.model) : [];
     if (feed) {
       for (const action of feed.available.values()) {
-        if (action.name === "transcribe") {
-          if (pane.toggleVoice) add(action.label, () => pane.toggleVoice?.(), action.description);
-        } else if (needsParamPrompt(action.params, true)) {
+        if (action.hidden) continue;
+        if (needsParamPrompt(action.params, true)) {
           result.push({
             label: `${action.label}…`,
             hint: action.description,
@@ -191,6 +190,7 @@
         }
       }
     }
+    if (pane.toggleVoice) add("Dictate", () => pane.toggleVoice?.(), "Transcribe voice into prompt");
     if (connection.surfaces.size > 0) {
       const surfaces = [...connection.surfaces.values()];
       const sid = connection.root || agent;

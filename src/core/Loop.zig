@@ -2996,15 +2996,7 @@ fn publishFor(self: *Loop, agent: *Node, force: bool) void {
 
     const copy = actions.copyConcat(core.gpa, builtin, custom_avail) catch return self.lose(agent, .actions);
     {
-        var lua_custom: std.ArrayList(actions.Available) = .empty;
-        for (custom) |entry| {
-            if (!entry.visibility.allowsLua()) continue;
-            lua_custom.append(arena_state.allocator(), entry.available) catch {
-                actions.freeList(core.gpa, copy);
-                return self.lose(agent, .actions);
-            };
-        }
-        const shared = actions.copyConcat(core.gpa, builtin, lua_custom.items) catch {
+        const shared = actions.copyList(core.gpa, copy) catch {
             actions.freeList(core.gpa, copy);
             return self.lose(agent, .actions);
         };
@@ -3253,10 +3245,9 @@ fn runNamedAction(
     for (self.custom_actions) |entry| {
         if (!std.mem.eql(u8, entry.available.name, name)) continue;
         switch (from) {
-            .core => if (!entry.visibility.allowsLua()) return .unknown,
+            .core => {},
             .client => |client| {
                 if (!entry.allows(client.ui_name)) return .unknown;
-                if (client.surface.len > 0 and !entry.visibility.allowsLua()) return .unknown;
             },
         }
         if (!actions.hasRequiredArgs(self.core.gpa, entry.available.params, args_json)) return .invalid;

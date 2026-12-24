@@ -225,7 +225,7 @@ pub const Host = struct {
         label: []const u8,
         description: []const u8,
         ui: []const []const u8 = &.{},
-        visibility: actions.Visibility = .both,
+        hidden: bool = false,
         params: []const CustomActionParam = &.{},
         function: i32,
 
@@ -2261,9 +2261,9 @@ pub const Host = struct {
                     .description = try arena.dupe(u8, entry.description),
                     .source = .extension,
                     .params = params,
+                    .hidden = entry.hidden,
                 },
                 .ui = ui,
-                .visibility = entry.visibility,
             };
         }
         return out;
@@ -5823,20 +5823,6 @@ fn readOptionalString(
     return arena.dupe(u8, s);
 }
 
-fn readActionVisibility(state: State, index: c_int) actions.Visibility {
-    const kind = c.lua_getfield(state, index, "visibility");
-    defer c.lua_settop(state, -2);
-    if (kind == c.LUA_TNIL) return .both;
-    if (kind != c.LUA_TSTRING) {
-        lua.raise(state, "jig.action: visibility must be 'both', 'user', or 'lua'", .{});
-    }
-    const raw = lua.string(state, -1) orelse "";
-    if (std.mem.eql(u8, raw, "both")) return .both;
-    if (std.mem.eql(u8, raw, "user")) return .user;
-    if (std.mem.eql(u8, raw, "lua")) return .lua;
-    lua.raise(state, "jig.action: visibility must be 'both', 'user', or 'lua'", .{});
-}
-
 fn readOptionalBool(state: State, index: c_int, field: [*:0]const u8, default_val: bool) bool {
     const kind = c.lua_getfield(state, index, field);
     defer c.lua_settop(state, -2);
@@ -5957,9 +5943,9 @@ fn registerAction(state_or_null: ?State) callconv(.c) c_int {
             lua.raise(state, "jig.action: {s} is reserved", .{name});
         }
     }
-    const visibility = readActionVisibility(state, 1);
-    const label = textField(state, arena, 1, "jig.action", "label", visibility.allowsUser()) orelse "";
-    if (visibility.allowsUser() and label.len == 0) {
+    const hidden = readOptionalBool(state, 1, "hidden", false);
+    const label = textField(state, arena, 1, "jig.action", "label", !hidden) orelse "";
+    if (!hidden and label.len == 0) {
         lua.raise(state, "jig.action: label must not be empty", .{});
     }
     const description = textField(state, arena, 1, "jig.action", "description", false) orelse "";
@@ -5969,7 +5955,7 @@ fn registerAction(state_or_null: ?State) callconv(.c) c_int {
         lua.raise(state, "jig.action: execute must be a function", .{});
     }
     const ref = c.luaL_ref(state, c.LUA_REGISTRYINDEX);
-    storeCustomAction(host, name, label, description, ui, visibility, params, ref) catch {
+    storeCustomAction(host, name, label, description, ui, hidden, params, ref) catch {
         c.luaL_unref(state, c.LUA_REGISTRYINDEX, ref);
         outOfMemory(state);
     };
@@ -6017,7 +6003,7 @@ fn storeCustomAction(
     label: []const u8,
     description: []const u8,
     ui: []const []const u8,
-    visibility: actions.Visibility,
+    hidden: bool,
     params: []const Host.CustomActionParam,
     ref: i32,
 ) Allocator.Error!void {
@@ -6062,7 +6048,7 @@ fn storeCustomAction(
             .label = owned_label,
             .description = owned_desc,
             .ui = owned_ui,
-            .visibility = visibility,
+            .hidden = hidden,
             .params = owned_params,
             .function = ref,
         };
@@ -6073,7 +6059,7 @@ fn storeCustomAction(
         .label = owned_label,
         .description = owned_desc,
         .ui = owned_ui,
-        .visibility = visibility,
+        .hidden = hidden,
         .params = owned_params,
         .function = ref,
     });
@@ -15208,7 +15194,7 @@ test "jig.action registers, replaces, validates and exposes custom actions" {
     }
 }
 
-test "jig.action supports visibility and declarative params with static and dynamic options" {
+test "jig.action supports hidden flag and declarative params with static and dynamic options" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -15220,13 +15206,13 @@ test "jig.action supports visibility and declarative params with static and dyna
         try t.loadClean(
             \\jig.action {
             \\  name = "internal.cb",
-            \\  visibility = "lua",
+            \\  hidden = true,
             \\  execute = function(_, args) return args end,
             \\}
             \\jig.action {
-            \\  name = "user.only",
-            \\  label = "User only",
-            \\  visibility = "user",
+            \\  name = "visible.act",
+            \\  label = "Visible action",
+            \\  hidden = false,
             \\  execute = function() end,
             \\}
             \\jig.action {
@@ -15277,13 +15263,13 @@ test "jig.action supports visibility and declarative params with static and dyna
         const list = try caller.list.?(caller.ctx, arena_state.allocator());
         try testing.expectEqual(@as(usize, 3), list.len);
 
-        try testing.expectEqual(actions.Visibility.lua, list[0].visibility);
+        try testing.expect(list[0].available.hidden);
         try testing.expectEqualStrings("", list[0].available.label);
 
-        try testing.expectEqual(actions.Visibility.user, list[1].visibility);
-        try testing.expectEqualStrings("User only", list[1].available.label);
+        try testing.expect(!list[1].available.hidden);
+        try testing.expectEqualStrings("Visible action", list[1].available.label);
 
-        try testing.expectEqual(actions.Visibility.both, list[2].visibility);
+        try testing.expect(!list[2].available.hidden);
         const params = list[2].available.params;
         try testing.expectEqual(@as(usize, 3), params.len);
 
@@ -15357,8 +15343,8 @@ test "jig.action supports visibility and declarative params with static and dyna
         try testing.expectEqualStrings("Thread for alpha", parsed.value.placeholder);
 
         const invalid = [_][]const u8{
-            "jig.action { name = 'b1', label = 'x', visibility = 'bogus', execute = function() end }",
-            "jig.action { name = 'b2', visibility = 'user', execute = function() end }",
+            "jig.action { name = 'b1', label = 'x', hidden = 'yes', execute = function() end }",
+            "jig.action { name = 'b2', hidden = false, execute = function() end }",
             "jig.action { name = 'b3', execute = function() end }",
             "jig.action { name = 'b4', label = 'x', params = 'no', execute = function() end }",
             "jig.action { name = 'b5', label = 'x', params = { { name = '' } }, execute = function() end }",

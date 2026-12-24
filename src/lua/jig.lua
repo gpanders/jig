@@ -849,8 +849,6 @@ function jig.ui.list() end
 ---@field name string The name of the tool.
 ---@field actions table<string, table<string, jig.Action>> The call's actions: `tool.stop`, and `tool.background` when the tool can run in the background.
 
----@alias jig.ActionVisibility "both"|"user"|"lua"
-
 ---@class jig.ActionOption One selectable choice for an action parameter.
 ---@field label string Human-readable choice label.
 ---@field detail? string Optional muted detail shown beside the label.
@@ -879,9 +877,9 @@ function jig.ui.list() end
 
 ---@class jig.ActionSpec Definition passed to `jig.action`.
 ---@field name string Unique action name (must be non-empty, without empty `.` segments or built-in core names).
----@field label? string Short human-readable label. Required unless `visibility` is `"lua"`.
+---@field label? string Short human-readable label. Required unless `hidden` is `true`.
 ---@field description? string Optional longer description.
----@field visibility? jig.ActionVisibility Exposure scope: `"both"` (default; command palette, keybindings, `ctx.actions`, and surfaces), `"user"` (command palette and keybindings only), or `"lua"` (`ctx.actions` and allowlisted surfaces only).
+---@field hidden? boolean Whether to omit the action from direct user pickers such as command palettes (default `false`).
 ---@field ui? string|string[] Restricts this action to UIs whose attach name matches (omitted means every UI).
 ---@field params? jig.ActionParam[] Ordered declarative parameters collected by UIs before `execute` runs and validated by the core on `action_run`.
 ---@field execute fun(ctx: jig.Context, args: table?): any Runs asynchronously when invoked from a UI or `ctx.actions`. Any JSON-encodable return value is sent back in the `action_run` response.

@@ -15,21 +15,6 @@ const Json = protocol.Json;
 
 pub const Ended = @import("Ended.zig");
 
-/// Where an extension action is exposed.
-pub const Visibility = enum {
-    both,
-    user,
-    lua,
-
-    pub fn allowsUser(self: Visibility) bool {
-        return self == .both or self == .user;
-    }
-
-    pub fn allowsLua(self: Visibility) bool {
-        return self == .both or self == .lua;
-    }
-};
-
 /// One selectable choice for an action parameter.
 pub const ParamOption = struct {
     /// Human-readable choice label.
@@ -103,6 +88,8 @@ pub const Available = struct {
     source: Source = .core,
     /// Parameters collected interactively or validated on invocation.
     params: []const Param = &.{},
+    /// Whether the action is omitted from direct user pickers such as command palettes.
+    hidden: bool = false,
 
     /// Where an action comes from.
     pub const Source = enum {
@@ -113,11 +100,10 @@ pub const Available = struct {
     };
 };
 
-/// One extension action with its visibility and optional UI name scope (empty means every UI).
+/// One extension action with its optional UI name scope (empty means every UI).
 pub const Scoped = struct {
     available: Available,
     ui: []const []const u8 = &.{},
-    visibility: Visibility = .both,
 
     pub fn allows(self: Scoped, ui_name: ?[]const u8) bool {
         if (self.ui.len == 0) return true;
@@ -126,10 +112,6 @@ pub const Scoped = struct {
             if (std.mem.eql(u8, allowed, name)) return true;
         }
         return false;
-    }
-
-    pub fn allowsUi(self: Scoped, ui_name: ?[]const u8) bool {
-        return self.visibility.allowsUser() and self.allows(ui_name);
     }
 };
 
@@ -164,6 +146,7 @@ pub fn sameAvailable(x: Available, y: Available) bool {
         !std.mem.eql(u8, x.label, y.label) or
         !std.mem.eql(u8, x.description, y.description) or
         x.source != y.source or
+        x.hidden != y.hidden or
         x.params.len != y.params.len) return false;
     for (x.params, y.params) |px, py| {
         if (!sameParam(px, py)) return false;
@@ -182,7 +165,6 @@ pub fn sameList(a: []const Available, b: []const Available) bool {
 pub fn sameScopedList(a: []const Scoped, b: []const Scoped) bool {
     if (a.len != b.len) return false;
     for (a, b) |x, y| {
-        if (x.visibility != y.visibility) return false;
         if (!sameAvailable(x.available, y.available)) return false;
         if (x.ui.len != y.ui.len) return false;
         for (x.ui, y.ui) |ux, uy| {
@@ -203,7 +185,7 @@ pub fn freeScopedList(gpa: Allocator, list: []const Scoped) void {
 pub fn allows(action: Available, ui_name: ?[]const u8, scoped: []const Scoped) bool {
     if (action.source != .extension) return true;
     for (scoped) |entry| {
-        if (std.mem.eql(u8, entry.available.name, action.name)) return entry.allowsUi(ui_name);
+        if (std.mem.eql(u8, entry.available.name, action.name)) return entry.allows(ui_name);
     }
     return true;
 }

@@ -804,6 +804,7 @@ fn hintLabel(
         return try arena.dupe(u8, name);
     }
     for (ctx.available) |action| {
+        if (action.hidden) continue;
         if (std.mem.eql(u8, action.name, action_name)) {
             return try arena.dupe(u8, if (action.label.len > 0) action.label else action.name);
         }
