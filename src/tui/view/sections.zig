@@ -224,10 +224,11 @@ const Row = struct {
         max_w: u16,
     ) Allocator.Error!vxfw.Surface {
         const total_chips = chipsWidth(self.section.actions, ctx);
-        const inline_chips = ctx.max.width != null and max_w > total_chips +| 6;
+        const right_edge = max_w -| 1;
+        const inline_chips = ctx.max.width != null and right_edge > total_chips +| 6;
         var title_ctx = ctx;
         if (inline_chips) {
-            title_ctx.max.width = max_w - total_chips - 1;
+            title_ctx.max.width = right_edge - total_chips - 1;
         }
         const child = try child_widget.draw(title_ctx);
         var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(
@@ -245,8 +246,8 @@ const Row = struct {
         });
         children.appendAssumeCapacity(.{ .origin = .{ .row = 0, .col = 0 }, .surface = child });
         if (inline_chips) {
-            const start_col = max_w - total_chips;
-            const end_col = try self.appendChips(ctx, &children, start_col, 0, max_w);
+            const start_col = right_edge - total_chips;
+            const end_col = try self.appendChips(ctx, &children, start_col, 0, right_edge);
             return .{
                 .size = .{ .width = @max(child.size.width, end_col), .height = @max(child.size.height, 1) },
                 .widget = self.widget(),
