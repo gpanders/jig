@@ -93,7 +93,7 @@ pub const definition = .{
     .icon = "code",
     .description = "Run a Lua script in a fresh sandboxed VM. Print what you want returned.",
     .prompt = &.{
-        "Combine tool calls in Lua. Run independent calls with jig.parallel. Return only the results you need.",
+        "Combine tool calls in Lua. Run concurrent work with jig.async. Return only the results you need.",
         "For long workflows use background=true and timeout=0.",
         "Use jig.time.sleep(seconds) for interruptible waits without spending tool calls.",
         "Save checkpoints and helper source in jig.store. Reload with load(jig.store.get(key), \"=\" .. key, \"t\")().",
@@ -161,8 +161,8 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "text formatted for the model or an event, as it arrives (non-nil stops). " ++
             "`background = true` runs a call as a job; tools whose `background` defaults to `true` run as a job " ++
             "unless `background = false` is passed. " ++
-            "`jig.parallel` runs up to 16 non-lockstep nestable branches (`jig.tools.*`, `jig.time.sleep`, " ++
-            "`jig.models.text`). `jig.post` posts to agents (default: self; no self-interrupt).\n" ++
+            "`jig.async` runs up to 16 concurrent ops (`jig.tools.*`, `jig.time.sleep`, `jig.models.text`). " ++
+            "Tasks cancel and join on exit. `jig.post` posts to agents (default: self; no self-interrupt).\n" ++
             "Built-ins: `jig.json` (`encode`, `decode`, `array`, `null`), `jig.time` (`now`, `monotonic`, " ++
             "`sleep`, `date`), `jig.crypto` (`randomuuid`, `randombytes`, `sha256`), `jig.platform` (`os`, `arch`), " ++
             "`jig.store` (`get`, `set`, `delete`, `keys`, `clear`; JSON values), " ++
@@ -177,8 +177,10 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "visibility?: 'both'|'user'|'agent', delivery?: 'interrupt'|'queue'|'defer' }}\n" ++
             "---@return boolean?, string?\n" ++
             "function jig.post(opts) end\n" ++
-            "---@return table results, table errors\n" ++
-            "function jig.parallel(...) end\n" ++
+            "---@alias jig.Task {{ wait: (fun(self): boolean, ...), cancel: fun(self), done: fun(self): boolean }}\n" ++
+            "---@type {{ start: fun(fn): jig.Task, waitany: fun(...): jig.Task, all: (fun(...): table, table), " ++
+            "race: (fun(...): integer, boolean, ...), timeout: (fun(s: number, fn): boolean, ...) }}\n" ++
+            "jig.async = {{}}\n" ++
             "---@param req {{ model?: string, system?: string, prompt?: string, messages?: table[], " ++
             "thinking?: string, max_output?: integer, timeout?: number }}\n" ++
             "---@return {{ text: string, thinking?: string, finish: string, model: string, usage: table }}? " ++
@@ -742,7 +744,8 @@ var tool_call_tag: u8 = 0;
 var sleep_call_tag: u8 = 0;
 var model_call_tag: u8 = 0;
 var batch_call_tag: u8 = 0;
-var parallel_spawn_tag: u8 = 0;
+var async_op_tag: u8 = 0;
+var pool_canceled_tag: u8 = 0;
 var dialog_wait_tag: u8 = 0;
 var watch_call_tag: u8 = 0;
 
@@ -784,6 +787,7 @@ fn dupeChatOutcome(arena: Allocator, outcome: provider.ChatOutcome) Allocator.Er
 
 const PoolSubmit = struct {
     token: u32,
+    canceled: bool = false,
     payload: Payload,
 
     const Payload = union(enum) {
@@ -792,6 +796,7 @@ const PoolSubmit = struct {
         model: provider.ChatRequest,
         /// The next step of a call with a callback.
         watch: *WatchedCall,
+        dialog: u32,
     };
 };
 
@@ -804,12 +809,13 @@ const PoolReply = struct {
         sleep: bool,
         model: provider.ChatOutcome,
         watch: WatchedCall.Step,
+        dialog: struct { id: u32, answer: dialogs.Answer, canceled: bool },
     };
 };
 
 const PoolSlot = struct {
     token: u32 = 0,
-    kind: enum { tool, sleep, model, watch } = .tool,
+    kind: enum { tool, sleep, model, watch, dialog } = .tool,
     call_id: []const u8 = "",
     name: []const u8 = "",
     args_json: []const u8 = "",
@@ -819,14 +825,20 @@ const PoolSlot = struct {
     model_outcome: provider.ChatOutcome = .{ .err = "" },
     watched: *WatchedCall = undefined,
     watch_step: WatchedCall.Step = .aborted,
+    dialog_id: u32 = 0,
+    dialog_answer: dialogs.Answer = .cancel,
     arena: std.heap.ArenaAllocator = undefined,
     result: tools.Result = .{ .text = "" },
     oom: bool = false,
+    cancel: Latch = .{},
+    on_parent: Latch.Listener = .{},
+    listened: bool = false,
 };
 
 const ToolPool = struct {
     runner: *Runner,
     cancel_abort: ?*Latch,
+    deadline: ?std.Io.Timestamp,
     gpa: ?Allocator,
     slots: [max_concurrent_calls]PoolSlot = undefined,
     slot_used: [max_concurrent_calls]bool = @splat(false),
@@ -837,10 +849,11 @@ const ToolPool = struct {
     done_queue: std.Io.Queue(u8) = undefined,
     group: std.Io.Group = .init,
 
-    fn init(self: *ToolPool, runner: *Runner, cancel_abort: ?*Latch) void {
+    fn init(self: *ToolPool, runner: *Runner, cancel_abort: ?*Latch, deadline: ?std.Io.Timestamp) void {
         self.* = .{
             .runner = runner,
             .cancel_abort = cancel_abort,
+            .deadline = deadline,
             .gpa = runner.ctx.env.gpa,
         };
         self.done_queue = .init(&self.done_buf);
@@ -849,6 +862,11 @@ const ToolPool = struct {
     fn deinit(self: *ToolPool) void {
         const io = self.runner.ctx.env.io;
         if (self.active > 0) {
+            for (&self.slots, self.slot_used) |*slot, used| {
+                if (!used) continue;
+                slot.cancel.set(io);
+                if (slot.kind == .watch) slot.watched.cancel();
+            }
             if (self.cancel_abort) |abort| abort.set(io);
             self.group.cancel(io);
         } else {
@@ -857,12 +875,42 @@ const ToolPool = struct {
             };
         }
         for (&self.slots, self.slot_used) |*slot, used| {
-            if (used) slot.arena.deinit();
+            if (!used) continue;
+            if (slot.listened) {
+                self.runner.ctx.call.abort.unlisten(io, &slot.on_parent);
+                slot.listened = false;
+            }
+            slot.arena.deinit();
         }
         self.slot_used = @splat(false);
         self.active = 0;
         self.queued.deinit(self.runner.arena);
         self.* = undefined;
+    }
+
+    fn cancelToken(self: *ToolPool, token: u32) void {
+        const io = self.runner.ctx.env.io;
+        for (self.queued.items[self.queued_head..]) |*item| {
+            if (item.token == token) {
+                item.canceled = true;
+                if (item.payload == .watch) item.payload.watch.cancel();
+                return;
+            }
+        }
+        for (&self.slots, self.slot_used) |*slot, used| {
+            if (used and slot.token == token) {
+                slot.cancel.set(io);
+                if (slot.kind == .watch) slot.watched.cancel();
+                return;
+            }
+        }
+    }
+
+    fn attachSlotAbort(self: *ToolPool, slot: *PoolSlot) void {
+        slot.cancel = .{};
+        slot.on_parent = .{ .latch = &slot.cancel };
+        self.runner.ctx.call.abort.listen(self.runner.ctx.env.io, &slot.on_parent);
+        slot.listened = true;
     }
 
     fn step(self: *ToolPool, reply_arena: Allocator, submitted: []const PoolSubmit) Allocator.Error![]const PoolReply {
@@ -882,6 +930,7 @@ const ToolPool = struct {
                     .sleep => |seconds| .{ .sleep = seconds },
                     .model => |req| .{ .model = try dupeChatRequest(queue_arena, req) },
                     .watch => |watched| .{ .watch = watched },
+                    .dialog => |id| .{ .dialog = id },
                 },
             });
         }
@@ -911,7 +960,7 @@ const ToolPool = struct {
         while (self.queued_head < self.queued.items.len) {
             if (self.runner.ctx.call.restart) |rp| if (rp.didYield()) break;
             const item = self.queued.items[self.queued_head];
-            if (self.runner.ctx.call.abort.isSet()) {
+            if (item.canceled or self.runner.ctx.call.abort.isSet()) {
                 self.queued_head += 1;
                 try replies.append(reply_arena, .{
                     .token = item.token,
@@ -920,6 +969,7 @@ const ToolPool = struct {
                         .sleep => .{ .sleep = false },
                         .model => .{ .model = .{ .err = "interrupted" } },
                         .watch => .{ .watch = .aborted },
+                        .dialog => |id| .{ .dialog = .{ .id = id, .answer = .cancel, .canceled = true } },
                     },
                 });
                 continue;
@@ -961,6 +1011,7 @@ const ToolPool = struct {
                         .args_json = try slot_alloc.dupe(u8, call.args_json),
                         .arena = slot_arena,
                     };
+                    self.attachSlotAbort(&self.slots[idx]);
                     self.slot_used[idx] = true;
                     self.active += 1;
                     const task_args = .{ self, idx };
@@ -989,6 +1040,7 @@ const ToolPool = struct {
                         .sleep_seconds = seconds,
                         .arena = .init(gpa),
                     };
+                    self.attachSlotAbort(&self.slots[idx]);
                     self.slot_used[idx] = true;
                     self.active += 1;
                     const task_args = .{ self, idx };
@@ -1005,6 +1057,7 @@ const ToolPool = struct {
                         .watched = watched,
                         .arena = .init(watched.gpa),
                     };
+                    self.attachSlotAbort(&self.slots[idx]);
                     self.slot_used[idx] = true;
                     self.active += 1;
                     const task_args = .{ self, idx };
@@ -1055,14 +1108,60 @@ const ToolPool = struct {
                     errdefer slot_arena.deinit();
                     var req = try dupeChatRequest(slot_arena.allocator(), raw_req);
                     req.agent = self.runner.ctx.env.metadata.agent_id;
-                    req.abort = self.runner.ctx.call.abort;
-                    req.cancel = null;
                     self.slots[idx] = .{
                         .token = item.token,
                         .kind = .model,
                         .model_req = req,
                         .arena = slot_arena,
                     };
+                    self.attachSlotAbort(&self.slots[idx]);
+                    self.slots[idx].model_req.abort = &self.slots[idx].cancel;
+                    self.slots[idx].model_req.cancel = null;
+                    self.slot_used[idx] = true;
+                    self.active += 1;
+                    const task_args = .{ self, idx };
+                    self.group.concurrent(self.runner.ctx.env.io, runPoolSlot, task_args) catch
+                        @call(.auto, runPoolSlot, task_args);
+                },
+                .dialog => |id| {
+                    if (!self.runner.hasOpenDialogId(id)) {
+                        self.queued_head += 1;
+                        try replies.append(reply_arena, .{
+                            .token = item.token,
+                            .payload = .{ .dialog = .{
+                                .id = id,
+                                .answer = .cancel,
+                                .canceled = false,
+                            } },
+                        });
+                        continue;
+                    }
+                    const gpa = self.gpa orelse {
+                        self.queued_head += 1;
+                        const answer: dialogs.Answer = if (self.runner.ctx.runtime) |rt|
+                            try rt.dialogWait(reply_arena, id, self.runner.ctx.call.abort, self.deadline)
+                        else
+                            .cancel;
+                        try replies.append(reply_arena, .{
+                            .token = item.token,
+                            .payload = .{ .dialog = .{
+                                .id = id,
+                                .answer = answer,
+                                .canceled = self.runner.ctx.call.abort.isSet(),
+                            } },
+                        });
+                        break;
+                    };
+                    if (self.active >= max_concurrent_calls) break;
+                    const idx = self.findFreeSlot();
+                    self.queued_head += 1;
+                    self.slots[idx] = .{
+                        .token = item.token,
+                        .kind = .dialog,
+                        .dialog_id = id,
+                        .arena = .init(gpa),
+                    };
+                    self.attachSlotAbort(&self.slots[idx]);
                     self.slot_used[idx] = true;
                     self.active += 1;
                     const task_args = .{ self, idx };
@@ -1085,6 +1184,10 @@ const ToolPool = struct {
             std.debug.assert(self.slot_used[idx]);
             const slot = &self.slots[idx];
             defer {
+                if (slot.listened) {
+                    self.runner.ctx.call.abort.unlisten(self.runner.ctx.env.io, &slot.on_parent);
+                    slot.listened = false;
+                }
                 slot.arena.deinit();
                 self.slot_used[idx] = false;
                 self.active -= 1;
@@ -1106,6 +1209,17 @@ const ToolPool = struct {
                     const duped = try owned.dupe(reply_arena, slot.watch_step);
                     try replies.append(reply_arena, .{ .token = slot.token, .payload = .{ .watch = duped } });
                 },
+                .dialog => {
+                    const duped = try slot.dialog_answer.dupe(reply_arena);
+                    try replies.append(reply_arena, .{
+                        .token = slot.token,
+                        .payload = .{ .dialog = .{
+                            .id = slot.dialog_id,
+                            .answer = duped,
+                            .canceled = slot.cancel.isSet(),
+                        } },
+                    });
+                },
             }
         }
     }
@@ -1125,6 +1239,7 @@ fn runPoolSlot(pool: *ToolPool, idx: u8) void {
         .tool => {
             var ctx = pool.runner.ctx;
             ctx.call.callback = null;
+            ctx.call.abort = &slot.cancel;
             slot.result = executeNestedCall(
                 ctx,
                 slot.arena.allocator(),
@@ -1141,7 +1256,7 @@ fn runPoolSlot(pool: *ToolPool, idx: u8) void {
             slot.sleep_ok = sleepAtRestartPoint(
                 io,
                 slot.sleep_seconds,
-                pool.runner.ctx.call.abort,
+                &slot.cancel,
                 pool.runner.ctx.call.restart,
             );
         },
@@ -1155,6 +1270,16 @@ fn runPoolSlot(pool: *ToolPool, idx: u8) void {
                 pool.done_queue.putOneUncancelable(io, idx) catch unreachable;
                 return;
             };
+        },
+        .dialog => {
+            slot.dialog_answer = if (pool.runner.ctx.runtime) |rt|
+                rt.dialogWait(slot.arena.allocator(), slot.dialog_id, &slot.cancel, pool.deadline) catch {
+                    slot.oom = true;
+                    pool.done_queue.putOneUncancelable(io, idx) catch unreachable;
+                    return;
+                }
+            else
+                .cancel;
         },
     }
     pool.done_queue.putOneUncancelable(io, idx) catch unreachable;
@@ -1183,6 +1308,21 @@ const Runner = struct {
     open_dialogs_ref: i32 = lua.c.LUA_NOREF,
     open_dialog_ids: std.ArrayList(u32) = .empty,
     watched: WatchedCall.List = .{},
+    pool: ?*ToolPool = null,
+    run_root_ref: i32 = lua.c.LUA_NOREF,
+    managed_ref: i32 = lua.c.LUA_NOREF,
+    error_thread: ?lua.State = null,
+    error_thread_ref: i32 = lua.c.LUA_NOREF,
+
+    fn isManagedThread(self: *const Runner, state: lua.State) bool {
+        if (self.managed_ref == lua.c.LUA_NOREF) return false;
+        if (lua.c.lua_checkstack(state, 2) == 0) return false;
+        _ = lua.c.lua_rawgeti(state, lua.c.LUA_REGISTRYINDEX, self.managed_ref);
+        _ = lua.c.lua_pushthread(state);
+        const ty = lua.c.lua_rawget(state, -2);
+        lua.c.lua_pop(state, 2);
+        return ty == lua.c.LUA_TTABLE;
+    }
 
     fn closeOpenDialogs(self: *Runner) void {
         if (self.ctx.runtime) |rt| {
@@ -1320,138 +1460,523 @@ const Runner = struct {
         lua.c.lua_setfield(state, -2, "refresh");
         lua.c.lua_setfield(state, -2, "catalog");
 
-        const parallel_src =
-            \\local tool_tag, sleep_tag, model_tag, watch_tag, spawn_tag, step_pool = ...
-            \\local select, type, error, tostring, pcall, setmetatable =
-            \\  select, type, error, tostring, pcall, setmetatable
+        const async_src =
+            \\local tool_tag, sleep_tag, model_tag, watch_tag, dialog_tag, op_tag, cancel_tag,
+            \\  step_pool, cancel_pool, set_err_thread = ...
+            \\local select, type, error, tostring, pcall, pairs, setmetatable =
+            \\  select, type, error, tostring, pcall, pairs, setmetatable
             \\local unpack = table.unpack
-            \\local create, resume, status, running, yield =
-            \\  coroutine.create, coroutine.resume, coroutine.status, coroutine.running, coroutine.yield
+            \\local create, resume, status, running, yield, isyieldable, co_close =
+            \\  coroutine.create, coroutine.resume, coroutine.status, coroutine.running,
+            \\  coroutine.yield, coroutine.isyieldable, coroutine.close
+            \\local max_live_tasks = 256
+            \\local max_sleep_seconds = 1e9
             \\local managed = setmetatable({}, { __mode = "k" })
+            \\local tasks_by_handle = setmetatable({}, { __mode = "k" })
             \\local next_token = 0
+            \\
             \\local function error_text(val)
             \\  local ok, text = pcall(tostring, val)
             \\  if ok then return text end
             \\  return "<" .. type(val) .. ">"
             \\end
-            \\return function(...)
+            \\
+            \\local function is_descendant(task, ancestor)
+            \\  local cur = task.parent
+            \\  while cur do
+            \\    if cur == ancestor then return true end
+            \\    cur = cur.parent
+            \\  end
+            \\  return false
+            \\end
+            \\
+            \\local cancel_task
+            \\
+            \\local function task_done(self)
+            \\  local target = tasks_by_handle[self]
+            \\  if not target then error("task:done: expected a jig.Task", 2) end
+            \\  return target.phase == "done"
+            \\end
+            \\
+            \\local function task_cancel(self)
+            \\  local target = tasks_by_handle[self]
+            \\  if not target then error("task:cancel: expected a jig.Task", 2) end
+            \\  cancel_task(target)
+            \\end
+            \\
+            \\local function push_outcome(target)
+            \\  if target.ok then
+            \\    return true, unpack(target.results, 1, target.results.n)
+            \\  end
+            \\  return false, target.err
+            \\end
+            \\
+            \\local function task_wait(self)
+            \\  local target = tasks_by_handle[self]
+            \\  if not target then error("task:wait: expected a jig.Task", 2) end
+            \\  local cur = managed[running()]
+            \\  if not cur or not isyieldable() then error("task:wait: cannot wait here", 2) end
+            \\  if cur.canceled then error("canceled", 0) end
+            \\  if target == cur then error("task:wait: cannot wait on self", 2) end
+            \\  if target.phase == "done" then return push_outcome(target) end
+            \\  local ok, err = yield(op_tag, "wait", target)
+            \\  if not ok then error(err, 0) end
+            \\  return push_outcome(target)
+            \\end
+            \\
+            \\local function task_close(self)
+            \\  local target = tasks_by_handle[self]
+            \\  if not target or target.phase == "done" then return end
+            \\  cancel_task(target)
+            \\  if target.phase == "done" then return end
+            \\  local cur = managed[running()]
+            \\  if not cur or not isyieldable() or target == cur then return end
+            \\  local desc = is_descendant(target, cur)
+            \\  if cur.canceled and not desc then return end
+            \\  yield(op_tag, "close", target, desc)
+            \\end
+            \\
+            \\local task_mt = {
+            \\  __index = { wait = task_wait, cancel = task_cancel, done = task_done },
+            \\  __close = task_close,
+            \\}
+            \\
+            \\local async_tbl = {}
+            \\
+            \\function async_tbl.start(fn)
+            \\  if type(fn) ~= "function" then
+            \\    error("jig.async.start expects a function", 2)
+            \\  end
+            \\  local cur = managed[running()]
+            \\  if not cur or not isyieldable() then
+            \\    error("jig.async.start: cannot wait here", 2)
+            \\  end
+            \\  if cur.canceled then error("canceled", 0) end
+            \\  local ok, res = yield(op_tag, "start", fn)
+            \\  if not ok then error(res, 2) end
+            \\  if cur.canceled then error("canceled", 0) end
+            \\  return res
+            \\end
+            \\
+            \\function async_tbl.waitany(...)
             \\  local n = select("#", ...)
-            \\  local fns = {}
+            \\  if n == 0 then
+            \\    error("jig.async.waitany expects at least one task", 2)
+            \\  end
+            \\  local cur = managed[running()]
+            \\  if not cur or not isyieldable() then
+            \\    error("jig.async.waitany: cannot wait here", 2)
+            \\  end
+            \\  if cur.canceled then error("canceled", 0) end
+            \\  local targets = {}
+            \\  local first_done = nil
             \\  for i = 1, n do
-            \\    local fn = select(i, ...)
-            \\    if type(fn) ~= "function" then
-            \\      error("jig.parallel expects function arguments", 2)
-            \\    end
-            \\    fns[i] = fn
+            \\    local h = select(i, ...)
+            \\    local t = tasks_by_handle[h]
+            \\    if not t then error("jig.async.waitany expects task arguments", 2) end
+            \\    if t == cur then error("jig.async.waitany: cannot wait on self", 2) end
+            \\    if t.phase == "done" and not first_done then first_done = h end
+            \\    targets[i] = t
             \\  end
-            \\  if n == 0 then return {}, {} end
-            \\  if managed[running()] then
-            \\    return yield(spawn_tag, fns)
-            \\  end
-            \\  local root = { results = {}, errors = {}, remaining = n }
+            \\  if first_done then return first_done end
+            \\  local ok, winner = yield(op_tag, "waitany", targets)
+            \\  if not ok then error(winner, 0) end
+            \\  return winner
+            \\end
+            \\
+            \\local function run_root(script_fn)
             \\  local ready = {}
             \\  local ready_head, ready_tail = 1, 0
-            \\  local waiting = {}
+            \\  local waiting_pool = {}
+            \\  local waiting_tasks = {}
+            \\  local all_tasks = {}
             \\  local inflight = 0
+            \\  local live_tasks = 0
+            \\  local submit = {}
+            \\  local root_task
+            \\
             \\  local function enqueue(task)
+            \\    task.phase = "ready"
             \\    ready_tail = ready_tail + 1
             \\    ready[ready_tail] = task
             \\  end
-            \\  local function finish_task(task)
+            \\
+            \\  local function wrap_child(fn)
+            \\    return function()
+            \\      local function pack_child(ok, ...)
+            \\        if ok then
+            \\          return true, { n = select("#", ...), ... }
+            \\        end
+            \\        return false, ...
+            \\      end
+            \\      return pack_child(pcall(fn))
+            \\    end
+            \\  end
+            \\
+            \\  local function make_task(fn, parent)
+            \\    local co = create(parent and wrap_child(fn) or fn)
+            \\    local handle = setmetatable({}, task_mt)
+            \\    local task = {
+            \\      handle = handle,
+            \\      co = co,
+            \\      parent = parent,
+            \\      children = {},
+            \\      child_count = 0,
+            \\      phase = "ready",
+            \\      started = false,
+            \\      token = nil,
+            \\      canceled = false,
+            \\      ok = false,
+            \\      results = nil,
+            \\      err = nil,
+            \\      raw_err = nil,
+            \\      resume_args = nil,
+            \\      resume_n = 0,
+            \\      awaiting = nil,
+            \\    }
+            \\    tasks_by_handle[handle] = task
+            \\    managed[co] = task
+            \\    all_tasks[task] = true
+            \\    return task
+            \\  end
+            \\
+            \\  local complete_task
+            \\  local finish_lua
+            \\
+            \\  cancel_task = function(task)
+            \\    if task.phase == "done" or task.canceled then return end
+            \\    task.canceled = true
+            \\    if task.phase == "pool" and task.token then
+            \\      cancel_pool(task.token)
+            \\    end
+            \\    for child in pairs(task.children) do
+            \\      cancel_task(child)
+            \\    end
+            \\    if task.phase == "awaiting" and task.awaiting and not task.awaiting.ignore_cancel then
+            \\      waiting_tasks[task] = nil
+            \\      task.awaiting = nil
+            \\      task.resume_args = { false, "canceled" }
+            \\      task.resume_n = 2
+            \\      enqueue(task)
+            \\    end
+            \\  end
+            \\
+            \\  complete_task = function(task)
+            \\    if task.canceled and task ~= root_task then
+            \\      task.ok = false
+            \\      task.err = "canceled"
+            \\      task.results = nil
+            \\    end
+            \\    task.phase = "done"
+            \\    all_tasks[task] = nil
+            \\    local to_wake = {}
+            \\    for waiter in pairs(waiting_tasks) do
+            \\      local aw = waiter.awaiting
+            \\      if aw then
+            \\        for i = 1, #aw.targets do
+            \\          if aw.targets[i] == task then
+            \\            to_wake[#to_wake + 1] = waiter
+            \\            break
+            \\          end
+            \\        end
+            \\      end
+            \\    end
+            \\    for i = 1, #to_wake do
+            \\      local waiter = to_wake[i]
+            \\      waiting_tasks[waiter] = nil
+            \\      waiter.awaiting = nil
+            \\      waiter.resume_args = { true, task.handle }
+            \\      waiter.resume_n = 2
+            \\      enqueue(waiter)
+            \\    end
+            \\    local p = task.parent
+            \\    if p then
+            \\      live_tasks = live_tasks - 1
+            \\      p.children[task] = nil
+            \\      p.child_count = p.child_count - 1
+            \\      if p.phase == "draining" and p.child_count == 0 then
+            \\        complete_task(p)
+            \\      end
+            \\    end
+            \\  end
+            \\
+            \\  finish_lua = function(task, ok, value, raw_err)
             \\    managed[task.co] = nil
-            \\    local group = task.group
-            \\    group.remaining = group.remaining - 1
-            \\    if group.remaining == 0 and group.parent then
-            \\      local parent = group.parent
-            \\      parent.args = { group.results, group.errors }
-            \\      parent.n = 2
-            \\      enqueue(parent)
+            \\    task.ok = ok
+            \\    if ok then
+            \\      task.results = value
+            \\    else
+            \\      task.err = value
+            \\      task.raw_err = raw_err
+            \\    end
+            \\    if task.child_count > 0 then
+            \\      task.phase = "draining"
+            \\      for child in pairs(task.children) do
+            \\        cancel_task(child)
+            \\      end
+            \\      if task.phase == "draining" and task.child_count == 0 then
+            \\        complete_task(task)
+            \\      end
+            \\    else
+            \\      complete_task(task)
             \\    end
             \\  end
-            \\  local function add_group(group, group_fns)
-            \\    for i = 1, #group_fns do
-            \\      local co = create(group_fns[i])
-            \\      managed[co] = true
-            \\      enqueue({ co = co, group = group, index = i, args = {}, n = 0 })
+            \\
+            \\  local function submit_pool(task, entry)
+            \\    if task.canceled and task ~= root_task then
+            \\      task.resume_args = { cancel_tag }
+            \\      task.resume_n = 1
+            \\      enqueue(task)
+            \\      return
+            \\    end
+            \\    next_token = next_token + 1
+            \\    entry[1] = next_token
+            \\    waiting_pool[next_token] = task
+            \\    inflight = inflight + 1
+            \\    task.phase = "pool"
+            \\    task.token = next_token
+            \\    submit[#submit + 1] = entry
+            \\  end
+            \\
+            \\  local function resume_one(task)
+            \\    if task.canceled and not task.started and task ~= root_task then
+            \\      co_close(task.co)
+            \\      finish_lua(task, false, "canceled", nil)
+            \\      return
+            \\    end
+            \\    task.started = true
+            \\    task.phase = "running"
+            \\    local args = task.resume_args
+            \\    local n = task.resume_n
+            \\    task.resume_args = nil
+            \\    task.resume_n = 0
+            \\    local function handle(ok, ...)
+            \\      if not ok then
+            \\        local err = ...
+            \\        if task == root_task then
+            \\          finish_lua(task, false, error_text(err), err)
+            \\        else
+            \\          co_close(task.co)
+            \\          finish_lua(task, false, error_text(err), nil)
+            \\        end
+            \\        return
+            \\      end
+            \\      if status(task.co) == "dead" then
+            \\        if task == root_task then
+            \\          local count = select("#", ...)
+            \\          finish_lua(task, true, { n = count, ... }, nil)
+            \\        else
+            \\          local child_ok, child_val = ...
+            \\          if child_ok then
+            \\            finish_lua(task, true, child_val, nil)
+            \\          else
+            \\            finish_lua(task, false, error_text(child_val), nil)
+            \\          end
+            \\        end
+            \\        return
+            \\      end
+            \\      local a, b, c, d = ...
+            \\      if a == tool_tag and type(b) == "string" and type(c) == "string" then
+            \\        submit_pool(task, { 0, 0, b, c })
+            \\      elseif a == sleep_tag and type(b) == "number" and b == b and b >= 0 and b <= max_sleep_seconds then
+            \\        submit_pool(task, { 0, 1, b })
+            \\      elseif a == model_tag and type(b) == "table" then
+            \\        submit_pool(task, { 0, 2, b })
+            \\      elseif a == watch_tag and type(b) == "number" then
+            \\        submit_pool(task, { 0, 3, b })
+            \\      elseif a == dialog_tag and type(b) == "number" then
+            \\        submit_pool(task, { 0, 4, b })
+            \\      elseif a == op_tag then
+            \\        if b == "start" then
+            \\          if live_tasks >= max_live_tasks then
+            \\            task.resume_args = { false, "jig.async.start: too many live tasks" }
+            \\            task.resume_n = 2
+            \\            enqueue(task)
+            \\          else
+            \\            local child = make_task(c, task)
+            \\            live_tasks = live_tasks + 1
+            \\            task.children[child] = true
+            \\            task.child_count = task.child_count + 1
+            \\            enqueue(child)
+            \\            task.resume_args = { true, child.handle }
+            \\            task.resume_n = 2
+            \\            enqueue(task)
+            \\          end
+            \\        elseif b == "wait" then
+            \\          if task.canceled and task ~= root_task then
+            \\            task.resume_args = { false, "canceled" }
+            \\            task.resume_n = 2
+            \\            enqueue(task)
+            \\          elseif c.phase == "done" then
+            \\            task.resume_args = { true, c.handle }
+            \\            task.resume_n = 2
+            \\            enqueue(task)
+            \\          else
+            \\            task.phase = "awaiting"
+            \\            task.awaiting = { targets = { c }, ignore_cancel = false }
+            \\            waiting_tasks[task] = true
+            \\          end
+            \\        elseif b == "close" then
+            \\          if c.phase == "done" then
+            \\            task.resume_args = { true, c.handle }
+            \\            task.resume_n = 2
+            \\            enqueue(task)
+            \\          else
+            \\            task.phase = "awaiting"
+            \\            task.awaiting = { targets = { c }, ignore_cancel = d }
+            \\            waiting_tasks[task] = true
+            \\          end
+            \\        elseif b == "waitany" then
+            \\          if task.canceled and task ~= root_task then
+            \\            task.resume_args = { false, "canceled" }
+            \\            task.resume_n = 2
+            \\            enqueue(task)
+            \\          else
+            \\            local found = nil
+            \\            for i = 1, #c do
+            \\              if c[i].phase == "done" then
+            \\                found = c[i].handle
+            \\                break
+            \\              end
+            \\            end
+            \\            if found then
+            \\              task.resume_args = { true, found }
+            \\              task.resume_n = 2
+            \\              enqueue(task)
+            \\            else
+            \\              task.phase = "awaiting"
+            \\              task.awaiting = { targets = c, ignore_cancel = false }
+            \\              waiting_tasks[task] = true
+            \\            end
+            \\          end
+            \\        else
+            \\          if task == root_task then
+            \\            finish_lua(task, false, "cannot yield from top-level script",
+            \\              "cannot yield from top-level script")
+            \\          else
+            \\            co_close(task.co)
+            \\            finish_lua(task, false, "cannot yield inside jig.async", nil)
+            \\          end
+            \\        end
+            \\      else
+            \\        if task == root_task then
+            \\          finish_lua(task, false, "cannot yield from top-level script",
+            \\            "cannot yield from top-level script")
+            \\        else
+            \\          co_close(task.co)
+            \\          finish_lua(task, false, "cannot yield inside jig.async", nil)
+            \\        end
+            \\      end
+            \\    end
+            \\    if n > 0 then
+            \\      handle(resume(task.co, unpack(args, 1, n)))
+            \\    else
+            \\      handle(resume(task.co))
             \\    end
             \\  end
-            \\  add_group(root, fns)
+            \\
+            \\  root_task = make_task(script_fn, nil)
+            \\  enqueue(root_task)
             \\  while true do
-            \\    local submit = {}
             \\    while ready_head <= ready_tail do
             \\      local task = ready[ready_head]
             \\      ready[ready_head] = nil
             \\      ready_head = ready_head + 1
-            \\      local ok, a, b, c = resume(task.co, unpack(task.args, 1, task.n))
-            \\      task.args = nil
-            \\      task.n = 0
-            \\      if not ok then
-            \\        task.group.errors[task.index] = error_text(a)
-            \\        finish_task(task)
-            \\      elseif status(task.co) == "dead" then
-            \\        task.group.results[task.index] = a
-            \\        finish_task(task)
-            \\      elseif a == tool_tag then
-            \\        next_token = next_token + 1
-            \\        waiting[next_token] = task
-            \\        inflight = inflight + 1
-            \\        submit[#submit + 1] = { next_token, 0, b, c }
-            \\      elseif a == sleep_tag then
-            \\        next_token = next_token + 1
-            \\        waiting[next_token] = task
-            \\        inflight = inflight + 1
-            \\        submit[#submit + 1] = { next_token, 1, b }
-            \\      elseif a == model_tag then
-            \\        next_token = next_token + 1
-            \\        waiting[next_token] = task
-            \\        inflight = inflight + 1
-            \\        submit[#submit + 1] = { next_token, 2, b }
-            \\      elseif a == watch_tag then
-            \\        next_token = next_token + 1
-            \\        waiting[next_token] = task
-            \\        inflight = inflight + 1
-            \\        submit[#submit + 1] = { next_token, 3, b }
-            \\      elseif a == spawn_tag then
-            \\        local child_group = { parent = task, results = {}, errors = {}, remaining = #b }
-            \\        add_group(child_group, b)
-            \\      else
-            \\        task.group.errors[task.index] = "cannot yield inside jig.parallel"
-            \\        finish_task(task)
-            \\      end
+            \\      resume_one(task)
             \\    end
             \\    ready_head, ready_tail = 1, 0
-            \\    if inflight == 0 then break end
-            \\    local replies = step_pool(submit)
-            \\    for k = 1, #replies do
-            \\      local reply = replies[k]
-            \\      local token = reply[1]
-            \\      local task = waiting[token]
-            \\      if task then
-            \\        waiting[token] = nil
+            \\    local to_send = {}
+            \\    for i = 1, #submit do
+            \\      local entry = submit[i]
+            \\      local tok = entry[1]
+            \\      local t = waiting_pool[tok]
+            \\      if t and t.canceled then
+            \\        waiting_pool[tok] = nil
             \\        inflight = inflight - 1
-            \\        local nargs = reply[2]
-            \\        local args = {}
-            \\        for j = 1, nargs do args[j] = reply[j + 2] end
-            \\        task.args = args
-            \\        task.n = nargs
-            \\        enqueue(task)
+            \\        t.token = nil
+            \\        t.resume_args = { cancel_tag }
+            \\        t.resume_n = 1
+            \\        enqueue(t)
+            \\      elseif t then
+            \\        to_send[#to_send + 1] = entry
+            \\      end
+            \\    end
+            \\    submit = {}
+            \\    if ready_head <= ready_tail then
+            \\      if #to_send > 0 then
+            \\        for i = 1, #to_send do submit[#submit + 1] = to_send[i] end
+            \\      end
+            \\    else
+            \\      if inflight == 0 then break end
+            \\      local replies = step_pool(to_send)
+            \\      for k = 1, #replies do
+            \\        local reply = replies[k]
+            \\        local token = reply[1]
+            \\        local task = waiting_pool[token]
+            \\        if task then
+            \\          waiting_pool[token] = nil
+            \\          inflight = inflight - 1
+            \\          task.token = nil
+            \\          if task.canceled and task ~= root_task then
+            \\            task.resume_args = { cancel_tag }
+            \\            task.resume_n = 1
+            \\            enqueue(task)
+            \\          else
+            \\            local nargs = reply[2]
+            \\            local args = {}
+            \\            for j = 1, nargs do args[j] = reply[j + 2] end
+            \\            task.resume_args = args
+            \\            task.resume_n = nargs
+            \\            enqueue(task)
+            \\          end
+            \\        end
             \\      end
             \\    end
             \\  end
-            \\  return root.results, root.errors
+            \\  if root_task.phase ~= "done" then
+            \\    for task in pairs(all_tasks) do
+            \\      if task ~= root_task and task.phase ~= "done" then
+            \\        managed[task.co] = nil
+            \\        co_close(task.co)
+            \\        task.phase = "done"
+            \\      end
+            \\    end
+            \\    managed[root_task.co] = nil
+            \\    co_close(root_task.co)
+            \\    error("deadlock: all tasks are waiting on each other", 0)
+            \\  end
+            \\  if root_task.ok then
+            \\    return unpack(root_task.results, 1, root_task.results.n)
+            \\  end
+            \\  set_err_thread(root_task.co)
+            \\  error(root_task.raw_err ~= nil and root_task.raw_err or root_task.err, 0)
             \\end
+            \\
+            \\return async_tbl, task_cancel, task_close, run_root, managed
         ;
-        if (lua.c.luaL_loadbufferx(state, parallel_src, parallel_src.len, "=jig", "t") != lua.c.LUA_OK) {
+        if (lua.c.luaL_loadbufferx(state, async_src, async_src.len, "=jig", "t") != lua.c.LUA_OK) {
             _ = lua.c.lua_error(state);
         }
         lua.c.lua_pushlightuserdata(state, &tool_call_tag);
         lua.c.lua_pushlightuserdata(state, &sleep_call_tag);
         lua.c.lua_pushlightuserdata(state, &model_call_tag);
         lua.c.lua_pushlightuserdata(state, &watch_call_tag);
-        lua.c.lua_pushlightuserdata(state, &parallel_spawn_tag);
+        lua.c.lua_pushlightuserdata(state, &dialog_wait_tag);
+        lua.c.lua_pushlightuserdata(state, &async_op_tag);
+        lua.c.lua_pushlightuserdata(state, &pool_canceled_tag);
         lua.c.lua_pushcclosure(state, luaBatchCall, 0);
-        lua.c.lua_callk(state, 6, 1, 0, null);
-        lua.c.lua_setfield(state, -2, "parallel");
+        lua.c.lua_pushlightuserdata(state, self);
+        lua.c.lua_pushcclosure(state, luaCancelPool, 1);
+        lua.c.lua_pushlightuserdata(state, self);
+        lua.c.lua_pushcclosure(state, luaSetErrorThread, 1);
+        lua.c.lua_callk(state, 10, 5, 0, null);
+        self.managed_ref = lua.c.luaL_ref(state, lua.c.LUA_REGISTRYINDEX);
+        self.run_root_ref = lua.c.luaL_ref(state, lua.c.LUA_REGISTRYINDEX);
+        lua.c.lua_pushlightuserdata(state, self);
+        lua.c.lua_pushcclosure(state, luaTimeSleep, 1);
+        lua.c.lua_rotate(state, -3, 1);
+        library.installAsyncCombinators(state);
+        lua.c.lua_setfield(state, -2, "async");
 
         lua.c.lua_setglobal(state, "jig");
     }
@@ -1462,6 +1987,9 @@ const Runner = struct {
             return lua.raise(state, "jig.models.text cannot run inside a C callback such as table.sort", .{});
         }
         const self = fromUpvalue(state);
+        if (!self.isManagedThread(state)) {
+            return lua.raise(state, "jig.models.text: cannot wait here", .{});
+        }
         _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         _ = library.parseModelTextRequest(state, 1, self.scratch.allocator());
         lua.c.lua_settop(state, 1);
@@ -1470,7 +1998,13 @@ const Runner = struct {
         return lua.c.lua_yieldk(state, 2, 0, afterModelYield);
     }
 
-    fn afterModelYield(_: ?lua.State, _: c_int, _: lua.c.lua_KContext) callconv(.c) c_int {
+    fn afterModelYield(raw: ?lua.State, _: c_int, _: lua.c.lua_KContext) callconv(.c) c_int {
+        const state = raw orelse return 0;
+        if (lua.c.lua_gettop(state) >= 1 and lua.c.lua_type(state, -1) == lua.c.LUA_TLIGHTUSERDATA and
+            lua.c.lua_touserdata(state, -1) == @as(*anyopaque, &pool_canceled_tag))
+        {
+            return lua.raise(state, "canceled", .{});
+        }
         return 2;
     }
 
@@ -1560,12 +2094,13 @@ const Runner = struct {
         lua.c.lua_setfield(state, -2, "close");
 
         const wait_src =
-            \\local check_open, wait_tag = ...
-            \\local yield = coroutine.yield
+            \\local check_open, wait_tag, cancel_tag = ...
+            \\local yield, error = coroutine.yield, error
             \\return function(self)
             \\  local id = check_open(self)
             \\  if not id then return nil end
             \\  local ans, fn, ctx = yield(wait_tag, id)
+            \\  if ans == cancel_tag then error("canceled", 0) end
             \\  if fn then fn(ctx, ans) end
             \\  return ans
             \\end
@@ -1576,7 +2111,8 @@ const Runner = struct {
         lua.c.lua_pushlightuserdata(state, self);
         lua.c.lua_pushcclosure(state, luaDialogCheckOpen, 1);
         lua.c.lua_pushlightuserdata(state, &dialog_wait_tag);
-        lua.c.lua_callk(state, 2, 1, 0, null);
+        lua.c.lua_pushlightuserdata(state, &pool_canceled_tag);
+        lua.c.lua_callk(state, 3, 1, 0, null);
         lua.c.lua_setfield(state, -2, "wait");
         lua.c.lua_setfield(state, -2, "__index");
         lua.c.lua_settop(state, -2);
@@ -1722,6 +2258,9 @@ const Runner = struct {
     fn luaDialogCheckOpen(raw: ?lua.State) callconv(.c) c_int {
         const state = raw.?;
         const self = fromUpvalue(state);
+        if (lua.c.lua_isyieldable(state) == 0 or !self.isManagedThread(state)) {
+            return lua.raise(state, "dialog:wait: cannot wait here", .{});
+        }
         const id = lua_ui.handleId(state, 1);
         if (id == 0 or !self.hasOpenDialogId(id)) {
             lua.c.lua_pushnil(state);
@@ -1945,13 +2484,23 @@ const Runner = struct {
         if (lua.c.lua_isyieldable(state) == 0) {
             return lua.raise(state, "jig.time.sleep cannot run inside a C callback such as table.sort", .{});
         }
+        const self = fromUpvalue(state);
+        if (!self.isManagedThread(state)) {
+            return lua.raise(state, "jig.time.sleep: cannot wait here", .{});
+        }
         lua.c.lua_settop(state, 0);
         lua.c.lua_pushlightuserdata(state, &sleep_call_tag);
         lua.c.lua_pushnumber(state, seconds);
         return lua.c.lua_yieldk(state, 2, 0, afterSleepYield);
     }
 
-    fn afterSleepYield(_: ?lua.State, _: c_int, _: lua.c.lua_KContext) callconv(.c) c_int {
+    fn afterSleepYield(raw: ?lua.State, _: c_int, _: lua.c.lua_KContext) callconv(.c) c_int {
+        const state = raw orelse return 0;
+        if (lua.c.lua_gettop(state) >= 1 and lua.c.lua_type(state, -1) == lua.c.LUA_TLIGHTUSERDATA and
+            lua.c.lua_touserdata(state, -1) == @as(*anyopaque, &pool_canceled_tag))
+        {
+            return lua.raise(state, "canceled", .{});
+        }
         return 1;
     }
 
@@ -2002,6 +2551,29 @@ const Runner = struct {
         }
         self.calls_made += 1;
         return library.pushPostResult(state, rt.send(call_arena, &post));
+    }
+
+    fn luaCancelPool(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw orelse return 0;
+        const self = fromUpvalue(state);
+        var is_int: c_int = 0;
+        const token = lua.c.lua_tointegerx(state, 1, &is_int);
+        if (is_int == 0 or token < 1 or token > std.math.maxInt(u32)) return 0;
+        if (self.pool) |pool| pool.cancelToken(@intCast(token));
+        return 0;
+    }
+
+    fn luaSetErrorThread(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw orelse return 0;
+        const self = fromUpvalue(state);
+        const co = lua.c.lua_tothread(state, 1) orelse return 0;
+        if (self.error_thread_ref != lua.c.LUA_NOREF) {
+            lua.c.luaL_unref(state, lua.c.LUA_REGISTRYINDEX, self.error_thread_ref);
+        }
+        lua.c.lua_pushvalue(state, 1);
+        self.error_thread_ref = lua.c.luaL_ref(state, lua.c.LUA_REGISTRYINDEX);
+        self.error_thread = co;
+        return 0;
     }
 
     fn luaBatchCall(raw: ?lua.State) callconv(.c) c_int {
@@ -2122,6 +2694,10 @@ const Runner = struct {
         if (lua.c.lua_isyieldable(state) == 0) {
             return lua.raise(state, "tool calls cannot run inside a C callback such as table.sort", .{});
         }
+        const self = fromUpvalue(state);
+        if (!self.isManagedThread(state)) {
+            return lua.raise(state, "tool calls: cannot wait here", .{});
+        }
         switch (lua.c.lua_type(state, 2)) {
             lua.c.LUA_TNONE, lua.c.LUA_TNIL => {},
             lua.c.LUA_TFUNCTION => {
@@ -2134,7 +2710,6 @@ const Runner = struct {
             },
             else => return lua.raise(state, "the callback must be a function", .{}),
         }
-        const self = fromUpvalue(state);
         const name = lua.string(state, lua.c.lua_upvalueindex(2)) orelse "";
         _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
         const args_json = encodeArgs(state, self.scratch.allocator());
@@ -2146,20 +2721,36 @@ const Runner = struct {
     }
 
     fn afterToolYield(raw: ?lua.State, _: c_int, _: lua.c.lua_KContext) callconv(.c) c_int {
-        return lua.c.lua_gettop(raw.?);
+        const state = raw orelse return 0;
+        const top = lua.c.lua_gettop(state);
+        if (top >= 1 and lua.c.lua_type(state, 1) == lua.c.LUA_TLIGHTUSERDATA and
+            lua.c.lua_touserdata(state, 1) == @as(*anyopaque, &pool_canceled_tag))
+        {
+            return lua.raise(state, "canceled", .{});
+        }
+        return top;
     }
 
     /// Pushes the Lua function that runs a tool call with a callback.
     fn pushWatchFunction(state: lua.State, self: *Runner) void {
         const source =
             \\local open, next_step, finish, cancel = ...
-            \\local pcall, error = pcall, error
+            \\local pcall, error, setmetatable = pcall, error, setmetatable
             \\return function(name, args, callback)
             \\  local id, problem = open(args, name)
             \\  if not id then return nil, problem end
+            \\  local done = false
+            \\  local guard <close> = setmetatable({}, {
+            \\    __close = function()
+            \\      if not done then cancel(id) end
+            \\    end,
+            \\  })
             \\  while true do
             \\    local ended, value, err = next_step(id)
-            \\    if ended then return value, err end
+            \\    if ended then
+            \\      done = true
+            \\      return value, err
+            \\    end
             \\    local ok, answer = pcall(callback, value)
             \\    if ok and answer ~= nil then
             \\      local encoded, reason = pcall(finish, answer, id)
@@ -2168,6 +2759,7 @@ const Runner = struct {
             \\      end
             \\    end
             \\    if not ok then
+            \\      done = true
             \\      cancel(id)
             \\      error(answer, 0)
             \\    end
@@ -2234,6 +2826,10 @@ const Runner = struct {
     /// and the result of the call.
     fn luaWatchNext(raw: ?lua.State) callconv(.c) c_int {
         const state = raw orelse return 0;
+        const self = fromUpvalue(state);
+        if (!self.isManagedThread(state)) {
+            return lua.raise(state, "tool calls: cannot wait here", .{});
+        }
         const id = lua.c.lua_tointegerx(state, 1, null);
         lua.c.lua_settop(state, 0);
         lua.c.lua_pushlightuserdata(state, &watch_call_tag);
@@ -2861,20 +3457,8 @@ fn pushWatchStep(state: lua.State, arena: Allocator, step: WatchedCall.Step) c_i
     }
 }
 
-const PushWatchStep = struct {
-    thread: lua.State,
-    arena: Allocator,
-    step: WatchedCall.Step,
-    count: c_int = 0,
-};
-
-fn pushWatchStepProtected(vm: *lua.Vm, payload: *PushWatchStep) void {
-    if (lua.c.lua_checkstack(payload.thread, 4) == 0) lua.raise(vm.state, "not enough stack space", .{});
-    payload.count = pushWatchStep(vm.state, payload.arena, payload.step);
-    lua.c.lua_xmove(vm.state, payload.thread, payload.count);
-}
-
 const PushPoolReplies = struct {
+    runner: *Runner,
     thread: lua.State,
     arena: Allocator,
     replies: []const PoolReply,
@@ -2882,7 +3466,7 @@ const PushPoolReplies = struct {
 
 fn pushPoolReplies(vm: *lua.Vm, payload: *PushPoolReplies) void {
     const state = vm.state;
-    if (lua.c.lua_checkstack(state, 8) == 0) lua.raise(state, "not enough stack space", .{});
+    if (lua.c.lua_checkstack(state, 16) == 0) lua.raise(state, "not enough stack space", .{});
     if (lua.c.lua_checkstack(payload.thread, 1) == 0) lua.raise(state, "not enough stack space", .{});
     lua.c.lua_createtable(state, @intCast(payload.replies.len), 0);
     for (payload.replies, 0..) |reply, index| {
@@ -2926,6 +3510,33 @@ fn pushPoolReplies(vm: *lua.Vm, payload: *PushPoolReplies) void {
                 while (index_in > 0) : (index_in -= 1) lua.c.lua_rawseti(state, table, index_in + 2);
                 lua.c.lua_pushinteger(state, count);
                 lua.c.lua_rawseti(state, table, 2);
+            },
+            .dialog => |d| {
+                lua.c.lua_createtable(state, 5, 0);
+                const table = lua.c.lua_gettop(state);
+                lua.c.lua_pushinteger(state, @intCast(reply.token));
+                lua.c.lua_rawseti(state, table, 1);
+                lua.c.lua_pushinteger(state, 3);
+                lua.c.lua_rawseti(state, table, 2);
+                if (!d.canceled) {
+                    payload.runner.removeOpenDialogId(d.id);
+                    _ = lua.c.lua_rawgeti(state, lua.c.LUA_REGISTRYINDEX, payload.runner.open_dialogs_ref);
+                    const open = lua.c.lua_gettop(state);
+                    if (lua.c.lua_rawgeti(state, open, d.id) == lua.c.LUA_TTABLE) {
+                        const entry = lua.c.lua_gettop(state);
+                        lua.c.lua_pushnil(state);
+                        lua.c.lua_rawseti(state, open, d.id);
+                        lua_ui.pushDialogAnswer(state, entry, d.answer);
+                        lua.c.lua_rawseti(state, table, 3);
+                        _ = lua.c.lua_getfield(state, entry, "fn");
+                        lua.c.lua_rawseti(state, table, 4);
+                        Runner.pushAgentMetadata(state, payload.runner.ctx.env.metadata);
+                        lua.c.lua_rawseti(state, table, 5);
+                        lua.c.lua_settop(state, table);
+                    } else {
+                        lua.c.lua_settop(state, table);
+                    }
+                }
             },
         }
         lua.c.lua_rawseti(state, -2, @intCast(index + 1));
@@ -2994,6 +3605,9 @@ fn readPoolSubmitProtected(vm: *lua.Vm, payload: *ReadPoolSubmit) void {
                 }
                 const seconds = lua.c.lua_tonumberx(state, -1, null);
                 lua.c.lua_settop(state, -3);
+                if (!std.math.isFinite(seconds) or seconds < 0 or seconds > 1e9) {
+                    lua.raise(state, "invalid batch sleep duration", .{});
+                }
                 slot.* = .{
                     .token = @intCast(token_val),
                     .payload = .{ .sleep = seconds },
@@ -3016,6 +3630,16 @@ fn readPoolSubmitProtected(vm: *lua.Vm, payload: *ReadPoolSubmit) void {
                     lua.raise(state, "invalid batch call", .{});
                 lua.c.lua_settop(state, -3);
                 slot.* = .{ .token = @intCast(token_val), .payload = .{ .watch = watched } };
+            },
+            4 => {
+                _ = lua.c.lua_rawgeti(state, -1, 3);
+                var id_ok: c_int = 0;
+                const raw_id = lua.c.lua_tointegerx(state, -1, &id_ok);
+                lua.c.lua_settop(state, -3);
+                if (id_ok == 0 or raw_id <= 0 or raw_id > std.math.maxInt(u32)) {
+                    lua.raise(state, "invalid batch dialog", .{});
+                }
+                slot.* = .{ .token = @intCast(token_val), .payload = .{ .dialog = @intCast(raw_id) } };
             },
             else => lua.raise(state, "invalid batch entry kind", .{}),
         }
@@ -3104,47 +3728,6 @@ fn collectOfferedTools(
         }
     }.lessThan);
     return list.items;
-}
-
-const PushResult = struct {
-    thread: lua.State,
-    arena: Allocator,
-    result: tools.Result,
-};
-
-fn pushToolResult(vm: *lua.Vm, payload: *PushResult) void {
-    const state = vm.state;
-    if (lua.c.lua_checkstack(state, 4) == 0) lua.raise(state, "not enough stack space", .{});
-    if (lua.c.lua_checkstack(payload.thread, 3) == 0) lua.raise(state, "not enough stack space", .{});
-    pushResult(state, payload.arena, payload.result);
-    lua.c.lua_xmove(state, payload.thread, 2);
-}
-
-const ReadModelReq = struct {
-    thread: lua.State,
-    arena: Allocator,
-    req: provider.ChatRequest = undefined,
-};
-
-fn readModelReqProtected(vm: *lua.Vm, payload: *ReadModelReq) void {
-    const state = vm.state;
-    if (lua.c.lua_checkstack(state, 4) == 0) lua.raise(state, "not enough stack space", .{});
-    lua.c.lua_xmove(payload.thread, state, 1);
-    payload.req = library.parseModelTextRequest(state, -1, payload.arena);
-    lua.c.lua_pop(state, 1);
-}
-
-const PushModelOutcome = struct {
-    thread: lua.State,
-    outcome: provider.ChatOutcome,
-};
-
-fn pushModelOutcomeProtected(vm: *lua.Vm, payload: *PushModelOutcome) void {
-    const state = vm.state;
-    if (lua.c.lua_checkstack(state, 4) == 0) lua.raise(state, "not enough stack space", .{});
-    if (lua.c.lua_checkstack(payload.thread, 2) == 0) lua.raise(state, "not enough stack space", .{});
-    library.pushChatOutcomePair(state, payload.outcome);
-    lua.c.lua_xmove(state, payload.thread, 2);
 }
 
 const Watchdog = struct {
@@ -3250,8 +3833,10 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
     defer runner.closeOpenDialogs();
     defer runner.watched.deinit(backing_gpa);
     var pool: ToolPool = undefined;
-    pool.init(&runner, if (watch != null) &child_abort else null);
+    pool.init(&runner, if (watch != null) &child_abort else null, deadline);
     defer pool.deinit();
+    runner.pool = &pool;
+    defer runner.pool = null;
     runner.install(vm) catch {
         const msg = try arena.dupe(u8, lua.string(vm.main, -1) orelse "failed to initialize lua VM");
         lua.c.lua_settop(vm.main, 0);
@@ -3265,12 +3850,13 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
     };
     defer vm.release(thread);
 
+    _ = lua.c.lua_rawgeti(thread.state, lua.c.LUA_REGISTRYINDEX, runner.run_root_ref);
     if (lua.c.luaL_loadbufferx(thread.state, runner.script.ptr, runner.script.len, "=script", "t") != lua.c.LUA_OK) {
         const msg = try arena.dupe(u8, lua.string(thread.state, -1) orelse "syntax error");
         return .{ .text = msg, .is_error = true };
     }
 
-    var resume_args: c_int = 0;
+    var resume_args: c_int = 1;
     while (true) {
         switch (vm.resumeRaw(thread, resume_args)) {
             .finished => |count| {
@@ -3298,103 +3884,11 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                 return .{ .text = try runner.finishOutput(), .rest = try runner.unshown(ret_buf.items) };
             },
             .yielded => |yielded| {
-                const is_tool_call = yielded == 3 and
-                    lua.c.lua_type(thread.state, -3) == lua.c.LUA_TLIGHTUSERDATA and
-                    lua.c.lua_touserdata(thread.state, -3) == @as(*anyopaque, &tool_call_tag) and
-                    lua.c.lua_type(thread.state, -2) == lua.c.LUA_TSTRING and
-                    lua.c.lua_type(thread.state, -1) == lua.c.LUA_TSTRING;
-                const is_sleep_call = yielded == 2 and
-                    lua.c.lua_type(thread.state, -2) == lua.c.LUA_TLIGHTUSERDATA and
-                    lua.c.lua_touserdata(thread.state, -2) == @as(*anyopaque, &sleep_call_tag) and
-                    lua.c.lua_type(thread.state, -1) == lua.c.LUA_TNUMBER;
-                const is_model_call = yielded == 2 and
-                    lua.c.lua_type(thread.state, -2) == lua.c.LUA_TLIGHTUSERDATA and
-                    lua.c.lua_touserdata(thread.state, -2) == @as(*anyopaque, &model_call_tag) and
-                    lua.c.lua_type(thread.state, -1) == lua.c.LUA_TTABLE;
                 const is_batch_call = yielded == 2 and
                     lua.c.lua_type(thread.state, -2) == lua.c.LUA_TLIGHTUSERDATA and
                     lua.c.lua_touserdata(thread.state, -2) == @as(*anyopaque, &batch_call_tag) and
                     lua.c.lua_type(thread.state, -1) == lua.c.LUA_TTABLE;
-                const is_dialog_wait = yielded == 2 and
-                    lua.c.lua_type(thread.state, -2) == lua.c.LUA_TLIGHTUSERDATA and
-                    lua.c.lua_touserdata(thread.state, -2) == @as(*anyopaque, &dialog_wait_tag) and
-                    lua.c.lua_type(thread.state, -1) == lua.c.LUA_TNUMBER;
-                const is_watch_call = yielded == 2 and
-                    lua.c.lua_type(thread.state, -2) == lua.c.LUA_TLIGHTUSERDATA and
-                    lua.c.lua_touserdata(thread.state, -2) == @as(*anyopaque, &watch_call_tag);
-                if (is_watch_call) {
-                    const watched = runner.watchedAt(thread.state, -1) orelse
-                        return failScript(vm, &runner, thread.state, "cannot yield from top-level script");
-                    lua.c.lua_settop(thread.state, -3);
-                    var call_scratch: std.heap.ArenaAllocator = .init(backing_gpa);
-                    defer call_scratch.deinit();
-                    const call_alloc = call_scratch.allocator();
-                    const step = try watched.next(call_alloc, run_ctx.call.restart);
-                    if (stopMessage(ctx.call.abort, vm.stopped, &timed_out, deadline, ctx.env.io)) |reason| {
-                        return failScript(vm, &runner, thread.state, reason);
-                    }
-                    if (run_ctx.call.restart) |rp| if (rp.didYield()) {
-                        return yieldScriptForRestart(&runner);
-                    };
-                    var payload: PushWatchStep = .{ .thread = thread.state, .arena = call_alloc, .step = step };
-                    vm.protect(PushWatchStep, pushWatchStepProtected, &payload) catch {
-                        return failProtected(vm, &runner, thread.state);
-                    };
-                    resume_args = payload.count;
-                } else if (is_tool_call) {
-                    var call_scratch: std.heap.ArenaAllocator = .init(backing_gpa);
-                    defer call_scratch.deinit();
-                    const call_alloc = call_scratch.allocator();
-
-                    const name = try call_alloc.dupe(u8, lua.string(thread.state, -2).?);
-                    const args_json = try call_alloc.dupe(u8, lua.string(thread.state, -1).?);
-                    lua.c.lua_settop(thread.state, -4);
-
-                    const result = try runner.runToolCall(call_alloc, name, args_json);
-                    if (stopMessage(ctx.call.abort, vm.stopped, &timed_out, deadline, ctx.env.io)) |reason| {
-                        return failScript(vm, &runner, thread.state, reason);
-                    }
-                    if (run_ctx.call.restart) |rp| if (rp.didYield()) {
-                        return yieldScriptForRestart(&runner);
-                    };
-                    var payload: PushResult = .{ .thread = thread.state, .arena = call_alloc, .result = result };
-                    vm.protect(PushResult, pushToolResult, &payload) catch {
-                        return failProtected(vm, &runner, thread.state);
-                    };
-                    resume_args = 2;
-                } else if (is_sleep_call) {
-                    const seconds = lua.c.lua_tonumberx(thread.state, -1, null);
-                    lua.c.lua_settop(thread.state, -3);
-                    const ok = sleepAtRestartPoint(run_ctx.env.io, seconds, run_ctx.call.abort, run_ctx.call.restart);
-                    if (stopMessage(ctx.call.abort, vm.stopped, &timed_out, deadline, ctx.env.io)) |reason| {
-                        return failScript(vm, &runner, thread.state, reason);
-                    }
-                    if (run_ctx.call.restart) |rp| if (rp.didYield()) {
-                        return yieldScriptForRestart(&runner);
-                    };
-                    lua.c.lua_pushboolean(thread.state, @intFromBool(ok));
-                    resume_args = 1;
-                } else if (is_model_call) {
-                    var call_scratch: std.heap.ArenaAllocator = .init(backing_gpa);
-                    defer call_scratch.deinit();
-                    const call_alloc = call_scratch.allocator();
-
-                    var read_req: ReadModelReq = .{ .thread = thread.state, .arena = call_alloc };
-                    vm.protect(ReadModelReq, readModelReqProtected, &read_req) catch {
-                        return failProtected(vm, &runner, thread.state);
-                    };
-                    lua.c.lua_settop(thread.state, -2);
-
-                    const outcome = try runner.runModelText(call_alloc, read_req.req);
-                    if (stopMessage(ctx.call.abort, vm.stopped, &timed_out, deadline, ctx.env.io)) |reason| {
-                        return failScript(vm, &runner, thread.state, reason);
-                    }
-                    var payload: PushModelOutcome = .{ .thread = thread.state, .outcome = outcome };
-                    vm.protect(PushModelOutcome, pushModelOutcomeProtected, &payload) catch {
-                        return failProtected(vm, &runner, thread.state);
-                    };
-                    resume_args = 2;
-                } else if (is_batch_call) {
+                if (is_batch_call) {
                     var step_scratch: std.heap.ArenaAllocator = .init(backing_gpa);
                     defer step_scratch.deinit();
                     const step_alloc = step_scratch.allocator();
@@ -3417,35 +3911,16 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                         try pool.drainActive(step_alloc);
                         return yieldScriptForRestart(&runner);
                     };
-                    var payload: PushPoolReplies = .{ .thread = thread.state, .arena = step_alloc, .replies = replies };
+                    var payload: PushPoolReplies = .{
+                        .runner = &runner,
+                        .thread = thread.state,
+                        .arena = step_alloc,
+                        .replies = replies,
+                    };
                     vm.protect(PushPoolReplies, pushPoolReplies, &payload) catch {
                         return failProtected(vm, &runner, thread.state);
                     };
                     resume_args = 1;
-                } else if (is_dialog_wait) {
-                    var is_int: c_int = 0;
-                    const raw = lua.c.lua_tointegerx(thread.state, -1, &is_int);
-                    lua.c.lua_settop(thread.state, -3);
-                    if (is_int == 0 or raw <= 0 or raw > std.math.maxInt(u32)) {
-                        return failScript(vm, &runner, thread.state, "cannot yield from top-level script");
-                    }
-                    const id: u32 = @intCast(raw);
-                    if (!runner.hasOpenDialogId(id)) {
-                        return failScript(vm, &runner, thread.state, "cannot yield from top-level script");
-                    }
-                    const early = try runDialogWaitStep(
-                        vm,
-                        &runner,
-                        thread.state,
-                        backing_gpa,
-                        id,
-                        ctx.call.abort,
-                        &timed_out,
-                        deadline,
-                        ctx.env.io,
-                    );
-                    if (early) |out| return out;
-                    resume_args = 3;
                 } else {
                     return failScript(vm, &runner, thread.state, "cannot yield from top-level script");
                 }
@@ -3467,77 +3942,6 @@ fn failProtected(vm: *lua.Vm, runner: *Runner, thread: lua.State) Allocator.Erro
     const msg = try runner.arena.dupe(u8, lua.string(vm.main, -1) orelse "lua error");
     lua.c.lua_settop(vm.main, 0);
     return failScript(vm, runner, thread, msg);
-}
-
-const PushDialogWait = struct {
-    runner: *Runner,
-    thread: lua.State,
-    id: u32,
-    answer: dialogs.Answer,
-};
-
-fn pushDialogWaitProtected(vm: *lua.Vm, payload: *PushDialogWait) void {
-    const state = vm.state;
-    if (lua.c.lua_checkstack(state, 16) == 0 or lua.c.lua_checkstack(payload.thread, 3) == 0) {
-        lua.outOfMemory(state);
-    }
-    const base = lua.c.lua_gettop(state);
-    _ = lua.c.lua_rawgeti(state, lua.c.LUA_REGISTRYINDEX, payload.runner.open_dialogs_ref);
-    const open = lua.c.lua_gettop(state);
-    if (lua.c.lua_rawgeti(state, open, payload.id) != lua.c.LUA_TTABLE) {
-        lua.c.lua_settop(state, base);
-        lua.c.lua_pushnil(state);
-        lua.c.lua_pushnil(state);
-        lua.c.lua_pushnil(state);
-        lua.c.lua_xmove(state, payload.thread, 3);
-        return;
-    }
-    const entry = lua.c.lua_gettop(state);
-    lua.c.lua_pushnil(state);
-    lua.c.lua_rawseti(state, open, payload.id);
-
-    lua_ui.pushDialogAnswer(state, entry, payload.answer);
-    _ = lua.c.lua_getfield(state, entry, "fn");
-    Runner.pushAgentMetadata(state, payload.runner.ctx.env.metadata);
-
-    lua.c.lua_xmove(state, payload.thread, 3);
-    lua.c.lua_settop(state, base);
-}
-
-fn runDialogWaitStep(
-    vm: *lua.Vm,
-    runner: *Runner,
-    thread: lua.State,
-    backing_gpa: Allocator,
-    id: u32,
-    abort: *const Latch,
-    timed_out: *const std.atomic.Value(bool),
-    deadline: ?std.Io.Timestamp,
-    io: std.Io,
-) Allocator.Error!?Output {
-    var wait_scratch: std.heap.ArenaAllocator = .init(backing_gpa);
-    defer wait_scratch.deinit();
-    const wait_alloc = wait_scratch.allocator();
-
-    const answer: dialogs.Answer = if (runner.ctx.runtime) |rt|
-        try rt.dialogWait(wait_alloc, id, runner.ctx.call.abort, deadline)
-    else
-        .cancel;
-    runner.removeOpenDialogId(id);
-
-    if (stopMessage(abort, vm.stopped, timed_out, deadline, io)) |reason| {
-        return try failScript(vm, runner, thread, reason);
-    }
-    var payload: PushDialogWait = .{
-        .runner = runner,
-        .thread = thread,
-        .id = id,
-        .answer = answer,
-    };
-    vm.protect(PushDialogWait, pushDialogWaitProtected, &payload) catch {
-        return try failProtected(vm, runner, thread);
-    };
-    return null;
 }
 
 fn isValidationError(text: []const u8) bool {
@@ -3712,9 +4116,10 @@ fn yieldScriptForRestart(runner: *Runner) Allocator.Error!Output {
 
 fn failScript(vm: *lua.Vm, runner: *Runner, thread: lua.State, message: []const u8) Allocator.Error!Output {
     const detailed = try suggestUnknownTool(runner.arena, runner.offered_tools, runner.script, message);
-    const problem = try formatError(vm, runner.arena, "", detailed, thread);
+    const trace_thread = runner.error_thread orelse thread;
+    const problem = try formatError(vm, runner.arena, "", detailed, trace_thread);
     const rest = try runner.unshown(problem);
-    const text = try formatError(vm, runner.arena, try runner.errorPrefix(), detailed, thread);
+    const text = try formatError(vm, runner.arena, try runner.errorPrefix(), detailed, trace_thread);
     return .{ .text = text, .rest = rest, .problem = problem, .is_error = true };
 }
 
@@ -4263,15 +4668,8 @@ test "lua tool enforces visibility, blocks forged tool yields, and survives manu
         \\assert(cm_text == "ok" and cm_err == nil)
         \\
         \\local co = coroutine.create(function() return jig.tools.cm_only{} end)
-        \\local ok, tag = coroutine.resume(co)
-        \\assert(ok and tag ~= nil)
-        \\local r_ok, r1, r2, r3 = coroutine.resume(co)
-        \\assert(r_ok and r1 == nil and r2 == nil and r3 == nil)
-        \\
-        \\local forged_text, forged_err = coroutine.yield(tag, "lua", '{"script":"return 1"}')
-        \\assert(forged_text == nil and forged_err:find("not available in lua", 1, true))
-        \\local cd_text, cd_err = coroutine.yield(tag, "cd", '{"path":"."}')
-        \\assert(cd_text == nil and cd_err:find("not available in lua", 1, true))
+        \\local ok, err = coroutine.resume(co)
+        \\assert(not ok and tostring(err):find("cannot wait here", 1, true), tostring(err))
         \\return "safe"
         ,
     }, .{});
@@ -4280,22 +4678,23 @@ test "lua tool enforces visibility, blocks forged tool yields, and survives manu
     try testing.expectEqualStrings("safe", res.text);
 }
 
-test "lua tool parallel handles malformed forged batch yields, shadowed globals, and nested parallel" {
+test "lua tool jig.async handles forged yields, shadowed globals, and nested tasks" {
     var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
     const path = try dir.write("f.txt", "hello\n");
 
     const nested_and_shadow = try dir.arena().print(
+        \\assert(jig.parallel == nil)
         \\select = nil
         \\type = nil
         \\coroutine = nil
         \\table = nil
-        \\local results, errors = jig.parallel(
+        \\local results, errors = jig.async.all(
         \\  function()
         \\    return jig.tools.read{{ path = "{s}" }}.content
         \\  end,
         \\  function()
-        \\    local inner_r, inner_e = jig.parallel(
+        \\    local inner_r, inner_e = jig.async.all(
         \\      function() return jig.tools.read{{ path = "{s}" }} end,
         \\      function() error("inner boom") end
         \\    )
@@ -4313,21 +4712,21 @@ test "lua tool parallel handles malformed forged batch yields, shadowed globals,
     try testing.expect(!res.is_error);
     try testing.expectEqualStrings("ok", res.text);
 
-    const forged_batch = dir.call("lua", .{
+    const forged_yield = dir.call("lua", .{
         .script =
         \\local co = coroutine.create(function()
-        \\  return jig.parallel(function() return jig.tools.read{ path = "x" } end)
+        \\  return jig.async.start(function() return 1 end)
         \\end)
-        \\local ok, batch_tag = coroutine.resume(co)
-        \\assert(ok and batch_tag ~= nil)
-        \\coroutine.yield(batch_tag, { 42 })
+        \\local ok, err = coroutine.resume(co)
+        \\assert(not ok and err:find("cannot wait here", 1, true), tostring(err))
+        \\coroutine.yield("forged")
         ,
     });
-    try testing.expect(forged_batch.is_error);
-    try testing.expect(std.mem.find(u8, forged_batch.text, "invalid batch entry") != null);
+    try testing.expect(forged_yield.is_error);
+    try testing.expect(std.mem.find(u8, forged_yield.text, "cannot yield from top-level script") != null);
 }
 
-test "lua tool parallel runs read-only calls concurrently and preserves result order" {
+test "lua tool jig.async.all runs read-only calls concurrently and preserves result order" {
     var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
 
@@ -4360,7 +4759,7 @@ test "lua tool parallel runs read-only calls concurrently and preserves result o
     ctx.runtime = .{ .tools = .{ .registry = &registry } };
 
     const script =
-        \\local results, errors = jig.parallel(
+        \\local results, errors = jig.async.all(
         \\  function()
         \\    local t, err = jig.tools.slow_read{ id = 1 }
         \\    assert(err == nil, tostring(err))
@@ -4391,14 +4790,14 @@ test "lua tool parallel runs read-only calls concurrently and preserves result o
     );
 }
 
-test "lua tool parallel isolates function errors and supports multi-step functions" {
+test "lua tool jig.async.all isolates function errors and supports multi-step functions" {
     var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
     const p1 = try dir.write("one.txt", "alpha\n");
     const p2 = try dir.write("two.txt", "beta\n");
 
     const script = try dir.arena().print(
-        \\local results, errors = jig.parallel(
+        \\local results, errors = jig.async.all(
         \\  function()
         \\    local a = assert(jig.tools.read{{ path = "{s}" }}).content
         \\    local b = assert(jig.tools.read{{ path = "{s}" }}).content
@@ -4422,7 +4821,7 @@ test "lua tool parallel isolates function errors and supports multi-step functio
     try testing.expectEqualStrings("alpha+beta,beta", result.text);
 }
 
-test "lua tool parallel runs mutating tools concurrently" {
+test "lua tool jig.async.all runs mutating tools concurrently" {
     var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
 
@@ -4461,7 +4860,7 @@ test "lua tool parallel runs mutating tools concurrently" {
     ctx.runtime = .{ .tools = .{ .registry = &registry } };
 
     const script =
-        \\local r, e = jig.parallel(
+        \\local r, e = jig.async.all(
         \\  function() return assert(jig.tools.mutate_a{}) end,
         \\  function() return assert(jig.tools.mutate_b{}) end
         \\)
@@ -4818,7 +5217,9 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
     });
 
     const desc = try describe(arena, offered, .{});
-    try testing.expect(std.mem.find(u8, desc, "jig.parallel") != null);
+    try testing.expect(std.mem.find(u8, desc, "jig.async") != null);
+    try testing.expect(std.mem.find(u8, desc, "jig.Task") != null);
+    try testing.expect(std.mem.find(u8, desc, "jig.parallel") == null);
     try testing.expect(std.mem.find(u8, desc, "jig.json") != null);
     try testing.expect(std.mem.find(u8, desc, "jig.catalog.search") != null);
     try testing.expect(std.mem.find(u8, desc, "jig.catalog.describe") != null);
@@ -4913,7 +5314,7 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
         "- jig.tools.alpha (1 tool)\n- jig.tools[\"cf-portal\"] (1 tool)\n- jig.tools.portal (300 tools)",
     ) != null);
     try testing.expect(std.mem.find(u8, many_desc, "portal.tool_0") == null);
-    try testing.expect(many_desc.len < 4800);
+    try testing.expect(many_desc.len < 5050);
 }
 
 test "lua tool description lists lua-eligible built-in tools and stays compact" {
@@ -4974,7 +5375,7 @@ test "lua tool description lists lua-eligible built-in tools and stays compact" 
     try testing.expect(std.mem.find(u8, custom_desc, "---@alias jig.result.dash-one") == null);
     try testing.expect(std.mem.find(u8, custom_desc, "---@alias jig.result.dash-two") == null);
     try testing.expect(std.mem.find(u8, desc, "Additional tools") == null);
-    try testing.expect(desc.len < 6600);
+    try testing.expect(desc.len < 6850);
 }
 
 test "catalog discovers, describes, lists, and filters lua-only tools" {
@@ -5778,7 +6179,7 @@ test "lua tool streams print live and avoids duplicating output in background jo
     try testing.expect(std.mem.find(u8, ret_inspected.output, "[output truncated: output limit reached]") != null);
 }
 
-test "lua tool parallel resumes fast coroutines without waiting for slower siblings" {
+test "lua tool jig.async resumes fast coroutines without waiting for slower siblings" {
     var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
 
@@ -5827,7 +6228,7 @@ test "lua tool parallel resumes fast coroutines without waiting for slower sibli
 
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
-        \\local results, errors = jig.parallel(
+        \\local results, errors = jig.async.all(
         \\  function()
         \\    local t, err = jig.tools.slow_step{}
         \\    assert(err == nil, tostring(err))
@@ -5848,7 +6249,7 @@ test "lua tool parallel resumes fast coroutines without waiting for slower sibli
     try testing.expectEqualStrings("slow-ok|fast-1+fast-2", result.text);
 }
 
-test "lua tool parallel shares concurrency pool across nested parallel and queues beyond 16 calls" {
+test "lua tool jig.async shares concurrency pool across nested tasks and queues beyond 16 calls" {
     var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
 
@@ -5903,13 +6304,12 @@ test "lua tool parallel shares concurrency pool across nested parallel and queue
     var ctx = dir.context();
     ctx.runtime = .{ .tools = .{ .registry = &registry } };
 
-    // Nested jig.parallel shares the pool with outer siblings (outer + 2 inner hit the 3-way barrier together).
     const nested_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
-        \\local r, e = jig.parallel(
+        \\local r, e = jig.async.all(
         \\  function() return assert(jig.tools.peer{ who = "outer" }) end,
         \\  function()
-        \\    local ir, ie = jig.parallel(
+        \\    local ir, ie = jig.async.all(
         \\      function() return assert(jig.tools.peer{ who = "inner1" }) end,
         \\      function() return assert(jig.tools.peer{ who = "inner2" }) end
         \\    )
@@ -5938,7 +6338,7 @@ test "lua tool parallel shares concurrency pool across nested parallel and queue
         \\    return jig.json.decode(t).i
         \\  end
         \\end
-        \\local r, e = jig.parallel(table.unpack(fns))
+        \\local r, e = jig.async.all(table.unpack(fns))
         \\for i = 1, 24 do
         \\  assert(e[i] == nil, tostring(e[i]))
         \\  assert(r[i] == i, "order mismatch at " .. i)
@@ -5952,7 +6352,7 @@ test "lua tool parallel shares concurrency pool across nested parallel and queue
     try testing.expect(tracker.peak.load(.acquire) <= max_concurrent_calls);
 }
 
-test "lua tool parallel aborts and joins in-flight workers on timeout and parent abort" {
+test "lua tool jig.async aborts and joins in-flight workers on timeout and parent abort" {
     var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
 
@@ -5998,7 +6398,7 @@ test "lua tool parallel aborts and joins in-flight workers on timeout and parent
 
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
-        \\jig.parallel(
+        \\jig.async.all(
         \\  function() return jig.tools.block{} end,
         \\  function() return jig.tools.block{} end
         \\)
@@ -6027,7 +6427,7 @@ test "lua tool parallel aborts and joins in-flight workers on timeout and parent
     timed_ctx.runtime = .{ .tools = .{ .registry = &timed_registry } };
     const timed_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
-        \\jig.parallel(
+        \\jig.async.all(
         \\  function() return jig.tools.block{} end,
         \\  function() return jig.tools.block{} end
         \\)
@@ -6043,12 +6443,12 @@ test "lua tool parallel aborts and joins in-flight workers on timeout and parent
     const bad_tostring = dir.call("lua", .{
         .script =
         \\local hostile = setmetatable({}, { __tostring = function() error("bad tostring") end })
-        \\local r1, e1 = jig.parallel(
+        \\local r1, e1 = jig.async.all(
         \\  function() error(hostile) end,
         \\  function() return "ok1" end
         \\)
         \\assert(e1[1] == "<table>" and r1[2] == "ok1")
-        \\local r2, e2 = jig.parallel(function() return "ok2" end)
+        \\local r2, e2 = jig.async.all(function() return "ok2" end)
         \\assert(e2[1] == nil and r2[1] == "ok2")
         \\return "clean"
         ,
@@ -6457,7 +6857,7 @@ test "lua tool exposes jig.time, jig.crypto, and jig.platform with parallel inte
         \\assert(jig.time.sleep(0) == true)
         \\-- Concurrent sleeps do not count against the 1-call tool budget.
         \\local t0 = jig.time.monotonic()
-        \\local res, errs = jig.parallel(
+        \\local res, errs = jig.async.all(
         \\  function() return jig.time.sleep(0.04) end,
         \\  function() return jig.time.sleep(0.04) end,
         \\  function() return jig.time.sleep(0.04) end
@@ -6495,7 +6895,7 @@ test "lua tool exposes jig.time, jig.crypto, and jig.platform with parallel inte
     defer setter.cancel(testing.io);
     const interrupted = try execute(abort_ctx, arena, .{
         .script = .{ .value =
-        \\jig.parallel(
+        \\jig.async.all(
         \\  function() jig.time.sleep(10) end,
         \\  function() jig.time.sleep(10) end
         \\)
@@ -6587,7 +6987,7 @@ test "lua tool exposes jig.time, jig.crypto, and jig.platform with parallel inte
     defer coord.cancel(testing.io);
     const par_yielded = try execute(par_ctx, arena, .{
         .script = .{
-            .value = "jig.parallel(function() jig.time.sleep(10) end, function() jig.tools.sibling({}) end)",
+            .value = "jig.async.all(function() jig.time.sleep(10) end, function() jig.tools.sibling({}) end)",
         },
     });
     try testing.expect(!par_yielded.is_error);
@@ -6745,7 +7145,7 @@ test "lua tool supports jig.models.text and jig.models.list including parallel c
         \\assert(not pcall(jig.models.text, {}))
         \\local r1, e1 = jig.models.text({ model = "fake/fast", prompt = "one" })
         \\assert(e1 == nil and r1.text == "echo:fake/fast:one" and r1.usage.output == 3)
-        \\local res, errs = jig.parallel(
+        \\local res, errs = jig.async.all(
         \\  function()
         \\    local r, e = jig.models.text({ prompt = "par:a" })
         \\    assert(e == nil, tostring(e))
@@ -7240,7 +7640,9 @@ test "lua dialog wait rejects forged, negative, float, and unowned dialog IDs" {
 
     const Tracker = struct {
         const Self = @This();
-        waited: u32 = 0,
+        io: std.Io,
+        waited: std.atomic.Value(u32) = .init(0),
+        aborted: std.atomic.Value(bool) = .init(false),
         opened: u32 = 0,
         closed: u32 = 0,
 
@@ -7253,11 +7655,20 @@ test "lua dialog wait rejects forged, negative, float, and unowned dialog IDs" {
             ptr: *anyopaque,
             _: Allocator,
             _: u32,
-            _: *const Latch,
+            abort: *const Latch,
             _: ?std.Io.Timestamp,
         ) Allocator.Error!dialogs.Answer {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            self.waited += 1;
+            _ = self.waited.fetchAdd(1, .acq_rel);
+            var wake: std.Io.Event = .unset;
+            var listener: Latch.Listener = .{ .event = &wake };
+            abort.listen(self.io, &listener);
+            defer abort.unlisten(self.io, &listener);
+            const limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+            wake.waitTimeout(self.io, limit) catch |err| switch (err) {
+                error.Timeout, error.Canceled => {},
+            };
+            if (abort.isSet()) self.aborted.store(true, .release);
             return .cancel;
         }
         fn close(ptr: *anyopaque, _: u32) void {
@@ -7268,7 +7679,7 @@ test "lua dialog wait rejects forged, negative, float, and unowned dialog IDs" {
 
     var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
-    var tracker: Tracker = .{};
+    var tracker: Tracker = .{ .io = testing.io };
     var ctx = dir.context();
     ctx.env.gpa = testing.allocator;
     ctx.runtime = .{
@@ -7280,32 +7691,44 @@ test "lua dialog wait rejects forged, negative, float, and unowned dialog IDs" {
         },
     };
 
-    const cases = [_][]const u8{
+    const forged = try execute(ctx, arena, .{ .script = .{ .value =
         \\local d = jig.ui.dialog({ items = { { options = { "Ok" } } } })
         \\local co = coroutine.create(function() return d:wait() end)
-        \\local ok, tag = coroutine.resume(co)
-        \\assert(ok and tag ~= nil)
-        \\coroutine.yield(tag, -1)
-        ,
+        \\local ok, err = coroutine.resume(co)
+        \\assert(not ok and tostring(err):find("cannot wait here", 1, true), tostring(err))
+        \\coroutine.yield("forged", -1)
+    } });
+    try testing.expect(forged.is_error);
+    try testing.expectStringStartsWith(forged.text, "cannot yield from top-level script");
+    try testing.expectEqual(@as(u32, 0), tracker.waited.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), tracker.closed);
+
+    const timed = try execute(ctx, arena, .{ .script = .{ .value =
         \\local d = jig.ui.dialog({ items = { { options = { "Ok" } } } })
-        \\local co = coroutine.create(function() return d:wait() end)
-        \\local ok, tag = coroutine.resume(co)
-        \\assert(ok and tag ~= nil)
-        \\coroutine.yield(tag, 1.5)
-        ,
+        \\local ok, err = jig.async.timeout(0.02, function()
+        \\  return d:wait()
+        \\end)
+        \\assert(ok == false and err == "timeout", tostring(err))
+        \\d:close()
+        \\return "timed_out"
+    } });
+    try testing.expect(!timed.is_error);
+    try testing.expectEqualStrings("timed_out", timed.text);
+    try testing.expectEqual(@as(u32, 1), tracker.waited.load(.acquire));
+    try testing.expect(tracker.aborted.load(.acquire));
+    try testing.expectEqual(@as(u32, 2), tracker.closed);
+
+    const same_turn_close = try execute(ctx, arena, .{ .script = .{ .value =
         \\local d = jig.ui.dialog({ items = { { options = { "Ok" } } } })
-        \\local co = coroutine.create(function() return d:wait() end)
-        \\local ok, tag = coroutine.resume(co)
-        \\assert(ok and tag ~= nil)
-        \\coroutine.yield(tag, 999999)
-        ,
-    };
-    for (cases) |script| {
-        const out = try execute(ctx, arena, .{ .script = .{ .value = script } });
-        try testing.expect(out.is_error);
-        try testing.expectStringStartsWith(out.text, "cannot yield from top-level script");
-    }
-    try testing.expectEqual(@as(u32, 0), tracker.waited);
+        \\local t = jig.async.start(function() return d:wait() end)
+        \\d:close()
+        \\local ok, ans = t:wait()
+        \\assert(ok == true and ans == nil, tostring(ok) .. ":" .. tostring(ans))
+        \\return "closed_clean"
+    } });
+    try testing.expectEqualStrings("closed_clean", same_turn_close.text);
+    try testing.expect(!same_turn_close.is_error);
+    try testing.expectEqual(@as(u32, 1), tracker.waited.load(.acquire));
     try testing.expectEqual(@as(u32, 3), tracker.closed);
 }
 
@@ -7417,7 +7840,7 @@ test "lua tool passes each value of a call to its callback until the callback re
         \\    end))
         \\  end
         \\end
-        \\local results, errors = jig.parallel(watch(4), watch(2), function() error("other", 0) end)
+        \\local results, errors = jig.async.all(watch(4), watch(2), function() error("other", 0) end)
         \\return results[1], results[2], errors[3]
         , .text = "4\n2\nother" },
     };
@@ -7430,7 +7853,7 @@ test "lua tool passes each value of a call to its callback until the callback re
     }
 }
 
-test "calls in jig.parallel do not pass their output to the script's caller" {
+test "calls in jig.async do not pass their output to the script's caller" {
     const Passed = struct {
         fn pass(ctx: *anyopaque, _: []const u8) tools.Callback.Answer {
             const count: *std.atomic.Value(u32) = @ptrCast(@alignCast(ctx));
@@ -7450,7 +7873,7 @@ test "calls in jig.parallel do not pass their output to the script's caller" {
     ctx.runtime = .{ .tools = .{ .registry = &registry } };
     ctx.call.callback = .{ .ctx = &passed, .call = Passed.pass };
     const out = try execute(ctx, arena, .{ .script = .{
-        .value = "jig.parallel(function() jig.tools.count({ last = 2 }) end)",
+        .value = "jig.async.all(function() jig.tools.count({ last = 2 }) end)",
     } });
     try testing.expect(!out.is_error);
     try testing.expectEqual(0, passed.load(.monotonic));
@@ -7508,7 +7931,7 @@ test "a pending restart ends a script that waits for the next value of a call" {
     };
     for ([_][]const u8{
         "print('before'); jig.tools.quiet({}, print); print('after')",
-        "print('before'); jig.parallel(function() jig.tools.quiet({}, print) end); print('after')",
+        "print('before'); jig.async.all(function() jig.tools.quiet({}, print) end); print('after')",
     }) |script| {
         var pending: Latch = .{};
         var point: tools.Call.RestartPoint = .{ .pending = &pending };
@@ -7525,7 +7948,7 @@ test "a pending restart ends a script that waits for the next value of a call" {
     }
 }
 
-test "parallel calls ended by their callback return their values and reap safely" {
+test "async calls ended by their callback return their values and reap safely" {
     var dir: tools.TestDir = try .init(testing.io);
     defer dir.deinit();
     const arena = dir.arena();
@@ -7536,7 +7959,7 @@ test "parallel calls ended by their callback return their values and reap safely
     var ctx = dir.context();
     ctx.runtime = .{ .tools = .{ .registry = &registry } };
     const out = try execute(ctx, arena, .{ .script = .{ .value =
-        \\local res, errs = jig.parallel(
+        \\local res, errs = jig.async.all(
         \\  function()
         \\    local last
         \\    for i = 1, 8 do
@@ -7562,4 +7985,309 @@ test "parallel calls ended by their callback return their values and reap safely
     try testing.expect(!out.is_error);
     try testing.expectEqualStrings("1,1", out.text);
     try testing.expectEqual(16, counting.ended.load(.monotonic));
+}
+
+test "lua tool jig.async structured concurrency primitives, cancellation, and implicit drain" {
+    var dir: tools.TestDir = try .init(testing.io);
+    defer dir.deinit();
+    const arena = dir.arena();
+
+    const Blocker = struct {
+        const Self = @This();
+        started: std.atomic.Value(u32) = .init(0),
+        aborted: std.atomic.Value(u32) = .init(0),
+        ready: std.Io.Event = .unset,
+
+        fn exec(tool: *const tools.Tool, ctx: tools.Context, call_arena: Allocator, _: []const u8) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            _ = self.started.fetchAdd(1, .acq_rel);
+            self.ready.set(ctx.env.io);
+            const limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+            if (ctx.call.abort.wait(ctx.env.io, limit)) {
+                _ = self.aborted.fetchAdd(1, .acq_rel);
+                return tools.plainResult(call_arena, "aborted", true);
+            }
+            return tools.plainResult(call_arena, "timed out", false);
+        }
+
+        fn waitReady(tool: *const tools.Tool, ctx: tools.Context, call_arena: Allocator, _: []const u8) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            self.ready.waitUncancelable(ctx.env.io);
+            return tools.plainResult(call_arena, "ready", false);
+        }
+    };
+
+    var blocker: Blocker = .{};
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{
+        .name = "block",
+        .description = "Blocks until canceled.",
+        .parameters_json = "{\"type\":\"object\"}",
+        .ctx = &blocker,
+        .execute = Blocker.exec,
+    });
+    try builder.register(.{
+        .name = "wait_block",
+        .description = "Waits until block has started.",
+        .parameters_json = "{\"type\":\"object\"}",
+        .ctx = &blocker,
+        .execute = Blocker.waitReady,
+    });
+    const registry = builder.registry();
+    var ctx = dir.context();
+    ctx.runtime = .{ .tools = .{ .registry = &registry } };
+
+    const core_out = try execute(ctx, arena, .{ .script = .{ .value =
+        \\assert(jig.parallel == nil)
+        \\local t = jig.async.start(function() return 1, nil, 3 end)
+        \\assert(t:done() == true)
+        \\local ok, a, b, c = t:wait()
+        \\assert(ok == true and a == 1 and b == nil and c == 3)
+        \\local ok2, a2, b2, c2 = t:wait()
+        \\assert(ok2 == true and a2 == 1 and b2 == nil and c2 == 3)
+        \\
+        \\local fail = jig.async.start(function() error("child boom") end)
+        \\local fok, ferr = fail:wait()
+        \\assert(fok == false and ferr:find("child boom", 1, true))
+        \\
+        \\local order = {}
+        \\local ok_unwind, uerr = pcall(function()
+        \\  local outer <close> = setmetatable({}, {
+        \\    __close = function() order[#order + 1] = "outer" end,
+        \\  })
+        \\  local child <close> = jig.async.start(function()
+        \\    local inner <close> = setmetatable({}, {
+        \\      __close = function() order[#order + 1] = "inner" end,
+        \\    })
+        \\    jig.time.sleep(10)
+        \\  end)
+        \\  error("unwind")
+        \\end)
+        \\assert(not ok_unwind and uerr:find("unwind", 1, true))
+        \\assert(order[1] == "inner" and order[2] == "outer", table.concat(order, ","))
+        \\
+        \\local slow = jig.async.start(function() jig.time.sleep(10); return "slow" end)
+        \\local fast = jig.async.start(function() return "fast" end)
+        \\local first = jig.async.waitany(slow, fast)
+        \\assert(first == fast)
+        \\slow:cancel()
+        \\local sok, serr = slow:wait()
+        \\assert(sok == false and serr == "canceled")
+        \\
+        \\local winner, rok, r1, r2 = jig.async.race(
+        \\  function() jig.tools.block{}; return "loser" end,
+        \\  function() jig.tools.wait_block{}; return "win", nil, 7 end
+        \\)
+        \\assert(winner == 2 and rok == true and r1 == "win" and r2 == nil)
+        \\
+        \\local tok, tval = jig.async.timeout(0.02, function()
+        \\  jig.tools.block{}
+        \\  return "never"
+        \\end)
+        \\assert(tok == false and tval == "timeout")
+        \\
+        \\local tok2, tv1, tv2 = jig.async.timeout(1, function() return "fast", 9 end)
+        \\assert(tok2 == true and tv1 == "fast" and tv2 == 9)
+        \\
+        \\local empty_r, empty_e = jig.async.all()
+        \\assert(next(empty_r) == nil and next(empty_e) == nil)
+        \\
+        \\local bad_start, bad_start_err = pcall(jig.async.start, 123)
+        \\assert(not bad_start and bad_start_err:find("jig.async.start expects a function", 1, true))
+        \\local bad_wait, bad_wait_err = pcall(jig.async.waitany)
+        \\assert(not bad_wait and bad_wait_err:find("jig.async.waitany expects at least one task", 1, true))
+        \\local bad_race, bad_race_err = pcall(jig.async.race)
+        \\assert(not bad_race and bad_race_err:find("jig.async.race expects at least one function", 1, true))
+        \\local bad_to, bad_to_err = pcall(jig.async.timeout, -1, function() end)
+        \\assert(not bad_to and bad_to_err:find("non-negative", 1, true))
+        \\
+        \\local gate = jig.async.start(function() jig.time.sleep(0.01) end)
+        \\local self_task
+        \\local self_err
+        \\self_task = jig.async.start(function()
+        \\  gate:wait()
+        \\  local ok_s, e_s = pcall(function() self_task:wait() end)
+        \\  assert(not ok_s)
+        \\  self_err = e_s
+        \\end)
+        \\assert(self_task:wait() == true)
+        \\assert(self_err:find("cannot wait on self", 1, true), tostring(self_err))
+        \\return "ok"
+    } });
+    try testing.expectEqualStrings("ok", core_out.text);
+    try testing.expect(!core_out.is_error);
+    try testing.expectEqual(@as(u32, 2), blocker.started.load(.acquire));
+    try testing.expectEqual(@as(u32, 2), blocker.aborted.load(.acquire));
+
+    blocker.ready.reset();
+    const drain_out = try execute(ctx, arena, .{ .script = .{ .value =
+        \\local leaked = jig.async.start(function()
+        \\  jig.tools.block{}
+        \\end)
+        \\jig.tools.wait_block{}
+        \\return "exited"
+    } });
+    try testing.expect(!drain_out.is_error);
+    try testing.expectEqualStrings("exited", drain_out.text);
+    try testing.expectEqual(@as(u32, 3), blocker.started.load(.acquire));
+    try testing.expectEqual(@as(u32, 3), blocker.aborted.load(.acquire));
+
+    blocker.ready.reset();
+    const err_drain_out = try execute(ctx, arena, .{ .script = .{ .value =
+        \\local leaked = jig.async.start(function()
+        \\  jig.tools.block{}
+        \\end)
+        \\jig.tools.wait_block{}
+        \\error("top boom")
+    } });
+    try testing.expect(err_drain_out.is_error);
+    try testing.expect(std.mem.find(u8, err_drain_out.text, "top boom") != null);
+    try testing.expectEqual(@as(u32, 4), blocker.started.load(.acquire));
+    try testing.expectEqual(@as(u32, 4), blocker.aborted.load(.acquire));
+
+    const cap_out = try execute(ctx, arena, .{ .script = .{ .value =
+        \\local tasks = {}
+        \\for i = 1, 256 do
+        \\  tasks[i] = jig.async.start(function() jig.time.sleep(10) end)
+        \\end
+        \\local ok, err = pcall(jig.async.start, function() end)
+        \\assert(not ok and err:find("too many live tasks", 1, true), tostring(err))
+        \\tasks[1]:cancel()
+        \\local wok, werr = tasks[1]:wait()
+        \\assert(wok == false and werr == "canceled")
+        \\local extra = jig.async.start(function() return "fits" end)
+        \\local eok, eval = extra:wait()
+        \\assert(eok == true and eval == "fits")
+        \\return "capped"
+    } });
+    try testing.expect(!cap_out.is_error);
+    try testing.expectEqualStrings("capped", cap_out.text);
+}
+
+test "lua tool jig.async guards forged tags, LIFO cancel close, self-cancel, and deadlock" {
+    var dir: tools.TestDir = try .init(testing.io);
+    defer dir.deinit();
+    const arena = dir.arena();
+
+    const ForgedBlock = struct {
+        const Self = @This();
+        ready: std.Io.Event = .unset,
+
+        fn exec(tool: *const tools.Tool, ctx: tools.Context, call_arena: Allocator, _: []const u8) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            self.ready.set(ctx.env.io);
+            const limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+            _ = ctx.call.abort.wait(ctx.env.io, limit);
+            return tools.plainResult(call_arena, "aborted", true);
+        }
+
+        fn waitReady(tool: *const tools.Tool, ctx: tools.Context, call_arena: Allocator, _: []const u8) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            self.ready.waitUncancelable(ctx.env.io);
+            return tools.plainResult(call_arena, "ready", false);
+        }
+    };
+    var fb: ForgedBlock = .{};
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{
+        .name = "block",
+        .description = "Blocks until canceled.",
+        .parameters_json = "{\"type\":\"object\"}",
+        .ctx = &fb,
+        .execute = ForgedBlock.exec,
+    });
+    try builder.register(.{
+        .name = "wait_block",
+        .description = "Waits for block.",
+        .parameters_json = "{\"type\":\"object\"}",
+        .ctx = &fb,
+        .execute = ForgedBlock.waitReady,
+    });
+    const registry = builder.registry();
+    var ctx = dir.context();
+    ctx.runtime = .{ .tools = .{ .registry = &registry } };
+
+    const safety = try execute(ctx, arena, .{ .script = .{ .value =
+        \\local function try_leak(fn)
+        \\  local co = coroutine.create(fn)
+        \\  local ok, err = coroutine.resume(co)
+        \\  assert(not ok and tostring(err):find("cannot wait here", 1, true), tostring(err))
+        \\end
+        \\try_leak(function() jig.time.sleep(1) end)
+        \\try_leak(function() jig.tools.block{} end)
+        \\try_leak(function() jig.models.text({ prompt = "x" }) end)
+        \\assert(not pcall(jig.time.sleep, 0 / 0))
+        \\assert(not pcall(jig.time.sleep, 1 / 0))
+        \\assert(not pcall(jig.time.sleep, 1e300))
+        \\
+        \\local order = {}
+        \\local post_ran = false
+        \\local parent_t = jig.async.start(function()
+        \\  local outer <close> = setmetatable({}, {
+        \\    __close = function() order[#order + 1] = "outer" end,
+        \\  })
+        \\  local child <close> = jig.async.start(function()
+        \\    local inner <close> = setmetatable({}, {
+        \\      __close = function() order[#order + 1] = "inner" end,
+        \\    })
+        \\    jig.tools.block{}
+        \\  end)
+        \\  jig.tools.wait_block{}
+        \\  jig.time.sleep(10)
+        \\  post_ran = true
+        \\end)
+        \\jig.tools.wait_block{}
+        \\parent_t:cancel()
+        \\local pok, perr = parent_t:wait()
+        \\assert(pok == false and perr == "canceled")
+        \\assert(post_ran == false)
+        \\assert(order[1] == "inner" and order[2] == "outer", table.concat(order, ","))
+        \\
+        \\local other = jig.async.start(function() jig.time.sleep(10) end)
+        \\local self_t
+        \\local gate = jig.async.start(function() jig.time.sleep(0.01) end)
+        \\self_t = jig.async.start(function()
+        \\  gate:wait()
+        \\  self_t:cancel()
+        \\  local ok1, e1 = pcall(function() return other:wait() end)
+        \\  assert(not ok1 and tostring(e1):find("canceled", 1, true))
+        \\  local ok2, e2 = pcall(function() return jig.async.waitany(other) end)
+        \\  assert(not ok2 and tostring(e2):find("canceled", 1, true))
+        \\  local ok3, e3 = pcall(function() return jig.async.start(function() end) end)
+        \\  assert(not ok3 and tostring(e3):find("canceled", 1, true))
+        \\  local ok4, e4 = pcall(function() return jig.time.sleep(10) end)
+        \\  assert(not ok4 and tostring(e4):find("canceled", 1, true))
+        \\end)
+        \\local sok, serr = self_t:wait()
+        \\assert(sok == false and serr == "canceled")
+        \\other:cancel()
+        \\other:wait()
+        \\return "safe"
+    } });
+    try testing.expectEqualStrings("safe", safety.text);
+    try testing.expect(!safety.is_error);
+
+    const deadlock = try execute(ctx, arena, .{ .script = .{ .value =
+        \\local closed = 0
+        \\local gate = jig.async.start(function() jig.time.sleep(0.01) end)
+        \\local a, b
+        \\a = jig.async.start(function()
+        \\  local g <close> = setmetatable({}, {
+        \\    __close = function() closed = closed + 1; print("closed:" .. closed) end,
+        \\  })
+        \\  gate:wait()
+        \\  return b:wait()
+        \\end)
+        \\b = jig.async.start(function()
+        \\  local g <close> = setmetatable({}, {
+        \\    __close = function() closed = closed + 1; print("closed:" .. closed) end,
+        \\  })
+        \\  gate:wait()
+        \\  return a:wait()
+        \\end)
+        \\return a:wait()
+    } });
+    try testing.expect(deadlock.is_error);
+    try testing.expect(std.mem.find(u8, deadlock.text, "deadlock: all tasks are waiting on each other") != null);
+    try testing.expect(std.mem.find(u8, deadlock.text, "closed:2") != null);
 }

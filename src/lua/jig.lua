@@ -1233,7 +1233,7 @@ jig.models = {}
 jig.models.catalog = { url = "https://models.dev/api.json" }
 
 ---Runs a one-shot text completion without tools, agent history, or hooks.
----Yields while waiting so other Lua hooks or `jig.parallel` branches keep running.
+---Yields while waiting so other Lua hooks or `jig.async` tasks keep running.
 ---Usage counts toward the calling agent's usage without changing its context window.
 ---Raises on invalid arguments; returns `nil, err` on runtime or provider errors.
 ---@param req jig.ModelTextRequest

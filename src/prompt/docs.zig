@@ -159,7 +159,6 @@ test "every name of the Lua API in the docs is in its types" {
         "jig.catalog.search",
         "jig.history",
         "jig.jobs",
-        "jig.parallel",
         "jig.progress",
         "jig.post",
         "jig.usage",

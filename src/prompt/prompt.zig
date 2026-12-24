@@ -681,7 +681,7 @@ test "the built-in tools have their guidelines and namespace descriptions" {
         \\
         \\## lua
         \\
-        \\- Combine tool calls in Lua. Run independent calls with jig.parallel. Return only the results you need.
+        \\- Combine tool calls in Lua. Run concurrent work with jig.async. Return only the results you need.
         \\- For long workflows use background=true and timeout=0.
         \\- Use jig.time.sleep(seconds) for interruptible waits without spending tool calls.
         \\- Save checkpoints and helper source in jig.store. Reload with load(jig.store.get(key), "=" .. key, "t")().

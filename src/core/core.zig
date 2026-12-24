@@ -27052,7 +27052,7 @@ test "persisted surface queued immediately before core.stop is flushed to journa
     try testing.expectEqualStrings("Saved on shutdown", loaded.surfaces[0].title);
 }
 
-test "concurrent jig.parallel display calls record cleanly without races" {
+test "concurrent jig.async.all display calls record cleanly without races" {
     var seeds = helpers.Sim.seeds();
     defer seeds.deinit();
     while (try seeds.next()) |sim| {
@@ -27063,7 +27063,7 @@ test "concurrent jig.parallel display calls record cleanly without races" {
         try journal.create(io, tmp.dir, session_id, "/work");
 
         const script =
-            \\local results = jig.parallel(
+            \\local results = jig.async.all(
             \\  function() return jig.tools.display({ title = "P1", mime = "text/plain", content = "one" }) end,
             \\  function() return jig.tools.display({ title = "P2", mime = "text/plain", content = "two" }) end,
             \\  function() return jig.tools.display({ title = "P3", mime = "text/plain", content = "three" }) end,

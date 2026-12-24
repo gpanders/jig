@@ -97,7 +97,7 @@ local ok = jig.time.sleep(0.5)                 -- true if elapsed, false if inte
 local elapsed = jig.time.monotonic() - start
 ```
 
-- `jig.time.sleep(seconds)` yields in host callbacks and inside `jig.parallel` in the `lua` tool. It wakes immediately on interrupt or timeout.
+- `jig.time.sleep(seconds)` yields in host callbacks and inside `jig.async` tasks. It wakes immediately on interrupt or timeout.
 - `jig.time.date(format, timestamp)` prefixes `format` with `"!"` for UTC, or uses local time without `"!"`. Unknown format specifiers raise.
 
 ## Session store
@@ -161,7 +161,7 @@ if reply then print(reply.text) end
 - When `model` is omitted, the calling agent's model answers and its usage totals include the reply without changing its context window.
 - A callback without an agent, such as a `ui_attach` hook, must specify `model`. Its usage is not counted toward any agent.
 - Invalid argument types or values raise. Runtime and provider failures (such as no model, unknown or unavailable model, HTTP error, timeout, or abort) return `nil, err`.
-- In extensions, `jig.models.text` yields while waiting so other Lua hooks keep running. In the `lua` tool, calls run concurrently inside `jig.parallel` and are capped by `jig.lua.model_calls` (default 50).
+- In extensions, `jig.models.text` yields while waiting so other Lua hooks and `jig.async` tasks keep running. In the `lua` tool, calls run concurrently inside `jig.async` tasks and are capped by `jig.lua.model_calls` (default 50).
 - `jig.models.list()` returns read-only metadata for all available models (`name`, `provider`, `full_name`, `context_window`, `max_output`, `images`, `thinking`, and optional `cost`).
 
 ## Timers
@@ -185,3 +185,40 @@ tick:cancel()
 - Callbacks receive a base context without `ctx.agent` and run under the 10-second hook CPU budget. To schedule a one-shot timer bound to an agent's context, use `ctx.after(seconds, fn)` (see [Callback context](tools-and-hooks.md#callback-context)).
 - Errors in a callback report a notice. Repeating timers keep ticking after an error.
 - At most 256 timers can be active at once. Reloading configuration stops all timers.
+
+## Structured concurrency
+
+`jig.async` is available in both extensions and the `lua` tool.
+
+```lua
+local results, errors = jig.async.all(
+  function() return jig.time.sleep(0.1) end,
+  function() return jig.models.text({ prompt = "summarize" }) end
+)
+
+local winner, ok, val = jig.async.race(
+  function() return "fast" end,
+  function() jig.time.sleep(5); return "slow" end
+)
+
+local ok2, val2 = jig.async.timeout(1, function()
+  return jig.time.sleep(10)
+end)
+
+local task <close> = jig.async.start(function()
+  return "work"
+end)
+local first = jig.async.waitany(task)
+local done_ok, result = first:wait()
+```
+
+- Every task started with `jig.async.start(fn)` is bound to the enclosing request or script. When the enclosing request or script exits (normally, on error, or on abort), all unfinished tasks are canceled and joined before exit completes.
+- `task:wait()` yields until the task completes and returns `true, ...` (preserving multiple return values and `nil` holes) or `false, err` (`false, "canceled"` if canceled before completion). Subsequent calls return the cached outcome.
+- `task:cancel()` cancels the task and its descendants without yielding. Calling it on a finished task is a no-op.
+- `task:done()` returns whether the task has reached its terminal state.
+- `task` implements `__close` so `local t <close> = jig.async.start(fn)` cancels the task and joins it on scope exit when yieldable.
+- `jig.async.waitany(...)` yields until any of the given tasks finishes and returns that task.
+- `jig.async.all(...)` runs functions concurrently and returns `results, errors` tables indexed by position.
+- `jig.async.race(...)` runs functions concurrently, cancels and joins all losers once the first finishes, and returns `winner_index, ok, ...`.
+- `jig.async.timeout(seconds, fn)` races `fn` against `jig.time.sleep(seconds)`, cancels and joins the loser, and returns `ok, ...` or `false, "timeout"`.
+- Live tasks are bounded to 256 per request or script, and concurrent background waits are capped at 16 (queueing excess waits FIFO).
