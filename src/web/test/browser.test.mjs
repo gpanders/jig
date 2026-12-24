@@ -1965,6 +1965,20 @@ test("dragging a sheet moves it, and releasing it closes or restores it", { skip
   });
 });
 
+test("on a phone the prompt box has a button for the commands", { skip }, async () => {
+  await onPhone(async () => {
+    await load();
+    const button = `document.querySelector('footer button[aria-label="Commands"]')`;
+    await until(button);
+    const { width, height } = await evaluate(`(({ width, height }) => ({ width, height }))(${button}.getBoundingClientRect())`);
+    assert.ok(width >= 44 && height >= 44, `${width} by ${height}`);
+    await evaluate(`${button}.click()`);
+    await until(`document.activeElement?.closest("dialog, [popover]")?.querySelector("input") === document.activeElement`);
+    const rows = await evaluate(`[...document.activeElement.closest("dialog").querySelectorAll(".list button")].map((row) => row.getBoundingClientRect().height)`);
+    assert.ok(rows.length > 0 && rows.every((height) => height >= 44), JSON.stringify(rows));
+  });
+});
+
 test("on a phone a question opens as a sheet that can be put away and opened again", { skip }, async () => {
   await onPhone(async () => {
     await load();

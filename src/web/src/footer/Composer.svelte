@@ -2,7 +2,7 @@
   import { usePane } from "../context.ts";
   import type { Level } from "$protocol";
   import { fitPath, shortPath } from "../path.ts";
-  import { app, levels } from "../state.svelte.ts";
+  import { app, levels, small } from "../state.svelte.ts";
   import { workspace } from "../stream.ts";
   import { contextMeter } from "../usage.ts";
   import Picker from "./Picker.svelte";
@@ -186,6 +186,11 @@
   <button class="icon-button attach" type="button" title="Attach image" aria-label="Attach image" onclick={() => files?.click()}>
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2" /><circle cx="8.5" cy="10" r="1.5" /><path d="m21 15-5-5L5 19" /></svg>
   </button>
+  {#if small.current}
+    <button class="icon-button commands" type="button" aria-label="Commands" onclick={() => (app.paletteOpen = true)}>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 7 5 5-5 5M12 17h7" /></svg>
+    </button>
+  {/if}
   <textarea rows="1" {placeholder} bind:this={prompt} bind:value={pane.prompt} onkeydown={keydown} onpaste={paste}></textarea>
   <button
     class="icon-button send"
@@ -310,17 +315,19 @@
   .meta :global(svg) { width: 12px; height: 12px; }
   @media (max-width: 760px) {
     .box {
-      display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; column-gap: 4px;
+      display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto; align-items: center;
       padding: 8px; border: 1px solid var(--line); border-radius: 22px;
     }
     .box:focus-within { border-color: var(--faint); }
     .composer, .meta { display: contents; }
     textarea { grid-column: 1 / -1; padding: 4px 8px 8px; }
-    .attach, .meta-right, .send { grid-row: 2; }
-    .attach, .send { width: 44px; height: 44px; }
+    .attach, .commands, .meta-right, .send { grid-row: 2; }
+    .attach, .commands, .send { display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; }
+    .commands svg { width: 20px; height: 20px; }
     .attach { grid-column: 1; }
-    .meta-right { grid-column: 2; margin: 0; min-width: 0; font-size: var(--smaller); color: var(--muted); }
-    .send { grid-column: 3; border-radius: 50%; background: var(--fg); color: var(--bg); }
+    .commands { grid-column: 2; }
+    .meta-right { grid-column: 3; margin: 0; padding: 0 4px; min-width: 0; font-size: var(--smaller); color: var(--muted); }
+    .send { grid-column: 4; border-radius: 50%; background: var(--fg); color: var(--bg); }
     .cwd { display: none; }
   }
 </style>

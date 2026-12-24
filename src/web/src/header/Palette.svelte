@@ -494,4 +494,9 @@
   button.on { background: var(--soft); }
   .hint { margin-left: auto; color: var(--muted); font-size: var(--smaller); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .empty { padding: 7px 10px; color: var(--muted); }
+  @media (max-width: 760px) {
+    dialog { margin-top: calc(8px + env(safe-area-inset-top)); }
+    .list { max-height: 40vh; }
+    button { align-items: center; min-height: 44px; }
+  }
 </style>
