@@ -19,6 +19,7 @@ const Info = @import("Info.zig");
 const keycaps = @import("keycaps.zig");
 const View = @import("root.zig").View;
 const row_view = @import("row.zig");
+const view_sections = @import("sections.zig");
 const view_text = @import("text.zig");
 const themes = @import("theme.zig");
 
@@ -244,7 +245,12 @@ pub fn render(self: *Screen, win: vaxis.Window, panes: []const Pane) !void {
     win.clear();
     win.hideCursor();
     const typing = if (self.dialogs) |set| set.isEmpty() else true;
-    const focus = if (typing) focused.view.prompt.widget() else self.widget();
+    const focus = if (!typing)
+        self.widget()
+    else if (focused.transcript.hasFocusedPartInput())
+        view_sections.focusedInputWidget(focused.transcript)
+    else
+        focused.view.prompt.widget();
     if (surface.children.len > 1) {
         std.sort.insertion(vxfw.SubSurface, surface.children, {}, vxfw.SubSurface.lessThan);
     }

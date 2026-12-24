@@ -2076,6 +2076,7 @@ pub const Tui = struct {
         const tui_accept_rich = [_][]const u8{
             protocol.ui_content.mime_diff,
             protocol.ui_content.mime_segments,
+            protocol.ui_content.mime_input,
             protocol.ui_content.mime_markdown,
         };
         const tui_accept_fallback = [_][]const u8{
@@ -2833,6 +2834,9 @@ pub const Tui = struct {
     }
 
     pub fn focusPane(self: *Tui, pane: *Pane) !void {
+        if (self.pane != pane) {
+            _ = self.pane.feed.transcript.blurPartInput();
+        }
         self.workspace.focusPane(pane);
         self.pane = pane;
         pane.feed.unseen = false;
@@ -3698,6 +3702,7 @@ pub const Tui = struct {
         try self.runCommands();
         if (self.ctx.consume_event and self.ctx.phase == .capturing) return;
         var chrome_changed = false;
+        var hit_part_input = false;
         for (self.workspace.panes.items) |pane| {
             if (pane.feed.transcript.takeToolActionClick()) |action_click| {
                 try self.runCallAction(pane.feed, action_click.action, action_click.call_id);
@@ -3709,6 +3714,13 @@ pub const Tui = struct {
                 defer self.gpa.free(owned_args);
                 const target_agent = self.partActionAgent(pane.feed);
                 try self.runCoreActionForAgent(target_agent, owned_name, "", owned_args);
+            }
+            if (pane.feed.transcript.takePartInputClick()) |input_click| {
+                hit_part_input = true;
+                if (self.pane != pane) try self.focusPane(pane);
+                try pane.feed.transcript.focusPartInput(input_click.index, input_click.key);
+                if (input_click.submit) try self.submitPartInput(pane);
+                self.dirty = true;
             }
             if (pane.view.queued_hint_click) |action_name| {
                 pane.view.queued_hint_click = null;
@@ -3736,6 +3748,9 @@ pub const Tui = struct {
                     },
                 }
             }
+        }
+        if (!hit_part_input and mouse.button == .left and mouse.type == .release) {
+            if (self.pane.feed.transcript.blurPartInput()) self.dirty = true;
         }
         if (chrome_changed) {
             try self.showChrome();
@@ -4674,6 +4689,9 @@ pub const Tui = struct {
             .answered => |answered| return try self.answer(answered),
         }
         const dialog_open = outcome == .ignored;
+        if (!dialog_open and self.pane.feed.transcript.hasFocusedPartInput()) {
+            return self.handlePartInputKey(key);
+        }
         const had_pending = self.keymap.pending_keys_len > 0;
         const was_help_open = self.keymap.hints_visible and !had_pending;
         if (had_pending and key.matches(vaxis.Key.escape, .{})) {
@@ -6264,6 +6282,91 @@ pub const Tui = struct {
         return self.runCoreActionFor(self.pane.feed, name, "", args_json);
     }
 
+    fn handlePartInputKey(self: *Tui, key: vaxis.Key) !KeyResult {
+        if (key.matches(vaxis.Key.escape, .{})) {
+            if (self.pane.feed.transcript.blurPartInput()) self.dirty = true;
+            return .handled;
+        }
+        if (key.matches(vaxis.Key.enter, .{})) {
+            try self.submitPartInput(self.pane);
+            return .handled;
+        }
+        if (key.codepoint == vaxis.Key.enter or key.codepoint == vaxis.Key.tab) return .handled;
+        const pi = &(self.pane.feed.transcript.part_input orelse return .handled);
+        if (key.matches('a', .{ .ctrl = true }) or key.matches(vaxis.Key.home, .{})) {
+            pi.editor.cursor = 0;
+        } else if (key.matches('e', .{ .ctrl = true }) or key.matches(vaxis.Key.end, .{})) {
+            pi.editor.cursor = pi.editor.text.items.len;
+        } else if (key.matches('u', .{ .ctrl = true })) {
+            pi.editor.deleteToStart();
+        } else if (key.matches('k', .{ .ctrl = true })) {
+            pi.editor.deleteToEnd();
+        } else if (key.matches('w', .{ .ctrl = true }) or key.matches(vaxis.Key.backspace, .{ .alt = true })) {
+            pi.editor.deleteWordBack();
+        } else if (key.matches(vaxis.Key.left, .{ .alt = true }) or key.matches(vaxis.Key.left, .{ .ctrl = true })) {
+            pi.editor.wordLeft();
+        } else if (key.matches(vaxis.Key.right, .{ .alt = true }) or key.matches(vaxis.Key.right, .{ .ctrl = true })) {
+            pi.editor.wordRight();
+        } else {
+            _ = try pi.editor.handleUnboundKey(key, std.math.maxInt(u16));
+        }
+        self.pane.feed.transcript.bumpItemRevision(pi.index);
+        self.dirty = true;
+        return .handled;
+    }
+
+    fn submitPartInput(self: *Tui, pane: *Pane) !void {
+        const pi = &(pane.feed.transcript.part_input orelse return);
+        const spec = pane.feed.transcript.findPartInputSpec(pi.index, pi.key) orelse {
+            _ = pane.feed.transcript.blurPartInput();
+            self.dirty = true;
+            return;
+        };
+        const owned_name = try self.gpa.dupe(u8, spec.action);
+        defer self.gpa.free(owned_name);
+        const owned_args = try buildPartInputArgsJson(self.gpa, spec, pi.editor.text.items);
+        defer self.gpa.free(owned_args);
+        const target_agent = self.partActionAgent(pane.feed);
+        pane.feed.transcript.clearPartInputDraft();
+        self.dirty = true;
+        try self.runCoreActionForAgent(target_agent, owned_name, "", owned_args);
+    }
+
+    fn buildPartInputArgsJson(
+        gpa: std.mem.Allocator,
+        spec: content.PartInput,
+        text: []const u8,
+    ) ![]u8 {
+        const field = spec.field orelse "text";
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        errdefer out.deinit();
+        var json: std.json.Stringify = .{ .writer = &out.writer };
+        try json.beginObject();
+        if (spec.args.text.len > 0) {
+            if (std.json.parseFromSlice(std.json.Value, arena, spec.args.text, .{})) |parsed| {
+                if (parsed.value == .object) {
+                    var iter = parsed.value.object.iterator();
+                    while (iter.next()) |entry| {
+                        if (std.mem.eql(u8, entry.key_ptr.*, field)) continue;
+                        try json.objectField(entry.key_ptr.*);
+                        try json.write(entry.value_ptr.*);
+                    }
+                }
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {},
+            }
+        }
+        try json.objectField(field);
+        try json.write(text);
+        try json.endObject();
+        return out.toOwnedSlice();
+    }
+
     fn partActionAgent(self: *const Tui, feed: *const Feed) []const u8 {
         if (feed.surface) |sid| {
             if (self.findSurface(sid)) |surf| {
@@ -7380,6 +7483,18 @@ pub const Tui = struct {
         self.done = false;
         if (!self.dialogs.hasModal() and self.info.isOpen()) return;
         if (!self.dialogs.isEmpty()) return self.dialogs.paste(text);
+        if (self.pane.feed.transcript.hasFocusedPartInput()) {
+            const pi = &(self.pane.feed.transcript.part_input orelse return);
+            const clean = try self.gpa.dupe(u8, text);
+            defer self.gpa.free(clean);
+            for (clean) |*ch| {
+                if (ch.* == '\r' or ch.* == '\n') ch.* = ' ';
+            }
+            try pi.editor.insert(clean);
+            self.pane.feed.transcript.bumpItemRevision(pi.index);
+            self.dirty = true;
+            return;
+        }
         if (self.pane.feed.surface != null) return;
         const image = try clipboard.imageAtPath(self.gpa, self.io, text) orelse
             return self.pane.editor.insertPaste(text);
@@ -7431,8 +7546,9 @@ pub const Tui = struct {
         types: vaxis.clipboard.Types,
     ) !void {
         if (!self.dialogs.hasModal() and self.info.isOpen()) return;
-        const allow_image = self.dialogs.isEmpty();
-        if (allow_image and self.pane.feed.surface != null) return;
+        const focused_part_input = self.pane.feed.transcript.hasFocusedPartInput();
+        const allow_image = self.dialogs.isEmpty() and !focused_part_input;
+        if (self.dialogs.isEmpty() and self.pane.feed.surface != null and !focused_part_input) return;
         const mime = selectClipboardMime(types, allow_image) orelse return;
         try self.vx.requestSystemClipboard(writer, .{ .mime = .{
             .types = mime,
@@ -7452,7 +7568,8 @@ pub const Tui = struct {
         }
         if ((!self.dialogs.hasModal() and self.info.isOpen()) or
             !self.dialogs.isEmpty() or
-            self.pane.feed.surface != null)
+            self.pane.feed.surface != null or
+            self.pane.feed.transcript.hasFocusedPartInput())
         {
             return;
         }
@@ -7476,7 +7593,7 @@ pub const Tui = struct {
     }
 
     fn handleClipboardError(self: *Tui, err: vaxis.clipboard.Error) !void {
-        if (self.pane.feed.surface != null) return;
+        if (self.pane.feed.surface != null and !self.pane.feed.transcript.hasFocusedPartInput()) return;
         const message = switch (err.status) {
             .unavailable => "Clipboard content is unavailable",
             .denied => "Clipboard read was denied by the terminal",
@@ -16758,6 +16875,281 @@ test "Part.actions chips render on titled and untitled parts and dispatch action
     try testing.expectEqualStrings("s1/2", req3.agent);
     try testing.expectEqualStrings("board.reset", req3.name);
     try testing.expectEqualStrings("", req3.args.text);
+}
+
+test "mime_input part focuses on click, edits UTF-8, dispatches merged action_run on Enter, and blurs on Esc" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setSession("s1", "/tmp");
+    var screen: Fixture = undefined;
+    try screen.init(30, 100);
+    defer screen.deinit();
+    tui.width = 100;
+    tui.height = 30;
+
+    const gpa = testing.allocator;
+    const payload =
+        "{\"action\":\"review.ask\",\"placeholder\":\"Ask a question...\"," ++
+        "\"label\":\"Ask\",\"field\":\"question\"," ++
+        "\"args\":{\"surface_id\":\"ask-board\",\"question\":\"base\"}}";
+    try harness.apply(.{ .surface_updated = .{
+        .id = try gpa.dupe(u8, "ask-board"),
+        .agent = try gpa.dupe(u8, "s1/2"),
+        .title = try gpa.dupe(u8, "Ask Board"),
+        .parts = try content.dupeBody(gpa, &.{
+            .{
+                .bundle = .{ .entries = &.{
+                    .{ .mime = content.mime_input, .value = .{ .json = payload } },
+                    .{ .mime = content.mime_plain, .value = .{ .text = "plain fallback" } },
+                } },
+            },
+        }),
+        .version = 1,
+        .updated_ms = 1000,
+        .open = true,
+    } });
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const find = struct {
+        fn find(fixture: *Fixture, scratch: std.mem.Allocator, needle: []const u8) !?struct { row: u16, col: u16 } {
+            for (0..fixture.win.height) |line| {
+                const text = try fixture.row(@intCast(line), scratch);
+                const at = std.mem.find(u8, text, needle) orelse continue;
+                return .{ .row = @intCast(line), .col = @intCast(try std.unicode.utf8CountCodepoints(text[0..at])) };
+            }
+            return null;
+        }
+    }.find;
+
+    try tui.draw(screen.win);
+    const placeholder_pos = (try find(&screen, arena, "Ask a question...")).?;
+    const ask_chip = (try find(&screen, arena, "[Ask]")).?;
+    try testing.expectEqual(placeholder_pos.row, ask_chip.row);
+    try testing.expect(ask_chip.col > placeholder_pos.col);
+
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
+        _ = try tui.handle(.{ .mouse = .{
+            .col = @intCast(placeholder_pos.col),
+            .row = @intCast(placeholder_pos.row),
+            .button = .left,
+            .mods = .{},
+            .type = kind,
+        } });
+    }
+    try testing.expect(tui.pane.feed.transcript.hasFocusedPartInput());
+
+    const typed = [_]vaxis.Key{
+        .{ .codepoint = 'c', .text = "c" },
+        .{ .codepoint = 'a', .text = "a" },
+        .{ .codepoint = 'f', .text = "f" },
+        .{ .codepoint = 0x00e9, .text = "é" },
+        .{ .codepoint = 'x', .text = "x" },
+        .{ .codepoint = vaxis.Key.backspace },
+        .{ .codepoint = '?', .text = "?" },
+    };
+    for (typed) |key| _ = try tui.handle(.{ .key_press = key });
+    try tui.draw(screen.win);
+    try testing.expect(try find(&screen, arena, "café?") != null);
+
+    const before_submit = harness.sent.count(.action_run);
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+    try testing.expectEqual(before_submit + 1, harness.sent.count(.action_run));
+    const req = lastMethod(&harness).action_run;
+    try testing.expectEqualStrings("s1/2", req.agent);
+    try testing.expectEqualStrings("review.ask", req.name);
+    try testing.expectEqualStrings("{\"surface_id\":\"ask-board\",\"question\":\"café?\"}", req.args.text);
+    try testing.expect(!tui.pane.feed.transcript.hasFocusedPartInput());
+
+    try tui.draw(screen.win);
+    try testing.expect(try find(&screen, arena, "Ask a question...") != null);
+
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
+        _ = try tui.handle(.{ .mouse = .{
+            .col = @intCast(placeholder_pos.col),
+            .row = @intCast(placeholder_pos.row),
+            .button = .left,
+            .mods = .{},
+            .type = kind,
+        } });
+    }
+    try testing.expect(tui.pane.feed.transcript.hasFocusedPartInput());
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = 'h', .text = "h" } });
+    try tui.applyPaste("i\nthere");
+    try harness.apply(.{ .surface_updated = .{
+        .id = try gpa.dupe(u8, "ask-board"),
+        .agent = try gpa.dupe(u8, "s1/2"),
+        .title = try gpa.dupe(u8, "Ask Board"),
+        .parts = try content.dupeBody(gpa, &.{
+            .{
+                .bundle = .{ .entries = &.{
+                    .{ .mime = content.mime_input, .value = .{ .json = payload } },
+                    .{ .mime = content.mime_plain, .value = .{ .text = "plain fallback" } },
+                } },
+            },
+        }),
+        .version = 2,
+        .updated_ms = 2000,
+        .open = false,
+    } });
+    try testing.expect(tui.pane.feed.transcript.hasFocusedPartInput());
+    try tui.draw(screen.win);
+    try testing.expect(try find(&screen, arena, "hi there") != null);
+
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.escape } });
+    try testing.expect(!tui.pane.feed.transcript.hasFocusedPartInput());
+
+    const before_chip = harness.sent.count(.action_run);
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
+        _ = try tui.handle(.{ .mouse = .{
+            .col = @intCast(ask_chip.col + 1),
+            .row = @intCast(ask_chip.row),
+            .button = .left,
+            .mods = .{},
+            .type = kind,
+        } });
+    }
+    try testing.expectEqual(before_chip + 1, harness.sent.count(.action_run));
+    const req2 = lastMethod(&harness).action_run;
+    try testing.expectEqualStrings("{\"surface_id\":\"ask-board\",\"question\":\"hi there\"}", req2.args.text);
+    try testing.expect(!tui.pane.feed.transcript.hasFocusedPartInput());
+
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
+        _ = try tui.handle(.{ .mouse = .{
+            .col = @intCast(placeholder_pos.col),
+            .row = @intCast(placeholder_pos.row),
+            .button = .left,
+            .mods = .{},
+            .type = kind,
+        } });
+    }
+    try testing.expect(tui.pane.feed.transcript.hasFocusedPartInput());
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
+        _ = try tui.handle(.{ .mouse = .{
+            .col = 0,
+            .row = 0,
+            .button = .left,
+            .mods = .{},
+            .type = kind,
+        } });
+    }
+    try testing.expect(!tui.pane.feed.transcript.hasFocusedPartInput());
+
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
+        _ = try tui.handle(.{ .mouse = .{
+            .col = @intCast(placeholder_pos.col),
+            .row = @intCast(placeholder_pos.row),
+            .button = .left,
+            .mods = .{},
+            .type = kind,
+        } });
+    }
+    try testing.expect(tui.pane.feed.transcript.hasFocusedPartInput());
+    var osc_out: std.Io.Writer.Allocating = .init(gpa);
+    defer osc_out.deinit();
+    var env_map: std.process.Environ.Map = .init(gpa);
+    defer env_map.deinit();
+    tui.vx = try vaxis.init(testing.io, gpa, &env_map, .{});
+    defer tui.vx.deinit(gpa, &osc_out.writer);
+    tui.vx.setPasteAllocator(gpa);
+    tui.vx.caps.clipboard = true;
+    try tui.writeClipboardRequest(&osc_out.writer, .{
+        .list = "text/plain image/png",
+        .location = .clipboard,
+        .password = "pw",
+    });
+    try testing.expect(std.mem.find(u8, osc_out.written(), "dGV4dC9wbGFpbg==") != null);
+    try tui.applyPaste("a\"b\\c");
+    const before_escape = harness.sent.count(.action_run);
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+    try testing.expectEqual(before_escape + 1, harness.sent.count(.action_run));
+    const req_escaped = lastMethod(&harness).action_run;
+    try testing.expectEqualStrings(
+        "{\"surface_id\":\"ask-board\",\"question\":\"a\\\"b\\\\c\"}",
+        req_escaped.args.text,
+    );
+}
+
+test "mime_input in transcript item shifts on tool insert, ignores image clipboard, and clears on collapse" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setSession("s1", "/tmp");
+    var screen: Fixture = undefined;
+    try screen.init(30, 100);
+    defer screen.deinit();
+    tui.width = 100;
+    tui.height = 30;
+
+    const gpa = testing.allocator;
+    const payload = "{\"action\":\"transcript.ask\",\"placeholder\":\"Type here\",\"label\":\"Send\"}";
+    try harness.apply(.{ .display = .{
+        .time = 1000,
+        .parts = try content.dupeBody(gpa, &.{
+            .{
+                .title = .{ .text = "Card" },
+                .bundle = .{ .entries = &.{
+                    .{ .mime = content.mime_input, .value = .{ .json = payload } },
+                } },
+            },
+        }),
+    } });
+    try tui.draw(screen.win);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const find = struct {
+        fn find(fixture: *Fixture, scratch: std.mem.Allocator, needle: []const u8) !?struct { row: u16, col: u16 } {
+            for (0..fixture.win.height) |line| {
+                const text = try fixture.row(@intCast(line), scratch);
+                const at = std.mem.find(u8, text, needle) orelse continue;
+                return .{ .row = @intCast(line), .col = @intCast(try std.unicode.utf8CountCodepoints(text[0..at])) };
+            }
+            return null;
+        }
+    }.find;
+
+    const pos = (try find(&screen, arena, "Type here")).?;
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
+        _ = try tui.handle(.{ .mouse = .{
+            .col = @intCast(pos.col),
+            .row = @intCast(pos.row),
+            .button = .left,
+            .mods = .{},
+            .type = kind,
+        } });
+    }
+    try testing.expect(tui.pane.feed.transcript.hasFocusedPartInput());
+
+    try tui.pane.feed.transcript.insertTool(0, .{
+        .id = try gpa.dupe(u8, "call-shift"),
+        .name = try gpa.dupe(u8, "bash"),
+        .call = .{},
+    });
+    try testing.expect(tui.pane.feed.transcript.hasFocusedPartInput());
+    try testing.expectEqual(@as(usize, 1), tui.pane.feed.transcript.part_input.?.index);
+
+    var osc_out: std.Io.Writer.Allocating = .init(gpa);
+    defer osc_out.deinit();
+    try tui.writeClipboardRequest(&osc_out.writer, .{
+        .list = "image/png",
+        .location = .clipboard,
+        .password = "pw",
+    });
+    try testing.expectEqual(@as(usize, 0), osc_out.written().len);
+
+    const png_stub = [_]u8{ 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a };
+    try tui.applyClipboard(.{ .items = &.{.{ .mime = "image/png", .data = &png_stub }} });
+    try testing.expectEqual(@as(usize, 0), tui.pane.editor.text.items.len);
+    try testing.expectEqual(@as(usize, 0), tui.pane.editor.pasteCount());
+
+    tui.pane.feed.transcript.toggleItem(1);
+    try testing.expect(!tui.pane.feed.transcript.hasFocusedPartInput());
 }
 
 test "action-only rendercall and renderresult tool parts open, stay expandable, and dispatch actions" {

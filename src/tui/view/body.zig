@@ -46,15 +46,18 @@ pub const Section = struct {
     end_run: u32,
     /// Declarative action buttons attached to this part's header or action strip.
     actions: []const content.Part.Action = &.{},
+    /// Declarative single-line text input specification when `kind == .input`.
+    input: ?content.PartInput = null,
 
-    pub const Kind = enum { title, content, markdown, actions, image };
+    pub const Kind = enum { title, content, markdown, actions, image, input };
     /// Whether the part folds, and its state.
     pub const Fold = enum { none, collapsed, expanded };
 
-    /// Frees a slice of sections and any owned action payloads inside it.
+    /// Frees a slice of sections and any owned payloads inside it.
     pub fn deinitSections(gpa: Allocator, sections: []const Section) void {
         for (sections) |section| {
             if (section.actions.len > 0) owned.deinit(gpa, section.actions);
+            if (section.input) |input| input.deinit(gpa);
         }
         if (sections.len > 0) gpa.free(sections);
     }
@@ -138,7 +141,12 @@ pub fn renderFolded(
     folded: ?Folded,
 ) Allocator.Error!Rendered {
     if (body.len == 0) return .{};
-    if (body.len == 1 and body[0].file == null and body[0].heading() == null and body[0].actions.len == 0) {
+    if (body.len == 1 and
+        body[0].file == null and
+        body[0].heading() == null and
+        body[0].actions.len == 0 and
+        body[0].bundle.entries.len == 1)
+    {
         if (body[0].bundle.markdown()) |md| {
             if (md.len > 0) {
                 return .{
@@ -148,11 +156,9 @@ pub fn renderFolded(
                 };
             }
         }
-        if (body[0].bundle.entries.len == 1) {
-            if (body[0].bundle.plain()) |plain| {
-                if (plain.len == 0) return .{};
-                return .{ .block = try .init(gpa, &.{.{ .text = plain }}), .typed_len = plain.len };
-            }
+        if (body[0].bundle.plain()) |plain| {
+            if (plain.len == 0) return .{};
+            return .{ .block = try .init(gpa, &.{.{ .text = plain }}), .typed_len = plain.len };
         }
     }
     var stack_buf: [4096]u8 = undefined;
@@ -207,39 +213,7 @@ pub fn renderFolded(
             });
         }
         if (node.open) {
-            const before = out.spans.items.len;
-            if (before > after_sep) try out.append(arena, .{ .text = "\n" }, null);
-            const content_start = out.spans.items.len;
-            const markdown = if (part.file == null) part.bundle.markdown() else null;
-            if (markdown) |text| {
-                try out.append(arena, .{ .text = text }, null);
-            } else {
-                try renderPart(arena, languages, &out, part);
-            }
-            if (out.spans.items.len == content_start) {
-                out.shrink(before);
-                if (part.bundle.get("image/png") != null) {
-                    try sections.append(arena, .{
-                        .kind = .image,
-                        .key = node.key,
-                        .part = @intCast(node.index),
-                        .depth = node.depth + @intFromBool(node.foldable),
-                        .fold = .none,
-                        .first_run = 0,
-                        .end_run = 0,
-                    });
-                }
-            } else {
-                try sections.append(arena, .{
-                    .kind = if (markdown != null) .markdown else .content,
-                    .key = node.key,
-                    .part = @intCast(node.index),
-                    .depth = node.depth + @intFromBool(node.foldable),
-                    .fold = .none,
-                    .first_run = @intCast(content_start),
-                    .end_run = @intCast(out.spans.items.len),
-                });
-            }
+            try renderOpenPart(arena, languages, &out, &sections, part, node, after_sep);
         }
         if (out.spans.items.len == after_sep) {
             out.shrink(start_len);
@@ -263,12 +237,21 @@ pub fn renderFolded(
         errdefer {
             for (copy[0..built]) |section| {
                 if (section.actions.len > 0) owned.deinit(gpa, section.actions);
+                if (section.input) |input| input.deinit(gpa);
             }
             gpa.free(copy);
         }
         for (sections.items, 0..) |section, i| {
             copy[i] = section;
-            copy[i].actions = if (section.actions.len > 0) try owned.dupe(gpa, section.actions) else &.{};
+            copy[i].actions = &.{};
+            copy[i].input = null;
+            if (section.actions.len > 0) {
+                copy[i].actions = try owned.dupe(gpa, section.actions);
+            }
+            errdefer if (copy[i].actions.len > 0) owned.deinit(gpa, copy[i].actions);
+            if (section.input) |input| {
+                copy[i].input = try input.dupe(gpa);
+            }
             built = i + 1;
         }
         break :blk copy;
@@ -277,6 +260,99 @@ pub fn renderFolded(
     if (!out.has_tokens) return .{ .block = block, .typed_len = typed_len, .sections = owned_sections };
     const tokens = try gpa.dupe(?syntax.Kind, out.tokens.items);
     return .{ .block = block, .tokens = tokens, .typed_len = typed_len, .sections = owned_sections };
+}
+
+fn renderOpenPart(
+    arena: Allocator,
+    languages: ?*syntax.Languages,
+    out: *Out,
+    sections: *std.ArrayList(Section),
+    part: content.Part,
+    node: folding.Node,
+    after_sep: usize,
+) Allocator.Error!void {
+    const part_input: ?content.PartInput = if (part.file == null and
+        part.bundle.diff() == null and
+        part.bundle.segments() == null)
+        if (part.bundle.input()) |raw| parsePartInput(arena, raw) else null
+    else
+        null;
+    if (part_input) |input| {
+        try sections.append(arena, .{
+            .kind = .input,
+            .key = node.key,
+            .part = @intCast(node.index),
+            .depth = node.depth + @intFromBool(node.foldable),
+            .fold = .none,
+            .first_run = 0,
+            .end_run = 0,
+            .input = input,
+        });
+        return;
+    }
+    const before = out.spans.items.len;
+    if (before > after_sep) try out.append(arena, .{ .text = "\n" }, null);
+    const content_start = out.spans.items.len;
+    const markdown = if (part.file == null) part.bundle.markdown() else null;
+    if (markdown) |text| {
+        try out.append(arena, .{ .text = text }, null);
+    } else {
+        try renderPart(arena, languages, out, part);
+    }
+    if (out.spans.items.len == content_start) {
+        out.shrink(before);
+        if (part.bundle.get("image/png") != null) {
+            try sections.append(arena, .{
+                .kind = .image,
+                .key = node.key,
+                .part = @intCast(node.index),
+                .depth = node.depth + @intFromBool(node.foldable),
+                .fold = .none,
+                .first_run = 0,
+                .end_run = 0,
+            });
+        }
+    } else {
+        try sections.append(arena, .{
+            .kind = if (markdown != null) .markdown else .content,
+            .key = node.key,
+            .part = @intCast(node.index),
+            .depth = node.depth + @intFromBool(node.foldable),
+            .fold = .none,
+            .first_run = @intCast(content_start),
+            .end_run = @intCast(out.spans.items.len),
+        });
+    }
+}
+
+fn parsePartInput(arena: Allocator, raw: []const u8) ?content.PartInput {
+    const parsed = std.json.parseFromSlice(std.json.Value, arena, raw, .{}) catch return null;
+    if (parsed.value != .object) return null;
+    const obj = parsed.value.object;
+    const action_val = obj.get("action") orelse return null;
+    if (action_val != .string) return null;
+    const action = std.mem.trim(u8, action_val.string, &std.ascii.whitespace);
+    if (action.len == 0) return null;
+
+    var spec: content.PartInput = .{ .action = action };
+    if (obj.get("placeholder")) |v| if (v == .string and v.string.len > 0) {
+        spec.placeholder = v.string;
+    };
+    if (obj.get("label")) |v| if (v == .string and v.string.len > 0) {
+        spec.label = v.string;
+    };
+    if (obj.get("value")) |v| if (v == .string) {
+        spec.value = v.string;
+    };
+    if (obj.get("field")) |v| if (v == .string) {
+        const trimmed = std.mem.trim(u8, v.string, &std.ascii.whitespace);
+        if (trimmed.len > 0) spec.field = trimmed;
+    };
+    if (obj.get("args")) |v| if (v == .object) {
+        const text = std.json.Stringify.valueAlloc(arena, v, .{}) catch return null;
+        spec.args = .{ .text = text };
+    };
+    return spec;
 }
 
 /// The titles and unrendered text of `body`, for a copy.
@@ -1229,4 +1305,54 @@ test "body.render prefers language entries over file plain caption and preserves
     try testing.expect(std.mem.find(u8, mixed_rendered.block.text, "const x = 1;") != null);
     try testing.expect(std.mem.find(u8, mixed_rendered.block.text, "fallback caption") == null);
     try testing.expect(std.mem.find(u8, mixed_rendered.block.text, "entry") != null);
+}
+
+test "body.render parses application/vnd.jig.input+json into an input section and falls back on invalid JSON" {
+    const payload =
+        "{\"action\":\"review.ask\",\"placeholder\":\"Ask...\"," ++
+        "\"label\":\"Ask\",\"value\":\"hi\",\"field\":\"question\",\"args\":{\"id\":7}}";
+    const part: content.Part = .{
+        .bundle = .{ .entries = &.{
+            .{ .mime = content.mime_input, .value = .{ .json = payload } },
+            .{ .mime = content.mime_plain, .value = .{ .text = "plain fallback" } },
+        } },
+    };
+    const rendered = try render(testing.allocator, null, &.{part});
+    defer rendered.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), rendered.sections.len);
+    try testing.expectEqual(Section.Kind.input, rendered.sections[0].kind);
+    const spec = rendered.sections[0].input orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("review.ask", spec.action);
+    try testing.expectEqualStrings("Ask...", spec.placeholder orelse "");
+    try testing.expectEqualStrings("Ask", spec.label orelse "");
+    try testing.expectEqualStrings("hi", spec.value orelse "");
+    try testing.expectEqualStrings("question", spec.field orelse "");
+    try testing.expectEqualStrings("{\"id\":7}", spec.args.text);
+
+    const invalid: content.Part = .{
+        .bundle = .{ .entries = &.{
+            .{ .mime = content.mime_input, .value = .{ .json = "{\"action\":\"\"}" } },
+            .{ .mime = content.mime_plain, .value = .{ .text = "plain fallback" } },
+        } },
+    };
+    const fallback = try render(testing.allocator, null, &.{invalid});
+    defer fallback.deinit(testing.allocator);
+    try testing.expectEqualStrings("plain fallback", fallback.block.text);
+
+    const with_markdown: content.Part = .{
+        .bundle = .{ .entries = &.{
+            .{
+                .mime = content.mime_input,
+                .value = .{ .json = "{\"action\":\"review.ask\",\"field\":\"   \"}" },
+            },
+            .{ .mime = content.mime_markdown, .value = .{ .text = "**markdown fallback**" } },
+        } },
+    };
+    const md_input = try render(testing.allocator, null, &.{with_markdown});
+    defer md_input.deinit(testing.allocator);
+    try testing.expect(!md_input.markdown);
+    try testing.expectEqual(@as(usize, 1), md_input.sections.len);
+    try testing.expectEqual(Section.Kind.input, md_input.sections[0].kind);
+    const md_spec = md_input.sections[0].input orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?[]const u8, null), md_spec.field);
 }

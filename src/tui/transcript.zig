@@ -6,6 +6,7 @@ const owned = @import("../base/owned.zig");
 const tripwire = @import("../base/tripwire.zig");
 const ui_content = @import("../protocol/content.zig");
 const protocol = @import("../protocol/protocol.zig");
+const editors = @import("editor.zig");
 const folding = @import("folds.zig");
 const images = @import("images.zig");
 const syntax = @import("text/syntax.zig");
@@ -289,6 +290,8 @@ pub const Transcript = struct {
     opened: ?usize = null,
     tool_action_click: ?ToolActionClick = null,
     part_action_click: ?PartActionClick = null,
+    part_input_click: ?PartInputClick = null,
+    part_input: ?PartInput = null,
     tool_action_hover: ?ToolActionHover = null,
     /// Monotonic counter incremented on every transcript mutation so views can
     /// reuse cached layout across unchanged frames.
@@ -307,6 +310,26 @@ pub const Transcript = struct {
     pub const PartActionClick = struct {
         name: []const u8,
         args: []const u8,
+    };
+
+    pub const PartInputClick = struct {
+        index: usize,
+        key: folding.Key,
+        submit: bool,
+    };
+
+    pub const PartInput = struct {
+        index: usize,
+        key: folding.Key,
+        editor: editors.Editor,
+        focused: bool = false,
+        synced_value: []const u8 = &.{},
+
+        pub fn deinit(self: *PartInput, gpa: std.mem.Allocator) void {
+            self.editor.deinit();
+            if (self.synced_value.len > 0) gpa.free(self.synced_value);
+            self.* = undefined;
+        }
     };
 
     pub const ToolActionHover = struct {
@@ -347,6 +370,7 @@ pub const Transcript = struct {
         self.presented_tools.deinit(self.gpa);
         self.tool_pool.deinit(self.gpa);
         self.images.deinit(self.gpa);
+        if (self.part_input) |*pi| pi.deinit(self.gpa);
         self.* = undefined;
     }
 
@@ -410,6 +434,8 @@ pub const Transcript = struct {
         self.running = running;
         if (self.tool_action_hover) |*hover| hover.index += added;
         if (self.opened) |*opened| opened.* += added;
+        if (self.part_input) |*pi| pi.index += added;
+        if (self.part_input_click) |*click| click.index += added;
         return added;
     }
 
@@ -447,6 +473,11 @@ pub const Transcript = struct {
             break;
         };
         folds.retain(self.gpa, parts, 0);
+        var saved_input: ?PartInput = null;
+        if (self.document) {
+            saved_input = self.part_input;
+            self.part_input = null;
+        }
         self.clear();
         self.document = true;
         const heading: ui_content.Block = if (title.len > 0)
@@ -462,6 +493,88 @@ pub const Transcript = struct {
             break :blk &single_part;
         } else parts;
         self.addDisplay(shown_parts, .{ .title = heading, .folds = folds });
+        if (saved_input) |*pi| {
+            if (self.findPartInputSpec(0, pi.key)) |spec| {
+                pi.index = 0;
+                self.syncPartInputValue(pi, spec.value orelse "");
+                self.part_input = pi.*;
+            } else {
+                pi.deinit(self.gpa);
+            }
+        }
+    }
+
+    fn insertSanitizedSingleLine(
+        gpa: std.mem.Allocator,
+        editor: *editors.Editor,
+        text: []const u8,
+    ) std.mem.Allocator.Error!void {
+        if (text.len == 0) return;
+        const clean = try gpa.dupe(u8, text);
+        defer gpa.free(clean);
+        for (clean) |*ch| {
+            if (ch.* == '\r' or ch.* == '\n') ch.* = ' ';
+        }
+        try editor.insert(clean);
+    }
+
+    fn syncPartInputValue(self: *Transcript, pi: *PartInput, next_val: []const u8) void {
+        if (std.mem.eql(u8, next_val, pi.synced_value)) return;
+        const owned_val: []const u8 = if (next_val.len > 0)
+            self.gpa.dupe(u8, next_val) catch return
+        else
+            &.{};
+        pi.editor.clear();
+        insertSanitizedSingleLine(self.gpa, &pi.editor, next_val) catch {
+            if (owned_val.len > 0) self.gpa.free(owned_val);
+            return;
+        };
+        if (pi.synced_value.len > 0) self.gpa.free(pi.synced_value);
+        pi.synced_value = owned_val;
+    }
+
+    fn clearPartInput(self: *Transcript) void {
+        if (self.part_input) |*pi| {
+            pi.deinit(self.gpa);
+            self.part_input = null;
+        }
+    }
+
+    fn prunePartInput(self: *Transcript) void {
+        if (self.part_input) |pi| {
+            if (self.findPartInputSpec(pi.index, pi.key) == null) self.clearPartInput();
+        }
+        if (self.part_input_click) |click| {
+            if (self.findPartInputSpec(click.index, click.key) == null) self.part_input_click = null;
+        }
+    }
+
+    fn shiftPartInputOnInsert(self: *Transcript, pos: usize) void {
+        if (self.prepending) return;
+        if (self.part_input) |*pi| if (pos <= pi.index) {
+            pi.index += 1;
+        };
+        if (self.part_input_click) |*click| if (pos <= click.index) {
+            click.index += 1;
+        };
+    }
+
+    fn shiftPartInputOnRemove(self: *Transcript, pos: usize) void {
+        if (self.prepending) return;
+        if (self.part_input) |*pi| {
+            if (pi.index == pos) {
+                self.clearPartInput();
+            } else if (pi.index > pos) {
+                pi.index -= 1;
+            }
+        }
+        if (self.part_input_click) |*click| {
+            if (click.index == pos) {
+                self.part_input_click = null;
+            } else if (click.index > pos) {
+                click.index -= 1;
+            }
+        }
     }
 
     /// Appends `disp` with the rendered `parts`, which it copies when a part
@@ -551,6 +664,7 @@ pub const Transcript = struct {
                 else => return,
             }
             self.markChanged(index);
+            self.prunePartInput();
             return;
         };
     }
@@ -595,6 +709,11 @@ pub const Transcript = struct {
         _ = self.tool_pool.reset(self.gpa, .retain_capacity);
         self.tool_action_click = null;
         self.part_action_click = null;
+        self.part_input_click = null;
+        if (self.part_input) |*pi| {
+            pi.deinit(self.gpa);
+            self.part_input = null;
+        }
         self.tool_action_hover = null;
         for (self.held.items) |item| {
             if (mode == .keep_notices and item == .notice) {
@@ -760,6 +879,7 @@ pub const Transcript = struct {
                 tool.expanded = .{};
                 tool.tokens = &.{};
                 tool.markdown = false;
+                self.prunePartInput();
             },
             .post => |post| self.addPost(post),
             .notice => |notice| self.addAside(.{ .notice = notice }),
@@ -1100,6 +1220,7 @@ pub const Transcript = struct {
         tool.streaming = call.streaming;
         if (!call.streaming) self.clearToolProgress(tool);
         tool.revision +%= 1;
+        self.prunePartInput();
     }
 
     fn discardStream(self: *Transcript, text_bytes: u64, thinking_bytes: u64, calls: []const []const u8) void {
@@ -1119,6 +1240,7 @@ pub const Transcript = struct {
                     if (buf.items.len == 0) {
                         buf.deinit(self.gpa);
                         _ = self.items.orderedRemove(i);
+                        self.shiftPartInputOnRemove(i);
                     }
                     self.markChangedFrom(i);
                 },
@@ -1130,6 +1252,7 @@ pub const Transcript = struct {
                     if (thinking.text.items.len == 0) {
                         thinking.text.deinit(self.gpa);
                         _ = self.items.orderedRemove(i);
+                        self.shiftPartInputOnRemove(i);
                     }
                     self.markChangedFrom(i);
                 },
@@ -1160,6 +1283,7 @@ pub const Transcript = struct {
                             if (opened.* == i) self.opened = null else if (opened.* > i) opened.* -= 1;
                         }
                     }
+                    self.shiftPartInputOnRemove(i);
                     self.markChangedFrom(i);
                     return;
                 },
@@ -1247,6 +1371,7 @@ pub const Transcript = struct {
             },
             else => {},
         };
+        self.prunePartInput();
     }
 
     /// Returns the visible rows and nesting depth for each transcript item.
@@ -1433,6 +1558,7 @@ pub const Transcript = struct {
             },
             else => {},
         }
+        self.prunePartInput();
     }
 
     /// Toggles full-height display on the tool call at `index`.
@@ -1545,6 +1671,97 @@ pub const Transcript = struct {
         return click;
     }
 
+    pub fn takePartInputClick(self: *Transcript) ?PartInputClick {
+        const click = self.part_input_click orelse return null;
+        self.part_input_click = null;
+        return click;
+    }
+
+    /// Looks up the active `application/vnd.jig.input+json` spec at `(index, key)`.
+    pub fn findPartInputSpec(self: *const Transcript, index: usize, key: folding.Key) ?ui_content.PartInput {
+        for (self.sectionsOf(index)) |sections| {
+            for (sections) |section| {
+                if (section.kind == .input and section.key == key) return section.input;
+            }
+        }
+        return null;
+    }
+
+    /// Reports whether an inline part input currently owns keyboard focus.
+    pub fn hasFocusedPartInput(self: *const Transcript) bool {
+        const pi = self.part_input orelse return false;
+        return pi.focused and self.findPartInputSpec(pi.index, pi.key) != null;
+    }
+
+    /// Returns the draft editor state for the input at `(index, key)`, if active.
+    pub fn partInputDraft(self: *const Transcript, index: usize, key: folding.Key) ?*const PartInput {
+        const pi = &(self.part_input orelse return null);
+        if (pi.index == index and pi.key == key) return pi;
+        return null;
+    }
+
+    /// Focuses the inline part input at `(index, key)`, seeding its draft from `spec.value`.
+    pub fn focusPartInput(self: *Transcript, index: usize, key: folding.Key) std.mem.Allocator.Error!void {
+        const spec = self.findPartInputSpec(index, key) orelse return;
+        if (self.part_input) |*pi| {
+            if (pi.index == index and pi.key == key) {
+                if (!pi.focused) {
+                    pi.focused = true;
+                    self.bumpItemRevision(index);
+                }
+                return;
+            }
+            const prev_index = pi.index;
+            pi.deinit(self.gpa);
+            self.part_input = null;
+            self.bumpItemRevision(prev_index);
+        }
+        var editor: editors.Editor = .init(self.gpa);
+        errdefer editor.deinit();
+        const initial = spec.value orelse "";
+        try insertSanitizedSingleLine(self.gpa, &editor, initial);
+        const synced: []const u8 = if (initial.len > 0) try self.gpa.dupe(u8, initial) else &.{};
+        self.part_input = .{
+            .index = index,
+            .key = key,
+            .editor = editor,
+            .focused = true,
+            .synced_value = synced,
+        };
+        self.bumpItemRevision(index);
+    }
+
+    /// Removes keyboard focus from the active inline part input without dropping its draft.
+    pub fn blurPartInput(self: *Transcript) bool {
+        const pi = &(self.part_input orelse return false);
+        if (!pi.focused) return false;
+        pi.focused = false;
+        self.bumpItemRevision(pi.index);
+        return true;
+    }
+
+    /// Clears the active inline part input's draft text and blurs it.
+    pub fn clearPartInputDraft(self: *Transcript) void {
+        const pi = &(self.part_input orelse return);
+        pi.editor.clear();
+        pi.focused = false;
+        self.bumpItemRevision(pi.index);
+    }
+
+    /// Invalidates cached layout for the item at `index`.
+    pub fn bumpItemRevision(self: *Transcript, index: usize) void {
+        self.markChanged(index);
+        if (index >= self.items.items.len) return;
+        switch (self.items.items[index]) {
+            .tool => |tool| tool.revision +%= 1,
+            .display => |*disp| {
+                self.display_revision +%= 1;
+                disp.revision = self.display_revision;
+            },
+            else => {},
+        }
+    }
+
     pub fn bumpToolRevision(self: *Transcript, index: usize) void {
         self.markChanged(index);
         if (index < self.items.items.len and self.items.items[index] == .tool) {
@@ -1626,6 +1843,7 @@ pub const Transcript = struct {
         tool.expanded = rendered.block;
         tool.tokens = rendered.tokens;
         tool.markdown = rendered.markdown;
+        self.prunePartInput();
     }
 
     fn setJobPlain(self: *Transcript, tool: *ToolResult, text: []const u8) void {
@@ -1639,6 +1857,7 @@ pub const Transcript = struct {
         tool.tokens = &.{};
         tool.expanded = block;
         tool.markdown = false;
+        self.prunePartInput();
     }
 
     /// Finds the call with `call_id`, opens its enclosing tool group (if any)
@@ -1721,6 +1940,7 @@ pub const Transcript = struct {
                 opened.* += 1;
             };
         }
+        self.shiftPartInputOnInsert(pos);
         self.markChangedFrom(pos);
     }
 
