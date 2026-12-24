@@ -752,6 +752,7 @@ test {
     _ = @import("net/oauth.zig");
     _ = @import("net/http.zig");
     _ = @import("net/tls.zig");
+    _ = @import("net/ws.zig");
     _ = @import("app/remote.zig");
     _ = @import("app/serve.zig");
     _ = @import("app/session_cmd.zig");

@@ -12,7 +12,9 @@ const std = @import("std");
 
 const c = @import("mbedtls_c");
 
+const Locked = @import("../base/locked.zig").Locked;
 const workaround = @import("../base/workaround.zig");
+const helpers = @import("../testing.zig");
 
 comptime {
     workaround.removeWhen(@hasDecl(std.crypto.ecc, "P521"), "std.crypto has no P-521 (ziglang/zig#36185)");
@@ -28,6 +30,9 @@ const host_name_len_max: usize = 255;
 
 /// Upper bound on non-application TLS records skipped during one read.
 const io_steps_max: u32 = 1024;
+const duplex_rx_capacity: usize = 32 * 1024;
+const duplex_tx_bytes_max: usize = 256 * 1024;
+const duplex_read_steps_max: u32 = 32 * 1024;
 
 pub const Error = error{
     OutOfMemory,
@@ -426,6 +431,442 @@ pub const Stream = struct {
             try self.writeAllPlaintext(buffered);
             w.end = 0;
         }
+    }
+};
+
+const MemBio = struct {
+    gpa: Allocator,
+    rx_buf: [duplex_rx_capacity]u8 = undefined,
+    rx_head: usize = 0,
+    rx_tail: usize = 0,
+    tx: std.ArrayList(u8) = .empty,
+    tx_oom: bool = false,
+
+    fn deinit(self: *MemBio) void {
+        self.tx.deinit(self.gpa);
+        self.* = undefined;
+    }
+
+    fn rxLen(self: *const MemBio) usize {
+        return self.rx_tail - self.rx_head;
+    }
+
+    fn rxFree(self: *const MemBio) usize {
+        return self.rx_buf.len - self.rx_tail;
+    }
+
+    fn compactRx(self: *MemBio) void {
+        const len = self.rxLen();
+        if (len == 0) {
+            self.rx_head = 0;
+            self.rx_tail = 0;
+        } else if (self.rx_head > 0) {
+            @memmove(self.rx_buf[0..len], self.rx_buf[self.rx_head..self.rx_tail]);
+            self.rx_head = 0;
+            self.rx_tail = len;
+        }
+    }
+
+    fn pushRx(self: *MemBio, bytes: []const u8) usize {
+        if (self.rxFree() == 0) self.compactRx();
+        const count = @min(bytes.len, self.rxFree());
+        if (count > 0) {
+            @memcpy(self.rx_buf[self.rx_tail .. self.rx_tail + count], bytes[0..count]);
+            self.rx_tail += count;
+        }
+        return count;
+    }
+
+    fn send(ctx: ?*anyopaque, data: [*c]const u8, len: usize) callconv(.c) c_int {
+        const raw = ctx orelse return c.MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+        const self: *MemBio = @ptrCast(@alignCast(raw));
+        if (len == 0) return 0;
+        if (len > duplex_tx_bytes_max - self.tx.items.len) {
+            if (self.tx.items.len > 0) return c.MBEDTLS_ERR_SSL_WANT_WRITE;
+            return c.MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+        }
+        self.tx.appendSlice(self.gpa, data[0..len]) catch {
+            self.tx_oom = true;
+            return c.MBEDTLS_ERR_SSL_ALLOC_FAILED;
+        };
+        return @intCast(len);
+    }
+
+    fn recv(ctx: ?*anyopaque, out: [*c]u8, len: usize) callconv(.c) c_int {
+        const raw = ctx orelse return c.MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+        const self: *MemBio = @ptrCast(@alignCast(raw));
+        const avail = self.rxLen();
+        if (avail == 0) return c.MBEDTLS_ERR_SSL_WANT_READ;
+        const count = @min(avail, len);
+        @memcpy(out[0..count], self.rx_buf[self.rx_head .. self.rx_head + count]);
+        self.rx_head += count;
+        if (self.rx_head == self.rx_tail) {
+            self.rx_head = 0;
+            self.rx_tail = 0;
+        }
+        return @intCast(count);
+    }
+};
+
+/// X.509 certificate chain and private key for a TLS server.
+/// Must stay pinned in memory while any `Duplex` server uses it.
+pub const ServerIdentity = struct {
+    cert: c.mbedtls_x509_crt,
+    key: c.mbedtls_pk_context,
+
+    pub fn init(self: *ServerIdentity, cert_pem: [:0]const u8, key_pem: [:0]const u8) Error!void {
+        try ensurePsaInit();
+        c.mbedtls_x509_crt_init(&self.cert);
+        c.mbedtls_pk_init(&self.key);
+        errdefer self.deinit();
+
+        if (c.mbedtls_x509_crt_parse(&self.cert, cert_pem.ptr, cert_pem.len + 1) != 0) {
+            return error.CertParseFailed;
+        }
+        if (c.mbedtls_pk_parse_key(&self.key, key_pem.ptr, key_pem.len + 1, null, 0, psaRng, null) != 0) {
+            return error.CertParseFailed;
+        }
+    }
+
+    pub fn deinit(self: *ServerIdentity) void {
+        c.mbedtls_x509_crt_free(&self.cert);
+        c.mbedtls_pk_free(&self.key);
+        self.* = undefined;
+    }
+};
+
+/// Full-duplex TLS 1.2/1.3 transport backed by in-memory ciphertext BIOs.
+/// Supports one concurrent reader and any number of concurrent writers over
+/// `std.Io`. Must stay pinned in memory after `init` or `initServer`.
+pub const Duplex = struct {
+    gpa: Allocator,
+    io: Io,
+    input: *Reader,
+    tx_sock_lock: Locked(TxSink),
+    ssl_lock: Locked(State),
+
+    const TxSink = struct {
+        output: *Writer,
+        drain: std.ArrayList(u8) = .empty,
+    };
+
+    const State = struct {
+        ssl: c.mbedtls_ssl_context,
+        conf: c.mbedtls_ssl_config,
+        bio: MemBio,
+        eof_reached: bool = false,
+    };
+
+    pub const InitError = Error || Reader.Error || Writer.Error;
+    pub const ReadError = Error || Reader.Error || Writer.Error || Io.Cancelable;
+    pub const WriteError = Error || Writer.Error || Io.Cancelable;
+
+    pub fn init(
+        self: *Duplex,
+        gpa: Allocator,
+        io: Io,
+        trust: *const TrustStore,
+        host: []const u8,
+        input: *Reader,
+        output: *Writer,
+    ) InitError!void {
+        if (host.len == 0 or host.len > host_name_len_max) return error.InvalidHostName;
+        if (std.mem.findScalar(u8, host, 0) != null) return error.InvalidHostName;
+
+        self.initCommon(gpa, io, input, output);
+        const state = &self.ssl_lock.inner;
+        try initSslConfig(&state.ssl, &state.conf, c.MBEDTLS_SSL_IS_CLIENT);
+        errdefer self.deinit();
+
+        c.mbedtls_ssl_conf_authmode(&state.conf, c.MBEDTLS_SSL_VERIFY_REQUIRED);
+        c.mbedtls_ssl_conf_ca_chain(&state.conf, @constCast(&trust.chain), null);
+        try setupMemSsl(state);
+
+        var host_z: [host_name_len_max + 1]u8 = undefined;
+        @memcpy(host_z[0..host.len], host);
+        host_z[host.len] = 0;
+        const host_rc = c.mbedtls_ssl_set_hostname(&state.ssl, &host_z);
+        if (host_rc == c.MBEDTLS_ERR_SSL_ALLOC_FAILED) return error.OutOfMemory;
+        if (host_rc != 0) return error.TlsConfigFailed;
+
+        try self.runHandshake();
+    }
+
+    pub fn initServer(
+        self: *Duplex,
+        gpa: Allocator,
+        io: Io,
+        identity: *const ServerIdentity,
+        input: *Reader,
+        output: *Writer,
+    ) InitError!void {
+        self.initCommon(gpa, io, input, output);
+        const state = &self.ssl_lock.inner;
+        try initSslConfig(&state.ssl, &state.conf, c.MBEDTLS_SSL_IS_SERVER);
+        errdefer self.deinit();
+
+        const cert_rc = c.mbedtls_ssl_conf_own_cert(
+            &state.conf,
+            @constCast(&identity.cert),
+            @constCast(&identity.key),
+        );
+        if (cert_rc == c.MBEDTLS_ERR_SSL_ALLOC_FAILED) return error.OutOfMemory;
+        if (cert_rc != 0) return error.TlsConfigFailed;
+        try setupMemSsl(state);
+
+        try self.runHandshake();
+    }
+
+    pub fn deinit(self: *Duplex) void {
+        const state = &self.ssl_lock.inner;
+        c.mbedtls_ssl_free(&state.ssl);
+        c.mbedtls_ssl_config_free(&state.conf);
+        state.bio.deinit();
+        self.tx_sock_lock.inner.drain.deinit(self.gpa);
+        self.* = undefined;
+    }
+
+    /// Reads up to `dest.len` decrypted bytes. Returns 0 on peer `close_notify`.
+    pub fn read(self: *Duplex, dest: []u8) ReadError!usize {
+        if (dest.len == 0) return 0;
+        for (0..duplex_read_steps_max) |_| {
+            const step = try self.readStep(dest);
+            switch (step) {
+                .bytes => |b| {
+                    if (b.has_tx) try self.flushPendingTx();
+                    return b.count;
+                },
+                .eof => |has_tx| {
+                    if (has_tx) {
+                        // ziglint-ignore: Z026 -- best-effort flush on peer close_notify
+                        self.flushPendingTx() catch {};
+                    }
+                    return 0;
+                },
+                .again => |has_tx| {
+                    if (has_tx) try self.flushPendingTx();
+                },
+                .want_read => |has_tx| {
+                    if (has_tx) try self.flushPendingTx();
+                    try self.refillRx();
+                },
+                .want_write => try self.flushPendingTx(),
+                .err => |info| {
+                    if (info.has_tx) {
+                        // ziglint-ignore: Z026 -- best-effort alert flush before returning TLS error
+                        self.flushPendingTx() catch {};
+                    }
+                    return info.err;
+                },
+            }
+        }
+        return error.TlsProtocolError;
+    }
+
+    /// Encrypts and writes all of `bytes` to the underlying writer in record order.
+    pub fn writeAll(self: *Duplex, bytes: []const u8) WriteError!void {
+        if (bytes.len == 0) return;
+        const tx_guard = try self.tx_sock_lock.lockCancelable(self.io);
+        defer tx_guard.unlock(self.io);
+
+        var offset: usize = 0;
+        var idle_steps: u32 = 0;
+        while (offset < bytes.len) {
+            if (idle_steps >= io_steps_max) return error.TlsProtocolError;
+            const res = try self.writeStep(tx_guard.value, bytes[offset..]);
+            if (tx_guard.value.drain.items.len > 0) {
+                if (res.err != null) {
+                    // ziglint-ignore: Z026 -- best-effort alert flush before returning TLS error
+                    writeDrainToSink(tx_guard.value) catch {};
+                } else {
+                    try writeDrainToSink(tx_guard.value);
+                }
+            }
+            if (res.err) |err| return err;
+            if (res.written > 0) {
+                offset += res.written;
+                idle_steps = 0;
+            } else {
+                idle_steps += 1;
+            }
+        }
+    }
+
+    /// Sends a TLS `close_notify` alert to the peer.
+    pub fn closeNotify(self: *Duplex) WriteError!void {
+        const tx_guard = try self.tx_sock_lock.lockCancelable(self.io);
+        defer tx_guard.unlock(self.io);
+
+        for (0..io_steps_max) |_| {
+            const step = blk: {
+                const ssl_guard = try self.ssl_lock.lockCancelable(self.io);
+                defer ssl_guard.unlock(self.io);
+                const state = ssl_guard.value;
+                state.bio.tx_oom = false;
+                const r = c.mbedtls_ssl_close_notify(&state.ssl);
+                std.mem.swap(std.ArrayList(u8), &state.bio.tx, &tx_guard.value.drain);
+                break :blk .{ .rc = r, .oom = state.bio.tx_oom };
+            };
+            if (tx_guard.value.drain.items.len > 0) {
+                try writeDrainToSink(tx_guard.value);
+            }
+            if (step.rc == 0) return;
+            if (step.oom) return error.OutOfMemory;
+            if (step.rc == c.MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+            return error.TlsProtocolError;
+        }
+        return error.TlsProtocolError;
+    }
+
+    fn initCommon(self: *Duplex, gpa: Allocator, io: Io, input: *Reader, output: *Writer) void {
+        self.gpa = gpa;
+        self.io = io;
+        self.input = input;
+        self.tx_sock_lock = .init(.{ .output = output });
+        self.ssl_lock = .init(.{
+            .ssl = undefined,
+            .conf = undefined,
+            .bio = .{ .gpa = gpa },
+        });
+    }
+
+    fn setupMemSsl(state: *State) Error!void {
+        const rc = c.mbedtls_ssl_setup(&state.ssl, &state.conf);
+        if (rc == c.MBEDTLS_ERR_SSL_ALLOC_FAILED) return error.OutOfMemory;
+        if (rc != 0) return error.TlsConfigFailed;
+        c.mbedtls_ssl_set_bio(&state.ssl, &state.bio, MemBio.send, MemBio.recv, null);
+    }
+
+    fn runHandshake(self: *Duplex) InitError!void {
+        const state = &self.ssl_lock.inner;
+        const sink = &self.tx_sock_lock.inner;
+        for (0..duplex_read_steps_max) |_| {
+            const rc = c.mbedtls_ssl_handshake(&state.ssl);
+            if (state.bio.tx.items.len > 0) {
+                std.mem.swap(std.ArrayList(u8), &state.bio.tx, &sink.drain);
+                if (rc != 0 and rc != c.MBEDTLS_ERR_SSL_WANT_READ and rc != c.MBEDTLS_ERR_SSL_WANT_WRITE) {
+                    // ziglint-ignore: Z026 -- best-effort alert flush before returning handshake error
+                    writeDrainToSink(sink) catch {};
+                } else {
+                    try writeDrainToSink(sink);
+                }
+            }
+            if (rc == 0) return;
+            if (rc == c.MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+            if (rc == c.MBEDTLS_ERR_SSL_WANT_READ) {
+                try self.refillRxUnlocked(state);
+                continue;
+            }
+            if (state.bio.tx_oom) return error.OutOfMemory;
+            if (rc == c.MBEDTLS_ERR_SSL_CONN_EOF) return error.TlsConnectionTruncated;
+            return mapSslError(&state.ssl, rc, error.TlsHandshakeFailed);
+        }
+        return error.TlsHandshakeFailed;
+    }
+
+    const ReadStep = union(enum) {
+        bytes: struct { count: usize, has_tx: bool },
+        eof: bool,
+        again: bool,
+        want_read: bool,
+        want_write,
+        err: struct { err: Error, has_tx: bool },
+    };
+
+    fn readStep(self: *Duplex, dest: []u8) Io.Cancelable!ReadStep {
+        const ssl_guard = try self.ssl_lock.lockCancelable(self.io);
+        defer ssl_guard.unlock(self.io);
+        const state = ssl_guard.value;
+        if (state.eof_reached) return .{ .eof = state.bio.tx.items.len > 0 };
+
+        const rc = c.mbedtls_ssl_read(&state.ssl, dest.ptr, dest.len);
+        const has_tx = state.bio.tx.items.len > 0;
+        if (rc > 0) return .{ .bytes = .{ .count = @intCast(rc), .has_tx = has_tx } };
+        if (rc == c.MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
+            state.eof_reached = true;
+            return .{ .eof = has_tx };
+        }
+        if (rc == c.MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) return .{ .again = has_tx };
+        if (rc == c.MBEDTLS_ERR_SSL_WANT_READ) return .{ .want_read = has_tx };
+        if (rc == c.MBEDTLS_ERR_SSL_WANT_WRITE) return .want_write;
+        const mapped: Error = if (state.bio.tx_oom)
+            error.OutOfMemory
+        else if (rc == 0 or rc == c.MBEDTLS_ERR_SSL_CONN_EOF)
+            error.TlsConnectionTruncated
+        else
+            mapSslError(&state.ssl, rc, error.TlsProtocolError);
+        return .{ .err = .{ .err = mapped, .has_tx = has_tx } };
+    }
+
+    const WriteStepResult = struct {
+        written: usize = 0,
+        err: ?Error = null,
+    };
+
+    fn writeStep(self: *Duplex, sink: *TxSink, chunk: []const u8) Io.Cancelable!WriteStepResult {
+        const ssl_guard = try self.ssl_lock.lockCancelable(self.io);
+        defer ssl_guard.unlock(self.io);
+        const state = ssl_guard.value;
+        const rc = c.mbedtls_ssl_write(&state.ssl, chunk.ptr, chunk.len);
+        std.mem.swap(std.ArrayList(u8), &state.bio.tx, &sink.drain);
+        if (rc > 0) return .{ .written = @intCast(rc) };
+        if (rc == c.MBEDTLS_ERR_SSL_WANT_WRITE) return .{};
+        const mapped: Error = if (state.bio.tx_oom)
+            error.OutOfMemory
+        else if (rc == c.MBEDTLS_ERR_SSL_CONN_EOF)
+            error.TlsConnectionTruncated
+        else
+            mapSslError(&state.ssl, rc, error.TlsProtocolError);
+        return .{ .err = mapped };
+    }
+
+    fn flushPendingTx(self: *Duplex) (Writer.Error || Io.Cancelable)!void {
+        const tx_guard = try self.tx_sock_lock.lockCancelable(self.io);
+        defer tx_guard.unlock(self.io);
+        {
+            const ssl_guard = try self.ssl_lock.lockCancelable(self.io);
+            defer ssl_guard.unlock(self.io);
+            std.mem.swap(std.ArrayList(u8), &ssl_guard.value.bio.tx, &tx_guard.value.drain);
+        }
+        if (tx_guard.value.drain.items.len > 0) {
+            try writeDrainToSink(tx_guard.value);
+        }
+    }
+
+    fn writeDrainToSink(sink: *TxSink) Writer.Error!void {
+        defer sink.drain.clearRetainingCapacity();
+        try sink.output.writeAll(sink.drain.items);
+        try sink.output.flush();
+    }
+
+    fn refillRx(self: *Duplex) (Error || Reader.Error || Io.Cancelable)!void {
+        if (self.input.buffered().len == 0) {
+            self.input.fillMore() catch |err| return switch (err) {
+                error.EndOfStream => error.TlsConnectionTruncated,
+                error.ReadFailed => error.ReadFailed,
+            };
+        }
+        const avail = self.input.buffered();
+        const pushed = blk: {
+            const ssl_guard = try self.ssl_lock.lockCancelable(self.io);
+            defer ssl_guard.unlock(self.io);
+            break :blk ssl_guard.value.bio.pushRx(avail);
+        };
+        if (pushed == 0) return error.TlsProtocolError;
+        self.input.toss(pushed);
+    }
+
+    fn refillRxUnlocked(self: *Duplex, state: *State) (Error || Reader.Error)!void {
+        if (self.input.buffered().len == 0) {
+            self.input.fillMore() catch |err| return switch (err) {
+                error.EndOfStream => error.TlsConnectionTruncated,
+                error.ReadFailed => error.ReadFailed,
+            };
+        }
+        const avail = self.input.buffered();
+        const pushed = state.bio.pushRx(avail);
+        if (pushed == 0) return error.TlsProtocolError;
+        self.input.toss(pushed);
     }
 };
 
@@ -897,4 +1338,194 @@ test "TrustStore.initSystem handles invalid SSL_CERT_FILE and Stream.init reject
     try testing.expectError(error.InvalidHostName, stream.init(&trust, "a\x00b", &in, &out, &rb, &wb));
     const too_long: [host_name_len_max + 1]u8 = @splat('a');
     try testing.expectError(error.InvalidHostName, stream.init(&trust, &too_long, &in, &out, &rb, &wb));
+}
+
+fn checkDuplexFullDuplex(io: Io, listener: *Io.net.Server, connect_addr: Io.net.IpAddress) !void {
+    const chunk_count: usize = 32;
+    const chunk_len: usize = 2048;
+    const total_len: usize = chunk_count * chunk_len;
+
+    const c2s_payload = try testing.allocator.alloc(u8, total_len);
+    defer testing.allocator.free(c2s_payload);
+    const s2c_payload = try testing.allocator.alloc(u8, total_len);
+    defer testing.allocator.free(s2c_payload);
+    for (c2s_payload, 0..) |*b, idx| b.* = @truncate(idx *% 17 +% 3);
+    for (s2c_payload, 0..) |*b, idx| b.* = @truncate(idx *% 29 +% 11);
+
+    const WriterTask = struct {
+        fn run(duplex: *Duplex, data: []const u8) !void {
+            var offset: usize = 0;
+            while (offset < data.len) {
+                const end = @min(offset + chunk_len, data.len);
+                try duplex.writeAll(data[offset..end]);
+                offset = end;
+            }
+        }
+    };
+
+    const ReaderTask = struct {
+        fn run(duplex: *Duplex, expected: []const u8) !void {
+            const got = try testing.allocator.alloc(u8, expected.len);
+            defer testing.allocator.free(got);
+            var offset: usize = 0;
+            while (offset < expected.len) {
+                const n = try duplex.read(got[offset..]);
+                if (n == 0) return error.UnexpectedEof;
+                offset += n;
+            }
+            try testing.expectEqualSlices(u8, expected, got);
+        }
+    };
+
+    const ServerTask = struct {
+        fn run(l: *Io.net.Server, io_arg: Io, send_data: []const u8, expect_data: []const u8) !void {
+            var conn = try l.accept(io_arg);
+            defer conn.close(io_arg);
+
+            var r_buf: [4096]u8 = undefined;
+            var w_buf: [4096]u8 = undefined;
+            var sr = conn.reader(io_arg, &r_buf);
+            var sw = conn.writer(io_arg, &w_buf);
+
+            var identity: ServerIdentity = undefined;
+            try identity.init(test_p384_leaf_pem, test_p384_key_pem);
+            defer identity.deinit();
+
+            var srv: Duplex = undefined;
+            try srv.initServer(testing.allocator, io_arg, &identity, &sr.interface, &sw.interface);
+            defer srv.deinit();
+
+            var w_task = try io_arg.concurrent(WriterTask.run, .{ &srv, send_data });
+            defer w_task.cancel(io_arg) catch {};
+            try ReaderTask.run(&srv, expect_data);
+            try w_task.await(io_arg);
+            try srv.closeNotify();
+
+            var tail: [16]u8 = undefined;
+            try testing.expectEqual(@as(usize, 0), try srv.read(&tail));
+        }
+    };
+
+    var srv_task = try io.concurrent(ServerTask.run, .{ listener, io, s2c_payload, c2s_payload });
+    defer srv_task.cancel(io) catch {};
+
+    var trust: TrustStore = undefined;
+    try trust.initPem(test_p521_root_pem);
+    defer trust.deinit(testing.allocator);
+
+    var sock = try connect_addr.connect(io, .{ .mode = .stream });
+    defer sock.close(io);
+    var sr_buf: [4096]u8 = undefined;
+    var sw_buf: [4096]u8 = undefined;
+    var sr = sock.reader(io, &sr_buf);
+    var sw = sock.writer(io, &sw_buf);
+
+    var client: Duplex = undefined;
+    try client.init(testing.allocator, io, &trust, "localhost", &sr.interface, &sw.interface);
+    defer client.deinit();
+
+    var w_task = try io.concurrent(WriterTask.run, .{ &client, c2s_payload });
+    defer w_task.cancel(io) catch {};
+    try ReaderTask.run(&client, s2c_payload);
+    try w_task.await(io);
+    try client.closeNotify();
+
+    var tail: [16]u8 = undefined;
+    try testing.expectEqual(@as(usize, 0), try client.read(&tail));
+    try srv_task.await(io);
+}
+
+test "tls.Duplex runs concurrent full-duplex transfers and clean close_notify" {
+    const io = testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const connect_addr: Io.net.IpAddress = .{
+        .ip4 = Io.net.Ip4Address.loopback(listener.socket.address.getPort()),
+    };
+    try checkDuplexFullDuplex(io, &listener, connect_addr);
+}
+
+test "tls.Duplex socket shutdown unblocks concurrent read" {
+    const io = testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    var server_release: Io.Event = .unset;
+    const ServerTask = struct {
+        fn run(l: *Io.net.Server, io_arg: Io, release: *Io.Event) !void {
+            var conn = try l.accept(io_arg);
+            defer conn.close(io_arg);
+            var r_buf: [4096]u8 = undefined;
+            var w_buf: [4096]u8 = undefined;
+            var sr = conn.reader(io_arg, &r_buf);
+            var sw = conn.writer(io_arg, &w_buf);
+            var identity: ServerIdentity = undefined;
+            try identity.init(test_p384_leaf_pem, test_p384_key_pem);
+            defer identity.deinit();
+            var srv: Duplex = undefined;
+            try srv.initServer(testing.allocator, io_arg, &identity, &sr.interface, &sw.interface);
+            defer srv.deinit();
+            release.waitUncancelable(io_arg);
+        }
+    };
+
+    var srv_task = try io.concurrent(ServerTask.run, .{ &listener, io, &server_release });
+    defer {
+        server_release.set(io);
+        srv_task.cancel(io) catch {};
+    }
+
+    var trust: TrustStore = undefined;
+    try trust.initPem(test_p521_root_pem);
+    defer trust.deinit(testing.allocator);
+
+    const connect_addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(port) };
+    var sock = try connect_addr.connect(io, .{ .mode = .stream });
+    defer sock.close(io);
+    var sr_buf: [4096]u8 = undefined;
+    var sw_buf: [4096]u8 = undefined;
+    var sr = sock.reader(io, &sr_buf);
+    var sw = sock.writer(io, &sw_buf);
+
+    var client: Duplex = undefined;
+    try client.init(testing.allocator, io, &trust, "localhost", &sr.interface, &sw.interface);
+    defer client.deinit();
+
+    var reading: Io.Event = .unset;
+    const ReadTask = struct {
+        fn run(duplex: *Duplex, io_arg: Io, started: *Io.Event) Duplex.ReadError!usize {
+            started.set(io_arg);
+            var buf: [64]u8 = undefined;
+            return duplex.read(&buf);
+        }
+    };
+
+    var read_task = try io.concurrent(ReadTask.run, .{ &client, io, &reading });
+    defer _ = read_task.cancel(io) catch {};
+    try reading.wait(io);
+    try Io.sleep(io, .fromMilliseconds(10), .awake);
+    try sock.shutdown(io, .both);
+
+    const result = read_task.await(io);
+    if (result) |n| {
+        try testing.expectEqual(@as(usize, 0), n);
+    } else |_| {}
+    server_release.set(io);
+    try srv_task.await(io);
+}
+
+test "tls.Duplex runs full-duplex transfer on Marionette simulated Io" {
+    const mar = @import("marionette");
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        const bind_addr = mar.AnyNetworkControl.hostIp4(0, 8443);
+        var listener = try bind_addr.listen(io, .{});
+        defer listener.deinit(io);
+        try checkDuplexFullDuplex(io, &listener, bind_addr);
+    }
 }

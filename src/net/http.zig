@@ -217,7 +217,7 @@ pub const Client = struct {
         };
     }
 
-    fn ensureTrustStore(self: *Client) (Allocator.Error || Io.Cancelable || tls.Error)!*const tls.TrustStore {
+    pub fn ensureTrustStore(self: *Client) (Allocator.Error || Io.Cancelable || tls.Error)!*const tls.TrustStore {
         if (self.custom_trust) |trust| return trust;
         const guard = try self.owned_trust.lockCancelable(self.io);
         defer guard.unlock(self.io);
@@ -311,7 +311,12 @@ fn setSockOptInt(fd: std.c.fd_t, level: i32, optname: u32, value: c_int) void {
     _ = std.c.setsockopt(fd, level, optname, &value, @sizeOf(c_int));
 }
 
-fn connectHost(io: Io, resolve: *const Resolve, host_name: HostName, port: u16) HostName.ConnectError!Io.net.Stream {
+pub fn connectHost(
+    io: Io,
+    resolve: *const Resolve,
+    host_name: HostName,
+    port: u16,
+) HostName.ConnectError!Io.net.Stream {
     if (Io.net.IpAddress.parse(host_name.bytes, port)) |ip| {
         return ip.connect(io, .{ .mode = .stream });
     } else |_| {}
@@ -847,7 +852,7 @@ pub const Response = struct {
     }
 };
 
-fn isValidUriComponent(component: Uri.Component) bool {
+pub fn isValidUriComponent(component: Uri.Component) bool {
     const bytes = switch (component) {
         .raw => |s| s,
         .percent_encoded => |s| s,
@@ -915,20 +920,28 @@ pub fn isValue(text: []const u8) bool {
 }
 
 pub fn sameOrigin(a: Uri, b: Uri) bool {
-    if (!std.ascii.eqlIgnoreCase(a.scheme, b.scheme)) return false;
+    const scheme_a = canonicalOriginScheme(a.scheme);
+    const scheme_b = canonicalOriginScheme(b.scheme);
+    if (scheme_a != scheme_b) return false;
+    if (scheme_a == .other and !std.ascii.eqlIgnoreCase(a.scheme, b.scheme)) return false;
     var buffers: [2][256]u8 = undefined;
     const host_a = (a.host orelse return false).toRaw(&buffers[0]) catch return false;
     const host_b = (b.host orelse return false).toRaw(&buffers[1]) catch return false;
     return std.ascii.eqlIgnoreCase(host_a, host_b) and portOf(a) == portOf(b);
 }
 
+fn canonicalOriginScheme(scheme: []const u8) enum { http, https, other } {
+    if (std.ascii.eqlIgnoreCase(scheme, "https") or std.ascii.eqlIgnoreCase(scheme, "wss")) return .https;
+    if (std.ascii.eqlIgnoreCase(scheme, "http") or std.ascii.eqlIgnoreCase(scheme, "ws")) return .http;
+    return .other;
+}
+
 fn portOf(uri: Uri) ?u16 {
-    return uri.port orelse if (std.ascii.eqlIgnoreCase(uri.scheme, "https"))
-        443
-    else if (std.ascii.eqlIgnoreCase(uri.scheme, "http"))
-        80
-    else
-        null;
+    return uri.port orelse switch (canonicalOriginScheme(uri.scheme)) {
+        .https => 443,
+        .http => 80,
+        .other => null,
+    };
 }
 
 pub const Diagnostics = struct {
@@ -2011,4 +2024,23 @@ test "http.Client resolves localhost and cancels promptly during stalled DNS loo
     const elapsed_ms = @divTrunc(started.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms);
     try testing.expectError(error.Canceled, result);
     try testing.expect(elapsed_ms < 1000);
+}
+
+test "sameOrigin matches wss with https and ws with http without downgrade" {
+    const https: Uri = try .parse("https://api.example.com/v1");
+    const wss: Uri = try .parse("wss://api.example.com/v1/responses");
+    const wss_443: Uri = try .parse("wss://api.example.com:443/v1/responses");
+    const wss_8443: Uri = try .parse("wss://api.example.com:8443/v1/responses");
+    const http_uri: Uri = try .parse("http://api.example.com/v1");
+    const ws: Uri = try .parse("ws://api.example.com/v1/responses");
+    const ws_80: Uri = try .parse("ws://api.example.com:80/v1/responses");
+
+    try testing.expect(sameOrigin(https, wss));
+    try testing.expect(sameOrigin(https, wss_443));
+    try testing.expect(!sameOrigin(https, wss_8443));
+    try testing.expect(!sameOrigin(https, ws));
+    try testing.expect(!sameOrigin(https, http_uri));
+    try testing.expect(sameOrigin(http_uri, ws));
+    try testing.expect(sameOrigin(http_uri, ws_80));
+    try testing.expect(!sameOrigin(http_uri, wss));
 }
