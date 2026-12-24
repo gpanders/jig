@@ -1,3 +1,5 @@
+import { base64 } from "../base64.ts";
+
 export interface EncodedAudio {
   data: string;
   media_type: string;
@@ -83,14 +85,6 @@ export function insertTranscript(
   return { value, cursor: before.length + lead.length + clean.length };
 }
 
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  for (let start = 0; start < bytes.length; start += 0x8000) {
-    binary += String.fromCharCode(...bytes.subarray(start, start + 0x8000));
-  }
-  return btoa(binary);
-}
-
 export function downsamplePcm(
   samples: Float32Array,
   inputRate: number,
@@ -125,19 +119,20 @@ export function rmsAmplitude(samples: Float32Array): number {
   return Math.sqrt(sumSq / samples.length);
 }
 
-function concatSamples(chunks: Float32Array[], total: number): Float32Array {
-  const merged = new Float32Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.length;
+/** Converts samples from -1 to 1 to 16-bit PCM. */
+export function toPcm16(samples: Float32Array): Int16Array {
+  const out = new Int16Array(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    const clamped = Math.max(-1, Math.min(1, samples[i]));
+    out[i] = Math.round(clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff);
   }
-  return merged;
+  return out;
 }
 
-export function encodeWav(samples: Float32Array, sampleRate = TARGET_SAMPLE_RATE): EncodedAudio {
-  if (samples.length === 0) throw new Error("recording was empty");
-  const dataBytes = samples.length * 2;
+/** Joins chunks of 16-bit mono PCM into a WAV file. */
+export function encodeWav(chunks: Int16Array[], sampleRate = TARGET_SAMPLE_RATE): EncodedAudio {
+  const dataBytes = chunks.reduce((total, chunk) => total + chunk.byteLength, 0);
+  if (dataBytes === 0) throw new Error("recording was empty");
   const totalBytes = 44 + dataBytes;
   if (totalBytes > MAX_AUDIO_BYTES) throw new Error("recording is too large");
 
@@ -161,16 +156,16 @@ export function encodeWav(samples: Float32Array, sampleRate = TARGET_SAMPLE_RATE
   writeAscii(36, "data");
   view.setUint32(40, dataBytes, true);
 
-  let offset = 44;
-  for (let i = 0; i < samples.length; i++) {
-    const clamped = Math.max(-1, Math.min(1, samples[i]));
-    view.setInt16(offset, clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff), true);
-    offset += 2;
+  const pcm = new Int16Array(buffer, 44);
+  let offset = 0;
+  for (const chunk of chunks) {
+    pcm.set(chunk, offset);
+    offset += chunk.length;
   }
 
   return {
     media_type: "audio/wav",
-    data: bytesToBase64(new Uint8Array(buffer)),
+    data: base64(new Uint8Array(buffer)),
   };
 }
 
@@ -180,7 +175,7 @@ export async function encodeAudio(blob: Blob): Promise<EncodedAudio> {
   const bytes = new Uint8Array(await blob.arrayBuffer());
   return {
     media_type: (blob.type || "audio/mp4").toLowerCase(),
-    data: bytesToBase64(bytes),
+    data: base64(bytes),
   };
 }
 
@@ -212,7 +207,7 @@ async function startPcmRecording(
   const silence = ctx.createGain();
   silence.gain.value = 0;
 
-  let chunks: Float32Array[] = [];
+  let chunks: Int16Array[] = [];
   let totalSamples = 0;
   let hasSpeech = false;
   let lastInterimSamples = 0;
@@ -224,7 +219,7 @@ async function startPcmRecording(
     const down = downsamplePcm(channel, ctx.sampleRate || TARGET_SAMPLE_RATE, TARGET_SAMPLE_RATE);
     if (down.length === 0) return;
 
-    chunks.push(down);
+    chunks.push(toPcm16(down));
     totalSamples += down.length;
 
     if (!hasSpeech && rmsAmplitude(down) >= SPEECH_RMS_THRESHOLD) {
@@ -244,7 +239,7 @@ async function startPcmRecording(
       if (totalSamples > MAX_INTERIM_SAMPLES) return;
       lastInterimSamples = totalSamples;
       try {
-        options.onInterim?.(encodeWav(concatSamples(chunks, totalSamples), TARGET_SAMPLE_RATE));
+        options.onInterim?.(encodeWav(chunks, TARGET_SAMPLE_RATE));
       } catch {
         // Ignore transient encoding issues during interim snapshots.
       }
@@ -278,10 +273,10 @@ async function startPcmRecording(
     async stop() {
       teardown();
       if (totalSamples === 0) return null;
-      const merged = concatSamples(chunks, totalSamples);
+      const recorded = chunks;
       chunks = [];
       totalSamples = 0;
-      return encodeWav(merged, TARGET_SAMPLE_RATE);
+      return encodeWav(recorded, TARGET_SAMPLE_RATE);
     },
     cancel() {
       teardown();

@@ -1,3 +1,4 @@
+import { base64 } from "../base64.ts";
 import type { Image } from "$protocol";
 
 const DIRECT_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
@@ -75,9 +76,5 @@ export async function encode(file: File): Promise<Image> {
   if (!DIRECT_IMAGE_TYPES.has(mediaType)) throw new Error("unsupported image type");
   if (payload.size > MAX_IMAGE_BYTES) throw new Error("image exceeds 5 MB");
   const bytes = new Uint8Array(await payload.arrayBuffer());
-  let binary = "";
-  for (let start = 0; start < bytes.length; start += 0x8000) {
-    binary += String.fromCharCode(...bytes.subarray(start, start + 0x8000));
-  }
-  return { media_type: mediaType, data: btoa(binary) };
+  return { media_type: mediaType, data: base64(bytes) };
 }

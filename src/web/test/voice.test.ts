@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Connection } from "../src/connection.svelte.ts";
+import { base64 } from "../src/base64.ts";
 import { Pane } from "../src/pane.svelte.ts";
 import {
   downsamplePcm,
@@ -11,6 +12,7 @@ import {
   MAX_AUDIO_BYTES,
   pickAudioMimeType,
   rmsAmplitude,
+  toPcm16,
 } from "../src/footer/voice.ts";
 
 test("pickAudioMimeType selects the first supported audio type", () => {
@@ -110,7 +112,8 @@ test("downsamplePcm and encodeWav produce a valid 16-bit mono RIFF WAVE buffer",
   assert.ok(rmsAmplitude(down) > 0.2);
   assert.equal(rmsAmplitude(new Float32Array(160)), 0);
 
-  const encoded = encodeWav(down, 16_000);
+  const pcm = toPcm16(down);
+  const encoded = encodeWav([pcm.subarray(0, 50), pcm.subarray(50)], 16_000);
   assert.equal(encoded.media_type, "audio/wav");
   const raw = Buffer.from(encoded.data, "base64");
   assert.equal(raw.subarray(0, 4).toString("ascii"), "RIFF");
@@ -122,4 +125,22 @@ test("downsamplePcm and encodeWav produce a valid 16-bit mono RIFF WAVE buffer",
   assert.equal(raw.readUInt16LE(34), 16);
   assert.equal(raw.readUInt32LE(40), down.length * 2);
   assert.equal(raw.length, 44 + down.length * 2);
+  for (let i = 0; i < pcm.length; i++) assert.equal(raw.readInt16LE(44 + i * 2), pcm[i]);
+});
+
+test("toPcm16 scales samples to 16 bits and clamps those out of range", () => {
+  assert.deepEqual([...toPcm16(new Float32Array([0, 0.5, 1, 2, -0.5, -1, -2]))], [
+    0, 16384, 32767, 32767, -16384, -32768, -32768,
+  ]);
+});
+
+test("base64 encodes binary data of any length with or without a built-in encoder", (t) => {
+  const builtIn = Object.getOwnPropertyDescriptor(Uint8Array.prototype, "toBase64");
+  t.after(() => {
+    if (builtIn) Object.defineProperty(Uint8Array.prototype, "toBase64", builtIn);
+  });
+  const inputs = [0, 1, 2, 3, 0x8000, 0x8001, 100_000].map((n) => Uint8Array.from({ length: n }, (_, i) => i * 7));
+  for (const input of inputs) assert.equal(base64(input), Buffer.from(input).toString("base64"));
+  Reflect.deleteProperty(Uint8Array.prototype, "toBase64");
+  for (const input of inputs) assert.equal(base64(input), Buffer.from(input).toString("base64"));
 });
