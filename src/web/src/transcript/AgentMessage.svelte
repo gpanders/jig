@@ -47,10 +47,30 @@
 
 <style>
   .agent-message { min-width: 0; }
-  .row { display: flex; gap: 6px; align-items: center; }
-  button { border: 0; padding: 2px 0; color: var(--muted); font-size: var(--small); }
-  .toggle { display: flex; align-items: center; gap: 6px; min-width: 0; text-align: left; }
+  .row { display: flex; gap: 4px; align-items: center; }
+  button { border: 0; border-radius: 6px; color: var(--muted); font-size: var(--small); }
+  button:hover { color: var(--fg); }
+  .toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    padding: 3px 8px;
+    margin-left: -8px;
+    text-align: left;
+  }
   .sender { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .open { flex-shrink: 0; padding-inline: 4px; }
-  .body { overflow-wrap: anywhere; --md-block-gap: .45em; }
+  .open { flex-shrink: 0; display: inline-flex; align-items: center; padding: 3px 6px; }
+  .body {
+    margin-top: 6px;
+    padding: 10px 14px;
+    background: var(--soft);
+    border: 1px solid var(--line);
+    border-left: 3px solid var(--accent);
+    border-radius: 8px;
+    overflow-wrap: anywhere;
+    --md-block-gap: .45em;
+    --code-bg: var(--bg);
+  }
+  .body :global(.md > :last-child) { margin-bottom: 0; }
 </style>
