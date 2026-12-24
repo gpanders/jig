@@ -13,20 +13,21 @@ export interface PartNode {
 
 const MAX_DEPTH = 16;
 
-function buildNodes(parts: Part[], parentKey: string, depth: number): PartNode[] {
+function buildNodes(parts: Part[], parentKey: string, depth: number, inTabs: boolean): PartNode[] {
   if (depth >= MAX_DEPTH) return [];
   return parts.map((part, index) => {
     const name = part.id != null ? `#${part.id}` : `${index}`;
     const key = JSON.stringify([parentKey, name]);
-    const children = part.parts?.length ? buildNodes(part.parts, key, depth + 1) : [];
-    const foldable = canFold(part) && (Object.keys(part.bundle ?? {}).length > 0 || children.length > 0);
+    const isTabs = part.layout === "tabs";
+    const children = part.parts?.length ? buildNodes(part.parts, key, depth + 1, isTabs) : [];
+    const foldable = !inTabs && canFold(part) && (Object.keys(part.bundle ?? {}).length > 0 || children.length > 0);
     return { key, part, foldable, children };
   });
 }
 
 /** Builds a keyed node tree from recursive parts. */
 export function partTree(parts: Part[]): PartNode[] {
-  return buildNodes(parts, "", 0);
+  return buildNodes(parts, "", 0, false);
 }
 
 function canFold(part: Part): boolean {
@@ -55,5 +56,40 @@ export class Folds {
       pending.push(...node.children);
     }
     for (const key of [...this.#chosen.keys()]) if (!keys.has(key)) this.#chosen.delete(key);
+  }
+}
+
+/** Active tab selections for `layout = "tabs"` containers in one body. */
+export class Tabs {
+  readonly #selected = new SvelteMap<string, string>();
+
+  active(containerKey: string, children: PartNode[]): PartNode | undefined {
+    if (children.length === 0) return undefined;
+    const saved = this.#selected.get(containerKey);
+    if (saved != null) {
+      const found = children.find((child) => child.key === saved);
+      if (found) return found;
+    }
+    return children[0];
+  }
+
+  select(containerKey: string, childKey: string) {
+    this.#selected.set(containerKey, childKey);
+  }
+
+  /** Drops selections for containers or tabs that `parts` no longer contain. */
+  retain(parts: Part[]) {
+    if (this.#selected.size === 0) return;
+    const valid = new Map<string, Set<string>>();
+    const pending = partTree(parts);
+    for (let node = pending.pop(); node; node = pending.pop()) {
+      if (node.part.layout === "tabs" && node.children.length > 0) {
+        valid.set(node.key, new Set(node.children.map((child) => child.key)));
+      }
+      pending.push(...node.children);
+    }
+    for (const [containerKey, childKey] of [...this.#selected.entries()]) {
+      if (!valid.get(containerKey)?.has(childKey)) this.#selected.delete(containerKey);
+    }
   }
 }

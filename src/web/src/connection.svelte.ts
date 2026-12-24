@@ -3,7 +3,7 @@ import { Feed } from "./feed.svelte.ts";
 import { rootId } from "./ids.ts";
 import { type AgentRun, idleRun } from "./live.ts";
 import type { Pane } from "./pane.svelte.ts";
-import { Folds } from "./parts.svelte.ts";
+import { Folds, Tabs } from "./parts.svelte.ts";
 import type { Agent, AgentSnapshot, Attached, Dialog, Job, Level, RestartPending, Session, SessionChoice, Surface, SurfaceView } from "$protocol";
 import type { Notification, Request, RpcError } from "./rpc.ts";
 import { isPageHidden, sendBrowserNotification } from "./notifications.ts";
@@ -36,6 +36,7 @@ export class Connection {
   jobs = $state(new SvelteMap<string, Job>());
   surfaces = $state(new SvelteMap<string, Surface>());
   readonly #folds = new Map<string, Folds>();
+  readonly #tabs = new Map<string, Tabs>();
   readonly #surfaceViews = new Map<string, Map<number, SurfaceView>>();
   readonly #reportedViews = new Map<string, SurfaceView[]>();
   dialogs = $state<Dialog[]>([]);
@@ -226,6 +227,13 @@ export class Connection {
     return folds;
   }
 
+  /** Active tab selections of the parts of the surface `id`. */
+  tabsOf(id: string): Tabs {
+    let tabs = this.#tabs.get(id);
+    if (!tabs) this.#tabs.set(id, (tabs = new Tabs()));
+    return tabs;
+  }
+
   /** Takes the core's attach result. The event stream subscribes to the root agent itself. */
   attached(result: Attached) {
     const { options, invalid } = readOptions(result.options);
@@ -350,12 +358,14 @@ export class Connection {
       case "surface_updated": {
         this.surfaces.set(message.params.id, message.params);
         this.#folds.get(message.params.id)?.retain(message.params.parts);
+        this.#tabs.get(message.params.id)?.retain(message.params.parts);
         this.host.onSurfaceUpdate?.(message.params);
         break;
       }
       case "surface_removed": {
         this.surfaces.delete(message.params);
         this.#folds.delete(message.params);
+        this.#tabs.delete(message.params);
         this.#reportedViews.delete(message.params);
         this.host.onSurfaceRemove?.(message.params);
         break;

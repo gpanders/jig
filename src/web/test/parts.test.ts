@@ -3,7 +3,7 @@ import { mock, test } from "node:test";
 import type { Part } from "$protocol";
 import { Connection } from "../src/connection.svelte.ts";
 import { Pane } from "../src/pane.svelte.ts";
-import { Folds, partTree } from "../src/parts.svelte.ts";
+import { Folds, Tabs, partTree } from "../src/parts.svelte.ts";
 import { toast } from "../src/toast.svelte.ts";
 
 const title = (text: string) => ({ text, runs: [{ start: 0, len: text.length }] });
@@ -132,4 +132,65 @@ test("partTree preserves part actions and Pane.runPartAction sends action_run an
     mock.timers.runAll();
     mock.timers.reset();
   }
+});
+
+test("Tabs tracks active tab across updates, falls back when removed, and disables folding on direct tab children", () => {
+  const first: Part[] = [
+    {
+      id: "tabs",
+      layout: "tabs",
+      bundle: {},
+      parts: [
+        {
+          id: "overview",
+          title: title("Overview"),
+          fold: "collapsed",
+          bundle: plain("ov"),
+          parts: [{ id: "notes", title: title("Notes"), fold: "collapsed", bundle: plain("n") }],
+        },
+        { id: "arch", title: title("Architecture"), bundle: plain("svg") },
+        { id: "logs", title: title("Logs"), bundle: plain("log") },
+      ],
+    },
+  ];
+  const tree1 = partTree(first);
+  const container = tree1[0];
+  assert.equal(container.children[0].foldable, false);
+  assert.equal(container.children[0].children[0].foldable, true);
+
+  const tabs = new Tabs();
+  assert.equal(tabs.active(container.key, container.children)?.part.id, "overview");
+
+  tabs.select(container.key, container.children[1].key);
+  assert.equal(tabs.active(container.key, container.children)?.part.id, "arch");
+
+  const reordered: Part[] = [
+    {
+      id: "tabs",
+      layout: "tabs",
+      bundle: {},
+      parts: [
+        { id: "logs", title: title("Logs"), bundle: plain("log") },
+        { id: "arch", title: title("Architecture"), bundle: plain("svg-v2") },
+      ],
+    },
+  ];
+  tabs.retain(reordered);
+  const tree2 = partTree(reordered);
+  assert.equal(tabs.active(tree2[0].key, tree2[0].children)?.part.id, "arch");
+
+  const withoutArch: Part[] = [
+    {
+      id: "tabs",
+      layout: "tabs",
+      bundle: {},
+      parts: [{ id: "logs", title: title("Logs"), bundle: plain("log") }],
+    },
+  ];
+  tabs.retain(withoutArch);
+  const tree3 = partTree(withoutArch);
+  assert.equal(tabs.active(tree3[0].key, tree3[0].children)?.part.id, "logs");
+
+  const restored = partTree(reordered);
+  assert.equal(tabs.active(restored[0].key, restored[0].children)?.part.id, "logs");
 });

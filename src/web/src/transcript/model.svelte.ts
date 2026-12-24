@@ -1,6 +1,6 @@
 import { tick, untrack } from "svelte";
 import type { Available, Block, Bundle, Compaction, Image, Job, Notifications, Part } from "$protocol";
-import { Folds } from "../parts.svelte.ts";
+import { Folds, Tabs } from "../parts.svelte.ts";
 import type { Notification } from "../rpc.ts";
 import { app } from "../state.svelte.ts";
 import { formatElapsed } from "../time.svelte.ts";
@@ -73,6 +73,7 @@ export class Display {
   readonly kind = "display";
   open = $state(true);
   readonly folds = new Folds();
+  readonly tabs = new Tabs();
   constructor(readonly parts: Part[], readonly time: number) {}
 }
 
@@ -133,6 +134,8 @@ export class Tool {
   raw = "";
   readonly inputFolds = new Folds();
   readonly outputFolds = new Folds();
+  readonly inputTabs = new Tabs();
+  readonly outputTabs = new Tabs();
   actions = $state.raw<Available[]>([]);
   children = $state<Tool[]>([]);
   group: Group | null = null;

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import Block from "./Block.svelte";
   import { usePane } from "./context.ts";
   import type { Part, PartAction, SurfaceView as SurfaceViewport } from "$protocol";
@@ -13,9 +14,19 @@
   let container = $state<HTMLDivElement | null>(null);
   const surface = $derived(pane.surface != null ? pane.connection.surfaces.get(pane.surface) ?? null : null);
   const nodes = $derived(surface ? partTree(surface.parts) : []);
+  const tabs = $derived(surface ? pane.connection.tabsOf(surface.id) : undefined);
   const hasData = $derived(surface != null && surface.data !== undefined && surface.data !== null);
   const singleFrame = $derived.by(() => {
-    if (surface?.parts.length !== 1 || nodes[0].foldable || nodes[0].children.length > 0) return false;
+    if (!surface || surface.parts.length !== 1 || nodes[0].foldable) return false;
+    const node = nodes[0];
+    if (node.part.layout === "tabs" && node.children.length > 0 && tabs) {
+      if (Object.keys(node.part.bundle ?? {}).length > 0) return false;
+      const active = tabs.active(node.key, node.children);
+      if (!active || active.children.length > 0) return false;
+      const view = bundleView(active.part.bundle ?? {}, true, active.part.file);
+      return view != null && "frame" in view;
+    }
+    if (node.children.length > 0) return false;
     const part = surface.parts[0];
     const view = bundleView(part.bundle ?? {}, true, part.file);
     return view != null && "frame" in view;
@@ -133,6 +144,26 @@
     return pane.runPartAction(action.name, action.args, agent);
   }
 
+  const tabScroll = new Map<string, number>();
+  let lastSurfaceId: string | null = null;
+  $effect(() => {
+    const id = surface?.id ?? null;
+    if (id !== lastSurfaceId) {
+      tabScroll.clear();
+      lastSurfaceId = id;
+    }
+  });
+
+  function handleTabSelect(_containerKey: string, prevKey: string | null, nextKey: string) {
+    const el = container;
+    if (!el) return;
+    if (prevKey != null) tabScroll.set(prevKey, el.scrollTop);
+    const targetScroll = tabScroll.get(nextKey) ?? 0;
+    void tick().then(() => {
+      if (container) container.scrollTop = targetScroll;
+    });
+  }
+
   function submitPartInput(input: PartInput, value: string) {
     const agent = surface?.agent || pane.connection.root;
     const field = input.field || "text";
@@ -176,7 +207,7 @@
           <pre class="surface-code">{view.text}</pre>
         {/if}
       {/snippet}
-      <Parts {nodes} folds={pane.connection.foldsOf(surface.id)} {content} hideTitle={surface.title} onAction={runPartAction} />
+      <Parts {nodes} folds={pane.connection.foldsOf(surface.id)} {tabs} {content} hideTitle={surface.title} onAction={runPartAction} onTabSelect={handleTabSelect} />
     {/key}
   {/if}
 </div>

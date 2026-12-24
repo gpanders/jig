@@ -65,7 +65,7 @@
       <Stamp time={item.time} />
     </summary>
     <div class="display-body">
-      <Body parts={item.parts} folds={item.folds} interactive heading={title} />
+      <Body parts={item.parts} folds={item.folds} tabs={item.tabs} interactive heading={title} />
     </div>
   </details>
 {:else if item.kind === "post"}

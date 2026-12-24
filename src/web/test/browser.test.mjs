@@ -1640,3 +1640,112 @@ test("footer status line shows a ticking elapsed counter while a run has an acti
   await evaluate(`document.querySelector('.tool .actions button[aria-label="Stop"]').click()`);
   await until(`document.querySelector('footer .status')?.textContent.trim() === "Ready"`);
 });
+
+test("tabbed surface switches panels by click and keyboard and preserves nested fold state across updates", { skip }, async () => {
+  await load();
+  const makeSurface = (rev) =>
+    `lua local lines = {}; for i = 1, 80 do lines[i] = "Overview v${rev} line " .. i end; jig.ui.surfaces.set("tab-surf", { title = "Design", body = { { id = "views", layout = "tabs", parts = { { id = "overview", title = "Overview", bundle = { ["text/plain"] = table.concat(lines, "\\n") }, parts = { { id = "details", title = "Details", fold = "collapsed", bundle = { ["text/plain"] = "Hidden detail v${rev}" } } } }, { id = "arch", title = "Architecture", bundle = { ["text/plain"] = "Arch body v${rev}" } }, { id = "logs", title = "Logs", bundle = { ["text/plain"] = "Logs body v${rev}" } } } } } }, { open = true })`;
+
+  await evaluate(`send(0, ${JSON.stringify(makeSurface(1))})`);
+  await until(`document.querySelectorAll('.surface-view [role="tab"]').length === 3`);
+
+  const initial = await evaluate(`(() => {
+    const tabs = [...document.querySelectorAll('.surface-view [role="tab"]')].map((el) => ({
+      text: el.textContent.trim(),
+      selected: el.getAttribute("aria-selected"),
+      id: el.id,
+      controls: el.getAttribute("aria-controls"),
+    }));
+    const panels = [...document.querySelectorAll('.surface-view [role="tabpanel"]')].map((el) => ({
+      hidden: el.hidden,
+      text: el.textContent,
+      id: el.id,
+      labelledBy: el.getAttribute("aria-labelledby"),
+    }));
+    return { tabs, panels };
+  })()`);
+  assert.deepEqual(
+    initial.tabs.map(({ text, selected }) => ({ text, selected })),
+    [
+      { text: "Overview", selected: "true" },
+      { text: "Architecture", selected: "false" },
+      { text: "Logs", selected: "false" },
+    ],
+  );
+  assert.equal(initial.panels.length, 1);
+  assert.equal(initial.panels[0].hidden, false);
+  assert.ok(initial.tabs[0].id.length > 0);
+  assert.equal(initial.tabs[0].controls, initial.panels[0].id);
+  assert.equal(initial.panels[0].labelledBy, initial.tabs[0].id);
+  assert.ok(initial.panels[0].text.includes("Overview v1 line 1"));
+
+  await evaluate(`document.querySelector('.surface-view [role="tabpanel"] details summary').click()`);
+  await until(`document.querySelector('.surface-view [role="tabpanel"] details')?.open === true`);
+  await until(`document.querySelector('.surface-view').scrollHeight > document.querySelector('.surface-view').clientHeight + 200`);
+  await evaluate(`document.querySelector('.surface-view').scrollTop = 180`);
+  const beforeScroll = await evaluate(`document.querySelector('.surface-view').scrollTop`);
+  assert.ok(beforeScroll >= 150, `expected scrolled overview, got ${beforeScroll}`);
+
+  await evaluate(`document.querySelectorAll('.surface-view [role="tab"]')[1].click()`);
+  await until(`document.querySelectorAll('.surface-view [role="tab"]')[1].getAttribute("aria-selected") === "true"`);
+  await evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+  const archScroll = await evaluate(`document.querySelector('.surface-view').scrollTop`);
+  assert.equal(archScroll, 0);
+
+  const afterClick = await evaluate(`(() => {
+    const panels = [...document.querySelectorAll('.surface-view [role="tabpanel"]')].map((el) => ({
+      hidden: el.hidden,
+      text: el.textContent,
+    }));
+    return {
+      panelCount: panels.length,
+      firstHidden: panels[0].hidden,
+      secondHidden: panels[1].hidden,
+      secondText: panels[1].text,
+    };
+  })()`);
+  assert.equal(afterClick.panelCount, 2);
+  assert.equal(afterClick.firstHidden, true);
+  assert.equal(afterClick.secondHidden, false);
+  assert.ok(afterClick.secondText.includes("Arch body v1"));
+
+  await evaluate(`send(0, ${JSON.stringify(makeSurface(2))})`);
+  await until(`(() => {
+    const visible = [...document.querySelectorAll('.surface-view [role="tabpanel"]')].find((el) => !el.hidden);
+    return visible?.textContent.includes("Arch body v2") ?? false;
+  })()`);
+
+  await evaluate(`(() => {
+    const tab = document.querySelectorAll('.surface-view [role="tab"]')[1];
+    tab.focus();
+    tab.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+  })()`);
+  await until(`document.querySelectorAll('.surface-view [role="tab"]')[2].getAttribute("aria-selected") === "true"`);
+
+  await evaluate(`(() => {
+    const tab = document.querySelectorAll('.surface-view [role="tab"]')[2];
+    tab.focus();
+    tab.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+  })()`);
+  await until(`document.querySelectorAll('.surface-view [role="tab"]')[1].getAttribute("aria-selected") === "true"`);
+
+  await evaluate(`(() => {
+    const tab = document.querySelectorAll('.surface-view [role="tab"]')[1];
+    tab.focus();
+    tab.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+  })()`);
+  await until(`document.querySelectorAll('.surface-view [role="tab"]')[0].getAttribute("aria-selected") === "true"`);
+  await evaluate(`new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`);
+
+  const restored = await evaluate(`(() => {
+    const details = document.querySelector('.surface-view [role="tabpanel"]:not([hidden]) details');
+    return {
+      open: details?.open ?? false,
+      text: details?.textContent ?? "",
+      scrollTop: document.querySelector('.surface-view').scrollTop,
+    };
+  })()`);
+  assert.equal(restored.open, true);
+  assert.ok(restored.text.includes("Hidden detail v2"));
+  assert.equal(restored.scrollTop, beforeScroll);
+});
