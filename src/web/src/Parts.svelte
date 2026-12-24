@@ -146,7 +146,7 @@
   }
   .tab-bar {
     display: flex;
-    align-items: stretch;
+    align-items: center;
     gap: 2px;
     border-bottom: 1px solid var(--line);
     margin-bottom: 10px;
@@ -160,21 +160,33 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    padding: 6px 11px;
-    margin-bottom: -1px;
+    padding: 6px 10px;
     border: 0;
-    border-bottom: 2px solid transparent;
+    border-radius: 5px 5px 0 0;
     background: transparent;
     color: var(--muted);
     font: 500 var(--smaller)/1.35 var(--sans);
     cursor: pointer;
     white-space: nowrap;
     flex-shrink: 0;
-    transition: color 120ms ease, border-color 120ms ease;
+    transition: color 120ms ease, background-color 120ms ease;
   }
-  .tab-btn:hover { color: var(--fg); }
-  .tab-btn:focus-visible { outline: 1px solid var(--accent); outline-offset: -2px; border-radius: 4px 4px 0 0; }
-  .tab-btn.active { color: var(--fg); border-bottom-color: var(--accent); }
+  .tab-btn::after {
+    content: "";
+    position: absolute;
+    left: 6px;
+    right: 6px;
+    bottom: 0;
+    height: 2px;
+    border-radius: 2px 2px 0 0;
+    background: transparent;
+    transition: background-color 120ms ease;
+  }
+  .tab-btn:hover { color: var(--fg); background: var(--hover); }
+  .tab-btn:focus-visible { outline: 1px solid var(--accent); outline-offset: -2px; }
+  .tab-btn.active { color: var(--fg); font-weight: 600; }
+  .tab-btn.active:hover { background: transparent; }
+  .tab-btn.active::after { background: var(--accent); }
   .tab-btn :global(.block) { display: inline; }
   .tab-panels {
     display: flex;

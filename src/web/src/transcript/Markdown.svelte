@@ -26,7 +26,7 @@
   .md :global(a) { color: var(--accent); }
   .md :global(blockquote) { border-left: 3px solid var(--line); padding-left: 12px; color: var(--muted); }
   .md :global(hr) { border: 0; border-top: 1px solid var(--line); margin: 1em 0; }
-  .md :global(table) { border-collapse: collapse; font-size: .92em; display: block; overflow-x: auto; }
+  .md :global(table) { border-collapse: collapse; font-size: .92em; display: block; overflow-x: auto; overflow-wrap: normal; }
   .md :global(:is(th, td)) { border: 1px solid var(--line); padding: 4px 9px; text-align: left; }
   .md :global(th) { background: var(--soft); font-weight: 600; }
   .md :global(:not(pre) > code) {
