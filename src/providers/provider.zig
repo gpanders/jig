@@ -311,6 +311,44 @@ pub const ChatOutcome = union(enum) {
     oom,
 };
 
+/// Provider-level audio transcription request.
+pub const TranscribeApiRequest = struct {
+    model: *const models.Entry,
+    /// Raw decoded audio bytes.
+    data: []const u8,
+    /// Audio MIME type (e.g. `audio/wav`).
+    media_type: []const u8,
+    language: ?[]const u8 = null,
+    prompt: ?[]const u8 = null,
+};
+
+/// One-shot audio transcription request.
+pub const TranscribeRequest = struct {
+    /// Explicit model name, or null to use the default transcription model.
+    model: ?[]const u8 = null,
+    /// Raw decoded audio bytes.
+    data: []const u8,
+    /// Audio MIME type (e.g. `audio/wav`).
+    media_type: []const u8,
+    language: ?[]const u8 = null,
+    prompt: ?[]const u8 = null,
+    /// Timeout in nanoseconds; 0 disables the timeout.
+    timeout_ns: i96 = 60 * std.time.ns_per_s,
+    abort: ?*const Latch = null,
+    cancel: ?*const Latch = null,
+};
+
+pub const TranscribeReply = struct {
+    text: []const u8,
+    model: []const u8,
+};
+
+pub const TranscribeOutcome = union(enum) {
+    ok: TranscribeReply,
+    err: []const u8,
+    oom,
+};
+
 pub const Usage = meter.Usage;
 
 pub const Finish = enum {
@@ -387,6 +425,13 @@ pub const Provider = struct {
         abort: *Latch,
         diagnostics: *Diagnostics,
     ) StreamError!Finish,
+    transcribeFn: ?*const fn (
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        request: TranscribeApiRequest,
+        abort: *Latch,
+        diagnostics: *Diagnostics,
+    ) StreamError![]const u8 = null,
 
     /// Streams one reply to `out` and returns how it ended. Once `abort` is
     /// set, it should return `error.Aborted` soon; `out` may already have
@@ -400,6 +445,19 @@ pub const Provider = struct {
         diagnostics: *Diagnostics,
     ) StreamError!Finish {
         return self.streamFn(self.ctx, request, out, abort, diagnostics);
+    }
+
+    /// Transcribes `request` audio and returns the transcript text allocated in `arena`.
+    pub fn transcribe(
+        self: Provider,
+        arena: std.mem.Allocator,
+        request: TranscribeApiRequest,
+        abort: *Latch,
+        diagnostics: *Diagnostics,
+    ) StreamError![]const u8 {
+        const func = self.transcribeFn orelse
+            return diagnostics.fail("provider does not support transcription", .{});
+        return func(self.ctx, arena, request, abort, diagnostics);
     }
 };
 

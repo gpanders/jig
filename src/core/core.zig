@@ -101,6 +101,8 @@ pub const Core = struct {
     full_names: []const []const u8,
     /// The names of the models that the core started with, which it frees.
     own_names: []const []const u8,
+    /// Default transcription model selection configured at startup. Immutable after init.
+    transcription_model: models.TranscriptionDefault = .auto,
     /// The sessions that run or can run, the root first. Guarded by
     /// `status_lock`.
     sessions: std.ArrayList(*Session) = .empty,
@@ -763,6 +765,8 @@ pub const Core = struct {
         /// must be set. Null when no model can be used: the core refuses
         /// prompts until a new list of models brings one.
         model: ?usize,
+        /// Default transcription model selection (`jig.models.transcription`).
+        transcription_model: models.TranscriptionDefault = .auto,
         level: protocol.Level = protocol.default_level,
         cwd: []const u8,
         /// The root agent's id. Empty for a new id. Copied by `init`.
@@ -941,9 +945,41 @@ pub const Core = struct {
         return null;
     }
 
-    /// Whether `model` can be selected.
+    /// Whether `model` can be selected as a chat model.
     pub fn usable(self: *const Core, model: *const models.Entry) bool {
-        return !model.pending and self.providerOf(model) != null;
+        return model.shape.kind() == .chat and !model.pending and self.providerOf(model) != null;
+    }
+
+    /// Whether `model` can be used for audio transcription.
+    pub fn usableTranscription(self: *const Core, model: *const models.Entry) bool {
+        return model.shape.kind() == .transcription and !model.pending and self.providerOf(model) != null;
+    }
+
+    /// Index of the default transcription model under `status_lock`, or null when unavailable or disabled.
+    pub fn defaultTranscriptionModelLocked(self: *const Core) ?usize {
+        return switch (self.transcription_model) {
+            .disabled => null,
+            .named => |name| blk: {
+                const found = models.indexOf(self.models, name) orelse break :blk null;
+                break :blk if (self.usableTranscription(&self.models[found])) found else null;
+            },
+            .auto => blk: {
+                var fallback: ?usize = null;
+                for (self.models, 0..) |*entry, index| {
+                    if (!self.usableTranscription(entry)) continue;
+                    if (std.mem.eql(u8, entry.name, "gpt-4o-transcribe")) break :blk index;
+                    if (fallback == null) fallback = index;
+                }
+                break :blk fallback;
+            },
+        };
+    }
+
+    /// Whether a default transcription model is configured and usable.
+    pub fn hasTranscriptionModel(self: *Core) bool {
+        const status_guard = self.status_lock.lock(self.io);
+        defer status_guard.unlock(self.io);
+        return self.defaultTranscriptionModelLocked() != null;
     }
 
     pub const Selection = struct {
@@ -981,6 +1017,15 @@ pub const Core = struct {
             name.* = try models.fullName(gpa, entry);
             made += 1;
         }
+        const owned_transcription: models.TranscriptionDefault = switch (options.transcription_model) {
+            .auto => .auto,
+            .disabled => .disabled,
+            .named => |name| .{ .named = try gpa.dupe(u8, name) },
+        };
+        errdefer switch (owned_transcription) {
+            .named => |name| gpa.free(name),
+            else => {},
+        };
         const self = try gpa.create(Core);
         errdefer gpa.destroy(self);
         var used = try meter.cloneUsed(gpa, options.used);
@@ -1042,6 +1087,7 @@ pub const Core = struct {
             .models = options.models,
             .full_names = full_names,
             .own_names = full_names,
+            .transcription_model = owned_transcription,
             .id = sid,
             .session_dir = options.session_dir,
             .spill = options.spill,
@@ -1626,6 +1672,13 @@ pub const Core = struct {
                 const msg = arena.print("the model {s} is not ready yet", .{self.full_names[index]}) catch return .oom;
                 return .{ .err = msg };
             }
+            if (entry.shape.kind() != .chat) {
+                const msg = arena.print(
+                    "the model {s} is not a chat model",
+                    .{self.full_names[index]},
+                ) catch return .oom;
+                return .{ .err = msg };
+            }
             const prov = self.providerOf(&entry) orelse {
                 const name = req.model orelse self.full_names[index];
                 return .{ .err = arena.print("the provider of {s} is not available", .{name}) catch return .oom };
@@ -1751,6 +1804,131 @@ pub const Core = struct {
         } };
     }
 
+    /// Runs a one-shot audio transcription on `req.model` or else the default
+    /// transcription model. Safe from any task.
+    pub fn transcribe(
+        self: *Core,
+        arena: std.mem.Allocator,
+        req: provider.TranscribeRequest,
+    ) provider.TranscribeOutcome {
+        if (req.data.len == 0) return .{ .err = "audio data must not be empty" };
+        if (req.data.len > 16 * 1024 * 1024) return .{ .err = "audio exceeds 16 MiB limit" };
+        const resolved = self.resolveTranscriptionModel(arena, req.model) catch |err| return switch (err) {
+            error.OutOfMemory => .oom,
+        };
+        const target = switch (resolved) {
+            .ok => |found| found,
+            .err => |msg| return .{ .err = msg },
+        };
+        if (self.ending.isSet()) return .{ .err = "request aborted" };
+        if (req.abort) |latch| if (latch.isSet()) return .{ .err = "request aborted" };
+        if (req.cancel) |latch| if (latch.isSet()) return .{ .err = "request aborted" };
+
+        var call_abort: Latch = .{};
+        var stop_event: std.Io.Event = .unset;
+        var done: std.atomic.Value(bool) = .init(false);
+        var timed_out: std.atomic.Value(bool) = .init(false);
+        var abort_listener: Latch.Listener = .{ .event = &stop_event };
+        var cancel_listener: Latch.Listener = .{ .event = &stop_event };
+        if (req.abort) |latch| latch.listen(self.io, &abort_listener);
+        defer if (req.abort) |latch| latch.unlisten(self.io, &abort_listener);
+        if (req.cancel) |latch| latch.listen(self.io, &cancel_listener);
+        defer if (req.cancel) |latch| latch.unlisten(self.io, &cancel_listener);
+
+        var watch_future: ?std.Io.Future(void) = if (req.abort != null or req.cancel != null or req.timeout_ns > 0)
+            self.io.concurrent(watchChatStop, .{
+                self.io,
+                &stop_event,
+                &call_abort,
+                &done,
+                &timed_out,
+                req.timeout_ns,
+            }) catch null
+        else
+            null;
+        defer {
+            done.store(true, .release);
+            stop_event.set(self.io);
+            if (watch_future) |*future| future.await(self.io);
+        }
+
+        const entry = target.entry;
+        var diag: provider.Diagnostics = .{};
+        const text = target.prov.transcribe(
+            arena,
+            .{
+                .model = &entry,
+                .data = req.data,
+                .media_type = req.media_type,
+                .language = req.language,
+                .prompt = req.prompt,
+            },
+            &call_abort,
+            &diag,
+        ) catch |err| return switch (err) {
+            error.OutOfMemory => .oom,
+            error.Aborted => .{ .err = if (timed_out.load(.acquire)) "request timed out" else "request aborted" },
+            else => blk: {
+                const detail = diag.message();
+                const msg = if (detail.len > 0) detail else @errorName(err);
+                break :blk .{ .err = arena.dupe(u8, msg) catch return .oom };
+            },
+        };
+        return .{ .ok = .{ .text = text, .model = target.full_name } };
+    }
+
+    const ResolvedTranscription = union(enum) {
+        ok: struct { entry: models.Entry, prov: provider.Provider, full_name: []const u8 },
+        err: []const u8,
+    };
+
+    fn resolveTranscriptionModel(
+        self: *Core,
+        arena: std.mem.Allocator,
+        explicit: ?[]const u8,
+    ) std.mem.Allocator.Error!ResolvedTranscription {
+        const status_guard = self.status_lock.lock(self.io);
+        defer status_guard.unlock(self.io);
+        const index: usize = if (explicit) |name| blk: {
+            const found = models.indexOf(self.models, name) orelse {
+                const msg = if (models.count(self.models, name) > 1)
+                    try arena.print(
+                        "the model {s} is in more than one provider; name it as provider/name",
+                        .{name},
+                    )
+                else
+                    try arena.print("unknown model {s}", .{name});
+                return .{ .err = msg };
+            };
+            if (self.models[found].pending) {
+                return .{ .err = try arena.print("unknown model {s}", .{name}) };
+            }
+            break :blk found;
+        } else blk: {
+            break :blk self.defaultTranscriptionModelLocked() orelse {
+                const msg = switch (self.transcription_model) {
+                    .disabled => "transcription is disabled",
+                    .named => |name| try arena.print("the transcription model {s} is not available", .{name}),
+                    .auto => "no transcription model is available",
+                };
+                return .{ .err = msg };
+            };
+        };
+        const entry = self.models[index];
+        if (entry.shape.kind() != .transcription) {
+            return .{ .err = try arena.print("the model {s} is not a transcription model", .{self.full_names[index]}) };
+        }
+        const prov = self.providerOf(&entry) orelse {
+            const name = explicit orelse self.full_names[index];
+            return .{ .err = try arena.print("the provider of {s} is not available", .{name}) };
+        };
+        return .{ .ok = .{
+            .entry = entry,
+            .prov = prov,
+            .full_name = try arena.dupe(u8, self.full_names[index]),
+        } };
+    }
+
     fn chatUsage(
         self: *Core,
         agent: []const u8,
@@ -1839,7 +2017,7 @@ pub const Core = struct {
         if (model) |name| {
             const index = models.indexOf(self.models, name) orelse
                 return if (models.count(self.models, name) > 1) error.AmbiguousModel else error.UnknownModel;
-            if (self.models[index].pending) return error.UnknownModel;
+            if (self.models[index].pending or self.models[index].shape.kind() != .chat) return error.UnknownModel;
             if (self.providerOf(&self.models[index]) == null) return error.ProviderUnavailable;
             selected.model = @intCast(index);
         }
@@ -2601,6 +2779,10 @@ pub const Core = struct {
         self.sessions.deinit(self.gpa);
         self.gpa.free(self.providers);
         owned_mem.deinit(self.gpa, self.own_names);
+        switch (self.transcription_model) {
+            .named => |name| self.gpa.free(name),
+            else => {},
+        }
         if (self.owned_jobs) |owned| {
             owned.deinit();
             self.gpa.destroy(owned);
@@ -4384,6 +4566,7 @@ pub const Core = struct {
                 .name = try arena.dupe(u8, entry.name),
                 .provider = try arena.dupe(u8, entry.provider),
                 .full_name = try arena.dupe(u8, self.full_names[idx]),
+                .kind = entry.shape.kind(),
                 .context_window = entry.context_window,
                 .max_output = entry.max_output,
                 .images = entry.images,
@@ -30789,4 +30972,96 @@ test "externalizeToolResultParts and Journal hydration round-trip a nested image
     try testing.expectEqual(@as(usize, 1), hydrated[0].parts.len);
     try testing.expectEqualStrings(png_b64, hydrated[0].parts[0].bundle.get("image/png").?.text);
     try testing.expectEqualStrings("Before shot", hydrated[0].parts[0].bundle.plain().?);
+}
+
+test "Core.transcribe resolves default and explicit transcription models and blocks chat selection" {
+    const FakeProvider = @import("../providers/fake.zig").Fake;
+    var fake: FakeProvider = .{ .io = testing.io, .transcript = "hello voice" };
+    const entries = [_]models.Entry{
+        .{ .name = "chat", .id = "chat", .provider = "fake", .max_output = 1024 },
+        .{
+            .name = "stt-a",
+            .id = "stt-a",
+            .provider = "fake",
+            .shape = .openai_transcriptions,
+            .max_output = 0,
+        },
+        .{
+            .name = "stt-b",
+            .id = "stt-b",
+            .provider = "fake",
+            .shape = .openai_transcriptions,
+            .max_output = 0,
+        },
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var builder: Registry.Builder = try .init(arena);
+    const reg = builder.registry();
+
+    const core = try Core.init(testing.allocator, testing.io, .{
+        .environ = .empty,
+        .providers = &.{.{ .name = "fake", .provider = fake.asProvider() }},
+        .base_prompt = "sys",
+        .registry = &reg,
+        .models = &entries,
+        .model = 0,
+        .cwd = ".",
+    });
+    defer core.deinit();
+
+    try testing.expect(core.hasTranscriptionModel());
+    try testing.expect(!core.usable(&entries[1]));
+    try testing.expect(core.usableTranscription(&entries[1]));
+    try testing.expectError(error.UnknownModel, core.choose(core.id, "fake/stt-a", null));
+
+    const bad_chat = core.chat(arena, .{
+        .model = "fake/stt-a",
+        .messages = &.{.{ .user = .{ .text = "hi" } }},
+    });
+    try testing.expect(bad_chat == .err);
+    try testing.expect(std.mem.find(u8, bad_chat.err, "not a chat model") != null);
+
+    const auto_res = core.transcribe(arena, .{ .data = "RIFF", .media_type = "audio/wav" });
+    try testing.expect(auto_res == .ok);
+    try testing.expectEqualStrings("hello voice", auto_res.ok.text);
+    try testing.expectEqualStrings("fake/stt-a", auto_res.ok.model);
+
+    const explicit_res = core.transcribe(arena, .{
+        .model = "fake/stt-b",
+        .data = "RIFF",
+        .media_type = "audio/wav",
+    });
+    try testing.expect(explicit_res == .ok);
+    try testing.expectEqualStrings("fake/stt-b", explicit_res.ok.model);
+
+    const wrong_kind = core.transcribe(arena, .{
+        .model = "fake/chat",
+        .data = "RIFF",
+        .media_type = "audio/wav",
+    });
+    try testing.expect(wrong_kind == .err);
+    try testing.expect(std.mem.find(u8, wrong_kind.err, "not a transcription model") != null);
+
+    const listed = try core.listModels(arena);
+    try testing.expectEqual(@as(usize, 3), listed.len);
+    try testing.expectEqual(models.Shape.Kind.chat, listed[0].kind);
+    try testing.expectEqual(models.Shape.Kind.transcription, listed[1].kind);
+
+    const disabled = try Core.init(testing.allocator, testing.io, .{
+        .environ = .empty,
+        .providers = &.{.{ .name = "fake", .provider = fake.asProvider() }},
+        .base_prompt = "sys",
+        .registry = &reg,
+        .models = &entries,
+        .model = 0,
+        .transcription_model = .disabled,
+        .cwd = ".",
+    });
+    defer disabled.deinit();
+    try testing.expect(!disabled.hasTranscriptionModel());
+    const disabled_res = disabled.transcribe(arena, .{ .data = "RIFF", .media_type = "audio/wav" });
+    try testing.expect(disabled_res == .err);
+    try testing.expectEqualStrings("transcription is disabled", disabled_res.err);
 }

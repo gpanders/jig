@@ -102,6 +102,7 @@ pub const json_functions = lua.json_functions;
 /// The functions of the `jig.models` table.
 pub const models_functions = .{
     .{ "text", modelsText },
+    .{ "transcribe", modelsTranscribe },
     .{ "list", modelsList },
 };
 
@@ -445,6 +446,11 @@ pub const Host = struct {
             agent: []const u8,
         ) Allocator.Error![]const u8 = null,
         chat: ?*const fn (ctx: *anyopaque, arena: Allocator, req: provider.ChatRequest) provider.ChatOutcome = null,
+        transcribe: ?*const fn (
+            ctx: *anyopaque,
+            arena: Allocator,
+            req: provider.TranscribeRequest,
+        ) provider.TranscribeOutcome = null,
         list_models: ?*const fn (ctx: *anyopaque, arena: Allocator) Allocator.Error![]const models.Info = null,
         read_history: ?*const fn (
             ctx: *anyopaque,
@@ -572,6 +578,7 @@ pub const Host = struct {
                 .set_agent_var = setAgentVar,
                 .agent_vars = getAgentVars,
                 .chat = runChat,
+                .transcribe = runTranscribe,
                 .list_models = runListModels,
                 .read_history = readHistory,
                 .list_actions = listActions,
@@ -649,6 +656,14 @@ pub const Host = struct {
 
         fn runChat(ctx: *anyopaque, arena: Allocator, req: provider.ChatRequest) provider.ChatOutcome {
             return coreOf(ctx).chat(arena, req);
+        }
+
+        fn runTranscribe(
+            ctx: *anyopaque,
+            arena: Allocator,
+            req: provider.TranscribeRequest,
+        ) provider.TranscribeOutcome {
+            return coreOf(ctx).transcribe(arena, req);
         }
 
         fn runListModels(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const models.Info {
@@ -1212,6 +1227,8 @@ pub const Host = struct {
     pub const ModelsSettings = struct {
         /// Where metadata for missing model fields comes from. Null disables it.
         catalog: ?config.Catalog = config.default_models_catalog,
+        /// Default transcription model selection (`nil` = auto, `false` = disabled, string = model name).
+        transcription: models.TranscriptionDefault = .auto,
     };
 
     /// Puts `defaults` on `jig`, so that `init.lua` can read and change them.
@@ -1252,6 +1269,12 @@ pub const Host = struct {
                     c.lua_pushnil(state);
                     c.lua_setfield(state, -2, "catalog");
                 }
+                switch (self.settings.models.transcription) {
+                    .auto => c.lua_pushnil(state),
+                    .disabled => c.lua_pushboolean(state, 0),
+                    .named => |name| lua.pushString(state, name),
+                }
+                c.lua_setfield(state, -2, "transcription");
             }
             c.lua_settop(state, -2);
             lua.push(state, self.settings.compaction);
@@ -1437,8 +1460,12 @@ pub const Host = struct {
                     else
                         readSources(state, self.arena, index),
                     ModelsSettings => field.* = switch (kind) {
-                        c.LUA_TNIL => .{ .catalog = null },
-                        c.LUA_TTABLE => .{ .catalog = readCatalog(state, self.arena, index, who) },
+                        c.LUA_TNIL => .{ .catalog = null, .transcription = .auto },
+                        c.LUA_TTABLE => blk: {
+                            const transcription = readTranscriptionDefault(state, self.arena, index, who);
+                            const catalog = readCatalog(state, self.arena, index, who);
+                            break :blk .{ .catalog = catalog, .transcription = transcription };
+                        },
                         else => lua.raise(state, who ++ " must be a table", .{}),
                     },
                     Resources => field.* = switch (kind) {
@@ -1882,6 +1909,31 @@ pub const Host = struct {
             .headers = headersOf(state, arena, fields.headers),
             .credential = fields.credential,
             .parse = parse,
+        };
+    }
+
+    fn readTranscriptionDefault(
+        state: State,
+        arena: Allocator,
+        owner: c_int,
+        owner_who: []const u8,
+    ) models.TranscriptionDefault {
+        const kind = c.lua_getfield(state, owner, "transcription");
+        defer c.lua_settop(state, -2);
+        return switch (kind) {
+            c.LUA_TNIL => .auto,
+            c.LUA_TBOOLEAN => if (c.lua_toboolean(state, -1) == 0)
+                .disabled
+            else
+                lua.raise(state, "{s}.transcription must be a non-empty string, false, or nil", .{owner_who}),
+            c.LUA_TSTRING => blk: {
+                const raw = lua.string(state, -1) orelse "";
+                if (raw.len == 0) {
+                    lua.raise(state, "{s}.transcription must be a non-empty string, false, or nil", .{owner_who});
+                }
+                break :blk .{ .named = arena.dupe(u8, raw) catch outOfMemory(state) };
+            },
+            else => lua.raise(state, "{s}.transcription must be a non-empty string, false, or nil", .{owner_who}),
         };
     }
 
@@ -4239,6 +4291,67 @@ fn modelsText(state_or_null: ?State) callconv(.c) c_int {
     run.outcome = chat_fn(host.core.ctx, arena, run.req);
     return run.push(state);
 }
+
+/// `jig.models.transcribe(req)`: transcribes audio on a configured transcription
+/// model. Raises on bad arguments; returns `reply` or `nil, err`.
+fn modelsTranscribe(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null orelse return 0;
+    const host = Host.of(state);
+    const arena = host.jobArena();
+    var req = library.parseModelTranscribeRequest(state, 1, arena);
+
+    const transcribe_fn = host.core.transcribe orelse {
+        c.lua_pushnil(state);
+        lua.pushString(state, "no session runs");
+        return 2;
+    };
+
+    req.abort = host.vm.abort;
+    req.cancel = host.vm.cancel;
+
+    const run = arena.create(ModelTranscribeRun) catch outOfMemory(state);
+    run.* = .{
+        .ctx = host.core.ctx,
+        .transcribe = transcribe_fn,
+        .arena = arena,
+        .req = req,
+        .wait = .{ .ctx = run, .run = ModelTranscribeRun.run },
+    };
+    if (host.lua_actor.canWait(state)) {
+        return host.lua_actor.wait(state, &run.wait, finishedModelTranscribe, @intCast(@intFromPtr(run)));
+    }
+    run.outcome = transcribe_fn(host.core.ctx, arena, run.req);
+    return run.push(state);
+}
+
+fn finishedModelTranscribe(state_or_null: ?State, _: c_int, context: c.lua_KContext) callconv(.c) c_int {
+    const state = state_or_null orelse return 0;
+    const run: *ModelTranscribeRun = @ptrFromInt(@as(usize, @intCast(context)));
+    return run.push(state);
+}
+
+const ModelTranscribeRun = struct {
+    ctx: *anyopaque,
+    transcribe: *const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        req: provider.TranscribeRequest,
+    ) provider.TranscribeOutcome,
+    arena: Allocator,
+    req: provider.TranscribeRequest,
+    outcome: provider.TranscribeOutcome = undefined,
+    wait: LuaActor.Wait,
+
+    fn run(ctx: *anyopaque, _: Io) void {
+        const self: *ModelTranscribeRun = @ptrCast(@alignCast(ctx));
+        self.outcome = self.transcribe(self.ctx, self.arena, self.req);
+    }
+
+    fn push(self: *const ModelTranscribeRun, state: State) c_int {
+        library.pushTranscribeOutcomePair(state, self.outcome);
+        return 2;
+    }
+};
 
 /// `jig.models.list()`: returns read-only metadata for available models.
 fn modelsList(state_or_null: ?State) callconv(.c) c_int {
@@ -11752,6 +11865,81 @@ test "jig.models.catalog round-trips and keeps the functions of jig.models" {
         const refused = try t.host.readSettings(arena, .{});
         try testing.expectStringStartsWith(t.lastNotice(), "jig.models.catalog must be a table");
         try testing.expectEqualStrings("https://models.dev/api.json", refused.models.catalog.?.url);
+    }
+}
+
+test "jig.models.transcription round-trips auto, disabled, named, and validates invalid values" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+        const arena = t.dir.arena();
+
+        try t.loadClean("assert(jig.models.transcription == nil and type(jig.models.transcribe) == 'function')");
+        const default_read = try t.host.readSettings(arena, .{});
+        try testing.expectEqual(models.TranscriptionDefault.auto, default_read.models.transcription);
+
+        try t.loadClean("jig.models.transcription = 'openai/gpt-4o-transcribe'");
+        const named_read = try t.host.readSettings(arena, .{});
+        try testing.expectEqualStrings("openai/gpt-4o-transcribe", named_read.models.transcription.named);
+
+        try t.host.setSettings(named_read);
+        try t.loadClean("assert(jig.models.transcription == 'openai/gpt-4o-transcribe')");
+
+        try t.loadClean("jig.models.transcription = false");
+        const off_read = try t.host.readSettings(arena, .{});
+        try testing.expectEqual(models.TranscriptionDefault.disabled, off_read.models.transcription);
+
+        try t.host.setSettings(off_read);
+        try t.loadClean("assert(jig.models.transcription == false)");
+
+        try t.host.setSettings(.{});
+        try t.loadClean("jig.models.transcription = true");
+        const bad = try t.host.readSettings(arena, .{});
+        try testing.expect(std.mem.find(u8, t.lastNotice(), "jig.models.transcription") != null);
+        try testing.expectEqual(models.TranscriptionDefault.auto, bad.models.transcription);
+    }
+}
+
+test "jig.models.transcribe validates args and returns reply or nil+err" {
+    var seeds = helpers.Sim.seeds();
+    defer seeds.deinit();
+    while (try seeds.next()) |sim| {
+        const io = try sim.io(0);
+        var t: TestHost = undefined;
+        try t.init(io, .{});
+        defer t.deinit();
+
+        const Stub = struct {
+            fn transcribe(_: *anyopaque, arena: Allocator, req: provider.TranscribeRequest) provider.TranscribeOutcome {
+                if (std.mem.eql(u8, req.media_type, "audio/bad")) return .{ .err = "unsupported audio" };
+                const text = arena.print(
+                    "{s}:{s}:{d}",
+                    .{ req.model orelse "auto", req.media_type, req.data.len },
+                ) catch return .oom;
+                return .{ .ok = .{
+                    .text = text,
+                    .model = arena.dupe(u8, req.model orelse "openai/gpt-4o-transcribe") catch return .oom,
+                } };
+            }
+        };
+        var stub: Stub = .{};
+        t.host.core = .{ .ctx = &stub, .transcribe = Stub.transcribe };
+
+        try t.loadClean(
+            \\assert(not pcall(jig.models.transcribe, "bad"))
+            \\assert(not pcall(jig.models.transcribe, {}))
+            \\assert(not pcall(jig.models.transcribe, { data = "", media_type = "audio/wav" }))
+            \\assert(not pcall(jig.models.transcribe, { data = "RIFF", media_type = "" }))
+            \\assert(not pcall(jig.models.transcribe, { data = "RIFF", media_type = "audio/wav", timeout = 0 }))
+            \\local reply, err = jig.models.transcribe({ data = "RIFF", media_type = "audio/wav", language = "en" })
+            \\assert(err == nil and reply.text == "auto:audio/wav:4" and reply.model == "openai/gpt-4o-transcribe")
+            \\local bad, berr = jig.models.transcribe({ data = "x", media_type = "audio/bad", model = "m" })
+            \\assert(bad == nil and berr == "unsupported audio")
+        );
     }
 }
 

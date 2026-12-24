@@ -22,9 +22,27 @@ pub const Fake = struct {
     cwd: []const u8 = ".",
     /// Delay between characters for the `slow` script.
     slow_delay: std.Io.Duration = .fromSeconds(1),
+    /// Fixed text returned by `transcribe`. Null formats media type and byte count.
+    transcript: ?[]const u8 = null,
 
     pub fn asProvider(self: *Fake) provider.Provider {
-        return .{ .ctx = self, .streamFn = stream };
+        return .{ .ctx = self, .streamFn = stream, .transcribeFn = transcribe };
+    }
+
+    fn transcribe(
+        ctx: *anyopaque,
+        arena: std.mem.Allocator,
+        request: provider.TranscribeApiRequest,
+        abort: *Latch,
+        diagnostics: *provider.Diagnostics,
+    ) provider.StreamError![]const u8 {
+        _ = diagnostics;
+        const self: *Fake = @ptrCast(@alignCast(ctx));
+        if (abort.isSet()) return error.Aborted;
+        if (self.transcript) |fixed| return arena.dupe(u8, fixed);
+        const semi = std.mem.findScalar(u8, request.media_type, ';') orelse request.media_type.len;
+        const base = std.mem.trim(u8, request.media_type[0..semi], " \t");
+        return arena.print("transcribed {s} ({d} bytes)", .{ base, request.data.len });
     }
 
     fn stream(

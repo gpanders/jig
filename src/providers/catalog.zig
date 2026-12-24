@@ -497,12 +497,17 @@ pub fn enrich(
     var out: std.ArrayList(config.Model) = .empty;
     try out.ensureTotalCapacity(arena, list.len);
     for (list) |model| {
+        const shape = model.shape orelse provider_shape;
+        if (shape.kind() != .chat) {
+            try out.append(arena, model);
+            continue;
+        }
         const matched = findMeta(meta, provider_name, model.id) orelse {
             try out.append(arena, model);
             continue;
         };
         if (model.remote and matched.non_text_output) continue;
-        try out.append(arena, try mergeMeta(arena, model, matched, model.shape orelse provider_shape));
+        try out.append(arena, try mergeMeta(arena, model, matched, shape));
     }
     return out.items;
 }
@@ -548,7 +553,7 @@ fn defaultLevels(shape: models.Shape) config.Levels {
         .anthropic_messages => .{ .low = "low", .medium = "medium", .high = "high", .max = "max" },
         .openai_responses => .{ .low = "low", .medium = "medium", .high = "high", .max = "xhigh" },
         .gemini => .{ .low = "low", .medium = "medium", .high = "high" },
-        .chat_completions => .{},
+        .chat_completions, .openai_transcriptions => .{},
     };
 }
 

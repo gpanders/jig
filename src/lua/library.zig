@@ -1815,17 +1815,116 @@ pub fn pushChatOutcomePair(state: State, outcome: provider.ChatOutcome) void {
     }
 }
 
+/// Parses and validates a `jig.models.transcribe(req)` input table at `index` into `arena`.
+pub fn parseModelTranscribeRequest(
+    state: State,
+    index: c_int,
+    arena: std.mem.Allocator,
+) provider.TranscribeRequest {
+    const abs = c.lua_absindex(state, index);
+    if (c.lua_type(state, abs) != c.LUA_TTABLE) lua.raise(state, "jig.models.transcribe takes a table", .{});
+
+    const data: []const u8 = switch (c.lua_getfield(state, abs, "data")) {
+        c.LUA_TSTRING => blk: {
+            const raw = lua.string(state, -1) orelse "";
+            if (raw.len == 0) lua.raise(state, "jig.models.transcribe: data must not be empty", .{});
+            if (raw.len > 16 * 1024 * 1024) lua.raise(state, "jig.models.transcribe: data exceeds 16 MiB", .{});
+            break :blk arena.dupe(u8, raw) catch outOfMemory(state);
+        },
+        else => lua.raise(state, "jig.models.transcribe: data must be a non-empty string", .{}),
+    };
+    c.lua_pop(state, 1);
+
+    const media_type: []const u8 = switch (c.lua_getfield(state, abs, "media_type")) {
+        c.LUA_TSTRING => blk: {
+            const raw = lua.string(state, -1) orelse "";
+            if (raw.len == 0) lua.raise(state, "jig.models.transcribe: media_type must not be empty", .{});
+            break :blk arena.dupe(u8, raw) catch outOfMemory(state);
+        },
+        else => lua.raise(state, "jig.models.transcribe: media_type must be a non-empty string", .{}),
+    };
+    c.lua_pop(state, 1);
+
+    const model_name: ?[]const u8 = switch (c.lua_getfield(state, abs, "model")) {
+        c.LUA_TNIL => null,
+        c.LUA_TSTRING => blk: {
+            const raw = lua.string(state, -1) orelse "";
+            if (raw.len == 0) lua.raise(state, "jig.models.transcribe: model must not be empty", .{});
+            break :blk arena.dupe(u8, raw) catch outOfMemory(state);
+        },
+        else => lua.raise(state, "jig.models.transcribe: model must be a string", .{}),
+    };
+    c.lua_pop(state, 1);
+
+    const language: ?[]const u8 = switch (c.lua_getfield(state, abs, "language")) {
+        c.LUA_TNIL => null,
+        c.LUA_TSTRING => arena.dupe(u8, lua.string(state, -1) orelse "") catch outOfMemory(state),
+        else => lua.raise(state, "jig.models.transcribe: language must be a string", .{}),
+    };
+    c.lua_pop(state, 1);
+
+    const prompt: ?[]const u8 = switch (c.lua_getfield(state, abs, "prompt")) {
+        c.LUA_TNIL => null,
+        c.LUA_TSTRING => arena.dupe(u8, lua.string(state, -1) orelse "") catch outOfMemory(state),
+        else => lua.raise(state, "jig.models.transcribe: prompt must be a string", .{}),
+    };
+    c.lua_pop(state, 1);
+
+    var timeout_seconds: f64 = default_model_text_timeout;
+    switch (c.lua_getfield(state, abs, "timeout")) {
+        c.LUA_TNIL => {},
+        c.LUA_TNUMBER => {
+            const seconds = c.lua_tonumberx(state, -1, null);
+            if (!std.math.isFinite(seconds) or seconds <= 0 or seconds > max_model_text_timeout) {
+                lua.raise(state, "jig.models.transcribe: timeout must be a positive finite number", .{});
+            }
+            timeout_seconds = seconds;
+        },
+        else => lua.raise(state, "jig.models.transcribe: timeout must be a positive finite number", .{}),
+    }
+    c.lua_pop(state, 1);
+
+    return .{
+        .model = model_name,
+        .data = data,
+        .media_type = media_type,
+        .language = language,
+        .prompt = prompt,
+        .timeout_ns = @intFromFloat(timeout_seconds * @as(f64, @floatFromInt(std.time.ns_per_s))),
+    };
+}
+
+/// Pushes a `jig.models.transcribe` result as `reply, nil` on success or `nil, err` on failure.
+pub fn pushTranscribeOutcomePair(state: State, outcome: provider.TranscribeOutcome) void {
+    switch (outcome) {
+        .ok => |reply| {
+            lua.push(state, .{
+                .text = reply.text,
+                .model = reply.model,
+            });
+            c.lua_pushnil(state);
+        },
+        .err => |message| {
+            c.lua_pushnil(state);
+            lua.pushString(state, message);
+        },
+        .oom => outOfMemory(state),
+    }
+}
+
 /// Pushes a 1-indexed Lua array of `jig.ModelInfo` tables for `jig.models.list()`.
 pub fn pushModelList(state: State, items: []const models.Info) void {
     lua.createArray(state, items.len);
     for (items, 1..) |info, idx| {
-        c.lua_createtable(state, 0, 8);
+        c.lua_createtable(state, 0, 9);
         lua.pushString(state, info.name);
         c.lua_setfield(state, -2, "name");
         lua.pushString(state, info.provider);
         c.lua_setfield(state, -2, "provider");
         lua.pushString(state, info.full_name);
         c.lua_setfield(state, -2, "full_name");
+        lua.pushString(state, @tagName(info.kind));
+        c.lua_setfield(state, -2, "kind");
         c.lua_pushinteger(state, info.context_window);
         c.lua_setfield(state, -2, "context_window");
         c.lua_pushinteger(state, info.max_output);

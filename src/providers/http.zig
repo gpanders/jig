@@ -16,6 +16,7 @@ const chat_completions = @import("chat_completions.zig");
 const gemini = @import("gemini.zig");
 const models = @import("models.zig");
 const openai_responses = @import("openai_responses.zig");
+const openai_transcriptions = @import("openai_transcriptions.zig");
 const provider = @import("provider.zig");
 const Diagnostics = provider.Diagnostics;
 const strict = @import("strict.zig");
@@ -68,7 +69,171 @@ pub const Http = struct {
     }
 
     pub fn asProvider(self: *Http) provider.Provider {
-        return .{ .ctx = self, .streamFn = stream };
+        return .{ .ctx = self, .streamFn = stream, .transcribeFn = transcribe };
+    }
+
+    fn transcribe(
+        ctx: *anyopaque,
+        arena: Allocator,
+        request: provider.TranscribeApiRequest,
+        abort: *Latch,
+        diagnostics: *Diagnostics,
+    ) provider.StreamError![]const u8 {
+        const self: *Http = @ptrCast(@alignCast(ctx));
+        const Done = union(enum) {
+            reply: provider.StreamError![]const u8,
+            stop: bool,
+            idle: std.Io.Cancelable!void,
+        };
+        var progress: Progress = .init(self.io);
+        var done_buffer: [3]Done = undefined;
+        var select: std.Io.Select(Done) = .init(self.io, &done_buffer);
+        defer select.cancelDiscard();
+        select.concurrent(
+            .stop,
+            Latch.wait,
+            .{ abort, self.io, .none },
+        ) catch |err| return diagnostics.fail("{s}", .{@errorName(err)});
+        select.concurrent(
+            .idle,
+            Progress.waitIdle,
+            .{ &progress, self.io, self.options.idle_timeout },
+        ) catch |err| return diagnostics.fail("{s}", .{@errorName(err)});
+        select.concurrent(
+            .reply,
+            transcribeOnce,
+            .{ self, arena, request, abort, diagnostics, &progress },
+        ) catch |err| return diagnostics.fail("{s}", .{@errorName(err)});
+        while (true) switch (select.await() catch return error.Aborted) {
+            .reply => |result| return result,
+            .stop => |set| if (set) return error.Aborted,
+            .idle => |res| {
+                res catch return error.Aborted;
+                select.cancelDiscard();
+                diagnostics.retryable = true;
+                diagnostics.print("the server sent nothing for {f}", .{self.options.idle_timeout});
+                return error.Http;
+            },
+        };
+    }
+
+    fn transcribeOnce(
+        self: *Http,
+        arena: Allocator,
+        request: provider.TranscribeApiRequest,
+        abort: *Latch,
+        diagnostics: *Diagnostics,
+        progress: *Progress,
+    ) provider.StreamError![]const u8 {
+        if (request.model.shape != .openai_transcriptions) {
+            return diagnostics.fail("the model {s} does not support transcription", .{request.model.name});
+        }
+        var prep = try self.prepareRequest(
+            request.model,
+            "",
+            "application/json",
+            &.{},
+            openai_transcriptions.credential_header,
+            abort,
+            diagnostics,
+        );
+        defer prep.deinit(self.gpa);
+        const built = openai_transcriptions.buildBody(self.gpa, self.io, request) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidMediaType => return diagnostics.fail(
+                "unsupported audio media type: {s}",
+                .{request.media_type},
+            ),
+            error.InvalidField => return diagnostics.fail("invalid transcription request parameter", .{}),
+        };
+        defer built.deinit(self.gpa);
+
+        var req: http_client.Request = undefined;
+        var response: http_client.Response = undefined;
+        const meta = try self.sendWithRefresh(
+            &req,
+            &response,
+            &prep,
+            request.model.name,
+            built.body,
+            built.content_type,
+            abort,
+            diagnostics,
+            progress,
+        );
+        defer req.deinit();
+        var transfer_buffer: [16 * 1024]u8 = undefined;
+        const reader = response.reader(&transfer_buffer);
+        if (meta.status.class() != .success) {
+            return self.handleErrorResponse(
+                &req,
+                &response,
+                reader,
+                request.model.name,
+                meta,
+                diagnostics,
+                null,
+                null,
+                null,
+            );
+        }
+        const text = try self.readTranscriptionBody(
+            arena,
+            &req,
+            &response,
+            reader,
+            request.model.name,
+            meta,
+            abort,
+            diagnostics,
+            progress,
+        );
+        log.info(
+            "transcribe_done model={s} status={d} total_ms={d} body_bytes={d} reused={}",
+            .{
+                request.model.name,
+                @backingInt(meta.status),
+                meta.started.untilNow(self.io, .awake).toMilliseconds(),
+                built.body.len,
+                meta.reused,
+            },
+        );
+        return text;
+    }
+
+    fn readTranscriptionBody(
+        self: *Http,
+        arena: Allocator,
+        req: *http_client.Request,
+        response: *http_client.Response,
+        reader: *std.Io.Reader,
+        model_name: []const u8,
+        meta: SendMeta,
+        abort: *Latch,
+        diagnostics: *Diagnostics,
+        progress: *Progress,
+    ) provider.StreamError![]const u8 {
+        var out: std.Io.Writer.Allocating = .init(self.gpa);
+        defer out.deinit();
+        var limited_buf: [8192]u8 = undefined;
+        while (out.written().len <= openai_transcriptions.max_response_bytes) {
+            const read = reader.readSliceShort(&limited_buf) catch
+                return logSendError(model_name, bodyError(req, response), diagnostics, self.io, meta.started);
+            if (read == 0) break;
+            out.writer.writeAll(limited_buf[0..read]) catch return error.OutOfMemory;
+            progress.mark(self.io);
+        }
+        if (out.written().len > openai_transcriptions.max_response_bytes) {
+            return diagnostics.fail("transcription response exceeded size limit", .{});
+        }
+        if (abort.isSet()) return error.Aborted;
+        return openai_transcriptions.parseResponse(arena, out.written()) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidResponse => return diagnostics.fail(
+                "transcription response was not valid JSON with text",
+                .{},
+            ),
+        };
     }
 
     fn stream(
@@ -134,7 +299,11 @@ pub const Http = struct {
         progress: *Progress,
     ) provider.StreamError!provider.Finish {
         return switch (request.model.shape) {
-            inline else => |shape| {
+            .openai_transcriptions => diagnostics.fail(
+                "the model {s} is a transcription model, not a chat model",
+                .{request.model.name},
+            ),
+            inline .chat_completions, .anthropic_messages, .openai_responses, .gemini => |shape| {
                 const api = Api(shape);
                 if (comptime !chains(
                     api,
@@ -198,16 +367,18 @@ pub const Http = struct {
 
     fn prepareRequest(
         self: *Http,
-        request: provider.Request,
+        model: *const models.Entry,
+        session_id: []const u8,
+        accept: []const u8,
         api_headers: []const std.http.Header,
         default_placement: models.CredentialHeader,
         abort: *Latch,
         diagnostics: *Diagnostics,
     ) provider.StreamError!PreparedRequest {
-        const uri: std.Uri = if (request.model.url.len > 0)
+        const uri: std.Uri = if (model.url.len > 0)
             std.Uri.parse(
-                request.model.url,
-            ) catch return diagnostics.fail("the url of {s} is not valid", .{request.model.name})
+                model.url,
+            ) catch return diagnostics.fail("the url of {s} is not valid", .{model.name})
         else
             self.uri;
         var prep: PreparedRequest = .{
@@ -215,13 +386,14 @@ pub const Http = struct {
             .placement = self.options.credential_header orelse default_placement,
         };
         errdefer prep.deinit(self.gpa);
-        try prep.headers.append(self.gpa, .{ .name = "accept", .value = "text/event-stream" });
+        try prep.headers.append(self.gpa, .{ .name = "accept", .value = accept });
         for (api_headers) |header| {
             if (!self.given(header.name)) try prep.headers.append(self.gpa, header);
         }
         const resolved_token: ?[]const u8 = if (self.options.pending_token) |pending| blk: {
-            prep.owned_token = try pending.resolveOrAbort(self.gpa, self.io, abort);
-            switch (prep.owned_token.?.result) {
+            const owned_tok = try pending.resolveOrAbort(self.gpa, self.io, abort);
+            prep.owned_token = owned_tok;
+            switch (owned_tok.result) {
                 .token => |tok| break :blk tok,
                 .problem => |reason| {
                     diagnostics.retryable = false;
@@ -234,14 +406,15 @@ pub const Http = struct {
         } else self.options.token;
         if (resolved_token) |token| if (token.len > 0) {
             if (!self.given(prep.placement.name)) {
-                prep.credential = try formatCredential(self.gpa, prep.placement, token);
+                const cred = try formatCredential(self.gpa, prep.placement, token);
+                prep.credential = cred;
                 prep.cred_index = prep.headers.items.len;
-                try prep.headers.append(self.gpa, .{ .name = prep.placement.name, .value = prep.credential.? });
+                try prep.headers.append(self.gpa, .{ .name = prep.placement.name, .value = cred });
             }
         };
         try prep.headers.appendSlice(self.gpa, self.options.headers);
-        if (self.options.session_header) |header| if (request.session_id.len > 0 and !self.given(header)) {
-            try prep.headers.append(self.gpa, .{ .name = header, .value = request.session_id });
+        if (self.options.session_header) |header| if (session_id.len > 0 and !self.given(header)) {
+            try prep.headers.append(self.gpa, .{ .name = header, .value = session_id });
         };
         return prep;
     }
@@ -253,6 +426,7 @@ pub const Http = struct {
         prep: *PreparedRequest,
         model_name: []const u8,
         body: []u8,
+        content_type: []const u8,
         abort: *Latch,
         diagnostics: *Diagnostics,
         progress: *Progress,
@@ -272,6 +446,7 @@ pub const Http = struct {
                     response,
                     prep.uri,
                     body,
+                    content_type,
                     prep.headers.items,
                 ) catch |err| return logSendError(model_name, err, diagnostics, self.io, started);
                 progress.mark(self.io);
@@ -440,7 +615,15 @@ pub const Http = struct {
         progress: *Progress,
         chain: ChainOf(api),
     ) provider.StreamError!provider.Finish {
-        var prep = try self.prepareRequest(request, api.headers, api.credential_header, abort, diagnostics);
+        var prep = try self.prepareRequest(
+            request.model,
+            request.session_id,
+            "text/event-stream",
+            api.headers,
+            api.credential_header,
+            abort,
+            diagnostics,
+        );
         defer prep.deinit(self.gpa);
         var body: std.Io.Writer.Allocating = .init(self.gpa);
         defer body.deinit();
@@ -473,6 +656,7 @@ pub const Http = struct {
             &prep,
             request.model.name,
             body.written(),
+            "application/json",
             abort,
             diagnostics,
             progress,
@@ -564,10 +748,11 @@ pub const Http = struct {
         response: *http_client.Response,
         uri: std.Uri,
         body: []u8,
+        content_type: []const u8,
         headers: []const std.http.Header,
     ) anyerror!void {
         req.* = try self.client.request(.POST, uri, .{
-            .content_type = "application/json",
+            .content_type = content_type,
             .extra_headers = headers,
         });
         req.sendBodyComplete(body) catch |err| return drop(req, err);
@@ -919,6 +1104,7 @@ fn Api(comptime shape: models.Shape) type {
         .anthropic_messages => anthropic_messages,
         .openai_responses => openai_responses,
         .gemini => gemini,
+        .openai_transcriptions => comptime unreachable,
     };
 }
 
@@ -1618,6 +1804,7 @@ test "credential header uses provider override, shape default or winning extra h
                 "\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
             .openai_responses => "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
             .gemini => "data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n",
+            .openai_transcriptions => unreachable,
         }, false);
         defer server.deinit();
         var recorder: Recorder = .{ .gpa = testing.allocator };
@@ -3051,6 +3238,90 @@ test "retryable HTTP statuses, HTML error body cleanup, and transient SSE errors
     }
 }
 
+test "http transcribe posts multipart audio with auth and parses JSON text" {
+    var server: TestServer = undefined;
+    try server.start(
+        testing.io,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n" ++
+            "{\"text\":\"hello from whisper\"}",
+        false,
+    );
+    defer server.deinit();
+
+    var client: Http = try .init(testing.allocator, testing.io, .{
+        .url = server.url(),
+        .token = "secret-key",
+    });
+    defer client.deinit();
+
+    const model: models.Entry = .{
+        .name = "gpt-4o-transcribe",
+        .id = "gpt-4o-transcribe",
+        .provider = "openai",
+        .shape = .openai_transcriptions,
+        .max_output = 0,
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var abort: Latch = .{};
+    var diag: Diagnostics = .{};
+    const text = try client.asProvider().transcribe(
+        arena_state.allocator(),
+        .{
+            .model = &model,
+            .data = "RIFF\x00\x01WAVE",
+            .media_type = "audio/wav",
+            .language = "en",
+            .prompt = "jig",
+        },
+        &abort,
+        &diag,
+    );
+    try testing.expectEqualStrings("hello from whisper", text);
+    const sent = try server.received();
+    try testing.expect(std.mem.find(u8, sent, "authorization: Bearer secret-key\r\n") != null);
+    try testing.expect(std.mem.find(u8, sent, "accept: application/json\r\n") != null);
+    try testing.expect(std.mem.find(u8, sent, "content-type: multipart/form-data; boundary=----jig-") != null);
+    try testing.expect(std.mem.find(u8, sent, "filename=\"audio.wav\"") != null);
+    try testing.expect(std.mem.find(u8, sent, "RIFF\x00\x01WAVE") != null);
+}
+
+test "http transcribe surfaces provider HTTP errors" {
+    var server: TestServer = undefined;
+    try server.start(
+        testing.io,
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n" ++
+            "{\"error\":{\"message\":\"audio too short\"}}",
+        false,
+    );
+    defer server.deinit();
+
+    var client: Http = try .init(testing.allocator, testing.io, .{
+        .url = server.url(),
+        .token = "secret-key",
+    });
+    defer client.deinit();
+
+    const model: models.Entry = .{
+        .name = "whisper-1",
+        .id = "whisper-1",
+        .provider = "openai",
+        .shape = .openai_transcriptions,
+        .max_output = 0,
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var abort: Latch = .{};
+    var diag: Diagnostics = .{};
+    try testing.expectError(error.Provider, client.asProvider().transcribe(
+        arena_state.allocator(),
+        .{ .model = &model, .data = "x", .media_type = "audio/wav" },
+        &abort,
+        &diag,
+    ));
+    try testing.expect(std.mem.find(u8, diag.message(), "audio too short") != null);
+}
+
 test {
     _ = sse;
     _ = chaining;
@@ -3058,6 +3329,7 @@ test {
     _ = chat_completions;
     _ = anthropic_messages;
     _ = openai_responses;
+    _ = openai_transcriptions;
     _ = gemini;
 }
 

@@ -7,7 +7,33 @@ const protocol = @import("../protocol/protocol.zig");
 const Level = protocol.Level;
 
 /// The API that a model is asked through.
-pub const Shape = enum { chat_completions, anthropic_messages, openai_responses, gemini };
+pub const Shape = enum {
+    chat_completions,
+    anthropic_messages,
+    openai_responses,
+    gemini,
+    openai_transcriptions,
+
+    /// The capability category of an API shape.
+    pub const Kind = enum { chat, transcription };
+
+    pub fn kind(self: Shape) Kind {
+        return switch (self) {
+            .openai_transcriptions => .transcription,
+            .chat_completions, .anthropic_messages, .openai_responses, .gemini => .chat,
+        };
+    }
+};
+
+/// Default transcription model selection configured via `jig.models.transcription`.
+pub const TranscriptionDefault = union(enum) {
+    /// Select the first usable transcription model.
+    auto,
+    /// Disable automatic default transcription (`jig.models.transcription = false`).
+    disabled,
+    /// Use one explicitly named transcription model.
+    named: []const u8,
+};
 
 /// The header that carries a credential.
 pub const CredentialHeader = struct {
@@ -22,7 +48,10 @@ pub fn defaultCredentialHeader(shape: Shape) CredentialHeader {
     return switch (shape) {
         .anthropic_messages => .{ .name = "x-api-key" },
         .gemini => .{ .name = "x-goog-api-key" },
-        .chat_completions, .openai_responses => .{ .name = "authorization", .scheme = "Bearer" },
+        .chat_completions,
+        .openai_responses,
+        .openai_transcriptions,
+        => .{ .name = "authorization", .scheme = "Bearer" },
     };
 }
 
@@ -109,6 +138,7 @@ pub const Info = struct {
     name: []const u8,
     provider: []const u8,
     full_name: []const u8,
+    kind: Shape.Kind = .chat,
     context_window: u32,
     max_output: u32,
     images: bool,

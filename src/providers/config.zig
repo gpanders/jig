@@ -223,11 +223,12 @@ pub fn build(
         std.sort.heap(Model, sorted, {}, byName(Model));
         const first = entries.items.len;
         for (sorted) |model| {
+            const shape = model.shape orelse entry.shape;
             var known: models.Entry = .{
                 .name = model.name,
                 .id = model.id,
                 .provider = entry.name,
-                .shape = model.shape orelse entry.shape,
+                .shape = shape,
                 .chat_completions = merge(
                     models.ChatCompletionsOptions,
                     entry.chat_completions,
@@ -236,7 +237,7 @@ pub fn build(
                 .responses = merge(models.ResponsesOptions, entry.responses, model.responses),
                 .anthropic = merge(models.AnthropicOptions, entry.anthropic, model.anthropic),
                 .context_window = model.context_window,
-                .max_output = model.max_output orelse default_max_output,
+                .max_output = if (shape.kind() == .chat) model.max_output orelse default_max_output else 0,
                 .compaction = model.compaction,
                 .cost = model.cost,
                 .cache_ttl = model.cache_ttl orelse entry.cache_ttl,
@@ -1461,24 +1462,28 @@ test "built-in providers set explicit cache ttl and resolved catalog urls" {
         shape: models.Shape,
         cache_ttl: u32,
         catalog: []const u8,
+        models: usize,
     }{
         .{
             .name = "anthropic",
             .shape = .anthropic_messages,
             .cache_ttl = 300,
             .catalog = "https://api.anthropic.com/v1/models?limit=1000",
+            .models = 0,
         },
         .{
             .name = "openai",
             .shape = .openai_responses,
             .cache_ttl = 300,
             .catalog = "https://api.openai.com/v1/models",
+            .models = 3,
         },
         .{
             .name = "google",
             .shape = .gemini,
             .cache_ttl = 1200,
             .catalog = "https://generativelanguage.googleapis.com/v1beta/models/?pageSize=1000",
+            .models = 0,
         },
     };
     for (expected) |want| {
@@ -1487,7 +1492,7 @@ test "built-in providers set explicit cache ttl and resolved catalog urls" {
         } else unreachable;
         try testing.expectEqual(want.shape, entry.shape);
         try testing.expectEqual(@as(?u32, want.cache_ttl), entry.cache_ttl);
-        try testing.expectEqual(0, entry.models.len);
+        try testing.expectEqual(want.models, entry.models.len);
         const provider = built.provider(want.name).?;
         try testing.expectEqualStrings(want.catalog, provider.catalog.?.url);
         try testing.expectEqualStrings("k", provider.token.?);
@@ -1577,4 +1582,21 @@ test "the global catalog request expands its url and headers without a credentia
         error.BadUrl,
         buildGlobalCatalog(arena, .{ .url = "ftp://list.example/api.json" }, &fixture.env),
     );
+}
+
+test "built-in openai transcription models resolve audio/transcriptions and zero max_output" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{});
+    defer fixture.deinit();
+    const built = try fixture.build(.{
+        .credentials = &.{.{ .provider = "openai", .token = "sk-test" }},
+    });
+    for ([_][]const u8{ "openai/gpt-4o-transcribe", "openai/gpt-4o-mini-transcribe", "openai/whisper-1" }) |name| {
+        const idx = models.indexOf(built.models, name).?;
+        const entry = built.models[idx];
+        try testing.expectEqual(models.Shape.openai_transcriptions, entry.shape);
+        try testing.expectEqual(models.Shape.Kind.transcription, entry.shape.kind());
+        try testing.expectEqual(@as(u32, 0), entry.max_output);
+        try testing.expectEqualStrings("https://api.openai.com/v1/audio/transcriptions", entry.url);
+    }
 }

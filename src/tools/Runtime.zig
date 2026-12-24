@@ -98,6 +98,11 @@ pub const VTable = struct {
         arena: Allocator,
         req: provider.ChatRequest,
     ) provider.ChatOutcome = null,
+    model_transcribe: ?*const fn (
+        ptr: *anyopaque,
+        arena: Allocator,
+        req: provider.TranscribeRequest,
+    ) provider.TranscribeOutcome = null,
     model_list: ?*const fn (
         ptr: *anyopaque,
         arena: Allocator,
@@ -350,6 +355,19 @@ pub fn hasModelText(self: Runtime) bool {
 
 pub fn modelText(self: Runtime, arena: Allocator, req: provider.ChatRequest) provider.ChatOutcome {
     const func = self.vtable.model_text orelse return .{ .err = "model calls are not available here" };
+    return func(self.ptr, arena, req);
+}
+
+pub fn hasModelTranscribe(self: Runtime) bool {
+    return self.vtable.model_transcribe != null;
+}
+
+pub fn modelTranscribe(
+    self: Runtime,
+    arena: Allocator,
+    req: provider.TranscribeRequest,
+) provider.TranscribeOutcome {
+    const func = self.vtable.model_transcribe orelse return .{ .err = "transcription is not available here" };
     return func(self.ptr, arena, req);
 }
 

@@ -34,7 +34,7 @@
         .{ .path = "providers/chain.zig", .unwraps = 1 },
         .{ .path = "providers/config.zig", .unwraps = 3 },
         .{ .path = "providers/gemini.zig", .unwraps = 1 },
-        .{ .path = "providers/http.zig", .unwraps = 3 },
+        .{ .path = "providers/http.zig", .unwraps = 1 },
         .{ .path = "providers/openai_responses.zig", .unwraps = 4 },
         .{ .path = "providers/strict.zig", .unwraps = 2 },
         .{ .path = "runtime/runtime.zig", .unwraps = 1 },

@@ -161,7 +161,8 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "text formatted for the model or an event, as it arrives (non-nil stops). " ++
             "`background = true` runs a call as a job; tools whose `background` defaults to `true` run as a job " ++
             "unless `background = false` is passed. " ++
-            "`jig.async` runs up to 16 concurrent ops (`jig.tools.*`, `jig.time.sleep`, `jig.models.text`). " ++
+            "`jig.async` runs up to 16 concurrent ops (`jig.tools.*`, `jig.time.sleep`, `jig.models.text`, " ++
+            "`jig.models.transcribe`). " ++
             "Tasks cancel and join on exit. `jig.post` posts to agents (default: self; no self-interrupt).\n" ++
             "Built-ins: `jig.json` (`encode`, `decode`, `array`, `null`), `jig.time` (`now`, `monotonic`, " ++
             "`sleep`, `date`), `jig.crypto` (`randomuuid`, `randombytes`, `sha256`), `jig.platform` (`os`, `arch`), " ++
@@ -186,6 +187,10 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "---@return {{ text: string, thinking?: string, finish: string, model: string, usage: table }}? " ++
             "reply, string? err\n" ++
             "function jig.models.text(req) end\n" ++
+            "---@param req {{ data: string, media_type: string, model?: string, language?: string, " ++
+            "prompt?: string, timeout?: number }}\n" ++
+            "---@return {{ text: string, model: string }}? reply, string? err\n" ++
+            "function jig.models.transcribe(req) end\n" ++
             "---@alias jig.Style {{ role?: 'normal'|'muted'|'accent'|'added'|'removed'|'warning'|'error'|'hint', " ++
             "bold?: boolean, italic?: boolean, prefix?: boolean }}\n" ++
             "---@alias jig.Span string|{{ [1]: string, [2]?: jig.Style }}\n" ++
@@ -746,6 +751,7 @@ fn firstLine(script: []const u8) []const u8 {
 var tool_call_tag: u8 = 0;
 var sleep_call_tag: u8 = 0;
 var model_call_tag: u8 = 0;
+var transcribe_call_tag: u8 = 0;
 var batch_call_tag: u8 = 0;
 var async_op_tag: u8 = 0;
 var pool_canceled_tag: u8 = 0;
@@ -788,6 +794,36 @@ fn dupeChatOutcome(arena: Allocator, outcome: provider.ChatOutcome) Allocator.Er
     };
 }
 
+fn dupeTranscribeRequest(
+    arena: Allocator,
+    req: provider.TranscribeRequest,
+) Allocator.Error!provider.TranscribeRequest {
+    return .{
+        .model = if (req.model) |m| try arena.dupe(u8, m) else null,
+        .data = try arena.dupe(u8, req.data),
+        .media_type = try arena.dupe(u8, req.media_type),
+        .language = if (req.language) |l| try arena.dupe(u8, l) else null,
+        .prompt = if (req.prompt) |p| try arena.dupe(u8, p) else null,
+        .timeout_ns = req.timeout_ns,
+        .abort = req.abort,
+        .cancel = req.cancel,
+    };
+}
+
+fn dupeTranscribeOutcome(
+    arena: Allocator,
+    outcome: provider.TranscribeOutcome,
+) Allocator.Error!provider.TranscribeOutcome {
+    return switch (outcome) {
+        .ok => |reply| .{ .ok = .{
+            .text = try arena.dupe(u8, reply.text),
+            .model = try arena.dupe(u8, reply.model),
+        } },
+        .err => |msg| .{ .err = try arena.dupe(u8, msg) },
+        .oom => .oom,
+    };
+}
+
 const PoolSubmit = struct {
     token: u32,
     canceled: bool = false,
@@ -797,6 +833,7 @@ const PoolSubmit = struct {
         tool: struct { name: []const u8, args_json: []const u8 },
         sleep: f64,
         model: provider.ChatRequest,
+        transcribe: provider.TranscribeRequest,
         /// The next step of a call with a callback.
         watch: *WatchedCall,
         dialog: u32,
@@ -811,6 +848,7 @@ const PoolReply = struct {
         tool: tools.Result,
         sleep: bool,
         model: provider.ChatOutcome,
+        transcribe: provider.TranscribeOutcome,
         watch: WatchedCall.Step,
         dialog: struct { id: u32, answer: dialogs.Answer, canceled: bool },
     };
@@ -818,7 +856,7 @@ const PoolReply = struct {
 
 const PoolSlot = struct {
     token: u32 = 0,
-    kind: enum { tool, sleep, model, watch, dialog } = .tool,
+    kind: enum { tool, sleep, model, transcribe, watch, dialog } = .tool,
     call_id: []const u8 = "",
     name: []const u8 = "",
     args_json: []const u8 = "",
@@ -826,6 +864,8 @@ const PoolSlot = struct {
     sleep_ok: bool = false,
     model_req: provider.ChatRequest = undefined,
     model_outcome: provider.ChatOutcome = .{ .err = "" },
+    transcribe_req: provider.TranscribeRequest = undefined,
+    transcribe_outcome: provider.TranscribeOutcome = .{ .err = "" },
     watched: *WatchedCall = undefined,
     watch_step: WatchedCall.Step = .aborted,
     dialog_id: u32 = 0,
@@ -932,6 +972,7 @@ const ToolPool = struct {
                     } },
                     .sleep => |seconds| .{ .sleep = seconds },
                     .model => |req| .{ .model = try dupeChatRequest(queue_arena, req) },
+                    .transcribe => |req| .{ .transcribe = try dupeTranscribeRequest(queue_arena, req) },
                     .watch => |watched| .{ .watch = watched },
                     .dialog => |id| .{ .dialog = id },
                 },
@@ -971,6 +1012,7 @@ const ToolPool = struct {
                         .tool => .{ .tool = tools.plainResult(reply_arena, "interrupted", true) },
                         .sleep => .{ .sleep = false },
                         .model => .{ .model = .{ .err = "interrupted" } },
+                        .transcribe => .{ .transcribe = .{ .err = "interrupted" } },
                         .watch => .{ .watch = .aborted },
                         .dialog => |id| .{ .dialog = .{ .id = id, .answer = .cancel, .canceled = true } },
                     },
@@ -1126,6 +1168,67 @@ const ToolPool = struct {
                     self.group.concurrent(self.runner.ctx.env.io, runPoolSlot, task_args) catch
                         @call(.auto, runPoolSlot, task_args);
                 },
+                .transcribe => |raw_req| {
+                    const rt = self.runner.ctx.runtime orelse {
+                        self.queued_head += 1;
+                        try replies.append(reply_arena, .{
+                            .token = item.token,
+                            .payload = .{ .transcribe = .{ .err = "transcription is not available here" } },
+                        });
+                        continue;
+                    };
+                    if (!rt.hasModelTranscribe()) {
+                        self.queued_head += 1;
+                        try replies.append(reply_arena, .{
+                            .token = item.token,
+                            .payload = .{ .transcribe = .{ .err = "transcription is not available here" } },
+                        });
+                        continue;
+                    }
+                    if (self.runner.model_calls_made >= self.runner.limits.model_calls) {
+                        self.queued_head += 1;
+                        const msg = try reply_arena.print(
+                            "model call limit reached ({d} calls per script)",
+                            .{self.runner.limits.model_calls},
+                        );
+                        try replies.append(reply_arena, .{
+                            .token = item.token,
+                            .payload = .{ .transcribe = .{ .err = msg } },
+                        });
+                        continue;
+                    }
+                    const gpa = self.gpa orelse {
+                        self.queued_head += 1;
+                        const outcome = try self.runner.runModelTranscribe(reply_arena, raw_req);
+                        try replies.append(reply_arena, .{
+                            .token = item.token,
+                            .payload = .{ .transcribe = outcome },
+                        });
+                        break;
+                    };
+                    if (self.active >= max_concurrent_calls) break;
+
+                    const idx = self.findFreeSlot();
+                    self.queued_head += 1;
+                    self.runner.model_calls_made += 1;
+                    var slot_arena: std.heap.ArenaAllocator = .init(gpa);
+                    errdefer slot_arena.deinit();
+                    const req = try dupeTranscribeRequest(slot_arena.allocator(), raw_req);
+                    self.slots[idx] = .{
+                        .token = item.token,
+                        .kind = .transcribe,
+                        .transcribe_req = req,
+                        .arena = slot_arena,
+                    };
+                    self.attachSlotAbort(&self.slots[idx]);
+                    self.slots[idx].transcribe_req.abort = &self.slots[idx].cancel;
+                    self.slots[idx].transcribe_req.cancel = null;
+                    self.slot_used[idx] = true;
+                    self.active += 1;
+                    const task_args = .{ self, idx };
+                    self.group.concurrent(self.runner.ctx.env.io, runPoolSlot, task_args) catch
+                        @call(.auto, runPoolSlot, task_args);
+                },
                 .dialog => |id| {
                     if (!self.runner.hasOpenDialogId(id)) {
                         self.queued_head += 1;
@@ -1208,6 +1311,10 @@ const ToolPool = struct {
                     const duped = try dupeChatOutcome(reply_arena, slot.model_outcome);
                     try replies.append(reply_arena, .{ .token = slot.token, .payload = .{ .model = duped } });
                 },
+                .transcribe => {
+                    const duped = try dupeTranscribeOutcome(reply_arena, slot.transcribe_outcome);
+                    try replies.append(reply_arena, .{ .token = slot.token, .payload = .{ .transcribe = duped } });
+                },
                 .watch => {
                     const duped = try owned.dupe(reply_arena, slot.watch_step);
                     try replies.append(reply_arena, .{ .token = slot.token, .payload = .{ .watch = duped } });
@@ -1266,6 +1373,10 @@ fn runPoolSlot(pool: *ToolPool, idx: u8) void {
         .model => {
             const rt = pool.runner.ctx.runtime.?;
             slot.model_outcome = rt.modelText(slot.arena.allocator(), slot.model_req);
+        },
+        .transcribe => {
+            const rt = pool.runner.ctx.runtime orelse unreachable;
+            slot.transcribe_outcome = rt.modelTranscribe(slot.arena.allocator(), slot.transcribe_req);
         },
         .watch => {
             slot.watch_step = slot.watched.next(slot.arena.allocator(), pool.runner.ctx.call.restart) catch {
@@ -1394,10 +1505,13 @@ const Runner = struct {
 
         installUiTable(state, self);
 
-        lua.c.lua_createtable(state, 0, 2);
+        lua.c.lua_createtable(state, 0, 3);
         lua.c.lua_pushlightuserdata(state, self);
         lua.c.lua_pushcclosure(state, luaModelsText, 1);
         lua.c.lua_setfield(state, -2, "text");
+        lua.c.lua_pushlightuserdata(state, self);
+        lua.c.lua_pushcclosure(state, luaModelsTranscribe, 1);
+        lua.c.lua_setfield(state, -2, "transcribe");
         lua.c.lua_pushlightuserdata(state, self);
         lua.c.lua_pushcclosure(state, luaModelsList, 1);
         lua.c.lua_setfield(state, -2, "list");
@@ -1464,7 +1578,7 @@ const Runner = struct {
         lua.c.lua_setfield(state, -2, "catalog");
 
         const async_src =
-            \\local tool_tag, sleep_tag, model_tag, watch_tag, dialog_tag, op_tag, cancel_tag,
+            \\local tool_tag, sleep_tag, model_tag, transcribe_tag, watch_tag, dialog_tag, op_tag, cancel_tag,
             \\  step_pool, cancel_pool, set_err_thread = ...
             \\local select, type, error, tostring, pcall, pairs, setmetatable =
             \\  select, type, error, tostring, pcall, pairs, setmetatable
@@ -1785,6 +1899,8 @@ const Runner = struct {
             \\        submit_pool(task, { 0, 1, b })
             \\      elseif a == model_tag and type(b) == "table" then
             \\        submit_pool(task, { 0, 2, b })
+            \\      elseif a == transcribe_tag and type(b) == "table" then
+            \\        submit_pool(task, { 0, 5, b })
             \\      elseif a == watch_tag and type(b) == "number" then
             \\        submit_pool(task, { 0, 3, b })
             \\      elseif a == dialog_tag and type(b) == "number" then
@@ -1963,6 +2079,7 @@ const Runner = struct {
         lua.c.lua_pushlightuserdata(state, &tool_call_tag);
         lua.c.lua_pushlightuserdata(state, &sleep_call_tag);
         lua.c.lua_pushlightuserdata(state, &model_call_tag);
+        lua.c.lua_pushlightuserdata(state, &transcribe_call_tag);
         lua.c.lua_pushlightuserdata(state, &watch_call_tag);
         lua.c.lua_pushlightuserdata(state, &dialog_wait_tag);
         lua.c.lua_pushlightuserdata(state, &async_op_tag);
@@ -1972,7 +2089,7 @@ const Runner = struct {
         lua.c.lua_pushcclosure(state, luaCancelPool, 1);
         lua.c.lua_pushlightuserdata(state, self);
         lua.c.lua_pushcclosure(state, luaSetErrorThread, 1);
-        lua.c.lua_callk(state, 10, 5, 0, null);
+        lua.c.lua_callk(state, 11, 5, 0, null);
         self.managed_ref = lua.c.luaL_ref(state, lua.c.LUA_REGISTRYINDEX);
         self.run_root_ref = lua.c.luaL_ref(state, lua.c.LUA_REGISTRYINDEX);
         lua.c.lua_pushlightuserdata(state, self);
@@ -1997,6 +2114,23 @@ const Runner = struct {
         _ = library.parseModelTextRequest(state, 1, self.scratch.allocator());
         lua.c.lua_settop(state, 1);
         lua.c.lua_pushlightuserdata(state, &model_call_tag);
+        lua.c.lua_rotate(state, 1, 1);
+        return lua.c.lua_yieldk(state, 2, 0, afterModelYield);
+    }
+
+    fn luaModelsTranscribe(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw orelse return 0;
+        if (lua.c.lua_isyieldable(state) == 0) {
+            return lua.raise(state, "jig.models.transcribe cannot run inside a C callback such as table.sort", .{});
+        }
+        const self = fromUpvalue(state);
+        if (!self.isManagedThread(state)) {
+            return lua.raise(state, "jig.models.transcribe: cannot wait here", .{});
+        }
+        _ = self.scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+        _ = library.parseModelTranscribeRequest(state, 1, self.scratch.allocator());
+        lua.c.lua_settop(state, 1);
+        lua.c.lua_pushlightuserdata(state, &transcribe_call_tag);
         lua.c.lua_rotate(state, 1, 1);
         return lua.c.lua_yieldk(state, 2, 0, afterModelYield);
     }
@@ -2479,6 +2613,27 @@ const Runner = struct {
         req.abort = self.ctx.call.abort;
         req.cancel = null;
         return rt.modelText(call_arena, req);
+    }
+
+    fn runModelTranscribe(
+        self: *Runner,
+        call_arena: Allocator,
+        raw_req: provider.TranscribeRequest,
+    ) Allocator.Error!provider.TranscribeOutcome {
+        const rt = self.ctx.runtime orelse return .{ .err = "transcription is not available here" };
+        if (!rt.hasModelTranscribe()) return .{ .err = "transcription is not available here" };
+        if (self.model_calls_made >= self.limits.model_calls) {
+            const msg = try call_arena.print(
+                "model call limit reached ({d} calls per script)",
+                .{self.limits.model_calls},
+            );
+            return .{ .err = msg };
+        }
+        self.model_calls_made += 1;
+        var req = raw_req;
+        req.abort = self.ctx.call.abort;
+        req.cancel = null;
+        return rt.modelTranscribe(call_arena, req);
     }
 
     fn luaTimeSleep(raw: ?lua.State) callconv(.c) c_int {
@@ -3503,6 +3658,16 @@ fn pushPoolReplies(vm: *lua.Vm, payload: *PushPoolReplies) void {
                 lua.c.lua_rawseti(state, -3, 4);
                 lua.c.lua_rawseti(state, -2, 3);
             },
+            .transcribe => |outcome| {
+                lua.c.lua_createtable(state, 4, 0);
+                lua.c.lua_pushinteger(state, @intCast(reply.token));
+                lua.c.lua_rawseti(state, -2, 1);
+                lua.c.lua_pushinteger(state, 2);
+                lua.c.lua_rawseti(state, -2, 2);
+                library.pushTranscribeOutcomePair(state, outcome);
+                lua.c.lua_rawseti(state, -3, 4);
+                lua.c.lua_rawseti(state, -2, 3);
+            },
             .watch => |step| {
                 lua.c.lua_createtable(state, 6, 0);
                 const table = lua.c.lua_gettop(state);
@@ -3643,6 +3808,17 @@ fn readPoolSubmitProtected(vm: *lua.Vm, payload: *ReadPoolSubmit) void {
                     lua.raise(state, "invalid batch dialog", .{});
                 }
                 slot.* = .{ .token = @intCast(token_val), .payload = .{ .dialog = @intCast(raw_id) } };
+            },
+            5 => {
+                if (lua.c.lua_rawgeti(state, -1, 3) != lua.c.LUA_TTABLE) {
+                    lua.raise(state, "invalid batch transcribe request", .{});
+                }
+                const req = library.parseModelTranscribeRequest(state, -1, payload.arena);
+                lua.c.lua_settop(state, -3);
+                slot.* = .{
+                    .token = @intCast(token_val),
+                    .payload = .{ .transcribe = req },
+                };
             },
             else => lua.raise(state, "invalid batch entry kind", .{}),
         }
@@ -5317,7 +5493,7 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
         "- jig.tools.alpha (1 tool)\n- jig.tools[\"cf-portal\"] (1 tool)\n- jig.tools.portal (300 tools)",
     ) != null);
     try testing.expect(std.mem.find(u8, many_desc, "portal.tool_0") == null);
-    try testing.expect(many_desc.len < 5150);
+    try testing.expect(many_desc.len < 5400);
 }
 
 test "lua tool description lists lua-eligible built-in tools and stays compact" {
@@ -5378,7 +5554,7 @@ test "lua tool description lists lua-eligible built-in tools and stays compact" 
     try testing.expect(std.mem.find(u8, custom_desc, "---@alias jig.result.dash-one") == null);
     try testing.expect(std.mem.find(u8, custom_desc, "---@alias jig.result.dash-two") == null);
     try testing.expect(std.mem.find(u8, desc, "Additional tools") == null);
-    try testing.expect(desc.len < 7050);
+    try testing.expect(desc.len < 7300);
 }
 
 test "catalog discovers, describes, lists, and filters lua-only tools" {
@@ -7107,20 +7283,46 @@ test "lua tool supports jig.models.text and jig.models.list including parallel c
             } };
         }
 
+        fn transcribe(
+            ctx: *anyopaque,
+            a: Allocator,
+            req: provider.TranscribeRequest,
+        ) provider.TranscribeOutcome {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            const reply_text = a.print("stt:{s}:{d}", .{ req.media_type, req.data.len }) catch return .oom;
+            return .{ .ok = .{
+                .text = reply_text,
+                .model = a.dupe(u8, req.model orelse "fake/stt") catch return .oom,
+            } };
+        }
+
         fn list(_: *anyopaque, a: Allocator) Allocator.Error![]const models.Info {
             var lvls: std.EnumArray(protocol.Level, bool) = .initFill(false);
             lvls.set(.off, true);
             lvls.set(.high, true);
-            const items = try a.alloc(models.Info, 1);
+            const items = try a.alloc(models.Info, 2);
             items[0] = .{
                 .name = "fast",
                 .provider = "fake",
                 .full_name = "fake/fast",
+                .kind = .chat,
                 .context_window = 128_000,
                 .max_output = 8_192,
                 .images = true,
                 .levels = lvls,
                 .cost = .{ .input = 1.0, .output = 2.0 },
+            };
+            items[1] = .{
+                .name = "stt",
+                .provider = "fake",
+                .full_name = "fake/stt",
+                .kind = .transcription,
+                .context_window = 0,
+                .max_output = 0,
+                .images = false,
+                .levels = .initFill(false),
+                .cost = null,
             };
             return items;
         }
@@ -7129,12 +7331,13 @@ test "lua tool supports jig.models.text and jig.models.list including parallel c
     var fake: FakeModels = .{ .io = testing.io };
     var ctx = dir.context();
     ctx.env.gpa = testing.allocator;
-    ctx.env.lua.model_calls = 3;
+    ctx.env.lua.model_calls = 4;
     ctx.env.lua.calls = 0;
     ctx.runtime = .{
         .ptr = &fake,
         .vtable = &.{
             .model_text = FakeModels.text,
+            .model_transcribe = FakeModels.transcribe,
             .model_list = FakeModels.list,
         },
     };
@@ -7142,12 +7345,16 @@ test "lua tool supports jig.models.text and jig.models.list including parallel c
     const out = try execute(ctx, arena, .{
         .script = .{ .value =
         \\local ms = jig.models.list()
-        \\assert(#ms == 1 and ms[1].full_name == "fake/fast" and ms[1].images == true)
+        \\assert(#ms == 2 and ms[1].full_name == "fake/fast" and ms[1].kind == "chat" and ms[1].images == true)
+        \\assert(ms[2].full_name == "fake/stt" and ms[2].kind == "transcription")
         \\assert(ms[1].context_window == 128000 and ms[1].cost.output == 2.0)
         \\assert(#ms[1].thinking == 2)
         \\assert(not pcall(jig.models.text, {}))
+        \\assert(not pcall(jig.models.transcribe, {}))
         \\local r1, e1 = jig.models.text({ model = "fake/fast", prompt = "one" })
         \\assert(e1 == nil and r1.text == "echo:fake/fast:one" and r1.usage.output == 3)
+        \\local stt, serr = jig.models.transcribe({ data = "RIFF", media_type = "audio/wav" })
+        \\assert(serr == nil and stt.text == "stt:audio/wav:4" and stt.model == "fake/stt")
         \\local res, errs = jig.async.all(
         \\  function()
         \\    local r, e = jig.models.text({ prompt = "par:a" })
@@ -7161,15 +7368,14 @@ test "lua tool supports jig.models.text and jig.models.list including parallel c
         \\  end
         \\)
         \\assert(errs[1] == nil and errs[2] == nil)
-        \\-- 4th call exceeds model_calls = 3 limit.
-        \\local r4, e4 = jig.models.text({ prompt = "four" })
-        \\assert(r4 == nil and e4:find("model call limit reached", 1, true), tostring(e4))
+        \\local r5, e5 = jig.models.transcribe({ data = "x", media_type = "audio/wav" })
+        \\assert(r5 == nil and e5:find("model call limit reached", 1, true), tostring(e5))
         \\return res[1] .. "|" .. res[2]
         },
     });
     try testing.expect(!out.is_error);
     try testing.expectEqualStrings("echo:default:par:a|echo:default:par:b", out.text);
-    try testing.expectEqual(@as(u32, 3), fake.calls.load(.acquire));
+    try testing.expectEqual(@as(u32, 4), fake.calls.load(.acquire));
     try testing.expect(fake.peak_active.load(.acquire) >= 2);
 }
 

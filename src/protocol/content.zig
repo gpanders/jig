@@ -1311,6 +1311,41 @@ pub fn isSupportedImageType(media_type: []const u8) bool {
         std.mem.eql(u8, media_type, "image/webp");
 }
 
+/// Base MIME type (without parameters) and filename extension for a supported audio format.
+pub const AudioFormat = struct {
+    mime: []const u8,
+    ext: []const u8,
+};
+
+/// Resolves a supported audio MIME type (ignoring parameters such as `;codecs=opus`)
+/// to its normalized base type and filename extension. Rejects control characters.
+pub fn audioFormat(media_type: []const u8) ?AudioFormat {
+    for (media_type) |ch| {
+        if (ch == '\r' or ch == '\n' or ch == 0) return null;
+    }
+    const semi = std.mem.findScalar(u8, media_type, ';') orelse media_type.len;
+    const base = std.mem.trim(u8, media_type[0..semi], " \t");
+    if (base.len == 0) return null;
+    const table = [_]struct { match: []const u8, format: AudioFormat }{
+        .{ .match = "audio/wav", .format = .{ .mime = "audio/wav", .ext = "wav" } },
+        .{ .match = "audio/wave", .format = .{ .mime = "audio/wav", .ext = "wav" } },
+        .{ .match = "audio/x-wav", .format = .{ .mime = "audio/wav", .ext = "wav" } },
+        .{ .match = "audio/webm", .format = .{ .mime = "audio/webm", .ext = "webm" } },
+        .{ .match = "audio/mp4", .format = .{ .mime = "audio/mp4", .ext = "m4a" } },
+        .{ .match = "audio/m4a", .format = .{ .mime = "audio/mp4", .ext = "m4a" } },
+        .{ .match = "audio/x-m4a", .format = .{ .mime = "audio/mp4", .ext = "m4a" } },
+        .{ .match = "audio/ogg", .format = .{ .mime = "audio/ogg", .ext = "ogg" } },
+        .{ .match = "audio/mpeg", .format = .{ .mime = "audio/mpeg", .ext = "mp3" } },
+        .{ .match = "audio/mp3", .format = .{ .mime = "audio/mpeg", .ext = "mp3" } },
+        .{ .match = "audio/flac", .format = .{ .mime = "audio/flac", .ext = "flac" } },
+        .{ .match = "audio/x-flac", .format = .{ .mime = "audio/flac", .ext = "flac" } },
+    };
+    for (table) |entry| {
+        if (std.ascii.eqlIgnoreCase(base, entry.match)) return entry.format;
+    }
+    return null;
+}
+
 /// The media type of an image that starts with `bytes`, or null.
 pub fn imageType(bytes: []const u8) ?[]const u8 {
     if (std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n")) return "image/png";

@@ -448,7 +448,8 @@ function jig.every(seconds, fn) end
 ---| "chat_completions" # The OpenAI chat completions API.
 ---| "anthropic_messages" # The Anthropic Messages API. The credential goes in an `x-api-key` header by default.
 ---| "openai_responses" # The OpenAI Responses API.
----| "gemini" # The Gemini API of Google AI Studio. The URL is the `streamGenerateContent?alt=sse` endpoint of the model. The credential goes in an `x-goog-api-key` header by default.
+---| "gemini" # The Google Gemini API of Google AI Studio. The URL is the `streamGenerateContent?alt=sse` endpoint of the model. The credential goes in an `x-goog-api-key` header by default.
+---| "openai_transcriptions" # The OpenAI Audio Transcriptions API. The credential goes in an `Authorization: Bearer` header by default.
 
 ---@class jig.Provider
 ---@field shape? jig.Shape The shape of a model that sets none. The default is "chat_completions".
@@ -1227,10 +1228,23 @@ function jig.fs.path.temp() end
 ---@field cache_read number
 ---@field cache_write number
 
+---@class jig.ModelTranscribeRequest Input table for `jig.models.transcribe`.
+---@field data string Raw audio bytes (non-empty, up to 16 MiB).
+---@field media_type string Audio MIME type (e.g. `"audio/wav"`, `"audio/webm"`, `"audio/mp4"`, `"audio/ogg"`, `"audio/mpeg"`, `"audio/flac"`).
+---@field model? string `"provider/name"` or unique transcription model name. Omit to use the default transcription model (`jig.models.transcription`).
+---@field language? string Optional ISO-639-1 language code hint.
+---@field prompt? string Optional transcription prompt hint.
+---@field timeout? number Request timeout in seconds. Defaults to `60`.
+
+---@class jig.ModelTranscribeReply Result of a `jig.models.transcribe` call.
+---@field text string Transcribed text.
+---@field model string Resolved `"provider/name"` used for the request.
+
 ---@class jig.ModelInfo Read-only metadata for one available model.
 ---@field name string Short model name.
 ---@field provider string Provider name.
 ---@field full_name string Full `provider/name`.
+---@field kind "chat"|"transcription" Capability category of the model.
 ---@field context_window integer Context window size in tokens (0 when unknown).
 ---@field max_output integer Maximum output tokens per reply.
 ---@field images boolean Whether the model accepts images in tool results.
@@ -1247,6 +1261,11 @@ jig.models = {}
 ---@type jig.Catalog?
 jig.models.catalog = { url = "https://models.dev/api.json" }
 
+---Default transcription model (`"provider/name"` or unique model name), `false` to disable,
+---or `nil` (default) to select the first usable transcription model.
+---@type string|false|nil
+jig.models.transcription = nil
+
 ---Runs a one-shot text completion without tools, agent history, or hooks.
 ---Yields while waiting so other Lua hooks or `jig.async` tasks keep running.
 ---Usage counts toward the calling agent's usage without changing its context window.
@@ -1254,6 +1273,13 @@ jig.models.catalog = { url = "https://models.dev/api.json" }
 ---@param req jig.ModelTextRequest
 ---@return jig.ModelTextReply?, string?
 function jig.models.text(req) end
+
+---Transcribes audio bytes with a configured transcription model.
+---Yields while waiting so other Lua hooks or `jig.async` tasks keep running.
+---Raises on invalid arguments; returns `nil, err` on runtime or provider errors.
+---@param req jig.ModelTranscribeRequest
+---@return jig.ModelTranscribeReply?, string?
+function jig.models.transcribe(req) end
 
 ---Returns read-only metadata for all available models.
 ---@return jig.ModelInfo[]

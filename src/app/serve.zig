@@ -49,6 +49,14 @@ const StartError = error{
 };
 
 const fake_model: models.Entry = .{ .name = "fake", .id = "fake", .provider = config.fake_provider, .max_output = 0 };
+const fake_transcribe_model: models.Entry = .{
+    .name = "fake-transcribe",
+    .id = "fake-transcribe",
+    .provider = config.fake_provider,
+    .shape = .openai_transcriptions,
+    .max_output = 0,
+};
+const fake_models = [_]models.Entry{ fake_model, fake_transcribe_model };
 
 pub fn bootstrapHost(
     gpa: std.mem.Allocator,
@@ -333,7 +341,7 @@ pub fn entriesFor(arena: std.mem.Allocator, loaded: *const config.Config, name: 
     if (!isFake(name) or models.indexOf(loaded.models, name) != null) {
         return loaded.models;
     }
-    return std.mem.concat(arena, models.Entry, &.{ loaded.models, &.{fake_model} });
+    return std.mem.concat(arena, models.Entry, &.{ loaded.models, &fake_models });
 }
 
 pub const Start = struct {
@@ -364,6 +372,7 @@ pub fn startModel(
 fn findModel(loaded: *const config.Config, entries: []const models.Entry, name: []const u8) StartError!usize {
     const index = models.indexOf(entries, name) orelse
         return if (models.count(entries, name) > 1) error.AmbiguousModel else error.UnknownModel;
+    if (entries[index].shape.kind() != .chat) return error.UnknownModel;
     const provider = entries[index].provider;
     if (!std.mem.eql(u8, provider, config.fake_provider) and loaded.provider(provider) == null) {
         return error.ProviderUnavailable;
@@ -373,7 +382,7 @@ fn findModel(loaded: *const config.Config, entries: []const models.Entry, name: 
 
 fn firstUsable(loaded: *const config.Config, entries: []const models.Entry) ?usize {
     for (entries, 0..) |entry, index| {
-        if (!entry.pending and loaded.provider(entry.provider) != null) return index;
+        if (entry.shape.kind() == .chat and !entry.pending and loaded.provider(entry.provider) != null) return index;
     }
     return null;
 }
@@ -1602,7 +1611,7 @@ pub const Catalogs = struct {
         const list = try std.mem.concat(
             arena,
             models.Entry,
-            &.{ built.models, self.pending.items, if (self.fake) &.{fake_model} else &.{} },
+            &.{ built.models, self.pending.items, if (self.fake) &fake_models else &.{} },
         );
         core.replaceModels(list, try models.fullNames(arena, list), self.model);
     }
@@ -1615,6 +1624,7 @@ pub const CoreSetup = struct {
     catalogs: ?*Catalogs = null,
     models: []const models.Entry,
     model: ?usize,
+    transcription_model: models.TranscriptionDefault = .auto,
     level: protocol.Level,
     providers: []const Core.NamedProvider,
     registry: *const Registry,
@@ -1659,6 +1669,7 @@ pub fn runCore(init: std.process.Init, options: CoreSetup) !void {
         .agents = options.agents,
         .models = options.models,
         .model = options.model,
+        .transcription_model = options.transcription_model,
         .level = options.level,
         .cwd = options.cwd,
         .session_id = options.session_id,
