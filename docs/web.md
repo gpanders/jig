@@ -81,6 +81,8 @@ On a narrow screen, the session list covers the page. It groups the sessions tha
 
 Add the page to a phone's home screen, or use the browser's install command. Install it from the URL that `jig web` prints, because the app opens the URL that it was installed from. Use `--token-file` so that the token in that URL stays valid after `jig web` restarts. The app reopens its last layout and unsent prompt text.
 
+If the page cannot load because `jig web` is unreachable, a screen with a `Try again` button shows instead. The screen also checks the connection every few seconds and opens the page when `jig web` answers. This needs an `https` or `localhost` URL, and the page must have loaded once before.
+
 ### Push notifications
 
 `jig web` can notify you when no page is open. It sends a notification when a session waits for your answer, when a run fails, and when a run of 30 seconds or more finishes. This includes sessions that run in a terminal.

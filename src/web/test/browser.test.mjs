@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { after, before, test } from "node:test";
@@ -2088,4 +2089,69 @@ test("composer voice button replaces send when empty, streams live interim text,
   await evaluate(`${stopBtn}.click()`);
   await until(`document.querySelector("footer textarea")?.value === "final:audio/wav"`);
   await until(`document.querySelector('footer button.send[aria-label="Send"]')`);
+});
+
+/** Starts a proxy to `jig web` on `port`, or on a free port. It answers with `state.status` when that is set. */
+async function startProxy(state, port = 0) {
+  const target = new URL(page);
+  const server = createServer((incoming, outgoing) => {
+    if (state.status) return outgoing.writeHead(state.status).end("proxy error");
+    const headers = { ...incoming.headers, host: target.host };
+    if (headers.origin) headers.origin = target.origin;
+    const forward = request({ host: target.hostname, port: target.port, path: incoming.url, method: incoming.method, headers }, (response) => {
+      outgoing.writeHead(response.statusCode, response.headers);
+      response.pipe(outgoing);
+    });
+    forward.on("error", () => outgoing.destroy());
+    outgoing.on("close", () => forward.destroy());
+    incoming.pipe(forward);
+  });
+  await new Promise((resolve) => server.listen(port, "127.0.0.1", resolve));
+  return {
+    port: server.address().port,
+    stop: () => new Promise((resolve) => {
+      server.close(resolve);
+      server.closeAllConnections();
+    }),
+  };
+}
+
+test("the page shows a retry screen when jig is unreachable and opens the app when it returns", { skip }, async () => {
+  const state = { status: 0 };
+  let proxy = await startProxy(state);
+  const url = new URL(page);
+  url.port = proxy.port;
+  const open = async () => {
+    await devtools.send("Page.navigate", { url: "about:blank" }, session);
+    await until(`location.href === "about:blank"`);
+    await devtools.send("Page.navigate", { url: `${url.href}#new` }, session);
+  };
+  const app = `document.querySelector(".pane textarea")`;
+  const screen = `document.querySelector("h1")?.textContent === "Can’t reach jig"`;
+  try {
+    await open();
+    await until(app);
+    await until(`navigator.serviceWorker.getRegistration().then((registration) => Boolean(registration?.active))`);
+
+    await proxy.stop();
+    await open();
+    await until(screen);
+    assert.equal(await evaluate(`location.href`), `${url.href}#new`);
+    await evaluate(`document.querySelector("button").click()`);
+    await until(`${screen} && !document.querySelector("button").disabled`);
+
+    proxy = await startProxy(state, proxy.port);
+    await until(app);
+
+    state.status = 502;
+    await open();
+    await until(screen);
+    state.status = 0;
+    await evaluate(`document.querySelector("button").click()`);
+    await until(app);
+  } finally {
+    await evaluate(`navigator.serviceWorker?.getRegistrations().then((all) => Promise.all(all.map((one) => one.unregister()))).then(() => true)`).catch(() => {});
+    await devtools.send("Page.navigate", { url: "about:blank" }, session);
+    await proxy.stop();
+  }
 });
