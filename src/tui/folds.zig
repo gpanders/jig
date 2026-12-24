@@ -23,8 +23,12 @@ pub const Node = struct {
     foldable: bool,
     /// Whether the content under the part's title shows.
     open: bool,
-    /// Whether every part that contains this part is open.
+    /// Whether every part that contains this part is open and active.
     shown: bool,
+    /// Whether this part is a direct child of a `layout = .tabs` container.
+    is_tab_child: bool = false,
+    /// Active child key when this part has `layout = .tabs` and non-empty `parts`.
+    active_tab: ?Key = null,
 };
 
 /// Visits each part of a body in pre-order depth-first order.
@@ -32,6 +36,8 @@ pub const Walk = struct {
     body: content.Body,
     /// The user's choices. Null opens every part.
     folds: ?*const Folds,
+    /// Active tab selections. Null selects the first child of each tabs part.
+    tabs: ?*const Tabs = null,
     /// Separates the keys of bodies that share a `Folds`.
     root: Key = 0,
     started: bool = false,
@@ -44,7 +50,10 @@ pub const Walk = struct {
         parts: []const content.Part,
         pos: usize,
         parent_key: Key,
+        visual_depth: u16,
         shows_children: bool,
+        in_tabs: bool,
+        active_child: ?Key,
     };
 
     pub fn next(self: *Walk) ?Node {
@@ -55,7 +64,10 @@ pub const Walk = struct {
                 .parts = self.body,
                 .pos = 0,
                 .parent_key = self.root,
+                .visual_depth = 0,
                 .shows_children = true,
+                .in_tabs = false,
+                .active_child = null,
             };
             self.depth = 1;
         }
@@ -69,11 +81,16 @@ pub const Walk = struct {
             const part = &top.parts[top.pos];
             top.pos += 1;
 
-            const part_depth = self.depth - 1;
-            const shown = top.shows_children;
+            const part_depth = top.visual_depth;
+            const is_tab_child = top.in_tabs;
             const key = keyOf(top.parent_key, part.id, sibling_pos);
-            const foldable = canFoldPart(part);
+            const tab_visible = !is_tab_child or
+                (if (top.active_child) |active| active == key else false);
+            const shown = top.shows_children and tab_visible;
+            const foldable = !is_tab_child and canFoldPart(part);
             const open = if (!foldable) true else if (self.folds) |folds| folds.isOpen(key, part.fold) else true;
+            const is_tabs = part.layout == .tabs and part.parts.len > 0;
+            const active_tab: ?Key = if (is_tabs) Tabs.activeChild(self.tabs, key, part.parts) else null;
             const index = self.next_index;
             self.next_index += 1;
 
@@ -82,7 +99,10 @@ pub const Walk = struct {
                     .parts = part.parts,
                     .pos = 0,
                     .parent_key = key,
+                    .visual_depth = if (is_tabs) part_depth else part_depth + 1,
                     .shows_children = shown and open,
+                    .in_tabs = is_tabs,
+                    .active_child = active_tab,
                 };
                 self.depth += 1;
             }
@@ -94,13 +114,16 @@ pub const Walk = struct {
                 .foldable = foldable,
                 .open = open,
                 .shown = shown,
+                .is_tab_child = is_tab_child,
+                .active_tab = active_tab,
             };
         }
         return null;
     }
 };
 
-fn keyOf(parent: Key, id: ?[]const u8, position: u32) Key {
+/// Computes the stable key of a child part under `parent`.
+pub fn keyOf(parent: Key, id: ?[]const u8, position: u32) Key {
     var hasher: std.hash.Wyhash = .init(parent);
     if (id) |name| {
         hasher.update("#");
@@ -122,6 +145,15 @@ pub fn anyFoldable(body: content.Body) bool {
     var walk: Walk = .{ .body = body, .folds = null };
     while (walk.next()) |node| {
         if (node.foldable) return true;
+    }
+    return false;
+}
+
+/// Whether `body` contains any foldable part or tab container requiring source retention.
+pub fn anyInteractive(body: content.Body) bool {
+    var walk: Walk = .{ .body = body, .folds = null };
+    while (walk.next()) |node| {
+        if (node.foldable or node.active_tab != null) return true;
     }
     return false;
 }
@@ -160,6 +192,61 @@ pub const Folds = struct {
         }
         self.chosen.deinit(gpa);
         self.chosen = kept;
+    }
+};
+
+/// Active tab selections for `layout = .tabs` containers in a body.
+pub const Tabs = struct {
+    selected: std.AutoHashMapUnmanaged(Key, Key) = .empty,
+
+    pub const empty: Tabs = .{};
+
+    pub fn deinit(self: *Tabs, gpa: Allocator) void {
+        self.selected.deinit(gpa);
+        self.* = undefined;
+    }
+
+    pub fn get(self: *const Tabs, container: Key) ?Key {
+        return self.selected.get(container);
+    }
+
+    pub fn set(self: *Tabs, gpa: Allocator, container: Key, child: Key) Allocator.Error!void {
+        try self.selected.put(gpa, container, child);
+    }
+
+    /// Resolves the active direct child key for a `layout = .tabs` container,
+    /// falling back to the first child when no saved selection matches.
+    pub fn activeChild(self: ?*const Tabs, container: Key, children: []const content.Part) ?Key {
+        if (children.len == 0) return null;
+        if (self) |tabs| {
+            if (tabs.selected.get(container)) |saved| {
+                for (children, 0..) |child, pos| {
+                    if (keyOf(container, child.id, @intCast(pos)) == saved) return saved;
+                }
+            }
+        }
+        return keyOf(container, children[0].id, 0);
+    }
+
+    /// Drops selections for containers or tabs that `body` no longer contains.
+    pub fn retain(self: *Tabs, gpa: Allocator, body: content.Body, root: Key) void {
+        if (self.selected.count() == 0) return;
+        var kept: std.AutoHashMapUnmanaged(Key, Key) = .empty;
+        var walk: Walk = .{ .body = body, .folds = null, .tabs = null, .root = root };
+        while (walk.next()) |node| {
+            if (node.part.layout != .tabs or node.part.parts.len == 0) continue;
+            const saved = self.selected.get(node.key) orelse continue;
+            const exists = for (node.part.parts, 0..) |child, pos| {
+                if (keyOf(node.key, child.id, @intCast(pos)) == saved) break true;
+            } else false;
+            if (!exists) continue;
+            kept.put(gpa, node.key, saved) catch {
+                kept.deinit(gpa);
+                return;
+            };
+        }
+        self.selected.deinit(gpa);
+        self.selected = kept;
     }
 };
 
@@ -242,7 +329,6 @@ test "a part with fold and nothing under its title does not fold" {
     try testing.expect(!walk.next().?.foldable);
     try testing.expect(!anyFoldable(&body));
 }
-
 test "Walk stops at content.max_depth levels" {
     var nodes: [content.max_depth + 2]content.Part = undefined;
     var i: usize = nodes.len;
@@ -259,4 +345,49 @@ test "Walk stops at content.max_depth levels" {
     }
     try testing.expectEqual(content.max_depth, count);
     try testing.expectEqual(@as(u16, content.max_depth - 1), deepest);
+}
+
+test "Tabs selects active child, hides inactive subtrees, and falls back when removed" {
+    const gpa = testing.allocator;
+    const nested = [_]content.Part{textPart("Notes", .collapsed, "notes", "x", &.{})};
+    const tab_children = [_]content.Part{
+        textPart("Overview", .collapsed, "overview", "x", &nested),
+        textPart("Arch", null, "arch", "x", &.{}),
+    };
+    const body = [_]content.Part{.{
+        .id = "views",
+        .layout = .tabs,
+        .parts = &tab_children,
+    }};
+    try testing.expect(anyInteractive(&body));
+
+    var tabs: Tabs = .empty;
+    defer tabs.deinit(gpa);
+
+    var walk: Walk = .{ .body = &body, .folds = null, .tabs = &tabs };
+    const container = walk.next().?;
+    const ov = walk.next().?;
+    const notes = walk.next().?;
+    const arch = walk.next().?;
+    try testing.expectEqual(ov.key, container.active_tab.?);
+    try testing.expect(ov.is_tab_child and !ov.foldable and ov.shown);
+    try testing.expect(notes.foldable and notes.shown);
+    try testing.expect(arch.is_tab_child and !arch.shown);
+
+    try tabs.set(gpa, container.key, arch.key);
+    walk = .{ .body = &body, .folds = null, .tabs = &tabs };
+    try testing.expectEqual(arch.key, walk.next().?.active_tab.?);
+    try testing.expect(!walk.next().?.shown);
+    try testing.expect(!walk.next().?.shown);
+    try testing.expect(walk.next().?.shown);
+
+    const trimmed = [_]content.Part{.{
+        .id = "views",
+        .layout = .tabs,
+        .parts = tab_children[0..1],
+    }};
+    tabs.retain(gpa, &trimmed, 0);
+    walk = .{ .body = &trimmed, .folds = null, .tabs = &tabs };
+    try testing.expectEqual(ov.key, walk.next().?.active_tab.?);
+    try testing.expect(walk.next().?.shown);
 }

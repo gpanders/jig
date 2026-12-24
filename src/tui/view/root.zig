@@ -1500,6 +1500,24 @@ pub const View = struct {
         self.bars.scroll_view.scroll.pending_lines +|= @intCast(rows);
     }
 
+    /// Returns the vertical row offset of a single-item document view.
+    pub fn documentScroll(self: *const View) u32 {
+        const scroll = &self.bars.scroll_view.scroll;
+        if (scroll.top != 0) return 0;
+        const effective: i64 = @as(i64, scroll.vertical_offset) + scroll.pending_lines;
+        return std.math.lossyCast(u32, @max(0, effective));
+    }
+
+    /// Sets the vertical row offset of a single-item document view.
+    pub fn setDocumentScroll(self: *View, row: u32) void {
+        const scroll = &self.bars.scroll_view.scroll;
+        self.follow = false;
+        self.held = null;
+        scroll.top = 0;
+        scroll.vertical_offset = std.math.lossyCast(@TypeOf(scroll.vertical_offset), row);
+        scroll.pending_lines = 0;
+    }
+
     /// Clears the selection and any press in progress.
     pub fn unselect(self: *View) void {
         self.selection = null;

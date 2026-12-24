@@ -48,16 +48,41 @@ pub const Section = struct {
     actions: []const content.Part.Action = &.{},
     /// Declarative single-line text input specification when `kind == .input`.
     input: ?content.PartInput = null,
+    /// Tab entries shown in a horizontal tab bar when `kind == .tabs`.
+    tabs: []const TabItem = &.{},
 
-    pub const Kind = enum { title, content, markdown, actions, image, input };
+    pub const Kind = enum { title, content, markdown, actions, image, input, tabs };
     /// Whether the part folds, and its state.
     pub const Fold = enum { none, collapsed, expanded };
+
+    /// One tab entry in a `.tabs` section.
+    pub const TabItem = struct {
+        key: folding.Key,
+        title: Block,
+        active: bool,
+
+        pub fn dupe(self: TabItem, gpa: Allocator) Allocator.Error!TabItem {
+            return .{
+                .key = self.key,
+                .title = try self.title.dupe(gpa),
+                .active = self.active,
+            };
+        }
+
+        pub fn deinit(self: TabItem, gpa: Allocator) void {
+            self.title.deinit(gpa);
+        }
+    };
 
     /// Frees a slice of sections and any owned payloads inside it.
     pub fn deinitSections(gpa: Allocator, sections: []const Section) void {
         for (sections) |section| {
             if (section.actions.len > 0) owned.deinit(gpa, section.actions);
             if (section.input) |input| input.deinit(gpa);
+            if (section.tabs.len > 0) {
+                for (section.tabs) |tab| tab.deinit(gpa);
+                gpa.free(section.tabs);
+            }
         }
         if (sections.len > 0) gpa.free(sections);
     }
@@ -73,8 +98,12 @@ pub const Section = struct {
     }
 };
 
-/// The user's folding choices for a body, with keys that start from `root`.
-pub const Folded = struct { folds: *const folding.Folds, root: folding.Key };
+/// The user's folding and tab choices for a body, with keys that start from `root`.
+pub const Folded = struct {
+    folds: *const folding.Folds,
+    tabs: ?*const folding.Tabs = null,
+    root: folding.Key,
+};
 
 const Out = struct {
     spans: std.ArrayList(Span) = .empty,
@@ -177,6 +206,7 @@ pub fn renderFolded(
     var walk: folding.Walk = .{
         .body = body,
         .folds = if (folded) |state| state.folds else null,
+        .tabs = if (folded) |state| state.tabs else null,
         .root = if (folded) |state| state.root else 0,
     };
     while (walk.next()) |node| {
@@ -185,7 +215,8 @@ pub fn renderFolded(
         const start_len = out.spans.items.len;
         if (wrote_any) try out.append(arena, .{ .text = "\n" }, null);
         const after_sep = out.spans.items.len;
-        if (part.heading()) |title| {
+        const shown_title = if (!node.is_tab_child) part.heading() else null;
+        if (shown_title) |title| {
             const plain: Role = if (node.foldable) .normal else .muted;
             for (title.runs) |run| {
                 var style = run.style;
@@ -217,6 +248,27 @@ pub fn renderFolded(
         }
         if (node.open) {
             try renderOpenPart(arena, languages, &out, &sections, part, node, after_sep);
+            if (node.active_tab) |active_key| {
+                const tab_items = try arena.alloc(Section.TabItem, part.parts.len);
+                for (part.parts, 0..) |child, pos| {
+                    const child_key = folding.keyOf(node.key, child.id, @intCast(pos));
+                    tab_items[pos] = .{
+                        .key = child_key,
+                        .title = child.heading() orelse .{},
+                        .active = child_key == active_key,
+                    };
+                }
+                try sections.append(arena, .{
+                    .kind = .tabs,
+                    .key = node.key,
+                    .part = @intCast(node.index),
+                    .depth = node.depth + @intFromBool(node.foldable),
+                    .fold = .none,
+                    .first_run = 0,
+                    .end_run = 0,
+                    .tabs = tab_items,
+                });
+            }
         }
         if (out.spans.items.len == after_sep) {
             out.shrink(start_len);
@@ -241,6 +293,10 @@ pub fn renderFolded(
             for (copy[0..built]) |section| {
                 if (section.actions.len > 0) owned.deinit(gpa, section.actions);
                 if (section.input) |input| input.deinit(gpa);
+                if (section.tabs.len > 0) {
+                    for (section.tabs) |tab| tab.deinit(gpa);
+                    gpa.free(section.tabs);
+                }
             }
             gpa.free(copy);
         }
@@ -248,12 +304,27 @@ pub fn renderFolded(
             copy[i] = section;
             copy[i].actions = &.{};
             copy[i].input = null;
+            copy[i].tabs = &.{};
             if (section.actions.len > 0) {
                 copy[i].actions = try owned.dupe(gpa, section.actions);
             }
             errdefer if (copy[i].actions.len > 0) owned.deinit(gpa, copy[i].actions);
             if (section.input) |input| {
                 copy[i].input = try input.dupe(gpa);
+            }
+            errdefer if (copy[i].input) |input| input.deinit(gpa);
+            if (section.tabs.len > 0) {
+                const dup_tabs = try gpa.alloc(Section.TabItem, section.tabs.len);
+                var tabs_built: usize = 0;
+                errdefer {
+                    for (dup_tabs[0..tabs_built]) |tab| tab.deinit(gpa);
+                    gpa.free(dup_tabs);
+                }
+                for (section.tabs, 0..) |tab, j| {
+                    dup_tabs[j] = try tab.dupe(gpa);
+                    tabs_built = j + 1;
+                }
+                copy[i].tabs = dup_tabs;
             }
             built = i + 1;
         }
@@ -1360,4 +1431,57 @@ test "body.render parses application/vnd.jig.input+json into an input section an
     try testing.expectEqual(Section.Kind.input, md_input.sections[0].kind);
     const md_spec = md_input.sections[0].input orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(?[]const u8, null), md_spec.field);
+}
+
+test "renderFolded emits a tabs bar section and only active tab content" {
+    const gpa = testing.allocator;
+    const nested = [_]content.Part{.{
+        .id = "notes",
+        .title = .{ .text = "Notes" },
+        .fold = .collapsed,
+        .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "Secret note" } }} },
+    }};
+    const children = [_]content.Part{
+        .{
+            .id = "ov",
+            .title = .{ .text = "Overview" },
+            .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "Alpha panel" } }} },
+            .parts = &nested,
+        },
+        .{
+            .id = "arch",
+            .title = .{ .text = "Architecture" },
+            .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "Beta panel" } }} },
+        },
+    };
+    const body = [_]content.Part{.{
+        .id = "views",
+        .layout = .tabs,
+        .parts = &children,
+    }};
+
+    var folds: folding.Folds = .empty;
+    defer folds.deinit(gpa);
+    var tabs: folding.Tabs = .empty;
+    defer tabs.deinit(gpa);
+
+    const first = try renderFolded(gpa, null, &body, .{ .folds = &folds, .tabs = &tabs, .root = 0 });
+    defer first.deinit(gpa);
+    try testing.expect(first.sections.len >= 3);
+    try testing.expectEqual(Section.Kind.tabs, first.sections[0].kind);
+    try testing.expectEqual(@as(usize, 2), first.sections[0].tabs.len);
+    try testing.expect(first.sections[0].tabs[0].active);
+    try testing.expect(!first.sections[0].tabs[1].active);
+    try testing.expect(std.mem.find(u8, first.block.text, "Alpha panel") != null);
+    try testing.expect(std.mem.find(u8, first.block.text, "Beta panel") == null);
+    try testing.expect(std.mem.find(u8, first.block.text, "Overview") == null);
+
+    try tabs.set(gpa, first.sections[0].key, first.sections[0].tabs[1].key);
+    const second = try renderFolded(gpa, null, &body, .{ .folds = &folds, .tabs = &tabs, .root = 0 });
+    defer second.deinit(gpa);
+    try testing.expectEqual(Section.Kind.tabs, second.sections[0].kind);
+    try testing.expect(!second.sections[0].tabs[0].active);
+    try testing.expect(second.sections[0].tabs[1].active);
+    try testing.expect(std.mem.find(u8, second.block.text, "Alpha panel") == null);
+    try testing.expect(std.mem.find(u8, second.block.text, "Beta panel") != null);
 }

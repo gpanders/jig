@@ -47,6 +47,7 @@ pub const ToolResult = struct {
     call_typed_len: usize = 0,
     call_sections: []const body_view.Section = &.{},
     call_folds: folding.Folds = .empty,
+    call_tabs: folding.Tabs = .empty,
     summary: protocol.Block = .{},
     /// When the call started to run, in Unix milliseconds. Null until it starts.
     started_ms: ?i64 = null,
@@ -61,6 +62,7 @@ pub const ToolResult = struct {
     tokens: []const ?syntax.Kind = &.{},
     sections: []const body_view.Section = &.{},
     folds: folding.Folds = .empty,
+    tabs: folding.Tabs = .empty,
     /// The PNG images in the result, which show after `expanded`.
     pictures: []const images.Picture = &.{},
     /// Whether the user opened the call to see its expanded result.
@@ -291,6 +293,8 @@ pub const Transcript = struct {
     tool_action_click: ?ToolActionClick = null,
     part_action_click: ?PartActionClick = null,
     part_input_click: ?PartInputClick = null,
+    tab_click: ?TabClick = null,
+    tab_scroll: std.AutoHashMapUnmanaged(folding.Key, u32) = .empty,
     part_input: ?PartInput = null,
     tool_action_hover: ?ToolActionHover = null,
     /// Monotonic counter incremented on every transcript mutation so views can
@@ -316,6 +320,17 @@ pub const Transcript = struct {
         index: usize,
         key: folding.Key,
         submit: bool,
+    };
+
+    pub const TabClick = struct {
+        index: usize,
+        container: folding.Key,
+        child: folding.Key,
+    };
+
+    pub const TabSwitch = struct {
+        prev_tab: folding.Key,
+        next_tab: folding.Key,
     };
 
     pub const PartInput = struct {
@@ -370,6 +385,7 @@ pub const Transcript = struct {
         self.presented_tools.deinit(self.gpa);
         self.tool_pool.deinit(self.gpa);
         self.images.deinit(self.gpa);
+        self.tab_scroll.deinit(self.gpa);
         if (self.part_input) |*pi| pi.deinit(self.gpa);
         self.* = undefined;
     }
@@ -467,18 +483,29 @@ pub const Transcript = struct {
     /// Replaces the transcript contents with the rendered body of a persistent surface.
     pub fn setSurface(self: *Transcript, title: []const u8, parts: ui_content.Body) void {
         var folds: folding.Folds = .empty;
+        var tabs: folding.Tabs = .empty;
         if (self.document) for (self.items.items) |*item| if (item.* == .display) {
             folds = item.display.folds;
             item.display.folds = .empty;
+            tabs = item.display.tabs;
+            item.display.tabs = .empty;
             break;
         };
         folds.retain(self.gpa, parts, 0);
+        tabs.retain(self.gpa, parts, 0);
+        var saved_scroll: std.AutoHashMapUnmanaged(folding.Key, u32) = .empty;
+        if (self.document) {
+            saved_scroll = self.tab_scroll;
+            self.tab_scroll = .empty;
+            retainTabScroll(self.gpa, &saved_scroll, parts);
+        }
         var saved_input: ?PartInput = null;
         if (self.document) {
             saved_input = self.part_input;
             self.part_input = null;
         }
         self.clear();
+        self.tab_scroll = saved_scroll;
         self.document = true;
         const heading: ui_content.Block = if (title.len > 0)
             ui_content.Block.init(self.gpa, &.{.{ .text = title }}) catch .{}
@@ -492,7 +519,7 @@ pub const Transcript = struct {
             }
             break :blk &single_part;
         } else parts;
-        self.addDisplay(shown_parts, .{ .title = heading, .folds = folds });
+        self.addDisplay(shown_parts, .{ .title = heading, .folds = folds, .tabs = tabs });
         if (saved_input) |*pi| {
             if (self.findPartInputSpec(0, pi.key)) |spec| {
                 pi.index = 0;
@@ -502,6 +529,26 @@ pub const Transcript = struct {
                 pi.deinit(self.gpa);
             }
         }
+    }
+
+    fn retainTabScroll(
+        gpa: std.mem.Allocator,
+        scroll: *std.AutoHashMapUnmanaged(folding.Key, u32),
+        body: ui_content.Body,
+    ) void {
+        if (scroll.count() == 0) return;
+        var kept: std.AutoHashMapUnmanaged(folding.Key, u32) = .empty;
+        var walk: folding.Walk = .{ .body = body, .folds = null, .tabs = null, .root = 0 };
+        while (walk.next()) |node| {
+            if (!node.is_tab_child) continue;
+            const offset = scroll.get(node.key) orelse continue;
+            kept.put(gpa, node.key, offset) catch {
+                kept.deinit(gpa);
+                return;
+            };
+        }
+        scroll.deinit(gpa);
+        scroll.* = kept;
     }
 
     fn insertSanitizedSingleLine(
@@ -557,6 +604,9 @@ pub const Transcript = struct {
         if (self.part_input_click) |*click| if (pos <= click.index) {
             click.index += 1;
         };
+        if (self.tab_click) |*click| if (pos <= click.index) {
+            click.index += 1;
+        };
     }
 
     fn shiftPartInputOnRemove(self: *Transcript, pos: usize) void {
@@ -575,21 +625,28 @@ pub const Transcript = struct {
                 click.index -= 1;
             }
         }
+        if (self.tab_click) |*click| {
+            if (click.index == pos) {
+                self.tab_click = null;
+            } else if (click.index > pos) {
+                click.index -= 1;
+            }
+        }
     }
 
-    /// Appends `disp` with the rendered `parts`, which it copies when a part
-    /// folds. Takes ownership of `disp`.
+    /// Appends `disp` with the rendered `parts`, copying `parts` when any part
+    /// folds or contains tabs. Takes ownership of `disp`.
     fn addDisplay(self: *Transcript, parts: ui_content.Body, disp: Display) void {
         var shown = disp;
         shown.pictures = self.pictures(parts) catch &.{};
-        if (folding.anyFoldable(parts)) shown.source = ui_content.dupeBody(self.gpa, parts) catch &.{};
+        if (folding.anyInteractive(parts)) shown.source = ui_content.dupeBody(self.gpa, parts) catch &.{};
         self.renderDisplay(&shown, parts);
         self.drainSyntaxNotice();
         self.addAside(.{ .display = shown });
     }
 
     fn renderDisplay(self: *Transcript, disp: *Display, parts: ui_content.Body) void {
-        const folded: body_view.Folded = .{ .folds = &disp.folds, .root = 0 };
+        const folded: body_view.Folded = .{ .folds = &disp.folds, .tabs = &disp.tabs, .root = 0 };
         const rendered = body_view.renderFolded(self.gpa, self.languages, parts, folded) catch return;
         disp.expanded.deinit(self.gpa);
         if (disp.tokens.len > 0) self.gpa.free(disp.tokens);
@@ -603,16 +660,21 @@ pub const Transcript = struct {
         disp.revision = self.display_revision;
     }
 
-    /// Marks each picture that a closed part of `body` contains.
+    /// Marks each picture inside a closed fold or inactive tab as hidden.
     fn hidePictures(
         self: *Transcript,
         pics: *[]const images.Picture,
         body: ui_content.Body,
         folded: body_view.Folded,
     ) void {
-        if (pics.len == 0 or !folding.anyFoldable(body)) return;
+        if (pics.len == 0 or !folding.anyInteractive(body)) return;
         const marked = self.gpa.dupe(images.Picture, pics.*) catch return;
-        var walk: folding.Walk = .{ .body = body, .folds = folded.folds, .root = folded.root };
+        var walk: folding.Walk = .{
+            .body = body,
+            .folds = folded.folds,
+            .tabs = folded.tabs,
+            .root = folded.root,
+        };
         while (walk.next()) |node| {
             for (marked) |*picture| {
                 if (picture.part == node.index) picture.hidden = !(node.shown and node.open);
@@ -710,6 +772,8 @@ pub const Transcript = struct {
         self.tool_action_click = null;
         self.part_action_click = null;
         self.part_input_click = null;
+        self.tab_click = null;
+        self.tab_scroll.clearRetainingCapacity();
         if (self.part_input) |*pi| {
             pi.deinit(self.gpa);
             self.part_input = null;
@@ -876,6 +940,7 @@ pub const Transcript = struct {
                 body_view.Section.deinitSections(self.gpa, tool.sections);
                 tool.sections = &.{};
                 tool.folds.retain(self.gpa, tool.source, ToolResult.result_root);
+                tool.tabs.retain(self.gpa, tool.source, ToolResult.result_root);
                 tool.expanded = .{};
                 tool.tokens = &.{};
                 tool.markdown = false;
@@ -1073,6 +1138,7 @@ pub const Transcript = struct {
         const call_rendered: ?body_view.Rendered = if (tool.call_source.len > 0)
             body_view.renderFolded(self.gpa, self.languages, tool.call_source, .{
                 .folds = &tool.call_folds,
+                .tabs = &tool.call_tabs,
                 .root = ToolResult.call_root,
             }) catch return
         else
@@ -1080,6 +1146,7 @@ pub const Transcript = struct {
         const result_rendered: ?body_view.Rendered = if (tool.source.len > 0)
             body_view.renderFolded(self.gpa, self.languages, tool.source, .{
                 .folds = &tool.folds,
+                .tabs = &tool.tabs,
                 .root = ToolResult.result_root,
             }) catch {
                 if (call_rendered) |rendered| rendered.deinit(self.gpa);
@@ -1093,7 +1160,7 @@ pub const Transcript = struct {
             if (tool.call_tokens.len > 0) self.gpa.free(tool.call_tokens);
             body_view.Section.deinitSections(self.gpa, tool.call_sections);
             tool.call_sections = rendered.sections;
-            if (!still_loading and !folding.anyFoldable(tool.call_source)) {
+            if (!still_loading and !folding.anyInteractive(tool.call_source)) {
                 ui_content.deinitBody(self.gpa, tool.call_source);
                 tool.call_source = &.{};
             }
@@ -1110,9 +1177,10 @@ pub const Transcript = struct {
             tool.sections = rendered.sections;
             self.hidePictures(&tool.pictures, tool.source, .{
                 .folds = &tool.folds,
+                .tabs = &tool.tabs,
                 .root = ToolResult.result_root,
             });
-            if (!still_loading and !folding.anyFoldable(tool.source)) {
+            if (!still_loading and !folding.anyInteractive(tool.source)) {
                 ui_content.deinitBody(self.gpa, tool.source);
                 tool.source = &.{};
             }
@@ -1678,6 +1746,74 @@ pub const Transcript = struct {
         return click;
     }
 
+    pub fn takeTabClick(self: *Transcript) ?TabClick {
+        const click = self.tab_click orelse return null;
+        self.tab_click = null;
+        return click;
+    }
+
+    /// Returns the first visible `.tabs` section in the transcript, if any.
+    pub fn primaryTabsSection(self: *const Transcript) ?struct { index: usize, section: body_view.Section } {
+        for (0..self.items.items.len) |index| {
+            for (self.sectionsOf(index)) |sections| {
+                for (sections) |section| {
+                    if (section.kind == .tabs and section.tabs.len > 0) {
+                        return .{ .index = index, .section = section };
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    /// Switches the active tab of `container` in item `index` to `child`.
+    /// Returns the outgoing and incoming tab keys when the selection changed.
+    pub fn selectTab(self: *Transcript, index: usize, container: folding.Key, child: folding.Key) ?TabSwitch {
+        if (index >= self.items.items.len) return null;
+        for (self.sectionsOf(index), 0..) |sections, side| {
+            for (sections) |section| {
+                if (section.kind != .tabs or section.key != container) continue;
+                var prev_tab: ?folding.Key = null;
+                var has_child = false;
+                for (section.tabs) |tab| {
+                    if (tab.active) prev_tab = tab.key;
+                    if (tab.key == child) has_child = true;
+                }
+                if (!has_child) return null;
+                const outgoing = prev_tab orelse section.tabs[0].key;
+                if (outgoing == child) return null;
+                switch (self.items.items[index]) {
+                    .tool => |tool| {
+                        const tabs = if (side == 0) &tool.call_tabs else &tool.tabs;
+                        tabs.set(self.gpa, container, child) catch return null;
+                        tool.highlight_gen = null;
+                        self.highlight(index);
+                    },
+                    .display => |*disp| {
+                        if (disp.source.len == 0) return null;
+                        disp.tabs.set(self.gpa, container, child) catch return null;
+                        self.renderDisplay(disp, disp.source);
+                    },
+                    else => return null,
+                }
+                self.markChanged(index);
+                self.prunePartInput();
+                return .{ .prev_tab = outgoing, .next_tab = child };
+            }
+        }
+        return null;
+    }
+
+    /// Saves the document scroll offset associated with a tab panel key.
+    pub fn saveTabScroll(self: *Transcript, tab_key: folding.Key, row: u32) void {
+        self.tab_scroll.put(self.gpa, tab_key, row) catch return;
+    }
+
+    /// Returns the saved document scroll offset for `tab_key`, or 0 if unset.
+    pub fn tabScroll(self: *const Transcript, tab_key: folding.Key) u32 {
+        return self.tab_scroll.get(tab_key) orelse 0;
+    }
+
     /// Looks up the active `application/vnd.jig.input+json` spec at `(index, key)`.
     pub fn findPartInputSpec(self: *const Transcript, index: usize, key: folding.Key) ?ui_content.PartInput {
         for (self.sectionsOf(index)) |sections| {
@@ -1831,14 +1967,17 @@ pub const Transcript = struct {
     }
 
     fn setJobBody(self: *Transcript, tool: *ToolResult, body: ui_content.Body) void {
+        tool.folds.retain(self.gpa, body, ToolResult.result_root);
+        tool.tabs.retain(self.gpa, body, ToolResult.result_root);
         const rendered = body_view.renderFolded(self.gpa, self.languages, body, .{
             .folds = &tool.folds,
+            .tabs = &tool.tabs,
             .root = ToolResult.result_root,
         }) catch return;
         tool.expanded.deinit(self.gpa);
         if (tool.tokens.len > 0) self.gpa.free(tool.tokens);
         ui_content.deinitBody(self.gpa, tool.source);
-        tool.source = if (folding.anyFoldable(body)) ui_content.dupeBody(self.gpa, body) catch &.{} else &.{};
+        tool.source = if (folding.anyInteractive(body)) ui_content.dupeBody(self.gpa, body) catch &.{} else &.{};
         body_view.Section.deinitSections(self.gpa, tool.sections);
         tool.sections = rendered.sections;
         tool.expanded = rendered.block;
@@ -2089,7 +2228,8 @@ pub const Transcript = struct {
         markdown: bool = false,
         sections: []const body_view.Section = &.{},
         folds: folding.Folds = .empty,
-        /// The body, kept while a part of it folds.
+        tabs: folding.Tabs = .empty,
+        /// The body, kept while a part of it folds or contains tabs.
         source: ui_content.Body = &.{},
         /// Differs for each rendering of a display in the transcript.
         revision: u32 = 0,
@@ -2134,8 +2274,10 @@ pub const Transcript = struct {
                     if (tool.call_tokens.len > 0) gpa.free(tool.call_tokens);
                     body_view.Section.deinitSections(gpa, tool.call_sections);
                     tool.call_folds.deinit(gpa);
+                    tool.call_tabs.deinit(gpa);
                     body_view.Section.deinitSections(gpa, tool.sections);
                     tool.folds.deinit(gpa);
+                    tool.tabs.deinit(gpa);
                     ui_content.deinitBody(gpa, tool.call_source);
                     ui_content.deinitBody(gpa, tool.source);
                     tool.summary.deinit(gpa);
@@ -2160,6 +2302,8 @@ pub const Transcript = struct {
                     body_view.Section.deinitSections(gpa, disp.sections);
                     var folds = disp.folds;
                     folds.deinit(gpa);
+                    var tabs = disp.tabs;
+                    tabs.deinit(gpa);
                     ui_content.deinitBody(gpa, disp.source);
                     if (disp.tokens.len > 0) gpa.free(disp.tokens);
                     gpa.free(disp.pictures);
@@ -3536,4 +3680,85 @@ test "tool_group_min keeps runs shorter than the threshold uncollapsed in settle
     try testing.expect(!seven_active[4].hidden);
     try testing.expect(!seven_active[5].hidden);
     try testing.expect(!seven_active[6].hidden);
+}
+
+test "tabbed surface preserves active tab, hides inactive images, and blurs outgoing input" {
+    const gpa = testing.allocator;
+    var transcript: Transcript = .init(gpa);
+    defer transcript.deinit();
+
+    const tiny_png =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const input_json = "{\"action\":\"review.ask\",\"placeholder\":\"Ask...\"}";
+    const tab_children = [_]ui_content.Part{
+        .{
+            .id = "first",
+            .title = .{ .text = "Overview" },
+            .bundle = .{ .entries = &.{
+                .{ .mime = ui_content.mime_input, .value = .{ .json = input_json } },
+                .{ .mime = ui_content.mime_plain, .value = .{ .text = "Overview body" } },
+            } },
+        },
+        .{
+            .id = "second",
+            .title = .{ .text = "Diagram" },
+            .bundle = .{ .entries = &.{
+                .{ .mime = "image/png", .value = .{ .text = tiny_png } },
+                .{ .mime = ui_content.mime_plain, .value = .{ .text = "Diagram caption" } },
+            } },
+        },
+    };
+    const body = [_]ui_content.Part{.{
+        .id = "views",
+        .layout = .tabs,
+        .parts = &tab_children,
+    }};
+
+    transcript.setSurface("Board", &body);
+    try testing.expectEqual(@as(usize, 1), transcript.items.items.len);
+    const disp = &transcript.items.items[0].display;
+    try testing.expectEqual(@as(usize, 1), disp.pictures.len);
+    try testing.expect(disp.pictures[0].hidden);
+
+    const primary = transcript.primaryTabsSection().?;
+    try testing.expectEqual(@as(usize, 2), primary.section.tabs.len);
+    try testing.expect(primary.section.tabs[0].active);
+    try testing.expect(!primary.section.tabs[1].active);
+    const tab0_key = primary.section.tabs[0].key;
+    const tab1_key = primary.section.tabs[1].key;
+
+    const input_key = blk: {
+        for (disp.sections) |sec| {
+            if (sec.kind == .input) break :blk sec.key;
+        }
+        return error.TestUnexpectedResult;
+    };
+    try transcript.focusPartInput(0, input_key);
+    try testing.expect(transcript.hasFocusedPartInput());
+
+    const switched = transcript.selectTab(
+        primary.index,
+        primary.section.key,
+        tab1_key,
+    ).?;
+    try testing.expectEqual(tab0_key, switched.prev_tab);
+    try testing.expectEqual(tab1_key, switched.next_tab);
+    try testing.expect(!transcript.hasFocusedPartInput());
+    try testing.expect(!transcript.items.items[0].display.pictures[0].hidden);
+
+    transcript.setSurface("Board", &body);
+    const after_update = transcript.primaryTabsSection().?;
+    try testing.expect(!after_update.section.tabs[0].active);
+    try testing.expect(after_update.section.tabs[1].active);
+    try testing.expect(!transcript.items.items[0].display.pictures[0].hidden);
+
+    const trimmed = [_]ui_content.Part{.{
+        .id = "views",
+        .layout = .tabs,
+        .parts = tab_children[0..1],
+    }};
+    transcript.setSurface("Board", &trimmed);
+    const after_remove = transcript.primaryTabsSection().?;
+    try testing.expectEqual(@as(usize, 1), after_remove.section.tabs.len);
+    try testing.expect(after_remove.section.tabs[0].active);
 }

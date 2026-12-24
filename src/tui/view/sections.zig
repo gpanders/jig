@@ -60,11 +60,11 @@ pub fn widget(
 ) Allocator.Error!vxfw.Widget {
     var rows: std.ArrayList(vxfw.Widget) = try .initCapacity(arena, sections.len);
     for (sections) |section| {
-        const child: ?vxfw.Widget = if (section.kind == .actions or section.kind == .input)
+        const child: ?vxfw.Widget = if (section.kind == .actions or section.kind == .input or section.kind == .tabs)
             null
         else
             try sectionWidget(arena, block, tokens, section, options) orelse continue;
-        if (child == null and section.actions.len == 0 and section.input == null) continue;
+        if (child == null and section.actions.len == 0 and section.input == null and section.tabs.len == 0) continue;
         const row = try arena.create(Row);
         row.* = .{ .section = section, .child = child, .theme = options.theme, .place = options.place };
         rows.appendAssumeCapacity(row.widget());
@@ -214,6 +214,20 @@ const InputClickTarget = struct {
             .index = self.place.index,
             .key = self.key,
             .submit = self.submit,
+        };
+    }
+};
+
+const TabClickTarget = struct {
+    place: Place,
+    container: folding.Key,
+    child: folding.Key,
+
+    fn click(self: *TabClickTarget, _: *vxfw.EventContext) !void {
+        self.place.transcript.tab_click = .{
+            .index = self.place.index,
+            .container = self.container,
+            .child = self.child,
         };
     }
 };
@@ -493,8 +507,107 @@ const Row = struct {
         };
     }
 
+    fn drawTabs(
+        self: *const Row,
+        ctx: vxfw.DrawContext,
+    ) Allocator.Error!vxfw.Surface {
+        const tabs = self.section.tabs;
+        if (tabs.len == 0) return vxfw.Surface.empty(self.widget());
+        const pad_usize = indent.len * @as(usize, self.section.depth);
+        const limit: u16 = if (ctx.max.width) |w| w else blk: {
+            var measured: usize = pad_usize;
+            for (tabs, 0..) |tab, idx| {
+                if (idx > 0) measured +|= 3;
+                const label = if (tab.title.text.len > 0) tab.title.text else "Tab";
+                measured +|= ctx.stringWidth(label);
+            }
+            break :blk @intCast(@min(measured, std.math.maxInt(u16)));
+        };
+        if (limit == 0 or pad_usize >= limit) return vxfw.Surface.empty(self.widget());
+        const pad: u16 = @intCast(pad_usize);
+
+        var surf = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = limit, .height = 2 });
+        var children: std.ArrayList(vxfw.SubSurface) = .empty;
+        var col: u16 = pad;
+
+        for (pad..limit) |c| {
+            surf.writeCell(@intCast(c), 1, .{
+                .char = .{ .grapheme = "\u{2500}", .width = 1 },
+                .style = self.theme.decoration,
+            });
+        }
+
+        const active_style: vaxis.Style = blk: {
+            var st = self.theme.role(.accent);
+            st.bold = true;
+            break :blk st;
+        };
+        const inactive_style = self.theme.role(.muted);
+
+        for (tabs, 0..) |tab, idx| {
+            if (idx > 0) {
+                if (@as(usize, col) + 3 > limit) break;
+                surf.writeCell(col, 0, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = self.theme.decoration });
+                surf.writeCell(col + 1, 0, .{
+                    .char = .{ .grapheme = "\u{2502}", .width = 1 },
+                    .style = self.theme.decoration,
+                });
+                surf.writeCell(col + 2, 0, .{
+                    .char = .{ .grapheme = " ", .width = 1 },
+                    .style = self.theme.decoration,
+                });
+                col += 3;
+            }
+            if (col >= limit) break;
+            const start_col = col;
+            const style = if (tab.active) active_style else inactive_style;
+            const label = if (tab.title.text.len > 0) tab.title.text else "Tab";
+            const owned_label = try ctx.arena.dupe(u8, label);
+            var iter = ctx.graphemeIterator(owned_label);
+            while (iter.next()) |grapheme| {
+                const bytes = grapheme.bytes(owned_label);
+                const w = ctx.stringWidth(bytes);
+                if (w == 0) continue;
+                if (@as(usize, col) + w > limit) break;
+                surf.writeCell(col, 0, .{
+                    .char = .{ .grapheme = bytes, .width = @intCast(w) },
+                    .style = style,
+                });
+                col += @intCast(w);
+            }
+            const tab_w = col - start_col;
+            if (tab_w == 0) break;
+            if (tab.active) {
+                for (start_col..col) |c| {
+                    surf.writeCell(@intCast(c), 1, .{
+                        .char = .{ .grapheme = "\u{2501}", .width = 1 },
+                        .style = active_style,
+                    });
+                }
+            }
+            if (self.place) |place| {
+                const target = try ctx.arena.create(TabClickTarget);
+                target.* = .{ .place = place, .container = self.section.key, .child = tab.key };
+                try children.append(ctx.arena, .{
+                    .origin = .{ .row = 0, .col = @intCast(start_col) },
+                    .surface = .{
+                        .size = .{ .width = tab_w, .height = 2 },
+                        .widget = mouse_view.clickable(TabClickTarget, target, .{ .click = TabClickTarget.click }),
+                        .buffer = &.{},
+                        .children = &.{},
+                    },
+                });
+            }
+        }
+        surf.children = children.items;
+        return surf;
+    }
+
     fn draw(ptr: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
         const self: *Row = @ptrCast(@alignCast(ptr));
+        if (self.section.kind == .tabs) {
+            return self.drawTabs(ctx);
+        }
         const max_w: u16 = ctx.max.width orelse std.math.maxInt(u16);
         if (self.section.kind == .input) {
             if (self.section.input) |spec| return self.drawInput(spec, ctx, max_w);
@@ -591,4 +704,52 @@ pub fn findTitle(arena: Allocator, surface: vxfw.Surface, key: folding.Key) Allo
     try collect(arena, surface, 0, null, &found);
     for (found.items) |section| if (section.key == key and section.kind == .title) return section;
     return null;
+}
+
+test "drawTabs sizes to measured width when unconstrained and clips safely at narrow widths" {
+    const testing = std.testing;
+    const themes = @import("theme.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    const tabs = [_]Section.TabItem{
+        .{ .key = 1, .title = .{ .text = "Alpha" }, .active = true },
+        .{ .key = 2, .title = .{ .text = "Beta" }, .active = false },
+    };
+    const sec: Section = .{
+        .kind = .tabs,
+        .key = 10,
+        .part = 0,
+        .depth = 0,
+        .fold = .none,
+        .first_run = 0,
+        .end_run = 0,
+        .tabs = &tabs,
+    };
+    var row: Row = .{ .section = sec, .child = null, .theme = &themes.default, .place = null };
+
+    const unconstrained_ctx: vxfw.DrawContext = .{
+        .arena = arena,
+        .min = .{},
+        .max = .{ .width = null, .height = null },
+        .now = .zero,
+        .cell_size = .{ .width = 10, .height = 20 },
+    };
+    const wide = try row.drawTabs(unconstrained_ctx);
+    try testing.expectEqual(@as(u16, 12), wide.size.width);
+    try testing.expectEqual(@as(u16, 2), wide.size.height);
+
+    for ([_]u16{ 0, 1, 2, 3, 4, 6 }) |w| {
+        const narrow_ctx: vxfw.DrawContext = .{
+            .arena = arena,
+            .min = .{},
+            .max = .{ .width = w, .height = 4 },
+            .now = .zero,
+            .cell_size = .{ .width = 10, .height = 20 },
+        };
+        const surf = try row.drawTabs(narrow_ctx);
+        try testing.expectEqual(w, surf.size.width);
+    }
 }

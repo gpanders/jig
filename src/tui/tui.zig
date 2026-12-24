@@ -21,6 +21,7 @@ const helpers = @import("../testing.zig");
 const chrome = @import("chrome.zig");
 const clipboard = @import("clipboard.zig");
 const Feed = @import("Feed.zig");
+const folding = @import("folds.zig");
 const ui_icons = @import("icons.zig");
 const images = @import("images.zig");
 const Keymap = @import("Keymap.zig");
@@ -3722,6 +3723,10 @@ pub const Tui = struct {
                 if (input_click.submit) try self.submitPartInput(pane);
                 self.dirty = true;
             }
+            if (pane.feed.transcript.takeTabClick()) |tab_click| {
+                if (self.pane != pane) try self.focusPane(pane);
+                _ = self.switchSurfaceTab(pane, tab_click.index, tab_click.container, tab_click.child);
+            }
             if (pane.view.queued_hint_click) |action_name| {
                 pane.view.queued_hint_click = null;
                 const owned_name = try self.gpa.dupe(u8, action_name);
@@ -4736,6 +4741,12 @@ pub const Tui = struct {
             }
         }
         if (exclusive) {
+            if (!had_pending and self.pane.feed.surface != null and
+                self.hasActiveMode("transcript") and self.handleSurfaceTabKey(key))
+            {
+                if (was_help_open) self.keymap.hints_visible = false;
+                return .handled;
+            }
             if (key.matches('?', .{})) {
                 self.keymap.toggleHints();
                 return .handled;
@@ -4774,6 +4785,9 @@ pub const Tui = struct {
             return .handled;
         }
         if (was_help_open) self.keymap.hints_visible = false;
+        if (outcome == .none and self.pane.feed.surface != null) {
+            if (self.handleSurfaceTabKey(key)) return .handled;
+        }
         if (outcome == .none and self.pane.feed.surface == null) {
             _ = try self.pane.editor.handleUnboundKey(key, self.focusedPaneWidth());
         }
@@ -6280,6 +6294,49 @@ pub const Tui = struct {
 
     fn runCoreAction(self: *Tui, name: []const u8, args_json: []const u8) !void {
         return self.runCoreActionFor(self.pane.feed, name, "", args_json);
+    }
+
+    fn switchSurfaceTab(
+        self: *Tui,
+        pane: *Pane,
+        index: usize,
+        container: folding.Key,
+        child: folding.Key,
+    ) bool {
+        const switched = pane.feed.transcript.selectTab(index, container, child) orelse return false;
+        if (pane.feed.transcript.document) {
+            const current = pane.view.documentScroll();
+            pane.feed.transcript.saveTabScroll(switched.prev_tab, current);
+            pane.view.setDocumentScroll(pane.feed.transcript.tabScroll(switched.next_tab));
+        }
+        self.dirty = true;
+        return true;
+    }
+
+    fn handleSurfaceTabKey(self: *Tui, key: vaxis.Key) bool {
+        const primary = self.pane.feed.transcript.primaryTabsSection() orelse return false;
+        const tabs = primary.section.tabs;
+        if (tabs.len == 0) return false;
+        var active_idx: usize = 0;
+        for (tabs, 0..) |tab, i| {
+            if (tab.active) {
+                active_idx = i;
+                break;
+            }
+        }
+        const next_idx: usize = if (key.matches('[', .{}))
+            (active_idx + tabs.len - 1) % tabs.len
+        else if (key.matches(']', .{}))
+            (active_idx + 1) % tabs.len
+        else if (!key.mods.ctrl and !key.mods.alt and !key.mods.super and !key.mods.shift and
+            key.codepoint >= '1' and key.codepoint <= '9')
+        blk: {
+            const target: usize = @intCast(key.codepoint - '1');
+            if (target >= tabs.len) return false;
+            break :blk target;
+        } else return false;
+        _ = self.switchSurfaceTab(self.pane, primary.index, primary.section.key, tabs[next_idx].key);
+        return true;
     }
 
     fn handlePartInputKey(self: *Tui, key: vaxis.Key) !KeyResult {
@@ -17071,6 +17128,174 @@ test "mime_input part focuses on click, edits UTF-8, dispatches merged action_ru
         "{\"surface_id\":\"ask-board\",\"question\":\"a\\\"b\\\\c\"}",
         req_escaped.args.text,
     );
+}
+
+test "tabbed surface switches by click and keys, preserves per-tab scroll, and yields to focused input" {
+    var harness: Harness = undefined;
+    try harness.init(testing.io);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.setSession("s1", "/tmp");
+    const gpa = testing.allocator;
+    var screen: Fixture = undefined;
+    try screen.init(14, 100);
+    defer screen.deinit();
+    tui.width = 100;
+    tui.height = 14;
+
+    const long_lines =
+        "Alpha-01\nAlpha-02\nAlpha-03\nAlpha-04\nAlpha-05\nAlpha-06\nAlpha-07\nAlpha-08\n" ++
+        "Alpha-09\nAlpha-10\nAlpha-11\nAlpha-12\nAlpha-13\nAlpha-14\nAlpha-15\nAlpha-16\n" ++
+        "Alpha-17\nAlpha-18\nAlpha-19\nAlpha-20\nAlpha-21\nAlpha-22\nAlpha-23\nAlpha-24";
+    const input_json = "{\"action\":\"tabs.ask\",\"placeholder\":\"Type here...\"}";
+    const nested = [_]content.Part{.{
+        .id = "ask",
+        .bundle = .{ .entries = &.{
+            .{ .mime = content.mime_input, .value = .{ .json = input_json } },
+            .{ .mime = content.mime_plain, .value = .{ .text = "fallback" } },
+        } },
+    }};
+    const tab_children = [_]content.Part{
+        .{
+            .id = "ov",
+            .title = .{ .text = "Overview" },
+            .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = long_lines } }} },
+        },
+        .{
+            .id = "arch",
+            .title = .{ .text = "Architecture" },
+            .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "Beta content" } }} },
+            .parts = &nested,
+        },
+        .{
+            .id = "notes",
+            .title = .{ .text = "Notes" },
+            .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = "Gamma content" } }} },
+        },
+    };
+    const parts = [_]content.Part{.{
+        .id = "views",
+        .layout = .tabs,
+        .parts = &tab_children,
+    }};
+
+    try harness.apply(.{ .surface_updated = .{
+        .id = try gpa.dupe(u8, "tabs-board"),
+        .agent = try gpa.dupe(u8, "s1/0"),
+        .title = try gpa.dupe(u8, "Tabs Board"),
+        .parts = try content.dupeBody(gpa, &parts),
+        .version = 1,
+        .updated_ms = 1000,
+        .open = true,
+    } });
+    const surface_pane = blk: {
+        for (tui.workspace.panes.items) |p| {
+            if (p.feed.surface) |id| {
+                if (std.mem.eql(u8, id, "tabs-board")) break :blk p;
+            }
+        }
+        return error.TestUnexpectedResult;
+    };
+    try tui.focusPane(surface_pane);
+    try testing.expectEqualStrings("tabs-board", tui.pane.feed.surface.?);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const find = struct {
+        fn find(fixture: *Fixture, scratch: std.mem.Allocator, needle: []const u8) !?struct { row: u16, col: u16 } {
+            for (0..fixture.win.height) |line| {
+                const text = try fixture.row(@intCast(line), scratch);
+                const at = std.mem.find(u8, text, needle) orelse continue;
+                return .{ .row = @intCast(line), .col = @intCast(try std.unicode.utf8CountCodepoints(text[0..at])) };
+            }
+            return null;
+        }
+    }.find;
+
+    try tui.draw(screen.win);
+    const arch_pos = (try find(&screen, arena, "Architecture")).?;
+    try testing.expect(try find(&screen, arena, "Alpha-01") != null);
+    try testing.expect(try find(&screen, arena, "Beta content") == null);
+
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
+        _ = try tui.handle(.{ .mouse = .{
+            .col = @intCast(arch_pos.col + 1),
+            .row = @intCast(arch_pos.row),
+            .button = .left,
+            .mods = .{},
+            .type = kind,
+        } });
+    }
+    try tui.draw(screen.win);
+    try testing.expect(try find(&screen, arena, "Beta content") != null);
+    try testing.expectEqual(@as(u32, 0), tui.pane.view.documentScroll());
+
+    const input_pos = (try find(&screen, arena, "Type here...")).?;
+    for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
+        _ = try tui.handle(.{ .mouse = .{
+            .col = @intCast(input_pos.col),
+            .row = @intCast(input_pos.row),
+            .button = .left,
+            .mods = .{},
+            .type = kind,
+        } });
+    }
+    try testing.expect(tui.pane.feed.transcript.hasFocusedPartInput());
+    for ([_]vaxis.Key{
+        .{ .codepoint = '[', .text = "[" },
+        .{ .codepoint = ']', .text = "]" },
+        .{ .codepoint = '1', .text = "1" },
+    }) |key| _ = try tui.handle(.{ .key_press = key });
+    try tui.draw(screen.win);
+    try testing.expect(try find(&screen, arena, "[]1") != null);
+    try testing.expect(try find(&screen, arena, "Beta content") != null);
+
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.escape } });
+    try testing.expect(!tui.pane.feed.transcript.hasFocusedPartInput());
+
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = '1', .text = "1" } });
+    try tui.draw(screen.win);
+    try testing.expect(try find(&screen, arena, "Alpha-01") != null);
+    tui.pane.view.scrollDown(6);
+    try tui.draw(screen.win);
+    const scrolled_offset = tui.pane.view.documentScroll();
+    try testing.expect(scrolled_offset > 0);
+
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = ']', .text = "]" } });
+    try tui.draw(screen.win);
+    try testing.expect(try find(&screen, arena, "Beta content") != null);
+    try testing.expectEqual(@as(u32, 0), tui.pane.view.documentScroll());
+
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = ']', .text = "]" } });
+    try tui.draw(screen.win);
+    try testing.expect(try find(&screen, arena, "Gamma content") != null);
+
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = ']', .text = "]" } });
+    try tui.draw(screen.win);
+    try testing.expectEqual(scrolled_offset, tui.pane.view.documentScroll());
+
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = '[', .text = "[" } });
+    try tui.draw(screen.win);
+    try testing.expect(try find(&screen, arena, "Gamma content") != null);
+
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = '2', .text = "2" } });
+    try tui.draw(screen.win);
+    try testing.expect(try find(&screen, arena, "Beta content") != null);
+
+    try testing.expect(tui.keymap.pushMode(.{ .name = "custom_exclusive", .exclusive = true, .once = false }));
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = ']', .text = "]" } });
+    try tui.draw(screen.win);
+    try testing.expect(try find(&screen, arena, "Beta content") != null);
+    _ = tui.keymap.popMode();
+
+    try testing.expect(tui.keymap.pushMode(.{ .name = "transcript", .exclusive = true, .once = false }));
+    tui.keymap.hints_visible = true;
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = ']', .text = "]" } });
+    try tui.draw(screen.win);
+    try testing.expect(try find(&screen, arena, "Gamma content") != null);
+    try testing.expect(!tui.keymap.hints_visible);
+    _ = tui.keymap.popMode();
 }
 
 test "mime_input in transcript item shifts on tool insert, ignores image clipboard, and clears on collapse" {
